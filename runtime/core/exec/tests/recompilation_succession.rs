@@ -4,6 +4,9 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod link;
+
 use std::path::Path;
 #[cfg(test)]
 use std::process::Command;
@@ -16,23 +19,8 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     fn host(dir: &Path) -> PathBuf {
-        let output = Command::new(env!("CARGO"))
-            .args([
-                "build",
-                "--locked",
-                "--message-format=json",
-                "--workspace",
-                "--lib",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
         let program = dir.join("host");
-        let mut rustc = Command::new("rustc");
+        let mut rustc = link::rustc();
         rustc
             .args([
                 "--edition=2024",
@@ -41,30 +29,6 @@ mod tests {
                 "-o",
             ])
             .arg(&program);
-        for line in output
-            .stdout
-            .split(|&b| b == b'\n')
-            .filter(|s| !s.is_empty())
-        {
-            let record: serde_json::Value = serde_json::from_slice(line).unwrap();
-            let Some(name) = record["target"]["name"].as_str() else {
-                continue;
-            };
-            let Some(file) = record["filenames"][0].as_str() else {
-                continue;
-            };
-            if name.starts_with("commonfabric_core_") && file.ends_with(".rlib") {
-                rustc.arg("--extern").arg(format!("{name}={file}"));
-                // Cargo lists a library's metadata in `deps`, beside the crates it
-                // depends on, and copies its archive elsewhere when asked for it.
-                for listed in record["filenames"].as_array().unwrap() {
-                    let directory = Path::new(listed.as_str().unwrap()).parent().unwrap();
-                    rustc
-                        .arg("-L")
-                        .arg(format!("dependency={}", directory.display()));
-                }
-            }
-        }
         assert!(rustc.status().unwrap().success());
         program
     }

@@ -2841,8 +2841,8 @@ pub(super) fn instruction_site<'a>(
     mut block: &'a Block,
     site: &InstructionSite,
 ) -> Check<&'a Operation> {
-    let mut path = site.block_path.chunks_exact(2);
-    for pair in &mut path {
+    let (path, remainder) = site.block_path.as_chunks::<2>();
+    for pair in path {
         let op = &block
             .instructions
             .get(pair[0] as usize)
@@ -2865,7 +2865,7 @@ pub(super) fn instruction_site<'a>(
             _ => return Err(InvalidLabelTarget),
         };
     }
-    require(path.remainder().is_empty(), InvalidLabelTarget)?;
+    require(remainder.is_empty(), InvalidLabelTarget)?;
     Ok(&block
         .instructions
         .get(site.instruction as usize)
