@@ -612,6 +612,56 @@ impl Harness {
         }
     }
 
+    /// Closes the page of a viewer and opens one of another instance in the same
+    /// tab: the same session and the same browser core.
+    #[allow(dead_code)]
+    pub(super) async fn turn(&mut self, index: usize, at: ([u8; 32], [u8; 32]), view: u32) {
+        let viewer = &mut self.viewers[index];
+        let old = viewer.subscription;
+        viewer
+            .send(ClientMessage::Unsubscribe(UnsubscribeMessage {
+                sub_id: old,
+            }))
+            .await;
+        let mut end = b"CRAB\x01\0".to_vec();
+        end.extend(old.to_le_bytes());
+        success(&viewer.core.unsubscribe(&end));
+        viewer.renderer = Renderer::new();
+        viewer.subscription += 1;
+        viewer.request += 1;
+        let (sub_id, request_id) = (viewer.subscription, viewer.request);
+        viewer
+            .send(ClientMessage::Subscribe(SubscribeMessage {
+                sub_id,
+                request_id,
+                space: at.0.to_vec(),
+                instance: at.1.to_vec(),
+                view,
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 10,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+            }))
+            .await;
+        loop {
+            let message = timeout(LIMIT, receive(&mut viewer.socket))
+                .await
+                .expect("Missing first delivery");
+            let first = matches!(message, ServerMessage::First(_));
+            viewer.deliver(&message);
+            if let ServerMessage::First(first) = message {
+                viewer.positions = first.positions;
+            }
+            if first {
+                return;
+            }
+        }
+    }
+
     pub(super) async fn start(dir: tempfile::TempDir, plan: CompiledPlan, signers: &[u8]) -> Self {
         Self::start_with_policy(dir, plan, signers, None).await
     }

@@ -5041,11 +5041,12 @@ async fn a_verb_of_another_instance_uses_the_values_of_the_calling_tab() {
 import {handler,pattern,type Default,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
 type State={free:Default<string,"in use">;note:Default<string,"">;held:PerSession<Default<string,"held">>};
 const finish=handler<void,State>((_,s)=>{s.free="free";s.held="called";});
+const mark=handler<void,Pick<State,"held">>((_,s)=>{s.held="marked";});
 const copy=handler<void,State>((_,s)=>{s.note=s.held;});
 const refuse=handler<void,State>((_,s)=>{s.held="refused";s.free="refused";throw new Error("no");});
 export const Page=pattern((s:PatternState<State>)=>({
     free:s.free, note:s.note, finish:finish(s), copy:copy(s), refuse:refuse(s),
-    [UI]:<section><strong>{s.free}/{s.note}</strong><em>{s.held}</em><button onClick={finish(s)}>Own</button><button onClick={copy(s)}>Own copy</button></section>
+    [UI]:<section><strong>{s.free}/{s.note}</strong><em>{s.held}</em><button onClick={finish(s)}>Own</button><button onClick={copy(s)}>Own copy</button><button onClick={mark(s)}>Mark</button></section>
 }));
 "#;
     let view = |shown: &str| {
@@ -5112,6 +5113,23 @@ export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
         assert_eq!(stored(&app, 0), "free/held", "shown: {shown}");
         app.fire(0, click("Copy")).await;
         assert_eq!(stored(&app, 1), "free/called", "shown: {shown}");
+
+        // The same tab opens the board, which its page may not have shown. The
+        // tab still has the value.
+        app.turn(0, board, at(&lock)).await;
+        assert_eq!(held(&app, 0), "called", "shown: {shown}");
+        app.fire(0, click("Own copy")).await;
+        assert_eq!(
+            app.view(0).one("strong").text,
+            "free/called",
+            "shown: {shown}"
+        );
+        // The browser held the value. It comes with the call of the next page.
+        app.fire(0, click("Mark")).await;
+        assert_eq!(held(&app, 0), "marked", "shown: {shown}");
+        app.turn(0, page, at(&paper)).await;
+        app.fire(0, click("Copy")).await;
+        assert_eq!(stored(&app, 1), "free/marked", "shown: {shown}");
 
         // The own buttons of the board follow the same rule.
         app.fire(2, click("Own copy")).await;
