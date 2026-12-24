@@ -671,6 +671,19 @@ fn read_policy(
     } else {
         vec![]
     };
+    let undrawn = if read.remaining().starts_with(&(u32::MAX - 3).to_le_bytes()) {
+        read.u32()?;
+        list(read, |r| {
+            Ok(commonfabric_core_exec::client::views::Undrawn {
+                parent: r.u32()?,
+                template: TemplateId(r.u32()?),
+                row: id_from_bytes(&r.fixed()?),
+                slot: r.u32()?,
+            })
+        })?
+    } else {
+        vec![]
+    };
     let mounts = if read.remaining().starts_with(&u32::MAX.to_le_bytes()) {
         read.u32()?;
         record(read.remaining().len());
@@ -707,6 +720,7 @@ fn read_policy(
     let inputs = policy_inputs(read)?;
     Ok(BrowserPolicy {
         mounts,
+        undrawn,
         space_members,
         viewer_role,
         inputs,

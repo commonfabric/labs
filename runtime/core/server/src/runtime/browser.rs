@@ -1,6 +1,9 @@
 //! Runs browser requests through the directory's single-writer lanes.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use commonfabric_core_exec::outbox::{SinkId, SinkSpec, State, can_resume};
 use commonfabric_core_store::{
@@ -14,7 +17,7 @@ use commonfabric_core_store::{
 
 use crate::{
     HostResult,
-    connectors::{OutboxDispatcher, Registry},
+    connectors::{OutboxDispatcher, RESPONSE_SHARE, Registry, Turns},
     directory::SpaceId,
     exec_core::ExecSpaceCore,
     protocol::{FirstMessage, SubscribeMessage},
@@ -36,6 +39,7 @@ pub struct EffectWriter {
 pub(crate) struct Effects {
     dispatcher: Option<OutboxDispatcher>,
     admission: ReadAdmission,
+    turns: Turns,
     pub(crate) deferred_demand: bool,
 }
 
@@ -62,7 +66,8 @@ impl EffectWriter {
         let mut sequencing = SequencerState::open(&mut store, limits)?;
         let mut effects = Effects::open(store, registry.specs())?;
         let now = effects.now(&mut sequencing)?;
-        effects.dispatcher()?.start_ready(&registry, now)?;
+        let until = Instant::now() + RESPONSE_SHARE;
+        effects.dispatcher()?.start_ready(&registry, now, until)?;
         Ok(Self {
             id,
             core,
@@ -138,9 +143,11 @@ impl EffectWriter {
                     .activate(&mut self.core, &self.registry, &mut self.sequencing)?;
             if !deliveries.is_empty() {
                 let now = self.effects.now(&mut self.sequencing)?;
+                // The lane sends the rest in its next turns.
+                let until = Instant::now() + RESPONSE_SHARE;
                 self.effects
                     .dispatcher()?
-                    .start_ready(&self.registry, now)?;
+                    .start_ready(&self.registry, now, until)?;
             }
         }
         Ok((reply, deliveries))
@@ -165,6 +172,7 @@ impl Effects {
         Ok(Self {
             dispatcher: Some(dispatcher),
             deferred_demand: false,
+            turns: Default::default(),
             admission,
         })
     }
@@ -272,7 +280,9 @@ impl Effects {
         Ok(deliveries)
     }
 
-    /// Advances one response at a time so queued browser work can interleave.
+    /// Sends requests and records responses for a bounded time, and runs the
+    /// event of at most one response, so queued browser work can interleave.
+    /// While requests wait to be sent, most turns run none (EFFECT-83).
     pub(crate) fn drive(
         &mut self,
         core: &mut ExecSpaceCore,
@@ -284,7 +294,11 @@ impl Effects {
         let dispatcher = self.dispatcher()?;
         // Expiry uses wall time even between coarse sequencer ticks.
         let wall = i64::try_from(std::time::UNIX_EPOCH.elapsed()?.as_millis())?;
-        let deadline = dispatcher.drive(registry, now.max(wall), wake)?;
+        let (deadline, unsent) = dispatcher.drive(registry, now.max(wall), wake, RESPONSE_SHARE)?;
+        if self.turns.only_sends(unsent) {
+            return Ok((None, deadline));
+        }
+        let dispatcher = self.dispatcher()?;
         let delivery = core.receive_effect(dispatcher, registry, sequencing, now)?;
         if delivery.is_some() {
             wake.wake_by_ref();
