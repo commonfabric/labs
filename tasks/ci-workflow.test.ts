@@ -1852,7 +1852,7 @@ test("compiled row releases pin both binaries while Watershed consumes Linux", a
   assertEquals(build["runs-on"], "ubuntu-24.04");
   assertEquals(release.jobs.test.needs, "build");
   assertEquals(release.jobs.test["continue-on-error"], undefined);
-  assertEquals(publish.needs, ["build", "test", "open-previous-deployment"]);
+  assertEquals(publish.needs, ["build", "test"]);
   assertEquals(mac.needs, undefined);
   assertEquals(mac["continue-on-error"], undefined);
   assertEquals(mac["runs-on"], "macos-latest");
@@ -1898,19 +1898,28 @@ test("compiled row releases pin both binaries while Watershed consumes Linux", a
   }
 });
 
-test("a cf that cannot go on with a published deployment is not published", async () => {
+test("the check of a published deployment reports and stops no publication", async () => {
   const release = await parsedWorkflow("compiled-row-publish.yml");
   const job = release.jobs["open-previous-deployment"];
   assertEquals(job.needs, "build");
-  assertEquals(job["continue-on-error"], undefined);
+  // Watershed rolls a run that is successful as a whole.
+  assertEquals(job["continue-on-error"], true);
+  for (const [id, { needs }] of Object.entries(release.jobs)) {
+    assert(
+      ![needs].flat().includes("open-previous-deployment"),
+      `${id} waits for a check that only reports`,
+    );
+  }
   const check = job.steps!.find((step) =>
     step.run?.includes("deno task open-previous-deployment")
   )!;
-  assertEquals(check["continue-on-error"], undefined);
   assertStringIncludes(check.run!, "--next publication/cf");
-  // Only a person who starts the workflow can leave the check out.
-  assertEquals(check.if, "${{ !inputs.without_previous_deployment }}");
-  assertEquals(Object.keys(release.on.push!).sort(), ["branches", "paths"]);
+  assertEquals(check.if, undefined);
+  // The job shows as failed only when its step does.
+  assertEquals(check["continue-on-error"], undefined);
+  const last = job.steps!.at(-1)!;
+  assertEquals(last.if, "${{ failure() }}");
+  assertStringIncludes(last.run!, "::error::");
 });
 
 test("a merge lets the publication in progress finish", async () => {

@@ -6,17 +6,63 @@ import { DatabaseSync } from "node:sqlite";
 import { sleep } from "@commonfabric/async/sleep";
 
 import { PATIENCE_MS } from "./cf.ts";
-import type { Folder } from "./run.ts";
+import { type Folder, reason } from "./run.ts";
 import { GRANT, SINK } from "./service.ts";
 
 /** How often the servers of the check look for spaces to park. */
 export const SWEEP_MS = 100;
 
-/** Reads the catalog of a deployment, whether its server runs or not. */
+/** Reads the catalog of a deployment whose server runs. */
 function catalog(folder: Folder, query: string): Record<string, unknown>[] {
   const path = `${folder.deployment}/data/spaces/catalog.sqlite`;
   using store = new DatabaseSync(path, { readOnly: true });
   return store.prepare(query).all();
+}
+
+/** The tables that decide which rule runs after a change in another space. */
+const RULE_TABLES = [
+  "active",
+  "dep_edges",
+  "rule_watches",
+  "rule_intents",
+  "rule_queue",
+];
+
+/** The most rows of a table that the report shows. */
+const SHOWN_ROWS = 50;
+
+/**
+ * Describes which spaces are open, which space watches which, and the calls
+ * between spaces that wait. A space has the 12 digits that the server's log
+ * gives it, and its name where the check has one.
+ */
+export function queueState(folder: Folder): string[] {
+  const names = new Map(
+    [...folder.names].map(([id, name]) => [id.slice(0, 12), name]),
+  );
+  const shown = (value: unknown) => {
+    if (!(value instanceof Uint8Array)) return String(value);
+    const id = value.toHex().slice(0, 12);
+    return names.has(id) ? `${id} (${names.get(id)})` : id;
+  };
+  try {
+    const known = new Set(
+      catalog(folder, "SELECT name FROM sqlite_schema").map(({ name }) => name),
+    );
+    return RULE_TABLES.filter((table) => known.has(table)).flatMap((table) => {
+      const rows = catalog(folder, `SELECT * FROM ${table}`);
+      const fields = (row: Record<string, unknown>) =>
+        Object.entries(row).map(([name, value]) => `${name} ${shown(value)}`);
+      return [
+        `${table}: ${rows.length} rows`,
+        ...rows.slice(0, SHOWN_ROWS).map((row) =>
+          `  ${fields(row).join(", ")}`
+        ),
+      ];
+    });
+  } catch (error) {
+    return [`The catalog cannot be read: ${reason(error)}`];
+  }
 }
 
 /** Returns the number of calls between spaces that wait in the queue. */

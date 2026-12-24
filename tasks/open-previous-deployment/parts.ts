@@ -21,7 +21,7 @@ import { parked, queued, recordGrant } from "./stores.ts";
 export type Check = (
   name: string,
   act: () => Promise<unknown>,
-  expected?: unknown,
+  expected: unknown,
 ) => Promise<void>;
 
 /** An instance whose exports the check compares before and after a start. */

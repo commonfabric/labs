@@ -1,17 +1,21 @@
 /** Compares what two servers did with copies of one deployment. */
 
+import type { Line } from "./cf.ts";
+
 /** One thing that a server was asked for. */
 export interface Item {
   /** What came out, or why nothing did. */
   readonly value: string;
-  /** What has to come out, where that is known without the other server. */
-  readonly expected?: string;
+  /** What has to come out. */
+  readonly expected: string;
+  /** The queue of calls between spaces, where the value is not as expected. */
+  readonly state?: readonly string[];
 }
 
 /** What one server did with a deployment. */
 export interface Outcome {
   readonly items: ReadonlyMap<string, Item>;
-  readonly log: readonly string[];
+  readonly log: readonly Line[];
 }
 
 /** What the comparison found. */
@@ -41,12 +45,12 @@ export function normalized(line: string): string {
 }
 
 /** Shortens a long value for the report. */
-function short(value: string): string {
-  return value.length > 400 ? `${value.slice(0, 400)}…` : value;
+function short(value: string, limit = 400): string {
+  return value.length > limit ? `${value.slice(0, limit)}…` : value;
 }
 
-function works({ value, expected }: Item, other?: Item): boolean {
-  return value === (expected ?? other?.value);
+function works(item?: Item): boolean {
+  return item !== undefined && item.value === item.expected;
 }
 
 /** Judges the outcome of the checked server by the one of the control. */
@@ -61,28 +65,97 @@ export function compare(control: Outcome, checked: Outcome): Verdict {
     const after = checked.items.get(name);
     if (!after) {
       failures.push(`${name}: the checked server did not come to this`);
-      continue;
+    } else if (!works(after)) {
+      const { value, expected } = after;
+      const text = `${name}: expected ${short(expected)}, got ${short(value)}`;
+      if (before && !works(before)) {
+        notices.push(
+          `${text}. The previous server gives ${short(before.value)}`,
+        );
+      } else failures.push(text);
+    } else if (before && !works(before)) {
+      repairs.push(`${name}: was ${short(before.value)}`);
     }
-    if (works(after, before)) {
-      if (before && !works(before, after)) {
-        repairs.push(`${name}: was ${short(before.value)}`);
-      }
-      continue;
-    }
-    const wanted = after.expected ?? before?.value ?? "nothing";
-    const text = `${name}: expected ${short(wanted)}, got ${
-      short(after.value)
-    }`;
-    if (before && !works(before, after) && after.expected !== undefined) {
-      notices.push(`${text}. The previous server gives ${short(before.value)}`);
-    } else failures.push(text);
   }
-  const known = new Set(control.log.map(normalized));
-  for (const line of checked.log) {
+  const known = new Set(control.log.map(({ text }) => normalized(text)));
+  for (const { text: line } of checked.log) {
     if (EXPECTED_LINES.some((kind) => kind.test(line))) continue;
     if (known.has(normalized(line))) continue;
     known.add(normalized(line));
     failures.push(`The server logs what the previous one does not: ${line}`);
   }
   return { failures, notices, repairs };
+}
+
+/** The time of day at `at`, in UTC, as the log of a workflow run has it. */
+export function clock(at: number): string {
+  return new Date(at).toISOString().slice(11, 23);
+}
+
+/**
+ * Returns a Markdown table of every item and what each server did with it.
+ * `again` has the items of the previous server on what the new one left.
+ */
+export function table(
+  control: Outcome,
+  checked: Outcome,
+  again: Outcome["items"],
+): string[] {
+  const cell = (item?: Item) => {
+    if (!item) return "not tried";
+    if (works(item)) return "as expected";
+    return short(item.value)
+      .replaceAll("\n", " ")
+      .replaceAll("<", "&lt;")
+      .replaceAll("|", "\\|");
+  };
+  const names = new Set([...control.items.keys(), ...checked.items.keys()]);
+  return [
+    "| Item | Previous server | New server |",
+    "| --- | --- | --- |",
+    ...[...names].map((name) => {
+      const [before, after] = [control, checked].map((o) => o.items.get(name));
+      return `| ${name} | ${cell(before)} | ${cell(after)} |`;
+    }),
+    ...[...again].map(([name, item]) => `| ${name} | ${cell(item)} | |`),
+  ];
+}
+
+/** Returns `lines` as a block that a reader of the report can unfold. */
+function folded(title: string, lines: readonly string[]): string[] {
+  const text = lines.map((line) => short(line, 2000).replaceAll("```", "'''"));
+  return [
+    ...["<details>", `<summary>${title}</summary>`, "", "```text"],
+    ...[...text, "```", "", "</details>", ""],
+  ];
+}
+
+/** How many of the last lines of each log the report shows. */
+const LOG_LINES = 200;
+
+/** How many states of the queue the report shows for each server. */
+const STATES = 10;
+
+/**
+ * Returns what helps to find the cause of a failure: the queue of calls
+ * between spaces when an item failed, and the end of each log. The keys of
+ * `items` and `logs` say which server they belong to.
+ */
+export function diagnosis(
+  items: ReadonlyMap<string, Outcome["items"]>,
+  logs: ReadonlyMap<string, readonly Line[]>,
+): string[] {
+  const states = [...items].flatMap(([server, found]) =>
+    [...found].filter(([, { state }]) => state).slice(0, STATES)
+      .flatMap(([name, { state }]) =>
+        folded(`${server}: the queue when "${name}" failed`, state!)
+      )
+  );
+  const ends = [...logs].flatMap(([server, log]) =>
+    folded(
+      `${server}: the last ${LOG_LINES} lines of the log`,
+      log.slice(-LOG_LINES).map(({ at, text }) => `${clock(at)} ${text}`),
+    )
+  );
+  return [...states, ...ends];
 }

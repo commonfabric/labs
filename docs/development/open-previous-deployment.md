@@ -27,14 +27,16 @@ the control broke off. A missing earlier artifact is such a case.
 
 The `open-previous-deployment` job of
 [the publication workflow](../../.github/workflows/compiled-row-publish.yml)
-runs the check on each new Linux binary, beside the browser tests. The binary is
-not attested or published when the job fails.
+runs the check on each new Linux binary, beside the browser tests. The job
+reports and does not stop a publication. When it fails, the run shows an error
+annotation, the summary of the run has the whole report, and the binary is
+published all the same. The step ends after 15 minutes, because Watershed waits
+for the end of the run.
 
-Some changes are not meant to keep earlier data usable, and then no publication
-can succeed. A person can start the workflow on `main` with
-`without_previous_deployment` set. The run warns that nobody tried an earlier
-deployment. Before doing this, decide what happens to the spaces of the running
-deployments.
+After ten publications without a wrong alarm the job becomes a condition of the
+publication, with the change in
+[Making the check binding](#making-the-check-binding). A wrong alarm is a
+failure that the new `cf` did not cause.
 
 ## How the result is judged
 
@@ -60,8 +62,19 @@ because the previous server may not know the new form of its plan. The report
 lists the difference. A space that was not saved again has to show the same
 content.
 
-The report also lists what works with the new server only. After a failure the
-output ends with the log of the new server.
+The report also lists what works with the new server only, and a table shows
+every item with both servers.
+
+After a failure the report has what helps to find its cause:
+
+- the state of the calls between spaces at the moment an item failed: which
+  spaces are open, which space watches which, and the calls that wait
+- the last 200 lines of the log of each server, with the time of each line
+- the last delivery of a view that did not reach the expected value
+
+The check prints the time and the name of each item when it starts it, so a line
+of a server's log can be matched with the item. The servers hold nothing but the
+content that the check has written.
 
 ## What the deployment contains
 
@@ -119,3 +132,88 @@ publication after the feature itself. When Topics or the lunch poll change a
 verb that `parts.ts` calls, change the call with it. The next run reports that
 part as not checked, because it still takes the earlier pattern, and the run
 after it covers the part again.
+
+## Making the check binding
+
+This change makes the check a condition of the publication. It also adds an input
+with which a person can publish without the check, because some changes are not
+meant to keep earlier data usable. Whoever uses it first decides what happens to
+the spaces of the running deployments.
+
+```diff
+diff --git a/.github/workflows/compiled-row-publish.yml b/.github/workflows/compiled-row-publish.yml
+--- a/.github/workflows/compiled-row-publish.yml
++++ b/.github/workflows/compiled-row-publish.yml
+@@ -22,2 +22,10 @@ on:
+   workflow_dispatch:
++    inputs:
++      without_previous_deployment:
++        description: >-
++          Publish without starting this cf on a deployment of the last
++          published one. Use it only for a change that such a deployment is
++          known not to survive, or when no earlier artifact exists.
++        type: boolean
++        default: false
+ 
+@@ -217,9 +225,5 @@ jobs:
+ 
+-  # Watershed starts the new cf on data that the published one wrote. This job
+-  # reports whether the new cf can go on with such data. It does not stop a
+-  # publication: `publish` does not need it, and `continue-on-error` keeps the
+-  # run successful, which notify-watershed.yml asks for. After ten publications
+-  # without a wrong alarm, `publish` needs this job. The change is in
+-  # docs/development/open-previous-deployment.md, "Making the check binding".
+-  # The token reads the artifact of the last successful publication.
++  # Watershed starts the new cf on data that the published one wrote, so a cf
++  # that cannot go on with such data is not published. The token reads the
++  # artifact of the last successful publication.
+   open-previous-deployment:
+@@ -229,3 +233,2 @@ jobs:
+     timeout-minutes: *job-timeout
+-    continue-on-error: true
+     permissions:
+@@ -239,2 +242,3 @@ jobs:
+       - name: 🧪 Go on with a deployment of the last published cf
++        if: ${{ !inputs.without_previous_deployment }}
+         timeout-minutes: *check-timeout
+@@ -257,3 +261,3 @@ jobs:
+     if: *release
+-    needs: [build, test]
++    needs: [build, test, open-previous-deployment]
+     runs-on: ubuntu-24.04
+diff --git a/tasks/ci-workflow.test.ts b/tasks/ci-workflow.test.ts
+--- a/tasks/ci-workflow.test.ts
++++ b/tasks/ci-workflow.test.ts
+@@ -1854,3 +1854,3 @@ test("compiled row releases pin both binaries while Watershed consumes Linux", a
+   assertEquals(release.jobs.test["continue-on-error"], undefined);
+-  assertEquals(publish.needs, ["build", "test"]);
++  assertEquals(publish.needs, ["build", "test", "open-previous-deployment"]);
+   assertEquals(mac.needs, undefined);
+@@ -1900,3 +1900,3 @@ test("compiled row releases pin both binaries while Watershed consumes Linux", a
+ 
+-test("the check of a published deployment reports and stops no publication", async () => {
++test("a cf that cannot go on with a published deployment is not published", async () => {
+   const release = await parsedWorkflow("compiled-row-publish.yml");
+@@ -1904,10 +1904,3 @@ test("the check of a published deployment reports and stops no publication", asy
+   assertEquals(job.needs, "build");
+-  // Watershed rolls a run that is successful as a whole.
+-  assertEquals(job["continue-on-error"], true);
+-  for (const [id, { needs }] of Object.entries(release.jobs)) {
+-    assert(
+-      ![needs].flat().includes("open-previous-deployment"),
+-      `${id} waits for a check that only reports`,
+-    );
+-  }
++  assertEquals(job["continue-on-error"], undefined);
+   const check = job.steps!.find((step) =>
+@@ -1916,3 +1909,4 @@ test("the check of a published deployment reports and stops no publication", asy
+   assertStringIncludes(check.run!, "--next publication/cf");
+-  assertEquals(check.if, undefined);
++  // Only a person who starts the workflow can leave the check out.
++  assertEquals(check.if, "${{ !inputs.without_previous_deployment }}");
+   // The job shows as failed only when its step does.
+```
+
+The same change replaces the paragraphs under [Where it runs](#where-it-runs)
+and the sentence about the check in [deploying.md](deploying.md), and removes
+this section.

@@ -38,6 +38,12 @@ export class Busy extends CfError {
 /** How long the check waits for something that a server does by itself. */
 export const PATIENCE_MS = 30_000;
 
+/**
+ * How long a command or the reply to a request may take. The report of the
+ * check then names the request, which it could not do if it waited forever.
+ */
+const REPLY_MS = 120_000;
+
 /** Repeats `act` as long as the server is busy and there is time. */
 export async function patiently<T>(act: () => Promise<T>): Promise<T> {
   const end = Date.now() + PATIENCE_MS;
@@ -91,16 +97,24 @@ async function* lines(stream: ReadableStream<Uint8Array<ArrayBuffer>>) {
   if (rest) yield rest;
 }
 
+/** The error of an action without a result after `limit` milliseconds. */
+function late(action: string, limit: number, detail = ""): CfError {
+  return new CfError(action, `gave no result in ${limit / 1000} s${detail}`);
+}
+
 /** Runs one command and returns what it printed. */
 export async function output(
   binary: Binary,
   args: string[],
   access: Access,
 ): Promise<string> {
+  const signal = AbortSignal.timeout(REPLY_MS);
   const { code, stdout, stderr } = await new Deno.Command(binary.path, {
     ...isolated(access),
     args,
+    signal,
   }).output();
+  if (signal.aborted) throw late(`cf ${args[0]}`, REPLY_MS);
   const [out, err] = [stdout, stderr].map((b) => new TextDecoder().decode(b));
   if (code === BUSY_CODE) throw new Busy(`cf ${args[0]}`);
   if (code !== 0) {
@@ -189,11 +203,17 @@ export class Session implements AsyncDisposable {
         reply: answer.resolve,
         fail: answer.reject,
       });
+      const action = `${request.op} ${request.address}`;
+      const timer = setTimeout(
+        () => answer.reject(late(action, REPLY_MS)),
+        REPLY_MS,
+      );
       try {
         const reply = await answer.promise;
         if (reply.class !== "unavailable") return reply;
-        throw new Busy(`${request.op} ${request.address}`);
+        throw new Busy(action);
       } finally {
+        clearTimeout(timer);
         this.#waiting.delete(id);
       }
     });
@@ -215,7 +235,7 @@ export class Session implements AsyncDisposable {
 
   /**
    * Follows the view at `address` until `accept` returns `true` for one of
-   * its deliveries. Fails after `limit` milliseconds.
+   * its deliveries. Fails after `limit` milliseconds with the last delivery.
    */
   async until(
     address: string,
@@ -223,24 +243,22 @@ export class Session implements AsyncDisposable {
     limit: number,
   ): Promise<void> {
     const met = Promise.withResolvers<void>();
+    let last: Reply[] | undefined;
     const id = await this.#open({ op: "follow", address, named: true }, {
       reply(reply) {
         if (reply.status !== "first" && reply.status !== "delta") {
           met.reject(new CfError(`follow ${address}`, refusal(reply)));
-        } else if (accept(updates(reply))) met.resolve();
+        } else {
+          last = updates(reply);
+          if (accept(last)) met.resolve();
+        }
       },
       fail: met.reject,
     });
-    const timer = setTimeout(
-      () =>
-        met.reject(
-          new CfError(
-            `follow ${address}`,
-            `gave no result in ${limit / 1000} s`,
-          ),
-        ),
-      limit,
-    );
+    const timer = setTimeout(() => {
+      const shown = last ? JSON.stringify(last) : "nothing";
+      met.reject(late(`follow ${address}`, limit, `, last ${shown}`));
+    }, limit);
     try {
       await met.promise;
     } finally {
@@ -266,19 +284,26 @@ export function updates(reply: Reply): Reply[] {
   );
 }
 
+/** A line of a server's log and the time at which the check read it. */
+export interface Line {
+  /** Milliseconds since the epoch. */
+  readonly at: number;
+  readonly text: string;
+}
+
 /** A running server of one deployment folder. */
 export class Server implements AsyncDisposable {
   readonly #binary: Binary;
   readonly #port: number;
   readonly #child: Deno.ChildProcess;
-  readonly #log: string[];
+  readonly #log: Line[];
   readonly #ended: Promise<void>;
 
   private constructor(
     binary: Binary,
     port: number,
     child: Deno.ChildProcess,
-    log: string[],
+    log: Line[],
     ended: Promise<void>,
   ) {
     this.#binary = binary;
@@ -299,7 +324,7 @@ export class Server implements AsyncDisposable {
   }
 
   /** The lines that the server has written to its log. */
-  get log(): readonly string[] {
+  get log(): readonly Line[] {
     return this.#log;
   }
 
@@ -327,17 +352,18 @@ export class Server implements AsyncDisposable {
       stdout: "null",
       stderr: "piped",
     }).spawn();
-    const log: string[] = [];
+    const log: Line[] = [];
     const listening = Promise.withResolvers<number>();
     const ended = (async () => {
       for await (const line of lines(child.stderr)) {
-        log.push(line);
+        log.push({ at: Date.now(), text: line });
         const port = /^Compiled-row server listening on .*:(\d+)$/.exec(line);
         if (port) listening.resolve(Number(port[1]));
       }
       const { code } = await child.status;
+      const written = log.map(({ text }) => text).join("\n");
       listening.reject(
-        new CfError("cf serve", `exit code ${code}\n${log.join("\n")}`),
+        new CfError("cf serve", `exit code ${code}\n${written}`),
       );
     })();
     return new Server(binary, await listening.promise, child, log, ended);

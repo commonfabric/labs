@@ -15,7 +15,7 @@ import {
   Session,
   updates,
 } from "./cf.ts";
-import type { Owner } from "./spaces.ts";
+import { type Owner, spaceOf } from "./spaces.ts";
 
 /** The people of the check: an owner, a member and an agent. */
 export const PEOPLE = ["ada", "bob", "bot"] as const;
@@ -42,9 +42,17 @@ export function reason(error: unknown): string {
 /** The folder that a check copies: a deployment and the people's folders. */
 export class Folder {
   readonly #path: string;
+  readonly #names: Map<string, string>;
 
-  constructor(path: string) {
+  /** Constructs the folder at `path`. A copy takes the `names` of the first. */
+  constructor(path: string, names: Map<string, string> = new Map()) {
     this.#path = path;
+    this.#names = names;
+  }
+
+  /** What the report calls the spaces, by their identifiers in hex. */
+  get names(): Map<string, string> {
+    return this.#names;
   }
 
   get path(): string {
@@ -206,6 +214,7 @@ export class Run implements AsyncDisposable {
     root?: string,
   ): Promise<App> {
     const space = await this.create(person);
+    this.folder.names.set(spaceOf(space), name);
     const saved = await this.save(person, space, name, entry, root);
     return { ...saved, instance: await this.instantiate(person, saved) };
   }

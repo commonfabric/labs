@@ -2,11 +2,21 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { compare, type Item, normalized, type Outcome } from "./report.ts";
+import {
+  compare,
+  diagnosis,
+  type Item,
+  normalized,
+  type Outcome,
+  table,
+} from "./report.ts";
 
 /** Makes the outcome of a server with one item. */
 function outcome(item?: Item, ...log: string[]): Outcome {
-  return { items: new Map(item ? [["cake", item]] : []), log };
+  return {
+    items: new Map(item ? [["cake", item]] : []),
+    log: log.map((text) => ({ at: 0, text })),
+  };
 }
 
 const nothing = { failures: [], notices: [], repairs: [] };
@@ -45,13 +55,11 @@ describe("report", () => {
       });
     });
 
-    it("compares both values where none is expected", () => {
-      const result = compare(outcome({ value: "a" }), outcome({ value: "b" }));
-      expect(result.failures).toEqual(["cake: expected a, got b"]);
-    });
-
     it("fails for an item that the checked server did not come to", () => {
-      const result = compare(outcome({ value: "a" }), outcome());
+      const result = compare(
+        outcome({ value: "a", expected: "a" }),
+        outcome(),
+      );
       expect(result.failures).toHaveLength(1);
     });
 
@@ -68,6 +76,39 @@ describe("report", () => {
         "The server logs what the previous one does not: " +
         "Lost the cake in space#0123456789ab",
       ]);
+    });
+  });
+
+  describe("table()", () => {
+    it("shows what each server did in cells that stay whole", () => {
+      const good = outcome({ value: "2", expected: "2" });
+      const bad = outcome({ value: "a|b\n<c>", expected: "2" });
+      expect(table(good, bad, new Map()).at(-1)).toBe(
+        "| cake | as expected | a\\|b &lt;c> |",
+      );
+      expect(table(good, outcome(), good.items).slice(2)).toEqual([
+        "| cake | as expected | not tried |",
+        "| cake | as expected | |",
+      ]);
+    });
+  });
+
+  describe("diagnosis()", () => {
+    it("has the queue of a failed item and the last lines of a log", () => {
+      const failed = { value: "0", expected: "2", state: ["rule_queue: 7"] };
+      const log = Array.from({ length: 201 }, (_, i) => ({
+        at: Date.UTC(2026, 0, 1, 3, 4, 5, i),
+        text: `line ${i}`,
+      }));
+      const text = diagnosis(
+        new Map([["New", outcome(failed).items]]),
+        new Map([["New", log]]),
+      ).join("\n");
+      expect(text).toContain('New: the queue when "cake" failed');
+      expect(text).toContain("rule_queue: 7");
+      expect(text).toContain("03:04:05.200 line 200");
+      expect(text).toContain("03:04:05.001 line 1\n");
+      expect(text).not.toContain("line 0\n");
     });
   });
 
