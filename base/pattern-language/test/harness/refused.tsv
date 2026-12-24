@@ -24,10 +24,6 @@ BarBarEqualsToken	handler	fixture.tsx	3	PLAN-61	unsupported comparison
 BarBarEqualsToken	view	fixture.tsx	3	PLAN-61	unsupported comparison
 TypeOfExpression VoidExpression	handler	fixture.tsx	1	Type error	invalid unary operator
 TypeOfExpression VoidExpression	view	fixture.tsx	1	Type error	invalid unary operator
-IfStatement EmptyStatement	handler	fixture.tsx	1	PLAN-61	unsupported statement, use const, if, a call or a state assignment
-IfStatement EmptyStatement	view	fixture.tsx	1	PLAN-61	unsupported statement, use const, if, a call or a state assignment
-DoStatement WhileStatement ForStatement ContinueStatement BreakStatement ForOfStatement	handler	fixture.tsx	3	PLAN-61	unsupported statement, use const, if, a call or a state assignment
-DoStatement WhileStatement ForStatement ContinueStatement BreakStatement ForOfStatement	view	fixture.tsx	3	PLAN-61	unsupported statement, use const, if, a call or a state assignment
 SwitchStatement CaseBlock CaseClause DefaultClause	handler	fixture.tsx	6	Unresolved type	write a scalar, record or array type
 SwitchStatement CaseBlock CaseClause DefaultClause	view	fixture.tsx	6	Unresolved type	write a scalar, record or array type
 ArrayType TupleType OptionalType RestType NamedTupleMember TypeOperator	handler	fixture.tsx	1	Unresolved type	write a scalar, record or array type
@@ -69,8 +65,6 @@ ObjectConstructor.assign	handler	fixture.tsx	1	PLAN-35	cannot capture `Object` h
 ObjectConstructor.assign	view	main.tsx	7	Type error	A view or derived value cannot call a function that writes state. Move the call to a handler.
 ObjectConstructor.entries	handler	fixture.tsx	1	PLAN-35	cannot capture `Object` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
 ObjectConstructor.entries	view	fixture.tsx	1	PLAN-35	cannot capture `Object` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-ObjectConstructor.keys	handler	fixture.tsx	1	PLAN-35	cannot capture `Object` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
-ObjectConstructor.keys	view	fixture.tsx	1	PLAN-35	cannot capture `Object` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
 ObjectConstructor.values	handler	fixture.tsx	1	PLAN-35	cannot capture `Object` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
 ObjectConstructor.values	view	fixture.tsx	1	PLAN-35	cannot capture `Object` here because it is not a scalar literal. You can compute it inside the callback, read it from state in a `map` or `filter`, or bind a constant scalar. A comparator reads only its two arguments.
 Map.delete	handler	fixture.tsx	1	PLAN-61	Cannot read `size` on `Map<string, number>`.

@@ -338,8 +338,6 @@ export async function childSlots() {
           ...bin ? [] : [
             "run",
             "--locked",
-            "-p",
-            "commonfabric-core-abi",
             "--example",
             "browser_vectors",
             "--",

@@ -1,5 +1,6 @@
 //! Typed value slots are local to a block. Branches receive explicit
 //! arguments and calls receive captured values before authored arguments.
+use super::iteration::Repeat;
 use super::removal::{RowPlace, RowUses};
 use super::*;
 pub(super) use crate::places::{Allocations, Projection};
@@ -90,12 +91,18 @@ pub(super) struct Frame {
     pub path: Vec<u32>,
     pub calls: Vec<(String, Rc<crate::explanation::SourceRange>)>,
     pub branch: Trace,
+    /// What the earlier passes of the loops around this block added to `branch`.
+    pub(super) earlier: Trace,
     pub pure: bool,
+    /// The frame belongs to a function that runs each of its statements in
+    /// turn. A view computes an output from the instructions that it needs.
+    pub(super) in_turn: bool,
     pub returns: Option<TypeId>,
     pub(super) return_trace: Trace,
     pub(super) return_allocations: Allocations,
     pub inline_callback: bool,
     pub in_loop: bool,
+    pub(super) exits: Exits,
     // Helpers and branches advance the caller's write order. A helper's
     // declaration can appear on either side of the call that writes.
     write_count: usize,
@@ -110,6 +117,17 @@ pub(super) struct Frame {
     heap: Sites<Rc<Influence>>,
     pub(super) rows: RowUses,
     pub ready: Set<InputId>,
+}
+
+pub(super) const UNREACHABLE: &str =
+    "unreachable statement after `return`, `throw`, `break` or `continue`";
+
+/// The blocks that `break` and `continue` leave, each named by the length of
+/// its path. A block without the target refuses the statement.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Exits {
+    pub on_break: Option<usize>,
+    pub on_continue: Option<usize>,
 }
 
 pub(super) fn allocates_collection(op: &Operation) -> bool {
@@ -138,11 +156,13 @@ impl Frame {
             id,
             block,
             pure,
+            in_turn: !pure,
             returns: None,
             return_trace: Trace::new(),
             return_allocations: Allocations::empty(),
             inline_callback: false,
             in_loop: false,
+            exits: Exits::default(),
             write_count: 0,
             last_unknown_write: 0,
             initializer_writes: Map::new(),
@@ -161,6 +181,7 @@ impl Frame {
             path: vec![],
             calls: vec![],
             branch: Trace::new(),
+            earlier: Trace::new(),
         }
     }
 
@@ -432,11 +453,12 @@ impl Frame {
                 * (inner.return_trace.len() + inner.return_allocations.ids.len()),
         )?;
         budget.charge(&self.file, inner.rows.work())?;
-        let leaves = matches!(
-            inner.block.exit,
-            Exit::Return { .. } | Exit::Fault { .. } | Exit::InvalidValue
+        self.rows.merge(
+            &inner.rows,
+            self.types.len(),
+            inner.path.len(),
+            inner.left(),
         );
-        self.rows.merge(&inner.rows, self.types.len(), leaves);
         self.write_count = self.write_count.max(inner.write_count);
         self.last_unknown_write = self.last_unknown_write.max(inner.last_unknown_write);
         self.return_trace.extend(inner.return_trace.iter().cloned());
@@ -461,6 +483,35 @@ impl Frame {
             }
         }
         Ok(changed)
+    }
+
+    /// Leaves the enclosing block whose path has `target` entries.
+    pub(super) fn leave(&self, target: usize) -> Exit {
+        Exit::Branch {
+            target: Branch {
+                kind: BranchKind::Leave,
+                depth: ((self.path.len() - target) / 2) as u32,
+                arguments: vec![],
+            },
+        }
+    }
+
+    /// The length of the path of the outermost block that the exit leaves.
+    /// The function itself has the length zero.
+    fn left(&self) -> usize {
+        match &self.block.exit {
+            Exit::Return { .. } | Exit::Fault { .. } | Exit::InvalidValue => 0,
+            Exit::Branch { target } if target.kind == BranchKind::Leave => {
+                self.path.len() - 2 * target.depth as usize
+            }
+            _ => self.path.len(),
+        }
+    }
+
+    /// Reports whether a nested block has already ended in `return`, `throw`,
+    /// `break` or `continue`. The code after such a statement never runs.
+    pub(super) fn ended(&self) -> bool {
+        !self.path.is_empty() && !matches!(self.block.exit, Exit::Yield { .. })
     }
 
     /// Effect-only instructions do not consume SSA IDs.
@@ -1156,6 +1207,7 @@ impl<'a> Lower<'a, '_> {
             name: format!("write to {name}"),
             value,
             branch: f.branch.clone(),
+            earlier: f.earlier.clone(),
             ceiling,
             dynamic: policies.authorized_writers.is_some(),
         }
@@ -1169,23 +1221,27 @@ impl<'a> Lower<'a, '_> {
         value: Trace,
         policies: &RelationPolicies,
         def: Option<&FieldDef>,
-    ) -> &mut Sink {
-        let site = f.site();
-        self.plan.labels.insert(
-            LabelTarget::SinkValue { site: site.clone() },
-            self.read_label(&value),
-        );
-        self.plan.labels.insert(
-            LabelTarget::SinkBranch { site: site.clone() },
-            self.read_label(&f.branch),
-        );
-        self.plan.labels.insert(
-            LabelTarget::SinkDestination { site: site.clone() },
-            LabelExpr::Dynamic,
-        );
-        self.sinks
-            .push(self.write_flow(f, span, name, value, policies, def));
-        self.sinks.last_mut().unwrap()
+    ) -> Result<&mut Sink> {
+        let sink = self.write_flow(f, span, name, value, policies, def);
+        let control = flow::control(&sink.branch, &sink.earlier, &f.file, self.graph.budget)?;
+        let site = &sink.site;
+        let labels = [
+            (
+                LabelTarget::SinkValue { site: site.clone() },
+                self.read_label(&sink.value),
+            ),
+            (
+                LabelTarget::SinkBranch { site: site.clone() },
+                self.read_label(&control),
+            ),
+            (
+                LabelTarget::SinkDestination { site: site.clone() },
+                LabelExpr::Dynamic,
+            ),
+        ];
+        self.plan.labels.extend(labels);
+        self.sinks.push(sink);
+        Ok(self.sinks.last_mut().unwrap())
     }
 
     fn write_value(
@@ -1231,7 +1287,7 @@ impl<'a> Lower<'a, '_> {
         let ty = self.read_type(&def.ty);
         let value = self.cast_value(f, value, ty, span)?;
         self.graph.budget.charge(&f.file, 8 * f.calls.len())?;
-        let sink = self.sink(f, span, name, value.trace, &policies, Some(&def));
+        let sink = self.sink(f, span, name, value.trace, &policies, Some(&def))?;
         sink.direct = Some(flow::Assignment {
             span,
             field: name.into(),
@@ -1948,7 +2004,7 @@ impl<'a> Lower<'a, '_> {
     pub(super) fn branch_frame(&mut self, f: &Frame, index: u32) -> Result<Frame> {
         self.graph.budget.charge(
             &f.file,
-            64 * (f.env.len() + 1) + flow::TRACE_ENTRY_WORK * f.branch.len()
+            64 * (f.env.len() + 1) + flow::TRACE_ENTRY_WORK * (f.branch.len() + f.earlier.len())
                 // Each forwarded value copies two type IDs and one arm argument.
                 + f.types.len() * (2 * size_of::<TypeId>() + size_of::<ValueId>()),
         )?;
@@ -1972,12 +2028,15 @@ impl<'a> Lower<'a, '_> {
             path: f.path.clone(),
             calls: f.calls.clone(),
             branch: f.branch.clone(),
+            earlier: f.earlier.clone(),
             pure: f.pure,
+            in_turn: f.in_turn,
             returns: f.returns,
             return_trace: Trace::new(),
             return_allocations: Allocations::empty(),
             inline_callback: f.inline_callback,
             in_loop: f.in_loop,
+            exits: f.exits,
             write_count: f.write_count,
             last_unknown_write: f.last_unknown_write,
             initializer_writes: Map::new(),
@@ -2648,7 +2707,9 @@ impl<'a> Lower<'a, '_> {
         }
         let loc = flow::location(&self.graph.error(&f.file, span, "PLAN-35", "call"));
         let mut inner = self.frame(&key.0, f.pure);
+        inner.in_turn = true;
         inner.branch = f.branch.clone();
+        inner.earlier = f.earlier.clone();
         inner.calls = f.calls.clone();
         self.graph
             .budget
@@ -2785,7 +2846,7 @@ impl<'a> Lower<'a, '_> {
             &f.file,
             64 * (arguments.len() + inner.env.len() + 1)
                 + inner.binding_work()
-                + flow::TRACE_ENTRY_WORK * inner.branch.len(),
+                + flow::TRACE_ENTRY_WORK * (inner.branch.len() + inner.earlier.len()),
         )?;
         if let Ty::Function(_, ret, _) = signature
             && !matches!(ret.as_ref(), Ty::Void | Ty::Undefined)
@@ -2815,7 +2876,17 @@ impl<'a> Lower<'a, '_> {
         {
             view::prune(&mut arguments, &ids);
         }
-        f.branch.extend(inner.branch.clone());
+        // The result exists only where the jumps in the helper let it return.
+        let decided = inner.branch.difference(&f.branch).cloned().collect();
+        if inner.pure
+            && let Some(value) = &mut result
+        {
+            value.trace = flow::control(&value.trace, &decided, &f.file, self.graph.budget)?;
+        }
+        // Statements that run after the call depend on its return as well.
+        if f.in_turn || result.is_none() {
+            f.branch.extend(decided);
+        }
         let ty = result
             .as_ref()
             .map(|v| v.ty)
@@ -2847,8 +2918,8 @@ impl<'a> Lower<'a, '_> {
     pub(super) fn body(&mut self, f: &mut Frame, body: Body<'a>) -> Result<Option<Value>> {
         for (index, st) in body.body.statements.iter().enumerate() {
             if let Statement::ReturnStatement(r) = st {
-                if index + 1 != body.body.statements.len() {
-                    return Err(f.fail("unreachable statement"));
+                if let Some(next) = body.body.statements.get(index + 1) {
+                    return Err(self.plan_error(&f.file, next.span(), UNREACHABLE));
                 }
                 if let Some(e) = &r.argument {
                     let mut v = if let Some(ty) = f.returns {
@@ -2904,6 +2975,56 @@ impl<'a> Lower<'a, '_> {
             Statement::FunctionDeclaration(_) => Ok(()),
             Statement::SwitchStatement(sw) => self.dispatch(f, sw, None).map(|_| ()),
             Statement::ForOfStatement(st) => self.for_of(f, st),
+            Statement::ForStatement(_)
+            | Statement::WhileStatement(_)
+            | Statement::DoWhileStatement(_)
+                if !f.in_turn =>
+            {
+                Err(self.graph.error(
+                    &f.file,
+                    st.span(),
+                    "LANG-116",
+                    "The body of a pattern cannot have this loop. Move the loop to a function at \
+                     module scope that returns the result.",
+                ))
+            }
+            Statement::ForStatement(st) => self.for_loop(f, st),
+            Statement::WhileStatement(st) => self.repeat(
+                f,
+                Repeat {
+                    test: Some(&st.test),
+                    body: &st.body,
+                    update: None,
+                    body_first: false,
+                },
+            ),
+            Statement::DoWhileStatement(st) => self.repeat(
+                f,
+                Repeat {
+                    test: Some(&st.test),
+                    body: &st.body,
+                    update: None,
+                    body_first: true,
+                },
+            ),
+            Statement::BreakStatement(_) => {
+                let target = f.exits.on_break.ok_or_else(|| {
+                    f.fail(
+                        "`break` leaves a loop of the same function, \
+                         or a `switch` whose cases do not return a value",
+                    )
+                })?;
+                f.block.exit = f.leave(target);
+                Ok(())
+            }
+            Statement::ContinueStatement(_) => {
+                let target = f
+                    .exits
+                    .on_continue
+                    .ok_or_else(|| f.fail("`continue` belongs to a loop of the same function"))?;
+                f.block.exit = f.leave(target);
+                Ok(())
+            }
             Statement::ReturnStatement(_) if f.inline_callback => {
                 Err(f.fail("use a conditional expression or a final callback return"))
             }
@@ -2912,175 +3033,19 @@ impl<'a> Lower<'a, '_> {
                 f.return_allocations.merge(&v.allocations);
                 if f.pure {
                     f.return_trace
-                        .extend(f.branch.iter().chain(&v.trace).cloned());
+                        .extend(f.branch.iter().chain(&f.earlier).chain(&v.trace).cloned());
                 }
                 f.branch.extend(v.trace);
                 f.block.exit = Exit::Return { value: Some(v.id) };
                 Ok(())
             }
-            Statement::VariableDeclaration(v) if v.kind != VariableDeclarationKind::Var => {
-                for decl in &v.declarations {
-                    let e = decl
-                        .init
-                        .as_ref()
-                        .ok_or_else(|| f.fail("initialize the binding"))?
-                        .get_inner_expression();
-                    // A regular expression is a constant of the calls that use it.
-                    if matches!(e, Expression::ArrowFunctionExpression(_))
-                        || v.kind == VariableDeclarationKind::Const
-                            && matches!(self.graph.checked(&f.file, e.span()), Ok(Ty::Regex(_)))
-                        || f.pure
-                            && v.kind == VariableDeclarationKind::Const
-                            && matches!(self.graph.checked(&f.file, e.span()), Ok(Ty::View))
-                    {
-                        continue;
-                    }
-                    if f.pure
-                        && v.kind == VariableDeclarationKind::Const
-                        && let Expression::CallExpression(c) = e
-                        && let Ty::Pattern(_, output) = self.graph.operation(&f.file, c)?
-                        && (self.sites.contains_key(&(f.file.clone(), c.span.start))
-                            || output.fields().is_some_and(|fields| {
-                                fields.contains_key("[UI]")
-                                    || fields.contains_key(UiTarget::WEB)
-                                    || fields.contains_key("[TITLE]")
-                            }) && self
-                                .applications
-                                .contains_key(&(f.file.clone(), c.span.start)))
-                    {
-                        continue;
-                    }
-                    if let Expression::CallExpression(c) = e.get_inner_expression()
-                        && let Ty::Author(n) = self.graph.operation(&f.file, c)?
-                        && matches!(
-                            n.as_str(),
-                            "llmDialog"
-                                | "generateText"
-                                | "generateObject"
-                                | "fetchText"
-                                | "fetchJson"
-                                | "fetch"
-                        )
-                    {
-                        if n == "llmDialog" {
-                            let dialog = self.dialog(f, c)?;
-                            f.bind(&decl.id, dialog)?;
-                        } else {
-                            let value = self.expr(f, e)?;
-                            self.bind_value(f, &decl.id, value)?;
-                        }
-                        continue;
-                    }
-                    if f.pure && f.path.is_empty() && f.has_writes() {
-                        f.initializer_writes.insert(e.span().start, f.write_count);
-                    }
-                    let binding = if v.kind == VariableDeclarationKind::Let {
-                        let k = decl
-                            .id
-                            .get_binding_identifier()
-                            .and_then(|i| i.symbol_id.get())
-                            .ok_or_else(|| f.fail("expected a mutable name"))?;
-                        let ty =
-                            self.scalar(&self.graph.facts.bindings[&(f.file.clone(), k)].clone())?;
-                        let value = self.expected(f, e, ty)?;
-                        let locals = &mut self.plan.functions[f.id.0 as usize].locals;
-                        let local = LocalId(locals.len() as u32);
-                        locals.push(ty);
-                        f.effect(Operation::LocalSet {
-                            local,
-                            value: value.id,
-                        });
-                        f.rows.assign(local);
-                        Binding::Mutable(local, value.into(), f.fresh_site())
-                    } else if let Some(id) = self.verb(f, e)? {
-                        Binding::Verb(id)
-                    } else if matches!(self.binding(f, e), Some(Binding::State)) {
-                        Binding::State
-                    } else if let Some(Binding::Field(name)) = self.binding(f, e)
-                        && self.state.get(&name).is_some_and(|s| {
-                            s.explicit_ref
-                                || ((f.pure || !self.entry)
-                                    && decl.id.get_binding_identifier().is_some()
-                                    && self.instance_input(s))
-                        })
-                    {
-                        Binding::Field(name)
-                    } else if decl.type_annotation.is_some()
-                        && let Some(id) = decl
-                            .id
-                            .get_binding_identifier()
-                            .and_then(|i| i.symbol_id.get())
-                        && let Some(declared) = self.graph.facts.bindings.get(&(f.file.clone(), id))
-                        && match declared {
-                            Ty::Record(fields) => {
-                                matches!(e.get_inner_expression(), Expression::ObjectExpression(_))
-                                    && fields.values().all(|field| field.attributes.is_empty())
-                            }
-                            // The checker keeps the declared type here.
-                            _ => {
-                                declared.admits_null()
-                                    && !matches!(
-                                        declared.present(),
-                                        Ty::Row(..) | Ty::Ref(_) | Ty::View
-                                    )
-                            }
-                        }
-                    {
-                        // The annotation supplies the enum and union tags that
-                        // a literal alone cannot encode in the record slots.
-                        let declared = declared.clone();
-                        let file = f.file.clone();
-                        self.copies_rows(f, e, &file, &decl.id);
-                        let ty = self.scalar(&declared)?;
-                        Binding::Local(self.expected(f, e, ty)?.into())
-                    } else {
-                        let file = f.file.clone();
-                        self.copies_rows(f, e, &file, &decl.id);
-                        let mut value = self.expr(f, e)?;
-                        if decl.type_annotation.is_some()
-                            && self.variants.contains_key(&value.ty)
-                            && let Some(id) = decl.id.get_binding_identifier()
-                            && let Some(id) = id.symbol_id.get()
-                            && let Some(declared) = self
-                                .graph
-                                .facts
-                                .bindings
-                                .get(&(f.file.clone(), id))
-                                .cloned()
-                        {
-                            let ty = self.scalar(&declared)?;
-                            let checked = self.graph.checked(&f.file, e.span())?.clone();
-                            if let Some(narrowed) = self.narrowed_union(f, &value, ty, &checked)? {
-                                value = narrowed;
-                            }
-                        }
-                        Binding::Local(value.into())
-                    };
-                    if let Binding::Local(value) = binding {
-                        if matches!(decl.id, BindingPattern::ObjectPattern(_))
-                            && self.is_row(&value)
-                        {
-                            self.use_row(f, e, decl.span)?;
-                        }
-                        self.bind_value(f, &decl.id, Rc::unwrap_or_clone(value))?;
-                        continue;
-                    }
-                    f.bind(&decl.id, binding)?;
-                    if matches!(decl.id, BindingPattern::ObjectPattern(_)) {
-                        self.snapshot(f, decl.span)?
-                    }
-                }
-                Ok(())
-            }
+            Statement::VariableDeclaration(v) => self.variables(f, v),
             Statement::ExpressionStatement(st) => self.action(f, &st.expression),
+            Statement::EmptyStatement(_) => Ok(()),
             Statement::BlockStatement(b) => {
                 for st in &b.body {
-                    if matches!(
-                        f.block.exit,
-                        Exit::Return { .. } | Exit::Fault { .. } | Exit::InvalidValue
-                    ) && !f.path.is_empty()
-                    {
-                        return Err(f.fail("unreachable statement after return"));
+                    if f.ended() {
+                        return Err(self.plan_error(&f.file, st.span(), UNREACHABLE));
                     }
                     self.statement(f, st)?
                 }
@@ -3155,15 +3120,162 @@ impl<'a> Lower<'a, '_> {
                 &f.file,
                 st.span(),
                 "PLAN-61",
-                match st {
-                    Statement::SwitchStatement(_) => "switch statements require branch lowering",
-                    Statement::VariableDeclaration(_) => {
-                        "mutable bindings require local variable lowering"
-                    }
-                    _ => "unsupported statement, use const, if, a call or a state assignment",
-                },
+                "unsupported statement, use const, if, a call or a state assignment",
             )),
         }
+    }
+
+    pub(super) fn variables(
+        &mut self,
+        f: &mut Frame,
+        v: &'a VariableDeclaration<'a>,
+    ) -> Result<()> {
+        for decl in &v.declarations {
+            let e = decl
+                .init
+                .as_ref()
+                .ok_or_else(|| f.fail("initialize the binding"))?
+                .get_inner_expression();
+            // A regular expression is a constant of the calls that use it.
+            if matches!(e, Expression::ArrowFunctionExpression(_))
+                || v.kind == VariableDeclarationKind::Const
+                    && matches!(self.graph.checked(&f.file, e.span()), Ok(Ty::Regex(_)))
+                || f.pure
+                    && v.kind == VariableDeclarationKind::Const
+                    && matches!(self.graph.checked(&f.file, e.span()), Ok(Ty::View))
+            {
+                continue;
+            }
+            if f.pure
+                && v.kind == VariableDeclarationKind::Const
+                && let Expression::CallExpression(c) = e
+                && let Ty::Pattern(_, output) = self.graph.operation(&f.file, c)?
+                && (self.sites.contains_key(&(f.file.clone(), c.span.start))
+                    || output.fields().is_some_and(|fields| {
+                        fields.contains_key("[UI]")
+                            || fields.contains_key(UiTarget::WEB)
+                            || fields.contains_key("[TITLE]")
+                    }) && self
+                        .applications
+                        .contains_key(&(f.file.clone(), c.span.start)))
+            {
+                continue;
+            }
+            if let Expression::CallExpression(c) = e.get_inner_expression()
+                && let Ty::Author(n) = self.graph.operation(&f.file, c)?
+                && matches!(
+                    n.as_str(),
+                    "llmDialog"
+                        | "generateText"
+                        | "generateObject"
+                        | "fetchText"
+                        | "fetchJson"
+                        | "fetch"
+                )
+            {
+                if n == "llmDialog" {
+                    let dialog = self.dialog(f, c)?;
+                    f.bind(&decl.id, dialog)?;
+                } else {
+                    let value = self.expr(f, e)?;
+                    self.bind_value(f, &decl.id, value)?;
+                }
+                continue;
+            }
+            if f.pure && f.path.is_empty() && f.has_writes() {
+                f.initializer_writes.insert(e.span().start, f.write_count);
+            }
+            let binding = if v.kind == VariableDeclarationKind::Let {
+                let k = decl
+                    .id
+                    .get_binding_identifier()
+                    .and_then(|i| i.symbol_id.get())
+                    .ok_or_else(|| f.fail("expected a mutable name"))?;
+                let ty = self.scalar(&self.graph.facts.bindings[&(f.file.clone(), k)].clone())?;
+                let value = self.expected(f, e, ty)?;
+                let locals = &mut self.plan.functions[f.id.0 as usize].locals;
+                let local = LocalId(locals.len() as u32);
+                locals.push(ty);
+                f.effect(Operation::LocalSet {
+                    local,
+                    value: value.id,
+                });
+                f.rows.assign(local);
+                Binding::Mutable(local, value.into(), f.fresh_site())
+            } else if let Some(id) = self.verb(f, e)? {
+                Binding::Verb(id)
+            } else if matches!(self.binding(f, e), Some(Binding::State)) {
+                Binding::State
+            } else if let Some(Binding::Field(name)) = self.binding(f, e)
+                && self.state.get(&name).is_some_and(|s| {
+                    s.explicit_ref
+                        || ((f.pure || !self.entry)
+                            && decl.id.get_binding_identifier().is_some()
+                            && self.instance_input(s))
+                })
+            {
+                Binding::Field(name)
+            } else if decl.type_annotation.is_some()
+                && let Some(id) = decl
+                    .id
+                    .get_binding_identifier()
+                    .and_then(|i| i.symbol_id.get())
+                && let Some(declared) = self.graph.facts.bindings.get(&(f.file.clone(), id))
+                && match declared {
+                    Ty::Record(fields) => {
+                        matches!(e.get_inner_expression(), Expression::ObjectExpression(_))
+                            && fields.values().all(|field| field.attributes.is_empty())
+                    }
+                    // The checker keeps the declared type here.
+                    _ => {
+                        declared.admits_null()
+                            && !matches!(declared.present(), Ty::Row(..) | Ty::Ref(_) | Ty::View)
+                    }
+                }
+            {
+                // The annotation supplies the enum and union tags that
+                // a literal alone cannot encode in the record slots.
+                let declared = declared.clone();
+                let file = f.file.clone();
+                self.copies_rows(f, e, &file, &decl.id);
+                let ty = self.scalar(&declared)?;
+                Binding::Local(self.expected(f, e, ty)?.into())
+            } else {
+                let file = f.file.clone();
+                self.copies_rows(f, e, &file, &decl.id);
+                let mut value = self.expr(f, e)?;
+                if decl.type_annotation.is_some()
+                    && self.variants.contains_key(&value.ty)
+                    && let Some(id) = decl.id.get_binding_identifier()
+                    && let Some(id) = id.symbol_id.get()
+                    && let Some(declared) = self
+                        .graph
+                        .facts
+                        .bindings
+                        .get(&(f.file.clone(), id))
+                        .cloned()
+                {
+                    let ty = self.scalar(&declared)?;
+                    let checked = self.graph.checked(&f.file, e.span())?.clone();
+                    if let Some(narrowed) = self.narrowed_union(f, &value, ty, &checked)? {
+                        value = narrowed;
+                    }
+                }
+                Binding::Local(value.into())
+            };
+            if let Binding::Local(value) = binding {
+                if matches!(decl.id, BindingPattern::ObjectPattern(_)) && self.is_row(&value) {
+                    self.use_row(f, e, decl.span)?;
+                }
+                self.bind_value(f, &decl.id, Rc::unwrap_or_clone(value))?;
+                continue;
+            }
+            f.bind(&decl.id, binding)?;
+            if matches!(decl.id, BindingPattern::ObjectPattern(_)) {
+                self.snapshot(f, decl.span)?
+            }
+        }
+        Ok(())
     }
 
     /// Resolves the owner once so assignments and writable setters check
@@ -3220,7 +3332,7 @@ impl<'a> Lower<'a, '_> {
             value.trace,
             &self.plan.relations[&relation].policies.clone(),
             Some(&def),
-        )
+        )?
         .destination = row.trace;
         f.effect(Operation::RowSet {
             row: row.id,
@@ -3275,7 +3387,7 @@ impl<'a> Lower<'a, '_> {
         Ok(())
     }
 
-    fn action(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<()> {
+    pub(super) fn action(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<()> {
         match e.get_inner_expression() {
             Expression::AssignmentExpression(a) => {
                 if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left {
@@ -3364,7 +3476,7 @@ impl<'a> Lower<'a, '_> {
                         event.trace,
                         &RelationPolicies::default(),
                         None,
-                    );
+                    )?;
                     sink.dynamic = true;
                     sink.destination = target.trace;
                     f.effect(Operation::SendVerb {
@@ -3381,7 +3493,7 @@ impl<'a> Lower<'a, '_> {
                     self.member_verb(f, receiver, m.property.name.as_str())?;
                 let args = self.event_values(f, interface, verb, ty, c)?;
                 let event = self.event_record(f, ty, args);
-                self.send_member(f, c.span, receiver, interface, verb, event);
+                self.send_member(f, c.span, receiver, interface, verb, event)?;
                 Ok(())
             }
             Expression::CallExpression(c) if matches!(self.graph.operation(&f.file,c)?,Ty::Author(n) if n=="fetch") => {
@@ -3459,7 +3571,7 @@ impl<'a> Lower<'a, '_> {
                             {
                                 return Err(f.fail("ambiguous writable export"));
                             }
-                            self.send_member(f, c.span, member, interface, verb, event);
+                            self.send_member(f, c.span, member, interface, verb, event)?;
                             return Ok(());
                         }
                         return self.write_column(
@@ -3510,7 +3622,7 @@ impl<'a> Lower<'a, '_> {
                             .policies
                             .clone(),
                         None,
-                    )
+                    )?
                     .destination = destination;
                     f.effect(op);
                     if !move_after && let Some(row) = c.arguments[0].as_expression() {
@@ -3565,7 +3677,13 @@ impl<'a> Lower<'a, '_> {
                     (id, column.ty.clone(), column.default)
                 })
             }
-            Columns::First(ty) => self.first_rows[&ty].columns.get(name).cloned(),
+            Columns::First(ty) => {
+                let column = self.first_rows[&ty].columns.get(name).cloned();
+                column.map(|(id, column, default)| {
+                    let default = default.map(|default| self.constant(column.ty, default));
+                    (id, column, default)
+                })
+            }
         };
         let (field, ty, default) = column
             .ok_or_else(|| self.plan_error(&f.file, span, format!("unknown row field `{name}`")))?;
@@ -3779,7 +3897,7 @@ impl<'a> Lower<'a, '_> {
             .lock
             .site_id(path)
             .map_err(|_| f.fail("missing allocation site"))?;
-        self.sink(f, span, name, trace, &rel.policies.clone(), None)
+        self.sink(f, span, name, trace, &rel.policies.clone(), None)?
             .dynamic |= field_checks;
         let ty = self.ty(TypeDef::Reference {
             kind: RefKind::RowRef { row_type },
