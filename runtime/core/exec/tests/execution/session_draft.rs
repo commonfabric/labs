@@ -457,15 +457,7 @@ fn a_save_that_only_the_server_can_run_carries_the_typed_draft() {
         sent.collect::<Vec<_>>()
     };
     assert_eq!(sent(&mut core, 2.), [Value::Undefined.into()]);
-    let value = Literal::String {
-        value: "Milk".into(),
-    };
-    let typed = Gesture {
-        event_type: "cf-input".into(),
-        payload: [("detail".into(), GesturePayload::Literal(value))].into(),
-        ..click(instance)
-    };
-    core.submit(typed, 3.).unwrap();
+    core.submit(typed(instance, "Milk"), 3.).unwrap();
     assert_eq!(sent(&mut core, 4.), [Value::Text("Milk".into()).into()]);
 }
 
