@@ -839,8 +839,9 @@ impl crate::exec_core::DirectoryLinks for Destinations {
                 return Ok(Ok((target, super::application::ProviderExpiry(None))));
             }
             let path = vec![self.space];
-            let Some(key) = super::remote::ImageKey::new(&peer, target, reader, interface, path)
-            else {
+            let above = trail.outer();
+            let key = super::remote::ImageKey::new(&peer, target, reader, interface, path, above);
+            let Some(key) = key else {
                 return refused;
             };
             let super::remote::RemoteLookup::Ready(image) =
@@ -848,11 +849,10 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             else {
                 return Ok(Err(reads.absence(&directory, &target)));
             };
-            // XSPACE-59. The provider followed these edges without knowing the
-            // levels that lead to it from here.
+            // The provider ended at the levels that were left for it (XSPACE-59).
+            // Its image takes no stack here.
             trail.reach(image.levels);
-            if !trail.holds(image.levels) || image.sources.iter().any(|s| s.space_id == self.space)
-            {
+            if image.sources.iter().any(|s| s.space_id == self.space) {
                 return Ok(Err(UnavailableReason::Error));
             }
             let LinkReads {

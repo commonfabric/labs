@@ -125,6 +125,7 @@ fn key(instance: u8) -> ImageKey {
         authority: AUTHORITY,
         exports: Arc::new(["name".to_owned()].into()),
         path: [HERE].into(),
+        open_levels: 1,
     }
 }
 

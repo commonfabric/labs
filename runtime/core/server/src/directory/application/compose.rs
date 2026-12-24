@@ -862,8 +862,10 @@ impl Live {
         if !peer.verified.covers(&target.space) || target.space == self.core.space_id() {
             return Err(NotFound);
         }
-        let key =
-            ImageKey::new(peer, target, reader, interface, self.remote_path()).ok_or(NotFound)?;
+        // A page that shows the instance itself reads the same image.
+        let path = self.remote_path();
+        let above = path.len();
+        let key = ImageKey::new(peer, target, reader, interface, path, above).ok_or(NotFound)?;
         let mut remote = worker.remote.borrow_mut();
         match remote.read(directory.remote.as_ref(), &key) {
             RemoteLookup::Ready(image)
@@ -948,7 +950,8 @@ impl Live {
             host.world.withheld.instance(handle, address.space);
             return Some(Ok(ProviderExpiry(None)));
         }
-        let key = ImageKey::new(peer, address, reader, interface, self.remote_path())?;
+        let path = self.remote_path();
+        let key = ImageKey::new(peer, address, reader, interface, path, trail.outer())?;
         let lookup = worker
             .remote
             .borrow_mut()
@@ -956,12 +959,9 @@ impl Live {
         let RemoteLookup::Ready(image) = lookup else {
             return None;
         };
-        // XSPACE-59. The provider followed these edges without knowing the
-        // levels that lead to it from here, only the spaces.
+        // The provider ended at the levels that were left for it (XSPACE-59). Its
+        // image takes no stack here.
         trail.reach(image.levels);
-        if !trail.holds(image.levels) {
-            return ended();
-        }
         {
             let held = worker.held.borrow();
             let mut cuts = worker.cuts.borrow_mut();
@@ -1598,8 +1598,8 @@ impl Trail {
         }
     }
 
-    /// Starts at `instance` for a reader on another server, which has at least
-    /// `above` levels open.
+    /// Starts at `instance` for a reader on another server, which has `above`
+    /// levels open.
     pub fn under(above: usize, instance: [u8; 32]) -> Self {
         Self {
             above,
@@ -1620,6 +1620,11 @@ impl Trail {
     /// The levels that are open.
     fn total(&self) -> usize {
         self.above + self.levels.len()
+    }
+
+    /// The levels that are open above the last one.
+    pub fn outer(&self) -> usize {
+        self.total().saturating_sub(1)
     }
 
     /// How many more levels fit.

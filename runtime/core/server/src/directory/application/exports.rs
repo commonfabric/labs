@@ -236,9 +236,14 @@ impl SourceRead<'_> {
         self.live.core.executable_bytes(hash).ok().flatten()
     }
 
-    /// Reads the exports called `names`, or returns `None` alike for an
-    /// instance that is absent or withheld.
-    pub(crate) fn exports(&self, instance: [u8; 32], names: &BTreeSet<String>) -> Option<Exports> {
+    /// Reads the exports called `names` for a reader with `open_levels` levels
+    /// open. Returns `None` alike for an instance that is absent or withheld.
+    pub(crate) fn exports(
+        &self,
+        instance: [u8; 32],
+        names: &BTreeSet<String>,
+        open_levels: usize,
+    ) -> Option<Exports> {
         let read_at = crate::lifecycle::now();
         let isolated = Isolated::new(&self.live.application, self.path);
         let audience = views::members_label(self.live);
@@ -248,7 +253,9 @@ impl SourceRead<'_> {
         }
         let mut missing = BTreeMap::new();
         let (owner, installed) = self.declaring(instance, names, &mut missing)?;
-        let projected = self.project(owner, &installed, &audience, names, &mut missing);
+        // The reader has at least one level open in each space of the path.
+        let above = open_levels.max(self.path.len());
+        let projected = self.project(owner, above, &installed, &audience, names, &mut missing);
         self.live
             .application
             .foreign
@@ -362,6 +369,7 @@ impl SourceRead<'_> {
     fn project(
         &self,
         instance: [u8; 32],
+        above: usize,
         installed: &InstancePlan,
         audience: &Label,
         names: &BTreeSet<String>,
@@ -381,9 +389,7 @@ impl SourceRead<'_> {
             &mut LabelDictionary::new(),
             None,
         )?;
-        // The reader has at least one level open in each space of the path. It
-        // counts the others itself.
-        let trail = Trail::under(self.path.len(), instance);
+        let trail = Trail::under(above, instance);
         let (nested, levels) = trail
             .levels_of(|| live.compose_projection(self.peer, installed, true, current, &trail));
         let mut nested = nested?;

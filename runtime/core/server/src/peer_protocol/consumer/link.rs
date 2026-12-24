@@ -438,6 +438,7 @@ impl Session<'_> {
                 export_names: names,
                 last_cut: None,
                 arguments: None,
+                open_levels: Some(key.open_levels),
             }));
             self.watches.insert(
                 watch_id,
