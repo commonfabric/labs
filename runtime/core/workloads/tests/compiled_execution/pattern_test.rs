@@ -679,6 +679,38 @@ export const chat=test("review required",t=>{
 }
 
 #[test]
+fn a_dialog_tool_can_return_a_value_that_is_missing() {
+    for (input, title) in [("known", "known"), ("other", "other")] {
+        let report = run(
+            r#"import {pattern,handler,llmDialog,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={title:Default<string,"draft">};
+const rename=handler<{input:string},State>(({input},s)=>{s.title=input;return input==="known" ? "Known" : undefined;});
+export default pattern((s:PatternState<State>)=>{
+ const update=rename(s);
+ const d=llmDialog({tools:{rename:update}});
+ return {addMessage:d.addMessage,update,pending:d.pending,title:s.title};
+});"#,
+            &r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const chat=test("missing result",t=>{
+ const a=t.owner("ada");
+ const p=P({});
+ return [
+   mock("model",{ok:'{"text":"go","calls":[{"name":"rename","input":"INPUT"}]}'}),
+   mock("model",{ok:'{"text":"done"}'}),
+   a.sends(p.addMessage,{text:"hi"}),wait(1),a.sees(p.title,"TITLE")
+ ];
+});"#
+                .replace("INPUT", input)
+                .replace("TITLE", title),
+            1,
+            None,
+        );
+        assert_eq!(report.kind, ResultKind::Passed, "{input}: {report}");
+    }
+}
+
+#[test]
 fn demand_budget_counts_misses_and_reopens_in_the_next_interval() {
     let report = run(
         r#"import {pattern,generateText,handler,type PatternState} from "@commonfabric/pattern-language";
