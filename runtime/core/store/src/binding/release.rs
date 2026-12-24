@@ -613,7 +613,7 @@ fn remove(db: &Database, catalog: &Catalog, name: &str, schema: &Schema, id: Id)
 /// What differs between the table that a space holds and the one a plan needs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LayoutChange {
-    /// A field was added, removed or got another type.
+    /// A field was added or removed, or got another type or place in its value.
     Fields,
     /// Only the indexes changed, or the columns that serve them.
     Indexes,
@@ -645,7 +645,9 @@ impl Store {
                     let same = schema.fields.len() == prior.fields.len()
                         && prior.fields.iter().all(|(id, field)| {
                             let next = schema.fields.get(id);
-                            next.is_some_and(|next| next.same_type(field))
+                            next.is_some_and(|next| {
+                                next.same_type(field) && next.path == field.path
+                            })
                         });
                     let change = if same {
                         LayoutChange::Indexes
