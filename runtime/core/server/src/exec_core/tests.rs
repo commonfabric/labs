@@ -1060,6 +1060,23 @@ fn retained_plans_require_the_current_root_and_all_stored_imports() {
     let bytes = encode_executable(&parent).unwrap();
     assert!(SpacePlans::default().plan(&missing, root, &bytes).is_err());
 
+    // A branch brings the plans that the store does not have.
+    let empty = Store::open(dir.path().join("empty")).unwrap();
+    for (import, found) in [(&parent, false), (&child, true)] {
+        let plans = SpacePlans::default();
+        let imports = [LoggedArgument {
+            value: encode_executable(import).unwrap(),
+            label: 0,
+        }];
+        let private = commonfabric_core_exec::space_instance::PrivatePlan {
+            root: &bytes,
+            imports: &imports,
+        };
+        let plan = plans.private(&empty, root, private);
+        assert_eq!(plan.is_ok(), found);
+        assert_eq!(plans.imports(&empty, root).is_ok(), found);
+    }
+
     // The next use notices a change through another connection.
     let path = dir.path().join("with-child");
     assert!(plans.imports(&store, root).is_ok());

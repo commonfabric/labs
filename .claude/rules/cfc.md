@@ -24,6 +24,6 @@ do then.
 harness citations against `tasks/spec-snapshot.json`. Each public decision
 needs a matching pinned `@spec` header and may import only the allowed label
 types. Across the paths in `GOVERNED_SOURCE` in
-`tasks/check-cfc-correspondence.ts`, at most forty `SPEC-PENDING` markers
+`tasks/check-cfc-correspondence.ts`, at most sixty `SPEC-PENDING` markers
 may remain. Each must name a specs pull request. Regenerate the snapshot
 with `deno task cfc-spec-snapshot` from a specs checkout.

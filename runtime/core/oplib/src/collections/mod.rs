@@ -57,6 +57,8 @@ pub use regexp::{
 
 pub const MAX_VALUE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_ELEMENTS: usize = 4096;
+/// The elements that an array moves in memory for one unit of fuel.
+pub const MOVED_ELEMENTS: usize = 64;
 pub const MAX_DEPTH: usize = 32;
 const VALUE_HEADER: usize = 32;
 
