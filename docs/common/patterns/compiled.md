@@ -1293,6 +1293,25 @@ Write the callback so that this does not stop the other rows:
   work that the others leave. An order that needs more sends nothing, and the server's log names the call. Pass
   a long stored text unchanged instead of building a new one around it.
 
+## Name requests and pattern references
+
+A pattern can have several requests, such as `once`, `agent` or `fetchJson`. An
+update recognizes each one by the constants, properties, attributes and mapped
+lists around it, and by the operation and the handler that it calls. It
+recognizes a pattern reference in the same way, by the name that you apply, such
+as `room.editor`. Adding, removing or moving one leaves the others with their
+stored state. After a new name for one of these, the save asks whether it is
+still the same one.
+
+Give each request a constant that holds nothing else, such as
+`const summary = agent(...)`. A constant that takes fields out of a request, such
+as `const { result, pending } = agent(...)`, is named by all of its fields, so
+the save also asks after you add one. Two requests with the same name cannot be
+told apart, and the compiler asks for a constant for each. To show a pattern
+reference twice in one view, give the reference two constants, such as
+`const First = s.editor` and `const Second = s.editor`, and write
+`<First/><Second/>`.
+
 ## Review a saved copy
 
 Decide who can read the draft, the saved copy and the result. For example,
