@@ -461,3 +461,89 @@ fn a_row_by_another_author_leaves_the_other_requests_unchanged() {
         assert_eq!(responses.len(), id as usize);
     }
 }
+
+/// `plan.hex` is what a compiler from before `Operation::Request` made of
+/// `main.tsx`. Its page reads the response through an input.
+#[test]
+fn an_input_for_a_response_has_its_default_and_changes_no_other_read() {
+    let digits = include_str!("../fixtures/response-input/plan.hex");
+    let digits = digits.split_whitespace().collect::<String>();
+    let bytes = (0..digits.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).unwrap())
+        .collect::<Vec<_>>();
+    let plan = decode_executable(&bytes).unwrap();
+    let verified = verify_plan(&plan).unwrap();
+    let lock = include_str!("../fixtures/response-input/root.lock");
+    let lock = commonfabric_core_compiler::PlanLock::parse(lock).unwrap();
+    let page = plan.views[&ViewId(lock.views.active["entry#default.[UI]"])].query;
+    let state = lock.relations.active["entry#default/PerSpace"];
+    let fields = &lock.fields[&state].active;
+    let [path, clicks] = ["path", "clicks"].map(|name| FieldId(fields[name]));
+    let state = RelationId(state);
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let bobs = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("bob".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut read = |bound: bool, label: &TimedLabel| {
+        let key = RowKey {
+            relation: state,
+            id: Id::from_bytes([1; 32]),
+        };
+        let mut world = World::default();
+        world.existence.insert(state, public.clone());
+        for &field in plan.relations[&state].fields.keys() {
+            world.field_labels.insert((state, field), public.clone());
+        }
+        let text = Datum::new(Value::Text("/api/example".into()), label.clone());
+        world.rows.insert(
+            key.clone(),
+            Row {
+                existence: public.clone(),
+                fields: [
+                    (path, text),
+                    (
+                        clicks,
+                        Datum::new(Value::Number(Number::new(2.0)), public.clone()),
+                    ),
+                ]
+                .into(),
+            },
+        );
+        if bound {
+            for (name, field) in [("path", path), ("clicks", clicks)] {
+                let input = lock.exports.active[&format!("input:entry#default.{name}")];
+                world.inputs.insert(InputId(input), (key.clone(), field));
+            }
+        }
+        let (bindings, authority) = Default::default();
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let alice = session(&labels, "alice", 1);
+        Evaluator::new(&verified, &world, &alice, &identity, &bindings, &authority)
+            .query(page, &[], &mut labels, 100_000, &mut Default::default())
+            .map(|output| output.rows[0].record.value.clone())
+    };
+
+    let shown = read(true, &public).unwrap();
+    let Value::Record(shown) = &*shown else {
+        panic!("{shown:?}")
+    };
+    let shown = shown.values().map(|field| (*field.value).clone());
+    assert_eq!(
+        shown.collect::<Vec<_>>(),
+        [
+            Value::Text("/api/example".into()),
+            Value::Number(Number::new(2.0)),
+            Value::Text("waiting".into()),
+            Value::Text("no error".into()),
+        ]
+    );
+    // The value of another input is still required, and its label still counts.
+    assert_eq!(read(false, &public).err(), Some(Refusal::InvalidInput));
+    assert_eq!(read(true, &bobs).err(), Some(Refusal::Refused));
+}
