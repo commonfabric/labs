@@ -34,23 +34,25 @@ describe("RefusalNotice", () => {
     expect(shown).toEqual(["The page changed"]);
   });
 
-  describe(".committed()", () => {
+  describe(".settle()", () => {
     it("removes the message for an event made after it appeared", () => {
-      using time = new FakeTime(1_000);
+      using _time = new FakeTime(1_000);
       const { notice, shown } = page();
       notice.show("The page changed");
-      time.tick(1);
-      notice.committed(Date.now());
+      notice.made("later", 1_001);
+      notice.settle({ clientEventId: "later", kind: "committed" });
       expect(shown).toEqual([]);
     });
 
     it("keeps the message for an event made before it, or by nobody here", () => {
       using _time = new FakeTime(1_000);
       const { notice, shown } = page();
+      notice.made("earlier", 999);
+      notice.made("refused", 1_000);
       notice.show("The page changed");
-      notice.committed(999);
-      notice.committed(1_000);
-      notice.committed(undefined);
+      for (const clientEventId of ["earlier", "refused", "elsewhere"]) {
+        notice.settle({ clientEventId, kind: "committed" });
+      }
       expect(shown).toEqual(["The page changed"]);
     });
 
@@ -58,9 +60,30 @@ describe("RefusalNotice", () => {
       using time = new FakeTime(1_000);
       const { notice, shown } = page();
       notice.show("Choose a room");
+      notice.made("between", 1_010);
       time.tick(20);
       notice.show("The page changed");
-      notice.committed(1_010);
+      notice.settle({ clientEventId: "between", kind: "committed" });
+      expect(shown).toEqual(["The page changed"]);
+    });
+
+    it("waits for the outcome of an event that is sent again", () => {
+      using _time = new FakeTime(1_000);
+      const { notice, shown } = page();
+      notice.show("The page changed");
+      notice.made("later", 1_001);
+      notice.settle({ clientEventId: "later", kind: "busy" });
+      expect(shown).toEqual(["The page changed"]);
+      notice.settle({ clientEventId: "later", kind: "committed" });
+      expect(shown).toEqual([]);
+    });
+
+    it("keeps the message when a later event is refused too", () => {
+      using _time = new FakeTime(1_000);
+      const { notice, shown } = page();
+      notice.show("The page changed");
+      notice.made("later", 1_001);
+      notice.settle({ clientEventId: "later", kind: "refused" });
       expect(shown).toEqual(["The page changed"]);
     });
   });

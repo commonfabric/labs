@@ -209,7 +209,6 @@ export async function mountPattern(
     };
     const notice = new RefusalNotice(root, document.createElement("p"));
     const refused = (reason: Reason) => notice.show(refusalMessage(reason));
-    const madeAt = new Map<string, number>();
     const guests = guestSession(
       server.base,
       sub.space,
@@ -327,22 +326,18 @@ export async function mountPattern(
         });
       },
       hasPendingReplay: (wake) => session.hasPendingReplay(wake),
-      onInvocation: madeAt.set.bind(madeAt),
+      onInvocation: notice.made.bind(notice),
       onOutcome(outcome) {
         if (closed) return;
         view.acknowledge(outcome.clientEventId, outcome.kind);
-        const made = madeAt.get(outcome.clientEventId);
-        if (outcome.kind !== "busy") {
-          issued.delete(outcome.clientEventId);
-          madeAt.delete(outcome.clientEventId);
-        }
+        if (outcome.kind !== "busy") issued.delete(outcome.clientEventId);
+        notice.settle(outcome);
         session.settle(outcome).catch((error) =>
           console.error("Cannot update saved actions", error)
         );
         if (outcome.kind === "refused" || outcome.kind === "rejected") {
           refused(outcome.reason);
         } else if (outcome.kind === "committed") {
-          notice.committed(made);
           callbacks.onCommit?.();
         }
       },
