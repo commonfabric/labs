@@ -26,6 +26,10 @@ use commonfabric_core_compiler::{
 };
 use commonfabric_core_ir::plan::{ExecutablePlan, InputId, PlanHash};
 use commonfabric_core_server::{HostResult, protocol::*};
+use commonfabric_core_store::{
+    binding::Store,
+    members::{Role, Subject},
+};
 use futures_util::SinkExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -363,16 +367,42 @@ impl Harness {
 
     /// Opens viewers in order with only the owner named in the member list.
     pub async fn everyone_writes(plan: CompiledPlan, signers: &[u8]) -> Self {
-        use commonfabric_core_store::{
-            binding::Store,
-            members::{Role, Subject},
-        };
+        Self::everyone(Role::Writer, plan, signers).await
+    }
+
+    /// Opens viewers in order. The first owns the space, and everyone has `role`.
+    pub async fn everyone(role: Role, plan: CompiledPlan, signers: &[u8]) -> Self {
         let dir = Self::seed(&plan, &signers[..1]);
         Store::open(installed::path(dir.path(), SPACE))
             .unwrap()
-            .set_member(Subject::Everyone, Some(Role::Writer))
+            .set_member(Subject::Everyone, Some(role))
             .unwrap();
         Self::start(dir, plan, signers).await
+    }
+
+    /// Stops the server, then serves the same data to these signers in order.
+    pub async fn restart(self, plan: CompiledPlan, signers: &[u8]) -> Self {
+        let dir = self.stop().await;
+        Self::start(dir, plan, signers).await
+    }
+
+    /// Stops the server and returns the owner of each stored row of a relation.
+    /// The name is the one in the plan's lock.
+    pub async fn stored_owners(self, plan: &CompiledPlan, relation: &str) -> Vec<[u8; 32]> {
+        let dir = self.stop().await;
+        let lineage = commonfabric_core_ir::plan::decode_executable(&plan.plan_bytes)
+            .unwrap()
+            .header
+            .lineage;
+        let relation = commonfabric_core_store::schema::RelationKey {
+            lineage,
+            relation: commonfabric_core_ir::plan::RelationId(
+                plan.updated_lock.relations.active[relation],
+            ),
+        };
+        let store = Store::open(installed::path(dir.path(), SPACE)).unwrap();
+        let rows = store.read(|s| s.scan_relation(relation)).unwrap();
+        rows.into_iter().map(|row| row.owner).collect()
     }
 
     pub(super) fn seed(plan: &CompiledPlan, signers: &[u8]) -> tempfile::TempDir {
@@ -391,17 +421,29 @@ impl Harness {
             .collect();
         let mut inputs = bundle::singleton_inputs(&plan.updated_lock);
         let verified = commonfabric_core_ir::plan::decode_executable(&plan.plan_bytes).unwrap();
-        let unbound: Vec<_> = inputs
+        // As in an installed root, an unbound wish has no column, and its
+        // writable slot has one. A server refuses to install a root with a
+        // required wish, so these tests leave out its slot as well.
+        let is_wish = |input| {
+            let input = commonfabric_core_ir::plan::InputId(input);
+            verified
+                .inputs
+                .get(&input)
+                .is_some_and(|def| def.wish.is_some())
+        };
+        let is_optional = |relation, field| {
+            let relation = commonfabric_core_ir::plan::RelationId(relation);
+            let field = commonfabric_core_ir::plan::FieldId(field);
+            verified.relations[&relation].fields[&field].ty.optional
+        };
+        let required: Vec<_> = inputs
             .iter()
-            .filter_map(|&[i, r, f]| {
-                verified
-                    .inputs
-                    .get(&commonfabric_core_ir::plan::InputId(i))
-                    .is_some_and(|def| def.wish.is_some())
-                    .then_some((r, f))
-            })
+            .filter(|&&[input, relation, field]| is_wish(input) && !is_optional(relation, field))
+            .map(|&[_, relation, field]| (relation, field))
             .collect();
-        inputs.retain(|[_, r, f]| !unbound.contains(&(*r, *f)));
+        inputs.retain(|&[input, relation, field]| {
+            !is_wish(input) && !required.contains(&(relation, field))
+        });
         let hash = write(&plan.plan_hash, &plan.plan_bytes);
         let assets = commonfabric_core_server::http::PlanAssets::with_libraries(
             &[path.join(format!("{hash}.plan"))],
