@@ -195,6 +195,9 @@ impl Resolver<'_> {
                             let [ConfirmedRow { row: own, .. }] = rows;
                             row.fields = own.fields;
                             row.field_labels = own.field_labels;
+                            let links = own.reference_labels;
+                            row.reference_labels
+                                .retain(|field, _| links.contains_key(field));
                         }
                         return Ok(Some((key, row, hash, plan)));
                     }
