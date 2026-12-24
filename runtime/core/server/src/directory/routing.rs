@@ -25,6 +25,7 @@ use super::{
     SpaceId,
     catalog::{PendingRule, RuleCut},
     create::{Live, Shared, SpaceSlot, Turn},
+    left::Left,
     views::{self, Demand},
 };
 use crate::{
@@ -2401,6 +2402,10 @@ impl Shared {
             peer.refuse(&request);
             return Ok(());
         };
+        // The session can leave while its read waits for the turn.
+        if admission.left.as_ref().is_some_and(Left::is_set) {
+            return Ok(());
+        }
         let id = turn.id;
         let slot = &mut turn.slot;
         if !peer.verified.covers(&id) {
@@ -2428,6 +2433,7 @@ impl Shared {
             };
             Admission {
                 aside: admission.aside,
+                left: admission.left,
                 ..admitted
             }
         } else {
@@ -4644,14 +4650,23 @@ impl Shared {
                         }
                     }
                 };
-                if !available {
-                    None
-                } else if let Some(mut demand) =
-                    Demand::new(live, peer, m, options, branch, presented)
-                {
-                    let mut dictionaries = frame().dictionaries;
-                    let Some(rows) = demand.release(live, peer, m.sub_id, &mut dictionaries, false)
-                    else {
+                let mut dictionaries = frame().dictionaries;
+                let left = admission.left.as_ref();
+                let evaluated = Left::during(left.filter(|_| available), || {
+                    let mut demand = available
+                        .then(|| Demand::new(live, peer, m, options, branch, presented))??;
+                    let rows = demand.release(live, peer, m.sub_id, &mut dictionaries, false);
+                    Some((demand, rows))
+                });
+                if left.is_some_and(Left::is_set) {
+                    // A statement that ended early can leave a gap in what the
+                    // read has gathered, so that all of it is dropped.
+                    drop(evaluated);
+                    live.application.forget_reads();
+                    return Ok(());
+                }
+                if let Some((mut demand, rows)) = evaluated {
+                    let Some(rows) = rows else {
                         if live.application.busy_sources.borrow().is_empty() {
                             peer.refuse_bound(&request, demand.limit());
                         } else {
@@ -6048,6 +6063,9 @@ pub(crate) struct Admission {
     /// Receives the event if it lacks remote images. A caller that sets none
     /// has the event answered as unavailable.
     aside: Option<Arc<Mutex<Option<SetAside>>>>,
+    /// Set while a view is read if its session stops waiting. Only a request
+    /// that opens a view has one, and a save or a rule never does.
+    pub(crate) left: Option<Left>,
 }
 
 impl Shared {
@@ -11915,6 +11933,211 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
             assert!(matches!(message, ServerMessage::First(f) if f.sub_id == 1));
             assert!(peer.subs.lock().unwrap().is_empty());
         }
+        Ok(())
+    }
+
+    const NEWEST_NOTES: &str = r#"
+import {handler,pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
+interface Note { body: string; at: number; open: boolean }
+interface State { notes: Default<Note[],[]> }
+const add = handler<{body: string},State>(({body},s)=>{
+    for (const at of [3,1,2,5,4]) s.notes.push({body, at, open: at !== 2});
+});
+export const Notes = pattern((s: PatternState<State>) => ({
+    add: add(s),
+    notes: s.notes.filter((n) => n.open).toSorted((a, b) => b.at - a.at),
+}));
+"#;
+
+    /// A read can end at each of its statements. It then sends nothing and
+    /// leaves nothing, and the next read of the view is complete.
+    #[test]
+    fn a_read_whose_session_left_ends_and_leaves_nothing() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, mut inbox) = connect(&host);
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let (instance, handler, view, _) = install_setter(live, &peer, NEWEST_NOTES)?;
+        let event = |n: u8| crate::protocol::EventMessage {
+            instance: instance.to_vec(),
+            handler,
+            ..setter_message(n, "note")
+        };
+        for n in 0..6 {
+            assert!(send_event(shared, &mut turn, &peer, &mut inbox, event(n))?);
+        }
+        let read = |turn: &mut Turn, once, left: Option<Left>| {
+            shared.serve(
+                &mut turn.slot,
+                &peer,
+                Request::View(
+                    ClientMessage::Subscribe(SubscribeMessage {
+                        sub_id: 1,
+                        request_id: 1,
+                        space: id.to_vec(),
+                        instance: instance.to_vec(),
+                        view,
+                        parameters: vec![],
+                        window: ViewWindow {
+                            cursor: vec![],
+                            count: 100,
+                        },
+                        held_plan_hashes: vec![],
+                        positions: None,
+                        include_changes: false,
+                        session_values: vec![],
+                    }),
+                    crate::protocol::ReadOptions {
+                        once,
+                        ..Default::default()
+                    },
+                ),
+                Default::default(),
+                Default::default(),
+                Admission {
+                    left,
+                    ..Default::default()
+                },
+                &mut false,
+            )
+        };
+        for once in [true, false] {
+            // Nothing that an earlier read left in memory helps the next one.
+            let wake = |turn: &mut Turn| {
+                turn.slot.live = None;
+                turn.slot.wake(shared, id)
+            };
+            wake(&mut turn)?;
+            read(&mut turn, once, None)?;
+            let whole = inbox.try_recv()?.0.to_vec();
+            let ServerMessage::First(first) = ServerMessage::decode(&whole)? else {
+                panic!("expected a baseline")
+            };
+            assert!(first.rows.len() > 24);
+            peer.subs.lock().unwrap().clear();
+
+            let mut ended = 0;
+            loop {
+                wake(&mut turn)?;
+                read(&mut turn, once, Some(Left::after(ended)))?;
+                if let Ok(packet) = inbox.try_recv() {
+                    assert_eq!(packet.0.to_vec(), whole);
+                    peer.subs.lock().unwrap().clear();
+                    break;
+                }
+                ended += 1;
+                assert!(peer.subs.lock().unwrap().is_empty());
+                let live = turn.slot.live.as_mut().expect("the space stays open");
+                assert_eq!(live.active_subscriptions(), 0);
+                read(&mut turn, once, None)?;
+                assert_eq!(inbox.try_recv()?.0.to_vec(), whole, "after {ended}");
+                peer.subs.lock().unwrap().clear();
+            }
+            assert!(ended > 3, "the read asked {ended} times");
+        }
+        assert!(send_event(shared, &mut turn, &peer, &mut inbox, event(9))?);
+        Ok(())
+    }
+
+    /// A save waits for the turn that a read holds. It commits when the
+    /// session of the read leaves, and another session still gets the view.
+    #[test]
+    fn a_save_does_not_wait_for_a_read_that_nobody_waits_for() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, mut inbox) = connect(&host);
+        let (_other_lease, other, mut other_inbox) = connect(&host);
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let (instance, handler, view, _) = install_setter(live, &peer, NEWEST_NOTES)?;
+        let event = |n: u8| crate::protocol::EventMessage {
+            instance: instance.to_vec(),
+            handler,
+            ..setter_message(n, "note")
+        };
+        assert!(send_event(shared, &mut turn, &peer, &mut inbox, event(1))?);
+        let (running, started) = std::sync::mpsc::channel();
+        let left = Left::held(running);
+        let request = Request::View(
+            ClientMessage::Subscribe(SubscribeMessage {
+                sub_id: 1,
+                request_id: 1,
+                space: id.to_vec(),
+                instance: instance.to_vec(),
+                view,
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 100,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            }),
+            Default::default(),
+        );
+        std::thread::scope(|scope| -> HostResult<()> {
+            let reader = scope.spawn(|| {
+                let mut turn = turn;
+                shared
+                    .serve(
+                        &mut turn.slot,
+                        &peer,
+                        request,
+                        Default::default(),
+                        Default::default(),
+                        Admission {
+                            left: Some(left.clone()),
+                            ..Default::default()
+                        },
+                        &mut false,
+                    )
+                    .map_err(|error| error.to_string())
+            });
+            started.recv()?;
+            assert!(shared.available(id).is_err(), "the read holds the turn");
+            left.set();
+            reader.join().expect("the read ends")?;
+            Ok(())
+        })?;
+        assert!(inbox.try_recv().is_err(), "nobody waits for an answer");
+        let mut turn = shared.available(id).unwrap();
+        assert!(send_event(shared, &mut turn, &peer, &mut inbox, event(2))?);
+        let first = open_view(
+            shared,
+            &mut turn,
+            &other,
+            &mut other_inbox,
+            instance,
+            view,
+            1,
+        )?;
+        let ServerMessage::First(first) = ServerMessage::decode(&first)? else {
+            panic!("expected a baseline")
+        };
+        assert!(first.rows.len() >= 8);
         Ok(())
     }
 

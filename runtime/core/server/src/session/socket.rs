@@ -4,7 +4,7 @@
 mod first_view;
 
 use super::*;
-use crate::directory::{DeliveryQueue, Peer};
+use crate::directory::{DeliveryQueue, Left, Peer};
 use crate::interconnect::{
     ConnectedRouter, GateRefusal, HostMsg, InterconnectGate, REFUSED, StreamOpenHeader,
     WritePermit, read_frame, write_frame,
@@ -721,6 +721,7 @@ impl Routing {
         token: [u8; 32],
         request: Request,
         extensions: Options,
+        left: Option<Left>,
     ) -> Result<(), End> {
         let directory = state.directory.shared.clone();
         let peer = peer.clone();
@@ -732,6 +733,7 @@ impl Routing {
         let Some(mut admission) = directory.admit(&peer, &mut request, true) else {
             return Ok(());
         };
+        admission.left = left;
         let prepare = matches!(
             &request,
             Request::Source(commonfabric_core_abi::source::SourceMessage::SavePattern { .. })
@@ -1675,14 +1677,24 @@ async fn run(
                                 }
                                 _=>()
                             };
-                            let dispatch = Routing::dispatch(&peer, scope.as_deref(), &state, lease.token, request, extensions);
+                            // Saves and calls run to their end, whether or not
+                            // somebody still waits for the outcome.
+                            let read = match &request {
+                                Request::View(ClientMessage::Subscribe(m), _) => Some((m.sub_id, Left::default())),
+                                _ => None,
+                            };
+                            let left = read.as_ref().map(|(_, left)| left.clone());
+                            let dispatch = Routing::dispatch(&peer, scope.as_deref(), &state, lease.token, request, extensions, left);
                             if bytes[5] == OUTCOME {
                                 pending = Some(maybe_done(Box::pin(async move {
                                     (bytes, Lookup::Outcome(dispatch.await))
                                 }) as BoxFuture<'_, _>));
                                 continue;
                             }
-                            dispatch.await?;
+                            match &read {
+                                Some((sub, left)) => incoming.during(dispatch, (*sub, left), lease.release_session).await?,
+                                None => dispatch.await?,
+                            }
                             routing.peer.verified.invocation.lock().map_err(|_|Closing::Restart)?.take();
 
                             if let Some((slot,id))=paired_slot
@@ -1731,9 +1743,8 @@ async fn run(
     if matches!(reason, End::Session(Closing::Authority)) {
         // Refuse events still waiting for a writer without releasing any
         // queued view from the former authority.
-        incoming.mailbox.close();
         let mut ids = waiting.into_iter().collect::<Vec<_>>();
-        while let Ok(bytes) = incoming.mailbox.try_recv() {
+        for bytes in incoming.close() {
             if let Ok((ClientMessage::Event(event), _, _)) = ClientMessage::decode_scoped(&bytes) {
                 ids.push(event.client_event_id);
             }

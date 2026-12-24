@@ -55,6 +55,7 @@ impl ParkedRead {
         db.record_wal_validation(wal::inspect(&path)?);
         let head = crate::sequencer::check_positions(&db)?;
         let catalog = Catalog::load(&db)?;
+        unwanted::watch(&db.db);
         Ok(Self {
             db,
             catalog,

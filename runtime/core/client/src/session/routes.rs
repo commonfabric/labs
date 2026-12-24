@@ -15,6 +15,9 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 
+/// The kind of a message that opens a view.
+const SUBSCRIBE: u8 = 0;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum Key {
     Request(u32),
@@ -149,12 +152,19 @@ pub(crate) struct Inbox {
     routes: Arc<Routes>,
     key: Key,
     rx: mpsc::Receiver<Packet>,
+    /// Sent when this is dropped. A read of one answer has it until then, so
+    /// that the deployment does not evaluate a view for nobody.
     unsubscribe: Option<(mpsc::Sender<Command>, Command, tokio::runtime::Handle)>,
+    follow: bool,
 }
 
 impl Inbox {
     pub(crate) async fn receive(&mut self) -> Packet {
-        self.rx.recv().await.ok_or_else(|| {
+        let packet = self.rx.recv().await;
+        if !self.follow {
+            self.unsubscribe = None;
+        }
+        packet.ok_or_else(|| {
             if self.routes.state.lock().unwrap().closed {
                 crate::ClientError::Unreachable("Session ended".into())
             } else {
@@ -233,10 +243,11 @@ impl Client {
         bytes: Vec<u8>,
         follow: bool,
     ) -> Result<Inbox> {
+        let opens_view = bytes.get(5) == Some(&SUBSCRIBE);
         let command = self.command(bytes)?;
         let permit = self.commands.reserve().await.map_err(|_| disconnected())?;
         let unsubscribe = match key {
-            Key::Request(sub_id) if follow => Some((
+            Key::Request(sub_id) if opens_view => Some((
                 self.commands.clone(),
                 self.command(ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id }).encode()?)?,
                 tokio::runtime::Handle::current(),
@@ -261,6 +272,7 @@ impl Client {
             key,
             rx,
             unsubscribe,
+            follow,
         })
     }
 
