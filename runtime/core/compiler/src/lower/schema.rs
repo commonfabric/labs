@@ -1274,6 +1274,7 @@ impl Lower<'_, '_> {
             Ty::Array(element, _) => TypeDef::Array {
                 element: self.scalar(element)?,
             },
+            Ty::Match(groups) => return self.match_type(groups),
             Ty::Record(fields) | Ty::Headers(fields) => {
                 let mut names = Vec::with_capacity(fields.len());
                 let mut slots = Map::new();

@@ -51,7 +51,12 @@ impl<'a> Checker<'a, '_> {
                 .iter()
                 .all(|a| matches!(a, Argument::StringLiteral(_)))
         {
-            return Ok(T::Regex);
+            let text = |index: usize| match n.arguments.get(index) {
+                Some(Argument::StringLiteral(text)) => text.value.as_str(),
+                _ => "",
+            };
+            let regex = matches::Regex::new(text(0), text(1)).map_err(|why| self.error(s, why))?;
+            return Ok(T::Regex(regex.into()));
         }
         if !matches!(
             id.name.as_str(),
@@ -171,7 +176,7 @@ impl<'a> Checker<'a, '_> {
                 return Ok(result);
             }
         }
-        let mut callee = match self.optional_header(call)? {
+        let mut callee = match self.optional_method(call)? {
             Some(callee) => callee,
             None => self.expr(&call.callee, None)?,
         };
@@ -303,13 +308,14 @@ impl<'a> Checker<'a, '_> {
                 Ok(result)
             }
             (T::Builtin(n), [x]) => {
-                let t = self.expr(x, None)?;
+                let t = if n == "Boolean" {
+                    self.condition(x)?
+                } else {
+                    self.expr(x, None)?
+                };
                 match n.as_str() {
                     _ if t.present() == T::Opaque => Err(self.error(s, UNKNOWN)),
-                    "Boolean" => match t.present() {
-                        T::Temporal(kind) => Err(self.error(s, &kind.always_true())),
-                        _ => Ok(T::Bool),
-                    },
+                    "Boolean" => Ok(T::Bool),
                     "Number" | "BigInt" | "String"
                         if matches!(t.wide(), T::Number | T::Bool | T::String | T::Int) =>
                     {
@@ -563,20 +569,22 @@ impl<'a> Checker<'a, '_> {
         )
     }
 
-    /// The type of `get` in `response?.headers.get(name)`. No other method can
-    /// be called in an optional chain.
-    fn optional_header(&mut self, call: &'a CallExpression<'a>) -> Result<Option<Ty>> {
+    /// The type of `get` in `response?.headers.get(name)` and of `at` in
+    /// `text.match(regexp)?.at(1)`. No other method can be called in an optional
+    /// chain.
+    fn optional_method(&mut self, call: &'a CallExpression<'a>) -> Result<Option<Ty>> {
         let Some(m) = call.callee.as_member_expression() else {
             return Ok(None);
         };
-        if m.static_property_name() != Some("get") || !crate::frontend::chain_links(m)[0].optional()
-        {
+        let named = matches!(m.static_property_name(), Some("get" | "at"));
+        if !named || !crate::frontend::chain_links(m)[0].optional() {
             return Ok(None);
         }
         let callee = self.chain(m)?;
-        let headers = matches!(&callee, T::Optional(get)
-            if matches!(&**get, T::Method(owner, _) if matches!(**owner, T::Headers(_))));
-        if !headers {
+        let known = matches!(&callee, T::Optional(method)
+            if matches!(&**method, T::Method(owner, _)
+                if matches!(**owner, T::Headers(_) | T::Match(_))));
+        if !known {
             return Ok(None);
         }
         self.save(m.span(), &callee)?;
@@ -1304,6 +1312,33 @@ impl<'a> Checker<'a, '_> {
                 }
             }
             (T::Writable(t), "get", []) => (**t).clone(),
+            (T::String | T::Text | T::Literal(_), "match" | "matchAll" | "search", [regex]) => {
+                let ty = self.expr(regex, None)?;
+                self.matched(n, &ty, regex.span())?
+            }
+            (T::Regex(_), "exec", [text]) => {
+                self.checked(text, &T::String)?;
+                self.matched(n, obj, s)?
+            }
+            (T::Match(groups), "at", [index]) => {
+                let ty = self.expr(index, None)?;
+                self.match_text(groups, &ty, index.span())?
+            }
+            (T::String | T::Text | T::Literal(_), "split" | "replaceAll", [pattern, ..]) => {
+                let result = self.standard(obj, n, args, s, expected)?;
+                match self.checked_type(pattern) {
+                    Some(T::Regex(regex)) if n == "split" && !regex.certain() => {
+                        T::String.optional().array()
+                    }
+                    Some(T::Regex(regex)) if n == "replaceAll" && !regex.global => {
+                        return Err(self.error(
+                            pattern.span(),
+                            "`replaceAll` needs a regular expression with the flag g, such as /a/g",
+                        ));
+                    }
+                    _ => result,
+                }
+            }
             (T::Temporal(kind), _, _) => {
                 let receiver = call.callee.as_member_expression().map(|m| m.object());
                 self.temporal(*kind, n, receiver, args, s)?
@@ -1532,7 +1567,7 @@ impl<'a> Checker<'a, '_> {
                     }
                     'r' => {
                         let ty = self.expr(x, None)?;
-                        if !ty.string_enum() && !matches!(ty.wide(), T::String | T::Regex) {
+                        if !ty.string_enum() && !matches!(ty.wide(), T::String | T::Regex(_)) {
                             return Err(
                                 self.error(x.span(), "expected string or regular expression")
                             );
@@ -1694,8 +1729,6 @@ impl<'a> Checker<'a, '_> {
                 }
                 decoded
             }
-            "matches" if n == "matchAll" => T::String.array().array(),
-            "matches" => T::Nullable(T::String.array().into()),
             _ => return Err(self.bad(s, "unsupported operation result")),
         })
     }

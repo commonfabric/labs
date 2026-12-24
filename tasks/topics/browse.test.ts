@@ -1040,6 +1040,18 @@ describe("browse", () => {
     await until(() => shows("No ranking."));
   });
 
+  it("says that the board is offline until its connection is back, still showing it", async () => {
+    await started();
+    browser.connection("Cannot reach it.");
+    expect(shows("○ offline")).toBe(true);
+    expect(shows("Cannot reach it.")).toBe(true);
+    expect(shows("Flaky fryer test")).toBe(true);
+    browser.connection();
+    expect(shows("○ offline")).toBe(false);
+    expect(shows("Cannot reach it.")).toBe(false);
+    expect(shows("● LIVE")).toBe(true);
+  });
+
   it("counts activity that arrived while a search was listed when marking all read", async () => {
     browser.start();
     type("ove");
