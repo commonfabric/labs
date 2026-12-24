@@ -30,6 +30,7 @@ import {
   addTopicQuestionHandler,
   addWatchedPrHandler,
   annotatePrHandler,
+  linkSourcesHandler,
   publishGitHubSnapshotHandler,
   publishRunScorecardHandler,
   publishTopicsSnapshotHandler,
@@ -61,6 +62,9 @@ import {
   editorWrapStyle,
   formatLiveStoreMarkdown,
   formatLiveTopicsMarkdown,
+  readEvalRunCount,
+  readEvalRunStoreLive,
+  readEvalRunSummaryMarkdown,
   readGithubStoreLive,
   readTopicsLive,
   readTopicsRevision,
@@ -105,6 +109,7 @@ export const M1Tracker = pattern(
     const selectView = selectViewHandler(state);
     const toggleEditor = toggleEditorHandler(state);
     const toggleScorecardHistory = toggleScorecardHistoryHandler(state);
+    const evalRunStoreLive = readEvalRunStoreLive(state.evalRunStore);
 
     return {
       [TITLE]: state.title,
@@ -136,6 +141,8 @@ export const M1Tracker = pattern(
       topicsBoardRevision: readTopicsRevision(state.topicsBoard),
       topicsSnapshotRevision: state.topicsSnapshotRevision,
       githubStoreLive: readGithubStoreLive(state.githubStore),
+      evalRunStoreLive,
+      evalRunCount: readEvalRunCount(state.evalRunStore),
       activeView: state.activeView,
       seedM1Defaults,
       setStepStatus,
@@ -153,6 +160,7 @@ export const M1Tracker = pattern(
       updateDecision,
       toggleEditor,
       toggleScorecardHistory,
+      linkSources: linkSourcesHandler(state),
       expandedScorecardTrack: state.expandedScorecardTrack,
 
       [UI]: (
@@ -454,6 +462,25 @@ export const M1Tracker = pattern(
               </div>
 
               <div style={editorWrapStyle(state.activeView === "matrix")}>
+                <div
+                  role="region"
+                  aria-label="Live EvalRunStore banner"
+                  style={editorWrapStyle(evalRunStoreLive)}
+                >
+                  <cf-card style="margin-bottom:14px;">
+                    <cf-vstack gap="2" style="padding:14px;">
+                      <cf-hstack justify="between" align="center" gap="2">
+                        <cf-heading level={2} noMargin>
+                          Live EvalRunStore (Latest Per Suite)
+                        </cf-heading>
+                        <span style={PILL_GREEN}>Live EvalRunStore bound</span>
+                      </cf-hstack>
+                      <cf-markdown
+                        content={readEvalRunSummaryMarkdown(state.evalRunStore)}
+                      />
+                    </cf-vstack>
+                  </cf-card>
+                </div>
                 <MatrixView
                   steps={state.steps}
                   runScorecards={state.runScorecards}

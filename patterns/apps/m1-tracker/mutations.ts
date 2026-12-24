@@ -8,7 +8,7 @@
  * canonical M1 catalog idempotently.
  */
 
-import { handler } from "@commonfabric/pattern-language";
+import { handler, type InstanceRef } from "@commonfabric/pattern-language";
 import {
   isSafeHttpUrl,
   parseDecisionStatus,
@@ -29,10 +29,13 @@ import type {
   AstraVerdict,
   CheckRollup,
   DecisionStatus,
+  EvalRunStoreView,
+  GithubStoreView,
   M1TrackerState,
   MilestoneTrack,
   PrState,
   StepStatus,
+  TopicsBoardView,
   TrackId,
 } from "./types.ts";
 
@@ -726,3 +729,47 @@ export const updateDecisionHandler = handler<
     });
   }
 });
+
+// ---------------------------------------------------------------------------
+// Cross-Space Live Source Link Verb
+// ---------------------------------------------------------------------------
+
+export const linkSourcesHandler = handler<
+  {
+    topicsBoard?: InstanceRef<TopicsBoardView>;
+    githubStore?: InstanceRef<GithubStoreView>;
+    evalRunStore?: InstanceRef<EvalRunStoreView>;
+    clearTopicsBoard?: boolean;
+    clearGithubStore?: boolean;
+    clearEvalRunStore?: boolean;
+  },
+  Pick<
+    M1TrackerState,
+    "topicsBoard" | "githubStore" | "evalRunStore" | "activity"
+  >
+>(
+  (
+    {
+      topicsBoard,
+      githubStore,
+      evalRunStore,
+      clearTopicsBoard,
+      clearGithubStore,
+      clearEvalRunStore,
+    },
+    state,
+    { issuer, time },
+  ) => {
+    if (clearTopicsBoard) state.topicsBoard = undefined;
+    else if (topicsBoard !== undefined) state.topicsBoard = topicsBoard;
+    if (clearGithubStore) state.githubStore = undefined;
+    else if (githubStore !== undefined) state.githubStore = githubStore;
+    if (clearEvalRunStore) state.evalRunStore = undefined;
+    else if (evalRunStore !== undefined) state.evalRunStore = evalRunStore;
+    state.activity.push({
+      body: "Updated live source bindings",
+      actor: issuer,
+      at: time,
+    });
+  },
+);

@@ -196,3 +196,27 @@ export function readGithubStoreLive(
   return !isUnavailable(avail) && avail === true &&
     !isUnavailable(store.pullRequestItems);
 }
+
+export function readEvalRunStoreLive(
+  store: M1TrackerState["evalRunStore"],
+): boolean {
+  if (store === undefined) return false;
+  return !isUnavailable(store.runCount) &&
+    !isUnavailable(store.latestSummaryMarkdown);
+}
+
+export function readEvalRunCount(
+  store: M1TrackerState["evalRunStore"],
+): number {
+  if (store === undefined) return 0;
+  const count = store.runCount;
+  return isUnavailable(count) ? 0 : count;
+}
+
+export function readEvalRunSummaryMarkdown(
+  store: M1TrackerState["evalRunStore"],
+): string {
+  if (store === undefined) return "";
+  const md = store.latestSummaryMarkdown;
+  return isUnavailable(md) ? "" : md;
+}
