@@ -5,13 +5,16 @@ use std::sync::Arc;
 
 use commonfabric_core_abi::session::{Closing, Open, Refused};
 use commonfabric_core_abi::space::Genesis;
-use commonfabric_core_exec::roles::{Role, SpaceRoles, everyone_reads, role};
+use commonfabric_core_exec::{
+    cfc::{Granted, reader_fact},
+    roles::{Role, SpaceRoles, everyone_reads, role},
+};
 use commonfabric_core_identity::{
     Authority, Covered, Delegation, DelegationId, KeyOf, Kind, LineageId, MlDsa65Did, PublicKey,
     ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target,
     verify_chain, verify_cose, verify_sign1,
 };
-use commonfabric_core_kernel::{Atom, Label, is_more_restrictive_cnf};
+use commonfabric_core_kernel::{Atom, Label, ReadLimit, is_more_restrictive_cnf};
 use commonfabric_core_store::events::PrincipalId;
 
 use crate::{HostResult, protocol::ReasonClass};
@@ -870,6 +873,45 @@ impl Verified {
                     id == viewer || role(id, members).is_some_and(Role::can_read)
                 })
         })
+    }
+
+    /// The limit that the session states for what it reads in a space (IDENT-17):
+    /// what each person whom it names is there.
+    pub(crate) fn limit(&self, space: [u8; 32], members: &SpaceRoles) -> Option<ReadLimit> {
+        Self::named(&self.authority.scope, space, members)
+    }
+
+    /// The person who lets this session read the space as that person, with the
+    /// limit of the grant (IDENT-24).
+    pub(crate) fn granted(&self, space: [u8; 32], members: &SpaceRoles) -> Option<Granted> {
+        let person = self.reader(&space)?;
+        (role(person, members)?.can_read() && self.admits_read_space(members))
+            .then(|| self.reading_as(person, space, members))
+    }
+
+    /// The person of this session's grant, with the limit of the grant.
+    pub(crate) fn reading_as(
+        &self,
+        person: PrincipalId,
+        space: [u8; 32],
+        members: &SpaceRoles,
+    ) -> Granted {
+        let scope = self.read.as_ref().map(|(_, read)| &read.scope);
+        Granted {
+            person: Atom::User(crate::auth::did(&person.0)),
+            limit: scope.map_or(Some(vec![]), |scope| Self::named(scope, space, members)),
+        }
+    }
+
+    fn named(scope: &Scope, space: [u8; 32], members: &SpaceRoles) -> Option<ReadLimit> {
+        let facts = |person: &MlDsa65Did| {
+            let name = person.to_string();
+            let role = role(PrincipalId(person.digest()), members);
+            let member = reader_fact(space, &name, role);
+            let person = [Atom::User(name.clone()), Atom::DisplayableToUser(name)];
+            person.into_iter().chain(member).collect()
+        };
+        Some(scope.reads.as_ref()?.iter().map(facts).collect())
     }
 
     pub(crate) fn admits_label(&self, label: &Label) -> bool {

@@ -1088,10 +1088,13 @@ impl Roots {
                 )
                 .map(|(p, _)| p)
         }) {
-            let fact = Atom::User(subject(person));
-            policy.access.facts.push(fact.clone());
-            policy.access.display.push(fact);
+            policy.access.granted = Some(auth.reading_as(person, self.space, &self.roles));
         }
+    }
+
+    /// The limit that the session states for what it reads here.
+    pub(super) fn limit(&self, actor: ActingSession) -> Option<ReadLimit> {
+        self.sessions.get(&actor.id)?.limit(self.space, &self.roles)
     }
 
     // A grant for the home must never enlarge access to the consumer's

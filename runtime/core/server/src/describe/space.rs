@@ -11,7 +11,7 @@ use crate::{
 };
 use commonfabric_core_exec::client::ConfirmedRow;
 use commonfabric_core_ir::identity::Id;
-use commonfabric_core_kernel::{Atom, Clearance, Label, make_principal};
+use commonfabric_core_kernel::{Atom, Clearance, Label, ReadLimit, make_principal};
 use commonfabric_core_store::{binding::Store, labels::LabelStore, schema::Value};
 use std::collections::BTreeMap;
 
@@ -27,16 +27,27 @@ pub struct ReferencedRow {
     pub fields: BTreeMap<u32, (Value, Label)>,
 }
 
-pub(crate) fn clearance(actor: PrincipalId, labels: &LabelStore) -> Clearance {
-    clearance_at(actor, labels, now() / 1000)
+/// What a person may read, within the limit of the session that reads as the person.
+/// `None` is for a session without a limit and for work that no session waits for.
+pub(crate) fn clearance(
+    actor: PrincipalId,
+    labels: &LabelStore,
+    limit: Option<&ReadLimit>,
+) -> Clearance {
+    clearance_at(actor, labels, now() / 1000, limit)
 }
 
-pub(crate) fn clearance_at(actor: PrincipalId, labels: &LabelStore, time: u64) -> Clearance {
+pub(crate) fn clearance_at(
+    actor: PrincipalId,
+    labels: &LabelStore,
+    time: u64,
+    limit: Option<&ReadLimit>,
+) -> Clearance {
     Clearance::new(
         &make_principal(time, &[Atom::User(did(&actor.0))]),
         &[],
         labels.position(),
-        None,
+        limit,
     )
 }
 

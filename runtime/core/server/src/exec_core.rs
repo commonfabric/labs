@@ -775,6 +775,10 @@ impl BrowserBindings {
         time: i64,
     ) -> BrowserPolicy {
         BrowserPolicy {
+            access: commonfabric_core_exec::cfc::Access {
+                limit: self.roots.limit(actor),
+                ..Default::default()
+            },
             viewer_role: self.roots.read_role(actor),
             time: time.max(0) as u64 / 1000,
             position: labels.position(),
