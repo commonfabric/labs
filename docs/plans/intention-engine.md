@@ -188,21 +188,18 @@ any of them. Each is one pull request. An open pull request whose title names an
 item, such as "intention engine, item 5", means that somebody has it. Look for
 one before you start.
 
-1. [ ] **Requests in the mode `observe`, and a count of the gaps.** No test
-   covers a request run whose profile observes. `cf-harness audit` reads the
-   gaps of an export and does not report them. It should count them by check and
-   tool, so that a person reads "12 runs, 3 mails sent without a command, 1
-   fetch that carried private data". Change 8.7 replaces the two tests of the
-   gate with one. In an enforcing mode the new gate refuses, and in `observe` it
+1. [x] **Requests in the mode `observe`, and a count of the gaps.** A request run
+   whose profile observes changes rows and calls tool endpoints, and
+   `cf-harness audit` counts what its checks would have refused, by check and
+   tool. So a person reads "12 runs, 3 mails sent without a command, 1 fetch
+   that carried private data". Change 8.7 replaces the two tests of the gate
+   with one. In an enforcing mode the new gate refuses, and in `observe` it
    records the same reason and lets the call go on. A result has one label
    today, that of its strictest part. So after a list with one private entry
    nearly every call counts as a gap. The count can decide about a check only
    when each part has its own label (change 8.11, in
    [labs#11159](https://github.com/commonfabric/labs/pull/11159)). The first
    runs do not need that.
-   _Done when_ a scripted request run in this mode changes a row and calls a
-   tool endpoint, the same run in `enforce-explicit` does neither, and the audit
-   of the first names exactly the calls that the second refused.
 2. [ ] **`agent()` on every server.** Today only tests connect the harness to a
    server, so `agent()` returns an error on a server that `cf serve` or `cf dev`
    started. Change 6.7 does this. It replaces the part of CFS that starts the
