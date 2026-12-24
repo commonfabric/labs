@@ -1206,6 +1206,38 @@ async fn confirmed_submission_captures_session_inputs_while_host_claim_is_pendin
     app.shutdown().await;
 }
 
+/// The page sends session values without their labels. It therefore keeps a
+/// draft that only one person may read, and the server refuses the handler.
+#[tokio::test]
+async fn confirmed_submission_keeps_a_confidential_session_input_in_the_browser() {
+    let source = POLL
+        .replace("type PerSpace,", "type PerSpace, type PerUser,")
+        .replace(
+            "  options: PerSpace",
+            r#"  mine: PerUser<Confidential<Default<string, "">, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+  }]>>;
+  options: PerSpace"#,
+        )
+        .replace("const title =", "s.mine = s.draft;\n  const title =");
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    app.fire(0, edit("Noodles")).await;
+    let claim = app.submit(0, click("Claim"));
+    let add = app.submit(0, publish("Sushi"));
+    assert!(add.event.as_ref().unwrap().session_values.is_empty());
+    assert!(matches!(
+        app.settle(claim).await.outcome,
+        Some(Outcome::Committed { .. })
+    ));
+    let refused = app.settle(add).await.outcome;
+    assert!(
+        matches!(refused, Some(Outcome::Refused { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(app.view(0).one("cf-input").value, "Noodles");
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn guarded_edit_submits_the_visible_draft_as_an_explicit_argument() {
     let source = r#"
