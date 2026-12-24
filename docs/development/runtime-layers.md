@@ -59,7 +59,7 @@ Patterns are untrusted programs. The runtime does four jobs for them.
 | --- | --- | --- | --- |
 | **Patterns**: everything a person sees, Home and approvals included | Declare fields, labels, controls and releases | whatever the pattern says, in its own words | has a privilege that another pattern cannot have |
 | **Infrastructure**: storage, spaces, servers, sessions, transport, files, queues | Say who is asking and which spaces they belong to. Store values and move them with their labels | the session ended, nothing is there, a server is unreachable, two writes conflict, a stated limit is reached | uses a label to decide something, or treats another space or server as less trusted |
-| **Engine and compiler** | Compute results and their labels. The compiler applies the same rules early, to help the author | the pattern failed, or the labels that the author declared can never fit | decides who may have a value, has a case for one consumer, or has a rule in the compiler that the engine and the kernel do not have |
+| **Engine and compiler** | Compute results and their labels. The compiler applies the same rules early, to help the author | the pattern failed, or a write would be refused for every person on every path | decides who may have a value, has a case for one consumer, or has a rule in the compiler that the engine and the kernel do not have |
 | **Kernel**: `runtime/core/kernel/` | Decide whether this recipient may have this value, and whether this write has what the field asks for | a label or a missing piece of evidence, which it names | knows a particular pattern, server, component or service |
 | **Edges**: the shell, native apps, page rendering, the command line, the agent harness, requests to the outside | Say who receives a value. Draw what patterns declare. Report what a person did | nothing of its own: it asks the kernel | adds a rule about who may read what, draws a decision that belongs to a pattern, or names a pattern |
 
@@ -136,9 +136,9 @@ servers. If a format has no place for the label, add the place.
   everybody who may read that place. Otherwise the engine refuses the write, and
   does so on every branch alike, because it knows this from the plan. A label
   added to the place would not help: that the label changed shows that the write
-  happened (CFC §14.3.5). A handler that assigns on every branch, `x = condition
-  ? next : x`, stores a value instead, and the value keeps the limits of the
-  condition.
+  happened (CFC §14.3.5). The same holds for a value whose size or cost could
+  make the event fail. The author either declares a release of the decision
+  (statement 5), or stores the result in a field whose readers may know it.
 - *Only the runtime attaches a label or evidence.* JSON that a pattern wrote is
   data, even if it describes a label. The session of a person states the limits
   of an event argument, as they were delivered to it. The server decides who
@@ -148,15 +148,18 @@ servers. If a format has no place for the label, add the place.
   frame or a tool returns has the limits of everything that it was given, no
   author and no press.
 - *Text that a person types* is written by that person and has no limit of its
-  own. It takes the limit of the field that stores it. A text that a click
-  passes along keeps its author, and so does a copy.
+  own. It takes the limit of the field that stores it. If that limit names "the
+  person who stores it", the person is fixed at that moment, and does not become
+  whoever reads. A text that a click passes along keeps its author, and so does
+  a copy.
 
 **3. A value is withheld by itself, and nothing else is.** When a person may not
 read one value, or one value is unavailable, the page says so in its place. The
 rest of the page, the list and the event continue. A row that a person may not
 know about is a different case: the pattern declares whether such rows are left
-out (CFC §8.17.2). Without that declaration, the place of the list says that it
-is not shown, and the rest of the page stays.
+out (CFC §8.17.2). The declaration stands once, on the collection. Without it,
+the place of the list says that it is not shown, and the rest of the page stays.
+A total never leaves rows out by itself.
 
 A field that declares no readers stores a value whatever limits it has, and the
 value keeps them. A field that declares its readers refuses a value that they
@@ -248,8 +251,9 @@ value, gives a person access or takes it from them, deletes a space, or leaves a
 standing instruction. The evidence is a press on a control that shows the act, a
 command that the person typed or confirmed by a press, or a standing instruction
 that they gave and can take back. It can name a later time, as "Send tomorrow at
-nine" does. Installing a pattern, following its updates, joining and leaving are
-not such acts. A question that shows an identifier or JSON is not evidence of
+nine" does. Leaving a space takes access away, so it is such an act. Installing
+a pattern, following its updates, joining, and withdrawing an invitation are not
+such acts. A question that shows an identifier or JSON is not evidence of
 anything.
 
 ### The system
