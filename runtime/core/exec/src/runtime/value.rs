@@ -2,12 +2,15 @@
 
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     fmt,
     rc::{Rc, Weak},
 };
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{
+    ExternalIngest, IntegrityAtom, KernelFault, LabelDictionary, TimedLabel,
+};
 
 use super::QueryCursor;
 
@@ -306,23 +309,36 @@ impl Datum {
         self.alias.is_some() || self.nested_aliases
     }
 
+    /// The instance that this reference names, if it is one and is present.
+    pub fn instance(&self) -> Option<Id> {
+        match &*self.value {
+            Value::Reference(Reference::Handle(id)) => Some(*id),
+            Value::Some(value) => value.instance(),
+            _ => None,
+        }
+    }
+
+    /// Every instance that this value names, at any depth.
+    pub fn instances(&self) -> Vec<Id> {
+        let mut found = vec![];
+        let mut parts = vec![self];
+        while let Some(part) = parts.pop() {
+            match &*part.value {
+                Value::Reference(Reference::Handle(id)) => found.push(*id),
+                _ => parts.extend(part.children()),
+            }
+        }
+        found
+    }
+
     /// Visits the children in the value's deterministic structural order.
     pub fn children(&self) -> impl Iterator<Item = &Self> {
         self.value.children()
     }
 
     /// Joins the labels of this value and of every value that it holds.
-    pub fn joined_label(
-        &self,
-        labels: &mut LabelDictionary,
-    ) -> Result<TimedLabel, commonfabric_core_kernel::KernelFault> {
-        let mut label = self.label.clone();
-        let mut parts: Vec<_> = self.children().collect();
-        while let Some(part) = parts.pop() {
-            label = labels.join_ids(&label, &part.label)?;
-            parts.extend(part.children());
-        }
-        Ok(label)
+    pub fn joined_label(&self, labels: &mut LabelDictionary) -> Result<TimedLabel, KernelFault> {
+        join_nested_labels(self.label.clone(), self.children(), labels)
     }
 
     /// Whether this value is a failed computation, which a view goes on
@@ -454,6 +470,24 @@ impl Value {
 /// per-node charge includes the child pointers, metadata, and alignment.
 pub(super) fn btree_allocation_bytes(entries: usize) -> usize {
     (1 + entries.saturating_sub(1) / 5).saturating_mul(BTREE_NODE_ACCOUNTED_BYTES)
+}
+
+/// Joins to `label` the labels of `values` and of every value that they hold.
+pub(crate) fn join_nested_labels<'a>(
+    mut label: TimedLabel,
+    values: impl IntoIterator<Item = &'a Datum>,
+    labels: &mut LabelDictionary,
+) -> Result<TimedLabel, KernelFault> {
+    let mut pending = Vec::from_iter(values);
+    // A list can hold one value many times. What that holds is read once.
+    let mut shared = BTreeSet::new();
+    while let Some(value) = pending.pop() {
+        label = labels.join_ids(&label, &value.label)?;
+        if Rc::strong_count(&value.value) == 1 || shared.insert(Rc::as_ptr(&value.value)) {
+            pending.extend(value.children());
+        }
+    }
+    Ok(label)
 }
 
 /// Portable function values. An optional carries its shape separately from its payload.

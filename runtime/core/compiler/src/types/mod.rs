@@ -27,6 +27,7 @@ mod expressions;
 mod groups;
 pub(crate) mod matches;
 mod temporal;
+pub(crate) use bodies::finite;
 pub(crate) use expressions::{is_const, negative_number_literal};
 pub(crate) mod jsx;
 pub(crate) use temporal::{DateUse, Temporal};

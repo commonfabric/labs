@@ -853,8 +853,7 @@ impl<'a> Checker<'a, '_> {
             ("handler", [event, state], [cb]) => {
                 let direct_return = if let Expression::ArrowFunctionExpression(arrow) = cb
                     && !arrow.expression
-                    && let Some(Statement::ReturnStatement(ret)) = arrow.body.statements.last()
-                    && let Some(value) = &ret.argument
+                    && let Some(value) = crate::resolve::Body::arrow(arrow).last_returned()
                 {
                     let span = value.get_inner_expression().span();
                     let key = (self.file.clone(), span.start, span.end);

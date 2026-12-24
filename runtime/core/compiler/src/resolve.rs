@@ -174,6 +174,19 @@ impl<'a> Body<'a> {
         Span::new(self.params.span.start, self.body.span.end)
     }
 
+    /// The value of the `return` that ends the body, also inside a block.
+    pub fn last_returned(self) -> Option<&'a Expression<'a>> {
+        let mut statements = &self.body.statements;
+        while let Some(Statement::BlockStatement(block)) = statements.last() {
+            statements = &block.body;
+        }
+        match statements.last()? {
+            Statement::ReturnStatement(st) => st.argument.as_ref(),
+            _ => self.returned(),
+        }
+    }
+
+    /// The value of a body that has only an expression or ends in a `return`.
     pub fn returned(self) -> Option<&'a Expression<'a>> {
         match self.body.statements.last()? {
             Statement::ExpressionStatement(st) if self.expression => Some(&st.expression),
