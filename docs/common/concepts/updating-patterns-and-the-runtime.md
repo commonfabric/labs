@@ -46,7 +46,7 @@ The rest of this document is about runtime updates.
 It may change what an installed pattern does. A compiler fix that changes
 nothing would not be a fix. In particular, it may:
 
-- **Tighten a label or a check.** Stored rows get the tighter label.
+- **Tighten a label or a check.** The tighter label holds for stored rows too.
 - **Relax a label or a check** that was stricter than it needed to be. If every
   relaxation needed a person's approval, we could never correct a rule that is
   too strict.
@@ -140,9 +140,10 @@ releases. The equivalents here are:
    patterns in this repository with the old and the new compiler, and lists by
    kind how the plans differ. Generated patterns can be compared the same way,
    which is not built.
-2. **State what should change.** A compiler change names the kinds of
-   difference it is expected to cause, such as "label relaxed". Any other kind
-   is a bug until someone explains it.
+2. **State what should change.** A compiler change names the effects it is
+   expected to have, such as `confidentiality relaxed` or `writers`, in its line
+   of the compiler's version list. Continuous integration fails where an
+   unchanged pattern shows such an effect and the line does not name it.
 3. **Do a blind run.** This is our canary release. The new build compiles the
    patterns installed in a deployment without installing the results. Nobody
    sees the patterns. It reports only from a fixed list: the kind of
@@ -173,7 +174,7 @@ Find the first row that describes the change.
 | Data the core is built with: Unicode tables, time zones, SQLite, mathematical functions | Untouched. They run with the new data | Rebuild what was computed from the old data |
 | A faster executor, or a fix to an operation that was wrong | Untouched | The same |
 | A new operation, or a new part of the plan format | Untouched. Only newly compiled plans use it | Untouched |
-| A compiler fix that installed patterns should get, or a change after which the core cannot run an installed plan | The server compiles them again from their stored source | Rewritten only where a label became tighter or a type changed |
+| A compiler fix that installed patterns should get, or a change after which the core cannot run an installed plan | The server compiles them again from their stored source | Rewritten only where a type changed or a label requires new evidence |
 | A change after which stored source no longer compiles or no longer means the same | See [When a change would break patterns](#when-a-change-would-break-patterns) | Depends on the change |
 
 ### Changing Unicode or time zone data
@@ -205,11 +206,13 @@ a browser gets the new build when it reloads.
 | --- | --- |
 | Changing the core's data | Works. The execution profile in the code is one fixed name that states no data version |
 | Follows, releases, and an owner taking over a followed pattern with `cf unfollow` and `cf save` | Works. Which signed statements carry an endorsement to new source is still open (LABEL-97) |
-| Checking that a followed release's source compiles to its plan | Works where the publisher offers the source (`cf publish --offer-source`) and the follow keeps it (`cf follow --keep-source`). The plan's source record names a compiler version once the server got the same plan (LIFE-97). A server that compiles in its own process (`--compile-mode in-process`) leaves out releases from other servers. Nothing uses the result yet |
+| Checking that a followed release's source compiles to its plan | Works where the publisher offers the source (`cf publish --offer-source`) and the follow keeps it (`cf follow --keep-source`). The plan's source record names a compiler version once the server got the same plan (LIFE-97). A server that compiles in its own process (`--compile-mode in-process`) leaves out releases from other servers. A save by an owner who has taken over that release uses the result (LIFE-96) |
+| Keeping a space open when the core cannot run one of its plans | Works on a server that holds many spaces. Only the instances of that plan, and of plans that link it, are unavailable. Their data stays, and the server's log names the plan. A branch on which a version was saved that does not decode is unavailable as a whole. An undo or an event on a branch that writes rows of a pattern of which no version is installed, because only other patterns use it, is refused while the space keeps any version of it that does not decode, also a replaced one. Changes 7 and 8 of [this plan](../../plans/runtime-layers/01-reasons.md) remove both limits. A worker that serves one space does not start when a stored plan does not decode |
 | Recompiling an installed pattern on the server's own decision | Not built, for patterns that an owner saved and for followed ones. An operation exists, and no command or message calls it |
 | Keeping write access and endorsements when a pattern is compiled again | Not built. The rule is that both carry over without a new statement (LABEL-126). Until it is built, an endorsement of the old plan does not cover the new one by itself |
-| Relaxing a label in a runtime update | Not built. The upgrade check refuses every loosened label, whether the source or the compiler caused it |
-| Comparing plans between two compilers | Works for the patterns in this repository. A pull request that changes the compiler shows the differences by kind in its job summary, and a warning for each kind of relaxed label. A difference fails the pull request only where the compiler gets no new version. A comparison that cannot run fails it too. Generated patterns are not compared |
+| Saving over a plan that an older compiler made | Works where the compiler relaxed a label or a check. Only what the new source loosens is refused (LIFE-96). A label that the compiler tightened applies to stored rows without rewriting them. A save is still refused where stored rows would have to be rewritten, for example for a new type. After a label was relaxed, a handler that reads a field and writes the result back to it, such as `s.done = !s.done`, is refused on rows where it had done so before. A compiler change that relaxes a label has to wait until that works |
+| Relaxing a label in a runtime update without a save, or in a release that a follow brings | Not built. The upgrade check refuses every loosened label there, whether the source or the compiler caused it |
+| Comparing plans between two compilers | Works for the patterns in this repository. A pull request that changes the compiler shows the differences by kind in its job summary, and a warning for each kind of relaxed label. A difference fails the pull request only where the compiler gets no new version, or where it is a looser label, another writer, a retired number, a refusal or a plan that only one compiler makes, and the line of the new version does not name it. A comparison that cannot run fails it too. Generated patterns are not compared |
 | The blind run, notices to publishers, and the setting that forbids relaxations | Not built |
 
 **The missing parts are not a reason to hold back a runtime update.** Until
@@ -218,7 +221,8 @@ they exist:
 - Prefer a change that leaves installed plans running. If the core can cheaply
   run both the old and the new form, let it.
 - If installed patterns have to be saved again, say so in the pull request, and
-  say which ones and who will do it.
+  say which ones and who will do it. Their instances are unavailable until
+  then.
 - Review a compiler change for labels that became looser or tighter without
   anyone intending it. `deno task compare-row-plans` lists them for the
   patterns in this repository.
@@ -227,7 +231,7 @@ they exist:
   or refuse it, or the verifier can refuse an installed plan. Never remove,
   change or move a line. `deno task compare-row-plans` fails where a pattern in
   this repository shows such a change and no line was added, and where an earlier
-  line is not in its place.
+  line is not in its place. It prints the effects that the line has to name.
 - Do not build a stricter rule as a stand-in for the missing parts.
 
 Before the server can recompile on its own, these questions need an answer:

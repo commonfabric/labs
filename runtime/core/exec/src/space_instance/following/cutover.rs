@@ -253,13 +253,7 @@ impl SpaceInstance {
         else {
             return Err(INVALID);
         };
-        Ok(Some((
-            lock.clone(),
-            imports
-                .chunks_exact(32)
-                .map(|b| b.try_into().unwrap())
-                .collect(),
-        )))
+        Ok(Some((lock.clone(), imports.as_chunks::<32>().0.to_vec())))
     }
 
     pub fn lineage_imports(&self, saved: Saved) -> binding::Result<Vec<Hash>> {
@@ -280,10 +274,7 @@ impl SpaceInstance {
         if hashes.len() % 32 != 0 {
             return Err(INVALID);
         }
-        Ok(hashes
-            .chunks_exact(32)
-            .map(|h| h.try_into().unwrap())
-            .collect())
+        Ok(hashes.as_chunks::<32>().0.to_vec())
     }
 
     pub fn lineage_lock(&self, lineage: LineageId) -> binding::Result<Option<Vec<u8>>> {
@@ -338,6 +329,18 @@ impl SpaceInstance {
                 && generation(&self.store, running.plan_hash)?
                     .is_some_and(|row| row.position == running.position),
         )
+    }
+
+    /// Returns true if a compiler is recorded that gives the plan of this
+    /// version from its bundle (LIFE-97).
+    pub(in crate::space_instance) fn compared_release(
+        &self,
+        saved: &Saved,
+    ) -> binding::Result<bool> {
+        let Some(bundle) = saved.bundle_id else {
+            return Ok(false);
+        };
+        Ok(release_compiler(&self.store, saved.plan_hash, bundle)?.is_some())
     }
 
     /// Records that compiler `version` gave `plan` from `bundle` (LIFE-97).

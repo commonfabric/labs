@@ -26,7 +26,8 @@ pub enum Kind {
     ConfidentialityTightened,
     IntegrityTightened,
 
-    /// Who may write a field, what a handler writes, or as whom a rule runs.
+    /// Who may write a field, what a handler, an event of the page or an
+    /// embedded pattern can write, or which handler a rule runs and as whom.
     Writers,
 
     /// Someone can no longer write a field, and nobody else can write more.
@@ -100,10 +101,7 @@ impl Kind {
     pub fn loosens(self) -> bool {
         matches!(
             self,
-            Self::ConfidentialityRelaxed
-                | Self::IntegrityRelaxed
-                | Self::Writers
-                | Self::Unpaired
+            Self::ConfidentialityRelaxed | Self::IntegrityRelaxed | Self::Writers | Self::Unpaired
         )
     }
 }
@@ -711,6 +709,17 @@ impl<'a> Pair<'a> {
                 scope,
             } = a;
             self.types(Kind::Interface, "input", at, *ty, b.ty);
+            // Whatever writes through the input then writes another field.
+            let field = |plan: &ExecutablePlan, ty: TypeId| match plan.types.get(ty.0 as usize) {
+                Some(TypeDef::Reference {
+                    kind: RefKind::Writable { field, .. },
+                }) => Some(*field),
+                _ => None,
+            };
+            let (x, y) = (field(self.old, *ty), field(self.new, b.ty));
+            if x.is_some() && y.is_some() && x != y {
+                self.note(Kind::Writers, "input", Some(at));
+            }
             let same = match (kind, &b.kind) {
                 (InputKind::Query { parameters: x }, InputKind::Query { parameters: y }) => {
                     self.parameters(at, x, y)
@@ -745,6 +754,12 @@ impl<'a> Pair<'a> {
 
     fn handlers(&mut self) {
         let (old, new) = (&self.old.handlers, &self.new.handlers);
+        for (id, (x, y)) in zip(old, new) {
+            let [x, y] = [x, y].map(|handler| handler.map(written).unwrap_or_default());
+            if x != y {
+                self.writers("handler", id.0, writes_within(&y, &x));
+            }
+        }
         for (at, a, b) in self.both(Kind::Interface, "handler", |id| id.0, old, new) {
             let HandlerDef {
                 function,
@@ -784,21 +799,6 @@ impl<'a> Pair<'a> {
             let (x, y) = (effects(a), effects(b));
             if p != q || x.reads != y.reads || x.context != y.context {
                 self.note(Kind::Reads, "handler", Some(at));
-            }
-            if x.writes != y.writes
-                || x.writes_through_parameters != y.writes_through_parameters
-                || x.creates != y.creates
-                || x.removes != y.removes
-            {
-                let through = &x.writes_through_parameters;
-                let narrower = y.writes.iter().all(|field| x.writes.contains(field))
-                    && y.creates.iter().all(|id| x.creates.contains(id))
-                    && y.removes.iter().all(|id| x.removes.contains(id))
-                    && y.writes_through_parameters.iter().all(|(id, fields)| {
-                        let earlier = through.get(id);
-                        fields.iter().all(|f| earlier.is_some_and(|e| e.contains(f)))
-                    });
-                self.writers("handler", at, narrower);
             }
             if x.sends != y.sends
                 || x.effects != y.effects
@@ -896,6 +896,9 @@ impl<'a> Pair<'a> {
             }
         }
         let (old, new) = (&self.old.rules, &self.new.rules);
+        for (at, a, b) in self.both(Kind::Writers, "rule", |id| id.0, old, new) {
+            self.same(Kind::Writers, "rule", at, a.handler, b.handler);
+        }
         for (at, a, b) in self.both(Kind::Sends, "rule", |id| id.0, old, new) {
             let RuleDef {
                 query,
@@ -1040,6 +1043,7 @@ impl<'a> Pair<'a> {
             self.skipped(at, skips(self.old, a), skips(self.new, b));
         }
         let (old, new) = (&self.old.sub_plans, &self.new.sub_plans);
+        self.embedded();
         for (at, a, b) in self.both(Kind::Reads, "embedded pattern", |id| id.0, old, new) {
             let SubPlanUse {
                 site: _, // The number of the use stands for it.
@@ -1067,6 +1071,32 @@ impl<'a> Pair<'a> {
             self.same(Kind::Stored, "kept rows", at, kept, &b.kept);
             self.floor(at, label, &b.label);
         }
+    }
+
+    // Compares what embedded patterns can write of their parent. A child
+    // receives what its use binds and what the page binds where it is mounted.
+    // Its plan is not known here, so a collection counts also where the child
+    // only reads it.
+    fn embedded(&mut self) {
+        let given = |plan: &ExecutablePlan| {
+            let uses = plan.sub_plans.iter();
+            let uses = uses.map(|(&id, used)| (id, bindings(&used.bindings)));
+            let pages = plan.templates.values();
+            let pages = pages.flat_map(|page| Page::new(plan, Some(page)).embedded);
+            let mut all = BTreeMap::new();
+            for (id, bindings) in uses.chain(pages) {
+                all.extend(
+                    bindings
+                        .into_iter()
+                        .map(|(input, value)| ((id, input), value)),
+                );
+            }
+            all.retain(|_, value| writable(plan, value));
+            all
+        };
+        let (x, y) = (given(self.old), given(self.new));
+        let part = "embedded pattern";
+        self.each(Kind::Writers, part, |(id, _)| id.0, &x, &y);
     }
 
     // A view's label is a floor that the core joins to what the view reads.
@@ -1367,6 +1397,7 @@ impl<'a> Pair<'a> {
                 self.note(Kind::IntegrityTightened, "required text", Some(at));
             }
             self.same(Kind::Sends, "page event", at, &x.events, &y.events);
+            self.same(Kind::Writers, "page event", at, &x.fields, &y.fields);
             if !x.reviewed.is_subset(&y.reviewed) {
                 self.note(Kind::IntegrityRelaxed, "reviewed event", Some(at));
             }
@@ -1602,6 +1633,58 @@ fn effects(handler: &HandlerDef) -> EffectSummary {
     effects
 }
 
+// The part of the effects that says what a handler writes.
+fn written(handler: &HandlerDef) -> EffectSummary {
+    let effects = effects(handler);
+    EffectSummary {
+        writes: effects.writes,
+        writes_through_parameters: effects.writes_through_parameters,
+        creates: effects.creates,
+        removes: effects.removes,
+        ..Default::default()
+    }
+}
+
+// Whether everything that `new` writes is something that `old` writes too.
+fn writes_within(new: &EffectSummary, old: &EffectSummary) -> bool {
+    let through = &old.writes_through_parameters;
+    let mut parameters = new.writes_through_parameters.iter();
+    new.writes.iter().all(|field| old.writes.contains(field))
+        && new.creates.iter().all(|id| old.creates.contains(id))
+        && new.removes.iter().all(|id| old.removes.contains(id))
+        && parameters.all(|(id, fields)| {
+            let earlier = through.get(id);
+            fields
+                .iter()
+                .all(|field| earlier.is_some_and(|e| e.contains(field)))
+        })
+}
+
+// Whether the pattern that receives `value` can write something through it. If
+// so, only the handler of a verb is left, because the handlers are compared
+// with what they capture.
+fn writable(plan: &ExecutablePlan, value: &mut Binding) -> bool {
+    match value {
+        // The runtime makes every field that is bound this way writable.
+        Binding::Collection { .. } | Binding::FieldRef { .. } => true,
+        Binding::Input { input } => {
+            let ty = plan.inputs.get(input).map(|def| def.ty.0 as usize);
+            matches!(
+                ty.and_then(|ty| plan.types.get(ty)),
+                Some(TypeDef::Reference {
+                    kind: RefKind::Writable { .. } | RefKind::Collection { .. }
+                })
+            )
+        }
+        Binding::Verb { handler, state } => {
+            *state = Default::default();
+            let handler = plan.handlers.get(handler);
+            handler.is_some_and(|handler| written(handler) != EffectSummary::default())
+        }
+        _ => false,
+    }
+}
+
 /// What a template can load, open, style, run or trigger.
 #[derive(Default)]
 struct Page<'a> {
@@ -1620,6 +1703,9 @@ struct Page<'a> {
 
     /// The handler and the declared contract of each reviewed event.
     reviewed: BTreeSet<String>,
+
+    /// The field or column that each event of a component or guest writes.
+    fields: BTreeSet<String>,
 
     embedded: BTreeMap<SubPlanUseId, BTreeMap<InputId, Binding>>,
     guests: Vec<&'a GuestFrame>,
@@ -1702,7 +1788,11 @@ impl<'a> Page<'a> {
                 | TemplateNode::Hole { .. } => continue,
             };
             for (name, binding) in events {
-                page.events.push(format!("{name:?} {:?}", event(binding)));
+                let event = event(binding);
+                if let EventBindingTarget::FieldRef { reference } = &event.target {
+                    page.fields.insert(format!("{reference:?}"));
+                }
+                page.events.push(format!("{name:?} {event:?}"));
             }
         }
         page.events.sort();

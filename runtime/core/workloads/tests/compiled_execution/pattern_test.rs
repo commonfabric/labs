@@ -992,6 +992,127 @@ export const events=test("events",t=>{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+#[test]
+fn once_on_a_page_reads_a_whole_list() {
+    let report = run(
+        r#"import {pattern,handler,once,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={orders:Default<{text:string}[],[]>;shop:Default<string,"North">;got:Default<string,"">};
+const take=handler<{text:string},State>(({text},s)=>{s.got=`${s.got}${text};`;});
+const add=handler<{text:string},State>(({text},s)=>{s.orders.push({text});});
+export default pattern((s:PatternState<State>)=>{
+ const send=take(s);
+ const first=s.orders.at(0);
+ const sent=once(send,first===undefined?undefined:{text:`${first.text} ${s.shop} ${s.orders.length}`},s.orders.length);
+ return {send,add:add(s),got:s.got,[UI]:<div>{s.shop}{sent.pending}</div>};
+});"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const events=test("events",t=>{
+ const a=t.owner("ada");
+ const p=P({});
+ return [
+  a.sees(p.got,""),
+  a.sends(p.add,{text:"rye"}),
+  a.sees(p.got,"rye North 1;"),
+  a.sends(p.add,{text:"bun"}),
+  a.sees(p.got,"rye North 1;rye North 2;"),
+ ];
+});"#,
+        1,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn once_on_a_page_reads_a_wished_text() {
+    let report = run(
+        r#"import {pattern,handler,isReady,once,UI,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
+type State={text:Wish<string,"space","text">;n:Default<number,0>;got:Default<string,"">};
+const take=handler<{text:string},State>(({text},s)=>{s.got=`${s.got}${text};`;});
+const count=handler<{by:number},State>(({by},s)=>{s.n+=by;});
+export default pattern((s:PatternState<State>)=>{
+ const send=take(s);
+ const sent=once(send,isReady(s.text)?{text:`${s.text} ${s.n}`}:undefined,s.n);
+ return {send,count:count(s),got:s.got,[UI]:<div>{sent.pending}</div>};
+});"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const events=test("events",t=>{
+ const a=t.owner("ada");
+ const p=P({text:"rye"});
+ return [
+  a.sends(p.count,{by:1}),
+  a.sees(p.got,"rye 1;"),
+  a.sends(p.count,{by:1}),
+  a.sees(p.got,"rye 1;rye 2;"),
+ ];
+});"#,
+        1,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// The rule of `once` runs without arguments, whether or not an export other
+/// than `area` reads the event.
+#[test]
+fn once_is_sent_beside_an_export_with_arguments() {
+    let source = r#"import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={shop:Default<string,"">;got:Default<string,"">};
+const take=handler<{text:string},State>(({text},s)=>{s.got=`${s.got}${text};`;});
+const open=handler<{text:string},State>(({text},s)=>{s.shop=text;});
+export default pattern((s:PatternState<State>)=>{
+ const send=take(s);
+ const sent=once(send,s.shop===""?undefined:{text:s.shop});
+ return {send,open:open(s),got:s.got,OTHERS
+  area:(q:{text:string})=>`${q.text}${sent.pending}`};
+});"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const events=test("events",t=>{
+ const a=t.owner("ada");
+ const p=P({});
+ return [a.sends(p.open,{text:"North"}),a.sees(p.got,"North;")];
+});"#;
+    for others in ["waits:sent.pending,", ""] {
+        let report = run(&source.replace("OTHERS", others), test, 1, None);
+        assert_eq!(report.kind, ResultKind::Passed, "{report}");
+    }
+}
+
+/// The body has a list of requests, one for each row.
+#[test]
+fn once_for_each_row_is_sent_where_only_an_export_with_arguments_reads_it() {
+    let report = run(
+        r#"import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={orders:Default<{text:string}[],[]>;got:Default<string,"">};
+const take=handler<{text:string},State>(({text},s)=>{s.got=`${s.got}${text};`;});
+const add=handler<{text:string},State>(({text},s)=>{s.orders.push({text});});
+export default pattern((s:PatternState<State>)=>{
+ const send=take(s);
+ const sent=s.orders.map(order=>once(send,{text:order.text},order.text));
+ return {send,add:add(s),got:s.got,
+  area:(q:{text:string})=>`${q.text}${sent.some(one=>one.pending)}`};
+});"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const events=test("events",t=>{
+ const a=t.owner("ada");
+ const p=P({});
+ return [
+  a.sends(p.add,{text:"rye"}),
+  a.sees(p.got,"rye;"),
+  a.sends(p.add,{text:"oat"}),
+  a.sees(p.got,"rye;oat;"),
+ ];
+});"#,
+        1,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 // `cf test` predicts an event in the browser's executor before the server runs
 // it, so each view here also reads the record that a prediction wrote.
 #[test]

@@ -2,11 +2,11 @@
 //! its compiler lock. Collection occurrences are minted inside the writer turn.
 
 use super::*;
-use crate::{exec_core, protocol::ReasonClass};
+use crate::{exec_core, plans::verified::Declared, protocol::ReasonClass};
 use commonfabric_core_exec::space_instance::{
     AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
 };
-use commonfabric_core_kernel::{Clearance, FactoredLabel};
+use commonfabric_core_kernel::{Clearance, FactoredLabel, Label, MemoPosition, make_principal};
 use commonfabric_core_store::{
     instances::{ExternalInstance, Instance, InstanceSource},
     schema::Value,
@@ -28,6 +28,17 @@ pub(crate) fn has_reference(v: &Value) -> bool {
 
 fn invalid() -> AdminError {
     ReasonClass::Invalid.into()
+}
+
+/// Refuses, with `class`, inputs whose label cannot be recorded. A failure to read
+/// or write the database stays an error.
+fn refusal(class: ReasonClass) -> impl Fn(commonfabric_core_store::labels::Error) -> AdminError {
+    use commonfabric_core_store::{binding, labels::Error};
+    move |error| match error {
+        Error::Binding(error) => error.into(),
+        Error::Decode(_) => binding::Error::Format("Cannot read labels").into(),
+        Error::Kernel(_) | Error::Write(_) => class.into(),
+    }
 }
 
 #[derive(Default)]
@@ -490,7 +501,8 @@ impl Inputs {
         actor: PrincipalId,
     ) -> Result<InitialState> {
         let identity = store.space_identity()?;
-        let roles = roles(plan, &self.bindings).ok_or_else(invalid)?;
+        let mut classes = LabelStore::open(store).map_err(refusal(ReasonClass::Invalid))?;
+        let roles = roles(plan, &self.bindings, Some(&classes)).ok_or_else(invalid)?;
         // Compare authenticated role assignments after resolving all
         // arguments, independent of their order on the wire.
         for (&input, binding) in &self.bindings {
@@ -504,7 +516,7 @@ impl Inputs {
                 )
             {
                 let owner = store.read(|s| s.bindings(Id::from_bytes(edge.instance)))?;
-                if self::roles(plan, &owner).as_ref() != Some(&roles) {
+                if self::roles(plan, &owner, Some(&classes)).as_ref() != Some(&roles) {
                     return Err(invalid());
                 }
             }
@@ -517,7 +529,6 @@ impl Inputs {
                 shapes.push(exec_core::audience(def, &name, &roles).map_err(|_| invalid())?);
             }
         }
-        let mut classes = LabelStore::open(store).map_err(|_| invalid())?;
         classes
             .write(store, |tx| {
                 for label in shapes {
@@ -525,7 +536,7 @@ impl Inputs {
                 }
                 Ok(())
             })
-            .map_err(|_| invalid())?;
+            .map_err(refusal(ReasonClass::Invalid))?;
         let mut policy = BrowserPolicy::default();
         bind_roles(plan, &self.bindings, &mut policy, &classes, actor).ok_or_else(invalid)?;
         // RULING-PENDING(IDENT-26) Collection inputs materialize as
@@ -544,7 +555,7 @@ impl Inputs {
                 label.confidentiality.extend(shape.confidentiality);
                 let id = classes
                     .write(store, |tx| tx.intern_class(label))
-                    .map_err(|_| ReasonClass::Policy)?;
+                    .map_err(refusal(ReasonClass::Policy))?;
                 raised.insert(class, id);
             }
         }
@@ -583,7 +594,7 @@ impl Inputs {
                         Some(id) => id,
                         None => classes
                             .write(store, |tx| tx.intern_class_shape(&shape))
-                            .map_err(|_| ReasonClass::Policy)?,
+                            .map_err(refusal(ReasonClass::Policy))?,
                     };
                     row.visibility.insert(index, id);
                 }
@@ -614,8 +625,13 @@ impl Inputs {
 }
 
 fn parameters(plan: &ExecutablePlan) -> impl Iterator<Item = &AtomParameter> {
-    plan.policies
-        .values()
+    policy_parameters(plan.policies.values())
+}
+
+fn policy_parameters<'a>(
+    policies: impl Iterator<Item = &'a PolicyDef>,
+) -> impl Iterator<Item = &'a AtomParameter> {
+    policies
         .flat_map(|d| &d.confidentiality.clauses)
         .flat_map(|c| &c.alternatives)
         .flat_map(|a| &a.parameters)
@@ -636,31 +652,59 @@ pub(crate) fn uses_roles(plan: &ExecutablePlan) -> bool {
     parameters(plan).any(|p| matches!(p, AtomParameter::Input { .. }))
 }
 
+/// The people that each role names, or `None` where a role has nobody or not
+/// everyone may read who has it. A name can have an author, as one that a person
+/// chose in a page does.
 pub(crate) fn roles(
     plan: &ExecutablePlan,
     bindings: &BTreeMap<InputId, Binding>,
+    labels: Option<&LabelStore>,
 ) -> Option<BTreeMap<InputId, Vec<String>>> {
-    roles_with_references(plan, bindings, &References::new())
+    roles_with_references(plan, bindings, &References::new(), labels)
 }
 
 pub(crate) fn roles_with_references(
     plan: &ExecutablePlan,
     bindings: &BTreeMap<InputId, Binding>,
     references: &References,
+    labels: Option<&LabelStore>,
+) -> Option<BTreeMap<InputId, Vec<String>>> {
+    resolve_roles(parameters(plan), bindings, references, labels)
+}
+
+/// The rules that a plan declares about the readers of a stored field: those of
+/// its row and its own. A page reads a row with the same rules.
+fn reader_rules(plan: &ExecutablePlan, column: &FieldUse) -> Option<Vec<PolicyDef>> {
+    let relation = plan.relations.get(&column.relation)?;
+    let row = &relation.policies;
+    let field = relation.fields.get(&column.field)?.floor;
+    [row.existence, row.declared_floor, row.write_ceiling, field]
+        .into_iter()
+        .flatten()
+        .map(|id| plan.policies.get(&id).cloned())
+        .collect()
+}
+
+fn resolve_roles<'a>(
+    parameters: impl Iterator<Item = &'a AtomParameter>,
+    bindings: &BTreeMap<InputId, Binding>,
+    references: &References,
+    labels: Option<&LabelStore>,
 ) -> Option<BTreeMap<InputId, Vec<String>>> {
     let mut roles = BTreeMap::new();
+    let public = |class| labels.map_or(class == 0, |labels| labels.is_public(class));
     let principal = |v: &Value| {
         commonfabric_core_exec::space_instance::binding_principal(v).map(|did| did.to_string())
     };
-    for p in parameters(plan) {
+    for p in parameters {
         let AtomParameter::Input { input } = p else {
             continue;
         };
         let value = match &bindings.get(input)?.source {
-            Source::Value(v) if v.label == 0 => &v.value,
+            Source::Value(v) if public(v.label) => &v.value,
             Source::Reference(_) => {
                 let reference = references.get(input)?;
-                if reference.label != FactoredLabel::default() {
+                if !reference.is_public() {
                     return None;
                 }
                 &reference.value
@@ -684,25 +728,84 @@ pub(crate) fn roles_with_references(
 
 pub(crate) type References = BTreeMap<InputId, Reference>;
 
-/// The resolved label includes bound deadlines and can cross dictionaries.
+/// A value that an input takes from a field of another instance, with everything
+/// that decides who may read it.
 #[derive(Clone)]
 pub(crate) struct Reference {
     value: Value,
-    pub label: FactoredLabel,
+
+    /// The stored labels of the link, the instance, the row and the value. They
+    /// include bound deadlines and can cross dictionaries.
+    stored: FactoredLabel,
+
+    /// What the provider's plan declares, and who has the roles that it names.
+    rules: Vec<PolicyDef>,
+    roles: BTreeMap<InputId, Vec<String>>,
+
+    /// The evidence that the field's type requires, and what the value has.
+    required: Option<IntegrityExpr>,
+    evidence: FactoredLabel,
+    position: MemoPosition,
+
     pub expiry: Option<i64>,
 }
 
 impl Reference {
-    pub fn readable(&self, clearance: &Clearance, time: u64) -> bool {
-        self.expiry.is_none_or(|t| t >= time as i64) && clearance.allows(&self.label)
+    /// The label that the value has for one reader, because a rule can name the
+    /// person who reads (LABEL-72). Gives nothing if the value lacks evidence that
+    /// its type requires for this reader.
+    pub fn label(&self, reader: &str) -> Option<FactoredLabel> {
+        if !self.has_evidence(reader) {
+            return None;
+        }
+        let mut label = Label {
+            confidentiality: self.stored.confidentiality().to_vec(),
+            integrity: self.stored.integrity().to_vec(),
+        };
+        for rule in &self.rules {
+            let readers = exec_core::audience(rule, reader, &self.roles).ok()?;
+            label.confidentiality.extend(readers.confidentiality);
+        }
+        label.try_into().ok()
+    }
+
+    pub fn readable(&self, reader: &str, clearance: &Clearance, time: u64) -> bool {
+        self.expiry.is_none_or(|t| t >= time as i64)
+            && self.label(reader).is_some_and(|l| clearance.allows(&l))
+    }
+
+    fn has_evidence(&self, reader: &str) -> bool {
+        let Some(required) = &self.required else {
+            return true;
+        };
+        let Ok(floor) = exec_core::integrity_floor(required, reader) else {
+            return false;
+        };
+        let nobody = make_principal(0, &[]);
+        let requirement = Clearance::new(&nobody, &floor, self.position);
+        !floor.is_empty() && requirement.allows(&self.evidence)
+    }
+
+    /// Whether everyone may read the value.
+    fn is_public(&self) -> bool {
+        // Nobody has the empty name, so evidence that has to name the reader is
+        // missing here.
+        self.has_evidence("")
+            && self.stored.is_public()
+            && self
+                .rules
+                .iter()
+                .all(|rule| rule.confidentiality.clauses.is_empty())
     }
 }
 
-/// Resolves the source at the reader's snapshot.
+/// Resolves the source at the reader's snapshot. `plan` returns the plan that the
+/// source instance runs. It is asked for every link, so it should not decode one.
 pub(crate) fn reference(
     snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
     labels: &mut LabelStore,
     binding: &Binding,
+    plan: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
     live: impl Fn(Id) -> bool,
 ) -> commonfabric_core_store::binding::Result<Option<Reference>> {
     use commonfabric_core_store::labels::LabelPosition;
@@ -729,31 +832,78 @@ pub(crate) fn reference(
     {
         return Ok(None);
     }
+    // Each person or session has its own value of such a field, and a link has
+    // one value for every reader.
+    let column = FieldUse {
+        relation: key.relation,
+        field: FieldId(edge.field),
+    };
+    let Some(plan) = plan(src.plan)? else {
+        return Ok(None);
+    };
+    if plan.interface.field_scopes.contains_key(&column) {
+        return Ok(None);
+    }
+    let Some(rules) = reader_rules(&plan, &column) else {
+        return Ok(None);
+    };
+    let names_role = |p: &AtomParameter| matches!(p, AtomParameter::Input { .. });
+    let bindings = if policy_parameters(rules.iter()).any(names_role) {
+        snapshot.bindings(source)?
+    } else {
+        BTreeMap::new()
+    };
+    let instance = snapshot.instance_label(source)?.unwrap_or(0);
     Ok((|| {
         let value = stored.fields.get(&edge.field)?;
         if has_reference(value) {
             return None;
         }
-        let mut label = labels.label(edge.label)?.clone();
+        let link = labels.label(edge.label)?.clone();
+        let mut label = labels.join(&link, &labels.label(instance)?.clone()).ok()?;
+        let field = if stored.field_labels.contains_key(&edge.field) {
+            LabelPosition::Field(edge.field)
+        } else {
+            LabelPosition::RowDerived
+        };
+        let own = labels.row_label(snapshot, key, &stored, field).ok()?;
+        label = labels.join(&label, &own).ok()?;
         for position in [
+            LabelPosition::RowDeclared,
             LabelPosition::RowExistence,
             LabelPosition::RowLink,
-            if stored.field_labels.contains_key(&edge.field) {
-                LabelPosition::Field(edge.field)
-            } else {
-                LabelPosition::RowDerived
-            },
         ] {
-            let next = labels.row_label(snapshot, key, &stored, position).ok()?;
-            label = labels.join(&label, &next).ok()?;
+            let part = labels.row_label(snapshot, key, &stored, position).ok()?;
+            label = labels.join(&label, &part).ok()?;
         }
+        let evidence = Label {
+            confidentiality: vec![],
+            integrity: labels.dictionary().resolve(&own).ok()?.integrity().to_vec(),
+        };
         let label = labels.dictionary().resolve(&label).ok()?.clone();
         if !label.exchange_units().is_empty() {
             return None;
         }
+        let requirement = plan.relations[&column.relation].fields[&column.field]
+            .ty
+            .requires_integrity;
+        let required = match requirement {
+            Some(id) => Some(plan.policies.get(&id)?.integrity.clone()),
+            None => None,
+        };
         Some(Reference {
             value: value.clone(),
-            label,
+            stored: label,
+            roles: resolve_roles(
+                policy_parameters(rules.iter()),
+                &bindings,
+                &References::new(),
+                Some(labels),
+            )?,
+            rules,
+            required,
+            evidence: evidence.try_into().ok()?,
+            position: labels.position(),
             expiry: stored.expiry.map(|t| t.0),
         })
     })())
@@ -764,13 +914,14 @@ pub(crate) fn reference(
 pub(crate) fn apply_references(
     plan: &ExecutablePlan,
     references: &References,
+    reader: &str,
     world: &mut World,
     labels: &mut LabelDictionary,
 ) -> Option<()> {
     for (input, reference) in references {
         let (row, field) = world.inputs.get(input)?;
         let ty = plan.relations.get(&row.relation)?.fields.get(field)?.ty.ty;
-        let label = labels.intern(reference.label.clone()).ok()?;
+        let label = labels.intern(reference.label(reader)?).ok()?;
         let value = client::decode_field(plan, ty, reference.value.clone(), &label).ok()?;
         world.rows.get_mut(row)?.fields.insert(*field, value);
     }
@@ -800,7 +951,8 @@ pub(super) fn bind_roles(
     store: &LabelStore,
     actor: PrincipalId,
 ) -> Option<()> {
-    bind_roster(plan, &roles(plan, bindings)?, policy, store, actor)
+    let roles = roles(plan, bindings, Some(store))?;
+    bind_roster(plan, &roles, policy, store, actor)
 }
 
 pub(crate) fn bind_roster(
@@ -829,6 +981,7 @@ pub(crate) fn collection_owner(
     plan: &ExecutablePlan,
     relation: RelationId,
     bindings: &mut BTreeMap<InputId, Binding>,
+    labels: Option<&LabelStore>,
     live: impl Fn(Id) -> bool,
 ) -> commonfabric_core_store::binding::Result<Option<[u8; 32]>> {
     let def = &plan.relations[&relation];
@@ -850,8 +1003,8 @@ pub(crate) fn collection_owner(
                 let owner = snapshot.bindings(source)?;
                 if snapshot.instance_label(source)?.unwrap_or(0) != 0
                     || owner.contains_key(&input)
-                    || inputs::roles(plan, &owner)
-                        .is_none_or(|roles| Some(roles) != inputs::roles(plan, bindings))
+                    || inputs::roles(plan, &owner, labels)
+                        .is_none_or(|roles| Some(roles) != inputs::roles(plan, bindings, labels))
                 {
                     return Err(commonfabric_core_store::binding::Error::Format(
                         "Changed collection authority",
@@ -996,8 +1149,10 @@ fn validate_target(
         .requires
         .get(&interface)
         .ok_or_else(invalid)?;
-    let assets =
-        crate::http::PlanAssets::from_store(consumer.core.store(), hash).map_err(|_| invalid())?;
+    let assets = consumer
+        .application
+        .assets(consumer.core.store(), hash)
+        .map_err(|_| invalid())?;
     let reader = assets.root(hash).ok_or_else(invalid)?.installed.verified();
     if target.plan.interface.delegate.is_some() {
         // A minimum can span several plans. Verify each field against the
@@ -1052,7 +1207,9 @@ fn validate_target(
         }
         return Ok(target.hash);
     }
-    let providers = crate::http::PlanAssets::from_store(live.core.store(), target.hash)
+    let providers = live
+        .application
+        .assets(live.core.store(), target.hash)
         .map_err(|_| invalid())?;
     let provider = providers
         .root(target.hash)

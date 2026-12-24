@@ -30,6 +30,7 @@ pub use query::postings;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use query::{LookupCache, Slices};
 pub(crate) mod types;
+pub use types::with_presence;
 
 pub use query::{OutputRow, QueryOutput};
 
@@ -795,6 +796,8 @@ impl<'a> Evaluator<'a> {
 
     /// Captures a declared session input independently of a failed prediction.
     /// The wire carries no labels, so only public values qualify on this path.
+    /// The integrity of a value may be lost, because the server takes each value
+    /// as the sender's own (CLIENT-53).
     pub(crate) fn public_session_input(
         &self,
         key: &RowKey,
@@ -819,10 +822,7 @@ impl<'a> Evaluator<'a> {
         )
         .ok()?;
         require_available(&value, labels).ok()?;
-        fn public_value(value: &Datum, public: &TimedLabel) -> bool {
-            value.label == *public && value.children().all(|child| public_value(child, public))
-        }
-        (public_value(&value, &public)
+        (cfc::is_public(&value, labels)
             && cfc::readable(&value, self.session.clearance(), labels).ok()?)
         .then_some(value)
     }
@@ -899,12 +899,7 @@ impl<'a> Evaluator<'a> {
             .unwrap_or_else(|| Datum::new(Value::Undefined, labels.public()));
         value.label = cfc::declare(labels, &value.label, declared)?;
         value.label = cfc::observe(labels, &value.label, &binding)?;
-        if let TypeDef::Optional { .. } = self.plan.types[def.ty.0 as usize]
-            && !matches!(*value.value, Value::Some(_) | Value::Undefined)
-        {
-            value = Datum::new(Value::Some(value.clone()), value.label);
-        }
-        Ok(value)
+        Ok(with_presence(self.plan(), def.ty, value))
     }
 
     /// Reads an input that holds a list, for a view that shows its elements.

@@ -9,6 +9,7 @@ use crate::{
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel as kernel;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -33,7 +34,20 @@ pub struct Influence {
     pub dynamic: bool,
 }
 
+/// The file, start, length and name of a read. A read has the same place in
+/// every value that holds it.
+pub(crate) type ReadPlace = (String, u32, u32, String);
+
 impl Influence {
+    pub(crate) fn place(&self) -> ReadPlace {
+        (
+            self.file.clone(),
+            self.start,
+            self.length,
+            self.read.clone(),
+        )
+    }
+
     /// Whether this read, made on every path, is the read that `other` makes on
     /// some of them. The two are neighbors in the order of influences, because
     /// `dynamic` is the last field.
@@ -68,19 +82,22 @@ pub(crate) type Trace = BTreeSet<Rc<Influence>>;
 
 /// Joins the branch at a site with that of the earlier passes of its loops. A
 /// read made on every path covers the same read made on some of them.
-pub(crate) fn control(
-    branch: &Trace,
+pub(crate) fn control<'t>(
+    branch: &'t Trace,
     earlier: &Trace,
     file: &str,
     budget: &mut Budget,
-) -> Result<Trace, Error> {
+) -> Result<Cow<'t, Trace>, Error> {
+    if earlier.is_empty() {
+        return Ok(Cow::Borrowed(branch));
+    }
     budget.charge(file, TRACE_ENTRY_WORK * (branch.len() + earlier.len()))?;
     let covered = |read: &Rc<Influence>| {
         let before = branch.range::<Rc<Influence>, _>(..read).next_back();
         before.is_some_and(|certain| certain.covers(read))
     };
     let earlier = earlier.iter().filter(|read| !covered(read));
-    Ok(branch.iter().chain(earlier).cloned().collect())
+    Ok(Cow::Owned(branch.iter().chain(earlier).cloned().collect()))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -122,7 +139,7 @@ pub(crate) struct Sink {
     /// The first pass writes without these reads, so they cannot refuse the
     /// write here. The final branch of the handler has them, and admission
     /// checks each write against that one.
-    pub earlier: Trace,
+    pub earlier: Rc<Trace>,
     pub ceiling: Vec<PolicyId>,
     pub dynamic: bool,
 }
@@ -229,7 +246,7 @@ fn confidentiality(policy: &PolicyDef) -> Option<kernel::Label> {
     lower_bound(policy, false)
 }
 
-fn lower_bound(policy: &PolicyDef, public_guest_write: bool) -> Option<kernel::Label> {
+fn lower_bound(policy: &PolicyDef, public_destination: bool) -> Option<kernel::Label> {
     let mut confidentiality = vec![];
     for clause in &policy.confidentiality.clauses {
         let mut alternatives = vec![];
@@ -238,13 +255,14 @@ fn lower_bound(policy: &PolicyDef, public_guest_write: bool) -> Option<kernel::L
                 [AtomParameter::Principal { value }] => {
                     std::str::from_utf8(value.index_key()).ok()?.to_owned()
                 }
-                // For a public destination the choice of viewer cannot affect
+                // For a public destination the choice of reader cannot affect
                 // the kernel's verdict. A concrete identity is unnecessary.
                 [
                     AtomParameter::Context {
                         value: ContextValue::Principal,
-                    },
-                ] if public_guest_write => "viewer".to_owned(),
+                    }
+                    | AtomParameter::Input { .. },
+                ] if public_destination => "viewer".to_owned(),
                 _ => return None,
             };
             alternatives.push(match atom.kind {
@@ -312,6 +330,62 @@ pub(crate) fn expand(
     Ok(())
 }
 
+/// The reads that a value certainly has, with those of the inputs it holds.
+/// A read in `partial` might belong to another part of the same record or list.
+pub(crate) fn whole(
+    mut value: Trace,
+    partial: &BTreeSet<ReadPlace>,
+    bindings: &BTreeMap<InputId, Trace>,
+    budget: &mut Budget,
+) -> Result<Trace, Error> {
+    value.retain(|read| partial.is_empty() || !partial.contains(&read.place()));
+    expand(&mut value, bindings, budget)?;
+    Ok(value)
+}
+
+/// A property of a component that takes public data only.
+pub(crate) struct PublicProperty {
+    pub name: String,
+    pub at: Error,
+    pub value: Trace,
+}
+
+/// Refuses a value with a read whose declared readers are never everyone. The
+/// property could never show it: the server refuses the whole page, and in a
+/// nested pattern the browser leaves the property empty. Labels known only at
+/// run time, and `partial` reads, are left to the server and the browser.
+pub(crate) fn check_public(
+    definitions: &PlanTable<PolicyId, PolicyDef>,
+    properties: Vec<PublicProperty>,
+    partial: &BTreeSet<ReadPlace>,
+    bindings: &BTreeMap<InputId, Trace>,
+    budget: &mut Budget,
+) -> Result<(), Error> {
+    for PublicProperty {
+        name,
+        mut at,
+        value,
+    } in properties
+    {
+        budget.charge(&at.file, value.len())?;
+        let value = whole(value, partial, bindings, budget)?;
+        let private = value.iter().find(|read| {
+            read.policy
+                .and_then(|id| lower_bound(&definitions[&PolicyId(id)], true))
+                .is_some_and(|label| !kernel::can_write(&label, &kernel::Label::default()))
+        });
+        if let Some(read) = private {
+            at.message = format!(
+                "{name} takes public data only, but this value reads {} at {}, which is \
+                 Confidential. Show it as text instead, or leave it out of {name}",
+                read.read, read.location
+            );
+            return Err(at);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check(
     definitions: &PlanTable<PolicyId, PolicyDef>,
     sinks: Vec<Sink>,
@@ -332,7 +406,7 @@ pub(crate) fn check(
             .value
             .iter()
             .chain(&sink.branch)
-            .chain(&sink.earlier)
+            .chain(sink.earlier.iter())
             .chain(&sink.destination)
             .any(|read| {
                 read.input
@@ -348,13 +422,13 @@ pub(crate) fn check(
                 None,
                 budget,
             )?;
-            for trace in [
-                &mut sink.value,
-                &mut sink.branch,
-                &mut sink.earlier,
-                &mut sink.destination,
-            ] {
+            for trace in [&mut sink.value, &mut sink.branch, &mut sink.destination] {
                 expand(trace, bindings, budget)?;
+            }
+            if !sink.earlier.is_empty() {
+                // The writes of one pass share this trace, so this copies it.
+                budget.charge(&sink.at.file, TRACE_ENTRY_WORK * sink.earlier.len())?;
+                expand(Rc::make_mut(&mut sink.earlier), bindings, budget)?;
             }
             source.is_some().then_some(local)
         } else {
@@ -392,13 +466,14 @@ fn verdict(
     budget: &mut crate::limits::Budget,
 ) -> Result<Verdict, Error> {
     let mut at = sink.at;
+    let branch = control(&sink.branch, &sink.earlier, &at.file, budget)?;
     let inputs = sink
         .value
         .iter()
         .chain(&sink.branch)
         .chain(&sink.destination);
     let mut work = 0usize;
-    for read in inputs.clone().chain(&sink.earlier) {
+    for read in sink.value.iter().chain(&*branch).chain(&sink.destination) {
         work = work.saturating_add(
             128 + read.file.len()
                 + read.read.len()
@@ -567,7 +642,10 @@ fn verdict(
         at.severity = Severity::Error;
         return Err(at);
     }
-    let branch = control(&sink.branch, &sink.earlier, &at.file, budget)?;
+    let branch = match branch {
+        Cow::Borrowed(_) => sink.branch,
+        Cow::Owned(joined) => joined,
+    };
     Ok(Verdict {
         function: sink.site.function.0,
         block_path: sink.site.block_path,
@@ -784,6 +862,7 @@ pub(crate) fn derive(
                     let e = &plan.functions[function.0 as usize].effects;
                     effects.context.extend(e.context.iter().cloned());
                     effects.creates.extend(&e.creates);
+                    effects.creates_instances.extend(&e.creates_instances);
                     effects.effects.extend(&e.effects);
                     effects.sends.extend(e.sends.iter().cloned());
                     effects.writes.extend(e.writes.iter().cloned());

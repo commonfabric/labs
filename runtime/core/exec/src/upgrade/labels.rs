@@ -1,5 +1,6 @@
-//! Verifies carried evidence before applying declarations. The same class
-//! numbers are used across the space and its private layouts.
+//! Checks the evidence that stored rows carry against the declarations of a new
+//! plan. A declaration is not written into a row, because each read adds it.
+//! The same class numbers are used across the space and its private layouts.
 
 use commonfabric_core_kernel::{
     Atom, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, integrity_satisfies_floor,
@@ -60,85 +61,6 @@ impl Classes {
         Ok(())
     }
 
-    pub fn defaults(&mut self, plan: &ExecutablePlan) -> Result<()> {
-        for relation in plan.relations.values() {
-            for field in relation.fields.values().filter(|f| f.default.is_some()) {
-                self.intern(declaration(plan, field.floor)?)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Projects permanent field identifiers. An omitted default receives
-    /// only the field's confidentiality, even on an authenticated row.
-    pub fn project(
-        &self,
-        plan: &ExecutablePlan,
-        relation: RelationId,
-        row: &mut Row,
-    ) -> Result<()> {
-        Self::project_with(plan, relation, row, |label| {
-            self.ids
-                .get(&label)
-                .copied()
-                .ok_or(Error::InvalidGeneration)
-        })
-    }
-
-    /// Releases resolve default labels only for values they materialize.
-    /// A session-dependent default elsewhere has no principal during migration.
-    pub fn project_for_migration(
-        &mut self,
-        plan: &ExecutablePlan,
-        relation: RelationId,
-        row: &mut Row,
-    ) -> Result<()> {
-        Self::project_with(plan, relation, row, |label| self.intern(label))
-    }
-
-    fn project_with(
-        plan: &ExecutablePlan,
-        relation: RelationId,
-        row: &mut Row,
-        mut class: impl FnMut(FactoredLabel) -> Result<u32>,
-    ) -> Result<()> {
-        let def = &plan.relations[&relation];
-        row.fields
-            .retain(|id, _| def.fields.contains_key(&FieldId(*id)));
-        row.field_labels
-            .retain(|id, _| def.fields.contains_key(&FieldId(*id)));
-        row.reference_labels
-            .retain(|id, _| def.fields.contains_key(&FieldId(*id)));
-        row.visibility.retain(|index, _| match index {
-            Index::Declared(i) => def.indexes.contains_key(&SearchIndexId(*i)),
-            Index::Inverse(i) => def.fields.contains_key(&FieldId(*i)),
-            Index::Owner => true,
-        });
-        for (id, field) in &def.fields {
-            if row.fields.contains_key(&id.0) || row.field_labels.contains_key(&id.0) {
-                continue;
-            }
-            let Some(default) = field.default else {
-                continue;
-            };
-            let Constant::Value { value, .. } = &plan.constants[default.0 as usize] else {
-                return Err(Error::InvalidGeneration);
-            };
-            let datum = crate::eval::constant_datum(value, &LabelDictionary::new().public());
-            if !matches!(*datum.value, crate::Value::Undefined)
-                || matches!(plan.types[field.ty.ty.0 as usize], TypeDef::Unit)
-            {
-                row.fields.insert(
-                    id.0,
-                    crate::client::encode_field(plan, field.ty.ty, &datum)?,
-                );
-            }
-            let label = declaration(plan, field.floor)?;
-            row.field_labels.insert(id.0, class(label)?);
-        }
-        Ok(())
-    }
-
     /// Carries the evidence of the unchanged slot, without copying any
     /// evidence from the confidentiality bound.
     pub fn restrict(&mut self, class: u32, bound: u32) -> Result<u32> {
@@ -164,6 +86,25 @@ impl Classes {
         )
     }
 
+    /// Restricts who may know of `row` by the rules of the relation that it
+    /// comes from. A stored row does not hold them, and the relation that it
+    /// moves to can state others (LIFE-7).
+    pub fn keep_existence(
+        &mut self,
+        plan: &ExecutablePlan,
+        source: RelationId,
+        row: &mut Row,
+    ) -> Result<()> {
+        for id in existence_rules(plan, source) {
+            let bound = self.intern(declaration(plan, Some(id))?)?;
+            row.labels.existence = self.restrict(row.labels.existence, bound)?;
+        }
+        Ok(())
+    }
+
+    /// Projects `row` for `plan` and checks that its evidence meets each rule.
+    /// The row keeps the labels that its values brought. A rule that names the
+    /// people who may read is no part of them (LABEL-72).
     pub fn apply(
         &mut self,
         plan: &ExecutablePlan,
@@ -171,10 +112,9 @@ impl Classes {
         row: &mut Row,
         indexes: &[Index],
     ) -> Result<()> {
-        self.project_for_migration(plan, relation, row)?;
+        project(plan, relation, row)?;
         let def = &plan.relations[&relation];
         let p = &def.policies;
-        let mut base = row.labels.declared;
         for id in [
             p.declared_floor,
             p.write_ceiling,
@@ -185,49 +125,35 @@ impl Classes {
         .into_iter()
         .flatten()
         {
-            self.verify(
-                plan,
-                id,
-                Target::Relation(relation),
-                row.id,
-                row.labels.integrity,
-            )?;
-            let bound = self.intern(declaration(plan, Some(id))?)?;
-            base = self.restrict(base, bound)?;
+            let evidence = row.labels.integrity;
+            self.verify(plan, id, Target::Relation(relation), row.id, evidence)?;
         }
-        row.labels.declared = base;
-        row.labels.derived = self.restrict(row.labels.derived, base)?;
-        row.labels.link = self.restrict(row.labels.link, base)?;
-        row.labels.existence = self.restrict(row.labels.existence, base)?;
         if let Some(id) = p.existence {
-            self.verify(
-                plan,
-                id,
-                Target::Existence(relation),
-                row.id,
-                row.labels.existence,
-            )?;
-            let bound = self.intern(declaration(plan, Some(id))?)?;
-            row.labels.existence = self.restrict(row.labels.existence, bound)?;
+            let evidence = row.labels.existence;
+            self.verify(plan, id, Target::Existence(relation), row.id, evidence)?;
+        }
+
+        // A label of the whole row restricts each part of it.
+        let declared = row.labels.declared;
+        for class in [
+            &mut row.labels.derived,
+            &mut row.labels.link,
+            &mut row.labels.existence,
+        ] {
+            *class = self.restrict(*class, declared)?;
         }
         for (&field, slot) in &def.fields {
-            let mut class = row.field_labels.get(&field.0).copied().unwrap_or(
-                if row.fields.contains_key(&field.0) {
-                    row.labels.derived
-                } else {
-                    0
-                },
-            );
-            class = self.restrict(class, base)?;
+            let stored = row.fields.contains_key(&field.0);
+            let label = row.field_labels.get(&field.0).copied();
+            let class = label.unwrap_or(if stored { row.labels.derived } else { 0 });
             for id in [slot.floor, slot.write_ceiling, slot.ty.requires_integrity]
                 .into_iter()
                 .flatten()
             {
                 self.verify(plan, id, Target::Field(relation, field), row.id, class)?;
-                let bound = self.intern(declaration(plan, Some(id))?)?;
-                class = self.restrict(class, bound)?;
             }
-            if class != row.labels.derived || row.field_labels.contains_key(&field.0) {
+            if label.is_some() {
+                let class = self.restrict(class, declared)?;
                 row.field_labels.insert(field.0, class);
             }
         }
@@ -266,6 +192,46 @@ impl Classes {
     }
 }
 
+/// Reduces `row` to the fields and indexes of `plan` and supplies omitted
+/// defaults. A default comes from the source, so it has neither a label nor the
+/// evidence of the row's writer (LIFE-6). Each read adds the field's rule.
+pub(super) fn project(plan: &ExecutablePlan, relation: RelationId, row: &mut Row) -> Result<()> {
+    let def = &plan.relations[&relation];
+    row.fields
+        .retain(|id, _| def.fields.contains_key(&FieldId(*id)));
+    row.field_labels
+        .retain(|id, _| def.fields.contains_key(&FieldId(*id)));
+    row.reference_labels
+        .retain(|id, _| def.fields.contains_key(&FieldId(*id)));
+    row.visibility.retain(|index, _| match index {
+        Index::Declared(i) => def.indexes.contains_key(&SearchIndexId(*i)),
+        Index::Inverse(i) => def.fields.contains_key(&FieldId(*i)),
+        Index::Owner => true,
+    });
+    for (id, field) in &def.fields {
+        if row.fields.contains_key(&id.0) || row.field_labels.contains_key(&id.0) {
+            continue;
+        }
+        let Some(default) = field.default else {
+            continue;
+        };
+        let Constant::Value { value, .. } = &plan.constants[default.0 as usize] else {
+            return Err(Error::InvalidGeneration);
+        };
+        let datum = crate::eval::constant_datum(value, &LabelDictionary::new().public());
+        if !matches!(*datum.value, crate::Value::Undefined)
+            || matches!(plan.types[field.ty.ty.0 as usize], TypeDef::Unit)
+        {
+            row.fields.insert(
+                id.0,
+                crate::client::encode_field(plan, field.ty.ty, &datum)?,
+            );
+        }
+        row.field_labels.insert(id.0, 0);
+    }
+    Ok(())
+}
+
 fn satisfies(expr: &IntegrityExpr, evidence: &[IntegrityAtom]) -> bool {
     match expr {
         IntegrityExpr::None => true,
@@ -295,6 +261,21 @@ fn satisfies(expr: &IntegrityExpr, evidence: &[IntegrityAtom]) -> bool {
             integrity_satisfies_floor(evidence, &[pattern], &Default::default())
         }
     }
+}
+
+/// The rules of a relation that restrict who may know of its rows. Every read
+/// of a row adds them, and its ceiling is one (LABEL-80).
+pub(super) fn existence_rules(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+) -> impl Iterator<Item = PolicyId> {
+    let policies = &plan.relations[&relation].policies;
+    let ids = [
+        policies.declared_floor,
+        policies.existence,
+        policies.write_ceiling,
+    ];
+    ids.into_iter().flatten()
 }
 
 pub(super) fn declaration(

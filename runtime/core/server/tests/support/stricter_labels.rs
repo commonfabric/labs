@@ -1,0 +1,432 @@
+//! An update that makes a label stricter writes nothing into stored rows. Each
+//! way of reading adds the installed label, so it closes those rows as well.
+
+use super::instance_bindings::{SPACE_WISH, instance, pattern, removes};
+use super::*;
+
+/// Each alias stands for the rule of one part of the state, and of the output
+/// that shows it. A test puts what the page shows in the place of `PAGE`.
+const SHELF: &str = r#"
+import {
+    handler, pattern, searchText, UI, type JSX, type PatternState, type Default, type Confidential,
+    type PerUser, type Text, type Verb,
+} from '@commonfabric/pattern-language';
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
+type Title<T> = T;
+type Body<T> = T;
+type Words<T> = T;
+type Items<T> = T;
+interface Item { rank: number; text: Words<string> }
+type State = {
+    title: Title<Default<string, "empty">>;
+    body: Body<Default<Text, "abc">>;
+    items: Items<Default<Item[], []>>;
+    draft: PerUser<Default<string, "">>;
+};
+type Output = {
+    add: Verb<void>;
+    title: Title<string>;
+    [UI]: JSX.Element;
+};
+const add = handler<void, State>((_, s) => {
+    s.title = "alpha";
+    s.items.push({ rank: 1, text: "alpha" });
+});
+export const Shelf = pattern<State, Output>((s: PatternState<State>) => ({
+    add: add(s),
+    title: s.title,
+    [UI]: <main>PAGE</main>,
+}));
+"#;
+
+/// A part of the state, and a place that shows it: an output of `Shelf`, what
+/// the page holds, and the text that a reader receives. A withheld value can
+/// close its whole page, so each way of reading has a page of its own.
+const PLACES: [(&str, &str, &str, &str); 7] = [
+    ("Title", "title", "", "alpha"),
+    ("Body", "[UI]", "<cf-code-editor $value={s.body} />", "abc"),
+    ("Words", "[UI]", LIST, "list alpha"),
+    ("Items", "[UI]", LIST, "list alpha"),
+    (
+        "Words",
+        "[UI]",
+        r#"{s.items.toSorted((a, b) => a.rank - b.rank).slice(0, 5)
+            .map(item => <p>{"window " + item.text}</p>)}"#,
+        "window alpha",
+    ),
+    (
+        "Words",
+        "[UI]",
+        r#"{searchText(s.items, "alpha", { fields: item => [item.text] })
+            .map(hit => <p>{"search " + hit.row.text}</p>)}"#,
+        "search alpha",
+    ),
+    (
+        "Words",
+        "[UI]",
+        r#"<p>{s.items.some(item => item.text === "alpha") ? "matches" : "differs"}</p>"#,
+        "matches",
+    ),
+];
+const LIST: &str = r#"{s.items.map(item => <p>{"list " + item.text}</p>)}"#;
+
+const OWNER: u8 = 1;
+const OTHER: u8 = 2;
+
+/// An installed `Shelf` whose title and only item hold `alpha`. Another person
+/// can write in its space.
+struct Shelf {
+    server: Server,
+    owner: Socket,
+    other: Socket,
+    shelf: Space,
+    space: Space,
+    lock: commonfabric_core_compiler::PlanLock,
+    source: String,
+    _dir: tempfile::TempDir,
+}
+
+/// Whether a message holds `text`, in either of its two encodings.
+fn holds(bytes: &[u8], text: &str) -> bool {
+    let units: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let holds = |text: &[u8]| bytes.windows(text.len()).any(|v| v == text);
+    holds(&units) || holds(text.as_bytes())
+}
+
+/// Installs `source` in the space with this number, as its `root` or beside it.
+/// Returns the instance, its lock, and the directory of the space.
+async fn install(
+    server: &Server,
+    number: u8,
+    source: &str,
+    root: bool,
+) -> (Space, commonfabric_core_compiler::PlanLock, Space) {
+    let modules = [("main.tsx", source)];
+    let bindings = |_: &_| Default::default();
+    let (frame, lock, space) =
+        install_instance(server, number, "main.tsx", &modules, bindings, root).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let instance = instance.as_slice().try_into().unwrap();
+    ((space.0, instance), lock, space)
+}
+
+impl Shelf {
+    async fn start(page: &str) -> Self {
+        Self::install(page, false).await
+    }
+
+    async fn install(page: &str, root: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let source = SHELF.replace("PAGE", page);
+        let (shelf, lock, space) = install(&server, 11, &source, root).await;
+        let mut owner = server.connect(OWNER).await;
+        invoke_unit(&mut owner, shelf, "add", 5).await;
+        Self {
+            owner,
+            other: server.connect(OTHER).await,
+            server,
+            shelf,
+            space,
+            lock,
+            source,
+            _dir: dir,
+        }
+    }
+
+    fn view(&self, name: &str) -> u32 {
+        self.lock.views.active[&format!("entry#Shelf.{name}")]
+    }
+
+    /// Whether a browser of person `reader` receives `text` from `view`. A view
+    /// that is refused shows nothing.
+    async fn shows(&self, reader: u8, branch: Option<u64>, view: &str, text: &str) -> bool {
+        let view = self.view(view);
+        self.receives(reader, branch, self.shelf, view, text).await
+    }
+
+    async fn receives(
+        &self,
+        reader: u8,
+        branch: Option<u64>,
+        target: Space,
+        view: u32,
+        text: &str,
+    ) -> bool {
+        let request = subscription(target.0, target.1, view);
+        let request = ClientMessage::decode(&request).unwrap();
+        let url = format!("ws://{}/ws", self.server.addr);
+        let mut browser = socket::authenticate_url(url, reader).await;
+        let bytes = exchange(&mut browser, request.encode_scoped(branch).unwrap()).await;
+        match ServerMessage::decode(&bytes).unwrap() {
+            ServerMessage::First(_) => {}
+            ServerMessage::Refusal(RefusalMessage {
+                reason: Refusal::NotFound | Refusal::Refused,
+                ..
+            }) => return false,
+            other => panic!("{other:?}"),
+        }
+        holds(&bytes, text)
+    }
+
+    async fn fork(&mut self, n: u8) -> u64 {
+        let mut reader = self.server.connect(OTHER).await;
+        let position = subscribe(&mut reader, self.space, 9).await.positions;
+        let base = one(position.space.to_le_bytes());
+        let fork = event(self.space, n, SpaceVerbId::Branch, base, None);
+        let frame = invoke(&mut self.other, fork).await;
+        let Value::Bytes(id) = result(&frame) else {
+            panic!("{frame:?}")
+        };
+        u64::from_le_bytes(id.as_slice().try_into().unwrap())
+    }
+
+    /// Saves the source with a rule for each of `parts`, and with `edits`.
+    /// Returns the notices about stored rows.
+    async fn restrict(&mut self, parts: &[&str], edits: &[(&str, &str)]) -> Vec<String> {
+        let mut source = self.source.clone();
+        let rules = parts.iter().map(|part| {
+            let alias = format!("type {part}<T> = ");
+            (
+                format!("{alias}T;"),
+                format!("{alias}Confidential<T, Owner>;"),
+            )
+        });
+        let edits = edits.iter().map(|&(from, to)| (from.into(), to.into()));
+        for (from, to) in rules.chain(edits) {
+            assert_eq!(source.matches(&*from).count(), 1, "{from}");
+            source = source.replace(&*from, &to);
+        }
+        let message = SourceMessage::SavePattern {
+            request_id: 4,
+            space: self.space.0.to_vec(),
+            expected_plan_hash: None,
+            lock_mode: LockMode::Update,
+            bundle: SourceBundle {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), source.replace("OWNER", &did(&id(1))))].into(),
+                lock: Some(self.lock.to_json().unwrap().into_bytes()),
+            },
+        };
+        let options = options(30, Condition::ExpectedRevision(1));
+        let (saved, _) = save_message(&mut self.owner, message, options).await;
+        let SaveResult::Accepted { diagnostics, .. } = saved else {
+            panic!("{saved:?}")
+        };
+        let notices = diagnostics.into_iter().filter(|d| d.rule == "stored-rows");
+        notices.map(|d| d.message).collect()
+    }
+
+    /// Installs a `Book` in another space. Its list links to the shelf, and it
+    /// keeps a copy of the title. Returns the instance, its view of the titles,
+    /// and a call that copies the title again.
+    async fn book(&mut self) -> (Space, u32, EventMessage) {
+        use commonfabric_core_protocol::argument::{Argument, encode_arguments};
+        use commonfabric_core_protocol::describe::Type;
+        let (book, book_lock, _) = install(&self.server, 10, BOOK, false).await;
+        let describe = Describe {
+            request_id: 1,
+            space: book.0,
+            instance: book.1,
+        };
+        let bytes = exchange(&mut self.other, describe.encode().unwrap()).await;
+        let described = Described::decode(&bytes).unwrap();
+        let call = |name: &str, n| {
+            let verb = described.exports.iter().find(|e| e.name == name).unwrap();
+            let Some(Type::Record(fields)) = &verb.event else {
+                panic!()
+            };
+            let piece = Argument::ExternalInstance {
+                space: self.shelf.0,
+                instance: self.shelf.1,
+            };
+            let bytes = encode_arguments(&[(fields[0].id, piece)].into()).unwrap();
+            let mut message = event(book, n, SpaceVerbId::Leave, bytes, None);
+            message.handler = verb.id;
+            message.plan = Some(described.plan_hash.0);
+            message
+        };
+        let calls = [call("append", 5), call("copy", 6), call("copy", 7)];
+        let address = format!(
+            "cf://{}/{}/cfrow1:{}",
+            self.server.addr,
+            did(&self.shelf.0),
+            hex::encode(self.shelf.1)
+        );
+        assert!(matches!(
+            lookup_address(&mut self.other, address).await,
+            Resolved::Found { .. }
+        ));
+        // `Book` keeps a copy for all its readers, so the title has to be public.
+        let public = SpaceVerb::Grant(Subject::Everyone, Role::Reader);
+        commit(&mut self.owner, self.space, 19, public).await;
+        let [append, before, after] = calls;
+        for message in [append, before] {
+            let frame = invoke(&mut self.other, message).await;
+            assert_eq!(result(&frame), &Value::Unit);
+        }
+        let titles = book_lock.views.active["entry#Book.titles"];
+        assert_value(
+            &rows(&mut self.other, book, titles, None).await,
+            Value::text(&"alpha".into()),
+        );
+        (book, titles, after)
+    }
+}
+
+#[tokio::test]
+async fn a_stricter_label_closes_stored_rows() {
+    for (part, view, page, text) in PLACES {
+        let mut shelf = Shelf::start(page).await;
+        // Only an owner of the space forks a branch. The label still names the
+        // first person alone.
+        let promote = SpaceVerb::Grant(person(OTHER), Role::Owner);
+        commit(&mut shelf.owner, shelf.space, 19, promote).await;
+        let earlier = shelf.fork(20).await;
+        for branch in [None, Some(earlier)] {
+            let open = shelf.shows(OTHER, branch, view, text).await;
+            assert!(open, "{text} before the save, branch {branch:?}");
+        }
+        assert_eq!(shelf.restrict(&[part], &[]).await, [] as [&str; 0]);
+        let later = shelf.fork(21).await;
+        for branch in [None, Some(earlier), Some(later)] {
+            let open = shelf.shows(OTHER, branch, view, text).await;
+            assert!(!open, "{part}: {text} after the save, branch {branch:?}");
+            let open = shelf.shows(OWNER, branch, view, text).await;
+            assert!(open, "{part}: {text} for the owner, branch {branch:?}");
+        }
+        shelf.server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_stricter_label_closes_stored_rows_for_another_space() {
+    let mut shelf = Shelf::start("").await;
+    let (book, titles, after) = shelf.book().await;
+
+    shelf.restrict(&["Title"], &[]).await;
+    assert_value(
+        &rows(&mut shelf.owner, book, titles, None).await,
+        Value::text(&"alpha".into()),
+    );
+    assert_hidden(&mut shelf.other, book, titles).await;
+    let frame = invoke(&mut shelf.other, after).await;
+    assert!(
+        matches!(frame.outcomes[0].kind, Outcome::Refused { .. }),
+        "{frame:?}"
+    );
+    shelf.server.stop().await;
+}
+
+/// A page that is open during the save loses the value too, also one in another
+/// space that links to the instance.
+#[tokio::test]
+async fn a_stricter_label_withdraws_the_value_from_open_pages() {
+    let mut shelf = Shelf::start(LIST).await;
+    let (book, titles, _) = shelf.book().await;
+    let mut pages = Vec::new();
+    for (target, view) in [
+        (shelf.shelf, shelf.view("title")),
+        (shelf.shelf, shelf.view("[UI]")),
+        (book, titles),
+    ] {
+        let url = format!("ws://{}/ws", shelf.server.addr);
+        let mut page = socket::authenticate_url(url, OTHER).await;
+        let bytes = exchange(&mut page, subscription(target.0, target.1, view)).await;
+        assert!(holds(&bytes, "alpha"), "view {view} before the save");
+        pages.push((view, page));
+    }
+    shelf.restrict(&["Title", "Words"], &[]).await;
+    invoke_unit(&mut shelf.owner, shelf.shelf, "add", 6).await;
+    for (view, page) in &mut pages {
+        loop {
+            let message = timeout(LIMIT, page.next()).await;
+            let message = message.unwrap_or_else(|_| panic!("view {view} keeps the value"));
+            // An installation ends the sessions of its space.
+            let Some(Ok(Message::Binary(bytes))) = message else {
+                break;
+            };
+            assert!(!holds(&bytes, "alpha"), "view {view} after the save");
+            if let ServerMessage::Refusal(_) = ServerMessage::decode(&bytes).unwrap() {
+                break;
+            }
+            let (frame, ended) = FrameMessage::decode_batch(&bytes).unwrap();
+            let mut deltas = frame.deltas.iter();
+            if !ended.is_empty() || deltas.any(|d| removes(&d.delta)) {
+                break;
+            }
+        }
+    }
+    shelf.server.stop().await;
+}
+
+/// A wish reads what the root of its space declares now.
+#[tokio::test]
+async fn a_stricter_label_withholds_the_value_from_a_wish() {
+    let mut shelf = Shelf::install("", true).await;
+    let wish = pattern(&mut shelf.owner, shelf.space, SPACE_WISH, 21).await;
+    let page = instance(&mut shelf.owner, shelf.space, &wish, 22, &[]).await;
+    let view = wish.views.active["entry#Page.[UI]"];
+    for reader in [OWNER, OTHER] {
+        let open = shelf.receives(reader, None, page, view, "alpha").await;
+        assert!(open, "person {reader} before the save");
+    }
+    shelf.restrict(&["Title"], &[]).await;
+    let open = shelf.receives(OWNER, None, page, view, "alpha").await;
+    assert!(open, "the owner after the save");
+    let other = shelf.receives(OTHER, None, page, view, "missing").await;
+    assert!(other, "another person after the save");
+    let open = shelf.receives(OTHER, None, page, view, "alpha").await;
+    assert!(!open, "another person after the save");
+    shelf.server.stop().await;
+}
+
+/// A new field with a label starts with the default of its declaration in rows
+/// that are already stored.
+#[tokio::test]
+async fn a_save_adds_a_private_field_to_stored_rows() {
+    let mut shelf = Shelf::start(LIST).await;
+    let notes = r#"text: Words<string>; note: Confidential<Default<string, "unread">, Owner> }"#;
+    let edits = [
+        ("text: Words<string> }", notes),
+        (r#"{"list " + item.text}"#, "{item.note}"),
+    ];
+    shelf.restrict(&[], &edits).await;
+    assert!(shelf.shows(OWNER, None, "[UI]", "unread").await);
+    assert!(!shelf.shows(OTHER, None, "[UI]", "unread").await);
+    shelf.server.stop().await;
+}
+
+/// `CurrentPrincipal` in a declaration is whoever reads, so such a rule closes
+/// no row by itself. The save says so for the rows that people share. A draft of
+/// one person has no other reader.
+#[tokio::test]
+async fn a_save_tells_that_a_rule_for_the_current_person_leaves_stored_rows_open() {
+    let current = [
+        (
+            "type Confidential,",
+            "type Confidential, type CurrentPrincipal,",
+        ),
+        (r#"subject: "OWNER""#, "subject: CurrentPrincipal"),
+        (
+            r#"PerUser<Default<string, "">>"#,
+            r#"PerUser<Confidential<Default<string, "">, Owner>>"#,
+        ),
+    ];
+    let mut shelf = Shelf::start(&PLACES.map(|(_, _, page, _)| page).concat()).await;
+    let notices = shelf.restrict(&["Title", "Words"], &current).await;
+    let named = ["title`", "text`"].map(|name| {
+        let about = |notice: &&String| {
+            notice.contains(name) && notice.contains("already stored nor a new row")
+        };
+        notices.iter().filter(about).count()
+    });
+    assert_eq!((notices.len(), named), (2, [1, 1]), "{notices:?}");
+    for (_, view, _, text) in PLACES {
+        let open = shelf.shows(OTHER, None, view, text).await;
+        assert!(open, "{text}");
+    }
+    shelf.server.stop().await;
+}
