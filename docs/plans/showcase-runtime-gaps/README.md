@@ -27,11 +27,12 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 6 | An event arrow can use what the event sends |  | | | ☐ | | | ☐ | ☐ | not started; after 5 |
 | 7 | Where a press or a drop happened |  | | | ☐ | | | ☐ | ☐ | not started; after 6 |
 | 21 | A page with a required wish can be the root of a space | SHOW-40 | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 1 |
-| 25 | A button can use an action of an instance of which the page shows nothing else | SHOW-44 | fix session "button fixes" | | ✅ | #11024 | `a8dd398ca1` | ☐ | ✅ | merged; the confirmer runs the cases again with a new build of `main` |
+| 25 | A button can use an action of an instance of which the page shows nothing else | SHOW-44 | fix session "button fixes" | | ✅ | #11024 | `a8dd398ca1` | ✅ | ✅ | works at `db9bcb85f0` |
 | 26 | A button in another view can use an action that also writes a tab value | SHOW-4 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | #11018 is merged, so it can start; decided: the value belongs to the tab in which the button is pressed; still broken after #10874 |
 | 27 | A refused press leaves the page as it is | SHOW-32 | | | ☐ | | | ☐ | ☐ | not started; happens in every run of the script |
 | 28 | A row that uses many shared values is not refused as too large | SHOW-45 | session of #10885 | | ☐ | | | ☐ | ☐ | asked on 23 December; since #10885, not #10882 |
 | 29 | A list that uses an unavailable value is missing only at its own place | SHOW-46 | Showcase builder | `claude/showcase-list-unavailable` | ☐ | | | ☐ | ☐ | reproduced with a wish that does not fit; on top of #11056; before item 24 |
+| 30 | A page shows that a call of `once` is done | SHOW-47 | | | ☐ | | | ☐ | ☐ | not started; found while SHOW-18 was run again |
 
 ### Items that already have an owner
 
@@ -45,9 +46,9 @@ Fix sessions started before this plan keep these. Do not start them.
 | SHOW-9 | A removed instance locks its space | fix session "removed instances" | #10888 | Waits for #10901 |
 | SHOW-10 | Plans loaded on each press | fix session "keep plans" | #10886 | Green |
 | SHOW-14 | Fast typing or a held key ends the session | fix session "pages" | #10977 | Merged (30ca87f7ef); **works** at `1d2a12c20f`. Not covered: a page that closes with more waiting events than fit loses the rest |
-| SHOW-18 | A `once` event of a person does not come from the browser | fix session "pages" | #10999, #11000 | Merged (bf42b683e0, c7d6902847); to be run again by the confirmer |
-| SHOW-17 | A plain input that nothing reads breaks browser handlers | fix session "pages" | #10974 | Merged (e0765889db); to be run again by the confirmer |
-| SHOW-16 | A tab value that a handler writes after reading stored rows is lost | fix session "pages" | #11018 | Merged (db9bcb85f0); to be run again by the confirmer |
+| SHOW-18 | A `once` event of a person does not come from the browser | fix session "pages" | #10999, #11000 | Merged (bf42b683e0, c7d6902847); **works** at `db9bcb85f0`. Found on the way: item 30 |
+| SHOW-17 | A plain input that nothing reads breaks browser handlers | fix session "pages" | #10974 | Merged (e0765889db); **works** at `db9bcb85f0` |
+| SHOW-16 | A tab value that a handler writes after reading stored rows is lost | fix session "pages" | #11018 | Merged (db9bcb85f0); **works** at `db9bcb85f0` |
 | SHOW-15 | Tab values are lost | fix session "pages" | | In work |
 | SHOW-19 | A profile or home in use refuses a press | fix session "keep plans" | #10959 | Review findings being fixed |
 | SHOW-20, SHOW-21 | Unread wishes cost much; a wish in a part of a page | fix session "keep plans" | | 21 building, 20 next |
@@ -59,8 +60,8 @@ Fix sessions started before this plan keep these. Do not start them.
 | SIDE-18, SIDE-20 | Name the limit that stopped a page; hide a sub-pattern | fix session "pages" | #10909, #10911 | Both merged (#10909 as 1817dc6e53) |
 | | A stored list passed to a child pattern | fix session "pages" | #10908 | Merged (9641771a40), and works |
 | SIDE-21 | A refusal is out of view on a long page | fix session "refusals" | #10952 | In work |
-| SIDE-22 | The message of a handler that throws is not shown in the browser | fix session "pages" | #11015 | Merged (98e310d9d2); to be run again by the confirmer |
-| SHOW-35 | A reader's button cannot send a verb that `cf call` can | fix session "button fixes" | #11055 | Merged (fcc3132c2e); to be run again by the confirmer |
+| SIDE-22 | The message of a handler that throws is not shown in the browser | fix session "pages" | #11015 | Merged (98e310d9d2); **works** at `db9bcb85f0` |
+| SHOW-35 | A reader's button cannot send a verb that `cf call` can | fix session "button fixes" | #11055 | Merged (fcc3132c2e); **works** at `db9bcb85f0` |
 | | A daily budget for model calls | "model call budgets" | | Specification being written |
 
 The runtime review's own work that touches the same places: page leaks (#10891: `lower/data.rs`, `lower/view.rs`, verify,
@@ -602,6 +603,29 @@ place. The rest of the view stays. A view that repeats over it draws nothing the
 - [ ] A value that is withheld from the reader gives the same result, and the reason tells nothing about it.
 - [ ] A handler that uses such a list is refused, and does not run with an empty one.
 
+### 30. A page shows that a call of `once` is done
+
+Test pattern: [`cases/30-finished-call`](cases/30-finished-call).
+
+**Fault.** `once(send, event).pending` stays true in the browser after the call is done, also after a reload. The stored value
+that the call wrote is on the same page. `cf read` of the same page by the same person gives false. This holds for a call of
+the creator and for `once<PerUser<…>>`, and for `pending` that is read in the view or through a constant. A page that says
+"Waiting" while a call runs says it for good. Seen at `db9bcb85f0` in Chrome with three people, and at `1d2a12c20f` for the
+call of a person, so the fixes of SHOW-18 did not cause it.
+
+The cause is not known. I did not check `error`, `result`, or the values of `agent` and `fetchJson`.
+
+**Build.**
+- The page gets the same state of a call as `cf read`: waiting, then its result or its error.
+
+**Confirm.**
+- [ ] The test pattern opened by two people: "no" on all lines for the person's own call, and the line "Shown while it waits."
+      is gone. The creator's call changes to "no" after the creator changes something.
+- [ ] The value changes in a page that is open while the call finishes, without a reload.
+- [ ] A call that is refused shows its `error` in the page.
+- [ ] The same two states for a call in a `map`, and for `fetchJson` or `agent`.
+- [ ] One person's result is not sent to another person's browser.
+
 ## Batch 2
 
 Not to be started yet. The confirmer writes a spec for each when batch 1 is under way.
@@ -662,6 +686,11 @@ Run on `main` at `eaf2a5ecd3` with a server and people made for this. The browse
 | SHOW-32 | A refused signature replaces the page with an error | **Still broken.** Item 27 |
 | SHOW-33 | No waiting state inside labeled groups, lists and full-width pages | **Still broken,** in all three. A plain button on the same page shows it |
 | SHOW-34 | A board called from another view finds no profile of the caller | **Works** in the same space, three times right after a start of the server and once later. Calls into another space are #10875. Found on the way: item 25 |
-| SHOW-35 | A reader's button cannot send a verb that `cf call` can | **Still broken:** `not-found`. `cf call` by the same person is committed |
+| SHOW-35 | A reader's button cannot send a verb that `cf call` can | **Works** at `db9bcb85f0`. A person who may only read pressed Vote, and the count went from 1 to 2 |
+| SHOW-44 | A button cannot use an action of an instance of which the page shows nothing else | **Works** at `db9bcb85f0`, with and without another field shown |
+| SHOW-16 | A tab value that a handler writes after reading stored rows is lost | **Works** at `db9bcb85f0` ([`retests/tab-value`](cases/retests/tab-value)) |
+| SHOW-17 | A plain input that nothing reads breaks browser handlers | **Works** at `db9bcb85f0` in three cases ([`retests/unused-input`](cases/retests/unused-input) is one). The fix is in the compiler, so a pattern that an older build saved has to be saved again |
+| SHOW-18 | A `once` event of a person does not come from the browser | **Works** at `db9bcb85f0` ([`retests/greeting`](cases/retests/greeting)). The greeting is there when a person first opens the page, once for each person. The page still says that the call waits: item 30 |
+| SIDE-22 | The message of a handler that throws is not shown in the browser | **Works** at `db9bcb85f0` ([`retests/thrown-message`](cases/retests/thrown-message)). The message appears, and the next good press removes it |
 
 SHOW-28, 29 and 33 are small and have no item yet. SHOW-35 has an owner, see above. Whoever takes one adds a line to the status table.
