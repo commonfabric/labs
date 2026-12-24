@@ -6,7 +6,8 @@
  * A difference fails nothing by itself. A compiler change may relax a label,
  * and a reviewer has to see that it does. The task fails where it cannot
  * compare, where the comparison finds something and the compiler has no higher
- * version, and where an earlier version no longer has its line. Only the
+ * version, where the line of the new version does not name an effect in `NAMED`
+ * or a refusal, and where an earlier version no longer has its line. Only the
  * version tells whether an installed plan comes from an earlier compiler, also
  * where the change is in the verifier.
  *
@@ -79,6 +80,27 @@ export interface Compilers {
 
 /** The list whose length is the compiler's version. */
 const VERSIONS = "runtime/core/compiler/src/version.rs";
+
+/**
+ * The kinds of difference that a change has to name at the end of its line in
+ * the version list. A refusal is named too, as `REFUSED`.
+ */
+export const NAMED = [
+  "confidentiality relaxed",
+  "integrity relaxed",
+  "writers",
+  "identifier retired",
+];
+const REFUSED = "refused";
+
+/**
+ * Said beside a looser label. It can go when a handler that reads a value and
+ * writes it back is no longer refused because of the label that the value was
+ * stored with.
+ */
+const LOOSER =
+  "This change loosens a label. Do not merge it before handlers can write " +
+  "back values stored under the old label.";
 
 /** The kind of a difference that the comparison did not look into. */
 const CODE = "code";
@@ -290,16 +312,40 @@ export function report(
   return lines.join("\n") + "\n";
 }
 
+/** Returns `files` as a list that names the first few. */
+function some(files: Iterable<string>): string {
+  const all = [...files];
+  return all.slice(0, 5).join(", ") +
+    (all.length > 5 ? ` and ${all.length - 5} more` : "");
+}
+
 /** Returns a warning for each group that a reviewer has to look at. */
 export function warnings(compared: Compared[]): string[] {
   return groups(compared)
     .filter(({ urgent }) => urgent)
     .map(({ kind, part, files }) =>
       `${kind}${part === "" ? "" : ` (${part})`} in ${files.size} unchanged ` +
-      `${files.size === 1 ? "pattern" : "patterns"}: ` +
-      [...files.keys()].slice(0, 5).join(", ") +
-      (files.size > 5 ? ", …" : "")
+      `${files.size === 1 ? "pattern" : "patterns"}: ${some(files.keys())}`
     );
+}
+
+/** Returns the effects that a change has to name, with the patterns of each. */
+function effects(compared: Compared[]): Map<string, string[]> {
+  const has = (name: string, entry: Compared) =>
+    name === REFUSED
+      ? isRefused(entry)
+      : entry.differences.some(({ kind }) => kind === name);
+  const found = new Map<string, string[]>();
+  for (const name of [...NAMED, REFUSED]) {
+    const entries = compared.filter((entry) => has(name, entry));
+    if (entries.length > 0) found.set(name, entries.map(({ file }) => file));
+  }
+  return found;
+}
+
+/** Whether the changed compiler or its verifier refuses the entry. */
+function isRefused({ refused, failure, relocked }: Compared): boolean {
+  return refused.length > 0 || failure !== undefined || relocked !== undefined;
 }
 
 /**
@@ -345,14 +391,29 @@ export function versionFault(
       "are only ever added at the end, also by a revert.";
   }
   const found = compared.some((entry) =>
-    entry.differences.length > 0 || entry.refused.length > 0 ||
-    entry.failure !== undefined || entry.relocked !== undefined
+    entry.differences.length > 0 || isRefused(entry)
   );
-  if (found && after.length === before.length) {
-    return "This change gives other plans for unchanged patterns, or refuses " +
-      "them. If that is not intended, correct the compiler. If it is, add a " +
-      `line to \`PLAN_CHANGES\` in \`${VERSIONS}\` that says what changes.`;
-  }
+  const added = after.slice(before.length);
+  const names = / \[([^\]]*)\]$/;
+  const named = added.flatMap((line) => line.match(names)?.[1].split(", "));
+  const all = effects(compared);
+  const missing = [...all].filter(([name]) => !named.includes(name));
+  if (!found || added.length > 0 && missing.length === 0) return;
+  const line = (added.at(-1) ?? "<What changes.>").replace(names, "") +
+    (all.size === 0 ? "" : ` [${[...all.keys()].join(", ")}]`);
+  return [
+    "This change gives other plans for unchanged patterns, or refuses them, " +
+    `and ${
+      added.length === 0
+        ? "the compiler has no new version."
+        : "its line in the version list does not name:"
+    }`,
+    ...missing.map(([name, files]) => `- ${name}: ${some(files)}`),
+    "If that is not intended, correct the compiler. If it is, this has to be " +
+    `the last line of \`PLAN_CHANGES\` in \`${VERSIONS}\`:`,
+    `    "${line}",`,
+    ...(all.has("confidentiality relaxed") ? [LOOSER] : []),
+  ].join("\n");
 }
 
 /** Throws where `versionFault()` finds one between two trees of sources. */

@@ -38,9 +38,17 @@ where it cannot compare. It also fails where a plan differs, the changed
 compiler refuses a pattern or the lock of its earlier plan, or its verifier
 refuses an earlier plan, and the change adds no line to the list in
 `runtime/core/compiler/src/version.rs`. It fails as well where a line that the
-base has is missing, changed or moved. It covers pull requests and local
-branches. On `main` it compares nothing, because the base is then the commit
-itself.
+base has is missing, changed or moved.
+
+The new line has to name these effects at its end where an unchanged pattern
+shows them: `confidentiality relaxed`, `integrity relaxed`, `writers`,
+`identifier retired` and `refused`. An example is
+`"A list keeps its order. [writers, refused]"`. Naming an effect is enough. It
+records that the effect is intended, and nobody has to approve it. The task
+prints the patterns and the line to use.
+
+The task covers pull requests and local branches. On `main` it compares nothing,
+because the base is then the commit itself.
 
 Each of these gates fails CI on its own, and none of them run as part of
 `deno task check`:
