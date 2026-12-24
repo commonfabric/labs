@@ -737,7 +737,8 @@ server's durable store (DATA-24).
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
-  event is refused, so a refused send returns the draft. A client that does
+  event is refused, so a refused send returns the draft. If the person has
+  changed the same field since, the later change stays. A client that does
   not predict the handler can lack stored rows that it reads, and its own
   run could then write another value or none. For such a handler the
   committed outcome comes with the values that the server's run wrote to
@@ -916,8 +917,9 @@ the server and in the browser.
   diagnostics, and error text. A component property that stays in the
   viewer's page is a display sink, whose audience is the viewer (CFC
   section 8.10.6). Every other property takes public data only, except the
-  `value` of a text control and the text of an editor (CLIENT-81), which its
-  stream sends only to a session that may read it.
+  `value` of a text control and the text of an editor. That text carries the
+  label of its field (LABEL-95), and the editor's stream (CLIENT-82) sends it
+  only to a session that may read it.
   - `cf-input` and `cf-textarea` show a `value` that not everyone may read only
     if it is a `PerUser` or `PerSession` text field, and their one edit handler
     writes the text to that same field and does nothing else. Otherwise they
