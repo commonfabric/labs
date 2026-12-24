@@ -3,6 +3,7 @@
 //! the owner's current plan declares for them.
 
 use super::*;
+use crate::plans::verified::PlanAsset;
 use commonfabric_core_ir::plan::PolicyDef;
 use commonfabric_core_store::instances::Source;
 use std::sync::Arc;
@@ -58,7 +59,7 @@ pub(super) fn list_owner(
     owner: [u8; 32],
     plan: &ExecutablePlan,
     relation: RelationId,
-) -> Result<Arc<ExecutablePlan>, ReasonClass> {
+) -> Result<Arc<PlanAsset>, ReasonClass> {
     let provider = owner_plan(live, peer, owner)?.plan;
     let theirs = provider
         .relations
@@ -96,7 +97,7 @@ pub(super) fn field(
     value: &Datum,
     class: impl Fn(&commonfabric_core_kernel::TimedLabel) -> Result<u32, ReasonClass>,
     overlay: &mut EventOverlay,
-) -> Result<(RelationKey, Row, Arc<ExecutablePlan>), ReasonClass> {
+) -> Result<(RelationKey, Row, Arc<PlanAsset>), ReasonClass> {
     let bindings = execution
         .reader
         .borrow_mut()
