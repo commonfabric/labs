@@ -2,9 +2,37 @@
 
 use super::*;
 use commonfabric_core_exec::{Datum, Reference, RowKey};
+use commonfabric_core_store::instances::{Binding, Source};
 use serde_json::Value as Json;
 
 pub(super) type Seeds = BTreeMap<(RelationKey, [u8; 32]), Row>;
+
+/// The values bound to an instance's inputs with their label classes, by the
+/// column that holds each input.
+pub(crate) type Bound = BTreeMap<FieldUse, (Stored, u32)>;
+
+/// Reads a binding that carries its own value. A read-through reference is
+/// resolved for each read, and a query has no value.
+pub(crate) fn bound_value(binding: &Binding) -> Option<(Stored, u32)> {
+    Some(match &binding.source {
+        Source::Value(value) => (value.value.clone(), value.label),
+        Source::Instance(edge) => (Stored::Ref(edge.instance), edge.label),
+        Source::Verb(edge) => (Stored::Ref(edge.handle), edge.target.label),
+        Source::Query { .. } | Source::Reference(_) => return None,
+    })
+}
+
+/// A binding stays with the instance when a later plan removes its input.
+/// That one has no column.
+pub(crate) fn bound_columns(
+    inputs: &BTreeMap<InputId, FieldUse>,
+    bindings: &BTreeMap<InputId, Binding>,
+) -> Bound {
+    bindings
+        .iter()
+        .filter_map(|(input, binding)| Some((inputs.get(input)?.clone(), bound_value(binding)?)))
+        .collect()
+}
 
 impl BrowserBindings {
     pub(super) fn seed_rows(
@@ -29,6 +57,7 @@ impl BrowserBindings {
             }
         }
         let mut references = BTreeSet::new();
+        let mut unwritten = BTreeSet::new();
         for (relation, spec) in specs {
             let def = &plan.relations[&relation];
             if def.scope == Scope::PerSession {
@@ -73,6 +102,9 @@ impl BrowserBindings {
                     &mut row,
                     actor.filter(|_| per_user && spec.is_none()),
                 )?;
+                if spec.is_none() {
+                    bind(relation, def, &state.bound, &mut row);
+                }
                 if let Some(spec) = spec {
                     let public = labels.dictionary().public();
                     let name = actor.map(subject);
@@ -133,12 +165,18 @@ impl BrowserBindings {
                     }
                 }
                 index_classes(&mut row, def, labels)?;
+                if per_user && spec.is_none() {
+                    unwritten.insert((k, id));
+                }
                 rows.insert((k, id), row);
             }
         }
         if references.iter().any(|k| !rows.contains_key(k)) {
             return Err("Unknown seed row reference".into());
         }
+        // User state reads as its defaults until the person writes it. Only a
+        // reference from another seed needs the row in the store.
+        rows.retain(|k, _| !unwritten.contains(k) || references.contains(k));
         Ok(rows)
     }
 }
@@ -174,48 +212,134 @@ fn defaults(
     Ok(())
 }
 
-/// A principal admitted after installation has no initial singleton on disk.
-/// LANG-12 and LANG-113 give that viewer a fresh user partition for Home
-/// wishes and user state. The first write persists the same row.
-pub(crate) fn user_singletons(
+/// Puts the values bound to the inputs of a relation into its first row. A
+/// collaborative text with neither a value nor a default starts empty.
+fn bind(relation: RelationId, def: &RelationDef, bound: &Bound, row: &mut Row) {
+    for (column, (value, label)) in bound {
+        if column.relation == relation {
+            row.fields.insert(column.field.0, value.clone());
+            row.field_labels.insert(column.field.0, *label);
+        }
+    }
+    for (&field, column) in &def.fields {
+        if column.storage == StorageClass::CollaborativeText {
+            let empty = || Stored::text(&Text::from(""));
+            row.fields.entry(field.0).or_insert_with(empty);
+        }
+    }
+}
+
+impl BrowserBindings {
+    /// Makes the user state of a configured root that its reader has not
+    /// written yet. A directory instance binds its own defaults. Opening the
+    /// space has stored the root's shared rows.
+    ///
+    /// `held` returns whether the row must not be made: the reader has it, or
+    /// the caller cannot tell.
+    pub(super) fn user_defaults(
+        &self,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        reader: &Reader,
+        labels: &LabelStore,
+        held: impl Fn(RelationId) -> bool,
+    ) -> HostResult<Vec<ConfirmedRow>> {
+        if reader.selection.directory.is_some() {
+            return Ok(vec![]);
+        }
+        let none = Bound::new();
+        // The columns of an embedded pattern of another lineage can have the
+        // same numbers.
+        let bound = self
+            .installations
+            .get(&policy.instance)
+            .filter(|state| state.lineage == plan.header.lineage)
+            .map_or(&none, |state| &state.bound);
+        missing_singletons(
+            self.identity.as_ref().ok_or("Missing identity")?,
+            plan,
+            policy,
+            bound,
+            reader.principal,
+            labels,
+            |key, _| {
+                let shared = plan.relations[&key.relation].scope != Scope::PerUser;
+                Ok(shared || held(key.relation))
+            },
+        )
+    }
+
+    /// Collects the rows a reader sees, with the defaults of absent user state.
+    pub(super) fn reader_rows(
+        &self,
+        root: &image::Root,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        principal: PrincipalId,
+        labels: &LabelStore,
+        relations: &BTreeSet<RelationId>,
+    ) -> HostResult<Vec<ConfirmedRow>> {
+        let reader = self.reader(principal, policy.instance);
+        let mut rows = world::rows(root, plan, reader.clone(), relations.iter().copied())?;
+        let defaults = self.user_defaults(plan, policy, &reader, labels, |r| {
+            !relations.contains(&r) || rows.iter().any(|row| row.relation == r)
+        })?;
+        rows.extend(defaults);
+        Ok(rows)
+    }
+}
+
+/// Makes the rows of a root's singletons that have none yet, with the plan's
+/// defaults and the values bound to the root. A principal admitted after
+/// installation has no initial singleton on disk. LANG-12 and LANG-113 give
+/// that viewer a fresh user partition for Home wishes and user state. A shared
+/// singleton has none when the installed plan is the first to declare it. The
+/// first write persists the same row.
+///
+/// `held` says whether a singleton has a row. It has to report a row that the
+/// viewer cannot read, because a default must not stand for that one.
+pub(crate) fn missing_singletons(
     identity: &SpaceIdentity,
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
+    bound: &Bound,
     actor: PrincipalId,
     labels: &LabelStore,
-    rows: &mut Vec<ConfirmedRow>,
-) -> HostResult<()> {
-    let users = policy
+    mut held: impl FnMut(RelationKey, &[u8; 32]) -> HostResult<bool>,
+) -> HostResult<Vec<ConfirmedRow>> {
+    let relations = policy
         .inputs
         .values()
         .map(|field| field.relation)
-        .filter(|relation| plan.relations[relation].scope == Scope::PerUser)
         .collect::<BTreeSet<_>>();
-    for relation in users {
-        if rows.iter().any(|r| r.relation == relation) {
-            continue;
-        }
+    let mut rows = Vec::new();
+    for relation in relations {
+        let def = &plan.relations[&relation];
+        let user = match def.scope {
+            Scope::PerSpace => None,
+            Scope::PerUser => Some(actor),
+            Scope::PerSession => continue,
+        };
         let id = state_id(
             identity,
             plan.header.lineage,
             policy.instance,
             relation,
-            Some(actor),
+            user,
         );
-        let mut row = empty(id, actor.0, partition(actor), &[]);
-        defaults(
-            plan,
-            &plan.relations[&relation],
-            labels,
-            &mut row,
-            Some(actor),
-        )?;
+        if held(key(plan, relation), &id)? {
+            continue;
+        }
+        let owner = user.map_or(policy.instance, |p| p.0);
+        let mut row = empty(id, owner, user.map_or(0, partition), &[]);
+        defaults(plan, def, labels, &mut row, user)?;
+        bind(relation, def, bound, &mut row);
         rows.push(ConfirmedRow {
             relation,
             row: row.into(),
         });
     }
-    Ok(())
+    Ok(rows)
 }
 
 // The writer can attest that a new user partition has no selected

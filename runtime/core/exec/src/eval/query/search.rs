@@ -101,7 +101,7 @@ impl Read<'_, '_> {
         self.ranked_search_rows(&result, &origins, &direction)
     }
 
-    fn matches_parts(
+    pub(super) fn matches_parts(
         &mut self,
         row: &OutputRow,
         parts: &[(FunctionId, Datum)],

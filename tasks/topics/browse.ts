@@ -20,8 +20,9 @@ import { z } from "zod";
 
 import { maxOf, minOf } from "@commonfabric/collections/math";
 
-import { load, messageOf, save } from "./board.ts";
-import type { Session } from "./session.ts";
+import { type Board, load, messageOf, save } from "./board.ts";
+import { Connection } from "./connection.ts";
+import { Session } from "./session.ts";
 import { requireTerminal, show } from "./terminal.ts";
 import {
   type Listing,
@@ -500,7 +501,12 @@ export class Browser {
 
   /** Whether the board's activity view has answered, and still follows it. */
   #live = false;
-  #offline = false;
+
+  /** Whether the board's activity can no longer be followed. */
+  #failed = false;
+
+  /** Why there is no connection to the board, until it is back. */
+  #offline: string | undefined;
   #lastChange: number | undefined;
   #liveSince = 0;
 
@@ -768,6 +774,17 @@ export class Browser {
   }
 
   /**
+   * Shows that the connection to the board is lost, saying `problem`, or, with
+   * no `problem`, that it is back.
+   */
+  connection(problem?: string): void {
+    if (problem !== undefined) this.#say(problem, true);
+    else if (this.#note?.text === this.#offline) this.#note = undefined;
+    this.#offline = problem;
+    this.#redraw();
+  }
+
+  /**
    * Finishes the writes under way, saying so while it waits, unless
    * `abandon` settles first, stops following the board, and keeps what is
    * to be remembered; fails naming every write still to settle, which the
@@ -841,7 +858,7 @@ export class Browser {
       }
     })().catch((error) => {
       if (abort.signal.aborted) return;
-      if (index === 0) this.#offline = true;
+      if (index === 0) this.#failed = true;
       this.#say(messageOf(error), true);
       this.#redraw();
     });
@@ -3333,7 +3350,11 @@ export class Browser {
     }
     out.push(
       livePill(
-        this.#offline ? "offline" : this.#live ? "live" : "connecting",
+        this.#failed || this.#offline !== undefined
+          ? "offline"
+          : this.#live
+          ? "live"
+          : "connecting",
         this.#lastChange,
         now,
       ),
@@ -3714,7 +3735,7 @@ async function runQuietly(argv: readonly string[], input = ""): Promise<void> {
 }
 
 /** The board's live views, as `session` reads and writes them. */
-function feedOf(session: Session): Feed {
+function feedOf(session: Connection): Feed {
   return {
     activity: (signal, after) => activity(session, signal, after),
     search: (query, signal, receive) =>
@@ -3727,19 +3748,18 @@ function feedOf(session: Session): Feed {
 }
 
 /**
- * Shows the board `session` follows in the browser on the whole terminal,
- * opening the Topic `initial` names, signing writes as `agent` when one is
- * given; returns once the person quits, the input ends, or the process is
- * asked to end, and the writes under way have finished. The terminal is
- * given back however it ends.
+ * Shows `board` in the browser on the whole terminal, opening the Topic
+ * `initial` names, signing writes as `agent` when one is given; returns once
+ * the person quits, the input ends, or the process is asked to end, and the
+ * writes under way have finished. The terminal is given back however it ends.
  */
 export async function browse(
-  session: Session,
+  board: Board,
   initial?: string,
   agent?: string,
 ) {
   requireTerminal("browse");
-  const path = session.board.path + ".personal";
+  const path = board.path + ".personal";
   await Deno.mkdir(dirname(path), { recursive: true, mode: 0o700 });
   using lock = await Deno.open(path + ".lock", {
     create: true,
@@ -3757,15 +3777,20 @@ export async function browse(
     ? { read: {}, drafts: {} }
     : { since: 0, ...kept };
   const programs = systemPrograms();
+  let browser: Browser | undefined;
+  await using connection = new Connection(
+    () => new Session(board),
+    (problem) => browser?.connection(problem),
+  );
   await show("browse", (redraw) =>
-    new Browser({
-      feed: feedOf(session),
+    browser = new Browser({
+      feed: feedOf(connection),
       host: {
         open: (url) => runQuietly([...programs.open, url]),
         copy: (text) => runQuietly(programs.copy, text),
         save: (kept) => save(path, kept),
       },
-      board: { address: session.board.address, viewer: session.board.viewer },
+      board: { address: board.address, viewer: board.viewer },
       state,
       redraw,
       now: Date.now,

@@ -47,8 +47,11 @@ permanent identifiers, and a reader and a writer agree by identifier
 - **LIFE-4.** A site, which is an allocation, an application of a
   sub-pattern, or a call that issues an effect, is identified by the
   identifier of its enclosing declaration and a name the lock records.
-  Moving or reformatting code does not change a site's identifier. Changing
-  an identifier's spelling in the source does not either.
+  Moving or reformatting code does not change a site's identifier, and
+  neither does another spelling of an identifier in the source. The exception
+  is a change to what the recorded name contains, as the name of a request
+  contains the constant that holds the request (PLAN-12). The compiler then
+  asks for the decision of LIFE-3, and a rename keeps the site's identifier.
 - **LIFE-5.** A compiler change never renumbers an unchanged pattern. A
   repository check compiles every pattern and compares against its
   lock.
@@ -69,7 +72,9 @@ permanent identifiers, and a reader and a writer agree by identifier
 - **LIFE-7.** A _migration function_ is a pure function in the function
   representation, checked by the plan verifier and subject to the same label
   derivation as any computation. It cannot produce a row with a label lower
-  than its inputs' or with integrity its inputs lacked.
+  than its inputs' or with integrity its inputs lacked. Whoever may know that
+  the new row exists may know the same of each row it came from, by the
+  rules of those rows' relations too.
 - **LIFE-8.** A migration runs as logged batches in background turns of
   about one millisecond
   ([SERVER-4](11-server-host.md#the-process)), followed by one cutover
@@ -309,6 +314,12 @@ that space's queue.
   new site starts from its defaults. State owned through a site that the new
   plan lacks is kept for the retention period, is counted in the upgrade's
   report, and is read by nothing.
+  The space's root follows the same rule: the values it was made with stay
+  in its rows, and its relations and columns are those of the installed
+  plan and its lock, whether a save or a release installed them. A value
+  can be bound to an input before any row holds the input's field. The
+  first stored row then includes the value, and reads before that return
+  it.
 - **LIFE-12.** An upgrade is refused, and changes nothing, when:
   - an identifier is used with an incompatible type and no migration
     function is given;
@@ -318,6 +329,9 @@ that space's queue.
     way the consumer's contract does not accept
     ([XSPACE-37](12-across-spaces-and-servers.md#contracts-at-binding)), and
     the consumer is not upgraded in the same event;
+  - an instance is linked to a field, or has a list from its creator, and the
+    type of that field or the scope of the field or the list changes in a way
+    that the link or the instance does not accept (DATA-23);
   - the lock is missing, or the plan was compiled against another
     lock than the one the space's current plan extends;
   - a migration function fails verification;
@@ -595,27 +609,29 @@ and a case that shows it:
   LANG-137](02-pattern-language.md)) with the server host's code for the
   evaluation of a trigger query, the key and the marker of an event, the count
   against an allowance, the place of an event in its chain, and the label of a
-  result or a refusal. When it runs the rules, and how it keeps the events
-  that wait, are its own. The rules run at the commit of the step that causes
-  them, or at a read that causes them (EFFECT-61), until none has an event
-  that it may send. The next step observes the effects of those events. Each
-  rule runs as the principal of the step, or, where a response at a wait
-  causes it, as the principal whose request is answered. It runs under the
-  allowance and the hop limit of [VIEW-69 and
-  VIEW-70](07-queries-views-and-rules.md#rules). An event over the allowance
-  is held until a wait reaches the time at which it may be sent, and is then
-  sent as the principal who caused it. Each principal of the test may send to
-  the harness's sink. The runner grants a sink a public ceiling, so a test
-  does not show that a deployment's sink refuses a request's label. A request
-  of `agent` is pending until a wait, which gives it the next reply queued for
-  the harness's sink, and it stays pending where none is queued. Requests that
-  one step causes are given replies in the order of their rows. The runner
-  reads nothing for an agent, so a result has the label of its request and not
-  that of what a run would have read (EFFECT-62). A refused event reads as an
-  error of its call, as in a deployment, and the report of a later failure in
-  the same test names it. The step fails where a trigger query reaches a
-  limit, where the handler of a rule's event faults, or where rules send more
-  than a stated number of events within the step.
+  result or a refusal. When it runs the rules, and how it keeps the events that
+  wait, are its own. The rules run at the commit of the step that causes them,
+  or at a read that causes them (EFFECT-61), until none has an event that it
+  may send. The next step observes the effects of those events. Each rule runs
+  as the principal that VIEW-90 gives it: the creator of the instance, or the
+  principal of the step, or, where a response at a wait causes it, the first
+  person who may write of those whose chains wait for it, and the principal of
+  the request where only a view reads the response. It runs under the allowance
+  and the hop limit of [VIEW-69 and
+  VIEW-70](07-queries-views-and-rules.md#rules). An event over the allowance is
+  held until a wait reaches the time at which it may be sent, and is then sent
+  as the same principal. Each principal of the test may send to the harness's
+  sink. The runner grants a sink a public ceiling, so a test does not show that
+  a deployment's sink refuses a request's label. A request of `agent` is
+  pending until a wait, which gives it the next reply queued for the harness's
+  sink, and it stays pending where none is queued. Requests that one step
+  causes are given replies in the order of their rows. The runner reads nothing
+  for an agent, so a result has the label of its request and not that of what a
+  run would have read (EFFECT-62). A refused event reads as an error of its
+  call, as in a deployment, and the report of a later failure in the same test
+  names it. The step fails where a trigger query reaches a limit, where the
+  handler of a rule's event faults, or where rules send more than a stated
+  number of events within the step.
 - **LIFE-83.** A test file is written with these functions of the
   authoring package and no others:
 
@@ -781,10 +797,15 @@ an outcome, a retry key, and a place in the batch log
   where both are in one space, and no instance moves from one lineage to
   the other.
 - **LIFE-72.** A space may hold a lineage with no instance: a pattern that
-  was saved and not yet used. An owner reads its bundle with `source`,
-  whether or not any subscription carries the plan. This adds the owner
-  to those [LABEL-96](08-labels-and-policy.md) admits, and is a row of
-  [Rulings needed](08-labels-and-policy.md#rulings-needed).
+  was saved and not yet used, or one whose instances were removed. An
+  owner reads its bundle with `source`, whether or not any subscription
+  carries the plan. This adds the owner to those
+  [LABEL-96](08-labels-and-policy.md) admits, and is a row of
+  [Rulings needed](08-labels-and-policy.md#rulings-needed). Rows that
+  the space holds for a lineage with no instance do not keep the space or
+  its other instances from opening, also after the lineage is forgotten.
+  A statement about a removed entity can be such a row
+  ([DATA-54](05-data-model.md#removal)).
 - **LIFE-73.** No message writes a field by its address. A tool changes a
   row only through a verb that a pattern or the space instance exports.
   A tool that presents writes through another interface, such as files,
@@ -850,8 +871,10 @@ an outcome, a retry key, and a place in the batch log
 
 ## Tests
 
-- **T-LIFE-1. Baselines.** Renaming every identifier and reordering every
-  declaration of a pattern leaves its lock unchanged. Removing a
+- **T-LIFE-1. Baselines.** Renaming every identifier that no name in the lock
+  contains, and reordering every declaration of a pattern, leaves its lock
+  unchanged. A new name for the constant that holds a request fails until the
+  author decides, and as a rename it keeps the request's identifiers. Removing a
   lock entry fails the repository check. A removed field's identifier is
   not given to a new field. A compiler change that would renumber an
   unchanged pattern fails the check.
@@ -875,6 +898,23 @@ an outcome, a retry key, and a place in the batch log
   command upgrades one of them alone (LIFE-15). Saving the first version's
   source again, with a lock that extends the second version's, is accepted
   as the third revision and keeps every row (LIFE-17).
+  An owner adds a list and a field to the pattern of a space's root, then
+  removes them, and the server restarts after each save. Every read and event
+  of the root is answered, and its earlier rows are kept. The same holds where
+  a release added the list, and where the server stopped between the save's
+  commit and its first read (LIFE-11). Another space's wish for a value of the
+  root is answered before anything writes the new field. A branch made before
+  that write shows the field's default (LIFE-21). A revision adds a
+  confidentiality policy to an export of a home whose page nobody opens
+  afterwards. A person whom the policy admits reads the export in the home and
+  through a wish, also after a restart, and for everyone else the wish finds
+  nothing. If an owner binds another value to an input of a home that nobody
+  has open, an open page that reads the input through a wish shows the new
+  value. A save adds an optional input for an instance to a root, and an owner
+  binds an instance to it before the root's page opens. Reads, the page, and
+  the next revision's page all have that instance. If each person has the
+  input, everyone without a row of their own has the instance too, also a
+  person who comes later and one whose page was open.
 - **T-LIFE-5. A new deployment.** A deployment that `cf init` makes holds
   only what `cf init` provisions: no space, no member, and no row of the
   Cell runtime (LIFE-26, LIFE-27).
@@ -1013,7 +1053,10 @@ an outcome, a retry key, and a place in the batch log
   `recover`. `recover` without evidence is refused.
 - **T-LIFE-20. A lineage with no instance.** After a save and before any
   instance, `lineages` lists the lineage, an owner's `source` returns
-  the bundle, and a `writer`'s `source` gets the uniform refusal.
+  the bundle, and a `writer`'s `source` gets the uniform refusal. After
+  an instance with rows is removed, and after its lineage is forgotten,
+  another instance in the space is read and written as before, also
+  after a restart.
 - **T-LIFE-21. No other write.** Every message kind is sent with an
   address of a field and a value: none changes the field. The mount
   returns from a write only after the outcome, and returns an error for

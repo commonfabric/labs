@@ -27,7 +27,7 @@ use super::trigger::{Changes, check_flow};
 /// A resolved subscription from the installed rule and its query dependencies.
 #[derive(Clone)]
 pub enum Trigger {
-    /// VIEW-90 binds every handoff to the commit that triggered it.
+    /// Each handoff has the principal of the commit that triggered it (VIEW-90).
     Writer {
         space: SpaceId,
         relation: RelationKey,

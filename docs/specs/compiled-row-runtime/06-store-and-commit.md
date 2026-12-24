@@ -421,7 +421,7 @@ keeps.
 | --- | --- |
 | Header | Batch number, the space's generation, the position each partition reached, the coarse time of the batch |
 | Remote basis | For a batch admitted behind a freshness fence: each remote space, its generation, and the position its authority confirmed (XSPACE-34) |
-| Events | For each event: ingress identifier, principal, target, the hash of the plan it ran under, arguments as admitted ([SHARE-6](23-sharing-and-invitations.md#an-invitation)) with their labels, where a large value is named by its hash (STORE-85), for a session-submitted event its `signer_id` (STORE-86) with the event or batch-seal signature and any gesture evidence and reconstructed labeled action render slice submitted with it (CLIENT-65, CLIENT-72; absent for an event no session sent, LABEL-99), the time it was admitted, the seed for randomness, and the outcome |
+| Events | For each event: ingress identifier, principal, target, the hash of the plan it ran under, arguments as admitted ([SHARE-6](23-sharing-and-invitations.md#an-invitation)) with their labels, where a large value is named by its hash (STORE-85), or no arguments for a call from another space, whose log has them (XSPACE-67), for a session-submitted event its `signer_id` (STORE-86) with the event or batch-seal signature and any gesture evidence and reconstructed labeled action render slice submitted with it (CLIENT-65, CLIENT-72; absent for an event no session sent, LABEL-99), the time it was admitted, the seed for randomness, and the outcome |
 | Prior values | For each row the batch changed: relation, identifier, the header as it was before the batch, and each changed field as it was, or a mark that the row did not exist. When the sender charged for a key changes, the record names the sender before and after the batch, if any. A large value is named by its hash (STORE-76). |
 | Plane records | Policy changes, grants, revocations, and consumed claims made in the batch |
 
@@ -714,8 +714,10 @@ A _position_ is a point in a space's order of commits.
 
 ### Parking and waking
 
-A space parks when it has no session, no maintained view, and no rule due
-within a grace period.
+A space parks when it has no session, no maintained view, no upgrade under
+a follow in progress
+([FOLLOW-17](25-releases-and-following.md#learning-of-a-release)), and no
+rule due within a grace period.
 
 1. The sequencer finishes its batch, so the durable position equals the
    sequenced position.
@@ -849,14 +851,20 @@ Every table that only grows has a rule that shortens it.
   (never by batch count alone, and never past any batch $B > B_{\text{render}}$
   needed under STORE-31 by an open session's still-valid `render_seq`
   delivery within `render_validity_ms`, CLIENT-68, so another principal's
-  private writes cannot shorten a confirmed render's lifetime) and removes,
+  private writes cannot shorten a confirmed render's lifetime, and never past
+  the oldest batch that sent a request which has not expired and whose answer
+  is not applied, since the answer runs in the plan that this batch records)
+  and removes,
   in bounded transactions off the commit path, the `batch_log` records,
   `change_index` entries, and `events` rows older than the history window,
   the `blobs` rows nothing holds any longer, and any `signers` rows
   referenced by no retained `batch_log` record and no active session (never
   reusing a trimmed `signer_id`). The database uses incremental vacuuming,
   and a trim returns the pages it freed, so the file shrinks when its
-  content does.
+  content does. The expiry of a request bounds how long it holds the floor,
+  also in a space that no connector serves. An answer whose batch is gone does
+  not run and settles alone. A row that waits for it takes the error of an
+  expired request, so its view can ask again.
 - **STORE-65.** Both the retry window and the reviewed-render validity
   window `render_validity_ms` ([CLIENT-68](09-client-and-rendering.md)) are
   no longer than the history window, so an outcome is kept for as long as
@@ -956,7 +964,10 @@ after the database is closed and reopened.
   takes (STORE-53) open on other connections throughout.
 - **T-STORE-9. Window reads.** A window of 50 through an index reads a
   number of rows and pages proportional to 50 at 100, 1,000, and 10,000
-  rows, and decodes no row it does not return.
+  rows, and decodes no row it does not return. The page after any row reads
+  in proportion to its size too and sorts nothing: ascending and
+  descending, with one key and two, where rows share a value across the end
+  of a page, and where no row, some rows, or every row lacks the key.
 - **T-STORE-10. Snapshots.** Readers on other threads read while the
   sequencer commits. Each reader's result equals the state at the position
   it names. No reader observes a position that is not durable. The

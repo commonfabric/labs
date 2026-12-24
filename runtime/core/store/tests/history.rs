@@ -774,6 +774,41 @@ fn merge_replays_past_refusal() {
     assert_eq!(get(&s, 1).unwrap().fields, row(1, 7).fields);
 }
 
+/// Makes a changed row write more than a commit may (STORE-83).
+fn limit_commits(path: &Path) {
+    let size = i64::from(binding::COMMIT_PAGES) * 4096;
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TABLE padding(data BLOB);
+             CREATE TRIGGER large AFTER INSERT ON change_index BEGIN
+                 INSERT INTO padding VALUES(zeroblob({size}));
+             END;"
+        ))
+        .unwrap();
+}
+
+#[test]
+fn a_merge_whose_policy_changes_too_many_rows_replays_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test");
+    let mut s = setup(&path);
+    submit(&mut s, 1, writes(vec![row(1, 1)], &[]));
+    let before = LabelStore::open(&s).unwrap().policies()[&P].clone();
+    let mut b = Branch::fork(&mut s, OWNER, 3, 1).unwrap();
+    b.record(&mut s, event(2), writes(vec![row(1, 999)], &[]))
+        .unwrap();
+    b.tighten(&mut s, OWNER, P, declaration(&["member"], None))
+        .unwrap();
+    limit_commits(&path);
+    assert!(matches!(
+        merge_branch(&mut s, &b, input(3), |_, _| panic!()),
+        Err(Error::Store(binding::Error::WalBudgetExceeded))
+    ));
+    assert_eq!(LabelStore::open(&s).unwrap().policies()[&P], before);
+    assert_eq!(get(&s, 1).unwrap().fields, row(1, 1).fields);
+}
+
 #[test]
 fn merge_rechecks_both_floors() {
     let dir = tempfile::tempdir().unwrap();
@@ -1026,6 +1061,47 @@ fn a_space_names_and_counts_its_attempts_and_those_with_an_end() {
     assert_eq!(count(&queue, expires - 1), [2, 2]);
     assert_eq!(count(&queue, expires), [0, 0]);
     assert!(named(&queue, expires).is_empty());
+}
+
+/// A dispatcher chooses among the ready requests by their sinks.
+#[test]
+fn a_request_is_ready_from_its_binding_until_its_answer_is_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    submit(&mut s, 1, writes(vec![row(1, 1)], &[]));
+    let mut effects = writes(vec![row(1, 10)], &[]);
+    effects.outbox.push(effect());
+    submit(&mut s, 2, effects);
+    let queue = outbox(s);
+    assert!(queue.ready_sinks().unwrap().is_empty());
+
+    let mut s = queue.into_store();
+    bind_effect(&mut s);
+    let mut queue = outbox(s);
+    let OutboxEntry {
+        idempotency_key: key,
+        sink,
+        ..
+    } = effect();
+    let ready = [(key, sink.try_into().unwrap())];
+    assert_eq!(queue.ready_sinks().unwrap(), ready);
+    let answer = Egress {
+        response: OutboxResponse::Ok(vec![22]),
+        recorded_at_ms: 12,
+        retry: false,
+    };
+    queue
+        .reserve(&queue.request(key).unwrap().unwrap(), 11)
+        .unwrap();
+    queue
+        .record(&queue.request(key).unwrap().unwrap(), answer.clone())
+        .unwrap();
+    // The answer waits until the space stores it.
+    assert_eq!(queue.ready_sinks().unwrap(), ready);
+    assert_eq!(queue.ready().unwrap(), [key]);
+    let request = queue.request(key).unwrap().unwrap();
+    queue.settle(&request, answer.response).unwrap();
+    assert!(queue.ready().unwrap().is_empty());
 }
 
 #[test]
@@ -1752,6 +1828,20 @@ fn rewind_before_retained_history_stops_at_the_floor() {
         (0, false, 5)
     );
     assert!(ids(&s).is_empty());
+}
+
+#[test]
+fn a_rewind_that_needs_too_many_pages_reports_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history");
+    let mut s = timeline(&path);
+    limit_commits(&path);
+    assert!(matches!(
+        rewind_to_timestamp_ms(&mut s, 2500, 9000),
+        Err(Error::Store(binding::Error::WalBudgetExceeded))
+    ));
+    assert_eq!(ids(&s), [1, 2, 3, 4, 9]);
+    assert_eq!(get(&s, 9).unwrap().fields, row(9, 4).fields);
 }
 
 #[test]

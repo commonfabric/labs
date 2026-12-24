@@ -1,6 +1,9 @@
 //! A lookup in a handler reads only the rows it returns, however its key is
 //! written (LANG-126).
-use super::*;
+use super::{
+    row_labels::{PUBLIC, Tasks},
+    *,
+};
 use commonfabric_core_exec::{Reference, runtime::Run};
 use commonfabric_core_ir::identity::Id;
 
@@ -438,6 +441,45 @@ fn spellings() -> Vec<(&'static str, &'static str, &'static str)> {
             "({ key }, s) => s.tasks.filter((t) => t.back === key).length",
             "person",
         ),
+        (
+            name,
+            "({ key }, s) => {
+                let n = 0;
+                for (const id of [key]) {
+                    if (!s.tasks.some((t) => t.name === id)) continue;
+                    n++;
+                }
+                return n;
+            }",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => {
+                let n = 0;
+                for (let i = 0; i < 1; i += s.tasks.filter((t) => t.name === key).length) n++;
+                return n;
+            }",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => {
+                let n = 0;
+                while (n < 1) n += s.tasks.filter((t) => t.name === key).length;
+                return n;
+            }",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => {
+                let n = 0;
+                do { if (s.tasks.some((t) => t.name === key)) n++; } while (n < 1);
+                return n;
+            }",
+            "name",
+        ),
     ]
 }
 
@@ -509,6 +551,44 @@ fn a_lookup_by_nan_finds_no_row() {
         let found = matches!(&*found.value, Value::Number(n) if n.bits() == 0);
         assert!(expected && found, "{field}: {expected} {found}");
     }
+}
+
+/// No row passes the filter for a group of `NaN`, so reading its first row stops
+/// as `throw` does. A group query takes the first of the rows with `NaN`
+/// (LANG-153).
+#[test]
+fn a_group_of_nan_has_a_first_row_only_in_a_group_query() {
+    let first = |rows: &str, field: &str| {
+        format!(
+            "[...new Set({rows}.map((t) => t.{field}))].map((n) => {rows}
+                .filter((t) => t.{field} === n).toSorted((a, b) => b.{field} - a.{field})[0])"
+        )
+    };
+    let nan = || Value::Number(Number::new(f64::NAN));
+
+    let handler = format!("({{ key }}, s) => {}.length", first("s.tasks", "number"));
+    let mut lookup = Lookup::new("number", &handler, 8);
+    assert!(lookup.expected(nan()).result.is_ok());
+    assert!(lookup.run(nan()).result.is_ok());
+    lookup.insert("tasks", 8, [("number", nan())]);
+    assert!(lookup.expected(nan()).result.is_err());
+    assert!(lookup.run(nan()).result.is_err());
+
+    let list = format!(
+        "{{ list: {}.map((t) => ({{ text: t.text }})) }}",
+        first("s.tasks", "rank")
+    );
+    let mut tasks = Tasks::new(&list);
+    tasks.insert(1, PUBLIC, "a", None);
+    tasks.insert(2, PUBLIC, "b", None);
+    let row = tasks.world.rows.values_mut().last().unwrap();
+    let rank = row
+        .fields
+        .values_mut()
+        .find(|field| matches!(&*field.value, Value::Number(_)))
+        .unwrap();
+    rank.value = nan().into();
+    assert_eq!(tasks.list().unwrap().rows.len(), 2);
 }
 
 #[test]

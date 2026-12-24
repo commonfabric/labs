@@ -200,11 +200,7 @@ pub(super) fn promote_counted(
     Ok(work)
 }
 
-pub(super) type Output = (
-    views::Image,
-    BTreeMap<Id, PlanHash>,
-    Option<Vec<views::Mount>>,
-);
+pub(super) type Output = (views::Image, BTreeMap<Id, PlanHash>, Option<mounts::Places>);
 
 pub(super) struct Hydration<'a, 'plan> {
     pub worlds: &'a mut Worlds,
@@ -506,7 +502,11 @@ impl<'a> Hydration<'a, '_> {
             self.query.policy,
             self.query.labels,
             root,
-            self.query.actor.principal.into(),
+            self.query.host.viewer(
+                self.query.actor,
+                self.query.policy.instance,
+                columns::Source::Store(self.query.store),
+            ),
             vec![],
         )?;
         projection.mark_current(self.verified.hash(), self.query.policy, self.query.labels);
@@ -821,8 +821,8 @@ impl Drop for Projected<'_> {
 }
 
 impl Worlds {
-    /// Connector settlements can retire subscriptions on a temporary projection.
-    /// Restore only demand that survived the commit, with no retained rows.
+    /// Drops every projection after a source install or a failed batch, and
+    /// registers the subscriptions that remain.
     pub(crate) fn reset<B: Bindings>(&mut self, host: &ExecSpaceCore<B>) {
         *self = Self::default();
         host.bindings.restore_subscriptions(self);
@@ -1298,6 +1298,15 @@ impl Projection {
                 .ok_or("Invalid collection binding")?;
         } else {
             headers.extend(singletons.map(header));
+            // The relations of the inputs are loaded before a view is read. For
+            // any other one, a missing row can still be stored.
+            let mut defaults = viewer.user_defaults(plan, policy, labels, |r| {
+                !self.loaded.contains(&r) || headers.iter().any(|row| row.relation == r)
+            })?;
+            restore(&mut defaults)?;
+            self.register(&defaults)?;
+            headers.extend(defaults.iter().map(header));
+            changed.extend(defaults);
             restore(&mut headers)?;
             self.update(plan, policy, labels, headers, false)?;
         }
@@ -1312,7 +1321,6 @@ impl Projection {
                 self.update(plan, policy, labels, rows, true)?;
             }
         }
-        let mut changed = changed;
         if reader.selection.directory.is_some() {
             changed.retain(|r| !inputs.contains(&r.relation));
         }

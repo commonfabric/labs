@@ -14,8 +14,13 @@ use serde_json::{Map, Value};
 use crate::{
     ids::{Digest, ProfileName, ProviderName, ToolName},
     label::Label,
+    raw::ResultSchema,
     tool::{Owed, TrustKind},
 };
+
+/// The first line of the text that shows a model the schema of the result its
+/// run owes, whoever writes that text (AGENT-15).
+pub const RESULT_SCHEMA_HEADING: &str = "Result schema (JSON):";
 
 /// How many times the loop reminds a model that stops while its run owes
 /// something, where the profile states no number (AGENT-15).
@@ -260,6 +265,21 @@ pub enum Destination {
     },
 }
 
+/// Where the model reads the schema of the result its run owes (AGENT-15).
+/// The words of a schema are its author's, so the place follows from who
+/// wrote it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SchemaPlace {
+    /// After the profile's instructions and with their authority. The author
+    /// of the profile wrote the schema.
+    Instructions,
+    /// In a part of the prompt that the caller sends, with that part's label.
+    /// Somebody else wrote the schema, so the instructions say that there is
+    /// one and hold none of its words.
+    Prompt,
+}
+
 /// Something a run owes before it may end, as a profile declares it
 /// (AGENT-15). It is `Owed` with a profile's refusal of a field it does not
 /// know.
@@ -269,7 +289,13 @@ pub enum ProfileOwed {
     /// A result that satisfies a JSON Schema, supplied with `submit_result`.
     Result {
         /// The JSON Schema of the result.
-        schema: Value,
+        schema: ResultSchema,
+        /// Where the model reads the schema. A session opened with a profile
+        /// that does not say is shown it after the instructions, and its
+        /// snapshot says so. A snapshot that does not say was written before
+        /// a schema had a place, and its model is shown none of the schema.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shown: Option<SchemaPlace>,
     },
     /// A receipt that a tool provider names.
     Receipt {
@@ -281,7 +307,9 @@ pub enum ProfileOwed {
 impl From<ProfileOwed> for Owed {
     fn from(owed: ProfileOwed) -> Self {
         match owed {
-            ProfileOwed::Result { schema } => Self::Result { schema },
+            ProfileOwed::Result { schema, .. } => Self::Result {
+                schema: schema.value().clone(),
+            },
             ProfileOwed::Receipt { name } => Self::Receipt { name },
         }
     }

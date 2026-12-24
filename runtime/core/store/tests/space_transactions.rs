@@ -4,7 +4,9 @@
 
 use std::{fs, path::Path};
 
-use commonfabric_core_identity::{Delegation, Kind, Revocation, Scope, SigningKey, Target};
+use commonfabric_core_identity::{
+    Delegation, Kind, MAX_DELEGATION_CHAIN_LEN, Revocation, Scope, SigningKey, Target,
+};
 use commonfabric_core_ir::{
     identity::Id,
     plan::{InputId, LineageId, PlanHash},
@@ -485,6 +487,7 @@ fn lifecycle_writes_and_full_receipts_roll_back_together_and_survive_reopen() {
     let minted = Minted {
         site: [8; 32],
         ordinal: 2,
+        place: None,
         id: *id.as_bytes(),
     };
     let step = EventOutcome::Accepted(vec![1, 2, 3]);
@@ -785,10 +788,36 @@ fn home_space_records_and_both_revocation_scopes_follow_the_receipt() {
         assert!(copy.delegations(issuer).unwrap() == store.delegations(issuer).unwrap());
         assert!(copy.revocations(issuer).unwrap() == store.revocations(issuer).unwrap());
         assert!(store.delegations(issuer).unwrap() == [link.clone()]);
+        assert!(store.delegation_recorded(issuer, link.id).unwrap());
+        assert!(!store.delegation_recorded(issuer, unlisted.id).unwrap());
+        assert!(!store.delegation_recorded(OWNER, link.id).unwrap());
         assert_eq!(store.revocations(issuer).unwrap().len(), n);
         assert_eq!(store.delegation_revoked(&link).unwrap(), n > 0);
         assert_eq!(store.delegation_revoked(&unlisted).unwrap(), n == 2);
     }
+
+    // A chain with a revoked signer revokes nothing, and neither does one that
+    // is too long.
+    let statement = Revocation::sign(&key, key.did().clone(), Target::Id(unlisted.id)).unwrap();
+    let admission = fresh(&mut store, issuer, 81, 3);
+    let mut call = event(&admission);
+    call.space = issuer.0;
+    for (length, reason) in [
+        (1, "Revoked signer"),
+        (
+            MAX_DELEGATION_CHAIN_LEN + 1,
+            "Invalid revocation chain length",
+        ),
+    ] {
+        let chain = vec![link.clone(); length];
+        let refused = submit(&mut store, &call, |tx| {
+            tx.revoke_delegation(&statement, &chain)?;
+            Ok(Value::Unit.into())
+        });
+        assert!(format!("{:?}", refused.unwrap_err()).contains(reason));
+    }
+    absent(&store, &admission, 3);
+    assert_eq!(store.revocations(issuer).unwrap().len(), 2);
 }
 
 #[test]

@@ -129,7 +129,9 @@ pub(super) fn resolve_class(
 }
 
 impl world::Projection {
-    /// Restores the current positions even when no holding row was rewritten.
+    /// Restores the current positions even when no holding row was rewritten. A
+    /// field of one person or one session holds none: a stored one is from a
+    /// time when the field was shared.
     pub(super) fn restore_text(
         &mut self,
         plan: &ExecutablePlan,
@@ -187,6 +189,13 @@ impl world::Projection {
                                 },
                                 FieldId(address.field),
                             ))
+                        },
+                        |(row, field)| {
+                            let column = FieldUse {
+                                relation: row.relation,
+                                field: *field,
+                            };
+                            !plan.interface.field_scopes.contains_key(&column)
                         },
                         |field, class, dict| {
                             resolve_class(labels, snapshot, &mut timed, field, class, dict)

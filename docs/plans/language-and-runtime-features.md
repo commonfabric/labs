@@ -52,21 +52,23 @@ the same pull request.
    event itself, and fails when the `once` call is removed.
 3. [ ] **Wake at a time.** VIEW-71 lets a rule carry a schedule. The directory
    stores a due time and wakes the space, but no pattern can write a schedule,
-   no rule sets the due time, and the wake fires nothing. Add one time per row,
-   written `once(remind, { task }, { at: task.due })`, and a period, written
+   no rule sets the due time, and the wake fires nothing. An event of `once` can
+   depend on `time` (LANG-47), but the end of a period does not send the event.
+   Add one time per row, written
+   `once(remind, { task }, { at: task.due })`, and a period, written
    `every({ hours: 1 }, check, {})`, of one minute at the least. The key that
    LANG-136 passes as the third argument of `once` moves into the same options.
    A wake works in a space with nothing in memory (STORE-60). It does not need
    the session of the person whose authority the run has, and neither does an
-   event that waits for its allowance (VIEW-69). A wake that was
-   missed while the server was down fires once. A firing by the clock is an
-   event of the rule's principal (VIEW-63). The time and the event stay live, so
-   a run sends what the data says at its time. It has the authority of the
-   person who last changed the time or the event, checked again when it fires. A
-   change behind a reference in the event is not a change of the event, so the
-   documentation for authors says how to limit who can change such a field. A
-   repeating run has the authority of the person who created the instance. Write
-   these rules into the specification first.
+   event that waits for its allowance (VIEW-69). A wake that was missed while
+   the server was down fires once. A firing by the clock is an event of the
+   rule's principal (VIEW-63). The time and the event stay live, so a run sends
+   what the data says at its time. It has the authority of the person who last
+   changed the time or the event, checked again when it fires. A change behind a
+   reference in the event is not a change of the event, so the documentation for
+   authors says how to limit who can change such a field. A repeating run has
+   the authority of the person who created the instance. Write these rules into
+   the specification first.
    _Done when_ a reminder fires in a parked space and sends the data as it then
    is, a period repeats, a wake missed while the server was down fires once, the
    run has the authority of the last person who changed the time or the event, a
@@ -116,12 +118,15 @@ the same pull request.
 
 ## Search
 
-7. [ ] **Search with a filter, a map, a union or withheld rows.** Each turns the
-   index off today. A search without an index holds its input in an array, which
-   the operation library bounds at 4,096 elements. The store supports the parts
-   and unions that [SEARCH-38, SEARCH-39 and
-   SEARCH-42](../specs/compiled-row-runtime/15-search.md) need. The compiler and
-   the evaluator do not use them.
+7. [ ] **Search with a filter, a map, a union or withheld rows.** `searchText`
+   reads an index for the filters and maps of [SEARCH-38 and
+   SEARCH-39](../specs/compiled-row-runtime/15-search.md), where a filter
+   compares with an input or the viewer. A comparison with the day or with a
+   field of a row that the query looked up, a union (SEARCH-42), withheld rows,
+   and `nearest` over a filter or a map turn the index off. A search without an
+   index holds its input in an array, which the operation library bounds at
+   4,096 elements. The store supports unions. The compiler and the evaluator do
+   not use them.
    _Done when_ each form that these rules admit, and a `listWithSkip` source
    (SEARCH-13), returns at 100,000 rows the results that the reference evaluator
    defines. Other forms give the notice of SEARCH-40.
@@ -177,12 +182,15 @@ bytes from outside keep the label they arrived with.
     headers cannot be listed (EFFECT-75).
     _Done when_ a listed header arrives, and an unlisted one and `Set-Cookie` do
     not.
-14. [ ] **Dates and time zones.** Parse the common written forms, convert
-    between an instant and a local date in a named zone, and compute with local
-    days. Consider a subset of the standard `Temporal`. The time zone data is
-    the pinned snapshot that the execution profile already names. Repeating
-    events are out of scope: a library in the pattern language can expand them
-    with this step.
+14. [x] **Dates and time zones.** A pattern has a part of the standard
+    `Temporal`
+    ([LANG-165 to LANG-168](../specs/compiled-row-runtime/02-pattern-language.md)),
+    and `decode<Temporal.Instant>(text)` also reads the dates of mail. The time
+    zone data is a snapshot in the operation library. Repeating events are out
+    of scope: a library in the pattern language can expand them with this step.
+    _Open_ a pattern cannot learn the viewer's time zone. VIEW-33 makes it a
+    parameter of a query, but nothing supplies its value. It is a fact about the
+    reader, so it needs the reader's label.
 15. [x] **HTML to Markdown.** `htmlToMarkdown` converts the visible content of
     an HTML document or fragment
     ([LANG-144](../specs/compiled-row-runtime/02-pattern-language.md)). It drops
@@ -328,6 +336,28 @@ result on every target
     causes one call, the key does not reach the model service, and in a list
     only the row whose key changed asks again. _Needs_ step 5.
 
+## Statements
+
+23. [x] **Loops in handlers and functions.** A handler, and a function at module
+    scope, can repeat with `while`, `do ... while`, a counted
+    `for (let i = 0; i < n; i++)` and `for (;;)`. They leave a loop with `break`
+    or `return`, and start its next pass with `continue` (LANG-35). What runs
+    after a jump depends on the values that decided it (PLAN-76).
+    _Done when_ each form gives the result that JavaScript gives, a loop with no
+    end refuses its event without changes and makes the query of a view fail
+    with `Limit`, a write that everyone may read is refused after a jump that a
+    private value decided, and an output of a pattern depends on such a value
+    only if it uses the result of the loop.
+26. [x] **`switch` on any value, and a `return` in it.** A `switch` can test the
+    tag of a tagged union, a literal union, a string, a number or a boolean,
+    cases can share statements, and a `return` can stand in a `switch` anywhere
+    in a function (LANG-35, LANG-72). A `for` loop can update two variables. A
+    function needs a `return` only where its end can be reached and its result
+    cannot be `undefined`.
+    _Done when_ each form gives the result that JavaScript gives, a missing case
+    of a type with a known list of values is an error unless a `default` covers
+    it, and a write in or after a `switch` depends on the values that decided it.
+
 ## Creating an instance with its first rows
 
 24. [x] **First rows of a new instance.** A handler that creates an instance can
@@ -345,8 +375,8 @@ result on every target
 
 ## Order
 
-Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19, 21 and 24 can start at once. Step 3
-follows 1 and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16
+Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19, 21, 23, 24 and 26 can start at once. Step
+3 follows 1 and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16
 follows 12, step 17 follows 1 and 7, step 20 follows 1 and 2, step 22 follows 5,
 and step 25 follows 13. Step 10 waits for a ruling. Pull requests #10798 to
 #10804 carry out the plan for [live
@@ -397,16 +427,23 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   left out, except on a page that it loads without those rows, such as a page
   that waits for a generated answer. LABEL-84 wants a record that is written with
   the read.
-- **Held events after a failed retry.** The server tries an event of `once` that
-  the rate limit held again after the interval (VIEW-69). If the whole trigger
-  query fails in that retry, the event stays held and is never sent, also when
-  the query succeeds later. The pattern shows the call as pending. The operator
-  sees "Rule did not run for a writer" in the log, and the store's
-  `issue_sources` table keeps a row that no entry of `deferred_issue_scans`
-  lists. An event held for a change in another space is refused when a retry
-  does not find it, also when only its row failed (VIEW-110). Release the event
-  in both cases, as VIEW-110 does for one row of a list, change VIEW-110 for the
-  second case, and count the events that stay held.
+- **Held events after a failed retry.** The server tries an event that the rate
+  limit held again after the interval (VIEW-69). If the whole trigger query
+  fails in that retry, an event that runs as a person stays held and is never
+  sent, also when the query succeeds later. So does an event of `once` that was
+  held for a change in another space, where that space is removed before the
+  retry. The pattern shows the call as pending. The operator sees "Rule did not
+  run for a writer" in the log, and the store's `issue_sources` table keeps a
+  row that no entry of `deferred_issue_scans` lists. An event held for a change
+  in another space is refused when a retry does not find it, also when only its
+  row failed (VIEW-110). Release the event in both cases, as VIEW-110 does for
+  one row of a list, change VIEW-110 for the second case, and count the events
+  that stay held.
+- **Tool calls of a dialog.** An answer to a request reaches an author's code
+  only through a view or a rule, so what it causes runs as the creator of the
+  instance, or as a person with `PerUser` (VIEW-90). A tool of `llmDialog` that
+  is a verb gets an event, and one that is a view is read. Both have to follow
+  the same rule once the server runs dialogs. Today only tests run them.
 
 ## Not in this plan
 

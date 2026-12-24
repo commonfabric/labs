@@ -6,8 +6,8 @@ import struct
 from urllib.request import urlopen
 
 FILES = {
-    "emoji-sequences": "12cc8267dc33cbd11ed32bcf6fc5dc2ad9c7a77bae1bdfba2f41b1b9b3ead8dd",
-    "emoji-zwj-sequences": "5b25441daed2322b068c5e70cda522946a4f0274df864445a1965a92e5fc5cad",
+    "emoji-sequences": "1823dce71f3dd9cb0ad1976797baee4ffbdc1909756f43af8ce4c57f732843a4",
+    "emoji-zwj-sequences": "f61b5213bdf85a57741a9f903cb38d0f39a3d13be6ff4aca3b39857e859a9191",
 }
 PROPERTIES = [
     "Basic_Emoji",
@@ -21,7 +21,7 @@ PROPERTIES = [
 
 def sequences():
     for name, digest in FILES.items():
-        with urlopen(f"https://www.unicode.org/Public/17.0.0/emoji/{name}.txt") as response:
+        with urlopen(f"https://www.unicode.org/Public/18.0.0/emoji/{name}.txt") as response:
             data = response.read()
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(name)

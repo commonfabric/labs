@@ -22,7 +22,7 @@ count. A native replacement has to preserve the requested behavior.
 
 ## Try the native view first
 
-**Night sky.** Use [literal SVG](../../common/patterns/compiled.md#static-vector-graphics)
+**Night sky.** Use [inline SVG](../../common/patterns/compiled.md#vector-graphics)
 for a fixed roofline. Put each star in a labeled native button. Change the
 button's `left` and `top` as the slider moves. The
 [CSS subset](../../../runtime/client/src/render/css.ts) supports finite
@@ -30,9 +30,9 @@ transitions on these properties. When the viewer prefers reduced motion,
 the [renderer](../../../runtime/client/README.md#renderer) moves the star
 immediately and preserves opacity and color feedback. Check that switching
 the preference mid-glide keeps the same target and keyboard focus.
-Keep events and changing values outside the SVG. The
-[template compiler](../../../runtime/client/src/render/template.ts) requires
-constant attributes and [checks geometry and paint](../../../runtime/client/src/render/svg.ts).
+Keep events outside the SVG. The colors and shapes in it can change with the
+view's data, and the renderer
+[checks each value](../../../runtime/client/src/render/svg.ts).
 
 For a pulse, nest two spans inside the button. Paint the light only on the
 inner span. Give the outer span no background, border or text. Start with
@@ -86,12 +86,10 @@ Check these boundaries separately.
   The [compiler](../../../runtime/core/compiler/src/table.rs) accepts the
   fixed drawing and rejects each of those three variations. Use an HTML
   wrapper for motion and gestures.
-- **Native image.** The [URL check](../../../runtime/client/src/render/sinks.ts)
-  rejects data URLs. A relative `<img src="./sky.svg" alt="Sky" />` can compile.
-  Put the file beside the entry and deploy to a server with no matching
-  static route. Inspect the request and the image's natural width. A 404 and
-  zero width identify a missing server resource. The source file beside the
-  entry does not become an image attached to the saved pattern.
+- **Native image.** An `<img>` takes a stored file, so its `src` has the type
+  `BlobRef`. The compiler rejects `<img src="./sky.svg" alt="Sky" />` and every
+  other address, data URLs included. A source file beside the entry does not
+  become an image attached to the saved pattern.
 - **Guest image.** An existing guest can declare an assets directory. The
   [guest loader](../../../runtime/client/src/guest/document.ts) resolves
   `cf-asset:` references in the guest document. The

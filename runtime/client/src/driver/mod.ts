@@ -34,10 +34,13 @@ import {
   type FrameMessage,
   FrameReader,
   type KnownClientMessage,
+  listItems,
   type LockMode,
   type OutcomeQuery,
   outcomeQuery,
   type Positions,
+  type ReadableExport,
+  type RefusalMessage,
   type Resolve,
   type ResultValue,
   type SavePattern,
@@ -84,11 +87,21 @@ type CallOptions = Pick<EventMessage, "branch" | "planHash" | "evidence"> & {
 /** A directory lookup or view unavailable to this session. */
 export class RowUnavailable extends Error {}
 
-/** A directory request that the server had no capacity to answer yet. */
+/**
+ * A lookup or view that the server cannot serve yet, because it has no capacity
+ * or the space is moving or waking. The same request can succeed later.
+ */
 export class DirectoryBusy extends Error {
   constructor() {
     super("Directory busy");
   }
+}
+
+/** Returns the error for a view that the server refused or cannot serve yet. */
+function refusedView({ reason }: Pick<RefusalMessage, "reason">) {
+  return reason === "busy"
+    ? new DirectoryBusy()
+    : new RowUnavailable("View unavailable");
 }
 
 /** One retained main batch. */
@@ -181,6 +194,11 @@ interface Transcript {
   failure?: Error;
   request: number;
 }
+
+/** An invocation whose outcome can be asked for again. */
+type Uncertain =
+  | EventMessage
+  | Pick<SavePattern, "kind" | "branch" | "space"> & { clientEventId: string };
 
 /** A space on a deployment session, with its own verified signing coordinates. */
 export class RowDriver {
@@ -440,9 +458,7 @@ export class RowDriver {
       view,
       once: true,
     });
-    if (first.kind === "refusal" && first.reason === "refused") {
-      throw new RowUnavailable("View unavailable");
-    }
+    if (first.kind === "refusal") throw refusedView(first);
     if (first.kind !== "first") throw new Error("Missing read baseline");
     const rows = decodeRows(
       first,
@@ -628,6 +644,7 @@ export class RowDriver {
   async *follow(instance: string, view: number) {
     const subId = 0xffff_ffff - this.#transcript.request;
     const first = await this.subscribe(subId, undefined, { instance, view });
+    if (first.kind === "refusal") throw refusedView(first);
     if (first.kind !== "first") throw new RowUnavailable("View unavailable");
     try {
       yield { subId, message: first };
@@ -637,6 +654,13 @@ export class RowDriver {
         const message = await this.receive(index++);
         if (message.kind === "first" && message.subId === subId) {
           yield { subId, message };
+        } else if (
+          message.kind === "refusal" && message.subId === subId &&
+          message.requestId === first.requestId
+        ) {
+          // A space that moves ends the subscriptions it had answered. The
+          // refusal of a later window request leaves the view open.
+          throw refusedView(message);
         } else if (message.kind === "frame") {
           if (message.refusals?.some((r) => r.subId === subId)) {
             throw new RowUnavailable("View unavailable");
@@ -792,19 +816,43 @@ export class RowDriver {
   }
 
   /** Looks up a main invocation on any session of its principal. */
-  async queryOutcome(
-    event:
-      | EventMessage
-      | Pick<SavePattern, "kind" | "branch" | "space"> & {
-        clientEventId: string;
-      },
-  ) {
+  async queryOutcome(event: Uncertain) {
     // The lookup envelope has no branch scope. The same ID can exist on main.
     if (event.branch !== undefined) {
       throw new Error(
         "Retry the original branch event to retrieve its receipt",
       );
     }
+    while (true) {
+      const answer = await this.#askOutcome(event);
+      if (answer.kind !== "busy") return answer;
+      await this.#pause(answer.retryAfterMs);
+    }
+  }
+
+  /** Waits for `ms`, and throws as soon as the session ends. */
+  async #pause(ms: number) {
+    let over = false;
+    const elapsed = Promise.withResolvers<void>();
+    // A longer delay would end at once. The next answer states the rest.
+    const timer = setTimeout(() => {
+      over = true;
+      elapsed.resolve();
+    }, Math.min(ms, 2 ** 31 - 1));
+    try {
+      while (!over) {
+        if (this.#transcript.failure) throw this.#transcript.failure;
+        await Promise.race([
+          elapsed.promise,
+          this.#transcript.changed.promise,
+        ]);
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async #askOutcome(event: Uncertain) {
     const requestId = this.#nextRequest();
     const query = event.kind === "save"
       ? saveOutcomeQuery(requestId, event.space, event.clientEventId)
@@ -812,11 +860,19 @@ export class RowDriver {
     return this.#exchange(
       query,
       (message) => {
-        if (
-          message.kind === "refusal" && message.requestId === requestId &&
-          message.reason === "refused" && message.code === "not-found"
-        ) {
-          return { kind: "rejected", reason: { class: "not-found" } } as const;
+        if (message.kind === "refusal" && message.requestId === requestId) {
+          if (message.reason === "busy") {
+            return {
+              kind: "busy",
+              retryAfterMs: message.retryAfterMs,
+            } as const;
+          }
+          if (message.code === "not-found") {
+            return {
+              kind: "rejected",
+              reason: { class: "not-found" },
+            } as const;
+          }
         }
         if (message.kind !== "settled" || message.requestId !== requestId) {
           return;
@@ -936,6 +992,26 @@ export class RowDriver {
       }
       cursor = Uint8Array.fromHex(last.id);
     }
+  }
+
+  /**
+   * Reads every item of an exported list in its order. The result is the same
+   * whether the pattern delivers the list as one array or as a row per item.
+   */
+  async list(
+    view: ReadableExport,
+    options: { instance?: string } = {},
+    description?: Described,
+  ) {
+    if (view.kind === "query") throw new TypeError("Expected an exported list");
+    // One read sees one position. Pages could repeat or miss an item.
+    const count = this.#welcome?.limits.window;
+    const rows = await this.read(view.id, {
+      instance: options.instance ?? view.origin?.instance,
+      ...(count && { window: { count, cursor: new Uint8Array() } }),
+    }, description);
+    if (rows.hasMore) throw new Error("The list is longer than one window");
+    return listItems(view.name, view.rows, rows.edits);
   }
 
   /** Requires an acknowledged space operation before changing local state. */
@@ -1124,7 +1200,8 @@ export class RowDriver {
     while (true) {
       const message = await this.receive(index++);
       if (
-        (request.kind === "describe" || request.kind === "resolve") &&
+        (request.kind === "describe" || request.kind === "resolve" ||
+          request.kind === "source") &&
         message.kind === "refusal" && message.requestId === request.requestId &&
         message.subId === 0
       ) {

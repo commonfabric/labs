@@ -1001,6 +1001,7 @@ export const Board = pattern((s:PatternState<State>) => ({
                 plans: vec![],
                 settlements: vec![],
                 deltas: vec![ConfirmedDelta {
+                    session: vec![],
                     subscription: 1,
                     space_position: 2,
                     user_position: None,

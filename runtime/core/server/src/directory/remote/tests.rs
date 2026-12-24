@@ -21,7 +21,10 @@ use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
     payload::{Edit, decode_projection},
 };
-use commonfabric_core_store::instances::{Binding, Labeled, Source};
+use commonfabric_core_store::{
+    instances::{Binding, Labeled, Source},
+    schema::{BlobRef, Value as Stored},
+};
 use futures_util::FutureExt;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -30,14 +33,19 @@ use crate::{
     HostResult,
     directory::{
         CreationPolicy, Directory,
-        routing::{Admission, DeliveryQueue, tests},
+        create::Turn,
+        files::{Fetched, Location},
+        routing::{
+            Admission, DeliveryQueue,
+            tests::{self, AuthorityCase},
+        },
     },
     http::socket::Request,
     http::{LookupPool, lookup_pool},
     interconnect::GateTable,
     lifecycle::{Deployment, Lease},
     protocol::{
-        ClientMessage, Disposition, EventMessage, Outcome, ReasonClass, ServerMessage,
+        ClientMessage, Disposition, EventMessage, Outcome, ReasonClass, Refusal, ServerMessage,
         SubscribeMessage, ViewWindow,
     },
 };
@@ -89,6 +97,41 @@ export default pattern((s:PatternState<State>)=>({
 const TAGS: &str = r#"
 import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
 export default pattern((s:PatternState<{tags:Default<string,"">}>)=>({tags:s.tags.split(",")}));
+"#;
+
+const NOTES: &str = r#"
+import {pattern, handler, type PatternState, type InstanceRef,
+    type Default} from "@commonfabric/pattern-language";
+type Entry = {note:InstanceRef<{title?:string}>};
+type State = {notes:Default<Entry[],[]>};
+const add = handler<Entry,State>(({note},s)=>{s.notes.push({note});});
+export default pattern((s:PatternState<State>)=>({
+    add:add(s), shown:s.notes.map(row=>row.note.title ?? "untitled")
+}));
+"#;
+const NOTE: &str = r#"
+import {pattern, handler, type PatternState} from "@commonfabric/pattern-language";
+type State = {title?:string};
+const write = handler<{text:string},State>(({text},s)=>{s.title=text;});
+export default pattern((s:PatternState<State>)=>({write:write(s), title:s.title}));
+"#;
+const COVER: &str = r#"
+import {pattern, handler, type BlobRef, type PatternState} from "@commonfabric/pattern-language";
+type State = {picture?:BlobRef};
+const choose = handler<{file:BlobRef},State>(({file},s)=>{s.picture=file;});
+export default pattern((s:PatternState<State>)=>({choose:choose(s), picture:s.picture}));
+"#;
+
+/// A cover that takes its picture from another cover.
+const ALBUM: &str = r#"
+import {pattern, handler, type BlobRef, type PatternState, type InstanceRef,
+    type Default} from "@commonfabric/pattern-language";
+type Entry = {cover:InstanceRef<{picture?:BlobRef}>};
+type State = {covers:Default<Entry[],[]>};
+const add = handler<Entry,State>(({cover},s)=>{s.covers.push({cover});});
+export default pattern((s:PatternState<State>)=>({
+    add:add(s), picture:s.covers.at(0)?.cover.picture
+}));
 "#;
 
 /// Reads two of the three fields that [`ROOM`] exports.
@@ -303,56 +346,27 @@ impl Client {
     }
 }
 
-/// One server that hosts a space with a [`PEOPLE`] instance.
-struct Host {
-    _root: tempfile::TempDir,
-    deployment: Deployment,
-    directory: Directory,
-    lookups: Arc<LookupPool>,
-    gate: Arc<GateTable>,
-    peers: Arc<Peers>,
-    requests: UnboundedReceiver<ImageKey>,
+/// A space on the server, and its one instance.
+struct Place {
     home: SpaceId,
     people: [u8; 32],
     plan: InstalledPlan,
     handlers: std::collections::BTreeMap<String, u32>,
 }
 
-impl Host {
-    async fn new(answer: RemoteLookup) -> HostResult<Self> {
-        Self::with(PEOPLE, answer).await
-    }
-
-    async fn with(source: &str, answer: RemoteLookup) -> HostResult<Self> {
-        Self::install(compile(source), answer).await
-    }
-
+impl Place {
+    /// Creates a space with a key made from `seed`, and an instance of the
+    /// compiled pattern there.
     async fn install(
+        directory: &Directory,
+        gate: &GateTable,
+        peer: &Peer,
+        seed: u8,
         (request, compiled): (CompileRequest, Box<CompiledPlan>),
-        answer: RemoteLookup,
     ) -> HostResult<Self> {
         use commonfabric_core_identity::SigningKey;
-        let deployment = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-        let (_lease, peer, _) = tests::connect(&deployment);
-        let root = tempfile::tempdir()?;
-        let gate = Arc::new(GateTable::default());
-        let (sender, requests) = unbounded_channel();
-        let peers = Arc::new(Peers {
-            script: Default::default(),
-            instances: Default::default(),
-            answer: Mutex::new(answer),
-            requests: sender,
-            arrivals: Default::default(),
-            alone: Default::default(),
-        });
-        let policy = CreationPolicy {
-            default: Some(1),
-            ..Default::default()
-        };
-        let directory =
-            Directory::with_remote_view(root.path(), policy, gate.clone(), peers.clone())?;
-        gate.open(&did(&SigningKey::from_seed(&[3; 32]).did().digest()), 1);
-        let (home, _) = tests::create_space(&directory, &peer)?;
+        gate.open(&did(&SigningKey::from_seed(&[seed; 32]).did().digest()), 1);
+        let (home, _) = tests::create_seeded(directory, peer, seed)?;
         let plan = installed(&compiled);
         let lineage = plan.verified().header.lineage;
         let owner = Binding {
@@ -397,7 +411,81 @@ impl Host {
         for label in crate::exec_core::principal_labels(peer.session.principal) {
             live.core.admin_class(label).unwrap();
         }
-        drop(turn);
+        Ok(Self {
+            home,
+            people,
+            plan,
+            handlers,
+        })
+    }
+}
+
+/// One server that hosts a space with a [`PEOPLE`] instance.
+struct Host {
+    _root: tempfile::TempDir,
+    deployment: Deployment,
+    directory: Directory,
+    lookups: Arc<LookupPool>,
+    gate: Arc<GateTable>,
+    peers: Arc<Peers>,
+    requests: UnboundedReceiver<ImageKey>,
+    /// Where the events and subscriptions of a test go.
+    place: Place,
+}
+
+impl std::ops::Deref for Host {
+    type Target = Place;
+
+    fn deref(&self) -> &Place {
+        &self.place
+    }
+}
+
+/// Drops the answers that a space kept from earlier reads of other spaces. Such
+/// an answer stays valid until its space changes, and needs no turn.
+fn forget(turn: &Turn) {
+    if let Some(live) = &turn.slot.live {
+        live.application.foreign.borrow_mut().clear();
+    }
+}
+
+impl Host {
+    async fn new(answer: RemoteLookup) -> HostResult<Self> {
+        Self::with(PEOPLE, answer).await
+    }
+
+    async fn with(source: &str, answer: RemoteLookup) -> HostResult<Self> {
+        Self::install(compile(source), answer).await
+    }
+
+    async fn install(
+        compiled: (CompileRequest, Box<CompiledPlan>),
+        answer: RemoteLookup,
+    ) -> HostResult<Self> {
+        use commonfabric_core_identity::SigningKey;
+        let deployment = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _) = tests::connect(&deployment);
+        let root = tempfile::tempdir()?;
+        let gate = Arc::new(GateTable::default());
+        let (sender, requests) = unbounded_channel();
+        let peers = Arc::new(Peers {
+            script: Default::default(),
+            instances: Default::default(),
+            answer: Mutex::new(answer),
+            requests: sender,
+            arrivals: Default::default(),
+            alone: Default::default(),
+        });
+        let policy = CreationPolicy {
+            default: Some(4),
+            max_file_bytes: 1024,
+            max_pending_file_bytes: 1024,
+            upload_lifetime_ms: 60_000,
+            ..Default::default()
+        };
+        let directory =
+            Directory::with_remote_view(root.path(), policy, gate.clone(), peers.clone())?;
+        let place = Place::install(&directory, &gate, &peer, 3, compiled).await?;
         Ok(Self {
             _root: root,
             deployment,
@@ -406,16 +494,89 @@ impl Host {
             gate,
             peers,
             requests,
-            home,
-            people,
-            plan,
-            handlers,
+            place,
         })
+    }
+
+    /// Sends what follows to an instance of `source` in a space of its own.
+    /// Returns the place that the host had before.
+    async fn open(&mut self, client: &Client, seed: u8, source: &str) -> HostResult<Place> {
+        let peer = &client.peer;
+        let place =
+            Place::install(&self.directory, &self.gate, peer, seed, compile(source)).await?;
+        let mut ids = peer.ids.lock().unwrap();
+        ids.sent(place.home, place.people);
+        Ok(std::mem::replace(&mut self.place, place))
+    }
+
+    /// An empty [`ALBUM`], and a [`COVER`] with a picture in the returned place.
+    async fn beside_cover() -> HostResult<(Self, Client, Place)> {
+        let mut host = Self::with(ALBUM, RemoteLookup::Refused).await?;
+        let mut client = host.connect();
+        let album = host.open(&client, 4, COVER).await?;
+        let file = host.upload(&client, b"picture").await?;
+        let choose = host.event("choose", file, 1);
+        committed(host.settle(&mut client, choose).await?);
+        let cover = std::mem::replace(&mut host.place, album);
+        Ok((host, client, cover))
+    }
+
+    /// An [`ALBUM`] that shows the picture of a [`COVER`] in the returned place.
+    async fn with_cover() -> HostResult<(Self, Client, Place)> {
+        let (host, mut client, cover) = Self::beside_cover().await?;
+        let link = host.link("add", cover.home, cover.people, 2);
+        committed(host.settle(&mut client, link).await?);
+        Ok((host, client, cover))
+    }
+
+    /// Makes one attempt to fetch the file at `at`, without the answers that
+    /// the spaces kept. Maintenance can hold a space at any time, so the attempt
+    /// has the turns of `others` too, as a request that repeats does.
+    async fn fetch(
+        &self,
+        client: &Client,
+        at: &Location,
+        others: &[SpaceId],
+    ) -> HostResult<Fetched> {
+        let shared = &self.directory.shared;
+        let spaces = others.iter().copied().chain([self.home]).collect();
+        let turns = shared.ordered_turns(&spaces).await;
+        let mut turns = turns.ok_or("a space did not give its turn")?;
+        turns.values().for_each(forget);
+        let mut page = turns.remove(&self.home).unwrap();
+        Ok(shared.fetch(&mut page, turns, &client.peer, at))
+    }
+
+    /// Uploads a file to the current space.
+    async fn upload(&self, client: &Client, bytes: &[u8]) -> HostResult<Argument> {
+        let shared = &self.directory.shared;
+        let turn = shared.turn(self.home).await?;
+        let reply = shared
+            .upload(turn, &client.peer, "image/png".into(), bytes)?
+            .unwrap()
+            .unwrap();
+        let receipt = hex::decode(reply["receipt"].as_str().unwrap()).unwrap();
+        Ok(Argument::Blob(Box::new(self.file(bytes)), receipt))
+    }
+
+    /// The reference to a file of the current space.
+    fn file(&self, bytes: &[u8]) -> BlobRef {
+        BlobRef {
+            space: self.home,
+            hash: commonfabric_core_ir::bundle::content_hash(bytes),
+            size: bytes.len() as u64,
+            media_type: "image/png".into(),
+            upload: None,
+        }
     }
 
     /// Opens another session of the space's owner.
     fn connect(&self) -> Client {
-        let (lease, peer, output) = tests::connect(&self.deployment);
+        self.open_session(AuthorityCase::Direct)
+    }
+
+    fn open_session(&self, authority: AuthorityCase) -> Client {
+        let (lease, peer, output) = tests::connect_writer(&self.deployment, authority);
         peer.ids.lock().unwrap().sent(self.home, self.people);
         Client {
             _lease: lease,
@@ -491,11 +652,11 @@ impl Host {
     }
 
     fn refer(&self, verb: &str, instance: [u8; 32], id: u8) -> EventMessage {
-        let argument = Argument::ExternalInstance {
-            space: ELSEWHERE,
-            instance,
-        };
-        self.event(verb, argument, id)
+        self.link(verb, ELSEWHERE, instance, id)
+    }
+
+    fn link(&self, verb: &str, space: SpaceId, instance: [u8; 32], id: u8) -> EventMessage {
+        self.event(verb, Argument::ExternalInstance { space, instance }, id)
     }
 
     fn sign(&self, text: &str, id: u8) -> EventMessage {
@@ -531,22 +692,83 @@ impl Host {
         Ok(outcome)
     }
 
-    /// Subscribes to an output and returns the texts it first shows.
-    async fn subscribe(&self, client: &mut Client, output: &str) -> HostResult<Vec<String>> {
+    /// Returns the view that gives an output.
+    fn output(&self, name: &str) -> ViewId {
         let plan = self.plan.verified();
         let mut outputs = plan.interface.outputs.iter();
-        let view = outputs
+        *outputs
             .find(|(_, o)| {
-                o.name.current == output.into()
-                    || o.fields.values().any(|f| f.name.current == output.into())
+                o.name.current == name.into()
+                    || o.fields.values().any(|f| f.name.current == name.into())
             })
             .unwrap()
-            .0;
-        self.show(client, *view).await
+            .0
+    }
+
+    /// Subscribes to an output and returns the texts it first shows.
+    async fn subscribe(&self, client: &mut Client, output: &str) -> HostResult<Vec<String>> {
+        self.show(client, self.output(output)).await
     }
 
     /// Subscribes to a view and returns the texts it first shows.
     async fn show(&self, client: &mut Client, view: ViewId) -> HostResult<Vec<String>> {
+        self.request(client, view).await?;
+        Ok(client.texts().await)
+    }
+
+    /// Subscribes to an output and returns the answer. The server asks a page
+    /// to repeat while other work holds a space that the view reads.
+    async fn answer(&self, client: &mut Client, output: &str) -> HostResult<ServerMessage> {
+        loop {
+            self.request(client, self.output(output)).await?;
+            match client.next().await {
+                ServerMessage::Refusal(message)
+                    if matches!(message.reason, Refusal::Busy { .. }) =>
+                {
+                    tokio::task::yield_now().await;
+                }
+                reply => return Ok(reply),
+            }
+        }
+    }
+
+    /// Subscribes to an output that shows one file, and returns its place.
+    async fn locate(&self, client: &mut Client, output: &str) -> HostResult<Location> {
+        let reply = self.answer(client, output).await?;
+        let ServerMessage::First(first) = reply else {
+            panic!("no first delivery: {reply:?}")
+        };
+        let mut found = vec![];
+        for ((view, _), edits) in decode_projection(&first.rows, false).unwrap() {
+            for edit in edits {
+                let Edit::Update { id, fields, .. } = edit else {
+                    continue;
+                };
+                for (column, field) in fields {
+                    let path = match field.and_then(|field| field.value) {
+                        Some(Stored::Blob(_)) => vec![],
+                        Some(Stored::Record(parts))
+                            if matches!(parts.get(&0), Some(Stored::Blob(_))) =>
+                        {
+                            vec![0]
+                        }
+                        _ => continue,
+                    };
+                    found.push(Location {
+                        instance: self.people,
+                        view: view.0,
+                        row: *id.as_bytes(),
+                        column,
+                        path,
+                    });
+                }
+            }
+        }
+        assert_eq!(found.len(), 1);
+        Ok(found.remove(0))
+    }
+
+    async fn request(&self, client: &Client, view: ViewId) -> HostResult<()> {
         let request = SubscribeMessage {
             sub_id: 1,
             request_id: 1,
@@ -561,6 +783,7 @@ impl Host {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         };
         let shared = self.directory.shared.clone();
         let turn = shared.turn(self.home).await?;
@@ -578,7 +801,7 @@ impl Host {
                 .map_err(|error| error.to_string())
         })
         .await??;
-        Ok(client.texts().await)
+        Ok(())
     }
 }
 
@@ -712,6 +935,7 @@ async fn a_view_does_not_mix_two_cuts_of_one_space() -> HostResult<()> {
 #[tokio::test]
 async fn images_from_different_cuts_of_one_space_are_both_requested_again() -> HostResult<()> {
     let mut host = Host::new(RemoteLookup::Pending).await?;
+    let home = host.home;
     let image = |space_id, position| {
         Arc::new(ExportImage {
             sources: vec![RemoteBasisEntry {
@@ -728,7 +952,7 @@ async fn images_from_different_cuts_of_one_space_are_both_requested_again() -> H
         viewer: PrincipalId([viewer; 32]),
         authority: [2; 32],
         exports: Arc::new(["name".to_owned()].into()),
-        path: [host.home].into(),
+        path: [home].into(),
     };
     let first = image([0x99; 32], 1);
     for (second, viewer, mixed) in [
@@ -1285,4 +1509,224 @@ fn a_peer_request_inside_a_turn_panics() {
     assert!(std::panic::catch_unwind(assert_not_in_turn).is_err());
     drop(turn);
     assert_not_in_turn();
+}
+
+#[tokio::test]
+async fn a_view_reads_an_optional_field_that_another_space_exports() -> HostResult<()> {
+    let mut host = Host::with(NOTES, RemoteLookup::Refused).await?;
+    let mut client = host.connect();
+    let notes = host.open(&client, 4, NOTE).await?;
+    let note = std::mem::replace(&mut host.place, notes);
+    let link = host.link("add", note.home, note.people, 1);
+    committed(host.settle(&mut client, link).await?);
+    let titles = host.subscribe(&mut host.connect(), "shown").await?;
+    assert_eq!(titles, ["untitled"]);
+
+    let notes = std::mem::replace(&mut host.place, note);
+    let write = host.event("write", Argument::Text("Ada".into()), 2);
+    committed(host.settle(&mut client, write).await?);
+    let note = std::mem::replace(&mut host.place, notes);
+    let titles = host.subscribe(&mut host.connect(), "shown").await?;
+    assert_eq!(titles, ["Ada"]);
+    let link = host.link("add", note.home, note.people, 3);
+    committed(host.settle(&mut client, link).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fetch_waits_for_the_other_spaces_that_its_file_needs() -> HostResult<()> {
+    let (host, mut client, cover) = Host::with_cover().await?;
+    let at = host.locate(&mut client, "picture").await?;
+    let shared = &host.directory.shared;
+    let read = || {
+        let at = Location {
+            path: at.path.clone(),
+            ..at
+        };
+        shared.read_file(&host.lookups, host.home, client.peer.clone(), at)
+    };
+
+    let mut held = shared.turn(cover.home).await?;
+    let mut page = shared.turn(host.home).await?;
+    let fetched = shared.fetch(&mut page, Default::default(), &client.peer, &at);
+    drop(page);
+    let Fetched::Needs(spaces) = fetched else {
+        panic!("the fetch did not wait: {fetched:?}")
+    };
+    assert_eq!(spaces, [cover.home].into());
+    let mut waiting = std::pin::pin!(read());
+    let waited = tokio::time::timeout(Duration::from_millis(100), &mut waiting).await;
+    assert!(waited.is_err(), "the read did not wait: {waited:?}");
+
+    // A space that failed answers again once it has reopened.
+    shared.hold_fences.store(true, Ordering::Relaxed);
+    held.slot.fence(&std::io::Error::other("test fault"));
+    drop(held);
+    assert_eq!(waiting.await, Some(Err(())));
+    shared.reopen_fenced(shared.turn(cover.home).await?);
+    let picture = ("image/png".to_owned(), b"picture".to_vec());
+    assert_eq!(read().await, Some(Ok(picture)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fetch_names_the_space_that_fails_behind_another() -> HostResult<()> {
+    let empty = image(COVER, "picture", |_| Value::Undefined, 1);
+    let mut host = Host::with(ALBUM, ready(empty)).await?;
+    let mut client = host.connect();
+    let shelf = host.open(&client, 4, COVER).await?;
+    let file = host.upload(&client, b"picture").await?;
+    let choose = host.event("choose", file, 1);
+    committed(host.settle(&mut client, choose).await?);
+    let cover = host.open(&client, 5, ALBUM).await?;
+    let link = host.link("add", cover.home, cover.people, 2);
+    committed(host.settle(&mut client, link).await?);
+    let inner = host.open(&client, 6, ALBUM).await?;
+    let link = host.link("add", inner.home, inner.people, 3);
+    committed(host.settle(&mut client, link).await?);
+    let outer = std::mem::replace(&mut host.place, shelf);
+    let link = host.link("add", outer.home, outer.people, 4);
+    committed(host.settle(&mut client, link).await?);
+    // The page also shows a server that does not answer. No turn helps there.
+    committed(host.settle(&mut client, host.remote("add", 5)).await?);
+    host.peers.answer(RemoteLookup::Unavailable);
+    let at = host.locate(&mut client, "picture").await?;
+    let shared = &host.directory.shared;
+    shared.hold_fences.store(true, Ordering::Relaxed);
+    let needs_inner = |fetched| match fetched {
+        Fetched::Needs(spaces) => {
+            assert!(spaces.contains(&inner.home), "{spaces:?}");
+            assert!(!spaces.contains(&ELSEWHERE), "{spaces:?}");
+        }
+        other => panic!("the fetch named no space: {other:?}"),
+    };
+    let path = [outer.home, inner.home, cover.home];
+    let fetched = host.fetch(&client, &at, &path).await?;
+    assert!(matches!(fetched, Fetched::File { .. }), "{fetched:?}");
+
+    let others = [outer.home, cover.home];
+    let mut inner_turn = shared.turn(inner.home).await?;
+    needs_inner(host.fetch(&client, &at, &others).await?);
+    inner_turn.slot.fence(&crate::directory::fence::damage());
+    drop(inner_turn);
+    needs_inner(host.fetch(&client, &at, &others).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fetch_refuses_a_file_whose_label_narrowed_after_it_was_sent() -> HostResult<()> {
+    use commonfabric_core_exec::space_instance::SpaceInstance;
+    use commonfabric_core_store::labels::LabelStore;
+    let (host, mut client, cover) = Host::with_cover().await?;
+    let at = host.locate(&mut client, "picture").await?;
+    let fetched = host.fetch(&client, &at, &[cover.home]).await?;
+    assert!(matches!(fetched, Fetched::File { .. }), "{fetched:?}");
+
+    let shared = &host.directory.shared;
+    let mut turn = shared.turn(cover.home).await?;
+    turn.slot.update(|mut live| {
+        let mut store = live.core.into_store()?;
+        let mut labels = LabelStore::open(&store)?;
+        let mut files = Vec::new();
+        for relation in store.read(|s| Ok(s.relations()))? {
+            for row in store.read(|s| s.scan_relation(relation))? {
+                let mut fields = row.fields.iter();
+                let file = fields.find(|(_, value)| matches!(value, Stored::Blob(_)));
+                if let Some((&field, _)) = file {
+                    files.push((relation, field, row.clone()));
+                }
+            }
+        }
+        let [(relation, field, row)] = &mut files[..] else {
+            panic!("the cover holds {} files", files.len())
+        };
+        let shape = labels
+            .class_shape(row.field_labels[field])
+            .ok_or("the file has no label")?;
+        let integrity = shape.integrity().to_vec();
+        labels.write(&mut store, |tx| {
+            let class = tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::User(did(&[9; 32]))]],
+                integrity,
+            })?;
+            row.field_labels.insert(*field, class);
+            tx.upsert_row(*relation, row)
+        })?;
+        live.core = SpaceInstance::open(store, false)?;
+        Ok(live)
+    })?;
+    // An open space evaluates its image, which this write went past. It loads
+    // the row from the store when it opens again.
+    turn.slot.fence(&std::io::Error::other("test fault"));
+    shared.reopen_fenced(turn);
+    let fetched = host.fetch(&client, &at, &[cover.home]).await?;
+    assert!(matches!(fetched, Fetched::Refused), "{fetched:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_delegate_fetches_only_from_the_spaces_that_its_session_covers() -> HostResult<()> {
+    let (mut host, mut owner, cover) = Host::with_cover().await?;
+    let at = host.locate(&mut owner, "picture").await?;
+    let mut delegate = host.open_session(AuthorityCase::Delegate);
+    let seen = host.locate(&mut delegate, "picture").await?;
+    let fetched = host.fetch(&delegate, &seen, &[cover.home]).await?;
+    assert!(matches!(fetched, Fetched::File { .. }), "{fetched:?}");
+
+    // A session that covers only the file's space gets the file on a page there.
+    let source = cover.home;
+    let album = std::mem::replace(&mut host.place, cover);
+    let mut inside = host.open_session(AuthorityCase::Within(host.home));
+    let seen = host.locate(&mut inside, "picture").await?;
+    let fetched = host.fetch(&inside, &seen, &[]).await?;
+    assert!(matches!(fetched, Fetched::File { .. }), "{fetched:?}");
+
+    // One that covers only the album's space cannot open a view of the file.
+    host.place = album;
+    let mut outside = host.open_session(AuthorityCase::Within(host.home));
+    let shown = host.answer(&mut outside, "picture").await?;
+    assert!(matches!(shown, ServerMessage::Refusal(_)), "{shown:?}");
+    let fetched = host.fetch(&outside, &at, &[source]).await?;
+    assert!(matches!(fetched, Fetched::Refused), "{fetched:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_file_here_that_another_server_names_follows_the_label_it_states() -> HostResult<()> {
+    let (host, mut client, cover) = Host::beside_cover().await?;
+    let named = Value::Blob(Box::new(BlobRef {
+        space: cover.home,
+        ..host.file(b"picture")
+    }));
+    let picture = |label| Value::Some(Datum::new(named, label));
+    let public = image(COVER, "picture", picture, 1);
+    let mut private = public.clone();
+    private.cut.position = 2;
+    let fields = Arc::make_mut(&mut private.fields);
+    for label in &mut fields.get_mut("picture").unwrap().labels {
+        label.confidentiality = vec![vec![Atom::User(did(&[9; 32]))]];
+    }
+    host.peers.answer(ready(public));
+    committed(host.settle(&mut client, host.remote("add", 3)).await?);
+    let at = host.locate(&mut client, "picture").await?;
+
+    // The turn keeps the page as it was sent, whatever the server answers now.
+    let shared = &host.directory.shared;
+    let mut page = shared.turn(host.home).await?;
+    let mut fetch = async || -> HostResult<Fetched> {
+        let sources = [(cover.home, shared.turn(cover.home).await?)].into();
+        Ok(shared.fetch(&mut page, sources, &client.peer, &at))
+    };
+    let fetched = fetch().await?;
+    assert!(
+        matches!(&fetched, Fetched::File { bytes, .. } if bytes == b"picture"),
+        "{fetched:?}"
+    );
+    host.peers.answer(ready(private));
+    let fetched = fetch().await?;
+    assert!(matches!(fetched, Fetched::Refused), "{fetched:?}");
+    host.peers.answer(RemoteLookup::Unavailable);
+    let fetched = fetch().await?;
+    assert!(matches!(fetched, Fetched::Unavailable), "{fetched:?}");
+    Ok(())
 }

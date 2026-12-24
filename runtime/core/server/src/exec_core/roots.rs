@@ -95,23 +95,17 @@ impl Homes {
     pub fn prepare_labels(
         &self,
         actor: PrincipalId,
-        auth: &Verified,
-        plan: &ExecutablePlan,
+        auth: Option<&Verified>,
         store: &mut Store,
     ) -> HostResult<()> {
-        if !plan.inputs.values().any(|i| {
-            i.wish
-                .as_ref()
-                .is_some_and(|w| w.source == WishSource::Home)
-        }) {
-            return Ok(());
-        }
         let mut labels = LabelStore::open(store)?;
         let mut missing = Vec::new();
-        for principal in [Some(actor), auth.read_home()].into_iter().flatten() {
+        let person = auth.and_then(Verified::read_home);
+        for principal in [Some(actor), person].into_iter().flatten() {
             if let Some(home) = self.get(principal.0) {
                 for label in home.classes.values() {
-                    if (principal == actor || auth.admits_read_label(label))
+                    if (principal == actor
+                        || auth.is_some_and(|auth| auth.admits_read_label(label)))
                         && class(&labels, label.clone()).is_err()
                     {
                         missing.push(label.clone());
@@ -135,23 +129,28 @@ impl Homes {
         own: Option<&Snapshot>,
         auth: &Verified,
         plan: &ExecutablePlan,
+        parts: &[lookups::Lookup],
     ) -> Option<(PrincipalId, Arc<Snapshot>)> {
         let person = auth.read_home()?;
         let fallback = plan
             .inputs
             .values()
             .filter_map(|i| i.wish.as_ref())
+            .chain(parts.iter().map(|lookup| &lookup.wish))
             .filter(|w| w.source == WishSource::Home)
             .any(|w| own.is_none_or(|s| !s.exports(&w.name)));
         let root = self.get(person.0)?;
         (fallback && root.admits(|l| auth.admits_read_label(l))).then_some((person, root))
     }
 
+    /// Designates the home that `plan` reads. `parts` holds what its parts look
+    /// up for themselves, because they read with the authority of the page.
     pub fn attach(
         &self,
         actor: PrincipalId,
         verified: Option<&Verified>,
         plan: &ExecutablePlan,
+        parts: &[lookups::Lookup],
         world: &mut World,
     ) -> WishInputs {
         let address = address(actor);
@@ -175,7 +174,7 @@ impl Homes {
             .get(actor.0)
             .filter(|_| verified.is_none_or(|v| v.covers(&actor.0)));
         if let Some((person, root)) =
-            verified.and_then(|auth| self.fallback(own.as_deref(), auth, plan))
+            verified.and_then(|auth| self.fallback(own.as_deref(), auth, plan, parts))
         {
             world.wishes.designate(address, root.clone());
             return WishInputs {
@@ -250,27 +249,12 @@ impl WishInputs {
             {
                 continue;
             }
-            let (space, source) = match wish.source {
-                WishSource::Space => (roots.space, roots.local.get(&actor.principal.0)),
-                WishSource::Home => {
-                    let (person, root) = match &self.profile {
-                        Some((_, profile)) if profile.exports(&wish.name) => {
-                            (actor.principal, Some(profile))
-                        }
-                        _ => (self.person.unwrap_or(actor.principal), self.root.as_ref()),
-                    };
-                    (person.0, root)
-                }
-            };
+            let (space, source) = self.source(roots, actor, wish);
             if let Some(root) = source {
                 demand.expiry.include(root.expiry(&wish.name, policy.time));
             }
             if provider || wish.source == WishSource::Home {
-                demand.targets_read.insert(Target::Wish {
-                    space,
-                    instance: source.map(|r| r.policy.instance),
-                    name: wish.name.clone(),
-                });
+                demand.targets_read.insert(target(space, source, wish));
             }
             // Input IDs are local to a plan. Composed views bypass the
             // revision cache, so only the consumer owns binding positions.
@@ -283,6 +267,7 @@ impl WishInputs {
                 instance: root.policy.instance,
                 plan: root.hash,
                 export_rev: root.revisions.get(&wish.name).copied().unwrap_or_default(),
+                loaded: root.loaded,
                 authority: root.policy.position,
                 roles: root.role_revision,
                 clock: root.clock(&wish.name, policy.time),
@@ -291,17 +276,43 @@ impl WishInputs {
         }
     }
 
-    /// The end of the period that the time inputs of the Home exports read by
-    /// `plan` hold for. A bound input does not read its wish.
-    pub(crate) fn expiry(&self, plan: &ExecutablePlan, policy: &BrowserPolicy) -> ProviderExpiry {
+    /// The space that a wish reads, and the root there that supplies it.
+    fn source<'a>(
+        &'a self,
+        roots: &'a Roots,
+        actor: ActingSession,
+        wish: &WishSpec,
+    ) -> ([u8; 32], Option<&'a Arc<Snapshot>>) {
+        match wish.source {
+            WishSource::Space => (roots.space, roots.local.get(&actor.principal.0)),
+            WishSource::Home => {
+                let root = self.home(&wish.name);
+                let profile = self.profile.as_ref().map(|(_, profile)| profile);
+                let person = match (root, profile) {
+                    (Some(root), Some(profile)) if Arc::ptr_eq(root, profile) => actor.principal,
+                    _ => self.person.unwrap_or(actor.principal),
+                };
+                (person.0, root)
+            }
+        }
+    }
+
+    /// The end of the period that the time inputs of the Home exports hold
+    /// for, which the `selected` wishes of `plan` read.
+    pub(crate) fn expiry(
+        &self,
+        plan: &ExecutablePlan,
+        selected: impl Fn(&InputId) -> bool,
+        time: u64,
+    ) -> ProviderExpiry {
         let mut expiry = ProviderExpiry::default();
         for (input, def) in &plan.inputs {
             if let Some(wish) = &def.wish
                 && wish.source == WishSource::Home
-                && !policy.inputs.contains_key(input)
+                && selected(input)
                 && let Some(root) = self.home(&wish.name)
             {
-                expiry.include(root.expiry(&wish.name, policy.time));
+                expiry.include(root.expiry(&wish.name, time));
             }
         }
         expiry
@@ -332,6 +343,25 @@ impl WishInputs {
         self.bind_selected(plan, world, caller, identity, labels, None)
     }
 
+    /// Supplies the wishes `open` of a part, and returns those that the
+    /// designated root does not answer. One without a value reads there as
+    /// unavailable, so only that part shows nothing (LANG-92).
+    pub(crate) fn supply(
+        &self,
+        part: &VerifiedPlan,
+        world: &mut World,
+        session: &commonfabric_core_exec::cfc::Session,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        open: &BTreeSet<InputId>,
+    ) -> HostResult<BTreeMap<InputId, Datum>> {
+        let read = |eval: &Evaluator, id: InputId, labels: &mut LabelDictionary| {
+            let ty = &part.types[part.inputs[&id].ty.0 as usize];
+            Ok(eval.looked_up(id, matches!(ty, TypeDef::Optional { .. }), labels))
+        };
+        self.bind_values(part, world, session, identity, labels, Some(open), read)
+    }
+
     pub(super) fn bind_selected(
         &self,
         plan: &VerifiedPlan,
@@ -360,6 +390,30 @@ impl WishInputs {
                 return Err(WishRefused.into());
             }
         }
+        let read = |eval: &Evaluator, id: InputId, labels: &mut LabelDictionary| {
+            Ok(eval.wish(id, labels).map_err(|_| WishRefused)?)
+        };
+        self.bind_values(plan, world, caller, identity, labels, selected, read)
+    }
+
+    /// Binds the wishes that the designated roots do not supply: those of a
+    /// viewer without a home, and those that a profile overrides.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_values(
+        &self,
+        plan: &VerifiedPlan,
+        world: &mut World,
+        caller: &commonfabric_core_exec::cfc::Session,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        selected: Option<&BTreeSet<InputId>>,
+        read: impl Fn(&Evaluator, InputId, &mut LabelDictionary) -> HostResult<Datum>,
+    ) -> HostResult<BTreeMap<InputId, Datum>> {
+        let inputs = || {
+            plan.inputs
+                .iter()
+                .filter(|(id, _)| selected.is_none_or(|ids| ids.contains(id)))
+        };
         let mut values = BTreeMap::new();
         if self.empty_home {
             for (&input, def) in inputs() {
@@ -379,7 +433,7 @@ impl WishInputs {
                     && !world.inputs.contains_key(&input)
                     && profile.exports(&wish.name)
                 {
-                    values.insert(input, eval.wish(input, labels).map_err(|_| WishRefused)?);
+                    values.insert(input, read(&eval, input, labels)?);
                 }
             }
         } else {
@@ -395,6 +449,14 @@ impl WishInputs {
             }
         }
         Ok(values)
+    }
+}
+
+fn target(space: [u8; 32], source: Option<&Arc<Snapshot>>, wish: &WishSpec) -> Target {
+    Target::Wish {
+        space,
+        instance: source.map(|root| root.policy.instance),
+        name: wish.name.clone(),
     }
 }
 
@@ -421,6 +483,9 @@ enum SnapshotRows {
         root: Arc<image::Root>,
         reader: Reader,
         relations: BTreeSet<RelationId>,
+        // The plan's defaults and the root's bound values for singletons that
+        // have no row yet.
+        defaults: Vec<ConfirmedRow>,
         classes: BTreeMap<u32, usize>,
     },
 }
@@ -590,6 +655,8 @@ pub(crate) struct Snapshot {
     generation: u64,
     role_revision: u64,
     pub(super) revisions: BTreeMap<Text, u64>,
+    /// The batch at which the image was last loaded from the store.
+    loaded: u64,
     pub(super) refused: BTreeSet<Text>,
     assets: Arc<PlanAssets>,
     hash: PlanHash,
@@ -687,6 +754,8 @@ impl Snapshot {
             generation: pos.generation,
             role_revision: 0,
             refused: BTreeSet::new(),
+            // The revisions already hold the batch of this load.
+            loaded: 0,
             revisions: plan
                 .interface
                 .outputs
@@ -710,6 +779,11 @@ impl Snapshot {
             .verified()
             .header
             .lineage
+    }
+
+    #[cfg(test)]
+    pub(crate) fn asset(&self) -> &Arc<crate::plans::verified::PlanAsset> {
+        &self.assets.entries[&self.hash]
     }
 
     pub(super) fn matches(&self, root: &Instance) -> bool {
@@ -793,6 +867,7 @@ impl Snapshot {
             generation: image.positions().generation,
             role_revision: self.role_revision,
             revisions,
+            loaded: self.loaded,
             refused: self.refused.clone(),
             assets: self.assets.clone(),
             hash: self.hash,
@@ -878,6 +953,7 @@ impl wish::Root for Snapshot {
                 root,
                 reader,
                 relations,
+                defaults,
                 ..
             } => {
                 let mut rows = world::rows(
@@ -887,6 +963,7 @@ impl wish::Root for Snapshot {
                     relations.iter().copied(),
                 )
                 .map_err(|_| Refusal::Refused)?;
+                rows.extend(defaults.iter().cloned());
                 if let Some(directory) = &reader.selection.directory {
                     directory
                         .bind(&self.plan(), &policy, &mut rows)
@@ -947,6 +1024,7 @@ impl Roots {
         &self,
         actor: ActingSession,
         plan: &ExecutablePlan,
+        parts: impl FnOnce() -> Vec<lookups::Lookup>,
         policy: &mut BrowserPolicy,
     ) {
         let Some(auth) = self.sessions.get(&actor.id) else {
@@ -959,8 +1037,14 @@ impl Roots {
             policy.space_members = self.roles.participants(actor.principal).unwrap_or_default();
         }
         if let Some(person) = self.reader(actor).or_else(|| {
+            auth.read_home()?;
             self.homes
-                .fallback(self.homes.get(actor.principal.0).as_deref(), auth, plan)
+                .fallback(
+                    self.homes.get(actor.principal.0).as_deref(),
+                    auth,
+                    plan,
+                    &parts(),
+                )
                 .map(|(p, _)| p)
         }) {
             let fact = Atom::User(subject(person));
@@ -1036,17 +1120,60 @@ impl Roots {
         world: &mut World,
     ) -> WishInputs {
         Self::clear_home_parameters(plan, world);
+        self.designate(actor, plan, world)
+    }
+
+    /// Attaches the roots that a part reads. Parameters that the page has bound
+    /// stay as they are.
+    fn designate(
+        &self,
+        actor: ActingSession,
+        plan: &ExecutablePlan,
+        world: &mut World,
+    ) -> WishInputs {
         world.wishes.reset(self.space);
         if let Some(root) = self.local.get(&actor.principal.0) {
             world.wishes.designate(self.space, root.clone());
         } else {
             world.wishes.no_root(self.space);
         }
-        let mut inputs =
-            self.homes
-                .attach(actor.principal, self.sessions.get(&actor.id), plan, world);
+        let mut inputs = self.homes.attach(
+            actor.principal,
+            self.sessions.get(&actor.id),
+            plan,
+            &[],
+            world,
+        );
         inputs.local = self.local.get(&actor.principal.0).cloned();
         inputs
+    }
+
+    /// Supplies the wishes `open` of a part, which its page does not bind, and
+    /// records what they read.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn look_up(
+        &self,
+        actor: ActingSession,
+        part: &VerifiedPlan,
+        open: &BTreeSet<InputId>,
+        world: &mut World,
+        session: &commonfabric_core_exec::cfc::Session,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        time: u64,
+        demand: &mut Demand,
+    ) -> HostResult<BTreeMap<InputId, Datum>> {
+        let homes = self.designate(actor, part, world);
+        for id in open {
+            if let Some(wish) = &part.inputs[id].wish {
+                let (space, source) = homes.source(self, actor, wish);
+                demand.targets_read.insert(target(space, source, wish));
+                if let Some(root) = source {
+                    demand.expiry.include(root.expiry(&wish.name, time));
+                }
+            }
+        }
+        homes.supply(part, world, session, identity, labels, open)
     }
 }
 
@@ -1060,11 +1187,6 @@ impl BrowserBindings {
             let Some(state) = self.configured_state(lineage) else {
                 continue;
             };
-            state.apply_bindings(
-                store,
-                lineage,
-                self.identity.as_ref().ok_or("Missing mint")?,
-            )?;
             let instance = Instance {
                 id: Id::from_bytes(state.owner),
                 plan: hash,
@@ -1132,13 +1254,10 @@ impl BrowserBindings {
     pub(super) fn root_required(&self) -> bool {
         self.publication.tracks_exports()
             || self.principals.contains(&PrincipalId(self.roots.space))
-            || self.assets.installed_plans().any(|(_, asset)| {
-                asset.installed.verified().inputs.values().any(|i| {
-                    i.wish
-                        .as_ref()
-                        .is_some_and(|w| w.source == WishSource::Space)
-                })
-            })
+            || self
+                .assets
+                .installed_plans()
+                .any(|(_, asset)| asset.wishes().any(|wish| wish.source == WishSource::Space))
     }
 
     fn export_reads(&self, plan: &ExecutablePlan, id: ViewId) -> BTreeSet<RelationId> {
@@ -1281,6 +1400,8 @@ impl BrowserBindings {
         demand::include_targets(plan, &mut relations);
         let root = Arc::new(image.clone());
         let externals = snapshot_externals_from_image(store, plan, image)?;
+        let identity = store.space_identity()?;
+        let bindings = store.read(|s| s.bindings(instance.id))?;
         for &principal in &self.principals {
             if !role(principal, &self.roots.roles).is_some_and(Role::can_read) {
                 continue;
@@ -1310,29 +1431,48 @@ impl BrowserBindings {
                 &relations,
             )?;
             let mut seeds = vec![];
+            let mut defaults = vec![];
             if let Some(directory) = &self.installations[&policy.instance].selection.directory {
                 directory.bind(plan, &policy, &mut seeds)?;
+            } else {
+                let held = |key, id: &[u8; 32]| {
+                    let source = image.relation(key).ok_or("Unloaded relation")?;
+                    Ok(source.slot(id).is_some())
+                };
+                let bound = bound_columns(&policy.inputs, &bindings);
+                defaults =
+                    missing_singletons(&identity, plan, &policy, &bound, principal, labels, held)?;
+                seeds.clone_from(&defaults);
             }
+            let reader = self.reader(principal, policy.instance);
             let mut classes = table(labels, &policy, &seeds)?;
             for &id in counts.keys() {
                 classes.insert(id, portable_class(labels, id)?);
             }
+            // A bound instance is in no stored row until the first write.
+            let mut externals = externals.clone();
+            let bound = snapshot_externals_from_rows(store, plan, &defaults)?;
+            if !bound.is_empty() {
+                Arc::make_mut(&mut externals).extend(bound.iter());
+            }
             let rows = SnapshotRows::Resident {
                 root: root.clone(),
-                reader: self.reader(principal, policy.instance),
+                reader,
                 relations: relations.clone(),
+                defaults,
                 classes: counts,
             };
             let snapshot = Arc::new(Snapshot {
                 generation: image.positions().generation,
                 role_revision: self.publication.role_revision,
                 revisions: revisions.clone(),
+                loaded: self.loaded,
                 refused: refused.clone(),
                 assets: self.assets.clone(),
                 hash,
                 identity: store.space_identity()?,
                 classes,
-                externals: externals.clone(),
+                externals,
                 policy,
                 rows,
             });
@@ -1446,6 +1586,7 @@ fn cached_projection_releases_replaced_home_and_its_query_parameter() -> HostRes
             generation,
             role_revision: 0,
             revisions: Default::default(),
+            loaded: 0,
             refused: Default::default(),
             assets: Default::default(),
             externals: Default::default(),

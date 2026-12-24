@@ -60,6 +60,6 @@ pub use provider::{
     Call, Fault, Files, Observation, Observations, Opening, Progress, Provider, Providers,
     Reference,
 };
-pub use session::{Harness, Offer, OpenRequest, Opened, RunView, Started, TurnStart};
+pub use session::{Harness, Offer, OpenRequest, Opened, RunView, Started, TurnStart, made_from};
 pub use signal::{BoxFuture, Canceled, Clock};
 pub use usage::run as run_usage;
