@@ -43,7 +43,8 @@ Fix sessions started before this plan keep these. Do not start them.
 | SHOW-8, SIDE-16 | Views follow the clock; at least one minute | fix session "compiler" | #10932 | Merged (1e34dac803) |
 | SHOW-9 | A removed instance locks its space | fix session "removed instances" | #10888 | Waits for #10901 |
 | SHOW-10 | Plans loaded on each press | fix session "keep plans" | #10886 | Green |
-| SHOW-14 to 18 | Fast typing ends the session; tab values are lost; `once` in a browser | fix session "pages" | #11018 for SHOW-16 | SHOW-16: draft in review. The others: in work |
+| SHOW-14 | Fast typing or a held key ends the session | fix session "pages" | #10977 | Merged (30ca87f7ef); to be run again by the confirmer. Not covered: a page that closes with more waiting events than fit loses the rest |
+| SHOW-15 to 18 | Tab values are lost; `once` in a browser | fix session "pages" | #11018 for SHOW-16 | SHOW-16: draft in review. The others: in work |
 | SHOW-19 | A profile or home in use refuses a press | fix session "keep plans" | #10959 | Review findings being fixed |
 | SHOW-20, SHOW-21 | Unread wishes cost much; a wish in a part of a page | fix session "keep plans" | | 21 building, 20 next |
 | SHOW-23 | A file of another space is not shown | fix session "removed instances" | #11023 | Open; answered: a file that only another server's answer names is delivered |
