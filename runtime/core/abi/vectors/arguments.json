@@ -417,7 +417,7 @@
           "fields": [
             {
               "id": 0,
-              "name": "none",
+              "name": "0",
               "optional": false,
               "label": "",
               "type": {
@@ -427,7 +427,7 @@
             },
             {
               "id": 1,
-              "name": "some",
+              "name": "1",
               "optional": false,
               "label": "",
               "type": {
@@ -497,7 +497,7 @@
         "fields": [
           {
             "id": 0,
-            "name": "none",
+            "name": "0",
             "optional": false,
             "label": "",
             "type": {
@@ -507,37 +507,50 @@
           },
           {
             "id": 1,
-            "name": "open",
+            "name": "1",
             "optional": false,
             "label": "",
             "type": {
-              "kind": "scalar",
-              "name": "unit"
-            }
-          },
-          {
-            "id": 2,
-            "name": "closed",
-            "optional": false,
-            "label": "",
-            "type": {
-              "kind": "scalar",
-              "name": "unit"
+              "kind": "union",
+              "fields": [
+                {
+                  "id": 0,
+                  "name": "open",
+                  "optional": false,
+                  "label": "",
+                  "type": {
+                    "kind": "scalar",
+                    "name": "unit"
+                  }
+                },
+                {
+                  "id": 1,
+                  "name": "closed",
+                  "optional": false,
+                  "label": "",
+                  "type": {
+                    "kind": "scalar",
+                    "name": "unit"
+                  }
+                }
+              ]
             }
           }
         ]
       },
       "takes": [
         "null",
-        "{\"none\":null}",
         "\"open\"",
         "\"closed\""
       ],
       "refuses": [
-        "\"none\"",
+        "\"0\"",
+        "\"1\"",
         "\"null\"",
         "\"other\"",
         "{}",
+        "{\"0\":null}",
+        "{\"1\":\"open\"}",
         "{\"open\":null}"
       ]
     },
@@ -548,7 +561,7 @@
         "fields": [
           {
             "id": 0,
-            "name": "open",
+            "name": "0",
             "optional": false,
             "label": "",
             "type": {
@@ -558,7 +571,7 @@
           },
           {
             "id": 1,
-            "name": "closed",
+            "name": "1",
             "optional": false,
             "label": "",
             "type": {
@@ -590,82 +603,34 @@
         ]
       },
       "takes": [
-        "{\"open\":{}}",
-        "{\"closed\":{\"by\":\"Ada\"}}",
-        "{\"closed\":{\"by\":\"Ada\",\"at\":3}}"
+        "{\"0\":{}}",
+        "{\"1\":{\"by\":\"Ada\"}}",
+        "{\"1\":{\"by\":\"Ada\",\"at\":3}}"
       ],
       "refuses": [
-        "\"open\"",
-        "\"closed\"",
-        "\"other\"",
+        "\"0\"",
+        "\"1\"",
+        "1",
         "null",
         "{}",
-        "[\"open\"]",
-        "{\"open\":null}",
-        "{\"open\":1}",
-        "{\"other\":{}}",
-        "{\"closed\":{}}",
-        "{\"closed\":{\"by\":1}}",
+        "[\"0\"]",
+        "{\"0\":null}",
+        "{\"0\":1}",
+        "{\"2\":{}}",
+        "{\"1\":{}}",
+        "{\"1\":{\"by\":1}}",
         "{\"by\":\"Ada\"}",
-        "{\"open\":{},\"closed\":{\"by\":\"Ada\"}}"
+        "{\"0\":{},\"1\":{\"by\":\"Ada\"}}"
       ]
     },
     {
-      "name": "a value or null",
+      "name": "one of two values",
       "type": {
         "kind": "union",
         "fields": [
           {
             "id": 0,
-            "name": "none",
-            "optional": false,
-            "label": "",
-            "type": {
-              "kind": "scalar",
-              "name": "null"
-            }
-          },
-          {
-            "id": 1,
-            "name": "some",
-            "optional": false,
-            "label": "",
-            "type": {
-              "kind": "scalar",
-              "name": "string"
-            }
-          }
-        ]
-      },
-      "takes": [
-        "null",
-        "\"some\"",
-        "\"new\""
-      ],
-      "refuses": [
-        "1",
-        "{\"some\":\"new\"}",
-        "{\"none\":null}"
-      ]
-    },
-    {
-      "name": "one of several values or null",
-      "type": {
-        "kind": "union",
-        "fields": [
-          {
-            "id": 0,
-            "name": "none",
-            "optional": false,
-            "label": "",
-            "type": {
-              "kind": "scalar",
-              "name": "null"
-            }
-          },
-          {
-            "id": 1,
-            "name": "text",
+            "name": "0",
             "optional": false,
             "label": "",
             "type": {
@@ -674,8 +639,8 @@
             }
           },
           {
-            "id": 2,
-            "name": "count",
+            "id": 1,
+            "name": "1",
             "optional": false,
             "label": "",
             "type": {
@@ -686,16 +651,117 @@
         ]
       },
       "takes": [
-        "null",
-        "{\"none\":null}",
-        "{\"text\":\"new\"}",
-        "{\"count\":1}"
+        "{\"0\":\"new\"}",
+        "{\"1\":1}"
       ],
       "refuses": [
         "1",
         "\"new\"",
-        "\"text\"",
-        "{\"count\":\"1\"}"
+        "\"0\"",
+        "\"1\"",
+        "null",
+        "{\"0\":1}",
+        "{\"1\":null}"
+      ]
+    },
+    {
+      "name": "a value or null",
+      "type": {
+        "kind": "union",
+        "fields": [
+          {
+            "id": 0,
+            "name": "0",
+            "optional": false,
+            "label": "",
+            "type": {
+              "kind": "scalar",
+              "name": "null"
+            }
+          },
+          {
+            "id": 1,
+            "name": "1",
+            "optional": false,
+            "label": "",
+            "type": {
+              "kind": "scalar",
+              "name": "string"
+            }
+          }
+        ]
+      },
+      "takes": [
+        "null",
+        "\"1\"",
+        "\"new\""
+      ],
+      "refuses": [
+        "1",
+        "{\"1\":\"new\"}",
+        "{\"0\":null}"
+      ]
+    },
+    {
+      "name": "one of several values or null",
+      "type": {
+        "kind": "union",
+        "fields": [
+          {
+            "id": 0,
+            "name": "0",
+            "optional": false,
+            "label": "",
+            "type": {
+              "kind": "scalar",
+              "name": "null"
+            }
+          },
+          {
+            "id": 1,
+            "name": "1",
+            "optional": false,
+            "label": "",
+            "type": {
+              "kind": "union",
+              "fields": [
+                {
+                  "id": 0,
+                  "name": "0",
+                  "optional": false,
+                  "label": "",
+                  "type": {
+                    "kind": "scalar",
+                    "name": "string"
+                  }
+                },
+                {
+                  "id": 1,
+                  "name": "1",
+                  "optional": false,
+                  "label": "",
+                  "type": {
+                    "kind": "scalar",
+                    "name": "int"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "takes": [
+        "null",
+        "{\"0\":\"new\"}",
+        "{\"1\":1}"
+      ],
+      "refuses": [
+        "1",
+        "\"new\"",
+        "\"0\"",
+        "{\"0\":null}",
+        "{\"1\":\"1\"}",
+        "{\"2\":1}"
       ]
     },
     {
