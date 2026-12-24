@@ -91,12 +91,10 @@ impl Read<'_> {
         links: &mut links::LinkWindow,
         targets: &mut BTreeSet<Target>,
     ) {
-        let public_space = self.store.members().everyone_reads();
         if let Some(resolver) = self.host.directory_links.get(&self.actor.id) {
             links.release_checked(
                 plan,
                 self.actor,
-                public_space,
                 Some((
                     |handle| resolver.inside(self.store, handle),
                     |url: &str| resolver.outside(url),
@@ -111,7 +109,6 @@ impl Read<'_> {
             links.release(
                 plan,
                 self.actor,
-                public_space,
                 self.host.links.as_deref(),
                 image,
                 targets,

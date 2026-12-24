@@ -17,7 +17,7 @@ use commonfabric_core_exec::{
     eval::Evaluator,
     space_instance::PrincipalId,
 };
-use commonfabric_core_kernel::{FactoredLabel, IntegrityPattern, Label, links::Follower};
+use commonfabric_core_kernel::{FactoredLabel, IntegrityPattern, Label};
 use commonfabric_core_store::schema::Value;
 use std::{
     collections::BTreeSet,
@@ -408,13 +408,9 @@ impl Live {
         image: &mut views::Image,
         dependencies: &mut BTreeSet<[u8; 32]>,
     ) {
-        let follower = Follower {
-            viewer: &crate::auth::did(&peer.session.principal.0),
-            public_space: self.core.store().members().everyone_reads(),
-        };
         views::release_links(
             plan,
-            follower,
+            &crate::auth::did(&peer.session.principal.0),
             image,
             |id| self.link_address(peer, id, dependencies),
             outside_url,
@@ -1125,14 +1121,8 @@ impl Destinations {
             id: crate::session::SessionId(u64::from_le_bytes(peer.id[..8].try_into().ok()?)),
             principal: peer.session.principal,
         };
-        self.window.release(
-            plan,
-            actor,
-            live.core.store().members().everyone_reads(),
-            Some(&next),
-            image,
-            &mut Default::default(),
-        );
+        self.window
+            .release(plan, actor, Some(&next), image, &mut Default::default());
         self.batch = position.batch;
         self.authority = Some(authority);
         self.foreign = foreign;
@@ -1480,8 +1470,11 @@ impl Subscription {
                 dependencies,
             )?;
         }
-        if !browser && !subscription::admits_image(peer, &image) {
-            return None;
+        if !browser {
+            views::withhold_outside_links(plan, &mut image, |l| peer.verified.admits_label(l));
+            if !subscription::admits_image(peer, &image) {
+                return None;
+            }
         }
         if !saved.is_empty() {
             for ((view, _), output) in &mut image {
@@ -3010,58 +3003,54 @@ export const Links=pattern((s:PatternState<State>)=>({
             let eval = Evaluator::new(
                 &verified, &world, &session, &identity, &bindings, &authority,
             );
-            let checked =
+            let mut image =
                 view_image(&plan, &request, &eval, &display, &mut labels, true, None).unwrap();
-            views::check_window(eval, &request, display.clone(), &checked, &mut labels).unwrap();
-            // Code composed or chose three addresses. Only a space that
-            // everybody may read releases them.
-            let composed = "https://x.test/secret";
-            for (public_space, chosen) in
-                [(false, [""; 3]), (true, [composed, composed, url.as_str()])]
-            {
-                let mut image = checked.clone();
-                let follower = Follower {
-                    viewer: &member.principal,
-                    public_space,
-                };
-                views::release_links(&plan, follower, &mut image, |_| unreachable!(), outside_url);
-                let released = released || public_space;
-                let mut actual = vec![];
-                for output in image.values() {
-                    for row in &output.rows {
-                        for field in row.fields.values() {
-                            if let Some(Value::Opaque(bytes)) = &field.value {
-                                actual.push(String::from_utf8(bytes.clone()).unwrap());
-                            }
+            views::check_window(eval, &request, display.clone(), &image, &mut labels).unwrap();
+            views::release_links(
+                &plan,
+                &member.principal,
+                &mut image,
+                |_| unreachable!(),
+                outside_url,
+            );
+            let mut actual = vec![];
+            for output in image.values() {
+                for row in &output.rows {
+                    for field in row.fields.values() {
+                        if let Some(Value::Opaque(bytes)) = &field.value {
+                            actual.push(String::from_utf8(bytes.clone()).unwrap());
                         }
                     }
                 }
-                actual.sort();
-                let mut expected = vec![
-                    "https://example.org/",
-                    "mailto:team@example.org",
-                    "tel:+15550123",
-                    if released { &url } else { "" },
-                ];
-                expected.extend(chosen);
-                expected.sort();
-                assert_eq!(actual, expected, "{channel}, public: {public_space}");
-                let mut projected = policy.clone();
-                projected.inputs.clear();
-                let bytes = link_bytes(
-                    &Release {
-                        plan: &verified,
-                        session: &member,
-                        policy: &projected,
-                    },
-                    request.clone(),
-                    image,
-                );
-                assert_eq!(contains(&bytes, &url), released, "{channel}");
-                assert_eq!(contains(&bytes, composed), public_space);
-                assert!(contains(&bytes, "mailto:team@example.org"));
-                assert!(contains(&bytes, "tel:+15550123"));
             }
+            actual.sort();
+            // Code composed or chose the last three.
+            let mut expected = vec![
+                "https://example.org/".to_owned(),
+                "mailto:team@example.org".to_owned(),
+                "tel:+15550123".to_owned(),
+                if released { url.clone() } else { String::new() },
+                String::new(),
+                String::new(),
+                String::new(),
+            ];
+            expected.sort();
+            assert_eq!(actual, expected, "{channel}");
+            let mut projected = policy.clone();
+            projected.inputs.clear();
+            let bytes = link_bytes(
+                &Release {
+                    plan: &verified,
+                    session: &member,
+                    policy: &projected,
+                },
+                request.clone(),
+                image,
+            );
+            assert_eq!(contains(&bytes, &url), released, "{channel}");
+            assert!(!contains(&bytes, "https://x.test/secret"));
+            assert!(contains(&bytes, "mailto:team@example.org"));
+            assert!(contains(&bytes, "tel:+15550123"));
         }
     }
 
@@ -3131,11 +3120,8 @@ export const Links=pattern((s:PatternState<State>)=>({
         };
         let mut image =
             view_image(&plan, &request, &eval, &display, &mut labels, true, None).unwrap();
-        let follower = Follower {
-            viewer: &link_member(2).principal,
-            public_space: false,
-        };
-        views::release_links(&plan, follower, &mut image, |_| None, outside_url);
+        let viewer = &link_member(2).principal;
+        views::release_links(&plan, viewer, &mut image, |_| None, outside_url);
         let mut links: Vec<_> = plan
             .templates
             .values()
@@ -3172,7 +3158,11 @@ export const Links=pattern((s:PatternState<State>)=>({
  </div>
 }));
 "#.replace("OWNER", &link_member(1).principal));
-        check_list_delivery(&plan, &lock);
+        // The program on the device shows a draft before anything is sent, so
+        // whoever may read its address gets it.
+        for shared in ["https://private.test/shared", "mailto:shared@private.test"] {
+            check_list_delivery(&plan, &lock, shared);
+        }
         // The same unary projection also admits the simpler Map operator.
         let mut changed = false;
         for (_, query) in plan.queries.iter_mut() {
@@ -3197,10 +3187,16 @@ export const Links=pattern((s:PatternState<State>)=>({
             }
         }
         assert!(changed);
-        check_list_delivery(&plan, &lock);
+        for shared in ["https://private.test/shared", "mailto:shared@private.test"] {
+            check_list_delivery(&plan, &lock, shared);
+        }
     }
 
-    fn check_list_delivery(plan: &ExecutablePlan, lock: &commonfabric_core_compiler::PlanLock) {
+    fn check_list_delivery(
+        plan: &ExecutablePlan,
+        lock: &commonfabric_core_compiler::PlanLock,
+        address: &str,
+    ) {
         use commonfabric_core_exec::{Datum, Row, RowKey, Value as V};
         let verified = commonfabric_core_verify::verify_plan(plan).unwrap();
         let mut labels = LabelDictionary::new();
@@ -3234,7 +3230,7 @@ export const Links=pattern((s:PatternState<State>)=>({
                 .iter()
                 .map(|(name, value)| {
                     let id = FieldId(lock.fields[&key.relation.0].active[*name]);
-                    let label = if *name == "url" {
+                    let label = if value.starts_with("https:") {
                         direct.clone()
                     } else {
                         labels.public()
@@ -3243,12 +3239,11 @@ export const Links=pattern((s:PatternState<State>)=>({
                 })
                 .collect(),
         };
-        const SECRET: &str = "https://private.test/shared";
         const PERSONAL: &str = "https://private.test/personal";
         const ADDRESS: &str = "public-target-address";
         world.rows.insert(
             shared.clone(),
-            row(&shared, &[("label", "Public label"), ("url", SECRET)]),
+            row(&shared, &[("label", "Public label"), ("url", address)]),
         );
         world
             .rows
@@ -3292,13 +3287,9 @@ export const Links=pattern((s:PatternState<State>)=>({
                 view_image(plan, &request, &eval, &display, &mut labels, true, None).unwrap();
             views::check_window(eval, &request, display, &image, &mut labels).unwrap();
             let mut resolved = vec![];
-            let follower = Follower {
-                viewer: &member.principal,
-                public_space: false,
-            };
             views::release_links(
                 plan,
-                follower,
+                &member.principal,
                 &mut image,
                 |id| {
                     resolved.push(id);
@@ -3342,7 +3333,7 @@ export const Links=pattern((s:PatternState<State>)=>({
         assert_eq!(reader, deliver(&other, 2, false));
         let restricted = deliver(&other, 2, true);
         let owner = deliver(&other, 1, false);
-        for value in [SECRET, PERSONAL, ADDRESS] {
+        for value in [address, PERSONAL, ADDRESS] {
             assert!(contains(&owner, value), "{value}");
             assert!(!contains(&reader, value), "{value}");
             assert!(!contains(&restricted, value), "{value}");

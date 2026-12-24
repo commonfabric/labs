@@ -639,11 +639,12 @@ timing the engine reports, and an audit record.
   | --- | --- |
   | A person entered it, and it reached the hole unchanged (LABEL-46) | Each viewer whom every limit on it names as a reader |
   | A constant of the plan | Everyone, if its labels admit everyone |
-  | Code composed it from other values | Everyone, if its labels admit everyone and everyone may read the space |
   | A `mailto` or `tel` location | Each viewer who may read it, because the program on the person's device shows the draft or the number before anything is sent |
 
-  Any other URL is withheld. Spaces around a stored URL are not part of it, and
-  the viewer is sent the URL without them. No surface of the host reviews a
+  Any other URL is withheld. A URL that code composed is withheld also where its
+  labels admit everyone, because a value of a private space carries no label
+  that says so. Spaces around a stored URL are not part of it, and the viewer
+  is sent the URL without them. No surface of the host reviews a
   URL, and nothing is sent before the person acts
   ([CLIENT-110](09-client-and-rendering.md#links-and-the-title)).
 - **LABEL-35.** The paired-worlds test in
@@ -1192,9 +1193,9 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   a constant of the plan in a row that only the viewer may read, and a `tel`
   and a `mailto` location. A typed URL that is stored with spaces around it is
   sent without them. A URL that a handler composed, or that came from a
-  connector's response or a model's result, is sent in a space that everyone
-  may read, and in no other. A person whom one limit on a typed URL does not
-  name is not sent it. An inside link whose reference was taken from a list the
+  connector's response or a model's result, is not sent, also in a space that
+  everyone may read. A person whom one limit on a typed URL does not name is
+  not sent it. An inside link whose reference was taken from a list the
   viewer may not read is refused though its target is public. A view can choose
   between URLs that a person typed. No request leaves the client for any of
   these before an activation.

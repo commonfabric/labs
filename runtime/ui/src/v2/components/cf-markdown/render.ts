@@ -286,7 +286,8 @@ class MarkdownTemplate {
     const href = safeUrl(link);
     if (href === null) return content;
     // A title could name another site than the address does.
-    return html`<a href=${href} rel="noopener noreferrer" target="_blank">${content}</a>`;
+    const target = URL.canParse(href) ? "_blank" : nothing;
+    return html`<a href=${href} rel="noopener noreferrer" target=${target}>${content}</a>`;
   }
 
   #image(token: Tokens.Image): unknown {

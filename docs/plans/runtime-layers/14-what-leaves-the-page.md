@@ -27,7 +27,7 @@ Paths are in `runtime/`. "Everyone" means the label for everyone.
 
 | Channel | Who receives something | Today | Rule | If it does not load, the person sees |
 | --- | --- | --- | --- | --- |
-| Link in a template, `http(s)` | The site | `may_follow` (`core/kernel/src/links.rs`) admits a constant of the plan, a text that a person entered if this person may lift its limits, and a composed address that everyone may read in a space that everybody may read. Every other composed address is withheld. Nothing says so | 2 | The text of the link, and "This link holds something that may not leave" |
+| Link in a template, `http(s)` | The site | `may_follow` (`core/kernel/src/links.rs`) admits a constant of the plan, and a text that a person entered if this person may lift its limits. Every address that code composed is withheld, also in a space that everybody may read. Nothing says so | 2 | The text of the link, and "This link holds something that may not leave" |
 | Link in Markdown | The site | Not checked. `#link` in `ui/src/v2/components/cf-markdown/render.ts` makes an `<a href>`, and `viewer_property` admits private text. A pattern can put a private value into the address behind the word "Help" | 2 | The same |
 | `mailto`, `tel` | A program on the device | `may_follow` admits them for whoever may read the address | None: the person sees the draft or the number before anything is sent | Nothing changes |
 | Link to an instance or row, `open(ref)`, a wish that opens something | The server that stores it | The address is resolved for the reader (`link_address`) | None: that server has the thing. The reference is a value and is withheld as one | "This page does not exist, or you cannot open it" |
@@ -48,8 +48,8 @@ Paths are in `runtime/`. "Everyone" means the label for everyone.
 On the server, `release_links` (`core/exec/src/client/views.rs`) applies the
 kernel's answer. Its callers are `exec_core/links.rs` and, in
 `directory/application/`, `bindings.rs`, `windows.rs` and `subscription.rs`. A
-private space has empty labels, so `Follower` says whether everybody may read
-the space.
+value of a private space has empty labels, so its label cannot say whether a
+composed address may leave.
 
 ## Target
 
@@ -98,7 +98,7 @@ from Ana's private address is `Shown`. A link that Ben pasted into the family's
 chat is `Typed`, and so is Ana's private bookmark. One that a model wrote into
 Ana's notes is `Shown`. An agent's web tool asks `may_send` instead (plan 6).
 
-No longer present: `may_follow`, `Follower`, `constant_column`,
+No longer present: `may_follow`, `constant_column`,
 `avatarSource`, `safe_preview_url`, and the public-only rule that change 5 of
 plan 3 keeps for two properties.
 
@@ -134,7 +134,7 @@ address is covered, transparent, clipped or 100 ms old; no host is looked up
 before the click; "Show all"; `xn--`, `%E2%80%AE` and `user@host`; a literal
 chosen by a private value is shown; a private value in a Markdown link is
 visible; one test in the guide's four places. _A person notices:_ links with
-private data open. +500 −400. Depends on 1, on the first commit of change 3 of
+private data open. +500 −400. Depends on the first commit of change 3 of
 plan 1, on changes 1 and 2 of plan 2, and on changes 2 and 3 of plan 3.
 
 **4. A private map draws no background.** The map site must not learn a private

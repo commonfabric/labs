@@ -290,9 +290,9 @@ A new instance starts with public data only:
 - An input that names the readers of the new instance, as `UserRole<"owner">`
   uses it, must name at least one person. Otherwise the event is refused with
   `invalid`.
-- A web address that a person typed opens as an outside link only from a row that
-  their event added with `push`. An address in an argument or a first row does
-  not open.
+- A web address that a person typed opens as an outside link only from a field
+  that their event wrote, or from a row that it added with `push`. An address in
+  an argument or a first row does not open.
 - A `PatternRef` takes no rows, because its caller does not know the columns of
   the pattern behind it.
 
@@ -1768,9 +1768,13 @@ confirmed result separate.
   that target. An outside link takes a string with scheme `http`, `https`,
   `mailto` or `tel`. A string containing a Fabric address cannot stand in
   for a reference. An absent or withheld destination leaves the children
-  visible. A constant opens for everyone who sees the link. A URL that a person
-  entered, and that no code changed, opens for each person whom its limits name.
-  A URL that code composes opens only in a space that everyone may read.
+  visible. A `mailto` or `tel` address and a constant of the plan open for
+  everyone who sees the link. A URL that a person typed opens for each person
+  whom its limits name. It counts as typed if a handler stores the text of an
+  input unchanged, before any check, branch or loop, and the pattern does not
+  export that handler. Do not trim it first: the link ignores spaces around the
+  address. Any other URL is composed by code, and its link does not open. That
+  includes a trimmed one, a template, and a literal that code chooses.
 - To request navigation to a new row's address, end the handler with
   `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
   the originating mounted view requests navigation. Other callers receive

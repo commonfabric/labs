@@ -22,32 +22,19 @@ pub fn is_direct_event(atom: &IntegrityAtom) -> bool {
         && received_at.is_empty() && value_digest.is_empty())
 }
 
-/// Who follows a link, and where it stands.
-#[derive(Clone, Copy, Debug)]
-pub struct Follower<'a> {
-    /// The person whose page shows the link.
-    pub viewer: &'a str,
-    /// Everybody may read what the space of the link stores.
-    pub public_space: bool,
-}
-
-/// Decides whether the outside address `url` may leave with the person who
-/// follows its link (LABEL-109). `labels` are those of the address and of what
-/// chose it, the last one that of its text.
+/// Decides whether the outside address `url` is sent to `viewer`, so that it
+/// leaves when they follow its link (LABEL-109). `labels` are those of the
+/// address and of what chose it, the last one that of its text. The caller has
+/// checked that the viewer may read the address.
 ///
 /// Following a link releases that the link was there, so the labels of its row
 /// and its view do not count. An address that a person entered, unchanged, is
 /// released by each person whom every limit on it names. A constant of the plan
-/// and an address that code composed need labels that admit everyone. For a
-/// composed one, everybody must also be able to read the space, because what
-/// the space stores has no label of its own. A mail draft or a telephone number
-/// releases nothing, because the program on the person's device shows it first.
-pub fn may_follow(
-    url: &str,
-    labels: &[Label],
-    follower: Follower<'_>,
-    plan_constant: bool,
-) -> bool {
+/// needs labels that admit everyone. An address that code composed is refused,
+/// also where its labels admit everyone, because a value of a private space has
+/// no label that says so. A mail draft or a telephone number releases nothing,
+/// because the program on the person's device shows it first.
+pub fn may_follow(url: &str, labels: &[Label], viewer: &str, plan_constant: bool) -> bool {
     // SPEC-PENDING https://github.com/commonfabric/specs/pull/172
     let Some(text) = labels.last() else {
         return false;
@@ -57,9 +44,8 @@ pub fn may_follow(
     }
     let ceiling = Label::default();
     (text.integrity.iter().any(is_direct_event)
-        && labels.iter().all(|label| may_lift(label, follower.viewer)))
-        || ((plan_constant || follower.public_space)
-            && labels.iter().all(|label| within_ceiling(label, &ceiling)))
+        && labels.iter().all(|label| may_lift(label, viewer)))
+        || (plan_constant && labels.iter().all(|label| within_ceiling(label, &ceiling)))
 }
 
 fn opens_a_program(url: &str) -> bool {
@@ -70,17 +56,11 @@ fn opens_a_program(url: &str) -> bool {
 
 /// Each limit offers `person` as one of its readers.
 fn may_lift(label: &Label, person: &str) -> bool {
-    let names = |atom: &Atom| match atom {
-        Atom::User(name)
-        | Atom::SpaceReader {
-            principal: name, ..
-        } => name == person,
-        _ => false,
-    };
-    label
-        .confidentiality
-        .iter()
-        .all(|clause| clause.iter().any(names))
+    label.confidentiality.iter().all(|clause| {
+        clause
+            .iter()
+            .any(|atom| matches!(atom, Atom::User(name) if name == person))
+    })
 }
 
 #[test]
@@ -94,67 +74,42 @@ fn an_outside_link_leaves_with_whoever_may_lift_its_limits() {
         integrity: vec![direct_event("did:ana".into())],
         ..label
     };
-    let follow = |labels: &[Label], viewer, public_space, constant| {
-        let follower = Follower {
-            viewer,
-            public_space,
-        };
+    let follow = |labels: &[Label], viewer, constant| {
         for url in ["mailto:ana@example.org", "TEL:+15550123"] {
             assert_eq!(
-                may_follow(url, labels, follower, constant),
+                may_follow(url, labels, viewer, constant),
                 !labels.is_empty()
             );
         }
-        may_follow("https://example.org/", labels, follower, constant)
+        may_follow("https://example.org/", labels, viewer, constant)
     };
-    for public_space in [false, true] {
-        // Typed: whoever each limit names, and nobody else.
-        let own = typed(private(&["did:ana"]));
-        assert!(follow(&[own.clone()], "did:ana", public_space, false));
-        assert!(!follow(&[own.clone()], "did:ben", public_space, false));
-        let shared = typed(private(&["did:ana", "did:ben"]));
-        assert!(follow(&[shared], "did:ben", public_space, false));
-        let mut both = own.clone();
-        both.confidentiality
-            .push(vec![Atom::User("did:ben".into())]);
-        assert!(!follow(&[both], "did:ana", public_space, false));
-        let mut expiring = own.clone();
-        expiring.confidentiality.push(vec![Atom::Expires(7)]);
-        assert!(!follow(&[expiring], "did:ana", public_space, false));
-        // What chose the address counts too.
-        let secret = private(&["did:ben"]);
-        assert!(!follow(
-            &[secret, typed(public.clone())],
-            "did:ana",
-            public_space,
-            false
-        ));
-        assert!(follow(
-            &[private(&["did:ana"]), typed(public.clone())],
-            "did:ana",
-            public_space,
-            false
-        ));
-        // Only the text itself can say that a person entered it.
-        let composed = [typed(public.clone()), public.clone()];
-        assert_eq!(
-            follow(&composed, "did:ana", public_space, false),
-            public_space
-        );
-        // A constant, and an address that code composed.
-        assert!(follow(&[public.clone()], "did:ana", public_space, true));
-        assert_eq!(
-            follow(&[public.clone()], "did:ana", public_space, false),
-            public_space
-        );
-        for constant in [false, true] {
-            assert!(!follow(
-                &[private(&["did:ana"])],
-                "did:ana",
-                public_space,
-                constant
-            ));
-            assert!(!follow(&[], "did:ana", public_space, constant));
-        }
+
+    // Typed: whoever each limit names, and nobody else.
+    let own = typed(private(&["did:ana"]));
+    assert!(follow(&[own.clone()], "did:ana", false));
+    assert!(!follow(&[own.clone()], "did:ben", false));
+    let shared = typed(private(&["did:ana", "did:ben"]));
+    assert!(follow(&[shared], "did:ben", false));
+    let mut both = own.clone();
+    both.confidentiality
+        .push(vec![Atom::User("did:ben".into())]);
+    assert!(!follow(&[both], "did:ana", false));
+    let mut expiring = own;
+    expiring.confidentiality.push(vec![Atom::Expires(7)]);
+    assert!(!follow(&[expiring], "did:ana", false));
+    // What chose the address counts too.
+    let entered = typed(public.clone());
+    let chosen_by = |name| [private(&[name]), entered.clone()];
+    assert!(follow(&chosen_by("did:ana"), "did:ana", false));
+    assert!(!follow(&chosen_by("did:ben"), "did:ana", false));
+
+    // A constant, and an address that code composed. Only the label of the text
+    // itself can say that a person entered it.
+    assert!(follow(&[public.clone()], "did:ana", true));
+    assert!(!follow(&[public.clone()], "did:ana", false));
+    assert!(!follow(&[entered, public], "did:ana", false));
+    for constant in [false, true] {
+        assert!(!follow(&[private(&["did:ana"])], "did:ana", constant));
+        assert!(!follow(&[], "did:ana", constant));
     }
 }

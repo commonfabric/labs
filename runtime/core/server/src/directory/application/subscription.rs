@@ -21,7 +21,7 @@ use commonfabric_core_ir::{
     identity::Id,
     plan::{PlanHash, PlanTable, ViewId},
 };
-use commonfabric_core_kernel::{LabelDictionary, TimedLabel, links::Follower};
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::labels::LabelStore;
 use std::{
     cell::RefCell,
@@ -980,13 +980,9 @@ impl Preview {
         .ok()?;
         // A new internal destination needs a fresh authority lookup.
         let mut needs_address = false;
-        let follower = Follower {
-            viewer: &crate::auth::did(&peer.session.principal.0),
-            public_space: live.core.store().members().everyone_reads(),
-        };
         views::release_links(
             plan,
-            follower,
+            &crate::auth::did(&peer.session.principal.0),
             &mut image,
             |_| {
                 needs_address = true;

@@ -119,9 +119,7 @@ use commonfabric_core_ir::{
     identity::{Cause, Id, Partition, SpaceIdentity, mint},
     plan::*,
 };
-use commonfabric_core_kernel::{
-    Atom, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, links::Follower,
-};
+use commonfabric_core_kernel::{Atom, FactoredLabel, IntegrityAtom, IntegrityPattern, Label};
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::PrincipalId,

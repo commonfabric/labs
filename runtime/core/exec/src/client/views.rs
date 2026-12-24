@@ -8,7 +8,7 @@ use crate::{
 };
 use commonfabric_core_kernel::Label;
 #[cfg(not(target_arch = "wasm32"))]
-use commonfabric_core_kernel::links::{Follower, may_follow};
+use commonfabric_core_kernel::links::may_follow;
 use commonfabric_core_store::schema::Value as Stored;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -447,7 +447,7 @@ fn has_nested_return(body: &Block) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn release_links(
     plan: &ExecutablePlan,
-    follower: Follower<'_>,
+    viewer: &str,
     image: &mut Image,
     mut address: impl FnMut([u8; 32]) -> Option<String>,
     valid: impl Fn(&str) -> bool,
@@ -482,7 +482,7 @@ pub fn release_links(
                             .ok()
                             .map(str::trim_ascii)
                             .filter(|url| {
-                                valid(url) && may_follow(url, &field.labels, follower, constant)
+                                valid(url) && may_follow(url, &field.labels, viewer, constant)
                             })
                             .map(str::to_owned)
                     }
@@ -501,6 +501,30 @@ pub fn release_links(
                         ..withheld()
                     };
                 } else {
+                    *field = withheld();
+                }
+            }
+        }
+    }
+}
+
+/// Withholds each released outside address whose label `admits` refuses. A
+/// session with a limit on its reads still gets the rest of the view.
+pub fn withhold_outside_links(
+    plan: &ExecutablePlan,
+    image: &mut Image,
+    admits: impl Fn(&Label) -> bool,
+) {
+    for hole in plan.templates.values().flat_map(|template| {
+        let holes = template.holes.values().map(|hole| (template.view, hole));
+        holes.filter(|(_, hole)| hole.sink == SinkClass::OutsideLink)
+    }) {
+        let (view, hole) = hole;
+        for (_, output) in image.range_mut((view, 0)..=(view, u32::MAX)) {
+            for row in &mut output.rows {
+                if let Some(field) = row.fields.get_mut(&hole.field.0)
+                    && !field.labels.iter().all(&admits)
+                {
                     *field = withheld();
                 }
             }

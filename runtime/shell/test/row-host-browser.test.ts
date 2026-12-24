@@ -939,12 +939,12 @@ describe("compiled guest", () => {
 });
 
 const linkPattern = `
-import { handler,pattern,open,UI,TITLE,type PatternState,type Default,type Confidential } from "@commonfabric/pattern-language";
+import { handler,pattern,open,UI,TITLE,type PatternState,type Default,type Confidential,type PerUser } from "@commonfabric/pattern-language";
 type Room={title:string};
 type Private=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"${
   new SigningKey().did
 }"}];
-type State={captured:Default<string,"">;typed:Default<string,"">;secret:Confidential<Default<number,0>,Private>;hidden:Confidential<Default<Room[],[]>,Private>;bookmark:Confidential<Default<string,"https://private.example.test/">,Private>;rooms:Default<Room[],[]>;title:Default<string,"Rooms">;url:Default<string,"">};
+type State={captured:Default<string,"">;typed:PerUser<Default<string,"">>;secret:Confidential<Default<number,0>,Private>;hidden:Confidential<Default<Room[],[]>,Private>;bookmark:Confidential<Default<string,"https://private.example.test/">,Private>;rooms:Default<Room[],[]>;title:Default<string,"Rooms">;url:Default<string,"">};
 const add=handler<void,State>((_,s)=>{
  s.rooms.push({title:s.title});
  const room=s.rooms.at(-1);
@@ -1106,7 +1106,11 @@ async function exerciseLinks(
   const typed = "https://example.test/typed?email=a@b.com";
   await page.getByLabel("Bookmark URL").fill(typed);
   const dialog = page.getByRole("dialog");
-  await opensTab(() => page.getByRole("link", { name: "Typed" }).click());
+  // Only this person may read the address that they typed.
+  const own = page.getByRole("link", { name: "Typed" });
+  await own.waitFor();
+  expect(await own.getAttribute("href")).toBe(typed);
+  await opensTab(() => own.click());
   expect(await dialog.count()).toBe(0);
   expect(requests).toEqual(["https://example.test/constant", typed]);
   expect(referrers).toEqual(["", ""]);
