@@ -919,6 +919,8 @@ pub(crate) struct Shared {
     revocations_read: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
+    /// What follows the gate for each space in `watchers`. Locked after it.
+    pub(super) followed: Mutex<BTreeMap<SpaceId, tokio_util::sync::DropGuard>>,
     /// The peer streams that read each space.
     pub(crate) commits: Arc<crate::peer_protocol::commits::Commits>,
     pub(super) authority: std::sync::RwLock<()>,
@@ -1270,6 +1272,7 @@ impl Directory {
             waves: Default::default(),
             published: Default::default(),
             watchers: Default::default(),
+            followed: Default::default(),
             commits: Default::default(),
             columns: Default::default(),
             authority: Default::default(),
@@ -2240,6 +2243,10 @@ impl Shared {
             });
             !targets.is_empty()
         });
+        self.followed
+            .lock()
+            .unwrap()
+            .retain(|id, _| watchers.contains_key(id));
         self.published
             .lock()
             .unwrap()
@@ -2279,7 +2286,7 @@ impl Shared {
             if self.heads.get(id).is_some() {
                 return Ok(());
             }
-            let mut turn = match self.available(id) {
+            let turn = match self.available(id) {
                 Ok(turn) => turn,
                 Err(Unavailable::Refused(refusal @ GateRefusal::GateClosed { current: None })) => {
                     let exists_in_cluster =
@@ -2294,12 +2301,18 @@ impl Shared {
                 Err(Unavailable::Refused(refusal)) => return Err(refusal.into()),
                 Err(reason) => return Err(format!("Home writer: {reason}").into()),
             };
-            turn.slot.discover(self, id)?;
-            if turn.slot.home(id) {
-                turn.slot.wake(self, id)?;
-            } else if matches!(turn.slot.record, Registration::Unknown) {
-                self.homes.unregistered(id);
-            }
+            self.open_home(turn, id)?;
+        }
+        Ok(())
+    }
+
+    /// Makes what the home `id` offers to wishes readable.
+    pub(super) fn open_home(&self, mut turn: Turn, id: SpaceId) -> HostResult<()> {
+        turn.slot.discover(self, id)?;
+        if turn.slot.home(id) {
+            turn.slot.wake(self, id)?;
+        } else if matches!(turn.slot.record, Registration::Unknown) {
+            self.homes.unregistered(id);
         }
         Ok(())
     }
