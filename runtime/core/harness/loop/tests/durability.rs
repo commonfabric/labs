@@ -559,7 +559,8 @@ async fn agent_16_submit_result_without_finish_completes_in_one_request_even_on_
     profile.limits.model_requests = 1;
     profile.limits.tool_calls = 1;
     profile.owes = vec![ProfileOwed::Result {
-        schema: json!({"type":"integer"}),
+        schema: json!({"type":"integer"}).into(),
+        shown: None,
     }];
     let start = async |halt: Option<u64>| {
         let mut world = World::new(profile.clone(), vec![]);
@@ -613,7 +614,8 @@ async fn agent_17_a_run_is_told_of_a_blank_response_once_whatever_a_kill_interru
     let mut profile = profile();
     profile.loop_tools = vec![LoopTool::SubmitResult];
     profile.owes = vec![ProfileOwed::Result {
-        schema: json!({"type":"integer"}),
+        schema: json!({"type":"integer"}).into(),
+        shown: None,
     }];
     // How many notices the last request held.
     let told = |world: &World| {

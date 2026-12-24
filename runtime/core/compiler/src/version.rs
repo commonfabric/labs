@@ -24,6 +24,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A function in a pattern body takes only the context values that it uses.",
     "A child cannot take a list whose rows have no fields and no `interface`.",
     "A handler can hold each form of loop, with `break` and `continue`.",
+    "A row repeats nothing for a check that the rows of its list share.",
     "A match has the groups of its regular expression, and a condition takes operands of any type.",
     "Local arrays and records are changed in place, and are read by index and with a rest.",
     "A parameter can have a default, and a record argument can leave out optional fields.",
