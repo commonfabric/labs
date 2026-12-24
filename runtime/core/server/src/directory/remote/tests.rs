@@ -329,27 +329,7 @@ impl Client {
 
     /// Returns the text fields that the next delivery sets.
     async fn texts(&mut self) -> Vec<String> {
-        let (rows, delta) = match self.next().await {
-            ServerMessage::First(first) => (first.rows, false),
-            ServerMessage::Frame(mut frame) => (frame.deltas.remove(0).delta, true),
-            other => panic!("unexpected {other:?}"),
-        };
-        decode_projection(&rows, delta)
-            .unwrap()
-            .values()
-            .flatten()
-            .filter_map(|edit| match edit {
-                Edit::Update { fields, .. } => Some(fields),
-                _ => None,
-            })
-            .flat_map(|fields| fields.values().flatten())
-            .filter_map(|field| match &field.value {
-                Some(commonfabric_core_store::schema::Value::Text(bytes)) => {
-                    Some(String::from_utf8(bytes.clone()).unwrap())
-                }
-                _ => None,
-            })
-            .collect()
+        texts(self.next().await)
     }
 
     fn is_silent(&mut self) -> bool {
@@ -729,20 +709,24 @@ impl Host {
 
     /// Subscribes to a view and returns the texts it first shows.
     async fn show(&self, client: &mut Client, view: ViewId) -> HostResult<Vec<String>> {
-        self.request(client, view).await?;
-        Ok(client.texts().await)
+        Ok(texts(self.reply(client, view).await?))
     }
 
-    /// Subscribes to an output and returns the answer. The server asks a page
-    /// to repeat while other work holds a space that the view reads.
+    /// Subscribes to an output and returns the answer.
     async fn answer(&self, client: &mut Client, output: &str) -> HostResult<ServerMessage> {
+        self.reply(client, self.output(output)).await
+    }
+
+    /// Subscribes to a view and returns the answer. The server asks a page to
+    /// repeat while other work holds a space that the view reads.
+    async fn reply(&self, client: &mut Client, view: ViewId) -> HostResult<ServerMessage> {
         loop {
-            self.request(client, self.output(output)).await?;
+            self.request(client, view).await?;
             match client.next().await {
                 ServerMessage::Refusal(message)
                     if matches!(message.reason, Refusal::Busy { .. }) =>
                 {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
                 reply => return Ok(reply),
             }
@@ -823,6 +807,39 @@ impl Host {
 }
 
 /// The space position at which an event committed.
+/// Returns the text fields that a delivery sets.
+fn texts(message: ServerMessage) -> Vec<String> {
+    let (rows, delta) = match message {
+        ServerMessage::First(first) => (first.rows, false),
+        ServerMessage::Frame(mut frame) => (frame.deltas.remove(0).delta, true),
+        other => panic!("unexpected {other:?}"),
+    };
+    decode_projection(&rows, delta)
+        .unwrap()
+        .values()
+        .flatten()
+        .filter_map(|edit| match edit {
+            Edit::Update { fields, .. } => Some(fields),
+            _ => None,
+        })
+        .flat_map(|fields| fields.values().flatten())
+        .filter_map(|field| match &field.value {
+            Some(commonfabric_core_store::schema::Value::Text(bytes)) => {
+                Some(String::from_utf8(bytes.clone()).unwrap())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Checks that a client has to ask for its page again.
+fn deferred(message: &ServerMessage) {
+    let ServerMessage::Refusal(answer) = message else {
+        panic!("the page was shown: {message:?}")
+    };
+    assert!(matches!(answer.reason, Refusal::Busy { .. }), "{message:?}");
+}
+
 fn committed(outcome: Outcome) -> u64 {
     match outcome {
         Outcome::Receipt(receipt) => match receipt.disposition {
@@ -1552,10 +1569,22 @@ async fn a_view_reads_an_optional_field_that_another_space_exports() -> HostResu
 
 /// Offers one export to the wishes of other patterns.
 const ALIAS: &str = r#"
-import {pattern, handler, type PatternState} from "@commonfabric/pattern-language";
-type State = {alias?:string};
+import {pattern, handler, type PatternState, type Default}
+    from "@commonfabric/pattern-language";
+type State = {alias?:string; friends:Default<{name:string}[],[]>};
 const name = handler<{text:string},State>(({text},s)=>{s.alias=text;});
-export default pattern((s:PatternState<State>)=>({name:name(s), alias:s.alias}));
+export default pattern((s:PatternState<State>)=>({
+    name:name(s), alias:s.alias, friends:s.friends.map(f=>({name:f.name}))
+}));
+"#;
+
+/// Shows only what the Home offers.
+const FRIENDS: &str = r#"
+import {pattern, UI, type PatternState, type Wish} from "@commonfabric/pattern-language";
+type State = {friends:Wish<{name:string}[],"home","friends">};
+export default pattern((s:PatternState<State>)=>({
+    [UI]:<ul>{s.friends.map(f=><li>{f.name}</li>)}</ul>
+}));
 "#;
 
 /// Makes something for a person whose Home offers nothing.
@@ -1796,17 +1825,10 @@ async fn a_wish_waits_for_a_home_that_cannot_open() -> HostResult<()> {
     let write = host.event("write", Argument::Text("still here".into()), 3);
     committed(host.settle(&mut client, write).await?);
     assert_eq!(host.subscribe(&mut client, "made").await?, ["nothing"]);
-    // A page that shows nothing without the Home is asked for again.
-    let mut list = host.browse();
+    // A client asks again for a view that shows nothing without the Home.
+    let mut list = host.connect();
     host.request(&mut list, host.output("signed")).await?;
-    let ServerMessage::Refusal(answer) = list.next().await else {
-        panic!("the list was shown")
-    };
-    assert!(
-        matches!(answer.reason, Refusal::Busy { .. }),
-        "{:?}",
-        answer.reason
-    );
+    deferred(&list.next().await);
 
     host.repair(home.home)?;
     viewer.shows("Ada").await?;
@@ -1816,6 +1838,29 @@ async fn a_wish_waits_for_a_home_that_cannot_open() -> HostResult<()> {
     host.commit(&mut viewer, host.void("make", 2)).await?;
     let mut client = host.connect();
     assert_eq!(host.subscribe(&mut client, "made").await?, ["nothing"]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_that_shows_only_a_home_opens_after_the_home() -> HostResult<()> {
+    let mut host = Host::with(FRIENDS, RemoteLookup::Refused).await?;
+    let mut client = host.connect();
+    let home = host.beside_home(&mut client).await?;
+    let mut browser = host.browse();
+    let page = host.reply(&mut browser, host.page()).await?;
+    assert!(matches!(page, ServerMessage::First(_)), "{page:?}");
+    drop((client, browser));
+    host.obstruct(home.home).await?;
+
+    let mut browser = host.browse();
+    for _ in 0..2 {
+        host.request(&browser, host.page()).await?;
+        deferred(&browser.next().await);
+    }
+    host.repair(home.home)?;
+    let page = host.reply(&mut browser, host.page());
+    let page = tokio::time::timeout(Duration::from_secs(60), page).await??;
+    assert!(matches!(page, ServerMessage::First(_)), "{page:?}");
     Ok(())
 }
 

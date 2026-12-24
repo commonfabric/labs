@@ -2477,6 +2477,8 @@ impl Shared {
             Request::View(ClientMessage::Event(m), _) => Some(&m.instance),
             _ => None,
         };
+        // How long a Home that this instance reads stays closed.
+        let mut closed_for = None;
         if let Some(instance) = instance.and_then(|v| v.as_slice().try_into().ok())
             && let Some(live) = slot.live.as_ref()
             && instance != live.instance
@@ -2486,7 +2488,6 @@ impl Shared {
                     || super::engine::any_provider(live, peer, instance, plan, reads_home)
             }) == Some(true)
         {
-            let mut closed_for = None;
             for source in [Some(peer.session.principal), peer.verified.read_home()]
                 .into_iter()
                 .flatten()
@@ -4690,7 +4691,12 @@ impl Shared {
                     let mut dictionaries = frame().dictionaries;
                     let Some(rows) = demand.release(live, peer, m.sub_id, &mut dictionaries, false)
                     else {
-                        if live.application.busy_sources.borrow().is_empty() {
+                        // A view that needs the closed Home for all that it
+                        // shows opens when the Home does.
+                        if let Some(wait) = closed_for {
+                            peer.defer_for(&request, wait);
+                            live.application.forget_reads();
+                        } else if live.application.busy_sources.borrow().is_empty() {
                             peer.refuse_bound(&request, demand.limit());
                         } else {
                             peer.busy(&request);
