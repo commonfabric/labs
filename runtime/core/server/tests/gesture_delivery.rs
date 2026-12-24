@@ -4078,11 +4078,16 @@ async fn letters(source: &str) -> Harness {
     app
 }
 
-// Everyone may read the name that a member chose, so it can say who reads the
-// new instance.
+// The name says who chose it, and everyone may read it. So it can say who reads
+// the new instance.
 #[tokio::test]
 async fn a_person_chosen_in_a_page_can_be_the_reader_of_a_new_instance() {
-    let mut app = letters(LETTERS).await;
+    let source = LETTERS
+        .replace("readers: Principal[];", "reader: Principal;")
+        .replace("UserRole<\"readers\">", "UserRole<\"reader\">")
+        .replace("readers: [person]", "reader: person");
+    assert!(!source.contains("readers"));
+    let mut app = letters(&source).await;
     let written = app.fire(1, click("Write")).await;
     assert!(
         matches!(written.outcome, Some(Outcome::Committed { .. })),
@@ -4090,8 +4095,8 @@ async fn a_person_chosen_in_a_page_can_be_the_reader_of_a_new_instance() {
         written.outcome
     );
     assert_eq!(app.view(1).one("i").text, "1");
-    // A server reads the names from its store when it starts.
-    let mut app = app.restart(compile(LETTERS), &[1, 2]).await;
+    // A server reads the name from its store when it starts.
+    let mut app = app.restart(compile(&source), &[1, 2]).await;
     let written = app.fire(1, click("Write")).await;
     assert!(matches!(written.outcome, Some(Outcome::Committed { .. })));
     assert_eq!(app.view(1).one("i").text, "2");
