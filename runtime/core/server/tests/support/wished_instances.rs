@@ -724,8 +724,10 @@ async fn a_page_outside_a_home_shows_the_cards_that_its_viewer_may_see() {
     let other = cards.shared(12, "Grace", &card("c9"), None).await.0;
     cards.find(other).await;
     // Because of the lookup, a session that reads the home for its owner may show the
-    // owner's values on this page.
+    // owner's values on this page. The handler takes only the card, because a call that
+    // takes the lookup too ends without an address for it (SIDE-224).
     let beside = SINGLE
+        .replace("InstanceRef<Card>},State>", "InstanceRef<Card>},Pick<State,\"card\">>")
         .replace("card?:", "first?:Wish<InstanceRef<Card>,\"home\",\"c0\">;card?:")
         .replace("type InstanceRef}", "type InstanceRef,type Wish}")
         .replace(
