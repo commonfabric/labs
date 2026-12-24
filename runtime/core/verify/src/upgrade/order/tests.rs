@@ -553,7 +553,7 @@ fn a_record_without_names_and_a_composed_constant_need_the_same_type() {
         plan.constants[0] = Constant::Value {
             ty,
             value: Literal::Record {
-                fields: [(0, value)].into(),
+                fields: vec![LiteralField { field: 0, value }],
             },
         };
         plan
