@@ -363,7 +363,7 @@ impl PlanAssets {
             }
             Ok(())
         })?;
-        Self::load_plans(store, root.map(|r| r.plan), &mut None, Some(plans))
+        Self::load_plans(store, root.map(|r| r.plan), &mut None, Some((space, plans)))
     }
 
     pub(crate) fn from_store(store: &Store, root: PlanHash) -> HostResult<Arc<Self>> {
@@ -382,11 +382,14 @@ impl PlanAssets {
         store: &Store,
         root: Option<PlanHash>,
         cache: &mut Option<RetainedPlans>,
-        mut directory: Option<BTreeMap<PlanHash, BTreeSet<Id>>>,
+        mut directory: Option<(
+            &commonfabric_core_exec::space_instance::SpaceInstance,
+            BTreeMap<PlanHash, BTreeSet<Id>>,
+        )>,
     ) -> HostResult<Arc<Self>> {
         let mut next = Self::default();
         let mut stack: Vec<_> = match &directory {
-            Some(plans) => plans.keys().copied().collect(),
+            Some((_, plans)) => plans.keys().copied().collect(),
             None => root.into_iter().collect(),
         };
         if stack.is_empty() {
@@ -403,14 +406,21 @@ impl PlanAssets {
             } else {
                 decode_executable(&bytes)?.header.lineage
             };
-            if let Some(row) = crate::exec_core::install::configured(store, lineage)?
+            let configured = match &directory {
+                Some((space, _)) => crate::exec_core::install::installed(space, lineage)?,
+                None => crate::exec_core::install::configured(store, lineage)?,
+            };
+            if let Some(row) = configured
                 && Some(row.plan) != root
             {
                 stack.push(row.plan);
                 next.registered.insert(row.plan);
                 // A configured library receives its arguments from its parent.
                 // Only an independent instance of that plan also needs a root.
-                if let Some(ids) = directory.as_mut().and_then(|d| d.get_mut(&row.plan)) {
+                if let Some(ids) = directory
+                    .as_mut()
+                    .and_then(|(_, plans)| plans.get_mut(&row.plan))
+                {
                     ids.remove(&row.id);
                 }
             }
@@ -426,7 +436,7 @@ impl PlanAssets {
         }
         let providers = next.registered.clone();
         let mut assets = Self::default().hydrate(store, next, stack, BTreeMap::new())?;
-        if let Some(plans) = directory {
+        if let Some((_, plans)) = directory {
             // A live instance can also supply an import to another root.
             Arc::get_mut(&mut assets)
                 .expect("fresh assets")
@@ -1680,7 +1690,7 @@ pub(crate) fn lookup_pool() -> HostResult<LookupPool> {
         pool.workers.push(
             std::thread::Builder::new()
                 .name("row-directory".into())
-                .stack_size(8 * 1024 * 1024)
+                .stack_size(crate::launch::EVALUATION_STACK_BYTES)
                 .spawn(move || {
                     use tokio::sync::mpsc::error::TryRecvError;
                     let _guard = runtime.enter();

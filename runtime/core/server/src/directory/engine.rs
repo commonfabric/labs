@@ -58,6 +58,7 @@ impl WorldPool {
             let (send, jobs) = std::sync::mpsc::channel::<Job>();
             let thread = std::thread::Builder::new()
                 .name("row-engine".into())
+                .stack_size(crate::launch::EVALUATION_STACK_BYTES)
                 .spawn(move || {
                     let mut spaces = BTreeMap::new();
                     for job in jobs {
@@ -1016,7 +1017,7 @@ pub(super) fn invocation(
     let handler = HandlerId(event.handler);
     // The queue writes rows. The directory writer also creates instances,
     // stages requests, calls the instances that stored references name and
-    // fires the rules that run as their writer.
+    // evaluates `once` and `agent` calls.
     let directory_only = installed.plan.handlers.get(&handler).is_some_and(|h| {
         h.bound
             && (!h.effects.creates_instances.is_empty()
@@ -1857,7 +1858,7 @@ impl Engine {
             limits,
         };
         let queue = config.queue(true)?;
-        let members = super::application::Members::new(space.store(), &assets)?;
+        let members = super::application::Members::new(&space, &assets)?;
         let mut core = if let Some(mut core) = existing {
             core.configure_directory(assets, principals, seed);
             core
@@ -2636,6 +2637,45 @@ fn directory_turn_reopens_after_an_engine_panic_at_the_last_commit() -> HostResu
     }
     assert_eq!(read(a).unwrap_err().to_string(), "Space needs recovery");
     Ok(())
+}
+
+/// Covers the threads that take work from others, and not the one that parks
+/// spaces. Runs again in a process of its own, because an overflow ends the
+/// process and with it every other test.
+#[test]
+fn every_pool_that_evaluates_patterns_has_the_stack() -> HostResult<()> {
+    use crate::launch::EVALUATION_STACK_BYTES;
+    const CHILD: &str = "CF_TEST_STACK_OF_THREADS";
+    if std::env::var_os(CHILD).is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .env_remove("RUST_MIN_STACK")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+    // More than a thread has by default.
+    #[inline(never)]
+    fn fill() -> bool {
+        let block = [1_u8; EVALUATION_STACK_BYTES / 2];
+        std::hint::black_box(&block)[0] == 1
+    }
+    let dir = tempfile::tempdir()?;
+    crate::launch::runtime()?.block_on(async {
+        let directory = super::Directory::open(dir.path(), Default::default())?;
+        assert!(crate::http::lookup_pool()?.lookup(fill).await?);
+        assert!(directory.shared.worlds.project(fill).unwrap().recv()?);
+        assert!(crate::exec_core::projection_pool().unwrap().install(fill));
+        assert!(tokio::task::spawn_blocking(fill).await?);
+        Ok(())
+    })
 }
 
 #[test]

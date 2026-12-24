@@ -35,7 +35,7 @@ const core = fromFileUrl(new URL("../../../runtime/core/", import.meta.url));
 /** Builds and verifies the locked Home plan and links the test to the same core. */
 async function build(dir: string) {
   const target = resolve(
-    Deno.env.get("CARGO_TARGET_DIR") ?? join(dir, "target"),
+    Deno.env.get("CARGO_TARGET_DIR") ?? join(core, "target"),
   );
   const lib = join(target, "debug");
   const crates = ["compiler", "exec", "ir", "kernel", "store", "verify"];
@@ -51,7 +51,10 @@ async function build(dir: string) {
     "--locked",
     "--target-dir",
     target,
-    ...crates.flatMap((name) => ["-p", "commonfabric-core-" + name]),
+    "--workspace",
+    "--lib",
+    "--bin",
+    "commonfabric-compiler",
   ]);
   await run(join(lib, "commonfabric-compiler"), [
     "--compile",
