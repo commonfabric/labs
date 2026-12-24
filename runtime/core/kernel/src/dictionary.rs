@@ -320,9 +320,7 @@ impl LabelDictionary {
 
     /// Whether a label restricts no reader. Its integrity does not matter.
     pub fn is_public(&self, label: &TimedLabel) -> bool {
-        self.resolve(label).is_ok_and(|shape| {
-            shape.confidentiality().is_empty() && shape.exchange_units().is_empty()
-        })
+        self.resolve(label).is_ok_and(FactoredLabel::is_public)
     }
 
     /// Adds the confidentiality of an observation to an unchanged value. Evidence
