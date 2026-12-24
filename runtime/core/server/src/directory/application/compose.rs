@@ -3662,7 +3662,7 @@ export const Rooms = pattern((s:PatternState<State>)=>{
             let mut code = r#"
 import {pattern, handler, once, type PatternState, type InstanceRef, type Default, type PerSession, UI} from "@commonfabric/pattern-language";
 interface State {card:InstanceRef<{title:string}>; rows:Default<{name:string}[],[]>; kept:Default<string,"">; count?:PerSession<string>}
-const keep=handler<void,Pick<State,"kept"|"count">>((_,s)=>{s.kept=`Kept ${s.count}`;});
+const keep=handler<void,Pick<State,"kept"|"count">>((_,s)=>{s.kept=`Kept ${s.count??"nothing"}`;});
 const tally=handler<void,Pick<State,"rows"|"count">>((_,s)=>{s.count=`${s.rows.length} rows`;});
 export const Page=pattern((s:PatternState<State>)=>({
     [UI]: <div><p>{s.card.title}</p><p>{s.count}</p><p>{s.kept}</p>
