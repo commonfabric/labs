@@ -3679,6 +3679,16 @@ export const Rooms = pattern((s:PatternState<State>)=>{
         }
 
         if let Check::Prompt { private, admitted } = check {
+            use commonfabric_core_store::{members::Subject, schema::Role};
+            // Only the label that the pattern declares keeps the title from the
+            // service.
+            shared.turn(space(&note)?).await?.slot.update(|mut live| {
+                let mut store = live.core.into_store()?;
+                store.set_member(Subject::Everyone, Some(Role::Reader))?;
+                live.core =
+                    commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
+                Ok(live)
+            })?;
             let (page, lock) = install_bound(
                 &mut client,
                 20,
@@ -3749,6 +3759,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                 };
                 let requests = live.core.store().read(|s| s.scan_relation(relation))?;
                 assert_eq!(requests.len(), usize::from(admitted));
+                drop(turn);
                 stop.cancel();
                 server.await??;
                 return Ok(());
