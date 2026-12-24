@@ -2827,7 +2827,8 @@ impl Shared {
     }
 
     /// The spaces in `ranks` with a rule that reads a mounted copy. Its rules run
-    /// in the wave that updates the copy.
+    /// in the wave that updates the copy. Only tests record such an edge
+    /// (`EdgeKind::RuleTrigger`).
     fn rule_consumers(&self, ranks: &Ranks) -> HostResult<BTreeSet<SpaceId>> {
         let mut targets = BTreeSet::new();
         for group in ranks {
@@ -5541,7 +5542,9 @@ impl Live {
                 directory.end_chain(space);
             }
         }
-        // Keep the author's outcome atomic with its own deltas. A writer
+        // The outcome comes in one frame with the deltas of its author. If
+        // another space that a page reads is in use, the frame has only what
+        // the event left in the tab, and the rows follow (CLIENT-54). A writer
         // without subscriptions can receive the receipt immediately.
         let (publication, mut departed) = match publication {
             Publication::Departed(id, ended) => (Publication::Space, BTreeMap::from([(id, ended)])),
