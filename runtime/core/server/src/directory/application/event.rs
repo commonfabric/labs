@@ -1404,9 +1404,11 @@ impl Live {
                             release(&mut self.application)?;
                             return Ok((self, Some(rejected(class)), None));
                         }
-                        committed.map_err(|_| "Branch commit failed")?;
                         // The store can refuse a proposed overlay under live floors.
-                        let receipt = lookup(&self, id)?.ok_or("Missing branch receipt")?;
+                        let decision = committed.map_err(|_| "Branch commit failed")?;
+                        let EventOutcome::Invocation { receipt, .. } = decision else {
+                            return Err("Missing branch receipt".into());
+                        };
                         let applied = applied(&receipt.disposition);
                         changed = writes_rows && applied;
                         (self.core.into_store()?, Outcome::Receipt(receipt), applied)

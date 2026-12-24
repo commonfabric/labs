@@ -38,8 +38,8 @@ use commonfabric_core_server::{
     exec_core::Bootstrap,
     http::PlanAssets,
     protocol::{
-        ClientMessage, FirstMessage, FrameMessage, Outcome, ReasonClass, Refusal, ServerMessage,
-        SubscribeMessage, Unsupported, ViewWindow,
+        ClientMessage, FirstMessage, FrameMessage, Outcome, Reason, ReasonClass, Refusal,
+        ServerMessage, SubscribeMessage, Unsupported, ViewWindow,
     },
 };
 use commonfabric_core_store::{
@@ -1571,7 +1571,14 @@ async fn create_after_an_edit(source: &str, edited: &str) -> Outcome {
     let (mut other, _) = socket::connect_view(addr, 7, hash, 2, false, view).await;
     let make = click(&page, hash, &lock, "make", 2);
     let second = settle(&mut page, &make).await;
-    assert_eq!(settle(&mut page, &make).await, second);
+    let repeated = settle(&mut page, &make).await;
+    if let Outcome::Refused { reason } = &second {
+        // The stored refusal has a class that earlier releases read.
+        let recorded = Reason::new(reason.class().recorded());
+        assert_eq!(repeated, Outcome::Refused { reason: recorded });
+    } else {
+        assert_eq!(repeated, second);
+    }
     // Neither page loses its connection, and other buttons work.
     for (tab, id) in [(&mut other, 3), (&mut page, 4)] {
         let add = click(tab, hash, &lock, "add", id);

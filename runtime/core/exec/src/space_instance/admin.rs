@@ -2751,15 +2751,16 @@ impl SpaceInstance {
         )
     }
 
-    /// Records a trusted executor decision. Only the executor may build
-    /// the overlay, and the event principal must be the session principal.
+    /// Records a trusted executor decision and returns the outcome for the
+    /// sender. Only the executor may build the overlay, and the event
+    /// principal must be the session principal.
     pub fn branch_event(
         &mut self,
         session: Session,
         id: u64,
         event: QueuedEvent,
         overlay: EventOverlay,
-    ) -> Result<()> {
+    ) -> Result<EventOutcome> {
         let proof = self.call.as_ref().and(self.signer.as_deref()).cloned();
         let provenance = self.call.as_ref().and_then(|call| call.provenance.clone());
         self.branch_event_with_signer(session, id, event, overlay, proof, provenance)
@@ -2774,7 +2775,7 @@ impl SpaceInstance {
         overlay: EventOverlay,
         signed: Option<SignedBy>,
         provenance: Option<Provenance>,
-    ) -> Result<()> {
+    ) -> Result<EventOutcome> {
         let actor = session.principal;
         self.require(actor, Role::Writer)?;
         if session.acts_for != provenance.is_some()
@@ -2784,8 +2785,7 @@ impl SpaceInstance {
             return Err(ReasonClass::Invalid.into());
         }
         let mut branch = self.open_branch(actor, id)?;
-        branch.record_with_signer(&mut self.store, event, overlay, signed, provenance)?;
-        Ok(())
+        Ok(branch.record_with_signer(&mut self.store, event, overlay, signed, provenance)?)
     }
 
     /// Replays inputs in order through the host's ordinary admission path.

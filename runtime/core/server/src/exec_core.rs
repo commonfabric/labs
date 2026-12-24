@@ -1135,8 +1135,9 @@ impl BrowserBindings {
         }
         let refresh = request.rule.is_none() && is_refresh(&request.message);
         let required = if refresh { Role::Reader } else { Role::Writer };
-        if role(actor.principal, &self.roots.roles).is_none_or(|r| r < required) {
-            return decline(ReasonClass::NotFound);
+        let person = role(actor.principal, &self.roots.roles);
+        if person.is_none_or(|r| r < required) {
+            return decline(ReasonClass::missing_role(person, required));
         }
         if request.rule.is_none()
             && !refresh
@@ -1202,7 +1203,6 @@ impl BrowserBindings {
         if plan.interface.reviewed_writers.contains(&handler) {
             return decline(ReasonClass::Evidence);
         }
-        let person = role(actor.principal, &self.roots.roles);
         if plan.interface.owner_handlers.contains(&handler) && person != Some(Role::Owner) {
             return decline(ReasonClass::missing_role(person, Role::Owner));
         }
@@ -3191,8 +3191,9 @@ impl Bindings for BrowserBindings {
             } else {
                 Role::Writer
             };
-            if role(actor.principal, &roles).is_none_or(|r| r < required) {
-                return Err(ReasonClass::NotFound);
+            let person = role(actor.principal, &roles);
+            if person.is_none_or(|r| r < required) {
+                return Err(ReasonClass::missing_role(person, required));
             }
             let &lineage = targets
                 .get(message.instance.as_slice())
@@ -3244,9 +3245,8 @@ impl Bindings for BrowserBindings {
                     .interface
                     .owner_handlers
                     .contains(&HandlerId(message.handler))
-                    && role(actor.principal, &roles) != Some(Role::Owner)
+                    && person != Some(Role::Owner)
                 {
-                    let person = role(actor.principal, &roles);
                     return Err(ReasonClass::missing_role(person, Role::Owner));
                 }
             }
