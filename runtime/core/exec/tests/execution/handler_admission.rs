@@ -297,26 +297,50 @@ const run = handler<{ n: number }, State>(({ n }, s) => { const own: number[] = 
 #[test]
 fn a_new_instance_has_the_labels_of_what_its_arguments_hold_by_then() {
     for (body, public) in [
-        ("const info = { tags }; tags.push(text);", false),
-        ("tags.push(text); const info = { tags };", false),
+        ("const info = { grid }; grid.push([text]);", false),
+        ("const info = { grid }; grid.unshift([text]);", false),
+        ("const info = { grid }; grid.splice(0, 1, [text]);", false),
+        ("const info = { grid }; grid.fill([text]);", false),
+        ("const info = { grid }; grid[0] = [text];", false),
+        ("const info = { grid }; info.grid.push([text]);", false),
+        ("const info = { grid }; row.push(text);", false),
         (
-            "const info = { tags: tags.slice() }; tags.push(text);",
+            "const info = { grid }; const all = { row }; all.row.push(text);",
+            false,
+        ),
+        (
+            r#"const all = new Map<string, string[][]>([["a", grid]]);
+               const kept = all.get("a"); const info = { grid };
+               if (kept) kept.push([text]);"#,
+            false,
+        ),
+        (
+            "const info = Object.assign({ grid }, { grid: [[text]] });",
+            false,
+        ),
+        ("grid.push([text]); const info = { grid };", false),
+        (
+            "const info = { grid: grid.slice() }; grid.push([text]);",
             true,
         ),
-        ("tags.push(text); const info = { tags }; tags.pop();", true),
+        (
+            "grid.push([text]); const info = { grid }; grid.pop();",
+            true,
+        ),
     ] {
         let source = r#"
 import { type Default, handler, type InstanceRef, pattern, type PatternState, UI }
   from "@commonfabric/pattern-language";
-type Info = { tags: string[] };
+type Info = { grid: string[][] };
 export const Card = pattern((s: PatternState<{ info: Info }>) => ({
-  count: s.info.tags.length,
-  [UI]: <p>{s.info.tags.length}</p>,
+  count: s.info.grid.length,
+  [UI]: <p>{s.info.grid.length}</p>,
 }));
 type CardRef = InstanceRef<{ count: number }>;
 type State = { cards: Default<{ card: CardRef }[], []> };
 const add = handler<{ text: string }, State>(({ text }, s) => {
-  const tags: string[] = [];
+  const row: string[] = [];
+  const grid: string[][] = [row];
   BODY
   const card: CardRef = Card({ info });
   s.cards.push({ card });
@@ -381,20 +405,26 @@ export default pattern((s: PatternState<State>) => ({ add: add(s), count: s.card
             .unwrap();
         assert_eq!(run.fuel_used, expected.fuel_used, "{body}");
 
-        // The host takes a creation only if its label is public.
+        // The host takes a creation only if these three labels are public.
         let created = run.changes.iter().find_map(|staged| match &staged.change {
-            commonfabric_core_exec::runtime::Change::CreateInstance { target, .. } => Some(target),
+            commonfabric_core_exec::runtime::Change::CreateInstance { target, instance } => {
+                Some((target, [&staged.label, &target.label, &instance.label]))
+            }
             _ => None,
         });
-        let created = created.filter(|target| labels.is_public(&target.label));
+        let created = created
+            .filter(|(_, own)| own.iter().all(|label| labels.is_public(label)))
+            .map(|(target, _)| target);
         assert_eq!(created.is_some(), public, "{body}");
         if let Some(target) = created {
             let whole = target.joined_label(&mut labels).unwrap();
             assert!(labels.is_public(&whole), "{body}");
         }
         let expected = expected.changes.iter().any(|staged| {
-            matches!(&staged.change, oracle::Change::CreateInstance { target, .. }
-                if labels.is_public(&target.label))
+            matches!(&staged.change, oracle::Change::CreateInstance { target, instance }
+                if [&staged.label, &target.label, &instance.label]
+                    .iter()
+                    .all(|label| labels.is_public(label)))
         });
         assert_eq!(expected, public, "{body}");
     }
