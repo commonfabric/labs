@@ -627,18 +627,6 @@ impl Frame {
             .insert(view, Datum::new(value, label.clone()));
     }
 
-    pub fn export(
-        &self,
-        decl: &Declaration,
-        identity: &SpaceIdentity,
-        labels: &mut LabelDictionary,
-        name: &str,
-        counters: &mut EvalCounters,
-    ) -> HostResult<Projection> {
-        self.export_member(decl, identity, labels, name, None, counters)?
-            .map_err(|_| "Unavailable export".into())
-    }
-
     /// Computes an export, unless this frame has read a withheld member. An
     /// evaluation can keep results for later exports, so such a read withholds
     /// every export that follows it. It also explains any failure.

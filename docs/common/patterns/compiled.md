@@ -363,9 +363,9 @@ when the reader has no access to it or the provider fails. For example,
 `isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the
 rest of the page. Without the test, the whole page is unavailable to a reader
 who has no access. If the provider failed, or its value is still loading, only
-what shows the title is empty. A page that lists the rows of a value that is
-still loading, or that filters or sorts by one, is unavailable as a whole until
-the value arrives. The same test works for the result of a query, as in
+what shows the title is empty. A page that lists the rows of such a value, or
+that filters or sorts by one, is unavailable as a whole until there is a value.
+The same test works for the result of a query, as in
 `isUnavailable(state.board.detail(page))`.
 
 The provider can be in a space on another server, whose value takes a moment to

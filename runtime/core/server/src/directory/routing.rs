@@ -15634,19 +15634,20 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             name: &str,
             argument: Option<commonfabric_core_protocol::argument::Argument>,
         ) -> HostResult<()> {
-            assert!(self.commits(shared, turn, event, name, argument)?, "{name}");
+            let refusal = self.refusal(shared, turn, event, name, argument)?;
+            assert_eq!(refusal, None, "{name}");
             Ok(())
         }
 
-        /// Makes the same call, and returns whether the event was committed.
-        fn commits(
+        /// Makes the same call, and returns why the event was refused.
+        fn refusal(
             &self,
             shared: &Shared,
             turn: &mut Turn,
             (n, peer): (u8, &Arc<Peer>),
             name: &str,
             argument: Option<commonfabric_core_protocol::argument::Argument>,
-        ) -> HostResult<bool> {
+        ) -> HostResult<Option<crate::protocol::ReasonClass>> {
             let mut verbs = self.plan.interface.verbs.iter();
             let (verb, _) = verbs
                 .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
@@ -15667,18 +15668,26 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 owning_row: None,
                 dependencies: vec![],
             };
-            let mut committed = false;
+            let mut refusal = None;
             turn.slot.update(|live| {
                 let effects = live.application.effects.clone();
                 let (live, outcome, publication) =
                     live.application_event(peer, &message, &shared.policy, &effects, None)?;
-                committed = publication.is_some();
-                if !committed {
-                    eprintln!("{name}: {outcome:?}");
+                if publication.is_none() {
+                    refusal = Some(match outcome {
+                        Some(Outcome::Refused { reason } | Outcome::Rejected { reason }) => {
+                            reason.class()
+                        }
+                        Some(Outcome::Receipt(receipt)) => match &receipt.disposition {
+                            call::Disposition::Refused { reason } => reason.class(),
+                            other => panic!("{name}: {other:?}"),
+                        },
+                        other => panic!("{name}: {other:?}"),
+                    });
                 }
                 Ok(live)
             })?;
-            Ok(committed)
+            Ok(refusal)
         }
 
         /// Adds copies of a row of `relation` under the identifiers in
@@ -16984,6 +16993,7 @@ export const Reader=pattern((s:PatternState<State>)=>{
     /// a space that is closed after a failure.
     #[tokio::test]
     async fn nothing_runs_with_a_number_that_can_still_arrive() -> HostResult<()> {
+        use crate::protocol::ReasonClass;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, _output) = connect(&host);
         let dir = tempfile::tempdir()?;
@@ -17005,7 +17015,8 @@ export const Reader=pattern((s:PatternState<State>)=>{
 
         let mut turn = shared.turn(reader.id).await.unwrap();
         reader.act(shared, &mut turn, (2, &peer), "connect", Some(&relay))?;
-        assert!(!reader.commits(shared, &mut turn, (3, &peer), "copy", None)?);
+        let refusal = reader.refusal(shared, &mut turn, (3, &peer), "copy", None)?;
+        assert_eq!(refusal, Some(ReasonClass::NotFound));
         drop(turn);
         assert_eq!(reader.sent_by_each(dir.path())?, [0, 0]);
 
@@ -17016,7 +17027,10 @@ export const Reader=pattern((s:PatternState<State>)=>{
         rules_have_run(shared).await?;
         assert_eq!(reader.sent_by_each(dir.path())?, [1, 1]);
         let mut turn = shared.turn(reader.id).await.unwrap();
-        assert!(reader.commits(shared, &mut turn, (5, &peer), "copy", None)?);
+        // The handler has the number now. An event cannot store the first value
+        // with the label of another space yet.
+        let refusal = reader.refusal(shared, &mut turn, (5, &peer), "copy", None)?;
+        assert_eq!(refusal, Some(ReasonClass::Policy));
         Ok(())
     }
 

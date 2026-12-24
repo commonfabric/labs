@@ -225,9 +225,7 @@ impl Machine<'_, '_, '_> {
             }
             _ => 0,
         };
-        for argument in &arguments {
-            self.inspect(argument, false)?;
-        }
+        self.inspect_each(&arguments.iter().collect::<Vec<_>>(), false)?;
         Ok((arguments, unspent))
     }
 
@@ -447,8 +445,7 @@ impl Machine<'_, '_, '_> {
             return Ok(Value::Bool(left.value == right.value));
         }
         if matches!(op, RefEq { .. } | Distance { .. }) {
-            self.inspect(&left, false)?;
-            self.inspect(&right, false)?;
+            self.inspect_each(&[&left, &right], false)?;
             if let Distance { metric, .. } = op {
                 let left = self.vector(&left.value)?;
                 let right = self.vector(&right.value)?;
@@ -1642,8 +1639,7 @@ impl Machine<'_, '_, '_> {
     /// Ranks authorized keys using the exact text or vector search library.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn search_ranks(&mut self, keys: &Datum, target: &Datum, spec: &SearchSpec) -> Step<Slot> {
-        self.inspect(keys, false)?;
-        self.inspect(target, false)?;
+        self.inspect_each(&[keys, target], false)?;
         self.branch_on()?;
         let Value::Array(keys) = &*keys.value else {
             return Err(Failure::invalid_value());

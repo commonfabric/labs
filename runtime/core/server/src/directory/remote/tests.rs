@@ -1516,8 +1516,12 @@ async fn an_export_from_a_space_that_does_not_open_can_still_arrive() -> HostRes
     let expected = expected.map(|(name, missing)| (name.to_owned(), missing));
     assert_eq!(closed.missing, expected.into());
     assert!(closed.fields.contains_key("kind"));
-    // A peer that waited for a turn of the space would ask again at once.
+    // The space tells its readers when it is open. A peer that waited for a turn
+    // of it would ask again at once.
+    assert!(closed.basis.spaces().any(|space| space == profile.home));
     assert!(closed.basis.busy.is_empty());
+    shared.reopen_fenced(shared.turn(profile.home).await?);
+    assert!(read()?.missing.is_empty());
     Ok(())
 }
 

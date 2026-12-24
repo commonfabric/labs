@@ -93,6 +93,12 @@ impl Failure {
         )
     }
 
+    /// Returns the failure of an operand that can still arrive. Any other one
+    /// ranks first (VIEW-80), so it ends the operation.
+    fn waiting(self) -> Step<Self> {
+        if self.waits() { Ok(self) } else { Err(self) }
+    }
+
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn write_refused(site: &InstructionSite) -> Self {
         RunFault::WriteRefused(site.clone()).into()
@@ -712,12 +718,11 @@ impl<'p> Machine<'p, '_, '_> {
         mut read: impl FnMut(&mut Self, ValueId) -> Step<Datum>,
     ) -> Step<Vec<Datum>> {
         let mut waits = None;
-        let values = try_map(ids, |&id| match read(self, id) {
-            Err(failure) if failure.waits() => {
-                waits.get_or_insert(failure);
+        let values = try_map(ids, |&id| {
+            read(self, id).or_else(|failure| {
+                waits = Some(failure.waiting()?);
                 Ok(Datum::new(Value::Undefined, self.labels.public()))
-            }
-            value => value,
+            })
         })?;
         waits.map_or(Ok(values), Err)
     }
@@ -793,14 +798,22 @@ impl<'p> Machine<'p, '_, '_> {
 
     /// Bounds value walks and charges for a deep observation before inspecting children.
     fn inspect(&mut self, value: &Datum, storing: bool) -> Step<()> {
-        let mut stack = vec![(value, 0)];
+        self.inspect_each(&[value], storing)
+    }
+
+    /// Inspects `values` in order. A part that failed ranks before one that can
+    /// still arrive (VIEW-80).
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn inspect_each(&mut self, values: &[&Datum], storing: bool) -> Step<()> {
+        let mut waits = None;
+        let mut stack: Vec<_> = values.iter().rev().map(|&value| (value, 0)).collect();
         while let Some((value, depth)) = stack.pop() {
             self.operand(&value.label)?;
             self.branch_on()?;
             if self.isolated
                 && let Some(reason) = value.gap()
             {
-                return Err(Failure::unavailable(reason));
+                waits = Some(Failure::unavailable(reason).waiting()?);
             }
             let bytes = match &*value.value {
                 Value::Text(text) | Value::Principal(text) => text.index_key().len(),
@@ -825,7 +838,7 @@ impl<'p> Machine<'p, '_, '_> {
                 stack.push((child, depth + 1));
             }
         }
-        Ok(())
+        waits.map_or(Ok(()), Err)
     }
 
     fn allocate_value(&mut self, value: &Value) -> Step<()> {
@@ -1196,13 +1209,15 @@ impl<'p> Machine<'p, '_, '_> {
                 } = &instruction.operation
                 {
                     let inputs = self.branch_arguments(top, arguments)?;
+                    let mut waits = None;
                     for (index, input) in inputs.iter().enumerate() {
                         if let Err(failure) = self.available(input.datum.clone())
                             && !self.guards(*callee, index)?
                         {
-                            return Err(failure);
+                            waits = Some(failure.waiting()?);
                         }
                     }
+                    waits.map_or(Ok(()), Err)?;
                     let dependencies = self.operands.clone();
                     Some(Slot::of(self.nested_call(
                         *callee,
