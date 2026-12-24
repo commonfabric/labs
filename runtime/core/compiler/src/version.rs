@@ -39,6 +39,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A `switch` takes a plain string or number, and any statement can return.",
     "Each call of a generic function has the types of its own type arguments.",
     "The lock names searches, required integrity and the instances of a handler.",
+    "A row can use more shared values than a function has parameters.",
     "The row of a pattern's fields needs no value for a wish.",
 ];
 

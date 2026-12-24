@@ -522,7 +522,7 @@ impl Read<'_> {
                 row.fields.insert(field.field, value);
             }
             let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
-            homes.bind_selected(
+            let supplied = homes.bind_selected(
                 verified,
                 world,
                 &session,
@@ -552,6 +552,7 @@ impl Read<'_> {
             let before_handles = demand.targets_read.len();
             let externals = provider::resolve_external_handles(
                 verified,
+                &supplied,
                 world,
                 &session,
                 self.identity,
