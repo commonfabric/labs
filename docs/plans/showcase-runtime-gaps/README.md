@@ -33,6 +33,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 28 | A row that uses many shared values is not refused as too large | SHOW-45 | session of #10885 | | ☐ | | | ☐ | ☐ | asked on 23 December; since #10885, not #10882 |
 | 29 | A list that uses an unavailable value is missing only at its own place | SHOW-46 | Showcase builder | `claude/showcase-list-unavailable` | ☐ | | | ☐ | ☐ | reproduced with a wish that does not fit; on top of #11056; before item 24 |
 | 30 | A page shows that a call of `once` is done | SHOW-47 | being given to the session that changes `once` | | ☐ | | | ☐ | ☐ | not for the builder; asked on 24 December; found while SHOW-18 was run again |
+| 31 | A copy button with private text of another space does not take the page away | SHOW-48 | | | ☐ | | | ☐ | ☐ | the part of SHOW-25 that #10953 leaves open; owner to be named by the review session |
 
 ### Items that already have an owner
 
@@ -40,7 +41,7 @@ Fix sessions started before this plan keep these. Do not start them.
 
 | Id | What | Owner | PR | State on 23 December |
 | - | - | - | - | - |
-| SHOW-1 | Calls into another space | fix session "cross-space calls" | #10875 | Green; waits for specs#159 |
+| SHOW-1 | Calls into another space | fix session "cross-space calls" | #10875 | Merged (2defc8dc27); **works** at `0c0cebf9be` |
 | SHOW-2 | Added fields in exported records | fix session "added fields" | #10872 | Merged (727e72c2f6), and works |
 | SHOW-8, SIDE-16 | Views read the hour and a time zone, and follow the clock; at least one minute | fix session "compiler" for #10932 | #10932, #11014, #11031 | All merged (1e34dac803, 03a3f5f912, f74f29308b); **works** at `1d2a12c20f` |
 | SHOW-9 | A removed instance locks its space | fix session "removed instances" | #10888 | Waits for #10901 |
@@ -55,7 +56,7 @@ Fix sessions started before this plan keep these. Do not start them.
 | SHOW-23 | A file of another space is not shown | fix session "removed instances" | #11023 | Open; answered: a file that only another server's answer names is delivered |
 | SHOW-24 | Storing a file of another space stops the space | fix session "removed instances" | #10975 | Merged |
 | SHOW-43 | The front page (root) of a space cannot read or embed another instance; its whole page is refused | fix session "removed instances" | | After SHOW-23. Item 25 is another fault: its pages are not roots |
-| SHOW-25 | Private text in an avatar or a copy button empties the page | fix session "removed instances" | #10953 | Merged (6159923ef5); to be run again by the confirmer. A copy button still takes public data only, and the compiler now says so |
+| SHOW-25 | Private text in an avatar or a copy button empties the page | fix session "removed instances" | #10953 | Merged (6159923ef5); the avatar **works** at `0c0cebf9be`, and the compiler refuses declared private text in a copy button. Text of another space still takes the page away: item 31 |
 | SIDE-1 | A home does not open after a list is added | fix session "homes" | #10901 | Green |
 | SIDE-18, SIDE-20 | Name the limit that stopped a page; hide a sub-pattern | fix session "pages" | #10909, #10911 | Both merged (#10909 as 1817dc6e53) |
 | | A stored list passed to a child pattern | fix session "pages" | #10908 | Merged (9641771a40), and works |
@@ -626,6 +627,28 @@ The cause is not known. I did not check `error`, `result`, or the values of `age
 - [ ] The same two states for a call in a `map`, and for `fetchJson` or `agent`.
 - [ ] One person's result is not sent to another person's browser.
 
+### 31. A copy button with private text of another space does not take the page away
+
+Test pattern: [`cases/31-copy-from-another-space`](cases/31-copy-from-another-space).
+
+**Fault.** A page in a shared space shows each person a line of a notebook that only they can open. With a `cf-copy-button`
+for that line the whole page is "Pattern subscription refused" for the person who connected a notebook. Without the button
+the same page shows the line. The pattern compiles without a message, because the privacy comes from the notebook's space
+and the source does not declare it. Seen at `0c0cebf9be` in Chrome.
+
+**Build.**
+- The page stays. Only the property that may not hold the value is left empty, as already happens in a nested pattern.
+- The server's log names the component and the property.
+- The same for every other component property that takes public data only.
+- Not part of this item: whether a person may copy private text that they can read. That is a decision about the rule itself.
+
+**Confirm.**
+- [ ] The test pattern opened by the person with a notebook shows both lines. The button does not copy the text.
+- [ ] The text is not in the data that the browser receives for the button's property.
+- [ ] A person without a notebook sees the page as before.
+- [ ] The compiler still refuses text that the pattern declares `Confidential`.
+- [ ] The log names `cf-copy-button text`.
+
 ## Batch 2
 
 Not to be started yet. The confirmer writes a spec for each when batch 1 is under way.
@@ -638,7 +661,7 @@ Not to be started yet. The confirmer writes a spec for each when batch 1 is unde
 | 11 | `cf-strokes`: draws by itself while the finger moves and sends one event for each stroke; can be used with the keyboard | Mika's Shop (removes its frame) | Item 7 |
 | 12 | Words in a drawing, and `<use href="#…">` within the same drawing | Line 4, Bar 42, Two Sleeves | Item 4 |
 | 13 | A page made from a page knows where it came from: `bindings={{ mother: self() }}`; its button has the author's words, and the person is taken to the new page | Cuttings, Line 4, Do You Know Anyone | |
-| 14 | Lists of plain records in the interface of another page, and a view that repeats over them | Cuttings, Laundry, Line 4, Nine-Part | Compare with #10898, #10910 and #10872 |
+| 14 | Lists of plain records in the interface of another page, and a view that repeats over them | Cuttings, Laundry, Line 4, Nine-Part | Compare with #10898, #10910 and #10872. At `db9bcb85f0` and `0c0cebf9be`, a verb that receives a reference to an instance refuses it with only `not-found` if that instance exports its stored list itself (`people: s.people`). With `s.people.map((p) => ({ … }))` it is accepted |
 | 15 | Sound: `cf-tones` plays notes when its own button is pressed. A cue on a shared change comes later | Bar 42 (removes its frame), Mika's Shop, Nine-Part | Berni: who can mute, and where |
 | 16 | Bring an element into view: `inView={condition}` | Bar 42, Oven 2 | |
 | 17 | A press that declares what it releases, and "may be read after this event" | Do You Know Anyone, Oven 2, Mika's Shop, Laundry, Snowed, Oat Milk Court, Nine-Part | specs#158 |
@@ -685,12 +708,16 @@ Run on `main` at `eaf2a5ecd3` with a server and people made for this. The browse
 | SHOW-29 | A part of a page cannot call a verb without arguments | **Still broken,** in both spellings |
 | SHOW-32 | A refused signature replaces the page with an error | **Still broken.** Item 27 |
 | SHOW-33 | No waiting state inside labeled groups, lists and full-width pages | **Still broken,** in all three. A plain button on the same page shows it |
-| SHOW-34 | A board called from another view finds no profile of the caller | **Works** in the same space, three times right after a start of the server and once later. Calls into another space are #10875. Found on the way: item 25 |
+| SHOW-34 | A board called from another view finds no profile of the caller | **Works** in the same space, three times right after a start of the server and once later. Found on the way: item 25 |
 | SHOW-35 | A reader's button cannot send a verb that `cf call` can | **Works** at `db9bcb85f0`. A person who may only read pressed Vote, and the count went from 1 to 2 |
 | SHOW-44 | A button cannot use an action of an instance of which the page shows nothing else | **Works** at `db9bcb85f0`, with and without another field shown |
 | SHOW-16 | A tab value that a handler writes after reading stored rows is lost | **Works** at `db9bcb85f0` ([`retests/tab-value`](cases/retests/tab-value)) |
 | SHOW-17 | A plain input that nothing reads breaks browser handlers | **Works** at `db9bcb85f0` in three cases ([`retests/unused-input`](cases/retests/unused-input) is one). The fix is in the compiler, so a pattern that an older build saved has to be saved again |
 | SHOW-18 | A `once` event of a person does not come from the browser | **Works** at `db9bcb85f0` ([`retests/greeting`](cases/retests/greeting)). The greeting is there when a person first opens the page, once for each person. The page still says that the call waits: item 30 |
 | SIDE-22 | The message of a handler that throws is not shown in the browser | **Works** at `db9bcb85f0` ([`retests/thrown-message`](cases/retests/thrown-message)). The message appears, and the next good press removes it |
+| SHOW-1 | Calls into another space | **Works** at `0c0cebf9be` ([`retests/call-another-space`](cases/retests/call-another-space)). Two people pressed both buttons, one that calls through a handler and one that calls the verb directly. The page and the board both went from 0 to 6 |
+| SHOW-25 | Private text in an avatar or a copy button empties the page | **The avatar works** at `0c0cebf9be` ([`retests/private-avatar`](cases/retests/private-avatar)): a baker sees the initials. A person who is not a baker still gets "Pattern subscription refused" for the whole page, and gets the same when the name is plain text, so this is not about the avatar. A copy button with text that the pattern declares `Confidential` is refused by the compiler, which names the property and the value. **Still broken:** text of another space. Item 31 |
+
+All finished showcases also compile at `0c0cebf9be`.
 
 SHOW-28, 29 and 33 are small and have no item yet. SHOW-35 has an owner, see above. Whoever takes one adds a line to the status table.
