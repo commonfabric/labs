@@ -75,7 +75,9 @@ impl LabelDictionary {
         Ok(refused(check, value, None))
     }
 
-    /// Decides whether everybody who can read the field may read the value.
+    /// Decides whether everybody who can read the field may read the value. The
+    /// field's own policies are compared and not evaluated, so a missing record
+    /// of one of them does not change the answer.
     pub fn check_write(&mut self, value: &TimedLabel, field: &TimedLabel) -> Checked {
         if self.can_write_ids(value, field)? {
             return Ok(Access::Allowed);
@@ -182,6 +184,14 @@ mod tests {
         let missing = Err(KernelFault::Exchange(ExchangeFailure::Unresolved));
         assert_eq!(labels.check_read(&member([3; 32]), &ballot), missing);
         assert_eq!(labels.check_write(&ballot, &public), missing);
+        let note = labels
+            .intern(Label {
+                confidentiality: vec![vec![user("ada")]],
+                ..Label::default()
+            })
+            .unwrap();
+        let written = labels.check_write(&note, &ballot);
+        assert_eq!(check_of(written), Some(Check::FieldReaders));
 
         labels.install_exchange(vec![ModulePolicy {
             reference,

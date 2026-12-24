@@ -80,7 +80,8 @@ read the reference.
 
 Only the kernel creates a `Denied` (`kernel/src/denied.rs`), and only a `Denied`
 gives a reason `label`. `check_read`, `check_write` and `check_evidence` of
-`LabelDictionary` return one. Nothing calls them yet. Plan 2 adds the answer
+`LabelDictionary` answer `Allowed` or `Refused(Denied)`, or a `KernelFault` if
+the kernel cannot decide. Nothing calls them yet. Plan 2 adds the answer
 `Unknown` with the space to ask.
 
 `Refusal` gets `Denied(Denied)` and `Fault(Internal)` in place of `Refused`, and
