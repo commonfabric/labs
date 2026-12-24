@@ -2451,6 +2451,22 @@ describe("host", () => {
         });
       });
 
+      it("asks for a baseline again when the connection drops before the answer", () => {
+        const { f, request } = shown();
+        f.transport.receive(busy(2n, request.requestId));
+        f.scheduler.advance(10);
+        expect(f.transport.subscriptions()).toHaveLength(2);
+        f.transport.setConnected(false);
+        f.transport.setConnected(true);
+        expect(f.transport.subscriptions()).toHaveLength(3);
+        const again = f.transport.subscriptions()[2]!;
+        expect(again.positions).toBeUndefined();
+        f.scheduler.advance(100);
+        expect(f.transport.subscriptions()).toHaveLength(3);
+        f.transport.receive(first(again, 1n));
+        expect(f.loading.at(-1)).toEqual([1, false]);
+      });
+
       it("keeps the deadline when a plan changes during the wait", () => {
         const { f, request } = shown();
         const pending = event("pending");
