@@ -1045,7 +1045,7 @@ impl Worker {
                 )
             })
         {
-            let mut parts = Self::parts(row, &self.engine.issuer.to_string());
+            let mut parts = Self::parts(row, self.engine.issuer.as_ref());
             if !inputs.is_empty() {
                 let mut handles = std::collections::BTreeMap::new();
                 for (name, referent) in inputs {
