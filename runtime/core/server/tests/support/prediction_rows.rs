@@ -155,6 +155,18 @@ struct Delivered {
     labels: Vec<u8>,
 }
 
+impl Delivered {
+    /// The same with zeros for each row ID, because no two spaces share one.
+    fn without_ids(mut self) -> Self {
+        for id in ids(&self.rows) {
+            while let Some(at) = self.rows.windows(id.len()).position(|v| v == id) {
+                self.rows[at..at + id.len()].fill(0);
+            }
+        }
+        self
+    }
+}
+
 #[tokio::test]
 async fn a_private_field_does_not_decide_which_rows_another_person_gets() {
     let mut answers = Vec::new();
@@ -166,7 +178,7 @@ async fn a_private_field_does_not_decide_which_rows_another_person_gets() {
         assert_eq!(list.opens(1, None).await.unwrap().stored, stored, "{note}");
         let other = list.opens(2, None).await.unwrap();
         assert_eq!(other.stored, 0, "{note}");
-        answers.push(other);
+        answers.push(other.without_ids());
         list.server.stop().await;
     }
     assert_eq!(answers[0], answers[1]);
