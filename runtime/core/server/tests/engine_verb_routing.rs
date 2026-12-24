@@ -1547,42 +1547,73 @@ async fn a_click_that_creates_an_instance_runs_once_across_an_upgrade() {
     );
 }
 
-/// The space keeps the tables of the first instance. An instance that needs
-/// other tables is refused, and the space answers the next event.
-#[tokio::test]
-async fn a_click_cannot_create_an_instance_whose_pattern_got_a_field() {
-    let title = r#"type NoteInput = { title: Default<string, "Note"> };"#;
-    let edited = NOTES.replace(
-        title,
-        r#"type NoteInput = { title: Default<string, "Note">; color: Default<string, "red"> };"#,
-    );
-    assert_ne!(edited, NOTES);
-    let (dir, hash, lock) = seed_pattern(NOTES);
+/// Creates an instance, saves the edited source, and creates another one.
+/// Returns the second outcome with the number of instances.
+async fn create_after_an_edit(source: &str, edited: &str) -> (Outcome, usize) {
+    assert_ne!(edited, source);
+    let (dir, hash, lock) = seed_pattern(source);
     let (addr, stop, task) = installed::serve(dir.path()).await;
-    let revision = save(addr, &lock, 1, NOTES).await;
+    let revision = save(addr, &lock, 1, source).await;
     let view = lock.views.active["entry#Topics.[UI]"];
     let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
     let make = click(&page, hash, &lock, "make", 1);
     let made = settle(&mut page, &make).await;
     assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
-    save(addr, &lock, revision, &edited).await;
+    save(addr, &lock, revision, edited).await;
     drop(page);
     let hash = current_plan(addr).await;
     let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
     let make = click(&page, hash, &lock, "make", 2);
-    let refused = settle(&mut page, &make).await;
-    assert!(
-        matches!(&refused, Outcome::Refused { reason, .. } if reason.class == ReasonClass::Policy),
-        "{refused:?}"
-    );
+    let second = settle(&mut page, &make).await;
+    assert_eq!(settle(&mut page, &make).await, second);
+    // The space answers the next event.
     let add = click(&page, hash, &lock, "add", 3);
     let added = settle(&mut page, &add).await;
     assert!(matches!(added, Outcome::Committed { .. }), "{added:?}");
     drop(page);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
-    assert_eq!(stored(dir.path(), &lock, "piece").len(), 1);
     assert_eq!(stored(dir.path(), &lock, "count"), [number(1)]);
+    (second, stored(dir.path(), &lock, "piece").len())
+}
+
+/// The space keeps the tables that the first instance brought.
+#[tokio::test]
+async fn an_instance_that_needs_other_tables_is_refused() {
+    let field = NOTES.replace(
+        r#"type NoteInput = { title: Default<string, "Note"> };"#,
+        r#"type NoteInput = { title: Default<string, "Note">; color: Default<string, "red"> };"#,
+    );
+    let lines = notes_with_lines(
+        r#"  const piece: InstanceRef<Shown> = Note({ title: "New", lines: [{ text: "one" }] });
+  s.topics.push({ name: "New", piece });
+"#,
+    );
+    let column = lines.replace("by?: string };", "by?: string; tone?: string };");
+    for (source, edited) in [(NOTES, &field), (&lines, &column)] {
+        let (second, instances) = create_after_an_edit(source, edited).await;
+        assert!(
+            matches!(&second, Outcome::Refused { reason, .. } if reason.class == ReasonClass::Policy),
+            "{second:?}"
+        );
+        assert_eq!(instances, 1);
+    }
+}
+
+#[tokio::test]
+async fn an_instance_can_bring_another_table() {
+    let edited = NOTES
+        .replace(
+            r#"type NoteInput = { title: Default<string, "Note"> };"#,
+            r#"type NoteInput = { title: Default<string, "Note">; tags: Default<{ tag: string }[], []> };"#,
+        )
+        .replace(
+            "<p>{s.title}</p>\n",
+            "<p>{s.title}{s.tags.map(tag => <i>{tag.tag}</i>)}</p>\n",
+        );
+    let (second, instances) = create_after_an_edit(NOTES, &edited).await;
+    assert!(matches!(second, Outcome::Committed { .. }), "{second:?}");
+    assert_eq!(instances, 2);
 }
 
 /// One member's button creates an instance, and both members keep working.
