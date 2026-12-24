@@ -175,8 +175,9 @@ the whole page is refused with "Pattern subscription refused", for people with a
   fails, so look there first.
 - *There.*
 - A handler that needs such a wish is refused with a message that names the wish. A handler that does not need it runs.
-- The server logs the name of the wish and the reason, such as "shape". The page's author sees the reason too, where one is
-  shown today.
+- The server logs the plan, the number of the input and the reason, such as `input=3 reason=shape`. It does not log the name of
+  the wish, because an operator reads the log and the name is text of the pattern's source. The page's author sees the reason
+  too, where one is shown today.
 - The branch `claude/part-lookup` (SHOW-21) changes how a wish in a part of a page is found. Compare before you start.
 - The reason tells a reader nothing about data that they may not know of (VIEW-79 and the rules after it): "may not be read" and
   "is not there" look the same to a person who may not know the difference. A wish for a value of the home and one for a value
@@ -189,7 +190,8 @@ the whole page is refused with "Pattern subscription refused", for people with a
 - [ ] With `picture?: BlobRef` added, the name of a person with a profile is shown, and a person without one reads as absent.
 - [ ] A page that offers to make a profile does not offer it to a person whose profile does not fit.
 - [ ] When the home changes to a shape that fits, the open page shows the value.
-- [ ] The log names the wish and "shape".
+- [ ] The log names the plan, the input's number and "shape", and no text of the pattern. The number leads to the right wish in
+  a page with two wishes.
 - [ ] The same cases with a wish for a value of the space.
 - [ ] A person who may not read the offered value cannot tell from the page or from `cf read` whether it exists, unless the
   policy lets them know.
@@ -318,7 +320,7 @@ The builder also expects to change `compiler/src/lower/view/style.rs`, `compiler
 - The elements `ellipse`, `polyline` and `polygon`, which the browser already draws. The attributes `fill-opacity` and
   `stroke-opacity`, from 0 to 1.
 - The same values are accepted as today. Extend `runtime/core/verify/vectors/svg.json` and run it for computed values too.
-- `d` and `points` of one element have at most 16,384 characters when computed. The refusal names the limit.
+- No limit of its own for the length of a computed `d` or `points`. The general limits of a page still hold and are named.
 - Still refused: event handlers in a drawing, `use`, `image`, `foreignObject`, `text`, gradients, any `url(…)`.
 
 **Not in this item.** `transform` (item 5) and words in a drawing (item 12).
