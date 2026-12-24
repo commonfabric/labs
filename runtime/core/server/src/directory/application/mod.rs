@@ -62,7 +62,7 @@ use commonfabric_core_verify::VerifiedPlan;
 pub(super) use event::{RuleRetry, Setter};
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -94,6 +94,9 @@ pub(super) struct Worker {
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
+    /// The instance and the rules whose requests a person's scan asks for at its
+    /// deadline.
+    pub(super) asking: BTreeMap<u64, ([u8; 32], BTreeSet<u32>)>,
     pub(super) unevaluated: event::Unevaluated,
     /// The server's own session for each creator whose rules have run.
     pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
@@ -394,6 +397,7 @@ impl Worker {
             reviewed: policy.reviewed_verbs(),
             writer: Default::default(),
             issue_deadlines: Default::default(),
+            asking: Default::default(),
             unevaluated: Default::default(),
             creators: Default::default(),
             failed_triggers: Default::default(),

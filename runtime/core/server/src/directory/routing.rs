@@ -16345,7 +16345,14 @@ export const Marks=pattern((s:PatternState<State>)=>{
             refusals.collect::<Vec<_>>()
         };
         drop(turn);
-        directory.park_idle(std::time::Duration::ZERO)?;
+        // The evaluation of the changed instance had to wait for the turn.
+        let parked = async {
+            while directory.park_idle(std::time::Duration::ZERO)? == 0 {
+                tokio::task::yield_now().await;
+            }
+            HostResult::Ok(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), parked).await??;
         refusals();
         let mut turn = shared.turn(space.id).await.unwrap();
         turn.slot.wake(shared, space.id)?;
@@ -16399,7 +16406,7 @@ interface State {incoming:PerSpace<Default<string,"">>; stamp:PerSpace<Default<s
 const save=handler<{text:string},State>(({text},s)=>{s.stamp=text;});
 export const Work=pattern((s:PatternState<State>)=>{
  const send=save(s);
- const saved=once(send,{text:s.incoming},s.incoming);
+ const saved=once(send,{text:s.incoming},{key:s.incoming});
  return {send,stamp:s.stamp,pending:saved.pending};
 });"#;
         let space = RuleSpace::install(&directory, &first, code, |_| ()).await?;
@@ -17781,6 +17788,17 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let recorded: usize = db.query_row(sql, [], |row| row.get(0))?;
         assert_eq!(recorded, responses.len());
         drop(db);
+        if over_rate {
+            // The change of the members had the instance evaluated again. That
+            // evaluation comes first when the rate allows the second request.
+            let live = turn.slot.live.as_ref().unwrap();
+            assert_eq!(live.core.store().unevaluated_instances()?.len(), 1);
+            let (_, &at) = live.application.issue_deadlines.first_key_value().unwrap();
+            let wait = at.saturating_sub(crate::lifecycle::now()) + 1;
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            turn.slot
+                .update(|live| Ok(live.evaluate_instances(&shared.policy)?.0))?;
+        }
         if leaves {
             let ((_, person, _), _) = &sessions[0];
             let person = Subject::Principal(person.session.principal);

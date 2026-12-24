@@ -101,6 +101,8 @@ struct LocalScan {
     /// The requests that a time's chain asks for again, because one was over
     /// the rate.
     requests: BTreeSet<[u8; 32]>,
+    /// The rules that had a request over the rate after a person's act.
+    asking: BTreeSet<u32>,
     deferred: BTreeSet<Vec<u8>>,
     unseen: BTreeSet<Vec<u8>>,
     failed: BTreeSet<u32>,
@@ -400,6 +402,8 @@ impl Live {
                 self.application
                     .issue_deadlines
                     .insert(ingress, scan.deadline);
+                let asking = (target.instance, scan.asking.clone());
+                self.application.asking.insert(ingress, asking);
                 continue;
             }
             let actor = event.principal();
@@ -426,6 +430,7 @@ impl Live {
                 noting: None,
                 before,
                 requests,
+                asking: Default::default(),
                 deferred: Default::default(),
             };
             let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
@@ -500,6 +505,8 @@ impl Live {
                     "delivered"
                 };
                 if let Some(deadline) = deferred {
+                    let asking = (target.instance, scan.asking.clone());
+                    self.application.asking.insert(ingress, asking);
                     restore::defer_scan(
                         self.core.store().path(),
                         ingress,
@@ -510,6 +517,7 @@ impl Live {
                             failed: scan.failed,
                             before: scan.before,
                             requests: scan.requests,
+                            asking: scan.asking,
                         },
                     )?;
                     self.application.issue_deadlines.insert(ingress, deadline);
@@ -542,6 +550,7 @@ impl Live {
                 restore::release_creator_issues(self.core.store().path(), holder)?;
             }
             self.application.issue_deadlines.remove(&ingress);
+            self.application.asking.remove(&ingress);
             let mut store = self.core.into_store()?;
             store.write(|w| {
                 commonfabric_core_store::events::complete_internal(
@@ -1016,6 +1025,19 @@ impl Live {
         now() as i64
     }
 
+    /// When to look again at the requests of a rule that a person's act asks for
+    /// once the rate allows it. Its answer goes on with that person's chain, so an
+    /// evaluation that no act started does not ask first (VIEW-90).
+    fn asked_for_person(&self, instance: [u8; 32], rule: RuleId) -> Option<u64> {
+        let asking = self.application.asking.iter();
+        let deadlines = asking.filter_map(|(ingress, (id, rules))| {
+            let deadline = self.application.issue_deadlines.get(ingress)?;
+            (*id == instance && rules.contains(&rule.0)).then_some(*deadline)
+        });
+        let soon = now().saturating_add(crate::directory::create::RESEND_MS as u64);
+        deadlines.min().map(|deadline| deadline.max(soon))
+    }
+
     /// The creator of `instance` and the server's own session for them, while
     /// they may write to the space and read the instance.
     fn creator(&mut self, instance: [u8; 32]) -> HostResult<Option<(PrincipalId, Arc<Peer>)>> {
@@ -1269,8 +1291,13 @@ impl Live {
                 let missing = requests
                     .as_ref()
                     .map_or_else(Vec::new, |r| r.take_missing());
+                let left = match began.by_time && !missing.is_empty() {
+                    true => self.asked_for_person(instance, id),
+                    false => None,
+                };
+                retry = retry.into_iter().chain(left).min();
                 // Nothing is asked for a creator who has lost access.
-                if !missing.is_empty() && !runner.stopped {
+                if !missing.is_empty() && !runner.stopped && left.is_none() {
                     let reader = Reader {
                         actor,
                         peer,
@@ -1282,11 +1309,13 @@ impl Live {
                         self.send_for_rule(&reader, (instance, installed), &missing, settings)?;
                     changed |= sent;
                     if held.is_some()
-                        && agent
-                        && began.by_time
                         && let Some(scan) = local.as_mut()
                     {
-                        scan.requests.extend(waiting);
+                        if !began.by_time {
+                            scan.asking.insert(id.0);
+                        } else if agent {
+                            scan.requests.extend(waiting);
+                        }
                     }
                     retry = retry.into_iter().chain(held).min();
                 }

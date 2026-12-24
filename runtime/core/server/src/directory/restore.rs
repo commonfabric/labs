@@ -1142,6 +1142,9 @@ pub(super) struct DeferredScan {
     /// The requests that such a chain waits for, where one was over the rate.
     #[serde(default)]
     pub requests: BTreeSet<[u8; 32]>,
+    /// The rules that had a request over the rate after a person's act.
+    #[serde(default)]
+    pub asking: BTreeSet<u32>,
 }
 
 impl DeferredScan {
@@ -1154,6 +1157,7 @@ impl DeferredScan {
             failed: Default::default(),
             before: Default::default(),
             requests: Default::default(),
+            asking: Default::default(),
         }
     }
 }
