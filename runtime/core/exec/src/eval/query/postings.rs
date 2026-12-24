@@ -1,20 +1,26 @@
-//! Adapts a verified text search over stored columns to the native posting index.
+//! Adapts a verified text search over the stored, filtered or mapped rows of a
+//! collection to the native posting index.
 
+mod document;
 mod scan;
 use super::*;
 use commonfabric_core_oplib::search::Options;
 use commonfabric_core_store::{binding, schema::Value as Stored, search as fts};
-use std::collections::BTreeSet;
+use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
+pub use document::Document;
+use document::{Functions, Part, Texts, part_value};
+use std::{collections::BTreeSet, sync::Arc};
 
 /// A search fed exclusively by one stored scan. The ordinal is scoped to
 /// the installed executable and query, independent of the row numbers.
 #[derive(Clone)]
 pub struct Site {
     pub relation: RelationId,
-    pub fields: Vec<FieldId>,
     pub index: fts::Index,
     /// Retirement preserves the scan definition and durable row numbers.
     pub scan_only: bool,
+    texts: Texts,
+    plan: Option<Arc<InstalledPlan>>,
     spec: SearchSpec,
     target: QueryArgument,
     ranked: bool,
@@ -25,7 +31,18 @@ pub struct Postings<'a> {
     pub expired: &'a BTreeSet<RelationId>,
     pub snapshot: &'a binding::Snapshot<'a>,
     pub sites: &'a BTreeMap<QueryId, Site>,
-    pub classes: &'a BTreeMap<u32, TimedLabel>,
+    pub classes: &'a dyn Classes,
+}
+
+/// Gives the label of a stored label class to a search.
+pub trait Classes {
+    fn label(&self, class: u32, labels: &mut LabelDictionary) -> Option<TimedLabel>;
+}
+
+impl Classes for BTreeMap<u32, TimedLabel> {
+    fn label(&self, class: u32, _: &mut LabelDictionary) -> Option<TimedLabel> {
+        self.get(&class).cloned()
+    }
 }
 
 impl Site {
@@ -34,6 +51,26 @@ impl Site {
     pub fn for_owners(mut self, owners: BTreeSet<[u8; 32]>) -> Self {
         self.owners = owners;
         self
+    }
+
+    /// True if a row's entries come from functions of the plan. Writing them
+    /// needs the plan that [`Site::with_plan`] sets.
+    pub fn runs_functions(&self) -> bool {
+        matches!(self.texts, Texts::Functions(_))
+    }
+
+    /// Sets the checked plan that this site was made from.
+    pub fn with_plan(mut self, plan: Option<&Arc<InstalledPlan>>) -> Self {
+        self.plan = plan.filter(|_| self.runs_functions()).cloned();
+        self
+    }
+
+    /// The columns that are searched as they are stored.
+    pub fn columns(&self) -> &[FieldId] {
+        match &self.texts {
+            Texts::Columns(columns) => columns,
+            Texts::Functions(_) => &[],
+        }
     }
 
     /// A directory view can load just the winning rows if later operators
@@ -70,20 +107,29 @@ impl Site {
     }
 
     pub fn new(plan: &ExecutablePlan, query: &QueryDef, id: u32) -> Option<Self> {
-        let search = plan.stored_text_search(query)?;
+        let (relation, texts, fields, spec, target, ranked);
+        if let Some(search) = plan.stored_text_search(query) {
+            (relation, fields) = (search.relation, search.fields.len());
+            (spec, target, ranked) = (search.spec, search.target, search.ranked);
+            texts = Texts::Columns(search.fields);
+        } else {
+            let search = plan.computed_text_search(query)?;
+            (relation, fields) = (search.relation, plan.literal_length(search.key)?);
+            (spec, target, ranked) = (search.spec.clone(), search.target, true);
+            texts = Texts::Functions(Arc::new(Functions::new(plan, search)?));
+        }
         Some(Self {
-            relation: search.relation,
-            index: fts::Index {
-                id,
-                fields: search.fields.len(),
-            },
-            fields: search.fields,
-            spec: search.spec.clone(),
-            target: search.target.clone(),
-            ranked: search.ranked,
+            relation,
+            index: fts::Index { id, fields },
             scan_only: false,
+            texts,
+            plan: None,
+            spec,
+            target: target.clone(),
+            ranked,
             owners: BTreeSet::new(),
         })
+        .filter(|site| site.index.fields != 0)
     }
 }
 
@@ -251,6 +297,14 @@ impl Read<'_, '_> {
             any: *any,
             prefix: *prefix,
         };
+        let functions = match &site.texts {
+            Texts::Functions(functions) => Some(&**functions),
+            Texts::Columns(_) => None,
+        };
+        let compared = functions.map_or(&[][..], |f| &f.parts);
+        let parts = try_map(compared, |(function, argument)| {
+            Ok((*function, self.argument(argument, params)?))
+        })?;
         let scan = |read: &mut Self| {
             let terms =
                 commonfabric_core_oplib::search::query_terms(text, options.prefix, &mut read.fuel)
@@ -258,6 +312,7 @@ impl Read<'_, '_> {
             let mut hits = read.scan_search(
                 source,
                 site,
+                &parts,
                 &terms,
                 &options,
                 site.ranked && !counts(read.evaluator.plan, query),
@@ -289,30 +344,13 @@ impl Read<'_, '_> {
             let input = self.scan(site.relation, false, true)?;
             let mut documents = Vec::with_capacity(input.len());
             let mut order = Vec::with_capacity(input.len());
-            let world = self.evaluator.world;
-            let relation = &self.evaluator.plan.relations[&site.relation];
+            let mut ids = Vec::with_capacity(input.len());
             for item in &input {
-                let row = &world.rows[&RowKey {
-                    relation: site.relation,
-                    id: item.id,
-                }];
-                order.push(*numbers.get(item.id.as_bytes()).ok_or(Refusal::Missing)?);
-                let mut fields = Vec::with_capacity(site.fields.len());
-                for &field in &site.fields {
-                    let value = cfc::project_field(
-                        world,
-                        (site.relation, field),
-                        &relation.fields[&field].ty,
-                        row.fields.get(&field),
-                        self.labels,
-                    )?;
-                    self.value(&value)?;
-                    let Value::Text(t) = &*value.value else {
-                        return Err(Refusal::InvalidInput);
-                    };
-                    fields.push(t.clone());
+                if let Some(fields) = self.row_texts(site, item, &parts)? {
+                    order.push(*numbers.get(item.id.as_bytes()).ok_or(Refusal::Missing)?);
+                    ids.push(item.id);
+                    documents.push(fields);
                 }
-                documents.push(fields);
             }
             let mut hits = commonfabric_core_oplib::search::search_numbered(
                 &documents,
@@ -330,7 +368,7 @@ impl Read<'_, '_> {
                     position: hit.position as u64,
                     row: fts::RowKey {
                         relation: site.relation.0,
-                        id: input[hit.position].id.as_bytes().to_vec(),
+                        id: ids[hit.position].as_bytes().to_vec(),
                     },
                 },
                 spans: hit.spans,
@@ -355,58 +393,79 @@ impl Read<'_, '_> {
                 },
             }));
         }
+        let owners: Vec<&[u8]> = match &page {
+            Some(page) => vec![page.owner],
+            None if site.owners.is_empty() => vec![&[]],
+            None => site.owners.iter().map(|owner| &owner[..]).collect(),
+        };
+        // A row is tested by the comparisons in order. The keys end with
+        // the first comparison that no row can satisfy.
+        let mut selected = Vec::new();
+        let mut tested = Vec::new();
+        let mut failed = Vec::new();
+        for &owner in &owners {
+            let Some(functions) = functions else {
+                selected.push(owner.to_vec());
+                continue;
+            };
+            let mut values = Vec::new();
+            if functions.filter.is_some() && parts.is_empty() {
+                tested.push((Part::Tested(0).key(owner, &[]), None));
+            }
+            for (level, (_, value)) in parts.iter().enumerate() {
+                let key = Part::Tested(level as u8).key(owner, &values);
+                tested.push((key, Some(value)));
+                values.extend(part_value(&value.value)?);
+                if values.len() == level {
+                    break;
+                }
+            }
+            if values.len() == parts.len() {
+                selected.push(Part::Selected.key(owner, &values));
+            }
+            let levels = 0..=values.len();
+            failed.extend(levels.map(|n| Part::Failed(n as u8).key(owner, &values[..n])));
+        }
+        // The tested keys hold no postings. As sources they make a strict
+        // search refuse where the filter would read a withheld column.
+        let sources = selected
+            .iter()
+            .chain(tested.iter().map(|(key, _)| key))
+            .map(|equality| fts::Source {
+                index: site.index,
+                equality,
+            })
+            .collect::<Vec<_>>();
         let mut readable = BTreeMap::new();
         let mut known = BTreeSet::new();
-        let sources = if let Some(page) = &page {
-            vec![fts::Source {
-                index: site.index,
-                equality: page.owner,
-            }]
-        } else if site.owners.is_empty() {
-            vec![fts::Source {
-                index: site.index,
-                equality: &[],
-            }]
-        } else {
-            site.owners
-                .iter()
-                .map(|owner| fts::Source {
-                    index: site.index,
-                    equality: owner,
-                })
-                .collect()
-        };
         let mut classes = BTreeMap::new();
-        for part in &sources {
-            classes.extend(
-                source
-                    .snapshot
-                    .text_classes_for(site.index, part.equality)
-                    .map_err(|_| Refusal::Missing)?,
-            );
+        for (at, part) in sources.iter().enumerate() {
+            let held = if at < selected.len() {
+                source.snapshot.text_classes_for(site.index, part.equality)
+            } else {
+                source.snapshot.text_presence(site.index, part.equality)
+            };
+            classes.extend(held.map_err(|_| Refusal::Missing)?);
         }
         for (class, components) in classes {
+            known.extend(components.first());
             let mut label = self.labels.public();
-            for (i, c) in components.into_iter().enumerate() {
-                if i == 0 {
-                    known.insert(c);
-                }
-                let next = if c == 0 {
-                    self.labels.public()
-                } else {
-                    source.classes.get(&c).ok_or(Refusal::Refused)?.clone()
+            for (field, class) in site.components(&components) {
+                let stored = match class {
+                    0 => None,
+                    class => {
+                        let next = source.classes.label(class, self.labels);
+                        Some(next.ok_or(Refusal::Refused)?)
+                    }
                 };
-                label = self
-                    .labels
-                    .join_ids(&label, &next)
-                    .map_err(|_| Refusal::Refused)?;
-            }
-            for f in &site.fields {
-                let declared = &self.evaluator.world.field_labels[&(site.relation, *f)];
-                label = self
-                    .labels
-                    .join_ids(&label, declared)
-                    .map_err(|_| Refusal::Refused)?;
+                let declared = field.map(|field| {
+                    let labels = &self.evaluator.world.field_labels;
+                    labels[&(site.relation, field)].clone()
+                });
+                for next in stored.iter().chain(&declared) {
+                    let joined = self.labels.join_ids(&label, next);
+                    label = joined.map_err(|_| Refusal::Refused)?;
+                }
             }
             if self
                 .labels
@@ -437,6 +496,27 @@ impl Read<'_, '_> {
             Err(fts::SearchError::Operation(op)) => return Err(search::fault(op)),
             Err(_) => return Err(Refusal::Refused),
         };
+        for key in &failed {
+            let held = source.snapshot.text_presence(site.index, key);
+            if !held.map_err(|_| Refusal::Missing)?.is_empty() {
+                return match page {
+                    Some(_) => Ok(None),
+                    None => scan(self),
+                };
+            }
+        }
+        // Whether a row is in the filtered collection depends on every
+        // value that the filter compared, also for the rows left out.
+        for (key, parameter) in &tested {
+            let held = source.snapshot.text_presence(site.index, key);
+            let held = held.map_err(|_| Refusal::Missing)?;
+            for (class, _) in &held {
+                self.observe(readable.get(class).ok_or(Refusal::Refused)?)?;
+            }
+            if let Some(parameter) = parameter.filter(|_| !held.is_empty()) {
+                self.observe(&parameter.label)?;
+            }
+        }
         if counts(self.evaluator.plan, query) {
             return Ok(Some(Prepared {
                 query: id,
@@ -477,7 +557,7 @@ impl Read<'_, '_> {
                     .snapshot
                     .get(relation, id)?
                     .ok_or(binding::Error::Format("Missing search row"))?;
-                let texts = site.texts(&row)?;
+                let texts = site.texts(self.evaluator.plan, &row)?;
                 if let Some(page) = &page {
                     if row.owner != *page.owner || row.partition != 0 {
                         return Err(binding::Error::Format("Search owner mismatch"));
@@ -550,6 +630,11 @@ impl Read<'_, '_> {
                     ),
                 )?
             };
+            if let Texts::Functions(functions) = &site.texts
+                && let Some(project) = functions.project.filter(|_| !count)
+            {
+                output.record = self.unary(project, &output.record)?;
+            }
             if site.ranked {
                 let label = self.observation.clone();
                 let number = |n| Datum::new(Value::Number(Number::new(n)), label.clone());
@@ -593,20 +678,5 @@ impl Read<'_, '_> {
             rows.push(output);
         }
         Ok(rows)
-    }
-}
-
-impl Site {
-    pub fn texts(&self, row: &binding::Row) -> binding::Result<Vec<Text>> {
-        self.fields
-            .iter()
-            .map(|f| {
-                let Some(Stored::Text(bytes)) = row.fields.get(&f.0) else {
-                    return Err(binding::Error::Format("Missing text search column"));
-                };
-                Text::from_index_key(bytes)
-                    .map_err(|_| binding::Error::Format("Invalid text search column"))
-            })
-            .collect()
     }
 }

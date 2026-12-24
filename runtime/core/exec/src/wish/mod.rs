@@ -202,22 +202,9 @@ impl Evaluator<'_> {
     }
 
     /// Whether the pattern can go on where nothing answers the wish `id`.
-    pub(crate) fn optional_wish(&self, id: InputId) -> bool {
+    pub fn optional_wish(&self, id: InputId) -> bool {
         let ty = self.plan.inputs[&id].ty;
         matches!(self.plan.types[ty.0 as usize], TypeDef::Optional { .. })
-    }
-
-    /// The value of a wish, or the reason that a reader sees for it. Only a
-    /// mismatch between the two plans is an error (VIEW-79). It depends on no
-    /// stored value, so every other cause reads as refused (VIEW-83).
-    pub fn wish_or_reason(&self, id: InputId, labels: &mut LabelDictionary) -> Datum {
-        self.wish(id, labels).unwrap_or_else(|_| {
-            let reason = match self.matched(id) {
-                Err(Unavailable::Shape) => UnavailableReason::Error,
-                _ => UnavailableReason::Refused,
-            };
-            Datum::new(Value::Reason(reason), labels.public())
-        })
     }
 
     /// The refusal of an event whose handler reads the input `id`, if that is a
@@ -354,6 +341,24 @@ impl Evaluator<'_> {
         }
         types::check(self.plan, def.ty, &value).map_err(|_| Unavailable::Shape)?;
         Ok(value)
+    }
+
+    /// The value of a wish as an expression reads it. A wish without a value
+    /// reads as a reason, which only a guard can read (LANG-92). An `optional`
+    /// one whose offer is below its floor reads as absent.
+    pub fn looked_up(&self, id: InputId, optional: bool, labels: &mut LabelDictionary) -> Datum {
+        let value = match self.wish(id, labels) {
+            Ok(value) => return value,
+            Err(Unavailable::Integrity) if optional => Value::Undefined,
+            // Only a mismatch between the two plans is an error (VIEW-79). It
+            // depends on no stored value, so every other cause reads as
+            // refused (VIEW-83).
+            Err(_) => Value::Reason(match self.matched(id) {
+                Err(Unavailable::Shape) => UnavailableReason::Error,
+                _ => UnavailableReason::Refused,
+            }),
+        };
+        Datum::new(value, labels.public())
     }
 
     fn wish_integrity<'a>(

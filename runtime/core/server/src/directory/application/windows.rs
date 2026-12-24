@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::{
-    exec_core::mounts,
+    exec_core::{Handles, composition::Frame, mounts, wished_handles},
     http::{PlanAssets, root_view},
 };
 use commonfabric_core_exec::{
@@ -13,16 +13,21 @@ use commonfabric_core_exec::{
     eval::Evaluator,
 };
 use commonfabric_core_kernel::Clearance;
+use std::collections::BTreeSet;
 
 #[derive(Default)]
 pub(super) struct Windows {
     branch: Option<u64>,
     pub origins: BTreeMap<SubPlanUseId, pattern::Origin>,
+    /// The position in the space at which the page is read.
+    pub position: u64,
     assets: BTreeMap<PlanHash, std::sync::Arc<PlanAssets>>,
     pub mounts: Vec<views::Mount>,
     pub reads_membership: bool,
     pub plans: BTreeMap<PlanHash, Vec<u8>>,
     pub dependencies: std::collections::BTreeSet<[u8; 32]>,
+    /// What the root of the space declares, by the name of the export.
+    offers: BTreeMap<Text, Offer>,
     pub expiry: ProviderExpiry,
     time: u64,
     pub providers: BTreeMap<[u8; 32], PlanHash>,
@@ -82,6 +87,7 @@ impl Windows {
             depth,
             audience,
             with_members,
+            &mut Default::default(),
         )
     }
 }
@@ -89,6 +95,56 @@ struct DirectoryWindows<'a> {
     live: &'a Live,
     peer: &'a Peer,
     windows: &'a mut Windows,
+}
+
+impl DirectoryWindows<'_> {
+    /// Lets each optional wish of a part read as absent if the root of the space
+    /// does not declare it and the viewer may read the space. This route holds no
+    /// values of that root, so a wish stays unavailable if the root declares it.
+    fn look_up_in_space(
+        &mut self,
+        part: &VerifiedPlan,
+        open: &BTreeSet<InputId>,
+        world: &mut World,
+    ) -> Option<()> {
+        let (live, peer) = (self.live, self.peer);
+        let readable = peer.read_access(live).is_some_and(|role| role.can_read());
+        if self.windows.branch.is_some()
+            || !peer.verified.unrestricted()
+            || peer.session.acts_for
+            || !readable
+        {
+            return Some(());
+        }
+        let core = &live.core;
+        for &id in open {
+            let input = &part.inputs[&id];
+            let wish = input.wish.as_ref()?;
+            if wish.source != WishSource::Space
+                || !matches!(part.types[input.ty.0 as usize], TypeDef::Optional { .. })
+            {
+                continue;
+            }
+            let offer = match self.windows.offers.get(&wish.name) {
+                Some(&offer) => offer,
+                None => {
+                    let mut reader = live.reader.borrow_mut();
+                    let offer = Offer::read(&mut reader, live, None, &wish.name)?;
+                    self.windows.offers.insert(wish.name.clone(), offer);
+                    offer
+                }
+            };
+            match offer {
+                Offer::NoRoot => world.wishes.no_root(core.space_id()),
+                Offer::Missing(root) => {
+                    self.windows.dependencies.insert(*root.as_bytes());
+                    world.wishes.no_export(part.hash(), id);
+                }
+                Offer::Other => {}
+            }
+        }
+        Some(())
+    }
 }
 
 impl mounts::Source for DirectoryWindows<'_> {
@@ -115,6 +171,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         installed.ui = Some(Ui::load(
             live.core.store(),
             &installed.plan,
+            hash,
             *id.as_bytes(),
         )?);
         let mut execution = live.execution();
@@ -150,6 +207,75 @@ impl mounts::Source for DirectoryWindows<'_> {
             .live
             .instance_plan(self.peer, origin, self.windows.branch)?;
         Some((origin, Program::load(self.live, &source)?))
+    }
+
+    fn look_up(
+        &mut self,
+        part: &VerifiedPlan,
+        open: &BTreeSet<InputId>,
+        page: &Evaluator,
+        world: &mut World,
+        labels: &mut LabelDictionary,
+    ) -> Option<()> {
+        let (live, peer) = (self.live, self.peer);
+        let actor = peer.session.principal;
+        let session = BrowserSession {
+            principal: did(&actor.0),
+            id: peer.id.to_vec(),
+        };
+        mounts::set_floors(part, open, &session.principal, page.session, world).ok()?;
+        world.wishes.reset(live.core.space_id());
+        let homes = &live.application.homes;
+        let home = homes.attach(actor, Some(&peer.verified), part, &[], world);
+        let mut wishes = open.iter().filter_map(|id| part.inputs[id].wish.as_ref());
+        if wishes.any(|wish| wish.source == WishSource::Home) {
+            let people = std::iter::once(actor).chain(home.person);
+            self.windows.dependencies.extend(people.map(|id| id.0));
+        }
+        let expiry = home.expiry(part, |id| open.contains(id), self.windows.time);
+        self.windows.expiry.include(expiry);
+        self.look_up_in_space(part, open, world)?;
+        let supplied = home
+            .bind_selected(part, world, page.session, page.identity, labels, Some(open))
+            .ok()?;
+        let mut handles = Handles::new();
+        {
+            let bindings = BTreeMap::new();
+            let authority = BTreeMap::new();
+            let eval = Evaluator::new(
+                part,
+                world,
+                page.session,
+                page.identity,
+                &bindings,
+                &authority,
+            );
+            let selected = |id: &InputId| open.contains(id);
+            wished_handles(&eval, &supplied, labels, selected, &mut handles).ok()?;
+        }
+        // A branch has no projections of other instances.
+        if handles.is_empty() || self.windows.branch.is_some() {
+            return Some(());
+        }
+        let mut frame = Frame::directory(
+            part.hash(),
+            world.issue_instance?,
+            session,
+            page.session.clone(),
+            std::mem::take(world),
+            self.windows.position,
+        );
+        let projected = live.project_wished(
+            peer,
+            &mut frame,
+            part,
+            handles,
+            labels,
+            &mut self.windows.dependencies,
+        );
+        *world = frame.world;
+        self.windows.expiry.include(projected?);
+        Some(())
     }
 
     fn observe(&mut self, id: [u8; 32]) {
@@ -314,7 +440,7 @@ impl Live {
             return Some(None);
         }
         let actor = peer.session.principal;
-        let ui = Ui::load(self.core.store(), plan, instance)?;
+        let ui = Ui::load(self.core.store(), plan, installed.hash, instance)?;
         let mut policy = BrowserPolicy {
             instance,
             ..Default::default()
@@ -435,7 +561,7 @@ impl Live {
         if *writer != handler {
             return None;
         }
-        installed.ui = Some(Ui::load(self.core.store(), plan, instance)?);
+        installed.ui = Some(Ui::load(self.core.store(), plan, installed.hash, instance)?);
         let mut fresh;
         let (projection, dictionary) = match source {
             Review::Fresh(dictionary) => {

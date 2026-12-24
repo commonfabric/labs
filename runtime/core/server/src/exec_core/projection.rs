@@ -522,7 +522,7 @@ impl Read<'_> {
                 row.fields.insert(field.field, value);
             }
             let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
-            let offered = homes.bind_selected(
+            let supplied = homes.bind_selected(
                 verified,
                 world,
                 &session,
@@ -550,8 +550,13 @@ impl Read<'_> {
                 .clone()
                 .map(|host| host as std::rc::Rc<dyn commonfabric_core_exec::requests::Host>);
             let before_handles = demand.targets_read.len();
+            // A page with a text editor stays here even if one of its parts
+            // reads an instance. Any other page here needs only the instances
+            // that its own views look up.
+            let has_editor = !plan.interface.text_editors.is_empty();
             let externals = provider::resolve_external_handles(
                 verified,
+                &supplied,
                 world,
                 &session,
                 self.identity,
@@ -562,6 +567,7 @@ impl Read<'_> {
                     .get(&self.actor.id)
                     .map(Arc::as_ref),
                 &|id| Ok(self.store.read(|s| s.external_instance(id))?),
+                &|wish| has_editor || demand.wishes.contains(&wish),
                 Some((&mut demand.targets_read, &mut demand.expiry)),
             )?;
             if !externals.is_empty() || demand.targets_read.len() > before_handles {
@@ -908,7 +914,7 @@ impl Read<'_> {
             if matches!(walk, Err(Refusal::Refused))
                 && counters.refused_wish.is_some_and(|id| {
                     demand.projected_only && demand.wishes.contains(&id)
-                        || offered.get(&id).is_some_and(|value| {
+                        || supplied.get(&id).is_some_and(|value| {
                             matches!(*value.value, commonfabric_core_exec::Value::Reason(_))
                         })
                 })
@@ -1002,6 +1008,7 @@ impl Read<'_> {
                     0,
                     audience,
                     &with_members,
+                    &mut Default::default(),
                 )
                 .ok_or("Child projection unavailable")?;
                 Some(children.mounts)

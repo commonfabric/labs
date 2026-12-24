@@ -24,8 +24,14 @@ fn text(s: &str) -> Value {
     Value::text(&s.into())
 }
 
-async fn pattern(owner: &mut Socket, target: Space, source: &str, n: u8) -> PlanLock {
-    let (saved, _) = if source == CARD {
+pub(super) async fn pattern(owner: &mut Socket, target: Space, source: &str, n: u8) -> PlanLock {
+    save_as(owner, target, source, n, source == CARD).await
+}
+
+/// Saves a pattern, with the lineage that `space_for_root` names if it is for
+/// the root.
+async fn save_as(owner: &mut Socket, target: Space, source: &str, n: u8, root: bool) -> PlanLock {
+    let (saved, _) = if root {
         let bundle = SourceBundle {
             entry: "main.tsx".into(),
             modules: [("main.tsx".into(), source.into())].into(),
@@ -58,7 +64,7 @@ async fn pattern(owner: &mut Socket, target: Space, source: &str, n: u8) -> Plan
     PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap()
 }
 
-async fn instance(
+pub(super) async fn instance(
     owner: &mut Socket,
     target: Space,
     lock: &PlanLock,
@@ -117,7 +123,7 @@ async fn designate(owner: &mut Socket, root: Space) {
 
 /// Subscribes to a view. Another turn can hold a space that the view reads, and
 /// the server then says when to ask again.
-async fn open_view(tab: &mut Socket, request: Vec<u8>) -> ServerMessage {
+pub(super) async fn open_view(tab: &mut Socket, request: Vec<u8>) -> ServerMessage {
     loop {
         let reply = ServerMessage::decode(&exchange(tab, request.clone()).await).unwrap();
         let ServerMessage::Refusal(RefusalMessage {
@@ -254,6 +260,16 @@ async fn space_for_root(owner: &mut Socket) -> Space {
     (id(10), create(owner, &space).await)
 }
 
+/// Adds a label class to the store of a space that no server has open.
+pub(super) fn intern(dir: &Path, space: [u8; 32], label: Label) -> u32 {
+    let database = sharded_path(&dir.join("directory/data"), space).join("space.sqlite");
+    let mut store = Store::open(database).unwrap();
+    LabelStore::open(&store)
+        .unwrap()
+        .write(&mut store, |tx| tx.intern_class(label))
+        .unwrap()
+}
+
 async fn private_space(dir: &Path) -> (Server, Socket, Space, u32) {
     let server = Server::start(dir, 99).await;
     let mut owner = server.connect(1).await;
@@ -266,14 +282,7 @@ async fn private_space(dir: &Path) -> (Server, Socket, Space, u32) {
     )
     .await;
     server.stop().await;
-    let class = {
-        let database = sharded_path(&dir.join("directory/data"), target.0).join("space.sqlite");
-        let mut store = Store::open(database).unwrap();
-        LabelStore::open(&store)
-            .unwrap()
-            .write(&mut store, |tx| tx.intern_class(alice()))
-            .unwrap()
-    };
+    let class = intern(dir, target.0, alice());
     let server = Server::start(dir, 99).await;
     let owner = server.connect(1).await;
     (server, owner, target, class)
@@ -902,6 +911,187 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
     server.stop().await;
 }
 
+/// What the page shows for an optional wish for the root's `title`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wished {
+    Absent,
+    Shared,
+    /// The page shows neither the title nor that there is none, because a
+    /// branch does not read the root.
+    Unavailable,
+}
+
+/// Opens the page of `SPACE_WISH` on the main line or on a branch.
+async fn wished(server: &Server, app: Space, page: &PlanLock, branch: Option<u64>) -> Wished {
+    let view = page.views.active["entry#Page.[UI]"];
+    let request = ClientMessage::decode(&subscription(app.0, app.1, view)).unwrap();
+    let request = request.encode_scoped(branch).unwrap();
+    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    match open_view(&mut tab, request).await {
+        ServerMessage::First(first) if contains_value(&first.rows, text("shared")) => {
+            Wished::Shared
+        }
+        ServerMessage::First(first) if contains_value(&first.rows, text("missing")) => {
+            Wished::Absent
+        }
+        ServerMessage::First(_) => Wished::Unavailable,
+        reply => panic!("{reply:?}"),
+    }
+}
+
+/// A space with a root, an instance that wishes for the root's `title`, and a
+/// branch that was made after both.
+struct Wishing {
+    space: Space,
+    root: [u8; 32],
+    root_lock: PlanLock,
+    app: Space,
+    page: PlanLock,
+    branch: u64,
+}
+
+async fn wishing(server: &Server, source: &str) -> (Socket, Wishing) {
+    let bind = |lock: &PlanLock| {
+        let title = lock.exports.active["input:entry#Page.title"];
+        [(title, text("shared"))].into()
+    };
+    let (frame, root_lock, space) =
+        instantiate_bound_root(server, "main.tsx", &[("main.tsx", source)], bind).await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let root = root.as_slice().try_into().unwrap();
+    let mut owner = server.connect(1).await;
+    let page = pattern(&mut owner, space, SPACE_WISH, 12).await;
+    let app = instance(&mut owner, space, &page, 13, &[]).await;
+    let branch = fork_now(&mut owner, space, 14).await;
+    // The branch has the instance, so its page opens.
+    let instances = ids(&rows(&mut owner, space, 9, Some(branch)).await);
+    assert!(instances.contains(&app.1));
+    let wishing = Wishing {
+        space,
+        root,
+        root_lock,
+        app,
+        page,
+        branch,
+    };
+    (owner, wishing)
+}
+
+impl Wishing {
+    async fn on_main(&self, server: &Server) -> Wished {
+        wished(server, self.app, &self.page, None).await
+    }
+
+    async fn on_branch(&self, server: &Server) -> Wished {
+        wished(server, self.app, &self.page, Some(self.branch)).await
+    }
+}
+
+/// Makes a branch at the last batch, which the history of the space lists. A
+/// reported position can be lower, because not every batch advances it.
+async fn fork_now(owner: &mut Socket, space: Space, n: u8) -> u64 {
+    let history = ids(&rows(owner, space, 10, None).await);
+    let listed = |batch: &u64| history.contains(&content_hash(&batch.to_le_bytes()));
+    let batch = (1..).take_while(listed).last().unwrap();
+    fork(owner, space, batch, n).await
+}
+
+#[tokio::test]
+async fn an_optional_wish_in_a_space_without_a_root_is_absent_on_a_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let page = pattern(&mut owner, target, SPACE_WISH, 3).await;
+    let app = instance(&mut owner, target, &page, 4, &[]).await;
+    let branch = fork_now(&mut owner, target, 5).await;
+    for scope in [None, Some(branch)] {
+        assert_eq!(wished(&server, app, &page, scope).await, Wished::Absent);
+    }
+    server.stop().await;
+}
+
+/// A branch decides by its own version of the root's pattern.
+#[tokio::test]
+async fn an_optional_wish_that_the_root_lacks_is_absent_on_a_branch() {
+    use Wished::*;
+    for upgrade_branch in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        // The root has no export under the wished name.
+        let plain = CARD.replace("    title:s.title, ", "    ");
+        let (mut owner, w) = wishing(&server, &plain).await;
+        assert_eq!(w.on_main(&server).await, Absent);
+        assert_eq!(w.on_branch(&server).await, Absent);
+
+        // The new version exports the title, either on the branch or outside it.
+        let update = SourceMessage::SavePattern {
+            request_id: 4,
+            space: w.space.0.to_vec(),
+            expected_plan_hash: None,
+            lock_mode: LockMode::Update,
+            bundle: SourceBundle {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), CARD.into())].into(),
+                lock: Some(w.root_lock.to_json().unwrap().into_bytes()),
+            },
+        };
+        let mut edit = options(15, Condition::ExpectedRevision(1));
+        edit.branch = upgrade_branch.then_some(w.branch);
+        let (_, saved) = save_message(&mut owner, update, edit).await;
+        assert_eq!(saved.revision, Some(2));
+        let (main, forked) = if upgrade_branch {
+            (Absent, Unavailable)
+        } else {
+            (Shared, Absent)
+        };
+        assert_eq!(w.on_main(&server).await, main);
+        assert_eq!(w.on_branch(&server).await, forked);
+        server.stop().await;
+    }
+}
+
+/// A removal on one side leaves the root on the other, which still exports.
+#[tokio::test]
+async fn a_removed_root_leaves_an_optional_wish_absent_only_where_it_is_gone() {
+    use Wished::*;
+    for remove_on_branch in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (mut owner, mut w) = wishing(&server, CARD).await;
+        assert_eq!(w.on_main(&server).await, Shared);
+        assert_eq!(w.on_branch(&server).await, Unavailable);
+
+        let remove = event(w.space, 15, SpaceVerbId::Remove, one(w.root), None);
+        let scope = remove_on_branch.then_some(w.branch);
+        let remove = ClientMessage::Event(remove).encode_scoped(scope).unwrap();
+        let reply = exchange(&mut owner, remove).await;
+        let removed = FrameMessage::decode_batch(&reply).unwrap().0;
+        assert_eq!(result(&removed), &Value::Unit);
+        let (main, forked) = if remove_on_branch {
+            (Shared, Absent)
+        } else {
+            (Absent, Unavailable)
+        };
+        assert_eq!(w.on_main(&server).await, main);
+        assert_eq!(w.on_branch(&server).await, forked);
+        // A new branch has what the main line has, also after a restart.
+        w.branch = fork_now(&mut owner, w.space, 16).await;
+        let latest = if remove_on_branch {
+            Unavailable
+        } else {
+            Absent
+        };
+        assert_eq!(w.on_branch(&server).await, latest);
+        server.stop().await;
+        let server = Server::start(dir.path(), 99).await;
+        assert_eq!(w.on_main(&server).await, main);
+        assert_eq!(w.on_branch(&server).await, latest);
+        server.stop().await;
+    }
+}
+
 async fn direct(owner: &mut Socket, target: Space, provider: Space) -> (Space, PlanLock) {
     let page = pattern(owner, target, DIRECT, 30).await;
     let app = instance(
@@ -959,32 +1149,39 @@ async fn newly_granted_reader_sees_the_space_wish() {
 
 #[tokio::test]
 async fn direct_provider_tracks_home_on_the_same_socket() {
-    track_home(false).await;
+    track_home(false, false).await;
 }
 
 #[tokio::test]
 async fn required_home_wish_recovers_on_the_same_socket() {
-    track_home(true).await;
+    track_home(true, false).await;
 }
 
-async fn track_home(required: bool) {
+#[tokio::test]
+async fn direct_provider_tracks_a_set_up_home_on_the_same_socket() {
+    track_home(false, true).await;
+}
+
+#[tokio::test]
+async fn required_home_wish_recovers_in_a_set_up_home_on_the_same_socket() {
+    track_home(true, true).await;
+}
+
+/// Saves a revision of a home that hides its title from the reader, and then
+/// one that shows it again. `set_up` makes the home as `cf home setup` does.
+async fn track_home(required: bool, set_up: bool) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let (home, lock, home_space) = install_instance(
-        &server,
-        1,
-        "main.tsx",
-        &[("main.tsx", CARD)],
-        |lock| {
-            [(
-                lock.exports.active["input:entry#Page.title"],
-                text("initial"),
-            )]
-            .into()
-        },
-        true,
-    )
-    .await;
+    let modules = [("main.tsx", CARD)];
+    let title = |lock: &PlanLock| {
+        let input = lock.exports.active["input:entry#Page.title"];
+        [(input, text("initial"))].into()
+    };
+    let (home, lock, home_space) = if set_up {
+        set_up_home(&server, &modules, title).await
+    } else {
+        install_instance(&server, 1, "main.tsx", &modules, title, true).await
+    };
     let Value::Bytes(instance_id) = result(&home) else {
         panic!("{home:?}")
     };
@@ -1205,7 +1402,7 @@ async fn bind_title(
     .await;
 }
 
-async fn bind_input(
+pub(super) async fn bind_input(
     owner: &mut Socket,
     target: Space,
     id: [u8; 32],
@@ -3200,16 +3397,20 @@ struct Signer {
 
 impl Signer {
     async fn new(owner: &mut Socket, target: Space, board: Space) -> Self {
+        Self::with(SIGNER, owner, target, board).await
+    }
+
+    async fn with(source: &str, owner: &mut Socket, target: Space, board: Space) -> Self {
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
         use commonfabric_core_ir::plan::{TypeDef, decode_hashed_executable};
-        let lock = pattern(owner, target, SIGNER, 21).await;
+        let lock = pattern(owner, target, source, 21).await;
         let given = [("board", Value::Ref(board.1))];
         let app = instance(owner, target, &lock, 22, &given).await;
         let compiled = compile_in_process(&CompileRequest {
             entry: "main.tsx".into(),
-            modules: [("main.tsx".into(), SIGNER.into())].into(),
+            modules: [("main.tsx".into(), source.into())].into(),
             lock: None,
             edits: Default::default(),
             lock_mode: LockMode::Init,
@@ -3305,7 +3506,7 @@ async fn a_button_calls_an_instance_that_its_page_does_not_show() {
     let new = instance(&mut owner, space, &board, 3, &[]).await;
     let signer = Signer::new(&mut owner, space, old).await;
 
-    // Only a person who may write in the space can press the button.
+    // The board needs a person who may write in the space.
     let mut reader = signer.page(&server, 3).await;
     let refused = signer.press(&mut reader, old, 31).await;
     assert!(
@@ -3340,6 +3541,246 @@ async fn a_button_calls_an_instance_that_its_page_does_not_show() {
     bind_input(&mut owner, space, app, input, 38, Value::Ref(old.1)).await;
     let signed = signer.press(&mut writer, old, 39).await;
     assert!(matches!(signed, Outcome::Committed { .. }), "{signed:?}");
+    server.stop().await;
+}
+
+// SHARE-22. The called instance decides whom its verb admits, also in the space
+// of the page.
+#[tokio::test]
+async fn a_readers_button_calls_an_instance_that_admits_readers() {
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    commit(
+        &mut owner,
+        space,
+        230,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    let source = SIGNED
+        .replace("import {", "import {type AdmitsSender,")
+        .replace(
+            "handler<{from:string},",
+            "handler<AdmitsSender<{from:string}>,",
+        );
+    let lock = pattern(&mut owner, space, &source, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let signer = Signer::new(&mut owner, space, board).await;
+    let mut reader = signer.page(&server, 3).await;
+    let signed = signer.press(&mut reader, board, 31).await;
+    assert!(matches!(signed, Outcome::Committed { .. }), "{signed:?}");
+    let last = lock.views.active["entry#Page.last"];
+    let signed = rows(&mut owner, board, last, None).await;
+    assert_value(&signed, text("view"));
+    server.stop().await;
+}
+
+/// A call of `sign` without the page.
+async fn sign(owner: &mut Socket, board: Space, n: u8) -> Outcome {
+    use commonfabric_core_protocol::{
+        argument::{Argument, encode_arguments},
+        describe::Type,
+    };
+    let description = describe_app(owner, board).await;
+    let mut exports = description.exports.iter();
+    let verb = exports.find(|export| export.name == "sign").unwrap();
+    let Some(Type::Record(fields)) = &verb.event else {
+        panic!("{verb:?}")
+    };
+    let from = Argument::Text("view".into());
+    let arguments = encode_arguments(&[(fields[0].id, from)].into()).unwrap();
+    let mut call = event(board, n, SpaceVerbId::Leave, arguments, None);
+    call.plan = Some(description.plan_hash.0);
+    call.handler = verb.id;
+    invoke(owner, call).await.outcomes[0].kind.clone()
+}
+
+// CLIENT-70. A deployment can list a verb that needs a reviewed press. A call
+// from a page in the same space gets the answer of a direct call.
+#[tokio::test]
+async fn a_button_does_not_skip_the_review_that_a_verb_needs() {
+    let (dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, SIGNED, 1).await;
+    let listed = instance(&mut owner, space, &lock, 2, &[]).await;
+    let last = lock.views.active["entry#Page.last"];
+    let other = SIGNED.replace("none", "nobody");
+    let other = pattern(&mut owner, space, &other, 3).await;
+    let unlisted = instance(&mut owner, space, &other, 4, &[]).await;
+    let signer = Signer::new(&mut owner, space, listed).await;
+    let action = serde_json::json!({
+        "plan": hex::encode(describe_app(&mut owner, listed).await.plan_hash.0),
+        "verb": lock.exports.active["verb:entry#Page.sign"],
+        "template": hex::encode([9; 32]),
+        "action": "confirm",
+        "purpose": "sign",
+        "inputs": {}
+    });
+    server.stop().await;
+    let settings = dir.path().join("creation.json");
+    let mut policy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    policy["reviewed_actions"] = serde_json::json!([action]);
+    std::fs::write(&settings, policy.to_string()).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+
+    let direct = sign(&mut owner, listed, 30).await;
+    let mut page = signer.page(&server, 1).await;
+    let pressed = signer.press(&mut page, listed, 31).await;
+    for refused in [direct, pressed] {
+        assert!(
+            matches!(&refused, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence),
+            "{refused:?}"
+        );
+    }
+    let unsigned = rows(&mut owner, listed, last, None).await;
+    assert_value(&unsigned, text("none"));
+
+    // The deployment does not list the other board.
+    let (app, input) = (signer.app.1, signer.input);
+    bind_input(&mut owner, space, app, input, 32, Value::Ref(unlisted.1)).await;
+    let signed = signer.press(&mut page, unlisted, 33).await;
+    assert!(matches!(signed, Outcome::Committed { .. }), "{signed:?}");
+    server.stop().await;
+}
+
+// CLIENT-70 and T-LABEL-38. The handler of a rule can also be a verb that needs
+// a reviewed press, or the writer of a field that does. No press causes the run
+// when a member joins, so it is refused. The person joins, and the space keeps
+// the refused event.
+#[tokio::test]
+async fn a_rule_on_joining_does_not_skip_the_review_that_a_verb_needs() {
+    use commonfabric_core_store::log::{EventOutcome, RefusalReason};
+    let source = r#"
+import {handler,members,onInsert,pattern,type Default,type PatternState,type Principal}
+    from "@commonfabric/pattern-language";
+type State={history:Default<{count:number}[],[]>};
+type Entry={role:"sender"|"reader"|"writer"|"owner";subject?:Principal};
+const record=handler<Entry,State>((_,s)=>{s.history.push({count:members().length});});
+export const Page=pattern((s:PatternState<State>)=>{
+    const joined=record(s);
+    onInsert(members(),joined);
+    return {record:joined,counts:s.history.map(row=>row.count)};
+});
+"#;
+    let (dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, source, 1).await;
+    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    let writer = r#"
+import {handler,members,onInsert,pattern,type Default,type PatternState,type Principal,
+    type TrustedActionUiContract,type TrustedActionWrite} from "@commonfabric/pattern-language";
+type State={last:TrustedActionWrite<Default<string,"none">,typeof record,"Record","Joined">};
+type Entry={role:"sender"|"reader"|"writer"|"owner";subject?:Principal};
+const record=handler<Entry,State>((_,s)=>{s.last="joined";});
+export const Page=pattern((s:PatternState<State>)=>{
+    const joined=record(s);
+    onInsert(members(),joined);
+    return {record:joined,last:s.last};
+});
+"#;
+    // An event with this contract needs the press for any write.
+    let field = r#"TrustedActionWrite<Default<string,"none">,typeof record,"Record","Joined">"#;
+    let event = r#"handler<TrustedActionUiContract<Entry,"Record","Joined">,"#;
+    let contract = writer
+        .replace(field, r#"Default<string,"none">"#)
+        .replace("handler<Entry,", event);
+    let writer = pattern(&mut owner, space, writer, 3).await;
+    let writer = instance(&mut owner, space, &writer, 4, &[]).await;
+    let contract = pattern(&mut owner, space, &contract, 5).await;
+    let contract = instance(&mut owner, space, &contract, 6, &[]).await;
+    let counts = lock.views.active["entry#Page.counts"];
+    let join = |n| SpaceVerb::Grant(person(n), Role::Reader);
+    commit(&mut owner, space, 230, join(3)).await;
+    let unlisted = rows(&mut owner, app, counts, None).await;
+    assert_eq!(ids(&unlisted).len(), 1);
+
+    let action = serde_json::json!({
+        "plan": hex::encode(describe_app(&mut owner, app).await.plan_hash.0),
+        "verb": lock.exports.active["verb:entry#Page.record"],
+        "template": hex::encode([9; 32]),
+        "action": "confirm",
+        "purpose": "record",
+        "inputs": {}
+    });
+    server.stop().await;
+    let settings = dir.path().join("creation.json");
+    let mut policy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    policy["reviewed_actions"] = serde_json::json!([action]);
+    std::fs::write(&settings, policy.to_string()).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    commit(&mut owner, space, 231, join(4)).await;
+    let mut member = server.connect(4).await;
+    let listed = rows(&mut member, app, counts, None).await;
+    assert_eq!(ids(&listed), ids(&unlisted));
+    server.stop().await;
+
+    let data = sharded_path(&dir.path().join("spaces/data"), space.0);
+    let database = rusqlite::Connection::open(data.join("space.sqlite")).unwrap();
+    let last = "SELECT outcome FROM events WHERE substr(target,1,32)=?1
+        ORDER BY ingress DESC LIMIT 1";
+    for (instance, reason) in [
+        (app, ReasonClass::Evidence),
+        (writer, ReasonClass::Policy),
+        (contract, ReasonClass::Evidence),
+    ] {
+        let outcome: Vec<u8> = database
+            .query_row(last, [&instance.1[..]], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            EventOutcome::decode(&outcome).unwrap(),
+            EventOutcome::Refused(RefusalReason::class(reason))
+        );
+    }
+}
+
+/// A board whose verb is the only writer of `last`, and needs a reviewed press
+/// for that. The verb of a quiet board writes nothing.
+pub(super) const CONFIRMED: &str = r#"
+import {handler,pattern,type Default,type PatternState,type TrustedActionWrite,UI}
+    from "@commonfabric/pattern-language";
+type State={
+    last:TrustedActionWrite<Default<string,"none">,typeof sign,"Sign","Board">;
+    quiet:Default<boolean,false>;
+};
+const sign=handler<void,State>((_,s)=>{if (!s.quiet) s.last="view";});
+export const Page=pattern((s:PatternState<State>)=>({
+    last:s.last, sign:sign(s),
+    [UI]:<section data-ui-pattern="Board" data-ui-event-integrity="Board">
+        <p>{s.last}</p>
+        <button data-ui-action="Sign" discloses={[s.last]} onClick={sign(s)}>Sign</button>
+    </section>
+}));
+"#;
+
+// T-LABEL-38. A field that only a reviewed press may write keeps its value when
+// a page in the same space calls the verb that writes it. A call that does not
+// write that field commits.
+#[tokio::test]
+async fn a_button_does_not_write_a_field_that_needs_a_reviewed_press() {
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, CONFIRMED, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let quiet = [("quiet", Value::Bool(true))];
+    let quiet = instance(&mut owner, space, &lock, 3, &quiet).await;
+    let source = SIGNER
+        .replace("Verb<{from:string}>", "Verb<void>")
+        .replace(r#"sign({from:"view"})"#, "sign()");
+    let signer = Signer::with(&source, &mut owner, space, board).await;
+    let mut page = signer.page(&server, 1).await;
+    let pressed = signer.press(&mut page, board, 31).await;
+    assert!(
+        matches!(&pressed, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+        "{pressed:?}"
+    );
+    let last = lock.views.active["entry#Page.last"];
+    let unsigned = rows(&mut owner, board, last, None).await;
+    assert_value(&unsigned, text("none"));
+
+    let (app, input) = (signer.app.1, signer.input);
+    bind_input(&mut owner, space, app, input, 32, Value::Ref(quiet.1)).await;
+    let pressed = signer.press(&mut page, quiet, 33).await;
+    assert!(matches!(pressed, Outcome::Committed { .. }), "{pressed:?}");
     server.stop().await;
 }
 
@@ -3454,13 +3895,16 @@ export const Page=pattern((s:PatternState<State>)=>({[UI]:<button onClick={ring(
 #[tokio::test]
 async fn a_mounted_child_can_replace_an_unavailable_member() {
     let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
-    let source = parent(
-        "card",
-        "{title:string,own:string}",
-        r#"<p>{s.source.own}</p><p>{isUnavailable(s.source.title)?"gone":s.source.title}</p>"#,
-        "<Child source={s.card}/>",
-    );
-    let lock = pattern(&mut owner, near, &source, 10).await;
+    let mut locks = vec![];
+    for (n, title) in [(10, "title"), (30, "title?")] {
+        let source = parent(
+            "card",
+            &format!("{{{title}:string,own:string}}"),
+            r#"<p>{s.source.own}</p><p>{isUnavailable(s.source.title)?"gone":s.source.title}</p>"#,
+            "<Child source={s.card}/>",
+        );
+        locks.push((title, n, pattern(&mut owner, near, &source, n).await));
+    }
     for (n, space) in [(1, near), (4, middle)] {
         let failing = pattern(&mut owner, space, FAILING, n).await;
         let digits = ("digits", Value::Number(200f64.to_bits()));
@@ -3471,13 +3915,17 @@ async fn a_mounted_child_can_replace_an_unavailable_member() {
         } else {
             address(&server, provider)
         };
-        let app = instance(&mut owner, near, &lock, n + 10, &[("card", card)]).await;
-        let ServerMessage::First(first) = open(&server, 2, app, &lock).await else {
-            panic!("the page is refused for provider {n}")
-        };
-        for expected in ["own", "gone"] {
-            let table = &first.dictionaries.identifiers;
-            assert!(child_shows(table, false, expected), "{expected} from {n}");
+        for (title, at, lock) in &locks {
+            let card = [("card", card.clone())];
+            let app = instance(&mut owner, near, lock, at + n, &card).await;
+            let ServerMessage::First(first) = open(&server, 2, app, lock).await else {
+                panic!("{title}: the page is refused for provider {n}")
+            };
+            for expected in ["own", "gone"] {
+                let table = &first.dictionaries.identifiers;
+                let shows = child_shows(table, false, expected);
+                assert!(shows, "{title}: {expected} from {n}");
+            }
         }
     }
     server.stop().await;
@@ -5527,7 +5975,9 @@ export const Page = pattern((s:PatternState<State>)=>({
         let proof = evidence(1, target.0, SpaceVerbId::Recover, &args, challenge);
         event(target, n, SpaceVerbId::Recover, args, Some(proof))
     };
+    // The proof of the recovery is valid for a minute, so that call comes first.
     let calls = [
+        recover(&mut owner, 36).await,
         create(20),
         remove(30),
         undo(31),
@@ -5535,7 +5985,6 @@ export const Page = pattern((s:PatternState<State>)=>({
         number(33, SpaceVerbId::Branch, 2),
         number(34, SpaceVerbId::Discard, branches[0]),
         number(35, SpaceVerbId::Merge, branches[1]),
-        recover(&mut owner, 36).await,
     ];
     // The same calls again answer from their receipts.
     for _ in 0..2 {
@@ -5712,4 +6161,167 @@ async fn a_merge_refuses_a_step_that_needs_too_many_pages() {
     let (_, saved) = save_message(&mut owner, update, edit).await;
     assert_eq!(saved.revision, Some(2));
     server.stop().await;
+}
+
+/// A page whose verb writes what a wish for an export of the root gives.
+fn noting(field: &str, export: &str, value: &str, scope: &str) -> String {
+    r#"
+import {handler,pattern,type AdmitsSender,type Default,type PatternState,type PerSpace,type PerUser,type Wish,UI} from "@commonfabric/pattern-language";
+type State = {FIELD:Wish<string,"space","EXPORT">, seen:SCOPE<Default<string,"nothing">>};
+const note = handler<AdmitsSender<{}>,State>((_,s)=>{ s.seen = VALUE; });
+export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{s.seen}</p> }));
+"#
+    .replace("FIELD", field)
+    .replace("EXPORT", export)
+    .replace("VALUE", value)
+    .replace("SCOPE", scope)
+}
+
+const MAYBE: &str = r#"s.name ?? "missing""#;
+
+/// A program calls the handler, so no page holds a copy of the root.
+#[tokio::test]
+async fn a_called_handler_reads_a_wish_that_the_root_exports() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let target = space_for_root(&mut owner).await;
+    let source = r#"
+import {handler,pattern,type Default,type PatternState,UI} from "@commonfabric/pattern-language";
+type State = {title:Default<string,"first">};
+const rename = handler<{},State>((_,s)=>{ s.title = "second"; });
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.title, loud:s.title + "!", rename:rename(s), [UI]: <p>{s.title}</p>
+}));
+"#;
+    let card = save_as(&mut owner, target, source, 1, true).await;
+    let root = instance(&mut owner, target, &card, 2, &[]).await;
+    designate(&mut owner, root).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Sender);
+    commit(&mut owner, target, 3, grant).await;
+    let mut sender = server.connect(2).await;
+
+    let mut apps = Vec::new();
+    for ((n, export), source, first, second) in [
+        (
+            (10, "title"),
+            noting("name", "title", "s.name", "PerUser"),
+            "first",
+            "second",
+        ),
+        (
+            (20, "title"),
+            noting("name?", "title", MAYBE, "PerSpace"),
+            "first",
+            "second",
+        ),
+        (
+            (30, "loud"),
+            noting("name", "loud", "s.name", "PerUser"),
+            "first!",
+            "second!",
+        ),
+    ] {
+        let page = pattern(&mut owner, target, &source, n).await;
+        let app = instance(&mut owner, target, &page, n + 1, &[]).await;
+        invoke_unit(&mut owner, app, "note", n + 2).await;
+        shows(open(&server, 1, app, &page).await, first);
+
+        // Someone who may only send to the space cannot read its root this way.
+        let call = unit_event(&mut owner, app, "note", n + 3).await;
+        let reply = invoke(&mut sender, call).await;
+        assert_wish_refused(&reply, export);
+        apps.push((n, app, page, second));
+    }
+
+    // A later call reads what the root says then.
+    invoke_unit(&mut owner, root, "rename", 40).await;
+    for (n, app, page, second) in apps {
+        invoke_unit(&mut owner, app, "note", n + 4).await;
+        shows(open(&server, 1, app, &page).await, second);
+    }
+    server.stop().await;
+}
+
+/// The page of someone who may not read the root's title shows it as missing.
+#[tokio::test]
+async fn a_called_handler_reads_a_private_root_as_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut owner, target, class) = private_space(dir.path()).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, target, 11, grant).await;
+    let card = pattern(&mut owner, target, CARD, 1).await;
+    let private = Value::Record([(1, text("Alice only")), (2, Value::Int(class.into()))].into());
+    let root = instance(&mut owner, target, &card, 2, &[("title", private)]).await;
+    designate(&mut owner, root).await;
+    let source = noting("name?", "title", MAYBE, "PerSpace");
+    let page = pattern(&mut owner, target, &source, 3).await;
+    let app = instance(&mut owner, target, &page, 4, &[]).await;
+
+    // Everybody may read `seen`, so the title cannot go there.
+    let call = unit_event(&mut owner, app, "note", 6).await;
+    let reply = invoke(&mut owner, call).await;
+    assert!(
+        matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
+            if reason.class() == ReasonClass::Policy),
+        "{reply:?}"
+    );
+    shows(open(&server, 1, app, &page).await, "nothing");
+
+    let mut writer = server.connect(2).await;
+    invoke_unit(&mut writer, app, "note", 7).await;
+    shows(open(&server, 2, app, &page).await, "missing");
+    server.stop().await;
+}
+
+/// The export of a root can contain a call, whose marker the read needs, and a
+/// field that only a tab of the root has.
+#[tokio::test]
+async fn a_called_handler_reads_exports_with_a_call_and_a_session_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let target = space_for_root(&mut owner).await;
+    let source = r#"
+import {handler,once,pattern,type Default,type PatternState,type PerSession,type PerUser,UI} from "@commonfabric/pattern-language";
+type State = {visits:Default<number,0>, draft:PerSession<Default<string,"empty">>};
+const visit = handler<{by:number},Pick<State,"visits">>(({by},s)=>{ s.visits = s.visits + by; });
+export const Page = pattern((s:PatternState<State>)=>{
+    const send = visit(s);
+    const state = once<PerUser<boolean>>(send, {by:1}).pending ? "waits" : "sent";
+    return { send, state, draft:s.draft, [UI]: <p>{state}{s.visits}</p> };
+});
+"#;
+    let card = save_as(&mut owner, target, source, 1, true).await;
+    let root = instance(&mut owner, target, &card, 2, &[]).await;
+    designate(&mut owner, root).await;
+    let mut apps = Vec::new();
+    for (n, export) in [(10, "state"), (20, "draft")] {
+        let source = noting("name", export, "s.name", "PerUser");
+        let page = pattern(&mut owner, target, &source, n).await;
+        let app = instance(&mut owner, target, &page, n + 1, &[]).await;
+        apps.push((app, page));
+    }
+    let [(state, state_page), (draft, draft_page)] = &apps[..] else {
+        unreachable!()
+    };
+    invoke_unit(&mut owner, *state, "note", 30).await;
+    shows(open(&server, 1, *state, state_page).await, "waits");
+    invoke_unit(&mut owner, *draft, "note", 31).await;
+    shows(open(&server, 1, *draft, draft_page).await, "empty");
+
+    // Opening the root's page sends the event, which writes the marker.
+    open(&server, 1, root, &card).await;
+    for n in 40..60 {
+        invoke_unit(&mut owner, *state, "note", n).await;
+        let ServerMessage::First(first) = open(&server, 1, *state, state_page).await else {
+            panic!()
+        };
+        if contains_value(&first.rows, text("sent")) {
+            server.stop().await;
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    panic!("the marker was never read");
 }

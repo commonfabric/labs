@@ -254,8 +254,9 @@ A relation is in one of three scopes, as
 - **DATA-23.** A space-scope relation has one partition. A user-scope
   relation has one partition per user. A session-scope relation has one
   partition per session.
-  A person's fields in the user scope read as their declared defaults until
-  a handler of that person writes one of them (LANG-14). That holds for
+  A person's fields in the user scope read as their declared defaults, or as
+  the values bound to their inputs (LIFE-11), until a handler of that person
+  writes one of them (LANG-14). That holds for
   everyone who may read the instance, also for a person who is let in while
   the server holds the space open. Reading them stores nothing.
 - **DATA-24.** Session-scope rows are held by the client and are not written
@@ -402,8 +403,10 @@ core reads the wish from a _root instance_.
   export fails the match, the input is unavailable with the reason error,
   and where the reader may not read the offer, with the reason refused
   (VIEW-79, VIEW-83). Neither reads as `undefined`, whatever the input's
-  type. All of this ends when a commit changes the source, with nothing
-  done by the wisher.
+  type. An offer without the integrity that the wish requires reads as
+  `undefined` in a view if the input's type includes that, and refuses an
+  event whose handler uses it. All of this ends when a commit changes the
+  source, with nothing done by the wisher.
 - **DATA-95.** What a root offers may be a reference to a row or an
   instance in another space, as a home offers a profile that is kept in
   a space of its own. A reference that a handler takes from a wished
@@ -905,16 +908,18 @@ they typed.
   they read either input as unavailable, with a reason a guard tells apart
   from an empty offer, and still see the rest of the page. The third's
   becomes available when their home gets a root. The same plan applied
-  with the input bound reads the binding
-  and reads no home. A wish from `space` reads the root of the instance's
-  own space, and is unavailable until an owner makes that root. One
-  home offers a reference to an instance in a third space, and a
-  handler stores that reference in a shared row. A second person whom
-  the third space lets read one field sees that field and a refusal for
-  the others, and a person it lets read nothing sees a refusal, which a
-  guard tells apart from an empty value. After the run, neither space
-  holds a binding row for a wish. The suite runs with every space on one
-  server and with the homes on a second server.
+  with the input bound reads the binding and reads no home. A view that
+  applies the plan with the input unbound, as an element, for each row, or
+  inside another applied pattern, shows in that part what the plan shows on
+  its own, and the part changes with the home. A wish from `space` reads the
+  root of the instance's own space, and is unavailable until an owner makes
+  that root. One home offers a reference to an instance in a third space,
+  and a handler stores that reference in a shared row. A second person whom
+  the third space lets read one field sees that field and a refusal for the
+  others, and a person it lets read nothing sees a refusal, which a guard
+  tells apart from an empty value. After the run, neither space holds a
+  binding row for a wish. The suite runs with every space on one server and
+  with the homes on a second server.
 
 ## Interfaces to other modules
 
@@ -962,9 +967,12 @@ they typed.
   member's plan reads and writes there, is looked at if the copy's cost shows
   in M5.10's figures.
 - **Many plans in one process.** A board with a plan per topic can touch
-  thousands of plans over a day. The process keeps verified plans by hash
-  in a cache bounded in bytes, and what a first use of a plan costs after
-  it was evicted is not measured.
+  thousands of plans over a day. Each space verifies a plan before its first
+  use of it and keeps the verified plan by hash. In the whole process, the
+  plans that no session or request uses are bounded by an estimate of their
+  memory, about 16 times the stored bytes and 24 KiB for each plan. How many
+  plans such a board uses at once, and so whether the bound of 256 MiB is
+  enough for it, is not measured.
 - **The hash function for minting.** HMAC-SHA-256 is proposed. A measurement
   of minting cost in the burst workload decides whether another function is
   needed.

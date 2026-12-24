@@ -189,9 +189,11 @@ that `abi` defines.
 - **CORE-20.** A function is installed once, with its plan, and is named by
   a handle afterward. No call carries the bytes of a function.
 - **CORE-21.** A host enters the core once per message, gesture, commit, or
-  frame. No entry point takes or returns one row. A counter outside the core
-  counts entries, and [Targets and measurement](01-targets-and-measurement.md)
-  reports it per request.
+  frame, and once more for a gesture that needs a paint before it
+  (CLIENT-11). No entry point takes or returns one row. A counter outside
+  the core counts entries, and
+  [Targets and measurement](01-targets-and-measurement.md) reports it per
+  request.
 - **CORE-22.** A call into the core runs to completion. The core never
   suspends a call to ask the host for a row, and never calls back into the
   host while a function runs.
@@ -472,10 +474,13 @@ branch label, and what the callee adds stays after it returns.
   originating event carries is given to the commit check of a sent event,
   for the value and the destination the evidence names and for nothing
   else (LABEL-76), so a gesture on one instance's surface can release a
-  write that another instance's handler makes for it (LABEL-94). A sent
-  event whose target is in another space
-  is a separate event there
-  ([Across spaces and servers](12-across-spaces-and-servers.md)). This
+  write that another instance's handler makes for it (LABEL-94). The
+  runtime does not support this yet. It refuses as `policy` an event that
+  a press with evidence sends to another instance, and as `evidence` an
+  event for a verb that the deployment lists as reviewed (CLIENT-70). A
+  sent event whose target is in another space is a separate event there,
+  and the event that sent it settles with its outcome
+  ([XSPACE-67](12-across-spaces-and-servers.md#writes-across-spaces)). This
   requirement is proposed, and is a row of
   [Rulings needed](08-labels-and-policy.md#rulings-needed).
 - **CORE-58.** A fault ends the run. It carries the branch label joined with

@@ -1,6 +1,8 @@
 //! Keeps a list's scan identity through filtering, sorting, windows, search
 //! and the final projection of item holes and event arguments.
 use super::*;
+use crate::lower::search::Ranker;
+mod indexed;
 
 pub(super) struct CollectionRows {
     owned: bool,
@@ -8,7 +10,7 @@ pub(super) struct CollectionRows {
     equality: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Pipeline {
     unsafe_replay: Option<(Span, &'static str)>,
     skip: Option<NodeId>,
@@ -287,6 +289,7 @@ impl<'a> Lower<'a, '_> {
                 Operator::ApplyWithArguments { function, .. }
                 | Operator::Project { function, .. }
                 | Operator::Map { function, .. }
+                | Operator::IndexedSearch { function, .. }
                 | Operator::RecomputedSearch { function, .. } => function,
                 Operator::FirstRows { key, .. } => key,
                 Operator::Sort { compare, .. } => compare,
@@ -987,9 +990,12 @@ impl<'a> Lower<'a, '_> {
                 {
                     return Ok(None);
                 }
-                e = call.arguments[0]
-                    .as_expression()
-                    .ok_or_else(|| f.fail("expected collection"))?;
+                e = self.searched_collection(
+                    &f.file,
+                    call.arguments[0]
+                        .as_expression()
+                        .ok_or_else(|| f.fail("expected collection"))?,
+                );
                 staged = true;
                 search = true;
                 break;
@@ -2180,6 +2186,28 @@ impl<'a> Lower<'a, '_> {
                 Ok(edge)
             }
             Ty::Author(name) if name == "searchText" => {
+                let path = self.sites.get(&(file.clone(), c.span.start)).cloned();
+                let call = path
+                    .map(|path| {
+                        let id = self.lock.site_id(&path).map_err(|_| {
+                            self.graph
+                                .error(&file, site, "PLAN-12", "missing text search site")
+                        })?;
+                        Ok((id, SearchIndexId(self.lock.derived_sites.active[&path])))
+                    })
+                    .transpose()?;
+                let mut reason = None;
+                if let Some((id, index)) = call
+                    && !self.searches_columns(&file, c, args[0])
+                {
+                    match self.indexed_search(pipe, c, index, id)? {
+                        Ok((edge, relation)) => {
+                            self.search_cost(&file, c.span, id, [relation].into(), Ok(()));
+                            return Ok(edge);
+                        }
+                        Err(why) => reason = Some(why),
+                    }
+                }
                 let from = self.list_source(pipe, args[0], site, depth + 1)?;
                 let target = self.list_argument(pipe, args[1])?;
                 let mut f = self.frame(&file, true);
@@ -2187,79 +2215,22 @@ impl<'a> Lower<'a, '_> {
                     element: from.row_type,
                 }));
                 let text = f.param(self.ty(TypeDef::String));
-                let (ranks, element) = self.rank(&mut f, c, rows, text, true)?;
+                let (ranks, element) = self.rank(&mut f, c, rows, text, Ranker::Query)?;
                 pipe.trace.extend(ranks.trace);
                 f.block.exit = Exit::Return {
                     value: Some(ranks.id),
                 };
                 let function = self.finish(f, ranks.ty, false)?;
-                if let Some(path) = self.sites.get(&(file.clone(), c.span.start)) {
-                    let site = self.lock.site_id(path).map_err(|_| {
-                        self.graph
-                            .error(&file, site, "PLAN-12", "missing text search site")
-                    })?;
+                if let Some((id, index)) = call {
                     let relations = match pipe.nodes[from.node.0 as usize].operator {
                         Operator::Scan { relation } => [relation].into(),
                         _ => pipe.scans.keys().map(|(r, _)| *r).collect::<PlanKeys<_>>(),
                     };
-                    let mut indexed = false;
-                    let rank = &self.plan.functions[function.0 as usize];
-                    if pipe.skip.is_none()
-                        && let Operator::Scan { relation } =
-                            pipe.nodes[from.node.0 as usize].operator
-                        && let Some(&key) = rank.calls.first()
-                        && let Some(columns) = self.plan.text_columns(key, relation)
-                        && let Some(SearchSpec::Text { weights, .. }) = rank
-                            .body
-                            .instructions
-                            .iter()
-                            .find_map(|op| match &op.operation {
-                                Operation::SearchRanks { spec, .. } => Some(spec),
-                                _ => None,
-                            })
-                        && self.plan.can_index_text(relation, &columns)
-                        && weights.as_ref().is_none_or(|w| w.len() == columns.len())
-                    {
-                        let fields = columns
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, column)| TextSearchField {
-                                column,
-                                weight: weights.as_ref().map_or(Number::new(1.0), |w| w[i]),
-                            })
-                            .collect();
-                        let index = SearchIndexId(self.lock.derived_sites.active[path]);
-                        self.plan
-                            .relations
-                            .get_mut(&relation)
-                            .unwrap()
-                            .indexes
-                            .insert(
-                                index,
-                                IndexDef::Text {
-                                    site,
-                                    fields,
-                                    filter: None,
-                                },
-                            );
-                        indexed = true;
-                    }
-                    let mut cost = work(if indexed {
-                        Default::default()
-                    } else {
-                        relations.clone()
-                    });
-                    cost.rows_returned = true;
-                    self.plan.interface.relation_work_sites.insert(site, cost);
-                    self.plan
-                        .interface
-                        .collection_read_sites
-                        .insert(site, CollectionRead::TextSearch { relations, indexed });
-                    self.notice(&file,c.span,"VIEW-11",if indexed {
-                        "Text search reads matching postings and window rows. It scores up to 10,000 recent matches plus rare-word matches in any mode and returns up to 1,000 rows."
-                    } else {
-                        "Text search recomputes its input collection."
-                    });
+                    let read = match reason {
+                        Some(reason) => Err(reason),
+                        None => self.index_columns(pipe, &from, function, id, index),
+                    };
+                    self.search_cost(&file, c.span, id, relations, read);
                 }
                 Ok(pipe.add(
                     element,
@@ -2470,7 +2441,8 @@ impl<'a> Lower<'a, '_> {
         let (sources, mut arguments) =
             self.pipeline_arguments(pipe, &f, &params, &live, &guards, captures)?;
         if !wrote_capture
-            && let Some(function) = self.share_row_work(&mut f, callback, &mut arguments)?
+            && let Some(function) =
+                self.share_row_work(&mut f, arg.span(), callback, &mut arguments)?
         {
             // The shared function receives the same guarded inputs.
             for argument in &arguments {
@@ -2483,7 +2455,10 @@ impl<'a> Lower<'a, '_> {
                 }
             }
         }
-        let function = self.finish(f, value.ty, false)?;
+        let file = f.file.clone();
+        let function = self
+            .finish(f, value.ty, false)
+            .map_err(|error| self.locate(&file, arg.span(), error))?;
         let ty = if filter { from.row_type } else { value.ty };
         if item.is_none() && sources.is_empty() && arguments.is_empty() && !filter {
             return Ok(pipe.add(

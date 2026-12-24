@@ -933,7 +933,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
             labels: self.labels,
         };
         let reply = match request.message {
-            ClientMessage::Subscribe(message) => {
+            ClientMessage::Subscribe(mut message) => {
                 let (sub_id, request_id) = (message.sub_id, message.request_id);
                 let (_, active) = self
                     .subscribed
@@ -984,6 +984,9 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                                 }
                                 ServerMessage::First(first)
                             } else {
+                                // A later baseline takes the values that the
+                                // session holds by then.
+                                message.session_values.clear();
                                 session.subscribed(message);
                                 if let Some(frame) = frame {
                                     session.enqueue(
@@ -1073,6 +1076,11 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
         first: &FirstMessage,
         replacement: bool,
     ) -> Option<FrameMessage> {
+        // The client can have changed these values since its last delivery, so
+        // the views that it holds need not agree with them.
+        if !request.session_values.is_empty() {
+            return None;
+        }
         let last = request.positions?;
         let head = first.positions;
         // A live cursor belongs to this writer. A reconnect supplies only

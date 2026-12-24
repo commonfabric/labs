@@ -3337,7 +3337,11 @@ impl Evaluator<'_> {
                         .contains_key(&(id, parameter.id))
                     && self.plan.inputs[&input].wish.is_some() =>
             {
-                Some(self.wish_or_reason(input, labels))
+                let optional = matches!(
+                    self.plan.types[parameter.ty.0 as usize],
+                    TypeDef::Optional { .. }
+                );
+                Some(self.looked_up(input, optional, labels))
             }
             ParameterSource::Input { input } if self.world.inputs.contains_key(&input) => {
                 Some(self.input(input, labels)?)
