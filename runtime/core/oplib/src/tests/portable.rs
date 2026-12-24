@@ -323,38 +323,87 @@ fn regular_expressions_match_reference_vectors() {
 #[cfg(feature = "text")]
 #[test]
 fn regexp_match_all_faults_before_copying_an_oversized_result() {
-    const FUEL: u64 = 64 * 1024 * 1024;
-    let input = "a".repeat(4_096);
-    let array_header = Data::Array(Vec::new()).weight().unwrap();
-    for pattern in ["a", "(?<letter>a)(?<missing>c)?(d)?"] {
-        let args = |source: &str| vec![Data::text(pattern), Data::text("g"), Data::text(source)];
-        let record_bytes = collections::run_text("exec", args(&input), &mut Fuel::new(FUEL))
-            .unwrap()
-            .weight()
-            .unwrap();
-        let max_matches = (collections::MAX_VALUE_BYTES - array_header) / record_bytes;
-        let fitting_input = format!(
-            "{}{}",
-            &input[..max_matches],
-            "b".repeat(input.len() - max_matches)
-        );
+    const FUEL: u64 = 1 << 26;
+    let run = |pattern: &str, input: &str| {
+        let args = vec![Data::text(pattern), Data::text("g"), Data::text(input)];
+        let mut fuel = Fuel::new(FUEL);
+        let found = collections::run_text("matchAll", args, &mut fuel);
+        (found, FUEL - fuel.remaining())
+    };
+    // A result has at most as many matches as an array has elements.
+    let (found, _) = run("a", &"a".repeat(collections::MAX_ELEMENTS));
+    assert!(matches!(found, Ok(Data::Array(found)) if found.len() == collections::MAX_ELEMENTS));
+    let (found, _) = run("a", &"a".repeat(collections::MAX_ELEMENTS + 1));
+    assert_eq!(found, Err(Error::Fault(Fault::Range)));
+    // Each group captures the whole text here, twice if it has a name.
+    let text = "a".repeat(600_000);
+    let nested = |groups: usize| {
+        (0..groups).fold("a+".to_owned(), |inner, group| {
+            format!("(?<g{group}>{inner})")
+        })
+    };
+    let (fitting, copied) = run(&nested(8), &text);
+    assert!(fitting.is_ok());
+    let (oversized, refused) = run(&nested(16), &text);
+    assert_eq!(oversized, Err(Error::Fault(Fault::Range)));
+    assert!(refused < copied, "{refused} {copied}");
+}
 
-        let mut fitting_fuel = Fuel::new(FUEL);
-        let fitting = collections::run_text("matchAll", args(&fitting_input), &mut fitting_fuel);
-        assert!(matches!(fitting, Ok(Data::Array(matches)) if matches.len() == max_matches));
-
-        let mut oversized_fuel = Fuel::new(FUEL);
-        assert_eq!(
-            collections::run_text("matchAll", args(&input), &mut oversized_fuel),
-            Err(Error::Fault(Fault::Range)),
-            "{pattern}"
-        );
-        // Scanning the nonmatching suffix costs less than copying one more input.
-        assert!(
-            oversized_fuel.remaining() >= fitting_fuel.remaining(),
-            "oversized result spent fuel copying an additional record for {pattern}"
-        );
+/// A mail reader looks for these in a long text. The cost for each code unit
+/// does not grow with the text, and it is the same if nothing matches.
+#[cfg(feature = "text")]
+#[test]
+fn regexp_costs_the_same_for_each_unit_of_a_long_text() {
+    let line =
+        "On 12 May 2026 at 10:41, Ada <ada@example.org> wrote: see https://example.org/a?b=1\r\n";
+    for (pattern, flags) in [
+        (r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "g"),
+        (r"^([\w-]+):[ \t]*(.*)$", "gm"),
+        (r"\b(\d{1,2}) (\w{3}) (\d{4})\b", "g"),
+        (r"^On (.*) wrote:$", "gm"),
+        (r#"https?://[^\s<>"]+"#, "g"),
+        ("x{3,9}y", "g"),
+        ("(?:a|ab|abc)*!", "g"),
+    ] {
+        let mut cost = |lines: usize| {
+            let text = line.repeat(lines);
+            let args = vec![Data::text(pattern), Data::text(flags), Data::text(&text)];
+            let mut fuel = Fuel::new(1 << 25);
+            collections::run_text("matchAll", args, &mut fuel).unwrap();
+            ((1 << 25) - fuel.remaining()) as f64 / text.len() as f64
+        };
+        let (short, long) = (cost(40), cost(4_000));
+        assert!(long < short * 1.05, "{pattern}: {short} {long}");
+        assert!(long < 30., "{pattern}: {long}");
     }
+}
+
+/// The worst text has a row of its own at each position. Fuel then ends the
+/// search, and it pays for the memory of the rows.
+#[cfg(feature = "text")]
+#[test]
+fn regexp_pays_for_each_different_row() {
+    let digits: String = (0..60_000_u32)
+        .map(|n| {
+            if (n * n / 7 + n / 3) % 5 < 2 {
+                'a'
+            } else {
+                'b'
+            }
+        })
+        .collect();
+    let args = || {
+        vec![
+            Data::text("(?:a|b)*a(?:a|b){40}c"),
+            Data::text(""),
+            Data::text(&digits),
+        ]
+    };
+    let mut fuel = Fuel::new(1 << 20);
+    assert_eq!(
+        collections::run_text("test", args(), &mut fuel),
+        Err(Error::Fault(Fault::Fuel))
+    );
 }
 
 #[cfg(feature = "text")]

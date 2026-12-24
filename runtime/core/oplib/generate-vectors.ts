@@ -155,7 +155,8 @@ for (
     match && {
       match: [...match],
       index: match.index,
-      input: match.input,
+      // The library leaves this out, since its caller has the text.
+      input: undefined,
       groups: match.groups,
     };
   operators("regexp", [source, flags, input], {

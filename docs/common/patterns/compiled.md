@@ -702,9 +702,10 @@ export default pattern((state: PatternState<State>) => ({
 out the group `zone`, so its type is `string | undefined`. Write the number of
 a group as a constant.
 
-A regular expression reads a text of at most 4,096 UTF-16 code units, and a
-longer one ends the event. Split it first, for example by lines with
-`text.split("\n")`.
+A regular expression can search a long text. Its cost grows with the length of
+the text, also for an expression such as `/(a|ab)*c/`, for which other engines
+need a time that grows much faster. `matchAll` and `match` with the flag `g`
+give at most 4,096 matches, and a text with more ends the event.
 
 `??` keeps `null`. For the array of all matched texts write
 `text.match(/a/g) || []`. After `?.` use `??`, as in

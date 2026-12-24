@@ -1,5 +1,7 @@
 //! Execution-profile operation names mapped to the shared operation library.
 
+use std::rc::Rc;
+
 use commonfabric_core_ir::plan::{
     Bytes, Constant, ConstantId, ExecutablePlan, JsonError, LibraryOpId, Text,
 };
@@ -112,6 +114,7 @@ impl LibraryOp {
                 data.insert(0, Data::Scalar(ScalarValue::String(source.to_utf16())));
                 data.insert(1, Data::Scalar(ScalarValue::String(flags)));
                 let found = collections::run_text(op, data, fuel).map_err(library_fault)?;
+                let input = &arguments[0].value;
                 let datum = |value| Datum::new(value, label.clone());
                 Ok(match (op, found) {
                     ("exec" | "match", Data::Null) => Value::Union {
@@ -120,12 +123,12 @@ impl LibraryOp {
                     },
                     ("exec" | "match", found) => Value::Union {
                         tag: 1,
-                        payload: datum(matched(found, label)?),
+                        payload: datum(matched(found, input, label)?),
                     },
                     ("matchAll", Data::Array(items)) => {
                         let items = items
                             .into_iter()
-                            .map(|item| matched(item, label).map(datum));
+                            .map(|item| matched(item, input, label).map(datum));
                         Value::Array(items.collect::<Result<_, _>>()?)
                     }
                     (_, found) => from_data(found, label)?,
@@ -254,13 +257,17 @@ fn from_data(data: Data, label: &TimedLabel) -> Result<Value, RunFault> {
 }
 
 /// Numbers the parts of a match, and its named groups, in their order.
-fn matched(data: Data, label: &TimedLabel) -> Result<Value, RunFault> {
+fn matched(data: Data, input: &Rc<Value>, label: &TimedLabel) -> Result<Value, RunFault> {
     let Data::Record(parts) = data else {
         return from_data(data, label);
     };
-    let parts = (0..).zip(parts).map(|(id, (_, part))| {
-        let part = matched(part, label)?;
-        Ok((id, Datum::new(part, label.clone())))
+    let parts = (0..).zip(parts).map(|(id, (name, part))| {
+        // The library leaves out the text of a match, which its caller has.
+        let mut part = Datum::new(matched(part, input, label)?, label.clone());
+        if name.iter().copied().eq("input".encode_utf16()) {
+            part.value = input.clone();
+        }
+        Ok((id, part))
     });
     Ok(Value::Record(parts.collect::<Result<_, RunFault>>()?))
 }
