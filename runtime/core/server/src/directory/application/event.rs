@@ -45,7 +45,7 @@ use commonfabric_core_store::{
 };
 use std::collections::BTreeMap;
 
-use super::compose::Effects;
+use super::compose::{Effects, Trail};
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
@@ -1052,6 +1052,7 @@ impl Live {
         let mut origin = DeliveryOrigin::Other;
         let mut session_changed = false;
         let mut returned = None;
+        let mut left = None;
         let mut frames = BTreeMap::new();
         let mut destination = None;
         let mut journal_guard = None;
@@ -1385,32 +1386,21 @@ impl Live {
                                 self.stage_notice(&queued, target, id, decision, effects)?;
                         }
                         let person = (actor, Some(peer));
-                        if self.starts_issues(peer) {
-                            staged_issues = self.stage_issues(
-                                &queued,
-                                person,
-                                instance,
-                                &installed,
-                                &mut overlay.0,
-                            )?;
-                            if let Some((target, plan)) = &overlay.2.destination
-                                && *target != instance
-                            {
-                                staged_issues |= self.stage_issues(
-                                    &queued,
-                                    person,
-                                    *target,
-                                    plan,
-                                    &mut overlay.0,
-                                )?;
-                            }
-                            staged_issues |= self.stage_created_issues(
-                                &queued,
-                                person,
-                                &overlay.2,
-                                &mut overlay.0,
-                            )?;
+                        staged_issues = self.stage_issues(
+                            &queued,
+                            person,
+                            instance,
+                            &installed,
+                            &mut overlay.0,
+                        )?;
+                        if let Some((target, plan)) = &overlay.2.destination
+                            && *target != instance
+                        {
+                            staged_issues |=
+                                self.stage_issues(&queued, person, *target, plan, &mut overlay.0)?;
                         }
+                        staged_issues |=
+                            self.stage_created_issues(&queued, person, &overlay.2, &mut overlay.0)?;
                         let (mut store, resume) = self.core.pause_rows()?;
                         if overlay.2.child.is_none()
                             && overlay.2.removed_owners.is_empty()
@@ -1593,7 +1583,8 @@ impl Live {
                     session_changed |= !edits.is_empty() || returned.is_some();
                     let mut mount = controls.lock().expect("live controls");
                     mount.write(edits, None);
-                    mount.returned.extend(returned);
+                    drop(mount);
+                    left = returned.map(|result| (controls, result));
                 }
                 outcome
             }
@@ -1605,6 +1596,12 @@ impl Live {
             if issued {
                 origin = DeliveryOrigin::Other;
             }
+        }
+        // The events of rules publish before this outcome, and the browser uses
+        // the values only in the frame with the outcome.
+        if let Some((controls, result)) = left {
+            let mut mount = controls.lock().expect("live controls");
+            mount.returned.push(result);
         }
         self.application
             .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
@@ -2327,7 +2324,7 @@ impl Execution<'_> {
         let plan = &installed.plan;
         let assets;
         let checked;
-        let verified = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
+        let verified = if !plan.sub_plans.is_empty() {
             let core = self.core.ok_or(ReasonClass::Invalid)?;
             assets = self
                 .application
@@ -2442,7 +2439,7 @@ impl Execution<'_> {
                 live.projection_of(peer, instance, installed, share, named, &windows, None)
             }
             None => {
-                let labels = commonfabric_core_kernel::LabelDictionary::new();
+                let labels = &mut commonfabric_core_kernel::LabelDictionary::new();
                 self.project_with(actor, peer, instance, installed, false, labels, named)
             }
         }
@@ -2662,6 +2659,7 @@ impl Execution<'_> {
             )
             .ok_or(ReasonClass::Invalid)?;
             let mut edges = std::collections::BTreeSet::new();
+            let mut wishes = std::collections::BTreeSet::new();
             super::inputs::instance_arguments(
                 plan,
                 definition.argument_row_type,
@@ -2670,10 +2668,6 @@ impl Execution<'_> {
                 &mut external,
             )
             .ok_or(ReasonClass::Invalid)?;
-            let mut edge_marks = BTreeMap::new();
-            for edge in edges {
-                edge_marks.insert(edge, argument.label.clone());
-            }
             if installed.branch.is_none()
                 && !plan.interface.requires.is_empty()
                 && plan.inputs.iter().any(|(id, slot)| {
@@ -2694,7 +2688,7 @@ impl Execution<'_> {
                     &wish_bindings,
                     &wish_authority,
                 );
-                let mut wish_edges = Vec::new();
+                let mut wished = std::collections::BTreeSet::new();
                 for (&input, slot) in &plan.inputs {
                     if slot.wish.is_none()
                         || world.inputs.contains_key(&input)
@@ -2707,31 +2701,17 @@ impl Execution<'_> {
                     let Ok(datum) = eval.wish(input, &mut labels) else {
                         continue;
                     };
-                    let public = labels.public();
                     commonfabric_core_exec::instances::visit_handles(
                         plan,
                         slot.ty,
                         &datum,
-                        &public,
-                        &mut labels,
-                        &mut |id, interface, mark| {
-                            wish_edges.push((id, interface, mark));
+                        &mut |id, interface| {
+                            wished.insert((id, interface));
                         },
                     )
                     .map_err(|_| ReasonClass::Policy)?;
                 }
-                for (id, interface, mark) in wish_edges {
-                    match edge_marks.entry((id, interface)) {
-                        std::collections::btree_map::Entry::Vacant(slot) => {
-                            slot.insert(mark);
-                        }
-                        std::collections::btree_map::Entry::Occupied(mut slot) => {
-                            let joined = labels
-                                .join_ids(slot.get(), &mark)
-                                .map_err(|_| ReasonClass::Policy)?;
-                            slot.insert(joined);
-                        }
-                    }
+                for &(id, _) in &wished {
                     if let Some(target) = self.application.homes.external(
                         peer.session.principal,
                         Some(&peer.verified),
@@ -2740,8 +2720,9 @@ impl Execution<'_> {
                         external.entry(id).or_insert(target);
                     }
                 }
+                wishes = wished;
             }
-            if !edge_marks.is_empty() {
+            if !edges.is_empty() || !wishes.is_empty() {
                 let live = self
                     .live
                     .filter(|_| installed.branch.is_none())
@@ -2754,7 +2735,7 @@ impl Execution<'_> {
                     world,
                     positions.space,
                 );
-                for ((id, interface), mut mark) in edge_marks {
+                for &(id, interface) in edges.union(&wishes) {
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
                     let target = self.foreign_instance(&external, id);
@@ -2774,15 +2755,25 @@ impl Execution<'_> {
                         )?;
                         continue;
                     }
+                    let mut audience = labels.public();
                     let projected = live
                         .project_handle(
                             peer,
                             &mut host,
                             &verified,
-                            (id, interface, &mut mark),
+                            (id, interface, &mut audience),
                             target,
                             (&mut labels, &mut Default::default()),
+                            // An event can name the instance that it is sent to.
+                            &Trail::outside(),
                         )
+                        // An argument does not say that its instance is protected.
+                        // A handler could store it where others can read it.
+                        .filter(|_| {
+                            target.is_some()
+                                || !edges.contains(&(id, interface))
+                                || labels.is_public(&audience)
+                        })
                         .ok_or(ReasonClass::NotFound)
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
                     if let Err(class) = projected {
@@ -3372,7 +3363,7 @@ impl Execution<'_> {
             let destination = provider.declaration();
             let mut recipient = live
                 .execution()
-                .composed(peer, id, forwarded, false, labels, 0)
+                .composed(peer, forwarded, false, &mut labels, &Trail::new(id))
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
             if peer.detached {
@@ -3577,9 +3568,12 @@ impl Execution<'_> {
                     {
                         return Err(ReasonClass::Policy);
                     }
+                    // The instance can keep a label that the space has not
+                    // stored yet, as a row can.
+                    let class = |label: &_| class_for(label, None).ok();
                     let child = if entry.bound_verbs.is_empty() {
                         super::compose::child(
-                            live, installed, instance, entry, &world, &labels, &classes,
+                            live, installed, instance, entry, &world, &labels, class,
                         )
                     } else {
                         let mut staged = world.clone();
@@ -3599,8 +3593,7 @@ impl Execution<'_> {
                             entry,
                             &frame,
                             &origins,
-                            &labels,
-                            &classes,
+                            class,
                         )
                     };
                     let child = child.map_err(|_| ReasonClass::Policy)?;
@@ -4161,11 +4154,14 @@ struct Response {
 }
 
 impl Response {
-    // Only the durable internal event can reach a private receiver. Resolve
-    // the plan through its causing batch, independent of any live socket.
-    // One transaction writes an answer with its event, and one writes a
-    // request with its batch, so every error here means a damaged store.
-    fn pending(dispatcher: &OutboxDispatcher) -> HostResult<Vec<Self>> {
+    /// The first responses that are not stored yet, and whether there are more.
+    fn pending(dispatcher: &OutboxDispatcher) -> HostResult<(Vec<Self>, bool)> {
+        // Only the durable internal event can reach a private receiver. Resolve
+        // the plan through its causing batch, independent of any live socket.
+        // One transaction writes an answer with its event, and one writes a
+        // request with its batch, so every error here means a damaged store.
+        // The next turn reads the rest again, so one turn reads only a few.
+        const LIMIT: usize = 16;
         let outbox = dispatcher.outbox();
         let mut reader = outbox.store().reader()?;
         let mut replies = Vec::new();
@@ -4174,6 +4170,9 @@ impl Response {
             let Some(result) = outbox.response_for_ingress(event.ingress())? else {
                 continue;
             };
+            if replies.len() == LIMIT {
+                return Ok((replies, true));
+            }
             let request = outbox
                 .request(result.request_id)?
                 .ok_or("Missing effect request")?;
@@ -4239,7 +4238,7 @@ impl Response {
                 request,
             });
         }
-        Ok(replies)
+        Ok((replies, false))
     }
 
     /// Finds the plan that settles the row of an answer whose own plan is
@@ -4518,7 +4517,8 @@ impl Live {
     }
 
     /// Apply admitted responses in this turn, including when another
-    /// connector still has an open channel.
+    /// connector still has an open channel. Responses that are left for a
+    /// later turn keep the application pending.
     pub(in crate::directory) fn drive_connectors(
         mut self,
         settings: &CreationPolicy,
@@ -4539,22 +4539,28 @@ impl Live {
         } else {
             OutboxDispatcher::reopen(store, registry.specs().clone())?
         };
-        *deadline = dispatcher.drive(&registry, now() as i64, waker)?;
+        let unsent;
+        (*deadline, unsent) =
+            dispatcher.drive(&registry, now() as i64, waker, settings.response_share())?;
         self.application.sweep_journal(&dispatcher, settings);
         let publications = dispatcher.take_publications();
-        let mut replies = Response::pending(&dispatcher)?;
+        let (mut replies, mut more) = match self.application.response_turns.only_sends(unsent) {
+            true => (vec![], true),
+            false => Response::pending(&dispatcher)?,
+        };
         // Publish one response at a time when a downstream writer rule
         // depends on this space. Pending responses remain in ingress order.
-        let more = replies.len() > 1
+        if replies.len() > 1
             && self
                 .application
                 .directory
                 .upgrade()
                 .map(|d| d.catalog.rule_wakes(space, true))
                 .transpose()?
-                .is_some_and(|ids| !ids.is_empty());
-        if more {
+                .is_some_and(|ids| !ids.is_empty())
+        {
             replies.truncate(1);
+            more = true;
         }
         // A failed final attempt can leave a retry ready with no active
         // channel. Start it on the next tick through the same handoff.
@@ -4645,7 +4651,12 @@ impl Live {
             self.publish_response(instance)?;
         }
         self.application.response_writer = None;
-        for mut reply in replies {
+        let start = std::time::Instant::now();
+        for (index, mut reply) in replies.into_iter().enumerate() {
+            if index > 0 && start.elapsed() >= settings.response_share() {
+                self.application.pending = true;
+                break;
+            }
             // A fetched value is read by the clock that decides its freshness.
             reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
             // The answer starts what is due as a change of one person does: the
@@ -5020,7 +5031,10 @@ fn commit_batch(
         // Record the event's own classes first, so that they keep the numbers
         // that its rows hold. A claim needs the registry as it is afterward.
         record_classes(store, &effects.staged_labels)?;
-        overlay.upserts.extend(child.prepare(store, actor)?);
+        match child.prepare(store, actor)? {
+            Ok(rows) => overlay.upserts.extend(rows),
+            Err(class) => overlay.commit_decision.refuse(RefusalReason::class(class)),
+        }
     }
     let claims = match overlay.plane_records.as_slice() {
         [] => None,

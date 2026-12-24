@@ -445,14 +445,22 @@ async fn answer(socket: &mut Socket, event: EventMessage) -> (FrameMessage, Outc
 /// Reads a view once. A call or a rule can hold the space for a moment, and the
 /// server then says when to ask again.
 async fn read_rows(socket: &mut Socket, instance: Space, view: u32) -> Vec<u8> {
+    match answered(socket, instance, view).await {
+        ServerMessage::First(first) => first.rows,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Reads a view again while the server says that a space is busy.
+async fn answered(socket: &mut Socket, instance: Space, view: u32) -> ServerMessage {
     loop {
-        let reason = match read(socket, instance, view, vec![], None).await {
-            ServerMessage::First(first) => return first.rows,
-            ServerMessage::Refusal(refusal) => refusal.reason,
-            other => panic!("{other:?}"),
-        };
-        let Refusal::Busy { retry_after_ms } = reason else {
-            panic!("{reason:?}")
+        let reply = read(socket, instance, view, vec![], None).await;
+        let ServerMessage::Refusal(RefusalMessage {
+            reason: Refusal::Busy { retry_after_ms },
+            ..
+        }) = reply
+        else {
+            return reply;
         };
         tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
     }
@@ -623,7 +631,7 @@ async fn a_call_labels_a_draft_that_the_view_was_created_with() {
 
 /// A page sends what the person typed with its event. The handler's change to
 /// the draft takes effect only if the board accepts the call. The answer brings
-/// the change, since the browser does not run this handler (CLIENT-54).
+/// the change (CLIENT-54).
 #[tokio::test]
 async fn a_draft_changes_only_with_a_call_that_commits() {
     for source in both_pages(drafting()) {
@@ -810,6 +818,34 @@ async fn sending_from(mut limits: serde_json::Value, view: &str) -> Spaces {
     let mut spaces = Spaces::configured(limits, &board, view, &[]).await;
     spaces.role(Some(Role::Sender)).await;
     spaces
+}
+
+/// A sender's call from another space makes an event of the board due. It runs
+/// as the creator of the board, with a verb that a sender may not call.
+#[tokio::test]
+async fn a_call_of_a_sender_starts_the_events_of_the_creator() {
+    let board = BOARD
+        .replace(
+            "type RequiresOwner,",
+            "type RequiresOwner,type AdmitsSender,once,",
+        )
+        .replace("handler<{by:number},", "handler<AdmitsSender<{by:number}>,")
+        .replace(
+            "const reset =",
+            "const note = handler<{by:number},State>(({by},s)=>{s.n=s.n+by;});\nconst reset =",
+        )
+        .replace(
+            "=>({\n",
+            "=>{const noting=note(s); return {\n    noting,done:once(noting,s.n===1?{by:10}:undefined).pending,\n",
+        )
+        .replace("</p>\n}));", "</p>\n}});");
+    let limits = serde_json::json!({ "sender_role": true });
+    let mut spaces = Spaces::configured(limits, &board, VIEW, &[]).await;
+    spaces.role(Some(Role::Sender)).await;
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(11.0).await;
+    spaces.stop().await;
 }
 
 #[tokio::test]
@@ -1382,6 +1418,56 @@ async fn a_called_verb_can_create_an_instance() {
             .board_shows("made", Value::Number(f64::to_bits(n)))
             .await;
     }
+    spaces.stop().await;
+}
+
+/// The person who calls has not acted in the called space before, so that space
+/// has not stored a label that names them.
+#[tokio::test]
+async fn a_called_verb_can_create_an_instance_that_only_the_caller_reads() {
+    let board = BOARD
+        .replace(
+            "{pattern,",
+            "{pattern,type InstanceRef,type Confidential,type UserRole,",
+        )
+        .replace(
+            "type State = {",
+            r#"interface Shown {title:string}
+            type LetterState = {
+                reader:Principal; title:Default<string,"Letter">;
+                text:Confidential<string,readonly [UserRole<"reader">]>;
+            };
+            export const Letter = pattern((s:PatternState<LetterState>)=>({
+                title:s.title,text:s.text,[UI]:<p>{s.text}</p>
+            }));
+            type State = {letters:Default<{letter:InstanceRef<Shown>}[],[]>;"#,
+        )
+        .replace(
+            "s.last=issuer;",
+            r#"const letter: InstanceRef<Shown> = Letter({reader:issuer,text:"Hello"});
+            s.letters.push({letter});"#,
+        );
+    assert!(board.contains("Letter({reader:issuer"));
+    let mut spaces = Spaces::with(&board, VIEW).await;
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    let mut letter = None;
+    let find = |s: &Spaces| {
+        let query = "SELECT id FROM instances WHERE id<>?";
+        let made = s
+            .database(s.board)
+            .query_row(query, [s.board.1], |row| row.get(0));
+        letter = Some((s.board.0, made.unwrap()));
+    };
+    // A server that starts reads from its store who the reader is.
+    spaces.restart(find).await;
+    let letter = letter.unwrap();
+    let shape = described(&mut spaces.tab, letter).await;
+    let text = export(&shape, "text").id;
+    let shown = read_rows(&mut spaces.tab, letter, text).await;
+    assert_value(&shown, Value::text(&"Hello".into()));
+    let owner = answered(&mut spaces.owner, letter, text).await;
+    assert!(matches!(owner, ServerMessage::Refusal(_)), "{owner:?}");
     spaces.stop().await;
 }
 

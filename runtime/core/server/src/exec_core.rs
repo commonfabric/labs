@@ -55,7 +55,9 @@ pub(crate) trait DirectoryLinks: Send + Sync {
         _labels: &mut commonfabric_core_kernel::LabelDictionary,
         _handle: Id,
         _interface: InterfaceId,
-        _mark: &mut commonfabric_core_kernel::TimedLabel,
+        // Becomes the readers of the instance's space, also for a reader who
+        // gets no value of it.
+        _audience: &mut commonfabric_core_kernel::TimedLabel,
         // Whether the result only reaches viewers. A handler gets a remote
         // reference without its values.
         _display: bool,
@@ -1260,6 +1262,8 @@ impl BrowserBindings {
             &policy,
             &browser(&self.connections, actor),
             projection,
+            labels,
+            columns::Source::Overlay(overlay),
             |id| {
                 crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
             },
@@ -1962,7 +1966,7 @@ impl BrowserBindings {
         for row in &mut rows {
             demand.mask_editor(plan, &policy.inputs, row);
         }
-        policy.mounts = mounts;
+        mounts::Places::deliver(mounts, &mut policy);
         self.bind_slots(&mut policy, &demand, &applied, &rows)?;
         let support = demand.support(
             image.sequenced(),
@@ -2332,7 +2336,7 @@ impl BrowserBindings {
                         }
                         result => result?,
                     };
-                    policy.mounts = mounts;
+                    mounts::Places::deliver(mounts, &mut policy);
                     let previous = demand.applied.values().copied().collect::<BTreeSet<_>>();
                     new_children.extend(
                         applied
@@ -2398,10 +2402,9 @@ impl BrowserBindings {
                     self.bind_slots(&mut policy, demand, &demand.applied, &[])?;
                 }
                 let policy_changed = role_changed
-                    || peer
-                        .recipient
-                        .policy(sub)
-                        .is_none_or(|prior| prior.mounts != policy.mounts)
+                    || peer.recipient.policy(sub).is_none_or(|prior| {
+                        prior.mounts != policy.mounts || prior.undrawn != policy.undrawn
+                    })
                     || peer.recipient.policy_position(sub) != Some(policy.position);
                 presence_dirty |= policy_changed;
                 let settling_projection = demand.projected_only
