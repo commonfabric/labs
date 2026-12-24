@@ -7,6 +7,7 @@ import {
   type Deployment,
   type DeviceConnection,
   DeviceIdentity,
+  didFromSeed,
   generateRecoveryPhrase,
   readKeyFile,
   type RecordStatement,
@@ -225,14 +226,17 @@ function identityDialog(register: boolean, current?: string, renewing = false) {
     dialog.oncancel = cancel;
   }
 
-  /** Replaces an unanswered prompt when another link arrives. */
-  function show(link: DeviceLinkFragment) {
+  /**
+   * Replaces an unanswered prompt when another link arrives. `late` says that
+   * the link arrived after the person had answered an earlier prompt.
+   */
+  function show(link: DeviceLinkFragment, late = false) {
     if (link.kind !== "entropy") {
       methods(link.kind === "malformed" ? invalidLink : "");
     } else {
       clear();
       entropy = link.entropy;
-      const did = signingKeyFromSeed(entropy.slice()).did;
+      const did = didFromSeed(entropy);
       const back = () => current ? cancel() : methods();
       const accept = button("Sign in", () => {
         if (
@@ -246,6 +250,14 @@ function identityDialog(register: boolean, current?: string, renewing = false) {
       decline.autofocus = true;
       screen(
         "Sign in with linked key?",
+        ...(late
+          ? [
+            element(
+              "p",
+              "Another sign-in link arrived while you were signing in.",
+            ),
+          ]
+          : []),
         element(
           "p",
           "Continue only if you created this link for your own identity.",
@@ -372,6 +384,18 @@ export async function openEnrolledConnection(
   return connection;
 }
 
+/** How a page takes part in a sign-in. */
+interface SignInOptions {
+  /** Handles the end of the session that the sign-in opens. */
+  end?: (message: EndSession) => Promise<void>;
+
+  /** Names the address that the session opens first. */
+  firstView?: (device: DeviceIdentity) => string | undefined;
+
+  /** Whether the person has answered an earlier prompt of this sign-in. */
+  late?: boolean;
+}
+
 /** Queues links during deployment discovery and handles later identity changes. */
 export function deviceLogin(
   initial: DeviceLinkFragment,
@@ -421,13 +445,18 @@ export function deviceLogin(
    * answered. The last identity that the person accepted counts. An error is
    * reported when another answer remains, and is thrown otherwise.
    */
-  async function signInWithLinks(...options: Parameters<typeof signIn>) {
+  async function signInWithLinks(
+    server: Deployment,
+    record: RecordStatement,
+    options: SignInOptions = {},
+  ) {
     let signed: Awaited<ReturnType<typeof signIn>>;
+    let late = false;
     signing = true;
     try {
       do {
         try {
-          const next = await signIn(...options);
+          const next = await signIn(server, record, { ...options, late });
           if (next) {
             signed?.connection?.socket.close();
             signed = next;
@@ -436,6 +465,7 @@ export function deviceLogin(
           if (!signed && pending.kind === "absent") throw error;
           report(error);
         }
+        late = true;
       } while (pending.kind !== "absent");
       return signed;
     } finally {
@@ -447,8 +477,7 @@ export function deviceLogin(
   async function signIn(
     server: Deployment,
     record: RecordStatement,
-    end?: (message: EndSession) => Promise<void>,
-    firstView?: (device: DeviceIdentity) => string | undefined,
+    { end, firstView, late }: SignInOptions,
   ) {
     let connection: DeviceConnection | undefined;
     let asked = false;
@@ -463,7 +492,7 @@ export function deviceLogin(
         return { device: current, connection };
       }
       active = identityDialog(true, current?.principal, renewing);
-      active.show(pending);
+      active.show(pending, late);
       pending = { kind: "absent" };
       asked = true;
       const root = await active.answer;
@@ -512,12 +541,7 @@ export function deviceLogin(
     ) {
       if (server.now) now = server.now;
       remember = { server, record };
-      const signed = await signInWithLinks(
-        server,
-        record,
-        end,
-        firstView,
-      );
+      const signed = await signInWithLinks(server, record, { end, firstView });
       if (signed) return signed;
       const device = await DeviceIdentity.restore(
         localStorage,

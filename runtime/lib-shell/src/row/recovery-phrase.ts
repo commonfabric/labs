@@ -5,7 +5,9 @@ import { entropyToMnemonic, mnemonicToEntropy } from "npm:@scure/bip39@^2.2.0";
 // deno-lint-ignore no-external-import -- Use the matching English word list.
 import { wordlist } from "npm:@scure/bip39@^2.2.0/wordlists/english.js";
 
-import { SigningKey } from "@commonfabric/identity/principal";
+import { didFromSeed, SigningKey } from "@commonfabric/identity/principal";
+
+export { didFromSeed };
 
 function checkSeed(seed: Uint8Array) {
   if (seed.length !== 32) throw new Error("Expected a 32-byte identity seed");
@@ -51,7 +53,7 @@ export function generateRecoveryPhrase() {
   try {
     return {
       phrase: recoveryPhraseFromSeed(seed),
-      did: new SigningKey(seed).did,
+      did: didFromSeed(seed),
     };
   } finally {
     seed.fill(0);
