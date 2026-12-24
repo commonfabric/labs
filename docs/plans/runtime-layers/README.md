@@ -116,7 +116,6 @@ change needs it.
 | 12.2 | The server delivers addresses of parts |  |  | Only sessions with the feature `parts` |
 | 13.1 | A stored value has the readers of its place |  | A | Rows stored before keep their labels |
 | 15.5 | One function chooses rows for prediction |  |  |  |
-| 12.7a | A sub-pattern that fails loses only its place |  |  |  |
 | 10.1 | Draw a person, a role, a space | [labs#11033](https://github.com/commonfabric/labs/pull/11033) |  |  |
 | 8.1 | The read limit moves into the clearance | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  |  |
 
@@ -144,7 +143,7 @@ One after the other, because they edit the same file: `views.rs` and `links.rs`:
 | 11.7 | One function decides who reads source | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  |  |
 | 7.1 | Home takes questions | 11.3 |  |  |
 | 5.2 | Compare the two implementations | [labs#10959](https://github.com/commonfabric/labs/pull/10959) |  |  |
-| 12.7b, 12.7c, 12.7d | A sub-pattern writes a passed field; keeps state of its own; also in computed lists | 12.7a, branch `claude/child-session-state-66b773` |  | A trusted control inside such a part waits for 12.1 |
+| 12.7b, 12.7c, 12.7d | A sub-pattern writes a passed field; keeps state of its own; also in computed lists | branch `claude/child-session-state-66b773` |  | A trusted control inside such a part waits for 12.1 |
 | 15.3 | Requirements that contradict the guide | 15.1 |  |  |
 | 8.6 | No setting names who may give a command | 8.5, 3.3 | specs#169 | Fields that it removes stop a harness from starting, with their names |
 

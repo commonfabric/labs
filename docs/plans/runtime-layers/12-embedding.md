@@ -22,7 +22,7 @@ engine in the browser's worker.
 | Way | Example | Evaluated by | Delivered in | Drawn by | Limits and failures |
 | --- | --- | --- | --- | --- | --- |
 | 1. A sub-pattern applied in the template | `<Row item={x} />`, `TemplateNode::Application` | The server of the page, `collect` in `server/src/exec_core/mounts.rs`, with the outer instance's rows | The page's subscription, as a list of `Mount` | The page's core and renderer, in a slot | Depth 12, soon 16 |
-| 2. A pattern passed as a value | An application whose target is `SubPlanTarget::Reference` | as 1 | as 1 | as 1 | A lookup or input that only the part declares: the part stays empty. Any other failure of way 1 or 2 refuses the whole page |
+| 2. A pattern passed as a value | An application whose target is `SubPlanTarget::Reference` | as 1 | as 1 | as 1 | A lookup that only the part declares: the part stays empty. If it fails in another way, its place says "This item is not available." and the rest of the page works (`undrawn`) |
 | 3. A reference to an instance | `{member}`, `TemplateNode::MemberView` (LANG-84), a wish for an instance, a spread of an instance (`delegate_mount`) | The server of the page, for each part, at each change of the page or of any part | as 1 | as 1 | Works in one space only. If the target is in another space, removed, private, deeper than 12, in a cycle, or has no `[UI]`, its place says "This item is not available." and the rest of the page works (`undrawn`) |
 | 4. `className="cf-inline-space"` with an address in `aria-label` | Home's default profile | The server of the part | A subscription of its own | A second worker, core and renderer: `watchInlineSpaces` in `shell/src/row/panels.ts`, `mountPattern` in `lib-shell/src/row/mount.ts` | Shows nothing for the same space. `localSpace` refuses another server. "Inline space unavailable." and "Retry" |
 
@@ -185,19 +185,17 @@ evaluation of other instances inside a page's delivery.
 
    | Field of the part | `PerSession` | `PerUser`, `PerSpace` |
    | --- | --- | --- |
-   | Its own, with or without a handler | works | the whole page fails, `invalid_arguments` |
+   | Its own, with or without a handler | works | the part is not drawn, `invalid_arguments` |
    | Passed in, only shown | works | works |
-   | Passed in, and a handler of the part writes it | the press is refused, `policy` | the whole page fails, `unknown_handle` |
+   | Passed in, and a handler of the part writes it | the press is refused, `policy` | the part is not drawn, `unknown_handle` |
 
    The core refuses the first answer. `captured_world` in
    `server/src/exec_core/mounts.rs` gives a part no inputs of its own, and no
-   code creates its state. Four pull requests:
+   code creates its state. The rest of the page works, and the place of the part
+   says "This item is not available." (`undrawn`). Three pull requests:
 
-   - _a:_ a sub-pattern that cannot be drawn loses only its place, as an
-     instance does since labs#11132. The list `undrawn` takes sub-patterns too,
-     and `walk` no longer ends the page. Depends on nothing.
    - _b:_ a handler of the part writes a stored field that the page passes in.
-     The rules of that field decide. Depends on a and on the branch
+     The rules of that field decide. Depends on the branch
      `claude/child-session-state-66b773`, which keeps the `PerSession` state.
    - _c:_ state of its own, as LANG-54 and DATA-36 to DATA-42 have it, outside a
      list and in each row of one. Each row names the row or the instance that it
