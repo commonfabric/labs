@@ -505,10 +505,6 @@ pub struct World {
     /// reason `Syncing` marks one whose source is still loading or cannot be
     /// reached.
     pub member_unavailable: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
-    /// Instances that are unavailable only because the reader may not read the
-    /// references followed so far. Another reference can still supply one.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub unfollowed: PlanKeys<(Id, InterfaceId)>,
     /// Reader-scoped targets for parameterized queries. The client receives
     /// the projected result, never a provider's private execution frame.
     #[cfg(not(target_arch = "wasm32"))]

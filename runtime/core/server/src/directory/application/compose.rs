@@ -11,7 +11,9 @@ use crate::{
 use commonfabric_core_exec::{Reference, Value};
 
 use crate::directory::remote::{ExportImage, ImageKey, RemoteLookup, SourceCut};
-use crate::exec_core::{Handles, PublishedSpaceHead, columns::flag_key, wished_handles};
+use crate::exec_core::{
+    Handles, PublishedSpaceHead, columns::flag_key, readable_field, wished_handles,
+};
 use commonfabric_core_kernel::Label;
 use std::sync::Weak;
 
@@ -1687,25 +1689,6 @@ pub(crate) fn unavailable_instance(
     }
 }
 
-/// Marks an instance that this reader may not learn of through one reference.
-/// Another reference or a wish can have supplied it already.
-pub(crate) fn withhold_instance(
-    world: &mut World,
-    plan: &ExecutablePlan,
-    id: Id,
-    interface: InterfaceId,
-    public: commonfabric_core_kernel::TimedLabel,
-) {
-    if !world
-        .member_unavailable
-        .contains_key(&(id, interface, None))
-    {
-        let reason = UnavailableReason::Refused;
-        unavailable_instance(world, plan, id, interface, public, reason);
-        world.unfollowed.insert((id, interface));
-    }
-}
-
 impl Live {
     /// A provider that fails is unavailable to its reader (VIEW-80). The next
     /// read tries it again, because the failure can belong to the host.
@@ -1884,29 +1867,15 @@ impl Live {
         let mut providers = BTreeMap::new();
         let mut exports = BTreeMap::new();
         for (id, edges) in targets {
-            // Whether the page opens must not depend on where a reference leads
-            // that this person may not read.
+            // Nothing on the page may tell where a reference leads that this
+            // person may not read. The page is as if the reference were empty.
             let mut followed = Vec::with_capacity(edges.len());
             for edge in edges {
-                let (row, field, interface) = &edge;
-                let mark = host
-                    .world
-                    .stored_label(row, *field, &mut current.labels)
-                    .ok()?;
+                let (row, field, _) = &edge;
                 let clearance = host.session.clearance();
-                if mark
-                    .is_none_or(|mark| current.labels.can_access_id(clearance, &mark) == Ok(true))
-                {
+                if readable_field(&host.world, row, *field, clearance, &mut current.labels).ok()? {
                     followed.push(edge);
-                    continue;
                 }
-                let public = current.labels.public();
-                withhold_instance(&mut host.world, &d.plan, id, *interface, public);
-                current.home_inputs.extend(
-                    program
-                        .external_arguments(id, *interface, &mut current.labels, &mut host.world)
-                        .ok()?,
-                );
             }
             let edges = followed;
             if edges.is_empty() {

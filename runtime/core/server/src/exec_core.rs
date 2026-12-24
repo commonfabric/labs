@@ -77,7 +77,7 @@ pub use links::{LinkResolver, LinkWindow};
 mod projection;
 pub(crate) use projection::restore_editor;
 mod provider;
-pub(crate) use provider::{Handles, Provider, wished_handles};
+pub(crate) use provider::{Handles, Provider, readable_field, wished_handles};
 mod text;
 pub(crate) use text::Checked;
 pub(crate) use text::PublishedText;

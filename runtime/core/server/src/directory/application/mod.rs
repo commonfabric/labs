@@ -3,7 +3,7 @@
 
 mod compose;
 pub use compose::Child;
-pub(crate) use compose::{Program, Trail, passed_on, unavailable_instance, withhold_instance};
+pub(crate) use compose::{Program, Trail, passed_on, unavailable_instance};
 pub use inputs::attach;
 mod context;
 mod demand;
