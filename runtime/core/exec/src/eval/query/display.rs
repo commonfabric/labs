@@ -253,8 +253,9 @@ fn masked_fields(body: &Block, mut hidden: Vec<bool>) -> Result<Vec<u32>, Refusa
     Err(Refusal::Refused)
 }
 
-// The record in which rows receive the shared values that exceed their
-// parameters. The function that rows share makes it right before it returns.
+// A record that rows receive as their last shared value. The compiler puts
+// the values into it that exceed the parameters of a row's function. A record
+// that the author wrote can stand in the same place, and the same rules hold.
 fn packed_values(body: &Block) -> Option<ValueId> {
     let [.., packed, result] = body.instructions.as_slice() else {
         return None;
@@ -269,7 +270,7 @@ fn packed_values(body: &Block) -> Option<ValueId> {
 // Only terminal RowGet instructions feeding the returned record directly may
 // omit a read. A second use in any computation keeps the normal read checks.
 // Putting shared values into the `packed` record and taking them out reads no
-// row.
+// row, and a value from it keeps its normal checks, as a parameter does.
 fn display_reads(
     body: &Block,
     holes: &std::collections::BTreeSet<u32>,
@@ -303,7 +304,7 @@ fn display_reads(
             RecordNew { fields } if packed == Some(id) => {
                 fields.iter().for_each(|entry| used(&entry.value));
             }
-            RecordGet { record, .. } if packed == Some(*record) => {}
+            RecordGet { record, .. } if packed == Some(*record) => used(&id),
             Library { arguments, .. } => arguments.iter().for_each(used),
             OptionalSome { value }
             | OptionalGet { value }
@@ -377,6 +378,9 @@ mod tests {
         let omitted = display_reads(&row(1), &holes, Some(ValueId(1))).unwrap();
         // Only the column of the link may go without its value.
         assert_eq!(omitted, [false, false, false, false, false, true]);
+        // A shared value in the place of a link is never omitted.
+        let omitted = display_reads(&row(1), &[0].into(), Some(ValueId(1))).unwrap();
+        assert_eq!(omitted, [false; 6]);
         // Any other record keeps the normal checks.
         assert_eq!(display_reads(&row(0), &holes, Some(ValueId(1))), None);
         assert_eq!(display_reads(&row(1), &holes, None), None);

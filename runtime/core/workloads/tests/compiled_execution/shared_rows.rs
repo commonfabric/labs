@@ -702,7 +702,6 @@ fn a_private_value_stays_private_beside_many_others() {
     let shown = each(63, "<i>{s.parts.find(p => p.id === k)?.amount ?? 0}</i>");
     let ui = format!("<ul>{{s.items.map(r => <li>{shown}</li>)}}</ul>");
     let mut list = board("", &ui, "/list/0");
-    // The rows receive the last two values in one record.
     assert_eq!(parameters(&list), Some((64, 62)));
     list.fill(2, 63);
     let public = list.app.labels.public();
@@ -713,17 +712,17 @@ fn a_private_value_stays_private_beside_many_others() {
     let private = list.app.labels.intern(private).unwrap();
     let parts = list.app.relation("parts");
     let amount = list.app.field(parts, "amount");
-    // The parts are stored from the last one to the first one.
-    let rows = list.app.world.rows.iter_mut();
-    let parts = rows.filter(|(key, _)| key.relation == parts);
-    for (_, row) in parts.take(2) {
-        row.fields.get_mut(&amount).unwrap().label = private.clone();
-    }
+    // Only the last value is private. The first stored part has its amount.
+    let mut rows = list.app.world.rows.iter_mut();
+    let (_, row) = rows.find(|(key, _)| key.relation == parts).unwrap();
+    row.fields.get_mut(&amount).unwrap().label = private.clone();
     list.assert_matches_reference();
     for row in list.rows() {
         let Value::Record(fields) = &*row.value else {
             panic!("{row:?}")
         };
+        // The rows receive the last two values in one record, which has the
+        // label of everything that was read for it.
         let labels = fields.iter().map(|(_, field)| &field.label);
         let expected = (0..63).map(|k| if k < 61 { &public } else { &private });
         assert!(labels.eq(expected), "{fields:?}");

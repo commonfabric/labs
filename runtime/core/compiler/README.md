@@ -133,11 +133,12 @@ depend on the row into one function. The query calls it when it reaches the
 first row and passes its results to each row, so an empty list calculates
 nothing. Work written directly in the callback counts too.
 
-Each value reaches the row as if the row had calculated it. It keeps its label,
-and an array of references can hold more rows than an array value may. Every row
-joins the labels of everything the shared function read. A fault in the function
-fails the list even when no row uses the value. If a row would also have failed,
-the shared fault is the one reported.
+Each value reaches the row as if the row had calculated it. It keeps its label
+unless it travels in a record, as described below, and an array of references
+can hold more rows than an array value may. Every row joins the labels of
+everything the shared function read. A fault in the function fails the list even
+when no row uses the value. If a row would also have failed, the shared fault is
+the one reported.
 
 A step that can fail, such as a check that throws, takes no authorship from the
 values after it, whether or not the rows share it (LABEL-116).
@@ -150,18 +151,22 @@ These stay with the row:
   the row.
 - A new array that the callback passes to a function that changes it.
 - All work, when the pattern's body asks for an embedding or files an issue.
-- All work, when more than 62 of its results are lists of rows.
-- All work of the lists that come after the compiler looked at 262,144
-  instructions for sharing. This allowance is separate from the work budget, so
-  sharing cannot refuse a pattern that compiles without it.
+- All work, when more of its results are lists of rows than there are parameters
+  left for them, as described below.
+- All work of a list that needs more than is left of the compiler's allowance
+  for sharing, which is 262,144 instructions looked at in a build. The allowance
+  is separate from the work budget, so sharing does not use up that budget.
+
+The compiler reports the last two with a notice at the list.
 
 A function has at most 64 parameters, because the verifier keeps the parameters
 that a value comes from as the bits of one number. When the rows use more shared
 values, the last parameter before the row is a record that holds the others, and
 each row takes them out again. Single values and texts go into the record before
 lists, maps and objects do, and values that are calculated late before early
-ones. A value in the record takes on the label of the shared work after it, as
-the row's own values do. A list of rows never goes into it, because such a list
+ones. A value in the record can also take the label of what the shared work read
+for the others, so it can be more confidential than in a parameter of its own,
+and never less. A list of rows never goes into the record, because such a list
 can be longer than a list in a record.
 
 Each `filter`, `map` and rendered list shares its own values. A value that two

@@ -10,8 +10,8 @@ use std::ops::ControlFlow::{Break, Continue};
 const MAX_ATTEMPTS: usize = 8;
 
 /// The work for sharing in a build, in instructions looked at. It is fixed, so
-/// sharing cannot use up the budget of the build. The rows of a list that is
-/// reached after that repeat all their work.
+/// sharing cannot use up the budget of the build. The rows of a list that needs
+/// more than is left repeat all their work.
 pub(in crate::lower) const TOTAL_WORK: usize = 1 << 18;
 
 /// How a row obtains a value that does not depend on it.
@@ -197,10 +197,11 @@ impl Lower<'_, '_> {
     /// function of the others, which it returns. That function's results
     /// become `arguments` that precede the last parameter. The instructions
     /// up to `callback` come from the pattern's body, and no row changes
-    /// their collections.
+    /// their collections. The callback is written at `span`.
     pub(super) fn share_row_work(
         &mut self,
         f: &mut Frame,
+        span: Span,
         callback: usize,
         arguments: &mut Vec<QueryArgument>,
     ) -> Result<Option<FunctionId>> {
@@ -212,7 +213,7 @@ impl Lower<'_, '_> {
                 ins.operation.push_blocks(&mut pending);
             }
         }
-        if !self.charge_share_work(size) {
+        if !self.charge_share_work(f, span, size) {
             return Ok(None);
         }
         let mut costs = Costs {
@@ -240,7 +241,7 @@ impl Lower<'_, '_> {
         let mut limit = end;
         let mut attempts = 0;
         let Split { shared, locals } = loop {
-            if !self.charge_share_work(4 * size) {
+            if !self.charge_share_work(f, span, 4 * size) {
                 return Ok(None);
             }
             let known = pinned.len();
@@ -318,6 +319,7 @@ impl Lower<'_, '_> {
         }
         let room = MAX_PARAMETERS.saturating_sub(inputs as usize + 1);
         let Some(packed) = self.pack(&mut columns, room) else {
+            self.repeats(f, span, "its rows use too many values from outside the row");
             return Ok(None);
         };
         let packed_type =
@@ -446,11 +448,29 @@ impl Lower<'_, '_> {
         Ok(Some(function))
     }
 
-    /// Whether enough of `TOTAL_WORK` was left for this amount.
-    fn charge_share_work(&mut self, amount: usize) -> bool {
+    /// Takes this amount from what is left of `TOTAL_WORK`, if it is enough.
+    fn charge_share_work(&mut self, f: &Frame, span: Span, amount: usize) -> bool {
         let left = self.share_work.checked_sub(amount);
-        self.share_work = left.unwrap_or(0);
+        if let Some(left) = left {
+            self.share_work = left;
+        } else {
+            self.repeats(
+                f,
+                span,
+                "the pattern has too much code in and above its lists",
+            );
+        }
         left.is_some()
+    }
+
+    /// Reports a list whose rows do not share their work.
+    fn repeats(&mut self, f: &Frame, span: Span, reason: &str) {
+        self.notice(
+            &f.file,
+            span,
+            "PLAN-106",
+            &format!("Each row of this list calculates every value it uses, also those that are the same for all rows, because {reason}."),
+        );
     }
 
     /// While a function runs, a list of rows can be longer than an array value.

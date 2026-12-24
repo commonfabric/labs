@@ -1978,7 +1978,8 @@ fn replace(
             None => Ok(()),
         };
     };
-    // The rows receive in one record what exceeds their parameters.
+    // A field of a record that the rows share. The compiler makes such a record
+    // for the values that exceed the parameters of a row's function.
     if let Operation::RecordGet { record, field } = operation
         && producer(body, *record).is_none()
         && let Some(&(body, record)) = drafts.shared.get(record)

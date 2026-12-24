@@ -268,14 +268,14 @@ const total = (tasks: readonly { text: string }[]): number => {
         (r#"isUnavailable(total(s.tasks)) ? "?" : "ok""#, Some("?")),
     ] {
         let functions = format!("{FUNCTIONS}{TOTAL}");
-        // Above 64 parameters, the rows receive some values in one record.
+        // Above 64 parameters, the rows receive the last values in one record.
         for others in [0, 70] {
             let numbers = (0..others)
                 .map(|k| format!("<b>{{s.tasks.filter((u) => u.rank > {k}).length + t.rank}}</b>"));
-            // The first value uses the shared work in every case.
+            // The first and the last value use the shared work in every case.
             let list = format!(
                 "{{ [UI]: <main>{{s.tasks.map((t) =>
-                    <i>{{{value}}}{{total(s.tasks)}}{}</i>)}}</main> }}",
+                    <i>{{{value}}}{}{{total(s.tasks)}}</i>)}}</main> }}",
                 numbers.collect::<String>()
             );
             let mut tasks = Tasks::with_functions(&functions, &list);
@@ -289,7 +289,7 @@ const total = (tasks: readonly { text: string }[]): number => {
             };
             let mut fields = fields.values().map(shown);
             assert_eq!(fields.next().unwrap().as_deref(), bad, "{value}");
-            assert_eq!(fields.next().unwrap(), None);
+            assert_eq!(fields.next_back().unwrap(), None);
             let expected = (0..others).map(|k| Some((3 - k.min(2)).to_string()));
             assert!(fields.eq(expected), "{value} {others}");
         }

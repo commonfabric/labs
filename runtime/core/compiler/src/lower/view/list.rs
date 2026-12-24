@@ -2461,7 +2461,8 @@ impl<'a> Lower<'a, '_> {
         let (sources, mut arguments) =
             self.pipeline_arguments(pipe, &f, &params, &live, &guards, captures)?;
         if !wrote_capture
-            && let Some(function) = self.share_row_work(&mut f, callback, &mut arguments)?
+            && let Some(function) =
+                self.share_row_work(&mut f, arg.span(), callback, &mut arguments)?
         {
             // The shared function receives the same guarded inputs.
             for argument in &arguments {

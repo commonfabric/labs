@@ -64,7 +64,8 @@ rows use its result, and not at all for a list without rows. Work that depends o
 compares with the row, runs for each row.
 
 A function, a handler, a row's callback and a page each use at most 64 separate
-values from outside them, such as state fields and parameters. The compiler
+values from outside them, such as state fields and parameters. The event of a
+handler and the row of a callback each count as one of them. The compiler
 refuses more at the line of that code. An object counts as one value. Results
 that a row takes from work above the list, or from its own work that is the same
 for every row, do not count.

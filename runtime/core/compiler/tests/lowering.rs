@@ -4050,15 +4050,25 @@ export const App=pattern((s:PatternState<Input>)=>({[UI]:<ul>{s.xs.map(x=>{
 /// The number of parameters of the function that makes the rows, if they share
 /// work. `rows` stands for the list in the page.
 fn row_parameters(rows: &str) -> Option<usize> {
-    use commonfabric_core_ir::plan::{Operator, QueryArgument};
-    let (_, plan) = accepted(&request(&format!(
+    let page = shared_page(&format!("<ul>{{{rows}}}</ul>"));
+    let (_, plan) = accepted(&page);
+    shared_parameters(&plan)
+}
+
+fn shared_page(ui: &str) -> CompileRequest {
+    let fields = numbered(62, "", |k| format!("f{k}:number;"));
+    request(&format!(
         r#"
 import {{pattern,UI,type PatternState}} from "@commonfabric/pattern-language";
 interface Item {{ n:number }}
-interface Input {{ xs:Item[]; words:string[] }}
+interface Input {{ xs:Item[]; words:string[]; {fields} }}
 function count(items:readonly Item[],n:number):number {{let c=0;for(const item of items)if(item.n>n)c+=1;return c;}}
-export const App=pattern((s:PatternState<Input>)=>({{[UI]:<ul>{{{rows}}}</ul>}}));"#
-    )));
+export const App=pattern((s:PatternState<Input>)=>({{[UI]:<main>{ui}</main>}}));"#
+    ))
+}
+
+fn shared_parameters(plan: &ExecutablePlan) -> Option<usize> {
+    use commonfabric_core_ir::plan::{Operator, QueryArgument};
     let nodes = plan.queries.values().flat_map(|query| &query.nodes);
     let mut counts = nodes.filter_map(|node| match &node.operator {
         Operator::Project {
@@ -4102,6 +4112,17 @@ fn rows_share_more_values_than_a_function_has_parameters() {
 }
 
 #[test]
+fn rows_share_values_beside_many_direct_inputs() {
+    // The parameters are the inputs, the words, the shared values and the row.
+    for (inputs, parameters) in [(60, Some(64)), (61, Some(64)), (62, None)] {
+        let direct = numbered(inputs, "", |k| format!("<i>{{s.f{k}+x.n}}</i>"));
+        let shared = "{s.words.indexOf('a')+x.n}{s.words.indexOf('b')+x.n}";
+        let rows = format!("s.xs.map(x=><li>{direct}{shared}</li>)");
+        assert_eq!(row_parameters(&rows), parameters, "{inputs}");
+    }
+}
+
+#[test]
 fn rows_share_many_values_on_either_side_of_a_step_that_can_throw() {
     let values = numbered(70, "", |k| format!("const v{k}=s.words.indexOf('{k}');"));
     let cells = numbered(70, "", |k| format!("<i>{{v{k}+x.n}}</i>"));
@@ -4122,8 +4143,20 @@ fn rows_repeat_their_work_if_no_record_can_hold_it() {
             format!("const l{k}=s.xs.filter(y=>y.n>{k});")
         });
         let cells = numbered(count, "", |k| format!("<i>{{count(l{k},x.n)}}</i>"));
-        let rows = format!("s.xs.map(x=>{{{lists} return <li>{cells}</li>;}})");
-        assert_eq!(row_parameters(&rows), parameters, "{count}");
+        let page = shared_page(&format!(
+            "{{s.xs.map(x=>{{{lists} return <li>{cells}</li>;}})}}"
+        ));
+        let (build, plan) = accepted(&page);
+        assert_eq!(shared_parameters(&plan), parameters, "{count}");
+        // The author learns that the work is repeated.
+        let notices = build
+            .diagnostics
+            .iter()
+            .map(|d| (&d.severity, d.rule.as_str()));
+        let expected = parameters
+            .is_none()
+            .then_some((&Severity::Notice, "PLAN-106"));
+        assert_eq!(notices.collect::<Vec<_>>(), Vec::from_iter(expected));
     }
 }
 
@@ -4168,10 +4201,11 @@ export const App=pattern((s:PatternState<Input>)=>({{[UI]:<ul>
 </ul>}}));"#
         ))
     };
-    // The page, a row in it, a function and a handler.
-    for (case, line) in [6, 7, 4, 5].into_iter().enumerate() {
-        accepted(&compile(60, case));
-        let error = refused(&compile(70, case), "PLAN-61");
+    // The page, a row in it, a function and a handler. A row is one value for
+    // its callback, and an event and `sum` are two for the handler.
+    for (case, (line, most)) in [(6, 64), (7, 63), (4, 64), (5, 62)].into_iter().enumerate() {
+        accepted(&compile(most, case));
+        let error = refused(&compile(most + 1, case), "PLAN-61");
         assert_eq!(error.line, line, "{error:?}");
         assert!(error.message.contains("at most 64"), "{error:?}");
     }
