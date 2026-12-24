@@ -37,13 +37,42 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 const SCOPED: &str = r#"
-import {pattern,handler,type PatternState,type Default,type PerUser,type PerSession,UI} from "@commonfabric/pattern-language";
-type State = {title:string;items:Default<{name:string;selected:PerUser<Default<boolean,false>>;open:PerSession<Default<boolean,false>>}[],[]>};
+import {pattern,handler,type PatternState,type Default,type PerUser,type PerSession,type Text,UI} from "@commonfabric/pattern-language";
+type Item = {name:string;selected:PerUser<Default<boolean,false>>;open:PerSession<Default<boolean,false>>;
+  note:PerUser<Default<string,"nothing">>;draft:PerSession<Default<string,"nothing">>;
+  body:PerUser<Default<Text,"nothing">>;sketch:PerSession<Default<Text,"nothing">>};
+type State = {title:string;items:Default<Item[],[]>};
 const change = handler<{},State>((_,s)=>{
   s.items.push({name:"item"});
   for (const item of s.items) {
     item.selected=true;
     item.open=true;
+    for (const text of ["private", "private text"]) {
+      item.note=text;
+      item.draft=text;
+      item.body=text;
+      item.sketch=text;
+    }
+  }
+});
+export const Page = pattern((s:PatternState<State>)=>({
+  [UI]: <section><button onClick={change(s)}>{s.title}</button>
+    {s.items.map(item=><p>{item.open?"changed":item.selected?"selected":"clear"}</p>)}</section>
+}));
+"#;
+
+/// The handler gives both rows their scoped fields with the row itself. Those of
+/// the second row are the defaults.
+const PUSHED: &str = r#"
+import {pattern,handler,type PatternState,type Default,type PerUser,type PerSession,type Text,UI} from "@commonfabric/pattern-language";
+type Item = {name:string;selected:PerUser<Default<boolean,false>>;open:PerSession<Default<boolean,false>>;
+  note:PerUser<Default<string,"nothing">>;draft:PerSession<Default<string,"nothing">>;
+  body:PerUser<Default<Text,"nothing">>;sketch:PerSession<Default<Text,"nothing">>};
+type State = {title:string;items:Default<Item[],[]>};
+const change = handler<{},State>((_,s)=>{
+  for (const on of [true,false]) {
+    const text = on ? "private" : "nothing";
+    s.items.push({name:"item", selected:on, open:on, note:text, draft:text});
   }
 });
 export const Page = pattern((s:PatternState<State>)=>({
@@ -55,6 +84,11 @@ export const Page = pattern((s:PatternState<State>)=>({
 #[tokio::test]
 async fn occurrence_columns_use_the_engine_and_isolate_same_user_sessions() -> HostResult<()> {
     exercise(SCOPED, false).await
+}
+
+#[tokio::test]
+async fn a_new_row_keeps_the_scoped_fields_that_its_creator_gave() -> HostResult<()> {
+    exercise(PUSHED, false).await
 }
 
 #[tokio::test]
@@ -143,6 +177,7 @@ fn contains(bytes: &[u8], text: &str) -> bool {
 }
 
 async fn exercise(source: &str, follow: bool) -> HostResult<()> {
+    let scoped = source == SCOPED || source == PUSHED;
     let dir = tempfile::tempdir()?;
     let directory = Directory::open(
         dir.path(),
@@ -406,7 +441,7 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
         }
     }
     let observed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    if source == CALL || source == SCOPED {
+    if source == CALL || scoped {
         let count = observed.clone();
         shared
             .turn(space)
@@ -460,7 +495,7 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
             frame.deltas.iter().any(|d| contains(&d.delta, "changed")),
             "{frame:?}"
         );
-        if source == SCOPED {
+        if scoped {
             assert_eq!(observed.load(std::sync::atomic::Ordering::SeqCst), 1);
             let (_tab, reply) = subscribe(instances[1], 1).await?;
             let ServerMessage::First(first) = reply else {
@@ -484,15 +519,44 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
             }
             Ok(rows)
         })?;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].owner, instances[1]);
-        if source == SCOPED {
+        assert_eq!(rows.len(), if source == PUSHED { 2 } else { 1 });
+        assert!(rows.iter().all(|row| row.owner == instances[1]));
+        if scoped {
             let fields = &lock.fields[&lock.relations.active["entry#Page.items"]].active;
-            for name in ["selected", "open"] {
-                assert_eq!(
-                    rows[0].fields[&fields[name]],
-                    commonfabric_core_store::schema::Value::Bool(false)
-                );
+            use commonfabric_core_store::schema::Value;
+            for (name, default) in [
+                ("selected", Value::Bool(false)),
+                ("open", Value::Bool(false)),
+                ("note", Value::Text(b"nothing".to_vec())),
+                ("draft", Value::Text(b"nothing".to_vec())),
+                ("body", Value::Text(b"nothing".to_vec())),
+                ("sketch", Value::Text(b"nothing".to_vec())),
+            ] {
+                for row in &rows {
+                    assert_eq!(row.fields[&fields[name]], default, "{name}");
+                }
+            }
+            // Only one row has values of the person who pressed.
+            use commonfabric_core_ir::{
+                identity::Id,
+                plan::{FieldId, FieldUse, LineageId, RelationId, decode_executable},
+            };
+            let plan = decode_executable(&live.core.executable_bytes(plan)?.unwrap()).unwrap();
+            let ids: Vec<_> = rows.iter().map(|row| Id::from_bytes(row.id)).collect();
+            for name in ["selected", "note"] {
+                let column = FieldUse {
+                    relation: RelationId(lock.relations.active["entry#Page.items"]),
+                    field: FieldId(fields[name]),
+                };
+                let own = live.core.store().read(|s| {
+                    let key = commonfabric_core_store::instances::StateKey {
+                        site: crate::exec_core::columns::flag_key(&plan, &column),
+                        lineage: LineageId(lineage),
+                        partition: &key(1).did().digest(),
+                    };
+                    s.owned_state(key, &ids)
+                })?;
+                assert_eq!(own.len(), 1, "{name} {own:?}");
             }
         }
     }

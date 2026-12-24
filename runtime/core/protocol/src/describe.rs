@@ -650,7 +650,7 @@ pub fn remove_sealed_rows(
     let mut kept = 0;
     for (delta, record) in frame.deltas[total - rows..]
         .iter()
-        .zip(bindings.chunks_exact(ROW_BINDING_BYTES))
+        .zip(bindings.as_chunks::<ROW_BINDING_BYTES>().0)
     {
         let (sub, _) = RowBinding::read(&mut Reader::payload(record))?;
         if sub != delta.sub_id {
@@ -1105,7 +1105,9 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .as_bytes()
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap())
                     .collect::<Vec<_>>();
                 if bytes[5] == 0 {

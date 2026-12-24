@@ -2952,6 +2952,8 @@ interface CFAlertElement extends CFHTMLElement {}
 interface CFVStackElement extends CFHTMLElement {}
 interface CFMessageInputElement extends CFHTMLElement {}
 interface CFSubmitInputElement extends CFHTMLElement {}
+interface CFPersonInputElement extends CFHTMLElement {}
+interface CFPeopleElement extends CFHTMLElement {}
 interface CFPatternInstallElement extends CFHTMLElement {}
 interface CFToolbarElement extends CFHTMLElement {}
 interface CFKbdElement extends CFHTMLElement {}
@@ -3368,6 +3370,18 @@ interface CFMessageInputAttributes<T> extends CFHTMLAttributes<T> {
   "size"?: "xs" | "sm" | "md" | "lg" | "xl" | CellLike<string>;
   "appearance"?: "rounded";
   "oncf-send"?: EventHandler<{ message: string }>;
+}
+
+/** A finder for one person; compiled views declare its row properties. */
+interface CFPersonInputAttributes<T> extends CFHTMLAttributes<T> {
+  "placeholder"?: string;
+  "allowAddress"?: boolean;
+  "includeSelf"?: boolean;
+}
+
+/** A group of people as a row of faces; compiled views declare its lists. */
+interface CFPeopleAttributes<T> extends CFHTMLAttributes<T> {
+  "max"?: number;
 }
 
 interface CFSubmitInputAttributes<T> extends CFHTMLAttributes<T> {
@@ -5350,6 +5364,14 @@ declare global {
       "cf-submit-input": CFDOM.DetailedHTMLProps<
         CFSubmitInputAttributes<CFSubmitInputElement>,
         CFSubmitInputElement
+      >;
+      "cf-person-input": CFDOM.DetailedHTMLProps<
+        CFPersonInputAttributes<CFPersonInputElement>,
+        CFPersonInputElement
+      >;
+      "cf-people": CFDOM.DetailedHTMLProps<
+        CFPeopleAttributes<CFPeopleElement>,
+        CFPeopleElement
       >;
       "cf-pattern-install": CFDOM.DetailedHTMLProps<
         CFPatternInstallAttributes<CFPatternInstallElement>,

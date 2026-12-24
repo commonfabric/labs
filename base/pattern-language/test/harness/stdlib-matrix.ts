@@ -743,6 +743,45 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     "export function probe() { const value = [3, 4]; value[1] = 5; return value; }",
     [3, 5],
   ),
+  "two names of one array": admitted(
+    `function drop(list: number[]) { list.pop(); list[0] = 5; }
+    export function probe() {
+      const list = [3, 1, 2], same = list, copy = [...list], held = { list, other: [list] };
+      same.push(4);
+      if (list.length > 3) same.sort((a, b) => b - a);
+      for (const inner of held.other) inner.unshift(copy.length);
+      drop(held.list);
+      copy[0] = 9;
+      return { list, same, copy, held: held.list, taken: list.splice(1, 1) };
+    }`,
+    {
+      list: [5, 3, 2],
+      same: [5, 3, 2],
+      copy: [9, 1, 2],
+      held: [5, 3, 2],
+      taken: [4],
+    },
+  ),
+  "an array of the state and one of an event": stepped(
+    `
+      import { type Default, handler, pattern, type PatternState } from "@commonfabric/pattern-language";
+      interface State { stored: Default<number[], []>; seen: Default<number[], []> }
+      const set = handler<{ list: number[] }, State>(({ list }, state) => { state.stored = list; });
+      const change = handler<{ list: number[] }, State>(({ list }, state) => {
+        const sent = list.slice(), stored = state.stored.slice(), kept = [...stored];
+        state.stored = kept;
+        sent.pop();
+        stored.reverse();
+        kept.push(100);
+        state.seen = [...list, ...sent, ...state.stored, ...stored];
+      });
+      export default pattern((state: PatternState<State>) => ({
+        stored: state.stored, seen: state.seen, set: set(state), change: change(state),
+      }));
+    `,
+    "ada.sends(app.set, { list: [1, 2] }), ada.sends(app.change, { list: [7, 8] }), ada.sees(app.stored, [1, 2]), " +
+      "ada.sees(app.seen, [7, 8, 7, 1, 2, 2, 1])",
+  ),
   "array destructuring": expression(
     "[first ?? 0, rest.length]",
     [3, 2],
@@ -759,8 +798,8 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     'const value = { n: 2, text: "a" };',
   ),
   "rest of a record": expression(
-    "[n, rest.text]",
-    [2, "a"],
+    "[String(n), rest.text]",
+    ["2", "a"],
     'const value = { n: 2, text: "a" }; const { n, ...rest } = value;',
   ),
   "map and set iteration": expression(
@@ -798,6 +837,35 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     const edit = handler<number, State>((value, state) => { const row = state.rows.at(0); if (row) row.n = value; });
     export default pattern((state: PatternState<State>) => ({ values: state.rows.map((row) => row.n), add: add(state), edit: edit(state) }));`,
     `ada.sends(app.add, 2), ada.sends(app.add, 3), ada.sends(app.edit, 7), ada.sees(app.values, [7, 3])`,
+    { inputs: "{ rows: [] }" },
+  ),
+  "a patch of the state and of a row": stepped(
+    `import { type Collection, type Default, handler, pattern, type PatternState } from "${authoring}";
+    interface Row { a: string; b: string; note?: string }
+    interface State { rows: Collection<Row>; edits: Default<number, 0>; last: Default<string, ""> }
+    const add = handler<{ a: string; b: string }, State>((row, state) => { state.rows.push(row); });
+    const swap = handler<void, State>((_, state) => {
+      const row = state.rows.at(0);
+      if (row) Object.assign(row, { a: row.b, b: row.a });
+    });
+    const edit = handler<{ a?: string; note?: string }, State>((patch, state) => {
+      const row = state.rows.at(0);
+      if (row) Object.assign(row, { b: "kept", ...patch });
+      Object.assign(state, { edits: state.edits + 1, last: patch.note ?? "none" });
+    });
+    const clear = handler<void, State>((_, state) => {
+      const row = state.rows.at(0);
+      if (row) Object.assign(row, { note: undefined });
+    });
+    export default pattern((state: PatternState<State>) => ({
+      rows: state.rows.map((row) => row.a + row.b + (row.note ?? "-")),
+      edits: state.edits, last: state.last,
+      add: add(state), swap: swap(state), edit: edit(state), clear: clear(state),
+    }));`,
+    `ada.sends(app.add, { a: "1", b: "2" }), ada.sends(app.swap, undefined), ada.sees(app.rows, ["21-"]),
+    ada.sends(app.edit, { note: "n" }), ada.sees(app.rows, ["2keptn"]), ada.sees(app.last, "n"),
+    ada.sends(app.edit, { a: "x" }), ada.sees(app.rows, ["xkeptn"]), ada.sees(app.last, "none"),
+    ada.sends(app.clear, undefined), ada.sees(app.rows, ["xkept-"]), ada.sees(app.edits, 2)`,
     { inputs: "{ rows: [] }" },
   ),
   "unknown array method": rejected(

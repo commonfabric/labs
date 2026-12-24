@@ -10,7 +10,15 @@ import {
   UnavailableValue,
   writeAttribute,
 } from "../src/render/sinks.ts";
-import { element, fixture, key, mount, setHole, template } from "./fixtures.ts";
+import {
+  element,
+  fixture,
+  key,
+  listNode,
+  mount,
+  setHole,
+  template,
+} from "./fixtures.ts";
 
 describe("sinks", () => {
   describe("the template render surface", () => {
@@ -622,7 +630,118 @@ describe("sinks", () => {
     expect(root.childNodes).toEqual([]);
   });
 
-  it("rejects nonstatic, executable and resource-bearing SVG nodes", () => {
+  it("writes the computed values of an SVG and leaves out a refused one", () => {
+    const { root, renderer } = fixture();
+    renderer.registerTemplate(
+      key(1),
+      template(
+        element("svg", [
+          element("circle", [], [
+            ["cx", { kind: "Hole", hole: 0 }],
+            ["fill", { kind: "Hole", hole: 1 }],
+          ]),
+        ]),
+        [{ kind: "Attribute" }, { kind: "Attribute" }],
+      ),
+    );
+    expect(renderer.apply([
+      mount(1, 1),
+      setHole(1, 0, 4),
+      setHole(1, 1, "#27476b"),
+    ])).toEqual([]);
+    const [circle] = root.descendants("circle");
+    expect(circle.getAttribute("cx")).toBe("4");
+    expect(circle.getAttribute("fill")).toBe("#27476b");
+    expect(renderer.apply([setHole(1, 1, "url(#private)")])).toEqual([{
+      kind: "sink-violation",
+      changeIndex: 0,
+      templateKey: key(1),
+      hole: 1,
+      declaration: "fill",
+    }]);
+    expect(root.descendants("circle")).toEqual([circle]);
+    expect(circle.getAttribute("cx")).toBe("4");
+    expect(circle.getAttribute("fill")).toBeNull();
+    expect(renderer.apply([setHole(1, 1, "red")])).toEqual([]);
+    expect(circle.getAttribute("fill")).toBe("red");
+  });
+
+  it("puts the shapes of a region and of a list into the SVG namespace", () => {
+    const { root, renderer } = fixture();
+    const shape = (tag: string) =>
+      template(
+        element(tag, [], [["stroke", { kind: "Hole", hole: 0 }]]),
+        [{ kind: "Attribute" }],
+      );
+    renderer.registerTemplate(
+      key(1),
+      template(
+        element("svg", [element("g", [
+          listNode,
+          { kind: "Region", selector: 0, arms: new Map([[1, 3]]) },
+        ])]),
+        [{ kind: "Text" }],
+      ),
+    );
+    renderer.registerTemplate(
+      key(2),
+      template({
+        kind: "Fragment",
+        children: [
+          element("line"),
+          { kind: "Region", selector: 0, arms: new Map([[1, 3]]) },
+        ],
+      }, [{ kind: "Text" }]),
+    );
+    renderer.registerTemplate(key(3), shape("ellipse"));
+    const list = { instance: 1, list: 0 };
+    expect(renderer.apply([
+      mount(1, 1),
+      { kind: "SetRegion", instance: 1, region: 0, arm: 1 },
+      setHole({ instance: 1, region: 0 }, 0, "red"),
+      // This region is filled before its row is inserted into the drawing.
+      mount(2, 2, { kind: "list-item", list }),
+      { kind: "SetRegion", instance: 2, region: 0, arm: 1 },
+      setHole({ instance: 2, region: 0 }, 0, "blue"),
+      { kind: "ListInsert", list, key: "a", item: 2 },
+    ])).toEqual([]);
+    const namespaces = ["line", "ellipse"].flatMap((tag) =>
+      root.descendants(tag).map((node) => node.namespaceURI)
+    );
+    expect(namespaces).toEqual(Array(3).fill("http://www.w3.org/2000/svg"));
+    expect(
+      root.descendants("ellipse").map((node) => node.getAttribute("stroke")),
+    ).toEqual(["blue", "red"]);
+  });
+
+  it("refuses HTML in a region of an SVG, and a shape outside of one", () => {
+    for (
+      const [outer, inner] of [["svg", "p"], ["svg", "cf-card"], [
+        "div",
+        "path",
+      ]]
+    ) {
+      const { root, renderer } = fixture();
+      renderer.registerTemplate(
+        key(1),
+        template(
+          element(outer, [
+            { kind: "Region", selector: 0, arms: new Map([[1, 2]]) },
+          ]),
+          [{ kind: "Text" }],
+        ),
+      );
+      renderer.registerTemplate(key(2), template(element(inner)));
+      const issues = renderer.apply([
+        mount(1, 1),
+        { kind: "SetRegion", instance: 1, region: 0, arm: 1 },
+      ]);
+      expect(issues.map((issue) => issue.kind)).toEqual(["invalid-template"]);
+      expect(root.descendants(inner)).toEqual([]);
+    }
+  });
+
+  it("rejects executable and resource-bearing SVG nodes", () => {
     for (
       const child of [
         element("foreignObject"),
@@ -632,13 +751,26 @@ describe("sinks", () => {
         ...["onclick", "href", "xlink:href", "fill", "style"].map((name) =>
           element("path", [], [[name, { kind: "Constant", value: 0 }]])
         ),
-        element("path", [], [["d", { kind: "Hole", hole: 0 }]]),
+        ...["href", "style", "onclick", "role", "transform", "class"].map((
+          name,
+        ) => element("path", [], [[name, { kind: "Hole", hole: 0 }]])),
+        ...[1, 2, 3].map((hole) =>
+          element("path", [], [["fill", { kind: "Hole", hole }]])
+        ),
+        { kind: "Text", value: "words" } as const,
+        { kind: "Hole", hole: 4 } as const,
       ]
     ) {
       const { root, renderer } = fixture();
       renderer.registerTemplate(
         key(1),
-        template(element("svg", [child]), [{ kind: "Attribute" }]),
+        template(element("svg", [child]), [
+          { kind: "Attribute" },
+          { kind: "Style" },
+          { kind: "Url" },
+          { kind: "ComponentProperty", property: "fill" },
+          { kind: "Text" },
+        ]),
         new Map([[0, "url(/x)"]]),
       );
       expect(renderer.apply([mount(1, 1)])[0].kind).toBe("invalid-template");

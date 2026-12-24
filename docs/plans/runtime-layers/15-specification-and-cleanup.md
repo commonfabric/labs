@@ -53,7 +53,7 @@ their plan starts.
 
 | | Pull request | What it has to say | Carried out by |
 | --- | --- | --- | --- |
-| 1 | L, small | Following a link is the person's act (text in plan 14) | 14.1 for private bookmarks, 14.3 |
+| 1 | L, small: specs#172 | Following a link is the person's act (CFC §8.10.8) | 14.1 for private bookmarks, 14.3 |
 | 2 | specs#161, one option to choose | Only the person concerned may read the answer that they may not read a value | 1.5 for `isRefused` |
 | 3 | specs#157, as it is | A release removes a clause only if it covers every alternative | 3.2 |
 | 4 | specs#158, amended | A press on a declared control publishes what the control showed, without an endorsement. The audience of a field without readers is the members of its space, and one of them may lift `Space(X)` (texts in plan 3) | 3.2, 3.4 |
@@ -62,7 +62,7 @@ their plan starts.
 | 7 | E | A refused list withholds its place and not the page (§8.17.2) | 1.6 |
 | 8 | specs#50, one sentence | The runtime names no second author for an unchanged value | 4.2 for `attest`, 4.3 |
 | 9 | B | Members change by a press that showed person, role and space, or by what F accepts. An event may come from a person without a role if the code declares it | 10.2, 10.5 |
-| 10 | F | An agent's statement is evidence that its person asked for an act. It can release what the agent read, for now, with a reason, although §3.8.4 asks for more. It is weaker than a command, and the person's policy says for which acts it is enough (text in plan 8; §3.8.4, §4.9.6, §18.3.6) | 8.9 |
+| 10 | F | An agent's statement is evidence that its person asked for an act. It can release what the agent read, for now, with a reason, although §3.8.4 asks for more. It also releases that the agent acted, for this one act, and is accepted with an act that is not an event. It is weaker than a command, and the person's policy says for which acts it is enough (text in plan 8; §3.8.4, §4.9.6, §18.3.6) | 8.9 |
 | 11 | specs#169, amended | A declared control gives a command, also for acts outside the space | 8.5, 8.6, 8.8 |
 | 12 | D | The label of a saved revision, and the evidence that a restored value keeps | 11.8, 11.11 |
 | 13 | C | A signed statement that a server carries is evidence of the acting person. How long a membership answer holds. Opening an embedded address tells its server | 9.6 |

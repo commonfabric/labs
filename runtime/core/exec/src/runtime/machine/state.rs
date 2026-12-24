@@ -10,6 +10,7 @@ use commonfabric_core_kernel::{
     FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, TimedLabel,
     decisions::authorize_write, integrity_satisfies_floor, ref_writes::Writer,
 };
+use commonfabric_core_store::schema::projection::{Creation, Place};
 
 use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::{
@@ -1720,7 +1721,12 @@ impl Machine<'_, '_, '_> {
             return Err(Failure::invalid_plan());
         }
         let (id, ordinal) = self.next_id(site)?;
-        self.overlay.reads.allocations.insert(id, (site, ordinal));
+        let created = Creation {
+            site,
+            ordinal,
+            place: self.place.take().map(Place::new),
+        };
+        self.overlay.reads.allocations.insert(id, created);
         Ok(id)
     }
 
