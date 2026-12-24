@@ -1661,14 +1661,16 @@ impl Execution<'_> {
             reader
                 .read(|s| crate::exec_core::columns::flags(s, plan, &principal, &mut rows))
                 .ok()?;
-            if let Some(peer) = peer {
+            // The merge of a branch has no live space. It reads the defaults, as
+            // the branch did.
+            if let (Some(peer), Some(core)) = (peer, self.core) {
                 let flags = peer.columns.lock().ok()?;
                 for row in &mut rows {
                     for (field, scope) in &plan.interface.field_scopes {
                         if *scope == Scope::PerSession
                             && row.relation == field.relation
                             && let Some(value) = flags.get(&(
-                                self.core?.space_id(),
+                                core.space_id(),
                                 instance,
                                 installed.hash,
                                 row.row.id,

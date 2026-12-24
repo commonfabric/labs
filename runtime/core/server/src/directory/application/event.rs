@@ -3964,8 +3964,10 @@ impl Execution<'_> {
                             Scope::PerUser if installed.branch.is_none() => {
                                 effects.flag(plan, &k, &column, value)
                             }
+                            // The merge of a branch has no live space.
                             Scope::PerSession
                                 if installed.branch.is_none()
+                                    && self.core.is_some()
                                     && matches!(input, Input::Verb(..))
                                     && peer.is_some() =>
                             {
