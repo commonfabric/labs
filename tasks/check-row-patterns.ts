@@ -58,7 +58,7 @@ export async function compilerPath(): Promise<string> {
   const bin = Deno.env.get("CF_TEST_BIN_DIR");
   if (bin) return join(bin, "commonfabric-compiler");
   const target = Deno.env.get("CARGO_TARGET_DIR") ??
-    join(REPO_ROOT, ".ci-cache/build/row-patterns");
+    join(REPO_ROOT, "runtime/core/target");
   return await buildCompiler(REPO_ROOT, target);
 }
 
@@ -75,8 +75,7 @@ export async function buildCompiler(
       "build",
       "--quiet",
       "--locked",
-      "-p",
-      "commonfabric-core-compiler",
+      "--workspace",
       "--bin",
       "commonfabric-compiler",
     ],

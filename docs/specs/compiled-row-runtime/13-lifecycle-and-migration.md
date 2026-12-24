@@ -787,10 +787,15 @@ an outcome, a retry key, and a place in the batch log
   where both are in one space, and no instance moves from one lineage to
   the other.
 - **LIFE-72.** A space may hold a lineage with no instance: a pattern that
-  was saved and not yet used. An owner reads its bundle with `source`,
-  whether or not any subscription carries the plan. This adds the owner
-  to those [LABEL-96](08-labels-and-policy.md) admits, and is a row of
-  [Rulings needed](08-labels-and-policy.md#rulings-needed).
+  was saved and not yet used, or one whose instances were removed. An
+  owner reads its bundle with `source`, whether or not any subscription
+  carries the plan. This adds the owner to those
+  [LABEL-96](08-labels-and-policy.md) admits, and is a row of
+  [Rulings needed](08-labels-and-policy.md#rulings-needed). Rows that
+  the space holds for a lineage with no instance do not keep the space or
+  its other instances from opening, also after the lineage is forgotten.
+  A statement about a removed entity can be such a row
+  ([DATA-54](05-data-model.md#removal)).
 - **LIFE-73.** No message writes a field by its address. A tool changes a
   row only through a verb that a pattern or the space instance exports.
   A tool that presents writes through another interface, such as files,
@@ -1019,7 +1024,10 @@ an outcome, a retry key, and a place in the batch log
   `recover`. `recover` without evidence is refused.
 - **T-LIFE-20. A lineage with no instance.** After a save and before any
   instance, `lineages` lists the lineage, an owner's `source` returns
-  the bundle, and a `writer`'s `source` gets the uniform refusal.
+  the bundle, and a `writer`'s `source` gets the uniform refusal. After
+  an instance with rows is removed, and after its lineage is forgotten,
+  another instance in the space is read and written as before, also
+  after a restart.
 - **T-LIFE-21. No other write.** Every message kind is sent with an
   address of a field and a value: none changes the field. The mount
   returns from a write only after the outcome, and returns an error for

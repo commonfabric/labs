@@ -197,7 +197,7 @@ impl<'a> Lower<'a, '_> {
             }
             let target = values.remove(&receiver).unwrap();
             let event = self.event_record(&mut inner, ty, values);
-            self.send_member(&mut inner, m.span, target, interface, verb, event);
+            self.send_member(&mut inner, m.span, target, interface, verb, event)?;
             let result = self.ty(TypeDef::Unit);
             let function = self.finish(inner, result, true)?;
             let effects = self.plan.functions[function.0 as usize].effects.clone();
@@ -2714,6 +2714,7 @@ impl<'a> Lower<'a, '_> {
                 name: format!("output {name}"),
                 value,
                 branch: f.branch.clone(),
+                earlier: f.earlier.clone(),
                 ceiling,
                 dynamic,
             });
@@ -3269,6 +3270,14 @@ fn needs_iteration(block: &Block) -> bool {
     })
 }
 
+/// Whether a loop starts each pass with the arguments of the pass before. No
+/// argument bounds the passes of such a loop, so it can run until the fuel ends.
+fn repeats(body: &Block) -> bool {
+    matches!(&body.exit, Exit::Branch { target }
+        if target.kind == BranchKind::Continue
+            && target.arguments.iter().zip(0..).all(|(arg, i)| arg.0 == i))
+}
+
 fn compact_block(
     functions: &[Function],
     block: &mut Block,
@@ -3536,7 +3545,9 @@ fn retain_projection(
                     || matches!(&ins.operation, Operation::ArraySort { array, .. } if array == id))
         };
         let used = match &ins.operation {
-            Operation::Loop { body, .. } if ins.result.is_none() => needs_iteration(body),
+            Operation::Loop { body, .. } if ins.result.is_none() => {
+                needs_iteration(body) || repeats(body)
+            }
             Operation::Call { .. } if ins.result.is_none() => false,
             _ => ins.result.is_none() || live.contains(&ValueId(next)),
         } || effects.operation(&ins.operation, &private).is_break();
