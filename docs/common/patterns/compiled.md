@@ -299,15 +299,15 @@ A new instance starts with public data only:
   the pattern behind it.
 
 An instance can store a `PatternRef` that another instance gave it. Two such
-references are equal if they name the same version of the pattern, bind the same
-instances, and the same person bound them. A stored reference does not need the
-instance that supplied it. After an update of the source that has the pattern,
-it gives the version that the space runs. If the updated source no longer has
-the pattern, if a bound instance is removed, or if a bound instance no longer
-gives what the pattern needs, a view paints nothing for the reference, and the
-server refuses an event that creates an instance from it with `policy`. The same
-refusal applies if the pattern now requires an input that nothing binds. The
-rest of the view and the other rows stay as they are.
+references are equal if they name the same pattern in the same version of the
+same source, bind the same instances, and the same person bound them. A stored
+reference does not need the instance that supplied it. After an update of the
+source that has the pattern, it gives the version that the space runs. If the
+updated source no longer has the pattern, if a bound instance is removed, or if
+a bound instance no longer gives what the pattern needs, a view paints nothing
+for the reference, and the server refuses an event that creates an instance from
+it with `policy`. The same refusal applies if the pattern now requires an input
+that nothing binds. The rest of the view and the other rows stay as they are.
 
 `cf test` shows the values of an instance that a handler created. It does not run
 the events of that instance, so a test cannot call its verbs, and its `once` and

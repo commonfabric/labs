@@ -321,7 +321,13 @@ impl Patterns {
     }
 
     /// Whether a bound instance is there and gives what the pattern needs.
-    fn fits(&mut self, live: &Live, pattern: &Declaration, input: InputId, value: &Datum) -> bool {
+    pub(super) fn fits(
+        &mut self,
+        live: &Live,
+        pattern: &Declaration,
+        input: InputId,
+        value: &Datum,
+    ) -> bool {
         let Value::Reference(Reference::Handle(id)) = *value.value else {
             return false;
         };

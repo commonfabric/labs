@@ -425,9 +425,13 @@ fn planner_posts_one_poll_twice() {
                 .unwrap();
             let mut f = space.read(&d, &lunch, "Ada");
             let (handler, event) = f
-                .receive(&p, &d, &posted.changes[0], &mut space.labels, |site, ..| {
-                    site
-                })
+                .receive(
+                    &p,
+                    &d,
+                    &posted.changes[0],
+                    &mut space.labels,
+                    |site, _, _, _| site,
+                )
                 .unwrap();
             let append = f
                 .run(
@@ -792,7 +796,13 @@ fn installer_binds_before_open() {
             .unwrap();
         let mut f = space.read(&d, &lunch, actor);
         let (handler, event) = f
-            .receive(&p, &d, &sent.changes[0], &mut space.labels, |site, ..| site)
+            .receive(
+                &p,
+                &d,
+                &sent.changes[0],
+                &mut space.labels,
+                |site, _, _, _| site,
+            )
             .unwrap();
         let result = f.run(
             &d,

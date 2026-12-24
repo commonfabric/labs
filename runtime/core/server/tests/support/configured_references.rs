@@ -83,6 +83,11 @@ const send = handler<{name:string},State>(({name},{to,team})=>{
     to.install({name, kind:Banner.bind({team}), form:Reply.bind({team})});
 });
 "#;
+const NO_OFFERS: &str = r#"
+const send = handler<{name:string},State>((_,{to})=>{
+    if (to===undefined) throw new Error("Missing chat.");
+});
+"#;
 const OWN_VERB: &str = "export const Page = pattern((s:PatternState<State>)=>({send:send(s),";
 
 /// Shows two chats.
@@ -516,10 +521,8 @@ async fn an_offer_gives_the_version_that_the_space_runs() {
             ),
         ],
     );
-    // This version has the two patterns under other names.
-    let other = source
-        .replace("Banner", "Poster")
-        .replace("Reply", "Answer");
+    // This version has the two patterns no more.
+    let without = changed(&source, &[(OWN_OFFERS, NO_OFFERS)]);
     let mut save = async |room: &mut Room, source: &str, revision| {
         let n = room.next();
         let saved = upgrade(&mut room.owner, room.space, source, &lock, n, revision).await;
@@ -542,7 +545,7 @@ async fn an_offer_gives_the_version_that_the_space_runs() {
     assert_eq!(room.page(&["one", "Team ", "Reds"]).await, [1; 3]);
     room.open("one").await;
     assert_eq!(room.export("titles", &["The Reds"]).await, [1]);
-    save(&mut room, &other, 2).await;
+    save(&mut room, &without, 2).await;
     assert_eq!(room.page(&["one", "Reds"]).await, [1, 0]);
     assert_eq!(room.try_open("one").await, Some(ReasonClass::Policy));
 }

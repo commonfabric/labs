@@ -2995,22 +2995,24 @@ pub(super) fn capture(
     };
     let origin = origins.get(*use_id).ok_or("Unknown configuration")?;
     let host = Program::load(live, installed).ok_or("Missing host")?;
-    let child = pattern::Patterns::default().find(live, origin);
+    let mut patterns = pattern::Patterns::default();
+    let child = patterns.find(live, origin);
     let child = child.ok_or("Unavailable configuration")?;
     let child = child.declaration();
     let mut endpoints = BTreeMap::new();
-    for v in bindings.values() {
+    for (&input, v) in bindings {
         let Value::Reference(Reference::Handle(id)) = *v.value else {
             return Err("Missing handle".into());
         };
-        if !entry.bound_verbs.contains_key(&id) {
-            endpoints.insert(
-                id,
-                live.instance_plan(peer, *id.as_bytes(), None)
-                    .ok_or("Missing provider")?
-                    .hash,
-            );
+        if entry.bound_verbs.contains_key(&id) {
+            continue;
         }
+        // `find` has checked the instances that the reference itself binds.
+        if !origin.bindings.contains_key(&input) && !patterns.fits(live, &child, input, v) {
+            return Err("Unusable instance".into());
+        }
+        let provider = live.instance_plan(peer, *id.as_bytes(), None);
+        endpoints.insert(id, provider.ok_or("Missing provider")?.hash);
     }
     let class = |l: &commonfabric_core_kernel::TimedLabel| -> HostResult<u32> {
         class(l).ok_or_else(|| "Missing capture label".into())
