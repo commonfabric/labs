@@ -3,6 +3,7 @@
 
 use super::*;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp;
+use std::hash::{Hash, Hasher};
 
 const LESS: LibraryOpId = LibraryOpId(BootstrapLibraryOp::StringLess as u32);
 const GREATER: LibraryOpId = LibraryOpId(BootstrapLibraryOp::StringGreater as u32);
@@ -52,7 +53,7 @@ impl Input {
     }
 }
 
-#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Eq, PartialEq)]
 pub(super) enum Scalar {
     Int(i64),
     Number(u64),
@@ -63,9 +64,7 @@ pub(super) enum Scalar {
     Principal(Shared),
 }
 
-/// The text of a row's value or of an argument, compared by its content. It
-/// shares the value, so a posting holds no copy of the text.
-#[derive(Clone)]
+/// The text of a row's value or of an argument, compared by its content.
 pub(super) struct Shared(Rc<Value>);
 
 impl Shared {
@@ -85,16 +84,33 @@ impl PartialEq for Shared {
     }
 }
 
-impl Ord for Shared {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.text().cmp(other.text())
+/// Equal values have equal hashes. Those of different kinds can share one.
+impl Hash for Scalar {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Int(n) => n.hash(state),
+            Self::Number(n) => n.hash(state),
+            Self::Bool(b) => b.hash(state),
+            Self::Enum(n) => n.hash(state),
+            Self::Row(key) => hash_row(key, state),
+            Self::Text(text) | Self::Principal(text) => text.text().index_key().hash(state),
+        }
     }
 }
 
-impl PartialOrd for Shared {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
+/// A row that a predicate reads through a reference, as a key of postings.
+#[derive(Clone, Copy)]
+pub(super) struct Target<'a>(pub &'a RowKey);
+
+impl Hash for Target<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_row(self.0, state);
     }
+}
+
+fn hash_row(key: &RowKey, state: &mut impl Hasher) {
+    key.relation.0.hash(state);
+    key.id.hash(state);
 }
 
 impl Scalar {
@@ -273,8 +289,6 @@ impl<'a> Walk<'a, '_> {
         }
     }
 
-    /// Adds what a miss charges for the length of a row's text. A longer text
-    /// could bring one call near its bound on allocated bytes.
     /// Charges for the length of a value that belongs to the row.
     fn inspect(&mut self, value: &Symbol<'_>) -> Option<()> {
         match value {
@@ -283,6 +297,8 @@ impl<'a> Walk<'a, '_> {
         }
     }
 
+    /// Adds what a miss charges for the length of a row's text. A longer text
+    /// could bring one call near its bound on allocated bytes.
     fn charge(&mut self, width: usize) -> Option<()> {
         const MAX_WIDTH: usize = 262_144;
         let width = self.miss.width as usize + width;
