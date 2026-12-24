@@ -771,8 +771,8 @@ A regular expression can search a long text. Its cost grows with the length of
 the text, also for an expression such as `/(a|ab)*c/`, for which other engines
 need a time that grows much faster. A handler can search about 120,000
 characters once, or a shorter text more often. In a longer text the event ends
-with the limit `fuel` and stores nothing, so send such a text in several events,
-cut at the end of a line. `matchAll` and `match` with the flag `g`
+with the limit `fuel` and stores nothing: [Read a long text in several
+events](#read-a-long-text-in-several-events). `matchAll` and `match` with the flag `g`
 give at most 4,096 matches, and a text with more ends the event.
 
 `??` keeps `null`. For the array of all matched texts write
@@ -1458,6 +1458,159 @@ Write the callback so that this does not stop the other rows:
   250. Orders that not every reader of the list may see are done last, with the
   work that the others leave. An order that needs more sends nothing, and the server's log names the call. Pass
   a long stored text unchanged instead of building a new one around it.
+
+## Read a long text in several events
+
+One event has a fixed amount of work, its fuel, and stores nothing if it needs
+more. To read a text that is longer than one event can search, store the text
+and how far it is read. `once` then sends an event for each part:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  once,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  text: Default<string, "">;
+  imports: Default<number, 0>;
+  from: Default<number, 0>;
+  links: Default<{ url: string }[], []>;
+}
+
+/**
+ * The least and the most characters of a part. The longest text that a field
+ * can hold has 27 parts of the least size.
+ */
+const LEAST = 40_000;
+const MOST = 50_000;
+
+const load = handler<{ text: string }, State>(({ text }, s) => {
+  s.text = text;
+  s.imports += 1;
+  s.from = 0;
+});
+
+const readPart = handler<{ from: number }, State>(({ from }, s) => {
+  // Everyone who may write can call a verb, so it checks what it is sent.
+  if (from !== s.from) return;
+  const text = s.text;
+  let to = Math.min(from + MOST, text.length);
+  if (to < text.length) {
+    // A link that a part cuts is lost, so end the part with a line.
+    const line = text.lastIndexOf("\n", to);
+    if (line > from + LEAST) to = line;
+  }
+  for (const link of text.slice(from, to).matchAll(/https?:\/\/\S+/g)) {
+    s.links.push({ url: link[0] });
+  }
+  s.from = to;
+});
+
+export default pattern((s: PatternState<State>) => {
+  const next = readPart(s);
+  const size = s.text.length;
+  const reading = once(
+    next,
+    s.from < size ? { from: s.from } : undefined,
+    { imports: s.imports, from: s.from },
+  );
+  return {
+    load: load(s),
+    next,
+    [UI]: (
+      <section>
+        <p>
+          {reading.error !== undefined
+            ? `The import stopped: ${reading.error}`
+            : s.from < size
+            ? `Read ${s.from} of ${size} characters`
+            : "Everything is read"}
+        </p>
+        <ul>{s.links.map((link) => <li>{link.url}</li>)}</ul>
+      </section>
+    ),
+  };
+});
+```
+
+- **The key names the import and the part.** The third argument of `once` is the
+  key, and one event is sent for each key. With the position alone, a second
+  text would never be read, because an event for position 0 was sent before.
+- **At most 32 events may follow one another** after one change. The next one is
+  refused, `reading.error` is `budget`, and what the others stored stays. It is
+  not tried again, so the page would say "Read 640000 of 900000 characters" for
+  ever if it did not show the error. Choose the least size of a part so that
+  the longest text needs fewer than 32. A text has at most 1,048,576 characters.
+- **Each event is stored on its own.** Readers see the parts arrive, and a
+  failure in a later part does not take back an earlier one.
+
+An answer from outside starts the count again. So a pattern can read any number
+of pages, each of which names the next one:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  fetchJson,
+  handler,
+  once,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Page {
+  subjects: string[];
+  next?: number;
+}
+
+interface State {
+  imports: Default<number, 0>;
+  page: Default<number, 0>;
+  mails: Default<{ subject: string }[], []>;
+}
+
+const start = handler<void, State>((_, s) => {
+  s.imports += 1;
+  s.page = 1;
+});
+
+const save = handler<{ at: number; page: Page }, State>(({ at, page }, s) => {
+  if (at !== s.page) return;
+  for (const subject of page.subjects) s.mails.push({ subject });
+  s.page = page.next ?? 0;
+});
+
+export default pattern((s: PatternState<State>) => {
+  const next = save(s);
+  const answer = fetchJson<Page>({
+    url: s.page > 0 ? `/mails?import=${s.imports}&page=${s.page}` : undefined,
+  });
+  const saving = once(
+    next,
+    answer.result !== undefined
+      ? { at: s.page, page: answer.result }
+      : undefined,
+    { imports: s.imports, page: s.page },
+  );
+  return {
+    start: start(s),
+    next,
+    page: s.page,
+    count: s.mails.length,
+    problem: answer.error ?? saving.error ?? "",
+  };
+});
+```
+
+Each `once` sends at most 64 events in a second. If more pages arrive, the rest
+goes on by itself in the next seconds. After a page that failed, `answer.error`
+stays until the request changes.
 
 ## Name requests and pattern references
 

@@ -98,11 +98,12 @@ fn a_handler_searches_a_long_text() {
           sum += m.input.length + (m.groups?.input ?? "").length;
         }
         const last = text.match(/(?<none>x)?(?<input>[^\n]+)$/);
-        s.written = `${sum} ${last?.input === text} ${last?.groups?.input} ${last?.groups?.none}`;"#);
+        const same = last?.input === text ? "same" : "other";
+        s.written = `${JSON.stringify(sum)} ${same} ${last?.groups?.input} ${last?.groups?.none ?? "none"}`;"#);
     let mail = "> quoted line\nA line of the answer.\n".repeat(1_000) + "The end";
     let run = app.load_as_reference(&mail, 10_000_000);
     let sum = 1_000 * (mail.len() + "quoted".len());
-    let expected = format!("{sum} true The end undefined");
+    let expected = format!("{sum} same The end none");
     assert_eq!(app.written(&run, "written"), json::text(&expected));
 }
 
