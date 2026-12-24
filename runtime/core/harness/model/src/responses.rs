@@ -474,6 +474,10 @@ pub(crate) fn body(
     out: &mut Vec<u8>,
 ) -> Result<(), GatewayFailure> {
     let mut input = input(request, dialect, false)?.items;
+    if let Some(owed) = request.owed_result {
+        let item = json!({ "role": "developer", "content": [text_part(owed)] });
+        input.insert(0, Item::Owned(item));
+    }
     if request.purpose == Purpose::Summary {
         input.push(Item::Owned(json!({
             "role": "developer",
@@ -703,7 +707,7 @@ pub(crate) fn read_output(
                     marker.insert("id".into(), id.into());
                 }
                 marker.insert("call_id".into(), call_id.into());
-                if !input.is_object() {
+                if render::arguments(&input, None) != arguments {
                     marker.insert("arguments".into(), arguments.into());
                 }
                 kept.push(Value::Object(marker));
