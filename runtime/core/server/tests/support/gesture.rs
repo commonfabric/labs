@@ -19,7 +19,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use commonfabric_core_abi::Core;
+use commonfabric_core_abi::{Core, session::Control};
 use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, CompiledPlan, LockMode, PlanLock, compile_in_process,
     isolated::{read_frame, write_frame},
@@ -928,8 +928,8 @@ impl Harness {
         bytes.windows(text.len()).any(|part| part == text)
     }
 
-    /// Waits until the server ends a page's connection. The page must get
-    /// nothing before that.
+    /// Waits until the server ends a page's connection. Before that, the page
+    /// may only get the notice of it.
     #[allow(dead_code)]
     pub async fn ended(&mut self, index: usize) {
         let socket = &mut self.viewers[index].socket;
@@ -939,6 +939,8 @@ impl Harness {
                 .expect("The connection stayed open")
             {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(Message::Binary(bytes)))
+                    if matches!(Control::decode(&bytes), Some(Control::Closing { .. })) => {}
                 None | Some(Ok(Message::Close(_)) | Err(_)) => return,
                 message => panic!("Expected the end of the connection, got {message:?}"),
             }
