@@ -52,7 +52,7 @@ pub(crate) fn missed_batches(
             let batches = first..=head;
             return Ok(Some(Missed { batches, steps }));
         }
-        if head - first + 1 == BATCHES {
+        if head + 1 - first == BATCHES {
             return Ok(None);
         }
         first -= 1;
