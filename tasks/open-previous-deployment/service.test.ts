@@ -37,7 +37,7 @@ describe("service", () => {
           requests.map((
             name,
             i,
-          ) => [`entry#default/request/${name}`, first + i]),
+          ) => [`entry#default/${name}`, first + i]),
         ),
       });
       const lock = JSON.stringify({
@@ -48,7 +48,7 @@ describe("service", () => {
       return { space: "s", planHash: "p", lock, installer: "i" };
     };
 
-    for (const name of ["0", "page"]) {
+    for (const name of ["request/0", "const:page/fetchText"]) {
       it(`names the request "${name}" by the numbers in its lock`, () => {
         const [sink] = sinks(requester(name), "http://127.0.0.1:1", "file");
         const site = `["CRPL site v1","${"ab".repeat(32)}",23]`;
@@ -67,7 +67,7 @@ describe("service", () => {
     }
 
     it("refuses a pattern without one request", () => {
-      for (const names of [[], ["first", "second"]]) {
+      for (const names of [["const:page/apply"], ["request/0", "request/1"]]) {
         expect(() => sinks(requester(...names), "http://127.0.0.1:1", "file"))
           .toThrow("Expected one request");
       }

@@ -80,11 +80,10 @@ export interface Requester {
 }
 
 /**
- * The path of a request in the lock of its pattern. It ends with the name of
- * the variable that holds the answer, or with a number in a lock that an
- * earlier `cf` made.
+ * The path of a request in the lock of its pattern. It names the variable that
+ * holds the answer, or has a number in a lock that an earlier `cf` made.
  */
-const REQUEST = /^entry#default\/request\/[^/:]+$/;
+const REQUEST = /^entry#default\/(const:\w+\/fetchText|request\/\d+)$/;
 
 /** The identifier of the sink. */
 export const SINK = new Uint8Array(32).fill(7);
