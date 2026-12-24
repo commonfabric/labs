@@ -879,11 +879,7 @@ impl Live {
                 }
             }
         }
-        let home = installed.plan.inputs.values().any(|i| {
-            i.wish
-                .as_ref()
-                .is_some_and(|w| w.source == WishSource::Home)
-        });
+        let home = installed.plan.reads_home();
         let bound = peer.verified.write_bound();
         let direct_prompt = !peer.session.acts_for
             && bound.is_none()
@@ -903,12 +899,9 @@ impl Live {
         {
             let (mut store, resume) = self.core.pause_rows()?;
             if home {
-                self.application.homes.prepare_labels(
-                    actor,
-                    Some(&peer.verified),
-                    &installed.plan,
-                    &mut store,
-                )?;
+                self.application
+                    .homes
+                    .prepare_labels(actor, Some(&peer.verified), &mut store)?;
             }
             let mut labels = LabelStore::open(&store)?;
             if let Some(floor) = &bound {

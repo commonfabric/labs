@@ -117,7 +117,7 @@ async fn designate(owner: &mut Socket, root: Space) {
 
 /// Subscribes to a view. Another turn can hold a space that the view reads, and
 /// the server then says when to ask again.
-async fn open_view(tab: &mut Socket, request: Vec<u8>) -> ServerMessage {
+pub(super) async fn open_view(tab: &mut Socket, request: Vec<u8>) -> ServerMessage {
     loop {
         let reply = ServerMessage::decode(&exchange(tab, request.clone()).await).unwrap();
         let ServerMessage::Refusal(RefusalMessage {
@@ -3609,13 +3609,16 @@ export const Page=pattern((s:PatternState<State>)=>({[UI]:<button onClick={ring(
 #[tokio::test]
 async fn a_mounted_child_can_replace_an_unavailable_member() {
     let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
-    let source = parent(
-        "card",
-        "{title:string,own:string}",
-        r#"<p>{s.source.own}</p><p>{isUnavailable(s.source.title)?"gone":s.source.title}</p>"#,
-        "<Child source={s.card}/>",
-    );
-    let lock = pattern(&mut owner, near, &source, 10).await;
+    let mut locks = vec![];
+    for (n, title) in [(10, "title"), (30, "title?")] {
+        let source = parent(
+            "card",
+            &format!("{{{title}:string,own:string}}"),
+            r#"<p>{s.source.own}</p><p>{isUnavailable(s.source.title)?"gone":s.source.title}</p>"#,
+            "<Child source={s.card}/>",
+        );
+        locks.push((title, n, pattern(&mut owner, near, &source, n).await));
+    }
     for (n, space) in [(1, near), (4, middle)] {
         let failing = pattern(&mut owner, space, FAILING, n).await;
         let digits = ("digits", Value::Number(200f64.to_bits()));
@@ -3626,13 +3629,17 @@ async fn a_mounted_child_can_replace_an_unavailable_member() {
         } else {
             address(&server, provider)
         };
-        let app = instance(&mut owner, near, &lock, n + 10, &[("card", card)]).await;
-        let ServerMessage::First(first) = open(&server, 2, app, &lock).await else {
-            panic!("the page is refused for provider {n}")
-        };
-        for expected in ["own", "gone"] {
-            let table = &first.dictionaries.identifiers;
-            assert!(child_shows(table, false, expected), "{expected} from {n}");
+        for (title, at, lock) in &locks {
+            let card = [("card", card.clone())];
+            let app = instance(&mut owner, near, lock, at + n, &card).await;
+            let ServerMessage::First(first) = open(&server, 2, app, lock).await else {
+                panic!("{title}: the page is refused for provider {n}")
+            };
+            for expected in ["own", "gone"] {
+                let table = &first.dictionaries.identifiers;
+                let shows = child_shows(table, false, expected);
+                assert!(shows, "{title}: {expected} from {n}");
+            }
         }
     }
     server.stop().await;

@@ -1055,6 +1055,20 @@ For example, render pins in one list and map `present(s.pointer)` to a
 separate overlay of coordinates. Test with a second tab while a pointer
 is visible and again after it leaves.
 
+**Browser limitation for wishes in a part.**
+A part that a page applies can declare a
+[wish](../../specs/compiled-row-runtime/02-pattern-language.md#composition)
+itself. The server resolves it and composes the page. A wish does not make the
+server compose a page that has, at any depth, a part with a field of its own.
+Such a field is `PerSession` or `PerUser` or has a default, and the page does
+not bind it. Unless something else on the page needs the server to compose it,
+the browser does. The browser cannot resolve a wish, so each wish that a part of
+this page declares is unavailable: `isUnavailable` returns `true` for it, and
+any other expression that uses it shows nothing. The rest of the page is shown.
+
+Declare the wish on the page and pass its value to the part to avoid this
+limitation.
+
 Scope decides which state is selected. A confidentiality label limits who can
 read a value and follows it into derived results. Put the scope wrapper
 outside `Confidential` and `Default` innermost. For a private note use
