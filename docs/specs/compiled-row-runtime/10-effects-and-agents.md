@@ -544,7 +544,13 @@ declared input and result types.
   no template. The verb's number is the action node of the evidence, the
   proposal ID and the settlement reference are its inputs, and it discloses
   no binding. The server accepts it only from a delivery of the `proposals`
-  view.
+  view. Every verb except `propose` is such a decision. These rules hold for
+  each release of the pattern that the deployment had published when the
+  server started, since a Home can run an earlier one. The newest release can
+  differ from the plan in the server's code as well, because its lock reserves
+  the numbers of all earlier releases. Where the deployment has lost the plan
+  or the lock of a release, the server starts, logs this, and refuses every
+  verb of that release.
 
 ### The agent harness
 
@@ -855,7 +861,10 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   each decision together with its event. Evidence for another proposal, for
   another verb, or from another view is refused. So is a decision by an
   agent whose scope admits the verb, and a second use of the same evidence,
-  before and after a restart.
+  before and after a restart. A Home that runs an earlier release refuses
+  the same calls. It accepts no verb once the deployment has lost the lock or
+  the plan of that release. A signed decision that names no argument is refused
+  as well.
 - **T-EFFECT-19. Harness delivery.** A handler enqueues a person's prompt.
   Check the local row's sink and authorship integrity, with no outgoing
   connection. Two worker clients race to claim it. Only the winner
