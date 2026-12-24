@@ -640,23 +640,29 @@ async fn a_call_needs_the_persons_own_access_to_the_board() {
     spaces.stop().await;
 }
 
-/// A board whose `add` a sender may call, on a server with a rate for senders.
-async fn sending(rate: u32) -> Spaces {
+/// A board whose `add` a sender may call and creates a row, on a server with
+/// `limits` for senders.
+async fn sending(mut limits: serde_json::Value) -> Spaces {
     let board = BOARD
         .replace(
             "type RequiresOwner,",
             "type RequiresOwner,type AdmitsSender,",
         )
-        .replace("handler<{by:number},", "handler<AdmitsSender<{by:number}>,");
-    let settings = serde_json::json!({"sender_role": true, "sender_rate": rate});
-    let mut spaces = Spaces::configured(settings, &board, VIEW, &[]).await;
+        .replace("handler<{by:number},", "handler<AdmitsSender<{by:number}>,")
+        .replace(
+            "type State = {",
+            "type State = {calls:Default<{by:number}[],[]>;",
+        )
+        .replace("s.n=s.n+by;", "s.n=s.n+by; s.calls.push({by});");
+    limits["sender_role"] = true.into();
+    let mut spaces = Spaces::configured(limits, &board, VIEW, &[]).await;
     spaces.role(Some(Role::Sender)).await;
     spaces
 }
 
 #[tokio::test]
 async fn a_call_counts_against_the_rate_of_a_sender() {
-    let mut spaces = sending(0).await;
+    let mut spaces = sending(serde_json::json!({"sender_rate": 0})).await;
     let called = spaces.verb("addOne", []).await;
     assert_eq!(refused(&called), Some(ReasonClass::Budget), "{called:?}");
     spaces.count(0.0).await;
@@ -669,12 +675,35 @@ async fn a_call_counts_against_the_rate_of_a_sender() {
 
 #[tokio::test]
 async fn a_call_over_the_rate_waits_for_the_next_second() {
-    let mut spaces = sending(1).await;
+    let mut spaces = sending(serde_json::json!({"sender_rate": 1})).await;
     for n in [1.0, 2.0, 3.0] {
         let called = spaces.verb("addOne", []).await;
         assert_eq!(refused(&called), None, "{called:?}");
         spaces.count(n).await;
     }
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_counts_against_the_rows_of_a_sender() {
+    let limits = serde_json::json!({"sender_rate": 10, "sender_rows_per_principal": 3});
+    let mut spaces = sending(limits).await;
+    let mut ran = 0.0;
+    let mut last = None;
+    // Every call creates a row. The first one can create the board's state too.
+    for _ in 0..4 {
+        let called = spaces.verb("addOne", []).await;
+        last = refused(&called);
+        if last.is_none() {
+            ran += 1.0;
+        }
+    }
+    assert!(ran > 0.0);
+    assert_eq!(last, Some(ReasonClass::Budget));
+    spaces.count(ran).await;
+    spaces.role(Some(Role::Writer)).await;
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), None, "{called:?}");
     spaces.stop().await;
 }
 

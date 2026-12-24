@@ -91,7 +91,7 @@ fn an_input_names_an_instance_of_another_space_by_its_recorded_address() {
     let stored = |store: &Store| store.read(|s| s.authenticated_bindings(consumer()));
     assert_eq!(stored(&store).unwrap(), binding(source));
 
-    // The address belongs to one input of one plan.
+    // The binding names the plan and the input that it is for.
     let mut other_input = edge(board.handle());
     other_input.input += 1;
     let mut other_plan = edge(board.handle());

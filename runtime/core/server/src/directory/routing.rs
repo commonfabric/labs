@@ -3453,14 +3453,15 @@ impl Shared {
                 crate::auth::log_error("Home refresh failed", e);
                 return Ok(Failed);
             }
-            if !busy.is_empty() {
-                return Err(busy);
-            }
+            let waits = !busy.is_empty();
             #[cfg(test)]
-            if let Some((executed, cause_id)) = executed_rule {
+            if let Some((executed, cause_id)) = executed_rule.filter(|_| !waits) {
                 executed.lock().unwrap().insert(cause_id);
             }
-            if !wake
+            // The wave delivers at its end for a space that it wakes. It can end
+            // before that while a rule waits, so what the other rules have sent
+            // does not depend on it.
+            if (!wake || waits)
                 && turn
                     .slot
                     .live
@@ -3469,7 +3470,7 @@ impl Shared {
             {
                 directory.deliver(turn);
             }
-            Ok(Done)
+            if waits { Err(busy) } else { Ok(Done) }
         })
         .await
         .unwrap_or(Ok(Failed))
@@ -14835,6 +14836,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         HandlerReadsThenChange,
         /// The board is sealed for a while.
         BoardSeal,
+        /// As above, and the board is free. Only the handler of the `once` call
+        /// needs another space, which a list of the creator's own refers to.
+        CreatorReadsAndBoardSeal,
         /// The space of the rules also refers to a space, which leaves the server.
         Departure,
         /// The space of the rules also refers to a space, which is sealed for a
@@ -14858,21 +14862,22 @@ interface State {n:Default<number,0>}
 const add=handler<void,State>((_,s)=>{s.n+=1;});
 export const Board=pattern((s:PatternState<State>)=>({n:s.n,add:add(s)}));"#;
         let watcher = r#"
-import {pattern,handler,once,agent,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+import {pattern,handler,once,agent,type PatternState,type Default,type InstanceRef,type PerUser} from "@commonfabric/pattern-language";
 type Board=InstanceRef<{n:number}>;
-interface State {board?:Board; other?:Board; list:Default<{to:Board}[],[]>; ran:Default<boolean,false>}
+interface State {board?:Board; other?:Board; list:Default<{to:Board}[],[]>; own:PerUser<Default<{to:Board}[],[]>>; ran:Default<boolean,false>}
 const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
 const refer=handler<{board:Board},State>(({board},s)=>{s.other=board;});
 const append=handler<{board:Board},State>(({board},s)=>{s.list.push({to:board});});
+const keep=handler<{board:Board},State>(({board},s)=>{s.own.push({to:board});});
 const note=handler<{n:number},State>((_,s)=>{
- const to=s.list.at(0)?.to;
+ const to=s.list.at(0)?.to??s.own.at(0)?.to;
  s.ran=to===undefined||to.n===0;
 });
 export const Watcher=pattern((s:PatternState<State>)=>{
  const {board}=s;
  const send=note(s);
  const changed=board!==undefined&&board.n>0;
- return {connect:connect(s),refer:refer(s),append:append(s),send,
+ return {connect:connect(s),refer:refer(s),append:append(s),keep:keep(s),send,
  noted:once(send,changed?{n:1}:undefined,"changed").pending,
  asked:agent<string>(changed?{prompt:"Look",key:"changed"}:undefined).pending};
 });"#;
@@ -14915,6 +14920,7 @@ export const Watcher=pattern((s:PatternState<State>)=>{
                 Meanwhile::HandlerReads
                 | Meanwhile::HandlerReadsAndSeal
                 | Meanwhile::HandlerReadsThenChange => Some(("append", &other)),
+                Meanwhile::CreatorReadsAndBoardSeal => Some(("keep", &other)),
                 Meanwhile::Departure | Meanwhile::Seal => Some(("refer", &other)),
                 Meanwhile::Nothing | Meanwhile::Change | Meanwhile::BoardSeal => None,
             },
@@ -14945,8 +14951,16 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         let runs = || -> HostResult<Runs> {
             let read = ParkedRead::open(file(&watcher))?;
             let mut runs = Runs::default();
-            for (runs, marker) in runs.iter_mut().zip(markers) {
+            for (agent, (runs, marker)) in runs.iter_mut().zip(markers).enumerate() {
                 for row in read.snapshot().scan_relation(marker)? {
+                    // The handler of an agent makes a request, and the other
+                    // one has no error to report.
+                    let ran = match (&row.fields[&5], &row.fields[&11]) {
+                        (Value::Bytes(request), _) if agent == 1 => !request.is_empty(),
+                        (_, Value::Record(output)) => !output.contains_key(&0),
+                        _ => false,
+                    };
+                    assert!(ran, "{row:?}");
                     let person = people.iter().find(|(id, _)| *id == row.fields[&7]);
                     runs.push(person.unwrap().1);
                 }
@@ -14978,7 +14992,9 @@ export const Watcher=pattern((s:PatternState<State>)=>{
             Meanwhile::HandlerReadsAndSeal | Meanwhile::HandlerReadsThenChange => {
                 gate.table.seal(&crate::auth::did(&watcher.id));
             }
-            Meanwhile::BoardSeal => gate.table.seal(&crate::auth::did(&board.id)),
+            Meanwhile::BoardSeal | Meanwhile::CreatorReadsAndBoardSeal => {
+                gate.table.seal(&crate::auth::did(&board.id));
+            }
             Meanwhile::Departure | Meanwhile::Seal => {
                 let name = crate::auth::did(&other.id);
                 gate.table.seal(&name);
@@ -15001,9 +15017,20 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         }
         let sealed = match case {
             Meanwhile::HandlerReadsAndSeal | Meanwhile::HandlerReadsThenChange => Some(&watcher),
-            Meanwhile::BoardSeal => Some(&board),
+            Meanwhile::BoardSeal | Meanwhile::CreatorReadsAndBoardSeal => Some(&board),
             _ => None,
         };
+        if case == Meanwhile::CreatorReadsAndBoardSeal {
+            // The request of the agent does not wait for the board.
+            loop {
+                let turn = shared.turn(watcher.id).await.unwrap();
+                if !turn.slot.live.as_ref().unwrap().application.pending {
+                    break;
+                }
+                drop(turn);
+                tokio::task::yield_now().await;
+            }
+        }
         if let Some(space) = sealed {
             assert_eq!(runs()?, before);
             gate.table.open(&crate::auth::did(&space.id), 2);
@@ -15012,6 +15039,12 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         shared.tasks.wait().await;
         assert!(shared.catalog.pending_rules(None)?.is_empty());
         let after = runs()?;
+        let store = rusqlite::Connection::open(file(&watcher))?;
+        for table in ["queued_issues", "issue_writers"] {
+            let count = format!("SELECT count(*) FROM {table}");
+            let rows: i64 = store.query_row(&count, [], |row| row.get(0))?;
+            assert_eq!(rows, 0, "{table}");
+        }
         Ok([before, after])
     }
 
@@ -15025,7 +15058,11 @@ export const Watcher=pattern((s:PatternState<State>)=>{
             Meanwhile::Change | Meanwhile::HandlerReadsThenChange => "first",
             _ => "second",
         };
-        assert_eq!(runs, [[vec![], vec![]], [vec!["first"], vec![last]]]);
+        let before = match case {
+            Meanwhile::CreatorReadsAndBoardSeal => vec!["second"],
+            _ => vec![],
+        };
+        assert_eq!(runs, [[vec![], before], [vec!["first"], vec![last]]]);
         Ok(())
     }
 
@@ -15059,6 +15096,11 @@ export const Watcher=pattern((s:PatternState<State>)=>{
     #[tokio::test]
     async fn a_rule_waits_while_the_space_that_has_changed_is_sealed() -> HostResult<()> {
         check_occupied_space(Meanwhile::BoardSeal).await
+    }
+
+    #[tokio::test]
+    async fn what_a_rule_has_sent_is_delivered_while_another_rule_waits() -> HostResult<()> {
+        check_occupied_space(Meanwhile::CreatorReadsAndBoardSeal).await
     }
 
     #[tokio::test]
