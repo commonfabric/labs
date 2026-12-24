@@ -1012,6 +1012,39 @@ impl Roots {
         role(person, &self.roles)?.can_read().then_some(person)
     }
 
+    /// The role with which a session reads this space: its own, or that of a
+    /// reader for a person who lets it read as the person (IDENT-24).
+    pub(super) fn read_role(&self, actor: ActingSession) -> Option<Role> {
+        let person = self.sessions.get(&actor.id).and_then(|auth| {
+            auth.live(crate::lifecycle::now()).ok()?;
+            self.reader(actor)
+        });
+        role(actor.principal, &self.roles).max(person.map(|_| Role::Reader))
+    }
+
+    /// Whether the session may know of an instance: as itself, or as the person
+    /// whom it reads for, within the bound of that grant.
+    pub(super) fn sees(
+        &self,
+        actor: ActingSession,
+        store: &Store,
+        labels: &LabelStore,
+        instance: Id,
+    ) -> bool {
+        let visible = |reader| crate::describe::visible(store, reader, labels, instance);
+        let admits = || {
+            let class = store.read(|s| s.instance_label(instance)).ok()??;
+            let label = labels.dictionary().resolve(labels.label(class)?).ok()?;
+            let label = commonfabric_core_kernel::Label {
+                confidentiality: label.confidentiality().to_vec(),
+                integrity: label.integrity().to_vec(),
+            };
+            Some(self.sessions.get(&actor.id)?.admits_read_label(&label))
+        };
+        visible(actor.principal)
+            || self.reader(actor).is_some_and(visible) && admits().unwrap_or(false)
+    }
+
     pub(super) fn can_read(&self, actor: ActingSession) -> bool {
         self.sessions
             .get(&actor.id)

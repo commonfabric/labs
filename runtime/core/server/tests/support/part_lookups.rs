@@ -369,7 +369,7 @@ impl Page {
 
 /// A page in the first viewer's browser.
 pub(super) struct Tab {
-    socket: Socket,
+    pub(super) socket: Socket,
     browser: commonfabric_core_abi::Core,
 }
 
@@ -407,7 +407,7 @@ impl Tab {
         (tab, render)
     }
 
-    fn paint(&mut self, message: &[u8]) -> Vec<u8> {
+    pub(super) fn paint(&mut self, message: &[u8]) -> Vec<u8> {
         let reply = self.browser.deliver(message);
         assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
         let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();

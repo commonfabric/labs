@@ -339,6 +339,18 @@ impl Peer {
             .max(self.reader(live).map(|_| Role::Reader))
     }
 
+    /// The same, where `role` knows the roles in `space` and the space is not
+    /// open. The caller has checked that the session is active.
+    pub(super) fn read_role(
+        &self,
+        space: &SpaceId,
+        role: impl Fn(PrincipalId) -> Option<Role>,
+    ) -> Option<Role> {
+        let own = role(self.session.principal).map(|role| role.min(self.verified.cap()));
+        let person = self.verified.reader(space).and_then(&role);
+        own.max(person.filter(|role| role.can_read()).map(|_| Role::Reader))
+    }
+
     pub(super) fn authenticated(&self) -> bool {
         self.registry.principal(&self.token)
             == Some(PrincipalId(self.verified.principal().digest()))

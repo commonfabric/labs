@@ -53,12 +53,9 @@ impl projection::Read<'_> {
             self.policy.time.saturating_mul(1000).try_into()?,
         )?;
         if policy.instance != *member.instance.as_bytes()
-            || !crate::describe::visible(
-                self.store,
-                self.actor.principal,
-                self.labels,
-                member.instance,
-            )
+            || !self
+                .roots
+                .sees(self.actor, self.store, self.labels, member.instance)
         {
             return Err("Member unavailable".into());
         }

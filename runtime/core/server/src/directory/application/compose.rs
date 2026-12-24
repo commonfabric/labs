@@ -838,10 +838,7 @@ impl Live {
                 if !peer.active() || peer.verified.live(now()).is_err() {
                     return None;
                 }
-                let role = head
-                    .roles
-                    .role(peer.session.principal)?
-                    .min(peer.verified.cap());
+                let role = peer.read_role(&address.space, |person| head.roles.role(person))?;
                 if !role.can_read() {
                     host.world
                         .project_sender(handle, &did(&peer.session.principal.0), labels)
@@ -1235,7 +1232,7 @@ impl Live {
         trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
         let (handle, interface, known) = edge;
-        let role = peer.access(self)?;
+        let role = peer.read_access(self)?;
         if !role.can_read() {
             if peer.verified.live(now()).is_ok() {
                 world
@@ -1342,7 +1339,7 @@ impl Live {
             Some((live, address)) => (live, address.instance, Some(address)),
             None => (self, handle, None),
         };
-        let role = peer.access(live)?;
+        let role = peer.read_access(live)?;
         if !role.can_read() {
             if external.is_some() && peer.verified.live(now()).is_ok() {
                 host.world
@@ -2444,7 +2441,7 @@ impl Live {
                                     handle: id,
                                     interface,
                                     audience: existence.clone(),
-                                    role: peer.access(self)?,
+                                    role: peer.read_access(self)?,
                                 },
                                 &declaration,
                                 || selected.query_plan(None),
@@ -2490,7 +2487,7 @@ impl Live {
                         handle: id,
                         interface,
                         audience: existence.clone(),
-                        role: peer.access(self)?,
+                        role: peer.read_access(self)?,
                     };
                     frame
                         .project_reference(

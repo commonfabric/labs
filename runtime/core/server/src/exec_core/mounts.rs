@@ -1093,8 +1093,7 @@ impl Source for Windows<'_, '_> {
 
     fn member(&mut self, id: Id, _: &mut LabelDictionary, trail: &Trail) -> Option<Member> {
         let read = self.read;
-        let visible =
-            |id| crate::describe::visible(read.store, read.actor.principal, read.labels, id);
+        let visible = |id| read.roots.sees(read.actor, read.store, read.labels, id);
         if !visible(id) {
             return None;
         }

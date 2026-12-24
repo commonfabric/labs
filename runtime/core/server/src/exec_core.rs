@@ -775,7 +775,7 @@ impl BrowserBindings {
         time: i64,
     ) -> BrowserPolicy {
         BrowserPolicy {
-            viewer_role: role(actor.principal, &self.roots.roles),
+            viewer_role: self.roots.read_role(actor),
             time: time.max(0) as u64 / 1000,
             position: labels.position(),
             instance,

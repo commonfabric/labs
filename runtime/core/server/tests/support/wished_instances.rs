@@ -1,7 +1,7 @@
 //! Instances that find each other, or themselves, through a lookup (XSPACE-59).
 
 use super::{
-    instance_bindings::{instance, pattern},
+    instance_bindings::{self, instance, open_view, pattern},
     part_lookups::{Tab, call, times},
     *,
 };
@@ -321,8 +321,8 @@ fn read(parts: &[(&str, usize)]) -> String {
 
 impl Cards {
     /// Makes a card named `name` from `source` in a space of its own. Returns the
-    /// address of the space and the card.
-    async fn apart(&self, number: u8, name: &str, source: &str) -> (Space, Space) {
+    /// address of the space, the card and its lock.
+    async fn apart(&self, number: u8, name: &str, source: &str) -> (Space, Space, PlanLock) {
         let modules = [("main.tsx", source)];
         let bindings = |lock: &PlanLock| {
             let title = lock.exports.active["input:entry#Page.title"];
@@ -337,11 +337,11 @@ impl Cards {
             bindings,
             false,
         );
-        let (frame, _, space) = made.await;
+        let (frame, lock, space) = made.await;
         let Value::Bytes(app) = result(&frame) else {
             panic!("{frame:?}")
         };
-        (space, (space.0, app.as_slice().try_into().unwrap()))
+        (space, (space.0, app.as_slice().try_into().unwrap()), lock)
     }
 
     /// Adds cards named `name` to a space of their own, from the last to the
@@ -357,7 +357,7 @@ impl Cards {
         card: fn(&str) -> String,
     ) -> (Space, Vec<Space>, PlanLock) {
         let finds = format!("c{}", n.checked_sub(1).unwrap_or(MOST as u8 + 3));
-        let (space, last) = self.apart(11 + n, name, &card(&finds)).await;
+        let (space, last, _) = self.apart(11 + n, name, &card(&finds)).await;
         let mut apps = vec![last];
         let lock = pattern(&mut self.owner, space, &card(""), 20).await;
         for level in 1..length {
@@ -594,4 +594,171 @@ export const Page = pattern((s:PatternState<State>)=>({
     for shown in ["found Grace, .", "stored Grace, ."] {
         assert_eq!(times(&page, shown), 1, "{shown}");
     }
+}
+
+/// A page that stores references to cards and shows their titles.
+const SHELF: &str = r#"
+import {pattern,handler,UI,isUnavailable,type PatternState,type InstanceRef,type Default} from "@commonfabric/pattern-language";
+type Card = {title:string;finds:string};
+type State = {title:string;cards:Default<{card:InstanceRef<Card>}[],[]>};
+const add = handler<{card:InstanceRef<Card>},State>(({card},s)=>{s.cards.push({card});});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), title:s.title, finds:"itself",
+    [UI]: <ol>
+        <li>{s.title}</li>
+        {s.cards.map(row=><li>{isUnavailable(row.card.title) ? "unavailable" : row.card.title}</li>)}
+    </ol>
+}));
+"#;
+
+/// A page that reads a card without asking whether it is available. The space's
+/// engine draws it.
+const PLAIN: &str = r#"
+import {pattern,UI,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type Card = {title:string;finds:string};
+export const Page = pattern((s:PatternState<{title:string;card:InstanceRef<Card>}>)=>({
+    title:s.title, finds:s.card.title,
+    [UI]: <ol><li>{s.title}</li><li>{s.card.title}</li></ol>
+}));
+"#;
+
+impl Cards {
+    /// Makes two pages in spaces of their own that show the last card of the
+    /// home: one looks it up, the other stores a reference to it. The second
+    /// person is a reader of both spaces.
+    async fn outside(&mut self) -> [(Space, PlanLock); 2] {
+        let last = self.cards.len() - 1;
+        let lookup = self.apart(11, "Ada", &card(&format!("c{last}"))).await;
+        let shelf = self.apart(12, "Ada", SHELF).await;
+        for (space, ..) in [&lookup, &shelf] {
+            let reader = SpaceVerb::Grant(person(2), Role::Reader);
+            commit(&mut self.owner, *space, 80, reader).await;
+        }
+        let (space, instance) = self.cards[last].0;
+        let card = vec![("card", Argument::ExternalInstance { space, instance })];
+        call(&mut self.owner, shelf.1, "add", 90, card).await;
+        [lookup, shelf].map(|(_, app, lock)| (app, lock))
+    }
+
+    /// Opens a page as the second person.
+    async fn visit(
+        &self,
+        (app, lock): &(Space, PlanLock),
+        grant: Option<&[u8]>,
+    ) -> (Tab, Vec<&'static str>) {
+        let url = format!("ws://{}/ws", self.server.addr);
+        let (socket, _) = socket::open_with_reader(url, 2, socket::browser(), grant).await;
+        let (tab, page) = Tab::show(socket, "a visit", *app, lock).await;
+        (tab, shown(&page))
+    }
+}
+
+/// A session that reads for a person shows the instances that the person sees,
+/// in the person's home and on a page of another space (IDENT-24). A bound on the
+/// grant withholds only what comes from the home.
+#[tokio::test]
+async fn a_reader_for_a_person_sees_the_cards_that_the_person_sees() {
+    let mut cards = Cards::new(&[(1, "Ada", "c1"), (1, "Grace", "")]).await;
+    let outside = cards.outside().await;
+    let grant = observations::read_grant(1, false);
+    for (n, page) in cards.cards.iter().chain(&outside).enumerate() {
+        let (_, own) = Tab::open(&cards.server, "the person's", page.0, &page.1).await;
+        let own = shown(&own);
+        assert!(
+            own.contains(&"Ada") && own.contains(&"Grace"),
+            "{n}: {own:?}"
+        );
+        assert_eq!(cards.visit(page, Some(&grant)).await.1, own, "page {n}");
+    }
+
+    // The same holds where only the person may know of the card.
+    let plain = |card: &str| {
+        if card.is_empty() {
+            PLAIN.into()
+        } else {
+            self::card(card)
+        }
+    };
+    let list = [(1, "Grace", "c9"), (1, "Ada", ""), (1, "Ada", "c0")];
+    let mut known = Cards::of(&list, plain).await;
+    for protected in [false, true] {
+        if protected {
+            known.server.stop().await;
+            instance_bindings::protect(known.dir.path(), known.cards[0].0);
+            known.server = Server::start(known.dir.path(), 99).await;
+        }
+        for (n, page) in known.cards[1..].iter().enumerate() {
+            let own = Tab::open(&known.server, "the person's", page.0, &page.1).await;
+            let own = shown(&own.1);
+            assert!(own.contains(&"Grace"), "{n}, {protected}: {own:?}");
+            let read = known.visit(page, Some(&grant)).await.1;
+            assert_eq!(read, own, "page {n}, {protected}");
+        }
+    }
+
+    let bounded = observations::read_grant(1, true);
+    for page in &outside {
+        let (_, texts) = cards.visit(page, Some(&bounded)).await;
+        assert!(
+            texts.contains(&"Ada") && !texts.contains(&"Grace"),
+            "{texts:?}"
+        );
+    }
+}
+
+/// Another person does not see a card of the home. A session that reads for its
+/// owner does, until the grant is revoked.
+#[tokio::test]
+async fn a_card_of_a_home_is_unavailable_without_a_grant() {
+    let mut cards = Cards::new(&[(1, "Grace", "c9")]).await;
+    let [lookup, shelf] = cards.outside().await;
+    assert!(!cards.visit(&lookup, None).await.1.contains(&"Grace"));
+    assert_eq!(cards.visit(&shelf, None).await.1, ["Ada", "unavailable"]);
+
+    let grant = observations::read_grant(1, false);
+    let (mut tab, texts) = cards.visit(&shelf, Some(&grant)).await;
+    assert_eq!(texts, ["Ada", "Grace"]);
+    // The next read of the session finds the card prepared.
+    let (app, lock) = &shelf;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let again = ClientMessage::decode(&subscription(app.0, app.1, view)).unwrap();
+    let ClientMessage::Subscribe(mut again) = again else {
+        unreachable!()
+    };
+    again.sub_id += 1;
+    let again = ClientMessage::Subscribe(again).encode().unwrap();
+    let again = open_view(&mut tab.socket, again).await.encode().unwrap();
+    assert_eq!(shown(&tab.paint(&again)), ["Ada", "Grace"]);
+
+    let id = commonfabric_core_identity::ReadDelegation::decode(&grant)
+        .unwrap()
+        .id;
+    let issuer = key(1).did().clone();
+    let revoked = commonfabric_core_identity::Revocation::sign(&key(1), issuer, Target::Id(id));
+    let revoked = one(revoked.unwrap().encode().unwrap());
+    let revoke = event(
+        cards.space,
+        81,
+        SpaceVerbId::RevokeDelegation,
+        revoked,
+        None,
+    );
+    assert_eq!(
+        result(&invoke(&mut cards.owner, revoke).await),
+        &Value::Unit
+    );
+    let reason = loop {
+        if let Some(Control::Closing { reason, .. }) =
+            Control::decode(&receive(&mut tab.socket).await)
+        {
+            break reason;
+        }
+    };
+    assert!(matches!(
+        reason,
+        commonfabric_core_abi::session::Closing::Authority
+    ));
+    let chain = vec![multiplex::control()];
+    let again = multiplex::further_at(&mut cards.owner, cards.server.addr, chain, Some(&grant));
+    assert!(matches!(again.await.1, Control::Refused { .. }));
 }
