@@ -68,21 +68,16 @@ fn draft(
 
 fn submit_draft(source: &str) -> Result<Submission, Refusal> {
     let (mut core, instance) = mount_draft(source, |_| {});
-    core.submit_with(
-        Gesture {
-            event_type: "cf-input".into(),
-            payload: [(
-                "detail".into(),
-                GesturePayload::Literal(Literal::String {
-                    value: "Milk".into(),
-                }),
-            )]
-            .into(),
-            ..click(instance)
-        },
-        2.,
-        Ok,
-    )
+    core.submit_with(typed(instance, "Milk"), 2., Ok)
+}
+
+fn typed(instance: u32, text: &str) -> Gesture {
+    let value = Literal::String { value: text.into() };
+    Gesture {
+        event_type: "cf-input".into(),
+        payload: [("detail".into(), GesturePayload::Literal(value))].into(),
+        ..click(instance)
+    }
 }
 
 fn assert_local_typing(submission: Submission) {
@@ -474,5 +469,69 @@ fn using_a_counter_that_the_page_lacks_requires_the_server() {
                 "{ty} {edit}"
             );
         }
+    }
+}
+
+/// Types into a page whose saved plan passes an unused counter to the handler,
+/// as plans of earlier compilers do. The compiler keeps the counter only for an
+/// integrity requirement, which this takes out of the plan again.
+fn submit_with_kept_counter(ty: &str) -> Result<Submission, Refusal> {
+    let source = r#"
+    import {
+      type Confidential, type CurrentPrincipal, type Default, handler, pattern, type PatternState,
+      type PerSession, type PerUser, type RequiresIntegrity, UI,
+    } from "@commonfabric/pattern-language";
+    type List = {
+        draft: PerSession<Default<string, "">>;
+        minted: TYPE;
+    };
+    const edit = handler<{ detail: { value: string } }, List>(({ detail }, s) => {
+        s.draft = detail.value;
+    });
+    export const ListView = pattern((s: PatternState<List>) => ({
+        [UI]: <cf-input value={s.draft} oncf-input={edit(s)} />
+    }));
+    "#
+    .replace("TYPE", ty);
+    let (mut core, instance) = mount_draft(&source, |plan| {
+        let handler = plan.handlers.values().next().unwrap();
+        assert_eq!(handler.state.len(), 2);
+        for input in plan.inputs.values_mut() {
+            input.requires_integrity = None;
+        }
+        for relation in plan.relations.values_mut() {
+            for column in relation.fields.values_mut() {
+                column.ty.requires_integrity = None;
+            }
+        }
+        for template in plan.templates.values_mut() {
+            if let TemplateNode::Component { events, .. } | TemplateNode::Element { events, .. } =
+                &mut template.root
+            {
+                for event in events.values_mut() {
+                    event.prediction = Prediction::SessionLocal;
+                }
+            }
+        }
+    });
+    core.submit_with(typed(instance, "Milk"), 2., Ok)
+}
+
+#[test]
+fn a_saved_plan_with_an_unused_input_types_locally_only_when_the_input_has_a_public_default() {
+    assert_local_typing(
+        submit_with_kept_counter(r#"PerUser<RequiresIntegrity<Default<number, 0>, ["Reviewed"]>>"#)
+            .unwrap(),
+    );
+    for ty in [
+        r#"PerUser<RequiresIntegrity<number, ["Reviewed"]>>"#,
+        r#"PerUser<Confidential<RequiresIntegrity<Default<number, 0>, ["Reviewed"]>, readonly [{
+          type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+        }]>>"#,
+    ] {
+        assert!(
+            matches!(submit_with_kept_counter(ty), Err(Refusal::Refused)),
+            "{ty}"
+        );
     }
 }
