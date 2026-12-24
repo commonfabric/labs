@@ -1254,6 +1254,72 @@ fn a_save_accepts_a_label_that_only_the_compiler_loosened() {
     versions(&f.open());
 }
 
+/// T-LIFE-31. An owner states about one instance that no runtime update loosens its
+/// pattern. The statement holds for the lineage, because all its instances run one
+/// plan, and until an owner withdraws it or removes the instance.
+#[test]
+fn a_save_is_judged_by_the_installed_plan_where_no_runtime_update_may_loosen() {
+    let f = Fixture::new("never-relax");
+    let mut s = f.create();
+    let owner = session(OWNER);
+    grant(&mut s, WRITER, Role::Writer);
+    let (strict, loose) = (read_by(&["a"]), read_by(&["a", "b"]));
+    let first = request(&[1; 16], SaveCondition::Absent);
+    let SaveResult::Saved(saved, _) = save_over(&mut s, first, &strict, None).unwrap() else {
+        panic!()
+    };
+    let basis = Some((saved.bundle_id.unwrap(), &loose));
+    let accepted = |s: &mut SpaceInstance| {
+        let check = SaveRequest {
+            check: true,
+            ..request(&[2; 16], SaveCondition::Revision(1))
+        };
+        let SaveResult::Checked(result) = save_over(s, check, &loose, basis).unwrap() else {
+            panic!()
+        };
+        match result.refusal {
+            None => true,
+            Some(SaveRefusal::Upgrade(UpgradeRejection::LoosenedConfidentiality(_))) => false,
+            Some(other) => panic!("{other:?}"),
+        }
+    };
+    let instance = |s: &mut SpaceInstance| {
+        let created = s.instantiate(owner, LINEAGE, &BTreeMap::new(), false, 100);
+        created.unwrap().instance_id
+    };
+    let (stated, _other) = (instance(&mut s), instance(&mut s));
+    assert!(accepted(&mut s));
+
+    policy(s.set_runtime_updates(session(WRITER), stated, true, 100));
+    assert!(accepted(&mut s));
+    s.set_runtime_updates(owner, stated, true, 100).unwrap();
+    assert!(!accepted(&mut s));
+    assert!(s.holds_back(&strict, &loose));
+    assert!(
+        !s.holds_back(&loose, &strict),
+        "a stricter update waits for nobody"
+    );
+    drop(s);
+
+    let mut s = f.open();
+    assert!(!accepted(&mut s), "after the server opens the space again");
+    s.set_runtime_updates(owner, stated, false, 100).unwrap();
+    assert!(accepted(&mut s));
+    s.set_runtime_updates(owner, stated, true, 100).unwrap();
+    s.remove(owner, stated, 100).unwrap();
+    assert!(accepted(&mut s));
+    let gone = s.set_runtime_updates(owner, stated, true, 100);
+    assert!(matches!(
+        gone,
+        Err(AdminError::Refused(ReasonClass::NotFound))
+    ));
+
+    // The pattern's own source says the same for every instance.
+    let mut own = strict.clone();
+    own.interface.never_relax = true;
+    assert!(s.holds_back(&own, &loose));
+}
+
 #[test]
 fn a_plan_is_a_basis_only_once_it_is_known_to_come_from_its_source() {
     let f = Fixture::new("configured-basis");
