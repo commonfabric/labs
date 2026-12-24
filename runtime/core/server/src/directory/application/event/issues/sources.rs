@@ -2,6 +2,7 @@
 //! a commit in one of them evaluates the rule while nobody has a page open.
 use super::*;
 use crate::directory::{catalog::RuleSources, create::Shared};
+use crate::interconnect::GateRefusal;
 use commonfabric_core_ir::plan::{RuleDef, ViewInput};
 
 /// Whether a change in another space evaluates `rule`. A call in the user scope
@@ -150,11 +151,12 @@ impl Live {
                 }
                 continue;
             }
-            // A rule does not wait for another space that is sealed or that has
-            // left the server (VIEW-95).
-            let Ok(_permit) = directory.admit_local(source) else {
+            // Where the space is sealed, the rules run once it is open again. One
+            // that has left the server has no changes for them (VIEW-95).
+            let permit = directory.admit_local(source);
+            if let Err(GateRefusal::GateClosed { current: None }) = permit {
                 continue;
-            };
+            }
             let (generation, position) = match directory.last_cut(source) {
                 Ok(cut) => cut,
                 // The rules here do not depend on a damaged space.
