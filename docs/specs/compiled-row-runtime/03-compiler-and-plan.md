@@ -215,6 +215,8 @@ with it.
   the handler and the list. The site numbers the rows that an event adds
   (DATA-17), so a list can have a `push` in both branches of an `if`. Another
   `push` changes neither the entry in the lock nor a row that exists.
+  All places in a handler that create one pattern, or bind its inputs, are one
+  site in the same way, named by the handler and the pattern.
 
   A lock can also number these sites by their order. Such a lock says
   which entry a site continues only together with the source that it was made

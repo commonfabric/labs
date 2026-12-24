@@ -111,6 +111,46 @@ fn a_function_in_a_handler_can_bind_a_pattern() {
     assert_eq!(plan.sub_plans.len(), 1);
 }
 
+/// The entry in the lock holds only the pattern, so it stays the same when the
+/// handler creates the pattern in another place too.
+#[test]
+fn several_places_in_a_handler_can_create_one_pattern() {
+    let first = "const shop: Ref = Shop({ name: text }); s.shops.push({ shop });";
+    let second = "const other: Ref = Shop({ name: 'b' }); s.shops.push({ shop: other });";
+    let (one, _) = linked(&shops("", first));
+    for (body, places) in [
+        (format!("{first} {second}"), 2),
+        (format!("{second} {first}"), 2),
+        (
+            format!("if (text === 'a') {{ {first} }} else {{ {second} }}"),
+            2,
+        ),
+        (
+            format!("const x = () => {{ {first} }}; const y = () => {{ {second} }}; x(); y();"),
+            2,
+        ),
+        (format!("s.make = Shop.bind({{}}); {first}"), 1),
+    ] {
+        let mut request = shops("", &body);
+        request.lock = Some(one.updated_lock.clone());
+        request.lock_mode = LockMode::Update;
+        let (compiled, plan) = linked(&request);
+        let mut created = 0;
+        for function in &plan.functions {
+            function.body.operations(&mut |op| {
+                created += usize::from(matches!(op, Operation::InstanceCreate { .. }));
+            });
+        }
+        assert_eq!((created, plan.sub_plans.len()), (places, 1), "{body}");
+        let sites = |lock: &PlanLock| lock.derived_sites.active.clone();
+        assert_eq!(
+            sites(&compiled.updated_lock),
+            sites(&one.updated_lock),
+            "{body}"
+        );
+    }
+}
+
 /// Another person can see that an instance exists, so its creation must not
 /// depend on private data.
 #[test]

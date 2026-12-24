@@ -847,8 +847,10 @@ pub(super) fn declarations<'a>(
                     };
                     let target = path(graph, &target.0, declaration);
                     let arguments = site.arguments.as_slice();
+                    // The entry holds only the pattern, and each place has its
+                    // inputs in the plan, so all places share the entry.
                     let site = format!("{name}/instance:{target}");
-                    if fresh {
+                    if !decl.derived_sites.contains(&site) {
                         decl.derived_sites.push(site.clone());
                     }
                     let inputs = match ty {
@@ -1261,13 +1263,18 @@ impl<'a> Lower<'a, '_> {
         let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&path]);
         // A title is a projection of the same child. Its captures must not
         // replace the bindings of an already mounted application.
-        self.pending.entry(sub_plan).or_insert(PendingUse {
+        let used = self.pending.entry(sub_plan).or_insert_with(|| PendingUse {
             site,
             mode: SubPlanMode::Once,
             target: app.target,
-            bindings: captures,
+            bindings: captures.clone(),
             element: None,
         });
+        // Several places in a handler can share the entry. If their inputs
+        // differ, it has none, as for an instance that a handler creates.
+        if !title && used.bindings != captures {
+            used.bindings.clear();
+        }
         let ty = self.scalar(&Ty::Record(app.inputs.into()))?;
         self.separate(&f.file, values.values().map(|value| &value.trace))?;
         let input = self.value_record(f, ty, &values.into_values().collect::<Vec<_>>());

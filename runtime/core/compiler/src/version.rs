@@ -44,6 +44,7 @@ const PLAN_CHANGES: &[&str] = &[
     "The lock names the `fetch` calls of a handler.",
     "A request that only a function with a parameter reads has a query of its own. [refused]",
     "A handler can add to one list in several places.",
+    "A handler can create one pattern in several places.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.
