@@ -974,6 +974,7 @@ async fn exercise_burst(
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         let ServerMessage::First(f) =
             ServerMessage::decode(&exchange(&mut browser, request.encode().unwrap()).await)
@@ -1562,6 +1563,7 @@ async fn t_tgt_15_viewer_class_memory_bound() {
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     })
     .encode()
     .unwrap();
