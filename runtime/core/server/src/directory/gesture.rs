@@ -758,6 +758,9 @@ pub(super) fn verify_gesture(
         trusted::commit(&crypto, &mut tx, request)?;
     }
     let id = crate::auth::decode_hex(&lookup.nonce).ok_or(Refusal::Missing)?;
+    // Only a confirmation has a slice: it proves that this session received the
+    // page with the texts. A review that the server's challenge starts proves
+    // no such thing, so it gives no command (LABEL-129).
     if let (Some(_), Some((state, action, plan, ..))) = (&slice, template) {
         let evidence: trusted::Evidence =
             serde_json::from_str(&signed.payload).map_err(|_| Refusal::Missing)?;

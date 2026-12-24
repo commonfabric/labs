@@ -200,11 +200,29 @@ tagged! {
     }
 }
 
+/// The components that show the words of their children and add none.
+const SHOWS_CHILDREN: &[&str] = &[
+    "cf-badge",
+    "cf-button",
+    "cf-heading",
+    "cf-hstack",
+    "cf-text",
+    "cf-vstack",
+];
+
+/// Whether a template fixes every word that the component shows.
+fn shows_children(component: &Text) -> bool {
+    let mut names = SHOWS_CHILDREN.iter();
+    names.any(|name| component.index_key() == name.as_bytes())
+}
+
 /// A reviewed event with the attributes of its control and of the nearest
 /// surface around it in the same template.
 #[derive(Clone, Copy)]
 pub struct ReviewedSite<'a> {
     pub event: &'a EventBinding,
+    /// The control, where it is a component and not an HTML element.
+    component: Option<&'a Text>,
     control: &'a PlanTable<Text, Attribute>,
     children: &'a [TemplateNode],
     surface: Option<&'a PlanTable<Text, Attribute>>,
@@ -212,18 +230,30 @@ pub struct ReviewedSite<'a> {
 
 impl ReviewedSite<'_> {
     /// The words that the control shows. A control whose words the template
-    /// does not fix has the name of its action instead.
+    /// does not fix has the name of its action instead. That is also a control
+    /// with a component that shows more than its children, such as a label.
     pub fn words(&self, constants: &[Constant]) -> Option<String> {
+        if !self.component.is_none_or(shows_children) {
+            return self.contract(constants).map(|contract| contract.action);
+        }
         let mut words = Vec::new();
         let mut pending: Vec<_> = self.children.iter().rev().collect();
         while let Some(node) = pending.pop() {
             match node {
                 TemplateNode::Text { value } => {
-                    words.extend(String::from_utf16(&value.to_utf16()));
+                    let Ok(text) = String::from_utf16(&value.to_utf16()) else {
+                        return self.contract(constants).map(|contract| contract.action);
+                    };
+                    words.push(text);
                 }
-                TemplateNode::Element { children, .. }
-                | TemplateNode::Component { children, .. }
-                | TemplateNode::Fragment { children } => pending.extend(children.iter().rev()),
+                TemplateNode::Element { children, .. } | TemplateNode::Fragment { children } => {
+                    pending.extend(children.iter().rev());
+                }
+                TemplateNode::Component {
+                    component,
+                    children,
+                    ..
+                } if shows_children(component) => pending.extend(children.iter().rev()),
                 _ => return self.contract(constants).map(|contract| contract.action),
             }
         }
@@ -325,9 +355,14 @@ impl TemplateDef {
                     if control.contains_key(&Text::from("data-ui-pattern")) {
                         surface = Some(control);
                     }
+                    let component = match item {
+                        TemplateNode::Component { component, .. } => Some(component),
+                        _ => None,
+                    };
                     for event in events.values() {
                         let site = ReviewedSite {
                             event,
+                            component,
                             control,
                             children,
                             surface,

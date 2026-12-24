@@ -580,27 +580,40 @@ impl<'a> Lower<'a, '_> {
             }
             part => vec![part],
         };
+        // A stored record or list has one label (LABEL-90), so the claim about
+        // one text inside it has no place.
+        let fields = self.state.iter().filter_map(|(name, slot)| {
+            let (relation, field) = (slot.relation, slot.field?);
+            let gives = |contract: UiContract| contract.gives_commands();
+            let ty = self.plan.relations[&relation].fields.get(&field)?.ty.ty;
+            (self.nested_text(ty, false) && self.controls(relation, field)?.any(gives))
+                .then(|| name.clone())
+        });
+        for name in fields.collect::<Vec<_>>() {
+            let message = format!(
+                "The field `{name}` stores its text inside a record or a list, so the run gets \
+                 this text as background and not as a command. Store the text of a press in a \
+                 field of its own, or in a field of a row"
+            );
+            self.notice(&f.file, prompt.span(), "LABEL-129", &message);
+        }
         for part in parts {
             let Some((name, controls)) = self.controls_of(f, part) else {
                 continue;
             };
-            if controls.iter().any(UiContract::gives_commands) {
-                continue;
+            for contract in controls.into_iter().filter(|c| !c.gives_commands()) {
+                let mut names = contract.required_event_integrity;
+                names.push(UiContract::DIRECT_COMMAND.into());
+                let message = format!(
+                    "After a press on `{action}` the run gets `{name}` as background and not as a \
+                     command, so it cannot change anything. If this press tells the agent to act, \
+                     declare `{name}` with `TrustedActionWriteWithIntegrity` and the names \
+                     {names:?}, and write `data-ui-event-integrity=\"{}\"` on the page",
+                    names.join(" "),
+                    action = contract.action,
+                );
+                self.notice(&f.file, part.span(), "LABEL-129", &message);
             }
-            let Some(contract) = controls.into_iter().next() else {
-                continue;
-            };
-            let mut names = contract.required_event_integrity;
-            names.push(UiContract::DIRECT_COMMAND.into());
-            let message = format!(
-                "The run gets `{name}` as background and not as a command, so it cannot change \
-                 anything. If the press on `{}` tells the agent to act, declare `{name}` with \
-                 `TrustedActionWriteWithIntegrity` and the names {names:?}, and write \
-                 `data-ui-event-integrity=\"{}\"` on the page",
-                contract.action,
-                names.join(" "),
-            );
-            self.notice(&f.file, part.span(), "LABEL-129", &message);
         }
     }
 
@@ -633,10 +646,34 @@ impl<'a> Lower<'a, '_> {
             }
             _ => return None,
         };
-        let relation = &self.plan.relations[&relation];
+        Some((name, self.controls(relation, field)?.collect()))
+    }
+
+    /// The controls whose presses write a stored field.
+    fn controls(
+        &self,
+        relation: RelationId,
+        field: FieldId,
+    ) -> Option<impl Iterator<Item = UiContract>> {
+        let relation = self.plan.relations.get(&relation)?;
         let written = relation.fields.get(&field)?.write_ceiling;
         let policy = written.or(relation.policies.write_ceiling)?;
-        Some((name, self.plan.policies[&policy].actions().collect()))
+        Some(self.plan.policies[&policy].actions())
+    }
+
+    /// Whether a value of this type holds text in one of its parts.
+    fn nested_text(&self, ty: TypeId, part: bool) -> bool {
+        match &self.plan.types[ty.0 as usize] {
+            TypeDef::String => part,
+            TypeDef::Optional { value } => self.nested_text(*value, part),
+            TypeDef::Union { cases } => cases.values().any(|&ty| self.nested_text(ty, part)),
+            TypeDef::Record { fields } => fields.values().any(|f| self.nested_text(f.ty, true)),
+            TypeDef::Array { element } | TypeDef::Set { element } => {
+                self.nested_text(*element, true)
+            }
+            TypeDef::Map { value, .. } => self.nested_text(*value, true),
+            _ => false,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

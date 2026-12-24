@@ -143,6 +143,29 @@ async fn a_disclosed_text_in_a_list_and_a_condition_is_a_command() {
     assert_eq!(ran.baked, "rye", "{ran:?}");
 }
 
+/// A stored record has one label, so no part of it has a claim of its own.
+#[tokio::test]
+async fn a_text_inside_a_stored_record_is_no_command() {
+    let ran = run(Case::new(&[
+        (
+            r#"order: Placed<Default<string, "">>;"#,
+            "order?: Placed<{ text: string; urgent: boolean }>;",
+        ),
+        (
+            r#"s.order = "Order bread";"#,
+            r#"s.order = { text: "Order bread", urgent: true };"#,
+        ),
+        (
+            "const command = s.order;",
+            r#"const command = s.order === undefined ? "" : s.order.text;"#,
+        ),
+    ]))
+    .await;
+    assert_eq!(ran.text, "Order bread");
+    assert_eq!(ran.command, None);
+    ran.assert_no_command();
+}
+
 #[tokio::test]
 async fn a_typed_text_that_a_rule_copies_is_a_command() {
     let ran = run(Case {

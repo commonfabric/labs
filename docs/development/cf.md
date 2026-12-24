@@ -823,8 +823,9 @@ even if `endorsed_plans` has entries. It grants no space permissions or authorit
 A surface with `DirectCommand` in its `data-ui-event-integrity` lets its
 controls give commands to agents. The agent of the person who presses such a
 control may then change something for them. Before you approve such a plan, check
-that the page shows the whole command beside each of its controls. The name of
-the action is the command of a control with a picture or a computed text. See
+that the page shows the whole command beside each of its controls. Where the
+template does not fix every word that a control shows, the command is the name in
+its `data-ui-action`. That is also the case where it shows no words. See
 [Let a button start an agent](../common/patterns/compiled.md#let-a-button-start-an-agent).
 
 For example, a reviewer can approve a private order for the same team.

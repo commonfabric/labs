@@ -1713,30 +1713,36 @@ and in the type of the field. Without it the run starts and has no command.
 The command is one of these texts:
 
 - the fixed words of the control, here "Order bread";
-- the name of its action, here "Order", where the template does not fix all that
-  the control contains, for example with a picture or a computed text;
+- the name of its action, here "Order", where the template does not fix every
+  word that the control shows: it contains a computed text or a component with
+  words of its own such as `cf-chip`, or it has no words but a picture;
 - a text that the page shows and the control lists in `discloses`;
 - a text that the person typed into the control.
 
 The handler of the press may `trim()` the text. After that it can go through
 lists, conditions and handlers that `once` calls, and stays a command as long as
 nothing changes it. A handler that the person starts with another button writes
-a copy that is no command. Pass the text as a part of its own:
-`` `Please: ${state.order}` `` is a new text and no command. The other parts of
-the prompt are background for the run.
+a copy that is no command. Store the text in a field of its own or in a field of
+a row in a list. A record or a list of texts that one field stores has one label
+for everything in it, so its texts are no commands. Pass the text as a part of
+its own: `` `Please: ${state.order}` `` is a new text and no command. The other
+parts of the prompt are background for the run.
 
 A press counts for one run, and only for a run of the person who pressed. In
-another person's run the text is quoted. The counter in `key` starts a new run
-for each press, also if the text is the same.
+another person's run the text is quoted. A person's harness counts its own runs:
+if two harnesses serve the same person, each of them can use the press once. The
+counter in `key` starts a new run for each press, also if the text is the same.
 
 Another pattern can take the command, also in another space. A person can
 approve a wish in one pattern, and a second pattern that works on wishes starts
-the agent with it. The agent is told which control gave
-the command, but the second pattern chooses the words beside it. So let the
-control say the whole command: "Order two loaves" and not "Yes".
+the agent with it. The press itself does not start that run: the server
+evaluates the rules of the second pattern at the next event of its own. The
+agent is told which control gave the command, but the second pattern chooses the
+words beside it. So let the control say the whole command: "Order two loaves"
+and not "Yes".
 
-If a control shows another person's words, the press turns them into the
-command of the person who pressed. Show the whole text beside the button.
+If a control shows another person's words, the press turns them into the command
+of the person who pressed. Show the whole text beside the button.
 
 ## Call an instance in another space
 

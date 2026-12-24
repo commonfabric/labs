@@ -1444,6 +1444,39 @@ export default pattern((s: PatternState<State>)=>{{
     let named = source(quiet, "Bakery", "command")
         .replace("  const run", "  const command=s.order;\n  const run");
     assert_eq!(notices(named).len(), 1);
+    // A stored record or list has one label, so its text cannot be a command.
+    let declared = source(
+        r#""Bakery","DirectCommand""#,
+        "Bakery DirectCommand",
+        "s.order[0]",
+    )
+    .replace(r#"Default<string,"">"#, "TYPE")
+    .replace(r#"s.order="Order bread""#, "s.order=VALUE")
+    .replace(r#"s.order===""?"#, "EMPTY?");
+    for (ty, value, empty, text) in [
+        (
+            "Default<string[],[]>",
+            r#"["Order bread"]"#,
+            "s.order.length===0",
+            r#"s.order.at(0) ?? """#,
+        ),
+        (
+            "{text:string}|undefined",
+            r#"{text:"Order bread"}"#,
+            "s.order===undefined",
+            "s.order.text",
+        ),
+    ] {
+        let nested = declared
+            .replace("TYPE", ty)
+            .replace("VALUE", value)
+            .replace("EMPTY", empty)
+            .replace("s.order[0]", text);
+        let [message] = &notices(nested)[..] else {
+            panic!("one notice for {ty}")
+        };
+        assert!(message.contains("The field `order`"), "{message}");
+    }
     // A text that the pattern puts together is no command in either case.
     let composed = source(quiet, "Bakery", "`Please: ${s.order}`");
     assert_eq!(notices(composed), [""; 0]);
@@ -1458,7 +1491,8 @@ fn a_control_has_the_words_that_its_template_fixes() {
         ("Order <b>rye</b> bread", "Order rye bread"),
         ("{s.kind}", "Order"),
         ("Order {s.kind}", "Order"),
-        ("<cf-icon name=\"bread\" />", "Order"),
+        ("Order <cf-text tone=\"muted\">rye</cf-text>", "Order rye"),
+        ("Order <cf-chip label=\"rye\" />", "Order"),
         ("", "Order"),
     ] {
         let source = r#"import {UI,handler,pattern,type Default,type PatternState,type TrustedActionWriteWithIntegrity} from "@commonfabric/pattern-language";
