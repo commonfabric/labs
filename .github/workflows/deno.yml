@@ -46,6 +46,13 @@ env:
   # GitHub's Ubuntu image includes Chrome. Astral uses it directly instead of
   # downloading another browser when the first browser test starts.
   ASTRAL_BIN_PATH: /usr/bin/google-chrome
+  # The runtime's Rust builds here carry no debug information, which keeps the
+  # build cache small and the links fast; a panic still names its file and
+  # line. It is set for the whole workflow because the Rust build cache keys
+  # on every Cargo, Rust and C build variable a job holds when it restores,
+  # so the lanes find what the `rust-cache` job saves only where both hold the
+  # same ones.
+  CARGO_PROFILE_DEV_DEBUG: "0"
   # Empty unless a caller names a seed, and an empty value leaves every runner
   # on the seed of the commit under test.
   CF_TEST_SHUFFLE_SEED: ${{ inputs.shuffle-seed }}
@@ -575,22 +582,23 @@ jobs:
     runs-on: *runner
     timeout-minutes: *job-timeout
     env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
       - name: 📥 Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: 🔧 Install the workspace toolchain
-        working-directory: runtime/core
-        run: rustup show
-
+      # The cache's key names the toolchains installed when it is restored,
+      # and a lane restores it before installing the workspace's.
       - name: ♻️ Restore the runtime's Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: runtime/core
           shared-key: lanes
           cache-bin: "false"
+
+      - name: 🔧 Install the workspace toolchain
+        working-directory: runtime/core
+        run: rustup show
 
       - name: 🏗️ Build every package's tests as the lanes do
         timeout-minutes: *work-timeout
