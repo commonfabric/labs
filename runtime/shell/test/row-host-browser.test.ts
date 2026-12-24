@@ -1008,7 +1008,16 @@ async function exerciseLinks(
   const email = page.getByRole("link", { name: "Email" });
   const call = page.getByRole("link", { name: "Call" });
   expect(await page.locator("#first a").count()).toBe(3);
-  expect(await page.locator("#first a[href]").count()).toBe(0);
+  const hrefs = page.locator(
+    '#first a[href][rel="noopener noreferrer"][target="_blank"]',
+  );
+  expect(
+    await hrefs.evaluateAll((all) => all.map((a) => a.getAttribute("href"))),
+  ).toEqual([
+    "https://example.test/constant",
+    "mailto:team@example.org",
+    "tel:+15550123",
+  ]);
   for (
     const name of [
       "First room",
@@ -1048,6 +1057,7 @@ async function exerciseLinks(
     await page.getByText(name, { exact: true }).click();
     expect(await page.getByRole("link", { name }).count()).toBe(0);
   }
+  expect(await room.getAttribute("href")).toBeNull();
   await room.evaluate((element) => (element as HTMLElement).click());
   expect(await page.evaluate(() => host.addresses)).toEqual([destination]);
   await room.click();

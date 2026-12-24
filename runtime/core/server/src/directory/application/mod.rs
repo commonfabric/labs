@@ -24,7 +24,6 @@ pub(crate) use cursor::prediction_windows;
 mod bindings;
 mod windows;
 pub(super) use windows::Action as TemplateAction;
-pub(crate) use windows::review_path;
 
 pub(super) use bindings::{Ui, append_delta, combine_deliveries, outside_url};
 

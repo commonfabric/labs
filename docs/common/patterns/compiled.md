@@ -1755,8 +1755,9 @@ confirmed result separate.
   that target. An outside link takes a string with scheme `http`, `https`,
   `mailto` or `tel`. A string containing a Fabric address cannot stand in
   for a reference. An absent or withheld destination leaves the children
-  visible. Use a constant or an unchanged URL entered by the person. The kernel
-  withholds URLs composed from query values.
+  visible. A constant opens for everyone who sees the link. A URL that a person
+  entered, and that no code changed, opens for each person whom its limits name.
+  A URL that code composes opens only in a space that everyone may read.
 - To request navigation to a new row's address, end the handler with
   `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
   the originating mounted view requests navigation. Other callers receive

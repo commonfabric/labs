@@ -225,7 +225,7 @@ async function exercise() {
   await fill("Label", "Planting guide");
   await button(a, "Add link").and(a.locator('[title="Planting guide"]'))
     .click();
-  // LABEL-109 withholds the destination in this private selection.
+  // The handler trims the URL, so LABEL-109 withholds it in a private space.
   // CLIENT-110 keeps the caption and removes the interactive anchor.
   const checkResource = async (page: Page, present = true) => {
     // With the anchor withheld, the caption and author share a container.

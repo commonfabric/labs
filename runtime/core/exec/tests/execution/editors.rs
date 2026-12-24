@@ -608,13 +608,11 @@ mod outside_links {
 
     fn check_release(plan: &ExecutablePlan, output: views::Output, expected: &str) {
         let mut image = views::Image::from([((VIEW, 0), output)]);
-        views::release_links(
-            plan,
-            Default::default(),
-            &mut image,
-            |_| unreachable!(),
-            |_| true,
-        );
+        let follower = commonfabric_core_kernel::links::Follower {
+            viewer: "did:owner",
+            public_space: false,
+        };
+        views::release_links(plan, follower, &mut image, |_| unreachable!(), |_| true);
         assert_eq!(
             image[&(VIEW, 0)].rows[0].fields[&KEY.0].value,
             Some(Stored::Opaque(expected.as_bytes().to_vec()))
@@ -644,80 +642,6 @@ mod outside_links {
     }
 
     #[test]
-    fn a_role_read_through_pure_helpers_withholds_a_constant_url() {
-        let mut plan = projection(Projection::Constant);
-        let principal = plan_type(&mut plan, TypeDef::Principal);
-        let role = plan_type(&mut plan, viewer_role_type());
-        let mut helper = PureBody::new(vec![principal]);
-        let value = helper.add(
-            role,
-            Operation::MyRole {
-                viewer: ValueId(0),
-                reference: None,
-            },
-        );
-        let leaf = helper.finish(&mut plan, role, value);
-        let mut helper = PureBody::new(vec![principal]);
-        let value = helper.add(
-            role,
-            Operation::Call {
-                function: leaf,
-                arguments: vec![ValueId(0)],
-            },
-        );
-        let caller = helper.finish(&mut plan, role, value);
-        plan.functions[caller.0 as usize].calls.insert(leaf);
-
-        let text = plan.templates[&TemplateId(0)].holes[&HoleId(0)].ty;
-        let row = plan.views[&VIEW].row_type;
-        let rows = plan_type(&mut plan, TypeDef::Array { element: row });
-        let mut body = PureBody::new(vec![principal]);
-        body.add(
-            role,
-            Operation::Call {
-                function: caller,
-                arguments: vec![ValueId(0)],
-            },
-        );
-        let url = body.constant(
-            text,
-            plan_constant(
-                &mut plan,
-                text,
-                Literal::String {
-                    value: FIXED.into(),
-                },
-            ),
-        );
-        let record = body.record(row, &[url]);
-        let result = body.add(
-            rows,
-            Operation::ArrayNew {
-                elements: vec![record],
-            },
-        );
-        let function = body.finish(&mut plan, rows, result);
-        plan.functions[function.0 as usize].calls.insert(caller);
-        let view = plan.views.get_mut(&VIEW).unwrap();
-        view.inputs.insert(ViewInput::Viewer);
-        let query = plan.queries.get_mut(&view.query).unwrap();
-        query.inputs.insert(ViewInput::Viewer);
-        query.viewer_dependent = true;
-        query.parameters[0].ty = principal;
-        query.parameters[0].source = ParameterSource::Viewer;
-        let Operator::ApplyWithArguments { function: root, .. } = &mut query.nodes[0].operator
-        else {
-            unreachable!()
-        };
-        *root = function;
-        let mut labels = LabelDictionary::new();
-        let output = packed(&plan, &world(&labels), &[], &mut labels);
-        assert_eq!(output.rows[0].label, Label::default());
-        assert_eq!(output.existence, Label::default());
-        check_release(&plan, output, "");
-    }
-
-    #[test]
     fn nested_return_cannot_establish_a_constant_url() {
         check_projection(Projection::EarlyReturn, "");
     }
@@ -743,7 +667,7 @@ mod outside_links {
     }
 
     #[test]
-    fn confidential_row_withholds_a_public_constant_url() {
+    fn a_constant_url_opens_from_a_confidential_row() {
         let plan = projection(Projection::Constant);
         let mut labels = LabelDictionary::new();
         let argument = Datum::new(Value::Text(INPUT.into()), labels.public());
@@ -752,12 +676,12 @@ mod outside_links {
         output.rows[0]
             .label
             .confidentiality
-            .push(vec![Atom::User("owner".into())]);
-        check_release(&plan, output, "");
+            .push(vec![Atom::User("did:owner".into())]);
+        check_release(&plan, output, FIXED);
     }
 
     #[test]
-    fn confidential_scan_withholds_a_public_direct_event_url() {
+    fn a_typed_url_opens_from_a_confidential_scan() {
         let (plan, relation) = display_plan("a", "href", SinkClass::OutsideLink);
         let mut labels = LabelDictionary::new();
         let mut data = world(&labels);
@@ -784,18 +708,15 @@ mod outside_links {
             .label = labels.intern(direct.clone()).unwrap();
         check_release(&plan, packed(&plan, &data, &[], &mut labels), INPUT);
         let private = Label {
-            confidentiality: vec![vec![Atom::User("owner".into())]],
+            confidentiality: vec![vec![Atom::User("did:owner".into())]],
             ..Default::default()
         };
         data.existence
             .insert(relation, labels.intern(private.clone()).unwrap());
-        let mut output = packed(&plan, &data, &[], &mut labels);
+        let output = packed(&plan, &data, &[], &mut labels);
         assert_eq!(output.existence, private);
         assert_eq!(output.rows[0].fields[&KEY.0].labels, [direct]);
-        check_release(&plan, output.clone(), "");
-        // The existence ceiling applies independently of the row label.
-        output.rows[0].label = Label::default();
-        check_release(&plan, output, "");
+        check_release(&plan, output, INPUT);
     }
 }
 

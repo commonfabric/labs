@@ -87,16 +87,16 @@ impl Read<'_> {
     pub(super) fn release_links(
         &self,
         plan: &ExecutablePlan,
-        audience: views::LinkAudience,
         image: &mut views::Image,
         links: &mut links::LinkWindow,
         targets: &mut BTreeSet<Target>,
     ) {
+        let public_space = self.store.members().everyone_reads();
         if let Some(resolver) = self.host.directory_links.get(&self.actor.id) {
             links.release_checked(
                 plan,
                 self.actor,
-                audience,
+                public_space,
                 Some((
                     |handle| resolver.inside(self.store, handle),
                     |url: &str| resolver.outside(url),
@@ -111,7 +111,7 @@ impl Read<'_> {
             links.release(
                 plan,
                 self.actor,
-                audience,
+                public_space,
                 self.host.links.as_deref(),
                 image,
                 targets,
@@ -947,7 +947,6 @@ impl Read<'_> {
                 &bindings,
                 &authority,
             );
-            let audience = views::LinkAudience::new(self.store.members());
             let mounts = if demand.project_children {
                 // A mounted reader shares one authorized snapshot per projection.
                 // The parent browser policy receives only its own inputs.
@@ -996,7 +995,6 @@ impl Read<'_> {
                     &display,
                     &result,
                     dictionary,
-                    audience,
                     &with_members,
                 )
                 .ok_or("Child projection unavailable")?;
@@ -1008,7 +1006,6 @@ impl Read<'_> {
             };
             self.release_links(
                 plan,
-                audience,
                 &mut result,
                 &mut demand.links,
                 &mut demand.targets_read,

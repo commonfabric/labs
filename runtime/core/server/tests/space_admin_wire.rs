@@ -2251,45 +2251,26 @@ export const Page = pattern((s: PatternState<State>) => ({
 }
 
 #[tokio::test]
-async fn outside_link_in_a_role_view_requires_public_read_access() {
+async fn composed_link_requires_public_read_access() {
     let source = r#"
-import {myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
-export const Page = pattern((s: PatternState<{}>) => ({
-    [UI]:<div><a href="https://example.com">Site</a>{myRole()==="owner"?"Owner":"Writer"}</div>
+import {myRole,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{name:Default<string,"garden">}>) => ({
+    [UI]:<div><a href="https://example.org">Site</a><a href={"https://example.com/"+s.name}>Name</a>{myRole()==="owner"?"Owner":"Writer"}</div>
 }));
 "#;
     check_role_link(source, false).await;
 }
 
 #[tokio::test]
-async fn mounted_role_link_tracks_public_read_access_through_its_parent() {
+async fn mounted_composed_link_tracks_public_read_access() {
     check_role_link(
         r#"
-import {myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
-const Badge = pattern((s: PatternState<{}>) => ({
-    [UI]:<div><a href="https://example.com">Site</a>{myRole()==="owner"?"Owner":"Writer"}</div>
+import {myRole,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+const Badge = pattern((s: PatternState<{name:Default<string,"garden">}>) => ({
+    [UI]:<div><a href="https://example.org">Site</a><a href={"https://example.com/"+s.name}>Name</a>{myRole()==="owner"?"Owner":"Writer"}</div>
 }));
 const Panel = pattern((s: PatternState<{}>) => ({[UI]:<section><Badge/></section>}));
 export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Panel/></div>}));
-"#,
-        true,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn mounted_constant_link_in_a_role_region_tracks_public_read_access() {
-    check_role_link(
-        r#"
-import {myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
-const Badge = pattern((s: PatternState<{}>) => ({
-    [UI]:<a href="https://example.com">Site</a>
-}));
-const Panel = pattern((s: PatternState<{}>) => ({[UI]:<section><Badge/></section>}));
-const Gate = pattern((s: PatternState<{}>) => ({
-    [UI]:<div>{myRole()==="writer"?"Writer":"Other"}{myRole()==="writer" && <Panel/>}</div>
-}));
-export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Gate/></div>}));
 "#,
         true,
     )
@@ -2521,7 +2502,7 @@ async fn check_role_link(source: &str, mounted: bool) {
     };
     let view = lock.views.active["entry#Page.[UI]"];
     let mut owner = server.connect(1).await;
-    let url = b"https://example.com";
+    let url = b"https://example.com/garden";
     let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
     let (mut writer, first) =
         socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
@@ -2532,6 +2513,7 @@ async fn check_role_link(source: &str, mounted: bool) {
         &first.rows
     };
     assert_value(rows, Value::text(&"Writer".into()));
+    assert_value(rows, Value::Opaque(b"https://example.org".to_vec()));
     assert_value(rows, Value::Opaque(vec![]));
     assert!(!rows.windows(url.len()).any(|bytes| bytes == url));
 

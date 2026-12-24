@@ -87,6 +87,12 @@ struct Relation {
 }
 
 impl Members {
+    /// Everybody may read the space. False while the relation is fenced.
+    pub fn everyone_reads(&self) -> bool {
+        self.get(Subject::Everyone)
+            .is_some_and(|member| member.role.can_read())
+    }
+
     /// Reads one entry without applying any authorization policy.
     pub fn get(&self, subject: Subject) -> Option<Member> {
         let state = self.0.read().expect("member relation");

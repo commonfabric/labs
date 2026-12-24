@@ -285,8 +285,8 @@ class MarkdownTemplate {
     ) return content;
     const href = safeUrl(link);
     if (href === null) return content;
-    const title = token.title ? decodeEntities(token.title) : nothing;
-    return html`<a href=${href} title=${title}>${content}</a>`;
+    // A title could name another site than the address does.
+    return html`<a href=${href} rel="noopener noreferrer" target="_blank">${content}</a>`;
   }
 
   #image(token: Tokens.Image): unknown {
