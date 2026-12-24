@@ -788,7 +788,7 @@ impl Live {
         self.application.record_observation(
             space,
             Observation {
-                cut: SourceCut::Local(Arc::downgrade(head)),
+                cut: SourceCut::local(head),
                 basis: head.basis(),
             },
         )

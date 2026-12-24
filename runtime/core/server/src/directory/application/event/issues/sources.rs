@@ -44,15 +44,25 @@ pub(super) fn by_person(
         let scope = plan.interface.field_scopes.get(field);
         shared(&field.relation) && scope.is_none_or(|&scope| scope == Scope::PerSpace)
     };
+    let binding =
+        |input: &commonfabric_core_ir::plan::InputId| policy.inputs.get(input).is_some_and(field);
     let same_for_all = |input: &ViewInput| match input {
         ViewInput::Relation { relation } | ViewInput::NextExpiry { relation } => shared(relation),
         ViewInput::ThroughField {
             field: use_,
             target,
         } => field(use_) && shared(target),
-        ViewInput::Binding { input } => policy.inputs.get(input).is_some_and(field),
+        ViewInput::Binding { input } | ViewInput::MirrorPosition { input } => binding(input),
+        ViewInput::BindingRelation { input, relation } => binding(input) && shared(relation),
         ViewInput::Viewer => false,
-        _ => true,
+        // A query lists an override for each field of a row type, also for those
+        // that it does not read. A call for everybody cannot read a field that
+        // each person has for themself (LANG-136).
+        ViewInput::Override { .. } | ViewInput::Members { .. } | ViewInput::View { .. } => true,
+        ViewInput::PolicyPosition
+        | ViewInput::GrantPosition
+        | ViewInput::CurrentDate
+        | ViewInput::TimeBucket { .. } => true,
     };
     firing::personal(&rule.principal)
         && plan
@@ -124,9 +134,11 @@ impl Live {
     /// Queues another evaluation of the rules here for each space that a trigger
     /// query has to read again, as if that space had changed now. These are the
     /// `occupied` spaces, and those of the spaces `added` to the record that
-    /// changed after the query read them: that commit found no rule to run. For
-    /// the others that were `added`, the catalog gets the cut that was read. Each
-    /// has the writer and the depth of the evaluation here.
+    /// changed after the query read them: that commit found no rule to run. The
+    /// same holds for a commit in a space that the query could not read, if the
+    /// record did not have that space. For the others that were `added`, the
+    /// catalog gets the cut that was read. Each has the writer and the depth of
+    /// the evaluation here.
     pub(super) fn evaluate_later(
         &self,
         added: &BTreeSet<SpaceId>,
@@ -160,9 +172,17 @@ impl Live {
                 Ok(_permit) => directory.last_cut(source),
                 // The rules run once the sealed space is open again. Nothing here
                 // opens its files until then, so without a head they run for the
-                // cut that was read.
-                Err(GateRefusal::GateClosed { current: Some(_) }) if changed => {
-                    let read = read.map(|read| (read.basis.generation, read.basis.position));
+                // cut that was read, or for the first one of all.
+                Err(GateRefusal::GateClosed { current: Some(_) })
+                    if changed
+                        || read.is_none()
+                            && (added.contains(&source)
+                                || !directory.catalog.watching_rules(source)?.contains(&space)) =>
+                {
+                    let read = read.map_or(Some((0, 0)), |read| {
+                        let position = read.cut.space_position()?;
+                        Some((read.basis.generation, position))
+                    });
                     let Some(cut) = head.map(position).or(read) else {
                         continue;
                     };
@@ -185,8 +205,8 @@ impl Live {
                 generation,
                 position,
             };
-            directory.catalog.queue_later(space, cut, chain)?;
-            directory.watch_run(space, cut, self.application.writer.upgrade());
+            let id = directory.catalog.queue_later(space, cut, chain)?;
+            directory.watch_run(space, (id, cut), self.application.writer.upgrade());
         }
         Ok(())
     }
