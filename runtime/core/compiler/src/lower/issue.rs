@@ -63,12 +63,15 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// Slice each issue out of the UI frame before unrelated holes add
-    /// session inputs and presence reads to the rendering query.
+    /// session inputs and presence reads to the rendering query. `span` is the
+    /// pattern's body, where a scan of one of the `collections` is reported.
     pub(super) fn ui_issues(
         &mut self,
         frame: &Frame,
+        (span, collections): (Span, &Map<InputId, RelationId>),
         parameters: &[Parameter],
         inputs: &Set<ViewInput>,
+        guard_slots: &Map<InputId, ValueId>,
     ) -> Result<()> {
         let mut next = frame.block.parameters.len() as u32;
         for ins in &frame.block.instructions {
@@ -106,12 +109,13 @@ impl<'a> Lower<'a, '_> {
             };
             let mut parameters = parameters.to_vec();
             let mut inputs = inputs.clone();
-            view::compact(
+            let live = view::compact(
                 &self.plan.functions,
                 &mut f.block,
                 &mut inputs,
                 &mut parameters,
             )?;
+            self.wishes_guarded(frame, collections, &parameters, guard_slots, &live)?;
             let function = self.finish(f, result, false)?;
             let reads = &self.plan.functions[function.0 as usize].effects.reads;
             inputs.extend(
@@ -125,7 +129,16 @@ impl<'a> Lower<'a, '_> {
                 .map(QueryId)
                 .find(|id| !self.plan.queries.contains_key(id))
                 .unwrap();
-            let node = NodeId(0);
+            let (mut nodes, mut sources) = (vec![], vec![]);
+            let scans = self.scan_collections(
+                query,
+                collections,
+                &mut parameters,
+                &mut nodes,
+                &mut sources,
+            );
+            self.count_scans(&frame.file, span, &scans, &mut inputs);
+            let node = NodeId(nodes.len() as u32);
             let site = self
                 .plan
                 .rules
@@ -141,28 +154,27 @@ impl<'a> Lower<'a, '_> {
                     _ => None,
                 })
                 .ok_or_else(|| frame.fail("Missing issue site"))?;
-            let arguments = parameters
-                .iter()
-                .map(|p| QueryArgument::Parameter { id: p.id })
-                .collect();
+            let (arguments, guards) =
+                view::query_arguments(&parameters, guard_slots, &live, function, &mut inputs);
             let operator = Operator::ApplyWithArguments {
-                sources: vec![],
+                sources,
                 arguments,
                 function,
                 site,
             };
+            nodes.push(QueryNode { operator, row_type });
             self.plan.queries.insert(
                 query,
                 QueryDef {
                     parameters,
-                    nodes: vec![QueryNode { operator, row_type }],
+                    nodes,
                     output: QueryEdge { node, row_type },
                     viewer_dependent: inputs.contains(&ViewInput::Viewer),
                     inputs,
                     identity: ElementIdentity::Untraced,
                     row_set_mode: RowSetMode::Strict,
                     evaluation: Evaluation::Recompute,
-                    guards: vec![],
+                    guards,
                 },
             );
             for target in [

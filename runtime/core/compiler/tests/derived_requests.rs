@@ -587,6 +587,66 @@ export const Work=pattern((s:PatternState<State>)=>{
     assert!(p.views.values().all(|v| v.query != query));
 }
 
+/// A page gives each issued event a query of its own, which scans the list as
+/// the query of the page does.
+#[test]
+fn a_request_on_a_page_can_read_a_whole_list() {
+    for read in [
+        "s.orders.at(0)",
+        "(s.open ? s.orders : []).at(0)",
+        r#"s.orders.filter((o) => o.text !== "").at(0)"#,
+        "last(s.orders)",
+    ] {
+        let source = r#"import { agent, pattern, UI, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface Order { text: string }
+interface State { orders: Default<Order[], []>; open: Default<boolean, true>; who: Default<string, "Ada"> }
+const last = (orders: readonly Order[]) => orders.at(-1);
+export const Work = pattern((s: PatternState<State>) => {
+    const order = READ;
+    const run = agent<{ answer: string }>(
+        order === undefined ? undefined : { prompt: [s.who, order.text], ceiling: [] });
+    return { run, [UI]: <main>{s.who}</main> };
+});"#
+        .replace("READ", read);
+        let plan = decode_executable(&accepted(&source).plan_bytes).unwrap();
+        let query = &plan.queries[&plan.rules.values().next().unwrap().query];
+        let Operator::Scan { relation } = query.nodes[0].operator else {
+            panic!("{read}: {:?}", query.nodes)
+        };
+        let input = ViewInput::Relation { relation };
+        assert!(query.inputs.contains(&input), "{read}");
+    }
+}
+
+/// The request's own query passes a refused wish to the check in the pattern.
+#[test]
+fn a_request_on_a_page_can_read_a_wished_input_after_a_check() {
+    let source = r#"import { agent, isReady, pattern, UI, type PatternState, type Wish } from "@commonfabric/pattern-language";
+interface Order { text: string }
+interface State { orders: Wish<Order[], "space", "orders">; name: Wish<string, "space", "name"> }
+export const Work = pattern((s: PatternState<State>) => {
+    const text = READ;
+    const run = agent<{ answer: string }>(
+        text === undefined ? undefined : { prompt: ["Help.", text], ceiling: [] });
+    return { [UI]: <main>{run.pending}</main> };
+});"#;
+    for read in [
+        "isReady(s.orders) ? s.orders.at(0)?.text : undefined",
+        "isReady(s.name) ? s.name : undefined",
+    ] {
+        let plan = accepted(&source.replace("READ", read)).plan_bytes;
+        let plan = decode_executable(&plan).unwrap();
+        let rule = plan.rules.values().next().unwrap();
+        assert_eq!(plan.queries[&rule.query].guards.len(), 1, "{read}");
+    }
+    let unchecked = source.replace("READ", "s.orders.at(0)?.text");
+    let refused = format!("{:?}", compile(&unchecked));
+    assert!(
+        refused.contains("handle refusal before reading"),
+        "{refused}"
+    );
+}
+
 #[test]
 fn generation_cannot_depend_on_session_state() {
     for request in [

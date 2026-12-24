@@ -992,6 +992,38 @@ export const events=test("events",t=>{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+#[test]
+fn once_on_a_page_reads_a_whole_list() {
+    let report = run(
+        r#"import {pattern,handler,once,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={orders:Default<{text:string}[],[]>;shop:Default<string,"North">;got:Default<string,"">};
+const take=handler<{text:string},State>(({text},s)=>{s.got=`${s.got}${text};`;});
+const add=handler<{text:string},State>(({text},s)=>{s.orders.push({text});});
+export default pattern((s:PatternState<State>)=>{
+ const send=take(s);
+ const first=s.orders.at(0);
+ const sent=once(send,first===undefined?undefined:{text:`${first.text} ${s.shop} ${s.orders.length}`});
+ return {send,add:add(s),got:s.got,[UI]:<div>{s.shop}{sent.pending}</div>};
+});"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const events=test("events",t=>{
+ const a=t.owner("ada");
+ const p=P({});
+ return [
+  a.sees(p.got,""),
+  a.sends(p.add,{text:"rye"}),
+  a.sees(p.got,"rye North 1;"),
+  a.sends(p.add,{text:"bun"}),
+  a.sees(p.got,"rye North 1;rye North 2;"),
+ ];
+});"#,
+        1,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 // `cf test` predicts an event in the browser's executor before the server runs
 // it, so each view here also reads the record that a prediction wrote.
 #[test]
