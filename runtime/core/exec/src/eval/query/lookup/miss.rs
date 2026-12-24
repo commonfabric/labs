@@ -231,7 +231,8 @@ pub(super) struct Miss {
     /// known here. Such a row is always tested.
     pub kept: bool,
     /// The outcome is not known because of an operation outside every branch.
-    /// The same operation decides nothing about any other row.
+    /// Every row meets that operation, so the filter gets no index, even if
+    /// only this row's value is out of its reach.
     pub hopeless: bool,
     /// What the predicate charges for the length of the row's texts.
     pub width: u32,
@@ -347,7 +348,10 @@ impl<'a> Walk<'a, '_> {
             };
             let equal = match (&field, value) {
                 (Scalar::Int(a), Literal::Int { value: b }) => a == b,
-                (Scalar::Number(a), Literal::Number { value: b }) => {
+                // Sets and equalities treat NaN in different ways.
+                (Scalar::Number(a), Literal::Number { value: b })
+                    if !f64::from_bits(*a).is_nan() =>
+                {
                     f64::from_bits(*a) == f64::from_bits(b.bits())
                 }
                 (Scalar::Bool(a), Literal::Bool { value: b }) => a == b,

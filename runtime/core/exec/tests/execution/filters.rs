@@ -142,7 +142,10 @@ impl Board {
             u64::from(u32::from_be_bytes(id.as_bytes()[..4].try_into().unwrap())),
             public,
         );
-        self.world.row_order.insert(key.clone(), order);
+        // An edit leaves the row in its place, as it does on a server.
+        if self.world.row_order.get(&key) != Some(&order) {
+            self.world.row_order.insert(key.clone(), order);
+        }
         self.world.rows.insert(key, row);
     }
 
@@ -338,6 +341,7 @@ fn a_filter_follows_every_change_of_its_rows_and_arguments() {
         board.item(id, next(6) as u32);
     }
     let items = board.relation("items");
+    let mut refreshed = 0;
     for step in 0..60 {
         let id = next(44) as u32;
         let key = RowKey {
@@ -366,9 +370,12 @@ fn a_filter_follows_every_change_of_its_rows_and_arguments() {
             board.choose("k3", None);
         }
         for output in 0..filters.len() {
-            board.compare(&verified, output, BUDGET);
+            let (_, counts) = board.compare(&verified, output, BUDGET);
+            refreshed += u32::from(counts.index_rows == 1);
         }
     }
+    // Three steps in six edit an item, and most of these items exist.
+    assert!(refreshed > 200, "{refreshed}");
 }
 
 /// A row that the reader may not read ends the view in the same way whether
@@ -397,7 +404,7 @@ fn a_filter_shows_nothing_more_about_a_private_row() {
     for (reader, secret) in readers {
         for private in [Private::Row, Private::Fields] {
             // Kinds 3 and 7 differ in every field that a filter compares, and
-            // the lengths of their texts are the same.
+            // in the lengths of their texts.
             let seen = [3, 7].map(|kind| {
                 for id in 0..40 {
                     board.item(id, id % 20);
@@ -429,6 +436,8 @@ fn a_filter_shows_nothing_more_about_a_private_row() {
                 if reader == "bob" {
                     assert_eq!(matching.result, other.result, "{filter} {private:?}");
                     assert_eq!(matching.refusal, other.refusal, "{filter} {private:?}");
+                    let cost = |seen: &Seen| (seen.fuel, seen.steps);
+                    assert_eq!(cost(matching), cost(other), "{filter} {private:?}");
                 } else {
                     let (label, _) = matching.result.as_ref().unwrap();
                     assert_eq!(*label, secret, "{filter} {private:?}");

@@ -130,13 +130,14 @@ nothing more.
   returns nothing.
 - **VIEW-111.** A filter of a loaded relation can run its function only for the
   rows that can match. For this the evaluator builds a lookup from the rows'
-  values at the filter's first run, and after a change it reads only the
-  changed rows again. The lookup exists only in memory. It serves a filter
-  whose function compares fields of the row, or whether they are absent, with
-  values that do not depend on the row. The read charges the fuel of the full
-  pass, and with too little fuel it ends as the full pass does. Its result,
-  labels, and refusal are those of the full pass (VIEW-8). A reader therefore
-  learns nothing from the lookup about a row that they may not read.
+  values at the filter's first run. After an edit it reads only the edited
+  rows again. After a row is added, removed or moved it reads all rows again.
+  The lookup exists only in memory. It serves a filter whose function compares
+  fields of the row, or whether they are absent, with values that do not
+  depend on the row. The read charges the fuel of the full pass, and with too
+  little fuel it ends as the full pass does. Its result, labels, and refusal
+  are those of the full pass (VIEW-8). A reader therefore learns nothing from
+  the lookup about a row that they may not read.
 - **VIEW-10.** A read that is asked for once runs the query as one pass,
   over the memory image if the relation is loaded and through an index if it
   is not. It registers no subscription, writes nothing durable, and keeps no
@@ -1251,7 +1252,8 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   text, identities, references, closed sets of texts, flags, and optional
   fields run with the lookup and with a full pass. The rows, labels, refusal,
   and fuel are the same after generated changes of rows and arguments, and with
-  a budget that ends the read before its last step. A reader who may not read
+  a budget that ends the read before its last step. An edit of one of 100 rows
+  makes the lookup read one row. A reader who may not read
   one row gets the same answer and spends the same fuel whether or not the row
   matches. A filter that keeps 20 of 400 rows runs its function for at most 24
   of them.

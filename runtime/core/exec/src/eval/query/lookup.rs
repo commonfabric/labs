@@ -481,6 +481,8 @@ impl Read<'_, '_> {
             || e.derivations.is_some()
             || !self.unavailable.is_empty()
             || !e.world.reasons.is_empty()
+            // The classes of rows know nothing about rows of other spaces.
+            || !e.world.references.is_empty()
         {
             return None;
         }
