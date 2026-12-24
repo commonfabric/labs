@@ -306,8 +306,10 @@ source with the plan.
   report is a declared release of information about sources that may be
   private, and §9.6.1 gives its rules and what it still discloses.
 
-  LIFE-90, LIFE-91, and LIFE-93 are ruled, and LIFE-92 is proposed. None of
-  the four is built. LIFE-96 and LIFE-97 are. An upgrade that tightens a label
+  LIFE-90, LIFE-91, and LIFE-93 are ruled, and LIFE-92 is proposed. Of the
+  four, only a part of LIFE-91 is built: a source or an owner can make the
+  statement, and a save follows it (LIFE-96). An owner cannot admit an update
+  that it holds back. LIFE-96 and LIFE-97 are built. An upgrade that tightens a label
   writes nothing into the rows. So a later correction opens the rows again that
   a mistaken compiler closed. It does not open a value that took over the
   declared label while the mistake was installed: one that a handler derived
@@ -1140,6 +1142,13 @@ an outcome, a retry key, and a place in the batch log
   release that an owner has taken over is judged in the same way once a
   server got its plan from its bundle, and against the installed plan alone
   before.
+- **T-LIFE-31. An update that may not loosen.** An owner states about one of
+  two instances of a lineage that no runtime update loosens it. A save whose
+  label only a newer compiler made looser is then refused, also after a
+  restart. It is admitted before the statement, after an owner withdraws it,
+  and after that instance is removed. A stricter label is admitted throughout.
+  A statement in the source has the same effect. A member who is no owner can
+  neither make nor withdraw the statement.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).
