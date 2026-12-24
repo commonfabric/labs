@@ -29,7 +29,7 @@ import {
   FrameWriter,
 } from "../protocol/mod.ts";
 import { decodeSigned, spaceDigest, verify } from "../trusted/interaction.ts";
-import { RowDriver } from "./mod.ts";
+import { DirectoryBusy, RowDriver, RowUnavailable } from "./mod.ts";
 
 /** Writes the add verb's single integer field in event-record order. */
 function argumentsForAdd() {
@@ -354,6 +354,32 @@ describe("EngineSession", () => {
     expect(sent).toHaveLength(0);
     expect(engine!.nextRequest()).toBe(4);
     await home.close();
+  });
+
+  it("tells an instance that cannot run from one that does not exist", async () => {
+    const instance = "22".repeat(32);
+    for (const code of ["not-found", "unavailable"] as const) {
+      const { home, sent, deliver } = directoryPair();
+      const description = home.describe(instance);
+      const { requestId } = decodeDescription(sent[0]);
+      const view = home.read(2, { instance });
+      const subscription = decodeClientMessage(sent[1]);
+      if (subscription.kind !== "subscribe") throw new Error("Unexpected kind");
+      const refusal = { kind: "refusal", reason: "refused", code } as const;
+      deliver(encodeMessage({ ...refusal, seq: 1n, subId: 0, requestId }));
+      deliver(encodeMessage({
+        ...refusal,
+        seq: 2n,
+        subId: subscription.subId,
+        requestId: subscription.requestId,
+      }));
+      for (const read of [description, view]) {
+        const error = await read.catch((error) => error);
+        expect(error).toBeInstanceOf(RowUnavailable);
+        expect(error.code).toBe(code === "unavailable" ? code : undefined);
+      }
+      await home.close();
+    }
   });
 
   it("keeps the wire sequence and replacement mode across directory reads", async () => {
@@ -869,6 +895,99 @@ describe("RowDriver", () => {
         ]);
         expect(() => target.forSpace(space)).toThrow("Row session closed");
       });
+    });
+  });
+
+  describe("requests that the server puts off or refuses", () => {
+    const instance = "11".repeat(32);
+    const empty = new Uint8Array();
+    const requests: [string, (driver: RowDriver) => Promise<unknown>][] = [
+      ["resolve()", (driver) => driver.resolve("cf://home.test")],
+      ["describe()", (driver) => driver.describe(instance)],
+      ["source()", (driver) => driver.source("22".repeat(32))],
+      ["read()", (driver) => driver.read(2, { instance })],
+      ["follow()", (driver) => driver.follow(instance, 17).next()],
+    ];
+
+    /** Returns the IDs by which the server answers a request. */
+    function ids(bytes: Bytes) {
+      if (bytes[5] === 20) return { ...decodeResolution(bytes), subId: 0 };
+      if (bytes[5] === 22) return { ...decodeDescription(bytes), subId: 0 };
+      const request = decodeClientMessage(bytes);
+      if (request.kind === "subscribe") return request;
+      if (request.kind !== "source") throw new Error("Unexpected request");
+      return { ...request, subId: 0 };
+    }
+
+    for (const [name, ask] of requests) {
+      it(`${name} throws \`DirectoryBusy\` or \`RowUnavailable\``, async () => {
+        const { home, sent, deliver } = directoryPair();
+        const busy = expect(ask(home)).rejects.toBeInstanceOf(DirectoryBusy);
+        deliver(encodeMessage({
+          kind: "refusal",
+          seq: 1n,
+          subId: ids(sent[0]).subId,
+          requestId: ids(sent[0]).requestId,
+          reason: "busy",
+          retryAfterMs: 250,
+        }));
+        await busy;
+        const refused = expect(ask(home)).rejects.toBeInstanceOf(
+          RowUnavailable,
+        );
+        deliver(encodeMessage({
+          kind: "refusal",
+          seq: 2n,
+          subId: ids(sent[1]).subId,
+          requestId: ids(sent[1]).requestId,
+          reason: "refused",
+        }));
+        await refused;
+        await home.close();
+      });
+    }
+
+    it("follow() throws `DirectoryBusy` when an answered view ends", async () => {
+      const { home, sent, deliver } = directoryPair();
+      const views = home.follow(instance, 17);
+      const first = views.next();
+      const { subId, requestId } = ids(sent[0]);
+      deliver(encodeMessage({
+        kind: "first",
+        seq: 1n,
+        subId,
+        requestId,
+        positions: { generation: 1n, space: 1n },
+        rows: empty,
+        plans: empty,
+        identifiers: empty,
+        supportRows: empty,
+        labels: empty,
+      }));
+      expect((await first).value).toMatchObject({ message: { seq: 1n } });
+      const ended = expect(views.next()).rejects.toBeInstanceOf(DirectoryBusy);
+      // The refusal of a window request does not end the view.
+      const moved = home.window(subId, { count: 2, cursor: empty });
+      const window = decodeClientMessage(sent[1]);
+      if (window.kind !== "window") throw new Error("Expected a window");
+      deliver(encodeMessage({
+        kind: "refusal",
+        seq: 2n,
+        subId,
+        requestId: window.requestId,
+        reason: "refused",
+      }));
+      expect((await moved).kind).toBe("refusal");
+      deliver(encodeMessage({
+        kind: "refusal",
+        seq: 3n,
+        subId,
+        requestId,
+        reason: "busy",
+        retryAfterMs: 250,
+      }));
+      await ended;
+      await home.close();
     });
   });
 

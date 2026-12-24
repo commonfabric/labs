@@ -1,13 +1,16 @@
 /** Routes canonical locations to the authenticated directory and space views. */
 
 import {
+  describeSettled,
   type DeviceConnection,
   type DeviceIdentity,
   didFromDigest,
   interfaceView,
   newSpace,
+  resolveSettled,
   type RowDriver,
   type RowSession,
+  RowUnavailable,
 } from "@commonfabric/lib-shell/row";
 import type { ViewSubscription } from "@commonfabric/client";
 import { parseAddressStrict } from "@commonfabric/client/address";
@@ -97,7 +100,11 @@ function inspect(
 }
 
 /** Offers to instantiate an installed lineage only to owners of an empty space. */
-async function empty(panel: HTMLElement, driver: RowDriver, instance: string) {
+export async function empty(
+  panel: HTMLElement,
+  driver: Pick<RowDriver, "call" | "describe" | "read">,
+  instance: string,
+) {
   panel.append(
     element("h2", "This space has no root instance"),
     element(
@@ -246,7 +253,7 @@ function watchInlineSpaces(
         try {
           const connection = await connect(targetSpace);
           if (disposed || active.get(host)?.token !== token) return;
-          const resolved = await connection.driver.resolve(address);
+          const resolved = await resolveSettled(connection.driver, address);
           if (disposed || active.get(host)?.token !== token) return;
           if (resolved.kind !== "found") {
             showFailure(host, entry, token, "Inline space unavailable.");
@@ -254,7 +261,10 @@ function watchInlineSpaces(
           }
           const instance = resolved.target.kind === "row" &&
               resolved.target.instance || resolved.entity;
-          const description = await connection.driver.describe(instance);
+          const description = await describeSettled(
+            connection.driver,
+            instance,
+          );
           if (disposed || active.get(host)?.token !== token) return;
           const ui = interfaceView(resolved, description);
           if (!ui) {
@@ -354,6 +364,28 @@ export async function registrationStatus(recording: Promise<boolean>) {
       ready: false,
       notice: "Device registration failed. Reload to try again.",
     };
+  }
+}
+
+/**
+ * Describes an instance. If the server cannot run its plan, this says so in
+ * `panel` and returns nothing.
+ */
+export async function describeRunnable(
+  panel: HTMLElement,
+  driver: Pick<RowDriver, "describe">,
+  instance: string,
+) {
+  try {
+    return await describeSettled(driver, instance);
+  } catch (error) {
+    if (!(error instanceof RowUnavailable && error.code === "unavailable")) {
+      throw error;
+    }
+    panel.append(
+      element("h2", "This page is not available right now"),
+      element("p", "The server cannot run it. Its data has not changed."),
+    );
   }
 }
 
@@ -648,7 +680,9 @@ export async function displayPanels(
     : root(did);
   // Home recovery can retire its own engine. On other spaces, a pending
   // join can make an initially missing address accessible.
-  const initial = directoryFirst ? undefined : await driver.resolve(address);
+  const initial = directoryFirst
+    ? undefined
+    : await resolveSettled(driver, address);
   const deferSidebar = initial?.kind === "found";
   if (!deferSidebar && !await registrationReady()) return;
   const retry = !deferSidebar && await populateSidebar(false);
@@ -656,10 +690,13 @@ export async function displayPanels(
     await membersPanel(app, device, connection, did, directory);
     return;
   }
-  const result = initial && !retry ? initial : await driver.resolve(address);
+  const result = initial && !retry
+    ? initial
+    : await resolveSettled(driver, address);
   if (result.kind === "unavailable") throw new Error("Server unavailable");
   if (result.kind === "notFound") {
-    const reserved = await driver.resolve(
+    const reserved = await resolveSettled(
+      driver,
       root(did).replace(/~root$/, "~space"),
     );
     if (reserved.kind === "unavailable") throw new Error("Server unavailable");
@@ -671,7 +708,8 @@ export async function displayPanels(
   const instance = result.target.kind === "row" && result.target.instance ||
     result.entity;
   try {
-    const description = await driver.describe(instance);
+    const description = await describeRunnable(app, driver, instance);
+    if (!description) return;
     if (state.panel === "inspector") {
       inspect(app, driver, description);
       return;

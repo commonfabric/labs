@@ -18,7 +18,10 @@ import {
   type Review,
   type SignedGesture,
 } from "../trusted/review.ts";
-import { CollaborativeEditor } from "../bindings/collaborative.ts";
+import {
+  CollaborativeEditor,
+  embeddedEditor,
+} from "../bindings/collaborative.ts";
 import {
   type Bytes,
   decodeMessage,
@@ -67,7 +70,7 @@ import {
   type RenderIssue,
 } from "../render/mod.ts";
 import { insideAddress } from "../render/links.ts";
-import { activation, trackEditReply } from "../render/renderer.ts";
+import { activation } from "../render/renderer.ts";
 import type {
   CoreBridge,
   CoreEntry,
@@ -211,6 +214,8 @@ interface Subscription {
   window: ViewWindow;
   confirmedWindow?: ViewWindow;
   positions?: Positions;
+  /** The answered request that a server names when it ends the open view. */
+  opened?: number;
   render?: { seq: bigint; labels: ReviewLabels };
   request?: Request;
   cancelRetry?: () => void;
@@ -329,6 +334,8 @@ export class RowClientHost {
   #nextRequest = 0;
   #heldPlanHashes: readonly string[] = [];
   #dirty = false;
+  /** How many new baselines of a shown view the page has painted. */
+  #baselines = 0;
   #editorPaints = 0;
   #settlement?: PromiseWithResolvers<void>;
   #cancelSettlement?: () => void;
@@ -376,15 +383,15 @@ export class RowClientHost {
             if (result?.event) {
               id = result.event.clientEventId;
               this.#guestCalls.set(id, finish);
-            } else if (
-              !result || result.changes.some((c) => c.kind === "Refused")
-            ) {
-              finish({
-                kind: "refused",
-                class: "policy",
-                reason: "Guest call refused",
-              });
-            } else finish({ kind: "committed" });
+              return;
+            }
+            const refusal = result?.changes.find((c) => c.kind === "Refused");
+            if (result && !refusal) return finish({ kind: "committed" });
+            finish({
+              kind: "refused",
+              class: refusal?.reason.class ?? "policy",
+              reason: "Guest call refused",
+            });
           }, signal);
         }),
     });
@@ -569,11 +576,7 @@ export class RowClientHost {
     const sub = this.#subscriptions.values().next().value;
     // A component may submit directly without a pointer or Space press.
     if (direct && !this.#reviewReady(sub)) {
-      this.#options.renderer?.onRefused?.({
-        kind: "Refused",
-        event: undefined,
-        reason: changedReview,
-      });
+      this.#refuseChanged();
       return;
     }
     if (
@@ -624,6 +627,7 @@ export class RowClientHost {
     const epoch = this.#recoveryEpoch;
     return (event: RenderEvent) => {
       const mounted = activation(event);
+      const baselines = this.#baselines;
       // Native form submission can be requested by script. Only a
       // forwarded submitter activation can replace shell confirmation.
       const activate = direct && (mounted !== undefined ||
@@ -636,11 +640,16 @@ export class RowClientHost {
           !globalThis.navigator.userActivation.isActive
         )
       ) return;
+      // A person who left the view needs no message about its button.
+      const left = () =>
+        this.#closing || !this.#subscriptions.has(sub.view.subId);
       void reply.promise.then(async (challenge) => {
-        if (
-          !challenge || this.#closing || epoch !== this.#recoveryEpoch ||
-          this.#subscriptions.get(sub.view.subId) !== sub
-        ) return;
+        const replaced = () =>
+          epoch !== this.#recoveryEpoch ||
+          this.#subscriptions.get(sub.view.subId) !== sub;
+        if (left()) return;
+        if (replaced()) return this.#refuseChanged();
+        if (!challenge) return;
         const values = Object.fromEntries(
           Object.entries(event.payload ?? {}).map(([k, v]) => [k, String(v)]),
         );
@@ -675,7 +684,14 @@ export class RowClientHost {
             positions,
             gesturePayload(review, values, time),
           );
-          this.#submit(event, evidence);
+          this.#submit(
+            event,
+            evidence,
+            undefined,
+            undefined,
+            undefined,
+            baselines,
+          );
           return;
         }
         if (!confirm) return;
@@ -708,23 +724,37 @@ export class RowClientHost {
             this.#prepareWhenIdle = undefined;
           }
         }
-        if (
-          epoch === this.#recoveryEpoch &&
-          this.#subscriptions.get(sub.view.subId) === sub
-        ) {
-          const evidence = render
-            ? templateEvidence(render, sub.view, positions, proof.payload)
-            : encodeSignedGestureEvidence(proof);
-          this.#submit(event, evidence, undefined, undefined, prepared);
-        }
-      }).catch(() =>
+        if (left()) return;
+        if (replaced()) return this.#refuseChanged();
+        const evidence = render
+          ? templateEvidence(render, sub.view, positions, proof.payload)
+          : encodeSignedGestureEvidence(proof);
+        this.#submit(
+          event,
+          evidence,
+          undefined,
+          undefined,
+          prepared,
+          baselines,
+        );
+      }).catch(() => {
+        if (left()) return;
         this.#options.renderer?.onRefused?.({
           kind: "Refused",
           event: undefined,
           reason: { class: "evidence" },
-        })
-      );
+        });
+      });
     };
+  }
+
+  /** Tells the person that the page changed after they made a gesture. */
+  #refuseChanged(): void {
+    this.#options.renderer?.onRefused?.({
+      kind: "Refused",
+      event: undefined,
+      reason: changedReview,
+    });
   }
 
   /** Only start a preview when all earlier gestures and paints have settled. */
@@ -793,22 +823,26 @@ export class RowClientHost {
     this.#submit(event, evidence);
   }
 
+  /** `baselines` is the page's count when the person made the gesture. */
   #submit(
     event: RenderEvent,
     evidence?: Bytes,
     submitted?: (result?: ReturnType<HostCoreCodec["decodeSubmit"]>) => void,
     signal?: AbortSignal,
     prepared?: PreparedReview,
+    baselines = this.#baselines,
   ): void {
     if (this.#closing) return;
     const mounted = activation(event);
     const epoch = this.#recoveryEpoch;
-    this.#enqueue(() => {
+    const edits = this.#renderer.pendingEdits;
+    edits.start(event);
+    const submit = () => {
       const { core, codec } = this.#options;
-      if (signal?.aborted) return;
+      if (this.#closing || signal?.aborted) return edits.finish(event);
       let bytes: Bytes;
       try {
-        bytes = codec.encodeGesture(event);
+        bytes = codec.encodeGesture(event, this.#baselines - baselines);
       } catch (error) {
         if (!(error instanceof RangeError)) throw error;
         submitted?.();
@@ -819,6 +853,7 @@ export class RowClientHost {
             reason: { class: "invalid" },
           }],
         });
+        edits.finish(event);
         return;
       }
       const now = this.#clock.now();
@@ -855,6 +890,8 @@ export class RowClientHost {
         }
         : undefined;
       let dispatched = false;
+      // During a recovery the reply still contains what is not painted.
+      const unpainted = this.#dirty;
       const displays = this.#renderer.pendingDisplays;
       const reply = this.#enter(
         "submit",
@@ -872,11 +909,15 @@ export class RowClientHost {
             register(result.subId, result.event);
           } else {
             displays.discard(event);
-            if (result.event) return submitted?.();
+            if (result.event) {
+              edits.finish(event);
+              return submitted?.();
+            }
           }
           submitted?.(result);
-          trackEditReply(event, result.changes);
-          this.#apply(result);
+          if (result.event) edits.sent(event, result.event.clientEventId);
+          this.#apply(result, unpainted && edits.open ? undefined : event);
+          edits.finish(event);
           if (!preview || !dispatched) this.#flushEvents();
         },
       );
@@ -892,6 +933,12 @@ export class RowClientHost {
         displays.start(event);
       }
       return reply;
+    };
+    this.#enqueue(() => {
+      // The reply to a gesture also contains what the core has yet to paint.
+      // Paint that first, so that it cannot pass for the gesture's result.
+      const painted = edits.open ? this.#tick() : undefined;
+      return painted ? painted.then(submit) : submit();
     });
   }
 
@@ -1031,10 +1078,12 @@ export class RowClientHost {
     planHash: string,
     view: number,
     hole: number,
+    embedded: boolean,
   ) {
     if (
       typeof HTMLElement === "undefined" || !(element instanceof HTMLElement)
     ) return;
+    if (embedded) return embeddedEditor(element);
     const candidates = [...this.#subscriptions.values()].filter((s) =>
       s.view.view === view
     );
@@ -1543,9 +1592,17 @@ export class RowClientHost {
 
   /** Helper for receiving deliveries, which correlates a subscription reply. */
   #matchesRequest(reply: SubscriptionReply): boolean {
-    const request = this.#subscriptions.get(reply.subId)?.request;
+    const sub = this.#subscriptions.get(reply.subId);
+    const request = sub?.request;
     return request?.requestId === reply.requestId &&
-      (reply.kind !== "first" || request.kind === "subscribe");
+        (reply.kind !== "first" || request.kind === "subscribe") ||
+      this.#endsView(sub, reply);
+  }
+
+  /** Whether `reply` ends an open view that the client may subscribe to again. */
+  #endsView(sub: Subscription | undefined, reply: SubscriptionReply): boolean {
+    return reply.kind === "refusal" && reply.reason === "busy" &&
+      sub?.opened === reply.requestId;
   }
 
   /** Matches a subscribe reply that continues a held image (SERVER-18). */
@@ -2102,14 +2159,15 @@ export class RowClientHost {
     return this.#options.nextRequestId?.() ?? ++this.#nextRequest;
   }
 
-  #request(sub: Subscription, kind: Request["kind"]): void {
+  #request(sub: Subscription, kind: Request["kind"], notBefore?: number): void {
     const subId = sub.view.subId;
     if (this.#closing || !this.#subscriptions.has(subId)) return;
-    const retryAt = kind === "subscribe" &&
+    const retryAt = notBefore ?? (kind === "subscribe" &&
         (this.#restoringConnection || this.#recoveringSubs.has(subId))
       ? sub.retryAt
-      : undefined;
+      : undefined);
     this.#cancelRequest(sub);
+    if (kind === "subscribe") sub.opened = undefined;
     if (!this.#connected) {
       this.#setLoading(sub, true);
       return;
@@ -2143,6 +2201,12 @@ export class RowClientHost {
 
   #refusal(message: RefusalMessage): void {
     const sub = this.#subscriptions.get(message.subId);
+    if (sub && message.reason === "busy" && this.#endsView(sub, message)) {
+      // The space can have moved. An open window change ended with the view.
+      const retryAt = this.#clock.now() + message.retryAfterMs;
+      this.#request(sub, "subscribe", retryAt);
+      return;
+    }
     const request = sub?.request;
     if (!sub || !request || request.requestId !== message.requestId) return;
     if (message.reason === "refused") {
@@ -2200,6 +2264,7 @@ export class RowClientHost {
 
   #completeRequest(sub: Subscription): void {
     sub.confirmedWindow = sub.request?.window;
+    if (sub.request?.kind === "subscribe") sub.opened = sub.request.requestId;
     this.#cancelRequest(sub);
     this.#syncWindow(sub);
   }
@@ -2270,14 +2335,21 @@ export class RowClientHost {
       this.#tickQueued = true;
       this.#enqueue(() => {
         this.#tickQueued = false;
-        if (this.#recoveringSubs.size) return;
-        this.#dirty = false;
-        const { core } = this.#options;
-        const now = this.#clock.now();
-        return this.#enter("tick", () => core.tick(now), (payload) => {
-          this.#applyTick(payload);
-        });
+        return this.#tick();
       });
+    });
+  }
+
+  /** Paints what the core received since its last tick. */
+  #tick(): void | Promise<void> {
+    if (!this.#dirty || this.#recoveringSubs.size) return;
+    this.#dirty = false;
+    // A review prepared before this tick can name another event.
+    this.#turn++;
+    const { core } = this.#options;
+    const now = this.#clock.now();
+    return this.#enter("tick", () => core.tick(now), (payload) => {
+      this.#applyTick(payload);
     });
   }
 
@@ -2298,7 +2370,7 @@ export class RowClientHost {
     this.#options.onTick?.(batch.changes.length);
   }
 
-  #apply(batch: RenderBatch): void {
+  #apply(batch: RenderBatch, gesture?: RenderEvent): void {
     if (batch.publications) this.#presence?.update(batch.publications);
     for (const template of batch.templates ?? []) {
       this.#renderer.registerTemplate(
@@ -2308,11 +2380,12 @@ export class RowClientHost {
       );
     }
     for (const change of batch.changes) {
+      if (change.kind === "Baseline") this.#baselines++;
       if (change.kind === "Refused" && typeof change.event === "string") {
         this.#cancel(change.event);
       }
     }
-    const issues = this.#renderer.apply(batch.changes);
+    const issues = this.#renderer.apply(batch.changes, gesture);
     if (issues.length) this.#options.onRenderIssues?.(issues);
   }
 
@@ -2395,6 +2468,7 @@ export class RowClientHost {
           this.#inFlight = result;
           result.catch((error) => this.#fail(error)).then(() => {
             this.#inFlight = undefined;
+            this.#settleEdits();
             this.#drain();
           });
           return;
@@ -2402,10 +2476,26 @@ export class RowClientHost {
       } catch (error) {
         this.#fail(error);
       }
+      this.#settleEdits();
     }
     this.#running = false;
     this.#prepareIfIdle();
     this.#checkSettlement();
+  }
+
+  /**
+   * Ends the wait of a text field for each gesture that has its answer, or
+   * that was canceled, once the core has nothing left to paint.
+   */
+  #settleEdits(): void {
+    const edits = this.#renderer.pendingEdits;
+    if (this.#dirty || !edits.open) return;
+    try {
+      edits.settle((id) => this.#pending.hasTransmission(id));
+    } catch (error) {
+      // The next job still has to run.
+      this.#fail(error);
+    }
   }
 
   /** Checks the same work queues on both sides of a quiet animation frame. */

@@ -4,7 +4,6 @@
  */
 
 import {
-  changedReview,
   componentBindings,
   decodeClientMessage,
   DeploymentUnavailable,
@@ -32,6 +31,10 @@ import {
 } from "@commonfabric/client/protocol";
 
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
+import {
+  type PeopleProvider,
+  providePeople,
+} from "../../../client/src/bindings/people.ts";
 import { registerComponents } from "../../../client/src/boot/components.ts";
 import { guestSession } from "../../../client/src/guest/compiled.ts";
 import type { UnconfirmedAction } from "../../../client/src/host/pending-events.ts";
@@ -49,15 +52,24 @@ import {
   RowSession,
   type VerifiedBuild,
 } from "./reload.ts";
+import { describeSettled, resolveSettled } from "./settle.ts";
 
-export type { HostTheme };
+export type { HostTheme, PeopleProvider };
+export type {
+  PersonAnswer,
+  PersonReference,
+  PersonResult,
+  PersonState,
+} from "../../../client/src/bindings/people.ts";
 
-/** Only local review refusals and public handler text carry displayable detail. */
+/** Only public handler text carries displayable detail. */
 export function refusalMessage(reason: Reason): string {
-  if (reason === changedReview) return changedReview.detail;
   if (reason.class === "handler" && reason.detail) return reason.detail;
   if (reason.class === "policy") {
     return "This action is not allowed by the space’s policy.";
+  }
+  if (reason.class === "evidence") {
+    return "The page changed before this action arrived. Check the page and try again.";
   }
   return "The action could not be completed (" + reason.class + ").";
 }
@@ -71,6 +83,13 @@ type MountCallbacks =
   & {
     /** Host styling inherited by native controls and sandboxed guests. */
     theme?: HostTheme;
+    /**
+     * Says who a person reference is to this viewer. A face a pattern draws
+     * (`cf-profile-badge`) asks it, in batches, and asks again when it
+     * announces a change. The answers stay in the face: no pattern reads
+     * them. Without one, every face draws as not in the viewer's people.
+     */
+    people?: PeopleProvider;
     /** Keeps a rehearsal branch alive from submission through its receipt. */
     onSubmit?: () => void;
     /** Refreshes the timeline after a pattern action commits. */
@@ -214,6 +233,7 @@ export async function mountPattern(
       }
     };
     setTheme(callbacks.theme);
+    providePeople(provider, callbacks.people);
     let recovery: Promise<void> | undefined;
     let settleRecovered: Recovered | undefined;
     const forwardRecovered: Recovered = (outcome, problem) =>
@@ -748,14 +768,15 @@ export async function mountAddress(
         const renewal = renewals;
         const connection = await connect();
         try {
-          const result = await connection.driver.resolve(view);
+          const result = await resolveSettled(connection.driver, view);
           if (result.kind === "unavailable") {
             throw new Error("Server unavailable");
           }
           if (result.kind === "notFound") throw new Error("Address not found");
           const sub = interfaceView(
             result,
-            await connection.driver.describe(
+            await describeSettled(
+              connection.driver,
               result.target.kind === "row" && result.target.instance ||
                 result.entity,
             ),
