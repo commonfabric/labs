@@ -91,6 +91,7 @@ impl Instance<'_> {
             .iter()
             .position(|plan| plan.verified().hash() == hash)
             .ok_or("missing child plan")?;
+        let classes = LabelStore::open(store).map_err(debug)?;
         let (pending, state) = Child::linked(
             &parent,
             &self.declaration(provider)?,
@@ -99,7 +100,7 @@ impl Instance<'_> {
             world,
             &store.space_identity().map_err(debug)?,
             labels,
-            &LabelStore::open(store).map_err(debug)?,
+            |label| classes.find_class(labels.resolve(label).ok()?),
         )
         .map_err(debug)?;
         Ok((pending, Created { provider, state }))
