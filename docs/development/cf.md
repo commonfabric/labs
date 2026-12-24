@@ -109,7 +109,7 @@ membership command cannot provision an outbox grant.
     "name": "orders",
     "site": "SITE_DIGEST",
     "grant": "GRANT_DIGEST",
-    "lifetime_ms": 30000
+    "lifetime_ms": 3600000
   }]
 }
 ```
@@ -129,6 +129,15 @@ a constant path, as in the address of some webhooks. If the lock does not show
 the whole address, it has a digest of it, and a short key can be guessed from
 that. Keep the whole address in a field of the pattern instead, and send to that
 field, as in `url: s.hook`. The lock then shows only the field's name.
+
+`timeout_ms` limits how long the destination may take to answer, counted from
+the moment the server sends the request. `lifetime_ms` is counted from the event
+that made the request and includes the time it waits in the server. A request
+waits behind those that were made before it, so `lifetime_ms` must be longer than
+the longest such wait. Hundreds of requests can wait where a pattern makes one for
+each row of a long list, which is why the example allows an hour. The server has no
+default for either. A request that passes its `lifetime_ms` unsent fails as
+`Expired`, and one whose answer is too late as `Timeout`.
 
 `max_response_bytes` limits a response twice: the body as the destination
 sends it, and the bytes that are stored. For `http` and `post`, 28 bytes or

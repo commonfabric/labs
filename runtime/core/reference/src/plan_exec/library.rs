@@ -135,6 +135,13 @@ impl LibraryOp {
     }
 }
 
+/// Runs an operation that only chooses and orders elements, see
+/// [`BootstrapLibraryOp::choose`].
+pub(super) fn choose(id: LibraryOpId, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data, RunFault> {
+    fuel.charge(1).map_err(fault)?;
+    BootstrapLibraryOp::choose(id.0, args, fuel).map_err(library_fault)
+}
+
 /// Runs a JSON operation whose constant operand is the shape of its type.
 pub(super) fn json(
     plan: &ExecutablePlan,
@@ -196,7 +203,7 @@ fn library_fault(error: Error) -> RunFault {
     }
 }
 
-fn to_data(datum: &Datum) -> Result<Data, RunFault> {
+pub(super) fn to_data(datum: &Datum) -> Result<Data, RunFault> {
     Ok(match &*datum.value {
         Value::Undefined => collections::UNDEFINED,
         Value::Null => Data::Null,

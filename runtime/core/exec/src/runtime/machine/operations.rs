@@ -600,6 +600,9 @@ impl Machine<'_, '_, '_> {
                     self.charge(1)?;
                     return self.immutable_result(Value::Bool(true));
                 }
+                if let Some(from) = BootstrapLibraryOp::elements_from(op.0) {
+                    return self.choose_elements(frame, *op, from, arguments);
+                }
                 let (arguments, unspent) = match self.inspected_args(frame, *op, arguments) {
                     Err(Failure(kind))
                         if *op == LibraryOpId::UNAVAILABLE
