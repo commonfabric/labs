@@ -104,10 +104,7 @@ impl Homes {
         for principal in [Some(actor), person].into_iter().flatten() {
             if let Some(home) = self.get(principal.0) {
                 for label in home.classes.values() {
-                    if (principal == actor
-                        || auth.is_some_and(|auth| auth.admits_read_label(label)))
-                        && class(&labels, label.clone()).is_err()
-                    {
+                    if class(&labels, label.clone()).is_err() {
                         missing.push(label.clone());
                     }
                 }
@@ -140,8 +137,7 @@ impl Homes {
             .filter(|w| w.source == WishSource::Home)
             .any(|w| own.is_none_or(|s| !s.exports(&w.name)));
         let root = self.get(person.0)?;
-        (fallback && auth.admits_read_home() && root.admits(|l| auth.admits_read_label(l)))
-            .then_some((person, root))
+        (fallback && auth.admits_read_home()).then_some((person, root))
     }
 
     /// Designates the home that `plan` reads. `parts` holds what its parts look
@@ -187,8 +183,7 @@ impl Homes {
             };
         }
         if let Some(root) = own
-            && verified
-                .is_none_or(|v| v.owner_metadata() && root.admits(|label| v.admits_label(label)))
+            && verified.is_none_or(Verified::owner_metadata)
         {
             world.wishes.designate(address, root.clone());
             return WishInputs {
@@ -670,18 +665,6 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    fn admits(&self, allows: impl Fn(&Label) -> bool) -> bool {
-        if let SnapshotRows::Resident { reader, .. } = &self.rows
-            && let Some(directory) = &reader.selection.directory
-            && !directory
-                .reference_labels()
-                .all(|shape| portable_shape(shape).is_ok_and(|l| allows(&l)))
-        {
-            return false;
-        }
-        self.classes.values().all(allows)
-    }
-
     /// Binds the dynamic Home to the same sequenced image as local readers.
     pub(super) fn dynamic(
         core: &commonfabric_core_exec::space_instance::SpaceInstance,
@@ -1034,19 +1017,15 @@ impl Roots {
         store: &Store,
         labels: &LabelStore,
         instance: Id,
+        limit: Option<&ReadLimit>,
     ) -> bool {
-        let visible = |reader| crate::describe::visible(store, reader, labels, instance);
-        let admits = || {
-            let class = store.read(|s| s.instance_label(instance)).ok()??;
-            let label = labels.dictionary().resolve(labels.label(class)?).ok()?;
-            let label = commonfabric_core_kernel::Label {
-                confidentiality: label.confidentiality().to_vec(),
-                integrity: label.integrity().to_vec(),
-            };
-            Some(self.sessions.get(&actor.id)?.admits_read_label(&label))
-        };
-        visible(actor.principal)
-            || self.reader(actor).is_some_and(visible) && admits().unwrap_or(false)
+        let visible =
+            |reader, limit| crate::describe::visible(store, reader, labels, instance, limit);
+        visible(actor.principal, limit)
+            || self.reader(actor).is_some_and(|person| {
+                let auth = self.sessions.get(&actor.id);
+                visible(person, auth.and_then(|auth| auth.limit_as(person)).as_ref())
+            })
     }
 
     pub(super) fn can_read(&self, actor: ActingSession) -> bool {
@@ -1460,6 +1439,7 @@ impl BrowserBindings {
                     principal,
                 },
                 0,
+                None,
             )?
             else {
                 continue;
@@ -1578,15 +1558,15 @@ fn check_local_shapes<'a>(
     if shapes.peek().is_none() {
         return Ok(());
     }
-    let direct = direct.map(|p| crate::describe::clearance_at(p, labels, time));
-    let delegated = reader.map(|p| crate::describe::clearance_at(p, labels, time));
+    let clearance = |person| {
+        let limit = auth.limit_as(person);
+        crate::describe::clearance_at(person, labels, time, limit.as_ref())
+    };
+    let readers = [direct, reader].map(|person| person.map(clearance));
     for shape in shapes {
         let shape = shape.ok_or("Missing label class")?;
-        let label = portable_shape(shape)?;
-        let own = direct.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_label(&label);
-        let via_person =
-            delegated.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_read_label(&label);
-        if !own && !via_person {
+        portable_shape(shape)?;
+        if !readers.iter().flatten().any(|reader| reader.allows(shape)) {
             return Err("Read outside delegation scope".into());
         }
     }

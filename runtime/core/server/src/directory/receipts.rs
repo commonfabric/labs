@@ -436,16 +436,15 @@ impl Live {
                 let classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())?;
                 let handle = classes.label(class).ok_or("Unknown existence class")?;
                 let shape = classes.dictionary().resolve(handle)?;
-                if !crate::describe::clearance(peer.session.principal, &classes).allows(shape)
+                let person = peer.session.principal;
+                let limit = peer.verified.limit_as(person);
+                if !crate::describe::clearance(person, &classes, limit.as_ref()).allows(shape)
                     || !shape.exchange_units().is_empty()
                 {
                     receipt.disposition = call::Disposition::Undisclosed;
                 }
                 label.confidentiality = shape.confidentiality().to_vec();
                 label.integrity = shape.integrity().to_vec();
-                if !peer.verified.admits_label(&label) {
-                    receipt.disposition = call::Disposition::Undisclosed;
-                }
             }
         }
         peer.verified.bind_observation(receipt, label);

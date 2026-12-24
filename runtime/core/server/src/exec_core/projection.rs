@@ -213,7 +213,13 @@ impl Read<'_> {
         let instance = Id::from_bytes(self.policy.instance);
         if !self
             .roots
-            .sees(self.actor, self.store, self.labels, instance)
+            .sees(
+                self.actor,
+                self.store,
+                self.labels,
+                instance,
+                self.policy.access.limit.as_ref(),
+            )
         {
             return Err("Instance unavailable".into());
         }
@@ -391,6 +397,7 @@ impl Read<'_> {
         demand.begin(self.policy.time);
         if self.host.has_instances(self.policy.instance) {
             demand.cache.park();
+            let limit = self.policy.access.limit.as_ref();
             self.host.compose_inputs(
                 &mut projection,
                 self.actor,
@@ -398,7 +405,7 @@ impl Read<'_> {
                 self.policy,
                 self.labels,
                 columns::Source::Store(self.store),
-                &|id| self.roots.sees(self.actor, self.store, self.labels, id),
+                &|id| self.roots.sees(self.actor, self.store, self.labels, id, limit),
                 Some(demand),
                 &Trail::new(self.policy.instance),
             )?;
@@ -489,6 +496,7 @@ impl Read<'_> {
         }
         self.roots
             .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
+        let limit = self.policy.access.limit.as_ref();
         self.host.bind_local_roles(
             plan,
             self.policy,
@@ -496,7 +504,7 @@ impl Read<'_> {
             projection,
             self.labels,
             columns::Source::Store(self.store),
-            |id| self.roots.sees(self.actor, self.store, self.labels, id),
+            |id| self.roots.sees(self.actor, self.store, self.labels, id, limit),
         )?;
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
@@ -1284,6 +1292,7 @@ impl ExecSpaceCore {
             read.labels,
             actor,
             policy_time(read.sequencer)?,
+            host.roots.limit(actor).as_ref(),
         )?;
         let mut demand = Demand::new(
             &host.assets,

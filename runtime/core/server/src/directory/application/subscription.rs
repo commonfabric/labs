@@ -547,6 +547,7 @@ impl Subscription {
                     named,
                     &windows,
                     Some(super::Capture::Window),
+                    peer.limit(live).as_ref(),
                 )?;
                 if scan.is_some() {
                     projection.search = scan.take();
@@ -824,23 +825,6 @@ impl Subscription {
     }
 }
 
-pub(super) fn admits_image(peer: &Peer, image: &views::Image) -> bool {
-    for packed in image.values() {
-        if !peer.verified.admits_label(&packed.existence)
-            || packed.rows.iter().chain(packed.support.values()).any(|r| {
-                !peer.verified.admits_label(&r.label)
-                    || r.fields
-                        .values()
-                        .flat_map(|f| &f.labels)
-                        .any(|l| !peer.verified.admits_label(l))
-            })
-        {
-            return false;
-        }
-    }
-    true
-}
-
 pub(super) struct PreviewRows {
     entries: Vec<client::ConfirmedRow>,
     reservation: tokio::sync::OwnedSemaphorePermit,
@@ -990,7 +974,7 @@ impl Preview {
             },
             super::outside_url,
         );
-        if needs_address || !admits_image(peer, &image) {
+        if needs_address {
             return None;
         }
         // Speculative setters require per-space state and no policy bindings.
@@ -1039,12 +1023,9 @@ pub(super) fn visible_pins(
 }
 
 /// The classes of the rows that a page of hits comes from, which are not
-/// loaded. It keeps each label that the search asked for. A label beyond the
-/// limit of a delegated reader refuses the search, as it does when the rows
-/// are loaded.
+/// loaded. It keeps each label that the search asked for.
 struct StoredClasses<'a> {
     store: &'a LabelStore,
-    peer: &'a Peer,
     found: RefCell<BTreeMap<u32, TimedLabel>>,
 }
 
@@ -1055,11 +1036,7 @@ impl Classes for StoredClasses<'_> {
             return Some(label.clone());
         }
         let shape = super::cursor::resolved_class(self.store, class)?;
-        let label = super::bindings::portable(shape)?;
-        if !self.peer.verified.admits_label(&label) {
-            return None;
-        }
-        let label = labels.intern(label).ok()?;
+        let label = labels.intern(super::bindings::portable(shape)?).ok()?;
         found.insert(class, label.clone());
         Some(label)
     }
@@ -1158,7 +1135,6 @@ impl Projection {
         );
         let classes = StoredClasses {
             store: &self.classes,
-            peer,
             found: Default::default(),
         };
         let result = live
@@ -1208,9 +1184,6 @@ impl Projection {
                         &self.classes,
                         id,
                     )?)?;
-                    if !peer.verified.admits_label(&label) {
-                        return None;
-                    }
                     slot.insert(labels.intern(label).ok()?);
                 }
             }

@@ -824,19 +824,18 @@ pub(crate) struct Viewer<'a> {
     pub store: &'a LabelStore,
     pub clearance: &'a Clearance,
     pub has_read_grant: bool,
-    pub grant: Option<Clearance>,
-    pub admits: &'a dyn Fn(&Label) -> bool,
-    pub delegated: &'a dyn Fn(&Label) -> bool,
+    pub grant: Option<&'a Clearance>,
 }
 
 impl Viewer<'_> {
-    /// A read bound applies to every stored label before evaluation.
-    /// Admission includes labels on rows outside the requested range.
+    /// The evaluator withholds the rows that the viewer may not read. A session
+    /// with a grant is checked for every stored label before that, including labels
+    /// on rows outside the requested range.
     pub(crate) fn admits_projection_class(&self, id: u32) -> bool {
         if self.has_read_grant {
             self.allows(id)
         } else {
-            admits_class(id, resolved_class(self.store, id), self.admits)
+            portable_class(id, resolved_class(self.store, id))
         }
     }
 
@@ -865,13 +864,10 @@ impl Viewer<'_> {
 
     fn allows(&self, id: u32) -> bool {
         let shape = resolved_class(self.store, id);
-        admits_class(id, shape, |label| {
-            let Some(shape) = shape else { return false };
-            (self.admits)(label)
-                && (self.clearance.allows(shape)
-                    || self.grant.as_ref().is_some_and(|c| c.allows(shape))
-                        && (self.delegated)(label))
-        })
+        portable_class(id, shape)
+            && shape.is_some_and(|shape| {
+                self.clearance.allows(shape) || self.grant.is_some_and(|c| c.allows(shape))
+            })
     }
 }
 
@@ -1152,16 +1148,11 @@ fn scanned(
 /// Whether a row of every label class in the space passes the checks a
 /// projection makes on the labels of each row it loads. Where one class
 /// fails, a row the request does not read can refuse the whole projection,
-/// so the projection has to load that row to decide. An event that runs
-/// without its person's session has none of a session's restrictions.
-pub(crate) fn admits_every_class(store: &LabelStore, peer: Option<&Peer>) -> bool {
+/// so the projection has to load that row to decide.
+pub(crate) fn admits_every_class(store: &LabelStore) -> bool {
     (0..)
         .map_while(|id| store.class_shape(id).map(|_| id))
-        .all(|id| {
-            admits_class(id, resolved_class(store, id), |label| {
-                peer.is_none_or(|p| p.verified.admits_label(label))
-            })
-        })
+        .all(|id| portable_class(id, resolved_class(store, id)))
 }
 
 /// A class with unbound expiry slots has no label for projection admission.
@@ -1169,17 +1160,13 @@ pub(crate) fn resolved_class(store: &LabelStore, id: u32) -> Option<&FactoredLab
     store.dictionary().resolve(store.label(id)?).ok()
 }
 
-fn admits_class(
-    id: u32,
-    shape: Option<&FactoredLabel>,
-    admits: impl FnOnce(&Label) -> bool,
-) -> bool {
+fn portable_class(id: u32, shape: Option<&FactoredLabel>) -> bool {
     let Some(shape) = shape else { return false };
     let label = Label {
         confidentiality: shape.confidentiality().to_vec(),
         integrity: shape.integrity().to_vec(),
     };
-    shape.exchange_units().is_empty() && (id != 0 || label == Label::default()) && admits(&label)
+    shape.exchange_units().is_empty() && (id != 0 || label == Label::default())
 }
 
 /// Whether `CF_CHECK_LOADS` asks each read to be computed a second time

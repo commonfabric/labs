@@ -881,6 +881,26 @@ impl Verified {
         Self::named(&self.authority.scope, space, members)
     }
 
+    /// The limit under which this session reads as `person`, who is its own person or
+    /// the one of its grant. It knows the persons by name only, which is all that a
+    /// label without a policy asks for.
+    pub(crate) fn limit_as(&self, person: PrincipalId) -> Option<ReadLimit> {
+        let scope = match &self.read {
+            Some((_, read))
+                if person != self.access_principal()
+                    && person == PrincipalId(read.reads_for_principal.digest()) =>
+            {
+                &read.scope
+            }
+            _ => &self.authority.scope,
+        };
+        let by_name = |person: &MlDsa65Did| {
+            let name = person.to_string();
+            vec![Atom::User(name.clone()), Atom::DisplayableToUser(name)]
+        };
+        Some(scope.reads.as_ref()?.iter().map(by_name).collect())
+    }
+
     /// The person who lets this session read the space as that person, with the
     /// limit of the grant (IDENT-24).
     pub(crate) fn granted(&self, space: [u8; 32], members: &SpaceRoles) -> Option<Granted> {

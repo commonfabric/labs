@@ -51,11 +51,18 @@ impl projection::Read<'_> {
             self.labels,
             self.actor,
             self.policy.time.saturating_mul(1000).try_into()?,
+            self.policy.access.limit.as_ref(),
         )?;
         if policy.instance != *member.instance.as_bytes()
             || !self
                 .roots
-                .sees(self.actor, self.store, self.labels, member.instance)
+                .sees(
+                    self.actor,
+                    self.store,
+                    self.labels,
+                    member.instance,
+                    self.policy.access.limit.as_ref(),
+                )
         {
             return Err("Member unavailable".into());
         }
@@ -1078,6 +1085,7 @@ impl BrowserBindings {
                     labels,
                     actor,
                     policy.time.saturating_mul(1000).try_into()?,
+                    policy.access.limit.as_ref(),
                 )?
                 else {
                     unavailable(parent, UnavailableReason::Refused);

@@ -503,17 +503,13 @@ impl Live {
                 confidentiality: l.confidentiality().to_vec(),
                 integrity: l.integrity().to_vec(),
             };
-            let direct = peer.access(self).is_some()
-                && crate::describe::clearance(peer.session.principal, &labels).allows(l);
-            let delegated = branch.is_none()
-                && peer.reader(self).is_some_and(|person| {
-                    peer.verified.admits_read_label(&label)
-                        && crate::describe::clearance(person, &labels).allows(l)
-                });
-            if !l.exchange_units().is_empty()
-                || !peer.verified.admits_label(&label)
-                || !(direct || delegated)
-            {
+            let allows = |person| {
+                let limit = peer.verified.limit_as(person);
+                crate::describe::clearance(person, &labels, limit.as_ref()).allows(l)
+            };
+            let direct = peer.access(self).is_some() && allows(peer.session.principal);
+            let delegated = branch.is_none() && peer.reader(self).is_some_and(allows);
+            if !l.exchange_units().is_empty() || !(direct || delegated) {
                 return None;
             }
             label
@@ -697,7 +693,7 @@ impl Live {
                 Resolved::Found {
                     kind: Kind::Row | Kind::OwnedRow { .. } | Kind::Field { .. },
                     ..
-                } if !peer.verified.bounded() => return Some(resolved),
+                } => return Some(resolved),
                 Resolved::Found { entity, kind, .. } => {
                     let p = self.instance_plan(peer, *entity, None)?;
                     if let Kind::Export { export, what } = kind {
@@ -920,7 +916,7 @@ impl Demand {
             });
         }
         let row = if m.view == crate::describe::ROW {
-            if branch.is_some() || peer.verified.bounded() {
+            if branch.is_some() {
                 return None;
             }
             let roles = commonfabric_core_exec::roles::SpaceRoles::new(live.core.store().members());
@@ -941,16 +937,7 @@ impl Demand {
                         actor: peer.reader(live)?,
                         ..resolver
                     };
-                    let row = resolver.read_row(live.core.store(), &ids, m, options)?;
-                    if !peer.verified.admits_read_label(&row.existence)
-                        || row
-                            .fields
-                            .values()
-                            .any(|(_, l)| !peer.verified.admits_read_label(l))
-                    {
-                        return None;
-                    }
-                    Some(row)
+                    Some(resolver.read_row(live.core.store(), &ids, m, options)?)
                 }
             }
         } else {
@@ -1037,13 +1024,7 @@ impl Demand {
             return None;
         }
         if let Some(mut row) = self.row.take() {
-            if delta
-                || !peer.verified.admits_label(&row.existence)
-                || row
-                    .fields
-                    .values()
-                    .any(|(_, l)| !peer.verified.admits_label(l))
-            {
+            if delta {
                 return None;
             }
             row.existence = peer.verified.redact(row.existence);
@@ -1453,14 +1434,14 @@ fn private_label(
     class: u32,
 ) -> Option<commonfabric_core_kernel::Label> {
     let shape = classes.class_shape(class)?;
-    let label = commonfabric_core_kernel::Label {
+    let person = peer.session.principal;
+    let limit = peer.verified.limit_as(person);
+    (shape.exchange_units().is_empty()
+        && crate::describe::clearance(person, classes, limit.as_ref()).allows(shape))
+    .then(|| commonfabric_core_kernel::Label {
         confidentiality: shape.confidentiality().to_vec(),
         ..Default::default()
-    };
-    (shape.exchange_units().is_empty()
-        && peer.verified.admits_label(&label)
-        && crate::describe::clearance(peer.session.principal, classes).allows(shape))
-    .then_some(label)
+    })
 }
 
 fn bytes<const N: usize>(id: [u8; N]) -> Option<Value> {

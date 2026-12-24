@@ -15,7 +15,7 @@ use crate::directory::{
     wave::MAX_DERIVATION_HOPS,
 };
 use crate::exec_core::{Handles, PublishedSpaceHead, columns::flag_key, wished_handles};
-use commonfabric_core_kernel::Label;
+use commonfabric_core_kernel::{Label, ReadLimit};
 use std::sync::Weak;
 
 type Space = [u8; 32];
@@ -1178,7 +1178,7 @@ impl Live {
                 };
                 nested = self
                     .execution()
-                    .composed(peer, &installed, true, labels, &trail)?;
+                    .composed(peer, &installed, true, labels, &trail, peer.limit(self).as_ref())?;
                 expiry.include(nested.provider_expiry);
                 wrapper.2.append(&mut nested.dependencies);
                 extra = nested.frame(installed.hash)?;
@@ -1266,6 +1266,7 @@ impl Live {
             true,
             &mut LabelDictionary::new(),
             None,
+            peer.limit(self).as_ref(),
         )?;
         let Some(mut nested) = self.compose_projection(peer, &target, true, current, trail) else {
             return Some(Err("Provider composition failed".into()));
@@ -1406,6 +1407,7 @@ impl Live {
                 true,
                 &mut LabelDictionary::new(),
                 None,
+                peer.limit(live).as_ref(),
             )?;
             // Isolate this composition's reads from the provider's own events.
             let previous = live.application.observed.take();
@@ -1434,7 +1436,7 @@ impl Live {
         } else {
             let labels = &mut LabelDictionary::new();
             live.execution()
-                .composed(peer, &target, true, labels, trail)?
+                .composed(peer, &target, true, labels, trail, peer.limit(live).as_ref())?
         };
         let frame = nested.frame(target.hash)?;
         let members = if external.is_some() && reader.reads_space_members() {
@@ -1823,6 +1825,7 @@ impl Execution<'_> {
         skip: bool,
         labels: &mut LabelDictionary,
         trail: &Trail,
+        limit: Option<&ReadLimit>,
     ) -> Option<Projection> {
         let mut current = self.project_with(
             peer.session.principal,
@@ -1832,6 +1835,7 @@ impl Execution<'_> {
             skip,
             labels,
             None,
+            limit,
         )?;
         let composed = self
             .live?
@@ -2286,7 +2290,9 @@ impl Live {
             let mut execution = self.execution();
             execution.render_positions = current.historical.as_ref().map(|render| render.positions);
             let nested = trail.enter(*id.as_bytes()).and_then(|trail| {
-                execution.composed(peer, &target, true, &mut current.labels, &trail)
+                let limit = peer.limit(self);
+                let labels = &mut current.labels;
+                execution.composed(peer, &target, true, labels, &trail, limit.as_ref())
             });
             let Some(mut nested) = nested else {
                 for (_, _, interface) in edges {
@@ -2385,7 +2391,10 @@ impl Live {
                         } else {
                             let projection = trail.enter(owner).and_then(|trail| {
                                 let labels = &mut current.labels;
-                                execution.composed(peer, &installed, true, labels, &trail)
+                                let limit = peer.limit(self);
+                                execution.composed(
+                                    peer, &installed, true, labels, &trail, limit.as_ref(),
+                                )
                             });
                             let Some(mut projection) = projection else {
                                 let reference = (id, interface);

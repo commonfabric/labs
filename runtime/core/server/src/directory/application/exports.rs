@@ -383,6 +383,7 @@ impl SourceRead<'_> {
             true,
             &mut LabelDictionary::new(),
             None,
+            self.peer.limit(live).as_ref(),
         )?;
         let trail = Trail::under(above, instance);
         let (nested, levels) = trail
@@ -428,13 +429,7 @@ impl SourceRead<'_> {
                     &audience,
                 )
                 .ok()?;
-                let field = Field::pack(&declaration.plan, &column.ty, &value, &labels).ok()?;
-                // A delegation can bound what its holder reads by label.
-                field
-                    .labels
-                    .iter()
-                    .all(|label| self.peer.verified.admits_label(label))
-                    .then_some(field)
+                Field::pack(&declaration.plan, &column.ty, &value, &labels).ok()
             })();
             match field {
                 Some(field) => {

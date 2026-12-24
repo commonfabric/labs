@@ -512,8 +512,12 @@ pub(super) fn collection<'a>(
                                     {
                                         return Ok(contextual.get(&(key, *id)).cloned());
                                     }
-                                    let clearance =
-                                        crate::describe::clearance_at(principal, classes, time);
+                                    let clearance = crate::describe::clearance_at(
+                                        principal,
+                                        classes,
+                                        time,
+                                        policy.access.limit.as_ref(),
+                                    );
                                     branch
                                         .member_source(store, principal, &clearance, key, id)
                                         .map_err(|_| {
@@ -1476,9 +1480,6 @@ impl Subscription {
                 &mut image,
                 dependencies,
             )?;
-        }
-        if !browser && !subscription::admits_image(peer, &image) {
-            return None;
         }
         if !saved.is_empty() {
             for ((view, _), output) in &mut image {

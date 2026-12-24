@@ -133,7 +133,9 @@ impl DirectoryInputs {
     }
 
     pub fn readable(&self, principal: PrincipalId, labels: &LabelStore, time: u64) -> bool {
-        let clearance = crate::describe::clearance_at(principal, labels, time);
+        // What the page reads through a binding keeps the label of the binding, so
+        // the limit of the session applies to those values.
+        let clearance = crate::describe::clearance_at(principal, labels, time, None);
         let (Some(bindings), Some(references)) = (&self.bindings, &self.references) else {
             return false;
         };

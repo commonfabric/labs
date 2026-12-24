@@ -900,6 +900,7 @@ impl Live {
             false,
             &mut labels,
             Some(super::super::cursor::Named::rows(relations)),
+            None,
         )?;
         let column = match source {
             Source::Input(input) => state.policy.inputs.get(&input)?.clone(),

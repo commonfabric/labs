@@ -120,6 +120,7 @@ impl Execution<'_> {
                 true,
                 labels,
                 cursor::exports(&provider.plan, views),
+                None,
             )
         };
         // A read without rows tells first whether the peer may read the root's

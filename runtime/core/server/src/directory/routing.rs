@@ -352,6 +352,12 @@ impl Peer {
         })
     }
 
+    /// The limit that the session states for what it is shown of a space.
+    pub(super) fn limit(&self, live: &Live) -> Option<commonfabric_core_kernel::ReadLimit> {
+        let members = commonfabric_core_exec::roles::SpaceRoles::new(live.core.store().members());
+        self.verified.limit(live.core.space_id(), &members)
+    }
+
     pub(super) fn read_access(&self, live: &Live) -> Option<Role> {
         self.direct_read(live)
             .max(self.reader(live).map(|_| Role::Reader))

@@ -106,6 +106,7 @@ impl ExecSpaceCore {
             read.labels,
             actor,
             policy_time(read.sequencer)?,
+            host.roots.limit(actor).as_ref(),
         )?;
         if !host.roots.can_read(actor)
             || !crate::describe::visible(
@@ -113,6 +114,7 @@ impl ExecSpaceCore {
                 actor.principal,
                 read.labels,
                 Id::from_bytes(policy.instance),
+                policy.access.limit.as_ref(),
             )
         {
             return Err("Text unavailable".into());
@@ -145,7 +147,6 @@ impl ExecSpaceCore {
             hash,
             principal: actor.principal,
             generation: read.sequencer.durable().generation,
-            auth: host.roots.sessions.get(&actor.id),
         }
         .read(
             &mut reader,
@@ -175,7 +176,6 @@ pub(crate) struct EditorProjection<'a> {
     pub hash: PlanHash,
     pub principal: PrincipalId,
     pub generation: u64,
-    pub auth: Option<&'a crate::lifecycle::chain::Verified>,
 }
 
 impl EditorProjection<'_> {
@@ -202,7 +202,6 @@ impl EditorProjection<'_> {
             hash,
             principal,
             generation,
-            auth,
         } = self;
         if !world.may_receive_presence(dictionary, viewer, input) {
             return Err("Text withheld".into());
@@ -267,9 +266,6 @@ impl EditorProjection<'_> {
                         return false;
                     };
                     may_read_text(dictionary, viewer, &mark)
-                        && auth.is_none_or(|auth| {
-                            portable_class(labels, e.label).is_ok_and(|l| auth.admits_label(&l))
-                        })
                 })
             });
             Ok((version, edits, ack))

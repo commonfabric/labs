@@ -1093,7 +1093,10 @@ impl Source for Windows<'_, '_> {
 
     fn member(&mut self, id: Id, _: &mut LabelDictionary, trail: &Trail) -> Option<Member> {
         let read = self.read;
-        let visible = |id| read.roots.sees(read.actor, read.store, read.labels, id);
+        let visible = |id| {
+            let limit = read.policy.access.limit.as_ref();
+            read.roots.sees(read.actor, read.store, read.labels, id, limit)
+        };
         if !visible(id) {
             return None;
         }
@@ -1107,6 +1110,7 @@ impl Source for Windows<'_, '_> {
                 read.labels,
                 read.actor,
                 read.policy.time.saturating_mul(1000).try_into().ok()?,
+                read.policy.access.limit.as_ref(),
             )
             .ok()?;
         let source = columns::Source::Store(read.store);

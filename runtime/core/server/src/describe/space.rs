@@ -51,9 +51,15 @@ pub(crate) fn clearance_at(
     )
 }
 
-pub(crate) fn visible(store: &Store, actor: PrincipalId, labels: &LabelStore, id: Id) -> bool {
+pub(crate) fn visible(
+    store: &Store,
+    actor: PrincipalId,
+    labels: &LabelStore,
+    id: Id,
+    limit: Option<&ReadLimit>,
+) -> bool {
     store
-        .read_accounted(|s| Ok(visible_in(s, actor, labels, id)))
+        .read_accounted(|s| Ok(visible_in(s, actor, labels, id, limit)))
         .unwrap_or(false)
 }
 
@@ -62,13 +68,14 @@ pub(crate) fn visible_in(
     actor: PrincipalId,
     labels: &LabelStore,
     id: Id,
+    limit: Option<&ReadLimit>,
 ) -> bool {
     match snapshot.instance_label(id) {
         Ok(None) => true,
         Ok(Some(class)) => labels
             .label(class)
             .and_then(|l| labels.dictionary().resolve(l).ok())
-            .is_some_and(|l| clearance(actor, labels).allows(l)),
+            .is_some_and(|l| clearance(actor, labels, limit).allows(l)),
         Err(_) => false,
     }
 }

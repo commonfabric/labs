@@ -2468,11 +2468,15 @@ impl Execution<'_> {
                     .iter()
                     .flat_map(super::cursor::Named::window_relations)
                     .collect();
-                live.projection_of(peer, instance, installed, share, named, &windows, None)
+                live.projection_of(
+                    peer, instance, installed, share, named, &windows, None, None,
+                )
             }
             None => {
                 let labels = &mut commonfabric_core_kernel::LabelDictionary::new();
-                self.project_with(actor, peer, instance, installed, false, labels, named)
+                self.project_with(
+                    actor, peer, instance, installed, false, labels, named, None,
+                )
             }
         }
         .ok_or(ReasonClass::NotFound)?;
@@ -3396,7 +3400,7 @@ impl Execution<'_> {
             let destination = provider.declaration();
             let mut recipient = live
                 .execution()
-                .composed(peer, forwarded, false, &mut labels, &Trail::new(id))
+                .composed(peer, forwarded, false, &mut labels, &Trail::new(id), None)
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
             if peer.detached {
@@ -3835,7 +3839,7 @@ impl Execution<'_> {
         };
         let mut branch_rows = if let Some((view, _)) = &installed.branch {
             let clearance =
-                crate::describe::clearance_at(actor, &classes, event.admitted_at_seconds());
+                crate::describe::clearance_at(actor, &classes, event.admitted_at_seconds(), None);
             let keys = changed
                 .iter()
                 .filter(|k| installed.ui.is_none() || !super::context::contextual(plan, k.relation))
@@ -4394,7 +4398,7 @@ fn reads_instance(
     let classes = reader.read(|s| Ok(commonfabric_core_store::labels::LabelStore::load(s)))??;
     let shape = classes.class_shape(class).ok_or("Missing instance label")?;
     Ok(shape.exchange_units().is_empty()
-        && crate::describe::clearance(actor, &classes).allows(shape))
+        && crate::describe::clearance(actor, &classes, None).allows(shape))
 }
 
 /// The plan of an instance, where it still is the one that `hash` names.

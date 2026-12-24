@@ -121,7 +121,9 @@ use commonfabric_core_ir::{
     identity::{Cause, Id, Partition, SpaceIdentity, mint},
     plan::*,
 };
-use commonfabric_core_kernel::{Atom, FactoredLabel, IntegrityAtom, IntegrityPattern, Label};
+use commonfabric_core_kernel::{
+    Atom, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, ReadLimit,
+};
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::PrincipalId,
@@ -762,21 +764,26 @@ impl BrowserBindings {
         labels: &LabelStore,
         actor: ActingSession,
         time: i64,
+        limit: Option<&ReadLimit>,
     ) -> HostResult<BrowserPolicy> {
-        self.reader_policy(instance, plan, labels, actor, time)?
+        self.reader_policy(instance, plan, labels, actor, time, limit)?
             .ok_or_else(|| "Instance input unavailable".into())
     }
 
+    /// `limit` is that of the session that is shown the result. An event has none:
+    /// its handler reads what the person may read, and `check_delivery` applies the
+    /// limit to what the session is told.
     fn base_policy(
         &self,
         instance: [u8; 32],
         labels: &LabelStore,
         actor: ActingSession,
         time: i64,
+        limit: Option<&ReadLimit>,
     ) -> BrowserPolicy {
         BrowserPolicy {
             access: commonfabric_core_exec::cfc::Access {
-                limit: self.roots.limit(actor),
+                limit: limit.cloned(),
                 ..Default::default()
             },
             viewer_role: self.roots.read_role(actor),
@@ -795,6 +802,7 @@ impl BrowserBindings {
         labels: &LabelStore,
         actor: ActingSession,
         time: i64,
+        limit: Option<&ReadLimit>,
     ) -> HostResult<Option<BrowserPolicy>> {
         let state = self
             .installations
@@ -802,7 +810,7 @@ impl BrowserBindings {
             .filter(|s| s.lineage == plan.header.lineage)
             .ok_or("Unknown instance")?;
         let name = subject(actor.principal);
-        let mut policy = self.base_policy(instance, labels, actor, time);
+        let mut policy = self.base_policy(instance, labels, actor, time, limit);
         policy.inputs.clone_from(&state.inputs);
         if let Some(directory) = &state.selection.directory {
             if !directory.readable(actor.principal, labels, policy.time) {
@@ -1160,6 +1168,7 @@ impl BrowserBindings {
                 labels,
                 actor,
                 request.admitted_at_ms(),
+                None,
             )?;
             let Some(demands) = self.event_demands(actor) else {
                 return decline(ReasonClass::NotFound);
@@ -1232,6 +1241,7 @@ impl BrowserBindings {
             labels,
             actor,
             request.admitted_at_ms(),
+            None,
         )?;
         let upload = worlds.uploads.remove(&request.ingress());
         let mut guard = worlds.project(
@@ -1251,7 +1261,8 @@ impl BrowserBindings {
             labels,
             columns::Source::Overlay(overlay),
             &|id| {
-                crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
+                let snapshot = overlay.durable_snapshot();
+                crate::describe::visible_in(snapshot, actor.principal, labels, id, None)
             },
             None,
             &trail,
@@ -1267,7 +1278,8 @@ impl BrowserBindings {
             labels,
             columns::Source::Overlay(overlay),
             |id| {
-                crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
+                let snapshot = overlay.durable_snapshot();
+                crate::describe::visible_in(snapshot, actor.principal, labels, id, None)
             },
         )?;
         let dictionary = &mut projection.dictionary;
@@ -1808,6 +1820,7 @@ impl BrowserBindings {
             read.labels,
             actor,
             policy_time(read.sequencer)?,
+            self.roots.limit(actor).as_ref(),
         )?;
         let subscription = subscription(request, row)?;
         let mut demand = Demand::new(
@@ -2193,10 +2206,18 @@ impl BrowserBindings {
                 let root = self.root.as_ref().ok_or("Missing image")?;
                 let instance = demand.subscription.instance.as_slice().try_into()?;
                 let removed = !self.installations.contains_key(&instance);
+                let limit = self.roots.limit(peer.actor);
                 let policy = if removed {
                     None
                 } else {
-                    self.reader_policy(instance, plan, labels, peer.actor, delivery_time)?
+                    self.reader_policy(
+                        instance,
+                        plan,
+                        labels,
+                        peer.actor,
+                        delivery_time,
+                        limit.as_ref(),
+                    )?
                 };
                 let unavailable = policy.is_none();
                 let mut policy = match policy {
@@ -2210,7 +2231,13 @@ impl BrowserBindings {
                             .policy(sub)
                             .ok_or("Missing previous policy")?;
                         let mut empty =
-                            self.base_policy(instance, labels, peer.actor, delivery_time);
+                            self.base_policy(
+                                instance,
+                                labels,
+                                peer.actor,
+                                delivery_time,
+                                limit.as_ref(),
+                            );
                         demand.begin(empty.time);
                         empty.bindings.clone_from(&prior.bindings);
                         empty.floors.clone_from(&prior.floors);
@@ -2885,6 +2912,7 @@ impl Bindings for BrowserBindings {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_millis()
                 .try_into()?,
+            self.roots.limit(actor).as_ref(),
         )?;
         let demand = Demand::new(
             &self.assets,
@@ -3125,6 +3153,7 @@ impl Bindings for BrowserBindings {
             read.labels,
             actor,
             request.admitted_at_ms(),
+            None,
         )?;
         let projection = &mut *read.worlds.project(
             &verified,
@@ -5232,16 +5261,15 @@ impl RowAccess<'_> {
                     .confidentiality,
             );
         }
-        let clearance = Clearance::new(&principal, &floor, labels.position(), None);
+        let limit = self.authority.and_then(|a| a.limit_as(self.actor));
+        let clearance = Clearance::new(&principal, &floor, labels.position(), limit.as_ref());
         let shape = FactoredLabel::try_from(label.clone()).ok()?;
         let viewer = RowViewer {
             user: &name,
             clearance: &clearance,
         };
         let role = self.authority.map_or(self.role, |a| self.role.min(a.cap()));
-        (sender_may_read_row(role, viewer, &shape)
-            && self.authority.is_none_or(|a| a.admits_label(&label)))
-        .then_some(label)
+        sender_may_read_row(role, viewer, &shape).then_some(label)
     }
 }
 
@@ -5291,6 +5319,10 @@ fn check_delivery(
         }
     };
     let policy = BrowserPolicy {
+        access: commonfabric_core_exec::cfc::Access {
+            limit: authority.and_then(|authority| authority.limit_as(actor)),
+            ..Default::default()
+        },
         time: now,
         position: labels.position(),
         ..Default::default()
@@ -5316,12 +5348,6 @@ fn check_delivery(
             }
         }
         viewer.allows(label)
-            && authority.is_none_or(|authority| {
-                authority.admits_label(&Label {
-                    confidentiality: label.confidentiality().to_vec(),
-                    integrity: label.integrity().to_vec(),
-                })
-            })
     };
     let permits = |part: Observation| {
         let name = subject(actor);
@@ -5380,11 +5406,10 @@ fn check_delivery(
         && FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
             allows(&shape)
                 || authority.is_some_and(|authority| {
-                    authority.admits_label(&label)
-                        && authority.admits_read_label(&label)
-                        && authority.read_home().is_some_and(|person| {
-                            crate::describe::clearance(person, &labels).allows(&shape)
-                        })
+                    authority.read_home().is_some_and(|person| {
+                        let limit = authority.limit_as(person);
+                        crate::describe::clearance(person, &labels, limit.as_ref()).allows(&shape)
+                    })
                 })
         });
     let mut visible = |id: &[u8; 32]| -> HostResult<bool> {

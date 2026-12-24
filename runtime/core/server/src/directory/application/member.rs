@@ -95,7 +95,7 @@ impl member::Source for Members {
                 let Ok(store) = LabelStore::load(snapshot) else {
                     return Ok(());
                 };
-                let clearance = crate::describe::clearance(actor, &store);
+                let clearance = crate::describe::clearance(actor, &store, None);
                 let visible = |class| {
                     store
                         .label(class)

@@ -50,7 +50,7 @@ use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
     plan::*,
 };
-use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_kernel::{LabelDictionary, ReadLimit};
 use commonfabric_core_store::events::{AdmissionConfig, IngressReservations, ReadAdmission};
 use commonfabric_core_store::{
     binding::Store,
@@ -737,6 +737,7 @@ impl Live {
             skip,
             &mut LabelDictionary::new(),
             &Trail::new(instance),
+            peer.limit(self).as_ref(),
         )
     }
 
@@ -751,6 +752,7 @@ impl Live {
         named: Option<cursor::Named>,
         windows: &std::collections::BTreeSet<RelationId>,
         capture: Option<Capture>,
+        limit: Option<&ReadLimit>,
     ) -> Option<Projection> {
         let mut execution = self.execution();
         execution.capture = capture;
@@ -763,6 +765,7 @@ impl Live {
             skip,
             &mut LabelDictionary::new(),
             named,
+            limit,
         )?;
         self.compose_projection(peer, installed, skip, current, &Trail::new(instance))
     }
@@ -855,6 +858,7 @@ impl Execution<'_> {
         installed: &InstancePlan,
         skip: bool,
     ) -> Option<Projection> {
+        let limit = peer.zip(self.live).and_then(|(peer, live)| peer.limit(live));
         self.project_with(
             actor,
             peer,
@@ -863,6 +867,7 @@ impl Execution<'_> {
             skip,
             &mut LabelDictionary::new(),
             None,
+            limit.as_ref(),
         )
     }
 
@@ -870,6 +875,10 @@ impl Execution<'_> {
     ///
     /// `named` is the relations the request reads, or `None` to load every
     /// relation. A branch read loads every relation.
+    ///
+    /// `limit` is that of the session which is shown the result. An event has none:
+    /// its handler reads what the person may read, and the limit applies to what the
+    /// session is told.
     #[allow(clippy::too_many_arguments)]
     fn project_with(
         &self,
@@ -880,6 +889,7 @@ impl Execution<'_> {
         skip: bool,
         labels: &mut LabelDictionary,
         named: Option<cursor::Named>,
+        limit: Option<&ReadLimit>,
     ) -> Option<Projection> {
         let plan = &installed.plan;
         let delegated = peer.filter(|_| installed.branch.is_none()).and_then(|p| {
@@ -1147,7 +1157,7 @@ impl Execution<'_> {
             if installed.ui.is_some() {
                 keys.retain(|(key, _)| !context::contextual(plan, key.relation));
             }
-            let clearance = crate::describe::clearance_at(actor, &store, time);
+            let clearance = crate::describe::clearance_at(actor, &store, time, limit);
             for (key, id) in keys {
                 if let Some(row) = branch.get(core.store(), actor, &clearance, key, &id).ok()? {
                     collect(key, row.clone().into());
@@ -1191,7 +1201,7 @@ impl Execution<'_> {
                 {
                     return None;
                 }
-                if !cursor::bounded(granted, || cursor::admits_every_class(&store, peer)) {
+                if !cursor::bounded(granted, || cursor::admits_every_class(&store)) {
                     // Keep every other relation subject to the projection's
                     // admission checks when the peer has a restricted scope.
                     if configured
@@ -1392,6 +1402,10 @@ impl Execution<'_> {
             partition,
             time,
             position: store.position(),
+            access: commonfabric_core_exec::cfc::Access {
+                limit: limit.cloned(),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut mount_members = None;
@@ -1418,7 +1432,11 @@ impl Execution<'_> {
                 mount_members = Some(members.clone());
             }
         }
-        let clearance = crate::describe::clearance_at(actor, &store, time);
+        let clearance = crate::describe::clearance_at(actor, &store, time, limit);
+        let as_person = delegated.map(|person| {
+            let limit = peer.and_then(|peer| peer.verified.limit_as(person));
+            crate::describe::clearance_at(person, &store, time, limit.as_ref())
+        });
         // Skip queries operate on the visible set before windowing. The rows
         // left out here still refuse a query that needs the whole collection.
         // Keep exact queries and invocation inputs intact for their release check.
@@ -1432,9 +1450,7 @@ impl Execution<'_> {
                     .ok()?;
                 if !plan.relations[&row.relation].allow_skip
                     || clearance.allows(class)
-                    || delegated.is_some_and(|p| {
-                        crate::describe::clearance_at(p, &store, time).allows(class)
-                    })
+                    || as_person.as_ref().is_some_and(|person| person.allows(class))
                 {
                     visible.push(row);
                 } else if !row.expired(time) {
@@ -1569,9 +1585,7 @@ impl Execution<'_> {
                 store: &store,
                 clearance: &clearance,
                 has_read_grant: peer.verified.has_read_grant(),
-                grant: delegated.map(|p| crate::describe::clearance_at(p, &store, time)),
-                admits: &|l| peer.verified.admits_label(l),
-                delegated: &|l| peer.verified.admits_read_label(l),
+                grant: as_person.as_ref(),
             };
             for relation in seeks
                 .keys()
@@ -1599,9 +1613,7 @@ impl Execution<'_> {
                 store: &store,
                 clearance: &clearance,
                 has_read_grant: peer.verified.has_read_grant(),
-                grant: delegated.map(|p| crate::describe::clearance_at(p, &store, time)),
-                admits: &|label| peer.verified.admits_label(label),
-                delegated: &|label| peer.verified.admits_read_label(label),
+                grant: as_person.as_ref(),
             };
             let prefix = cursor::prefix(plan, &window, &policy, &rows, &viewer);
             let selected = reader
@@ -1724,10 +1736,9 @@ impl Execution<'_> {
                                 .all(|&id| {
                                     cursor::resolved_class(&store, id).is_some_and(|shape| {
                                         clearance.allows(shape)
-                                            || delegated.is_some_and(|p| {
-                                                crate::describe::clearance_at(p, &store, time)
-                                                    .allows(shape)
-                                            })
+                                            || as_person
+                                                .as_ref()
+                                                .is_some_and(|person| person.allows(shape))
                                     })
                                 })
                             && cursor::local_fields(plan, entry.relation)
@@ -1800,9 +1811,7 @@ impl Execution<'_> {
                         confidentiality: shape.confidentiality().to_vec(),
                         integrity: shape.integrity().to_vec(),
                     };
-                    if id == 0 && label != Default::default()
-                        || peer.is_some_and(|p| !p.verified.admits_label(&label))
-                    {
+                    if id == 0 && label != Default::default() {
                         return None;
                     }
                     slot.insert(labels.intern(label).ok()?);
@@ -2113,7 +2122,6 @@ impl Execution<'_> {
                 }
             }
             if let Some(person) = delegated.or(fallback.person) {
-                let permitted = crate::describe::clearance_at(person, &store, time);
                 let auth = &peer?.verified;
                 let direct = self.core.is_some_and(|core| {
                     core.role(actor).is_some_and(|r| r.can_read())
@@ -2125,18 +2133,16 @@ impl Execution<'_> {
                 });
                 for value in classes.values() {
                     let shape = labels.resolve(value).ok()?;
-                    let label = bindings::portable(shape)?;
-                    let own = direct && clearance.allows(shape) && auth.admits_label(&label);
-                    let via_person = delegated == Some(person)
-                        && permitted.allows(shape)
-                        && auth.admits_read_label(&label);
-                    if !own && !via_person {
+                    bindings::portable(shape)?;
+                    let own = direct && clearance.allows(shape);
+                    if !own && !as_person.as_ref().is_some_and(|person| person.allows(shape)) {
                         return None;
                     }
                 }
-                let fact = commonfabric_core_kernel::Atom::User(did(&person.0));
-                policy.access.facts.push(fact.clone());
-                policy.access.display.push(fact);
+                let members =
+                    commonfabric_core_exec::roles::SpaceRoles::new(self.core?.store().members());
+                let space = self.core?.space_id();
+                policy.access.granted = Some(auth.reading_as(person, space, &members));
             }
             (None, world, origins, home_inputs)
         };
