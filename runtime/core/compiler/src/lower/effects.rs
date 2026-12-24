@@ -285,6 +285,7 @@ impl<'a> Lower<'a, '_> {
                 }
                 ParameterSource::Viewer => ViewInput::Viewer,
                 ParameterSource::CurrentDate => ViewInput::CurrentDate,
+                ParameterSource::TimeBucket { seconds } => ViewInput::TimeBucket { seconds },
                 ParameterSource::Caller if row.is_some_and(|id| id.0 == p.id.0) => {
                     args.insert(p.id, projection.param(p.ty).id);
                     retained.push(p);
