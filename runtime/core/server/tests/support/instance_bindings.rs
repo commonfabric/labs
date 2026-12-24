@@ -1557,6 +1557,9 @@ async fn loses(page: &mut Socket, value: &str) -> bool {
         let Some(Ok(Message::Binary(bytes))) = message else {
             return false;
         };
+        if let Some(Control::Closing { .. }) = Control::decode(&bytes) {
+            return false;
+        }
         if let ServerMessage::Refusal(_) = ServerMessage::decode(&bytes).unwrap() {
             return true;
         }
