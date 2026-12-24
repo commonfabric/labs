@@ -2194,7 +2194,7 @@ fn retained_collection_checks_the_pinned_child_relation_across_parent_upgrades()
 fn retained_consumer_can_upgrade_after_provider_migration_and_reopen() {
     let fixture = Fixture::new();
     let parent = plan();
-    let next = labeled(FIELD, policy(&["Ada"], IntegrityExpr::None));
+    let next = labeled(FIELD, policy(&[], authored()));
     let mut consumer = retained_input();
     consumer.header.lineage = CONSUMER;
     let interface = InterfaceId(8);
@@ -2228,6 +2228,7 @@ fn retained_consumer_can_upgrade_after_provider_migration_and_reopen() {
     );
     {
         let mut store = fixture.populate(&a, 1);
+        attest(&mut store, 0);
         consumer_root(
             &mut store,
             &c,
@@ -2502,7 +2503,7 @@ fn cross_generation_binding(generated_provider: bool) {
 fn consumer_upgrade_reads_the_published_schema_of_an_inherited_provider() {
     let fixture = Fixture::new();
     let initial = plan();
-    let first = labeled(FIELD, policy(&["Ada"], IntegrityExpr::None));
+    let first = labeled(FIELD, policy(&[], authored()));
     let mut second = first.clone();
     stored(&mut second, &[(F, field(INT)), (G, field(INT))]);
     let fields = &mut second.relations.get_mut(&R).unwrap().fields;
@@ -2525,6 +2526,7 @@ fn consumer_upgrade_reads_the_published_schema_of_an_inherited_provider() {
     };
     {
         let mut store = fixture.populate(&a, 1);
+        attest(&mut store, 0);
         let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
         finish(
             &mut space,
