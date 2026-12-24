@@ -176,7 +176,8 @@ impl Sequencing {
 struct Executable {
     windows: BTreeMap<QueryId, commonfabric_core_exec::eval::indexed::SortedWindow>,
     checked: Option<Arc<InstalledPlan>>,
-    /// The bytes of the plan and its imports if a branch installed it.
+    /// The bytes of the plan and its imports if a branch installed it. The
+    /// store keeps those of the main line.
     private: BTreeMap<PlanHash, Vec<u8>>,
     bytes: Vec<u8>,
     plan: Arc<ExecutablePlan>,
@@ -220,22 +221,15 @@ impl Worker {
         bytes: Vec<u8>,
         private: Option<PrivatePlan<'_>>,
     ) -> Option<Arc<ExecutablePlan>> {
-        let retained = |plan: &ExecutablePlan| {
-            let private = private.filter(|_| !plan.sub_plans.is_empty());
-            private.map_or_else(BTreeMap::new, |p| p.retained(hash))
-        };
         let mut cached = self.executable.borrow_mut();
-        if let Some(entry) = cached.get_mut(&hash)
+        if let Some(entry) = cached.get(&hash)
             && entry.bytes == bytes
         {
-            // The main line can drop a version that a branch still has.
-            if entry.private.is_empty() {
-                entry.private = retained(&entry.plan);
-            }
             return Some(entry.plan.clone());
         }
         let plan = decode_executable(&bytes).ok()?;
-        let private = retained(&plan);
+        let private = private.filter(|_| !plan.sub_plans.is_empty());
+        let private = private.map_or_else(BTreeMap::new, |p| p.retained(hash));
         let checked = if plan.sub_plans.is_empty() {
             Some(Arc::new(
                 InstalledPlan::from_executable(plan.clone(), hash).ok()?,

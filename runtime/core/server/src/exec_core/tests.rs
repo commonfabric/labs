@@ -990,6 +990,13 @@ fn retained_plans_require_the_current_root_and_all_stored_imports() {
     let mut missing = Store::open(dir.path().join("missing-child")).unwrap();
     missing.install_plan(&parent).unwrap();
     assert!(PlanAssets::load_retained(&missing, root, &none, &mut cache).is_err());
+    // A branch can have an import that the store does not.
+    let bytes = |plan| commonfabric_core_ir::plan::encode_executable(plan).unwrap();
+    for (import, loads) in [(&parent, false), (&child, true)] {
+        let private = [(child_hash, bytes(import))].into();
+        let loaded = PlanAssets::load_retained(&missing, root, &private, &mut None);
+        assert_eq!(loaded.is_ok(), loads);
+    }
     let other = PlanAssets::load_retained(&store, child_hash, &none, &mut cache).unwrap();
     assert!(other.root(child_hash).is_some());
     assert!(!other.entries.contains_key(&root));

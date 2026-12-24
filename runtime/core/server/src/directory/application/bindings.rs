@@ -516,6 +516,15 @@ pub(super) fn collection<'a>(
                             let mut data = execution
                                 .project_for(principal, Some(peer), row.instance, &child, false)
                                 .ok_or_else(unavailable)?;
+                            let loaded;
+                            let asset = match asset {
+                                None if !child.plan.sub_plans.is_empty() => {
+                                    let assets = live.application.assets(store, child.hash);
+                                    loaded = assets.map_err(|_| unavailable())?;
+                                    loaded.root(child.hash)
+                                }
+                                asset => asset,
+                            };
                             let verified = match asset {
                                 Some(asset) => asset.installed.verified(),
                                 None => commonfabric_core_verify::verify_plan(&child.plan)
@@ -1580,7 +1589,7 @@ impl Browser {
                         bytes: encode_executable(code).ok()?,
                     });
                 }
-                if installed.branch.is_none() && !plan.sub_plans.is_empty() {
+                if !plan.sub_plans.is_empty() {
                     for link in code.sub_plans.values() {
                         if let SubPlanTarget::Plan { hash } = link.target {
                             pending.push((

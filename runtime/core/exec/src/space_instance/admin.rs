@@ -1781,7 +1781,7 @@ pub struct PrivatePlan<'a> {
 }
 
 impl PrivatePlan<'_> {
-    /// Returns the bytes of the plan `root` and of its imports.
+    /// Returns the bytes of this plan, whose hash is `root`, and of its imports.
     pub fn retained(&self, root: PlanHash) -> BTreeMap<PlanHash, Vec<u8>> {
         let imports = self.imports.iter().map(|arg| arg.value.as_slice());
         let imports = imports.map(|bytes| (PlanHash(content_hash(bytes)), bytes.to_vec()));

@@ -13365,7 +13365,7 @@ export const Form = pattern((s: PatternState<State>) => ({
     }
 
     /// LIFE-21. A page whose pattern shows another pattern opens on a branch and
-    /// takes an event there. Neither makes a model request.
+    /// takes an event there.
     #[test]
     fn a_branch_serves_a_pattern_that_shows_another_one() -> HostResult<()> {
         use commonfabric_core_compiler::{
@@ -13399,7 +13399,8 @@ export const List = pattern((s: PatternState<State>) => ({
         else {
             panic!("{response:?}")
         };
-        assert!(!compiled.links.is_empty());
+        assert_eq!(compiled.links.len(), 1);
+        let plans = 2u32.to_le_bytes();
         let handler = compiled.updated_lock.handlers.active["entry#add"];
         let view = compiled.updated_lock.views.active["entry#List.[UI]"];
         let hash = compiled.plan_hash;
@@ -13452,10 +13453,11 @@ export const List = pattern((s: PatternState<State>) => ({
                 include_changes: false,
             }))?;
             let first = ServerMessage::decode(&output.try_recv()?.0)?;
-            assert!(
-                matches!(first, ServerMessage::First(_)),
-                "{branch:?} {first:?}"
-            );
+            let ServerMessage::First(first) = first else {
+                panic!("{branch:?} {first:?}")
+            };
+            // The browser needs the linked plan to draw the page.
+            assert_eq!(first.dictionaries.plans[..4], plans, "{branch:?}");
             serve(ClientMessage::Event(crate::protocol::EventMessage {
                 space: id.to_vec(),
                 instance: instance.as_bytes().to_vec(),
