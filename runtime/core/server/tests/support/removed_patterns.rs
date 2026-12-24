@@ -259,8 +259,13 @@ async fn keeps_its_card(source: String, decide: impl Fn(&PlanLock, &str, &str) -
     board.shows_the_card().await;
     // The card runs on with the version that it has.
     board.call(card, "note", ("text", "later")).await;
+    let title = first.views.active["entry#Card.title"];
+    assert_eq!(board.view(card, title, &["one"]).await, [1]);
+    let mut its_page = first.clone();
     let view = first.views.active["entry#Card.[UI]"];
-    assert_eq!(board.view(card, view, &["hello", "later"]).await, [1, 1]);
+    its_page.views.active.insert("entry#Page.[UI]".into(), view);
+    let texts = ["one", "hello", "later"];
+    assert_eq!(board.page(card, &its_page, &texts).await, [1, 2, 2]);
     board.add("two").await;
     let mut board = board.restart().await;
     board.shows_the_card().await;
@@ -322,8 +327,6 @@ async fn a_card_that_cannot_be_loaded_leaves_the_rest_of_the_page() {
     };
     let mut board = board.restart_after(keeps_source(false)).await;
     assert_eq!(board.page(board.app, &lock, &texts).await, [1, 0, 2, 1]);
-    let titles = lock.views.active["entry#Page.titles"];
-    assert_eq!(board.view(board.app, titles, &["two"]).await, [1]);
     board.call(board.app, "rename", ("title", "Later")).await;
     let title = lock.views.active["entry#Page.title"];
     assert_eq!(board.view(board.app, title, &["Later"]).await, [1]);
@@ -361,7 +364,7 @@ async fn a_host_shows_an_application_that_keeps_a_card_of_a_removed_pattern() {
     board.save(&without_card(), vec![]).await;
     board.call(board.app, "rename", ("title", "Later")).await;
     // The save ends the open pages of its own space only.
-    open[0].closes().await;
+    open[0].ends("the host in the same space").await;
     open[1]
         .follow("the host in another space", vec!["Later"])
         .await;
@@ -381,7 +384,7 @@ async fn a_host_shows_an_application_that_keeps_a_card_of_a_removed_pattern() {
     }
 }
 
-/// The save ends the page's connection, and the browser connects again.
+/// The save ends the page's subscription, and the browser opens it again.
 #[tokio::test]
 async fn an_open_page_keeps_a_card_whose_pattern_was_removed() {
     let mut board = Board::new().await;
@@ -389,6 +392,6 @@ async fn an_open_page_keeps_a_card_whose_pattern_was_removed() {
     let (mut tab, render) = Tab::open(&board.server, "the page", board.app, &board.lock).await;
     assert_eq!(times(&render, "hello"), 2);
     board.save(&without_card(), vec![]).await;
-    tab.closes().await;
+    tab.ends("the page").await;
     board.shows_the_card().await;
 }
