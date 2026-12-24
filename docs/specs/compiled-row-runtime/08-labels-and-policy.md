@@ -647,6 +647,14 @@ timing the engine reports, and an audit record.
   is sent the URL without them. No surface of the host reviews a
   URL, and nothing is sent before the person acts
   ([CLIENT-110](09-client-and-rendering.md#links-and-the-title)).
+
+  A text counts as entered when it arrives: the event comes from a binding in
+  the person's own session, and every binding of that handler fills the field
+  with the text of a text control. A call by the handler's export identifier,
+  an agent's event and the message of a guest frame mark nothing. A check, a
+  loop, a helper or a choice passes the text on with this evidence, and adds
+  the limits of what decided it (LABEL-116). A text that an operation computes,
+  such as a trimmed one, does not have it.
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states
   that differ only in data a viewer may not read give that viewer identical
@@ -1189,10 +1197,14 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   one of them may not read one row. That member's bytes hold neither the URL
   nor a refusal that differs from an absent row's, in two worlds that differ
   only in that row. The other member, whom the row's limit names, is sent the
-  URL. A URL that a person typed and a handler stored unchanged is sent, as is
+  URL. A URL that a person typed and a handler stored unchanged is sent, also
+  after a check, in a loop, through a helper or as one arm of a choice, as is
   a constant of the plan in a row that only the viewer may read, and a `tel`
   and a `mailto` location. A typed URL that is stored with spaces around it is
-  sent without them. A URL that a handler composed, or that came from a
+  sent without them. A URL that a caller supplied by the handler's export is not
+  sent, and one from a control bound to the same handler is. A choice by a value
+  that only somebody else may read withholds the typed URL that it chose. A URL
+  that a handler composed or trimmed, or that came from a
   connector's response or a model's result, is not sent, also in a space that
   everyone may read. A person whom one limit on a typed URL does not name is
   not sent it. An inside link whose reference was taken from a list the
