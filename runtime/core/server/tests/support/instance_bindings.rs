@@ -912,6 +912,21 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
     server.stop().await;
 }
 
+/// A page whose verb writes what a wish for an export of the root gives.
+fn noting(field: &str, export: &str, value: &str) -> String {
+    r#"
+import {handler,pattern,type AdmitsSender,type Default,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
+type State = {FIELD:Wish<string,"space","EXPORT">, seen:Default<string,"nothing">};
+const note = handler<AdmitsSender<{}>,State>((_,s)=>{ s.seen = VALUE; });
+export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{s.seen}</p> }));
+"#
+    .replace("FIELD", field)
+    .replace("EXPORT", export)
+    .replace("VALUE", value)
+}
+
+const MAYBE: &str = r#"s.name ?? "missing""#;
+
 /// A program calls the handler, so no page holds a copy of the root.
 #[tokio::test]
 async fn a_called_handler_reads_a_wish_that_the_root_exports() {
@@ -924,7 +939,7 @@ import {handler,pattern,type Default,type PatternState,UI} from "@commonfabric/p
 type State = {title:Default<string,"first">};
 const rename = handler<{},State>((_,s)=>{ s.title = "second"; });
 export const Page = pattern((s:PatternState<State>)=>({
-    title:s.title, rename:rename(s), [UI]: <p>{s.title}</p>
+    title:s.title, loud:s.title + "!", rename:rename(s), [UI]: <p>{s.title}</p>
 }));
 "#;
     let card = save_as(&mut owner, target, source, 1, true).await;
@@ -935,22 +950,15 @@ export const Page = pattern((s:PatternState<State>)=>({
     let mut sender = server.connect(2).await;
 
     let mut apps = Vec::new();
-    for (n, field, value) in [
-        (10, "name", "s.name"),
-        (20, "name?", r#"s.name ?? "missing""#),
+    for (n, source, first, second) in [
+        (10, noting("name", "title", "s.name"), "first", "second"),
+        (20, noting("name?", "title", MAYBE), "first", "second"),
+        (30, noting("name", "loud", "s.name"), "first!", "second!"),
     ] {
-        let source = r#"
-import {handler,pattern,type AdmitsSender,type Default,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
-type State = {FIELD:Wish<string,"space","title">, seen:Default<string,"nothing">};
-const note = handler<AdmitsSender<{}>,State>((_,s)=>{ s.seen = VALUE; });
-export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{s.seen}</p> }));
-"#
-        .replace("FIELD", field)
-        .replace("VALUE", value);
         let page = pattern(&mut owner, target, &source, n).await;
         let app = instance(&mut owner, target, &page, n + 1, &[]).await;
         invoke_unit(&mut owner, app, "note", n + 2).await;
-        shows(open(&server, 1, app, &page).await, "first");
+        shows(open(&server, 1, app, &page).await, first);
 
         // Someone who may only send to the space cannot read its root this way.
         let call = unit_event(&mut owner, app, "note", n + 3).await;
@@ -958,17 +966,48 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
         assert!(
             matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
                 if reason.class() == ReasonClass::Policy),
-            "{field} {reply:?}"
+            "{n} {reply:?}"
         );
-        apps.push((n, app, page));
+        apps.push((n, app, page, second));
     }
 
     // A later call reads what the root says then.
-    invoke_unit(&mut owner, root, "rename", 30).await;
-    for (n, app, page) in apps {
+    invoke_unit(&mut owner, root, "rename", 40).await;
+    for (n, app, page, second) in apps {
         invoke_unit(&mut owner, app, "note", n + 4).await;
-        shows(open(&server, 1, app, &page).await, "second");
+        shows(open(&server, 1, app, &page).await, second);
     }
+    server.stop().await;
+}
+
+/// The page of someone who may not read the root's title shows it as missing.
+#[tokio::test]
+async fn a_called_handler_reads_a_private_root_as_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut owner, target, class) = private_space(dir.path()).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, target, 11, grant).await;
+    let card = pattern(&mut owner, target, CARD, 1).await;
+    let private = Value::Record([(1, text("Alice only")), (2, Value::Int(class.into()))].into());
+    let root = instance(&mut owner, target, &card, 2, &[("title", private)]).await;
+    designate(&mut owner, root).await;
+    let source = noting("name?", "title", MAYBE);
+    let page = pattern(&mut owner, target, &source, 3).await;
+    let app = instance(&mut owner, target, &page, 4, &[]).await;
+
+    // Everybody may read `seen`, so the title cannot go there.
+    let call = unit_event(&mut owner, app, "note", 6).await;
+    let reply = invoke(&mut owner, call).await;
+    assert!(
+        matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
+            if reason.class() == ReasonClass::Policy),
+        "{reply:?}"
+    );
+    shows(open(&server, 1, app, &page).await, "nothing");
+
+    let mut writer = server.connect(2).await;
+    invoke_unit(&mut writer, app, "note", 7).await;
+    shows(open(&server, 2, app, &page).await, "missing");
     server.stop().await;
 }
 

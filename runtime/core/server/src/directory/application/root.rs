@@ -7,7 +7,10 @@
 use commonfabric_core_exec::{Refusal, World, eval::member::SourcePlan, wish::Root};
 use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
-    plan::{ExecutablePlan, HandlerDef, HandlerId, InputId, ParameterSource, WishSource},
+    plan::{
+        ExecutablePlan, HandlerDef, HandlerId, InputId, ParameterSource, ViewId, ViewInput,
+        WishSource,
+    },
 };
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_verify::VerifiedPlan;
@@ -41,9 +44,10 @@ impl Root for EventRoot {
 
 impl Execution<'_> {
     /// Lets a handler read the exports of the space's root that it wishes for.
-    /// The wishes stay unavailable where the peer may not read the space, or
-    /// cannot see the root. `changed` says that earlier events of the same
-    /// batch wrote rows of `instance` that no read finds yet.
+    /// The wishes stay unavailable where the peer may not read the space. A
+    /// root with a value that the peer may not read is no root for the peer, as
+    /// on a page. `changed` says that earlier events of the same batch wrote
+    /// rows of `instance` that no read finds yet.
     pub(super) fn attach_root(
         &self,
         peer: &Peer,
@@ -98,27 +102,38 @@ impl Execution<'_> {
             .map(|(&view, _)| view)
             .collect::<Vec<_>>();
         if !views.is_empty() && changed && root.id == Id::from_bytes(instance) {
-            // The batch ends here, and the event then runs on its own.
+            // The rows that the root had before the batch are out of date.
             return Err(ReasonClass::Invalid);
         }
-        let Some(named) = cursor::exports(&provider.plan, &views) else {
-            return Ok(());
-        };
         let Some(source) = Program::load(live, &provider) else {
             return Ok(());
         };
-        let current = live
-            .execution()
-            .project_with(
+        let read = |views: &[ViewId], labels| {
+            live.execution().project_with(
                 peer.session.principal,
                 Some(peer),
                 *root.id.as_bytes(),
                 &provider,
                 true,
-                std::mem::take(labels),
-                Some(named),
+                labels,
+                cursor::exports(&provider.plan, views),
             )
-            .ok_or(ReasonClass::Policy)?;
+        };
+        // A refused read does not give the labels of the event back. So a read
+        // without rows tells first whether the peer may read the root's inputs.
+        let earlier = live.application.busy_sources.take();
+        let readable = read(&[], LabelDictionary::new()).is_some();
+        let busy = live.application.busy_sources.replace(earlier);
+        if !busy.is_empty() {
+            // The event runs again when the spaces that the root reads are free.
+            live.application.busy_sources.borrow_mut().extend(busy);
+            return Err(ReasonClass::Policy);
+        }
+        if !readable {
+            world.wishes.no_root(live.core.space_id());
+            return Ok(());
+        }
+        let current = read(&views, std::mem::take(labels)).ok_or(ReasonClass::Policy)?;
         *labels = current.labels;
         let identity = live.application.identity.clone();
         // The evaluator of this event is the only user of the root.
@@ -133,18 +148,24 @@ impl Execution<'_> {
     }
 }
 
-/// The inputs that a handler gets, and those that its queries take as
+/// The inputs that a handler gets, and those that its queries read or take as
 /// parameters.
 fn wished<'a>(
     plan: &'a ExecutablePlan,
     handler: &'a HandlerDef,
 ) -> impl Iterator<Item = InputId> + 'a {
     let queries = handler.effects.reads.queries.iter();
-    let parameters = queries.flat_map(move |query| &plan.queries[query].parameters);
-    handler.state.values().copied().chain(parameters.filter_map(
-        |parameter| match parameter.source {
+    let queried = queries.flat_map(move |id| {
+        let query = &plan.queries[id];
+        let read = query.inputs.iter().filter_map(|input| match input {
+            ViewInput::Binding { input } => Some(*input),
+            _ => None,
+        });
+        let taken = query.parameters.iter().filter_map(|p| match p.source {
             ParameterSource::Input { input } => Some(input),
             _ => None,
-        },
-    ))
+        });
+        read.chain(taken)
+    });
+    handler.state.values().copied().chain(queried)
 }
