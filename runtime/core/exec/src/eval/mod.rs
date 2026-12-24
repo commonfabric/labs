@@ -795,8 +795,8 @@ impl<'a> Evaluator<'a> {
 
     /// Captures a declared session input independently of a failed prediction.
     /// The wire carries no labels, so only public values qualify on this path.
-    /// The author of a value may be lost, because the server takes each one as
-    /// the sender's own (CLIENT-53).
+    /// The integrity of a value may be lost, because the server takes each value
+    /// as the sender's own (CLIENT-53).
     pub(crate) fn public_session_input(
         &self,
         key: &RowKey,
