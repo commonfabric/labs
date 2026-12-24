@@ -16949,6 +16949,10 @@ export const Page=pattern((s:PatternState<State>)=>{
  return {title,connect:connect(s),[UI]:<p>{title}</p>};
 });"#;
 
+    const NOTE: &str = r#"
+import {pattern,type PatternState,type Default} from "@commonfabric/pattern-language";
+export const Note=pattern((s:PatternState<{title:Default<string,"Hello">}>)=>({title:s.title}));"#;
+
     /// What a page meets before it can show the title.
     #[derive(Clone, Copy, PartialEq)]
     enum Closed {
@@ -16959,6 +16963,9 @@ export const Page=pattern((s:PatternState<State>)=>{
         /// The space is closed after a failure. It opens after the page has read
         /// it and before the page follows it.
         Fenced,
+        /// The space is closed after a failure, and is evicted then. It opens when
+        /// somebody reads it.
+        Evicted,
     }
 
     /// Waits until every refresh has ended. The tasks that follow a gate go on.
@@ -16971,9 +16978,6 @@ export const Page=pattern((s:PatternState<State>)=>{
     /// The page reads a note through two other spaces, and the space of the note is
     /// closed at first. Only that space opens again, and nothing changes in it.
     async fn page_before_its_title(closed: Closed) -> HostResult<()> {
-        const NOTE: &str = r#"
-import {pattern,type PatternState,type Default} from "@commonfabric/pattern-language";
-export const Note=pattern((s:PatternState<{title:Default<string,"Hello">}>)=>({title:s.title}));"#;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, mut output) = connect(&host);
         let dir = tempfile::tempdir()?;
@@ -17004,13 +17008,13 @@ export const Note=pattern((s:PatternState<{title:Default<string,"Hello">}>)=>({t
         let did = crate::auth::did(&note.id);
         if closed == Closed::Sealed {
             gate.table.seal(&did);
-        } else if closed == Closed::Fenced {
+        } else if matches!(closed, Closed::Fenced | Closed::Evicted) {
             // It would open again on its own after a moment.
             shared
                 .hold_fences
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             let mut turn = shared.turn(note.id).await.unwrap();
-            turn.slot.fence(&super::super::fence::damage());
+            turn.slot.fence(&std::fmt::Error);
         }
         while output.try_recv().is_ok() {}
 
@@ -17043,6 +17047,11 @@ export const Note=pattern((s:PatternState<{title:Default<string,"Hello">}>)=>({t
             tokio::time::timeout(limit, refreshes_rest(shared))
                 .await
                 .map_err(|_| "The refreshes did not end")?;
+            if closed == Closed::Evicted {
+                gate.table.seal(&did);
+                shared.evict(note.id).await?;
+                assert!(shared.heads.get(note.id).is_none());
+            }
             gate.table.open(&did, 2);
         }
         let title = async { while !bytes_have_text(&output.recv().await.unwrap().0, "Hello") {} };
@@ -17063,6 +17072,61 @@ export const Note=pattern((s:PatternState<{title:Default<string,"Hello">}>)=>({t
     #[tokio::test]
     async fn a_page_sees_a_space_that_opened_before_the_page_followed_it() -> HostResult<()> {
         page_before_its_title(Closed::Fenced).await
+    }
+
+    #[tokio::test]
+    async fn a_page_reads_a_space_again_that_was_evicted_after_a_failure() -> HostResult<()> {
+        page_before_its_title(Closed::Evicted).await
+    }
+
+    /// Two people have the same page open, and each has a reference of their own to
+    /// a note in another space. Both spaces are sealed, and one turn evaluates both
+    /// pages.
+    #[tokio::test]
+    async fn a_page_does_not_follow_what_another_page_waits_for() -> HostResult<()> {
+        let code = TITLE
+            .replace("type InstanceRef}", "type InstanceRef,type PerUser}")
+            .replace("card?:Card", "card?:PerUser<Card>");
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, first_output) = connect(&host);
+        let (_b, second, second_output) = connect_as(&host, AuthorityCase::Direct, 5);
+        let dir = tempfile::tempdir()?;
+        let (directory, gate) = open_gated(dir.path())?;
+        let shared = &directory.shared;
+        let page = RuleSpace::install(&directory, &first, &code, |_| {}).await?;
+        let member = commonfabric_core_store::members::Subject::Principal(second.session.principal);
+        page.admit(dir.path(), &[(member, Role::Writer)])?;
+        let view = crate::http::root_view(&page.plan).unwrap().0;
+        let mut turn = shared.turn(page.id).await.unwrap();
+        turn.slot.wake(shared, page.id)?;
+        let mut waits = vec![];
+        for (n, peer, mut output) in [(1, &first, first_output), (2, &second, second_output)] {
+            let seed = 8 + n;
+            let name = crate::auth::did(&SigningKey::from_seed(&[seed; 32]).did().digest());
+            gate.table.open(&name, 1);
+            let note = RuleSpace::install_seeded(&directory, peer, seed, NOTE, |_| {}).await?;
+            page.act(shared, &mut turn, (n, peer), "connect", Some(&note))?;
+            while output.try_recv().is_ok() {}
+            peer.ids.lock().unwrap().sent(page.id, page.instance);
+            let shown = open_view(shared, &mut turn, peer, &mut output, page.instance, view, 1)?;
+            assert!(bytes_have_text(&shown, "Hello"));
+            waits.push((note.id, peer.id, name, output));
+        }
+        for (_, _, name, _) in &waits {
+            gate.table.seal(name);
+        }
+        let notes = waits.iter().map(|(note, ..)| *note).collect();
+        turn.slot.update(|live| {
+            let mut live = live.refresh_home(notes, &shared.policy)?;
+            shared.finish_sources(&mut live)?;
+            Ok(live)
+        })?;
+        let watchers = shared.watchers.lock().unwrap();
+        for (note, peer, ..) in &waits {
+            let pages = watchers[note].keys().collect::<Vec<_>>();
+            assert_eq!(pages, [&(page.id, *peer)]);
+        }
+        Ok(())
     }
 
     /// The server stops after the commit that makes an event due and before it
