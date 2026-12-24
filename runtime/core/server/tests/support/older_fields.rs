@@ -19,7 +19,7 @@ import {handler,pattern,type Confidential,type Default,type InstanceRef,type JSX
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
 interface Bare {}
 interface Line {text:string; rank:number FIELD}
-interface Shown { add:Verb<void>; change:Verb<void>; turns:number; lines:{text:string}[]; whole:Line[]; [UI]:JSX.Element }
+interface Shown { add:Verb<void>; change:Verb<void>; turns:number; lines:{text:string; rank:number}[]; whole:Line[]; [UI]:JSX.Element }
 type CardInput = {lines:Line[]; turns:Default<number,0> OWN};
 const add = handler<void,CardInput>((_,s)=>{ s.lines.push({text:"added", rank:5 VALUE}); });
 const change = handler<void,CardInput>((_,s)=>{
@@ -27,7 +27,7 @@ const change = handler<void,CardInput>((_,s)=>{
     for (const line of s.lines) if (line.text === "first") line.rank = line.rank + 1;
 });
 export const Card = pattern<CardInput,Shown>((s:PatternState<CardInput>)=>({
-    add:add(s), change:change(s), turns:s.turns, lines:s.lines.map(line=>({text:line.text})), whole:s.lines, [UI]: <p>card</p>
+    add:add(s), change:change(s), turns:s.turns, lines:s.lines.map(line=>({text:line.text, rank:line.rank})), whole:s.lines, [UI]: <p>card</p>
 }));
 type State = {lines:Line[]; cards:Default<{piece:InstanceRef<Bare>}[],[]>};
 const keep = handler<void,State>((_,s)=>{
@@ -268,15 +268,23 @@ async fn an_older_instance_writes_rows_as_a_save_converts_them() {
 
 #[tokio::test]
 async fn an_older_instance_writes_rows_without_a_field_that_a_save_removed() {
-    let mut older = Older::new(&page("; note:string", r#", note:"n""#)).await;
+    let mut source = page("; note:string", r#", note:"n""#);
+    for (at, shown) in [
+        ("rank:number}[]", "rank:number; note:string}[]"),
+        ("rank:line.rank})", "rank:line.rank, note:line.note})"),
+    ] {
+        assert!(source.contains(at));
+        source = source.replace(at, shown);
+    }
+    let mut older = Older::new(&source).await;
+    older.shows("lines", text("n")).await;
     older.save(page("", "")).await;
     older.shows("lines", text("first")).await;
     older.call("add", 70).await;
     older.call("change", 71).await;
     older = older.restart().await;
+    // Only the field itself is missing in a line that the card shows.
     older.shows("lines", text("added")).await;
-    // Only the field itself is missing in a line that the card shows whole.
-    older.shows("whole", text("added")).await;
     let stopped = older.stop().await;
     let (rows, fields) = stopped.stored("entry#Page.lines");
     assert_eq!(rows.len(), 2);
@@ -298,8 +306,16 @@ async fn an_older_instance_changes_its_own_line_after_a_save_changed_the_index()
         );
         let source = page_with(field, "", "", "[]");
         let each = r#"for (const line of s.lines) if (line.text === "first")"#;
-        assert!(source.contains(each));
-        source.replace(each, &looks)
+        // The page looks for lines in the same way, because a card can only
+        // get its list with the indexes that the page declares.
+        let hands = "Card({lines:s.lines});";
+        let finds = format!(
+            r#"{hands}
+    const first = s.lines.find(line => line.{key} === "first");
+    if (first !== undefined) first.rank = 0;"#
+        );
+        assert!(source.contains(each) && source.contains(hands));
+        source.replace(each, &looks).replace(hands, &finds)
     };
     let mut older = Older::new(&source("", "text")).await;
     let grant = SpaceVerb::Grant(person(2), Role::Writer);
@@ -307,7 +323,9 @@ async fn an_older_instance_changes_its_own_line_after_a_save_changed_the_index()
     let mut other = older.server.connect(2).await;
     invoke_unit(&mut other, older.card, "add", 60).await;
     older.call("change", 70).await;
+    // One save cannot give the lines a default and index it.
     let id = r#"; id:Default<string,"first">"#;
+    older.save(source(id, "text")).await;
     older.save(source(id, "id")).await;
     older.call("change", 71).await;
     older = older.restart().await;
@@ -326,7 +344,7 @@ async fn an_older_instance_changes_its_own_line_after_a_save_changed_the_index()
 #[tokio::test]
 async fn an_older_instance_keeps_a_later_private_field_from_its_readers() {
     async fn lines(older: &Older) -> FirstMessage {
-        let view = older.lock.views.active["entry#Card.whole"];
+        let view = older.lock.views.active["entry#Card.lines"];
         let mut reader = older.server.connect(2).await;
         match read(&mut reader, older.card, view, vec![], None).await {
             ServerMessage::First(first) => first,

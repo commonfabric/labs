@@ -75,10 +75,10 @@ impl Later {
         let (table, def) = (&plan.relations[&relation], &writer.relations[&relation]);
         let known = |id| def.fields.contains_key(&FieldId(id));
         let mut defaults = vec![];
-        for (id, value, label) in missing_defaults(&plan, relation, known).map_err(invalid)? {
+        for given in missing_defaults(&plan, relation, known).map_err(invalid)? {
             // A label that depends on the person has no class to give.
-            if let Ok(label) = label {
-                defaults.push((id, value, label));
+            if let Ok(label) = given.label {
+                defaults.push((given.field, given.value, label));
             }
         }
         let mut unset = vec![];
@@ -96,8 +96,8 @@ impl Later {
         for &id in def.fields.keys().filter(|id| !kept(id.0)) {
             let lock = s.source_lock(own)?;
             let name = field_name(lock.as_deref(), relation, id);
-            let default = own_defaults.iter_mut().find(|(field, ..)| *field == id.0);
-            gone.push((id, name, default.and_then(|(_, value, _)| value.take())));
+            let default = own_defaults.iter_mut().find(|given| given.field == id.0);
+            gone.push((id, name, default.and_then(|given| given.value.take())));
         }
         Ok(Self {
             plan,
@@ -237,13 +237,14 @@ pub(super) fn fit_earlier_plan(
         let has = |id| table.contains(&id) || row.field_labels.contains_key(&id);
         let missing = missing_defaults(plan, relation, has)
             .map_err(|_| Error::Format("Invalid default of an earlier plan"))?;
-        for (id, value, label) in missing {
-            let Some(class) = label.ok().and_then(|label| classes.find_class(&label)) else {
+        for given in missing {
+            let label = given.label.ok();
+            let Some(class) = label.and_then(|label| classes.find_class(&label)) else {
                 continue;
             };
-            row.field_labels.insert(id, class);
-            if let Some(value) = value {
-                row.fields.insert(id, value);
+            row.field_labels.insert(given.field, class);
+            if let Some(value) = given.value {
+                row.fields.insert(given.field, value);
             }
         }
     }
