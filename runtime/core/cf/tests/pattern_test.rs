@@ -1696,6 +1696,48 @@ fn handler_creates_a_linked_child_with_its_inputs() {
 }
 
 #[test]
+fn a_new_instance_keeps_a_protected_text_that_the_space_has_not_stored() {
+    let dir = scenario(
+        r#"import { handler, pattern, UI, type Confidential, type Default,
+  type InstanceRef, type PatternState, type Principal, type UserRole
+} from "@commonfabric/pattern-language";
+interface Shown { title: string }
+interface LetterState {
+  reader: Principal;
+  title: Default<string, "Letter">;
+  text: Confidential<string, readonly [UserRole<"reader">]>;
+}
+export const Letter = pattern<LetterState, Shown>((s: PatternState<LetterState>) => ({
+  title: s.title,
+  [UI]: <em>{s.text}</em>,
+}));
+interface State {
+  people: Default<Principal[], []>;
+  // Only its default exists, so no row of the space has its label.
+  words: Confidential<Default<string, "Hello">, readonly [UserRole<"people">]>;
+  letters: Default<{ letter: InstanceRef<Shown> }[], []>;
+}
+const write = handler<void, State>((_, s, { issuer }) => {
+  const letter: InstanceRef<Shown> = Letter({ reader: issuer, text: s.words });
+  s.letters.push({ letter });
+});
+export const App = pattern((s: PatternState<State>) => ({
+  write: write(s),
+  count: s.letters.length,
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import { App } from "./main.tsx";
+export const kept = test("kept", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = App({ people: [ada, ben] });
+  return [ada.sends(app.write, undefined), ada.sees(app.count, 1)];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
 fn a_failed_value_of_a_child_leaves_the_rest_of_the_view() {
     let dir = scenario(
         r#"import {handler, isUnavailable, pattern, UI, type JSX, type Default, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
