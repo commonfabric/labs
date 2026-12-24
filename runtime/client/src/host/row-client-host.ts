@@ -18,7 +18,10 @@ import {
   type Review,
   type SignedGesture,
 } from "../trusted/review.ts";
-import { CollaborativeEditor } from "../bindings/collaborative.ts";
+import {
+  CollaborativeEditor,
+  embeddedEditor,
+} from "../bindings/collaborative.ts";
 import {
   type Bytes,
   decodeMessage,
@@ -67,7 +70,7 @@ import {
   type RenderIssue,
 } from "../render/mod.ts";
 import { insideAddress } from "../render/links.ts";
-import { activation, trackEditReply } from "../render/renderer.ts";
+import { activation } from "../render/renderer.ts";
 import type {
   CoreBridge,
   CoreEntry,
@@ -796,9 +799,11 @@ export class RowClientHost {
     if (this.#closing) return;
     const mounted = activation(event);
     const epoch = this.#recoveryEpoch;
-    this.#enqueue(() => {
+    const edits = this.#renderer.pendingEdits;
+    edits.start(event);
+    const submit = () => {
       const { core, codec } = this.#options;
-      if (signal?.aborted) return;
+      if (this.#closing || signal?.aborted) return edits.finish(event);
       let bytes: Bytes;
       try {
         bytes = codec.encodeGesture(event);
@@ -812,6 +817,7 @@ export class RowClientHost {
             reason: { class: "invalid" },
           }],
         });
+        edits.finish(event);
         return;
       }
       const now = this.#clock.now();
@@ -848,6 +854,8 @@ export class RowClientHost {
         }
         : undefined;
       let dispatched = false;
+      // During a recovery the reply still contains what is not painted.
+      const unpainted = this.#dirty;
       const displays = this.#renderer.pendingDisplays;
       const reply = this.#enter(
         "submit",
@@ -865,11 +873,15 @@ export class RowClientHost {
             register(result.subId, result.event);
           } else {
             displays.discard(event);
-            if (result.event) return submitted?.();
+            if (result.event) {
+              edits.finish(event);
+              return submitted?.();
+            }
           }
           submitted?.(result);
-          trackEditReply(event, result.changes);
-          this.#apply(result);
+          if (result.event) edits.sent(event, result.event.clientEventId);
+          this.#apply(result, unpainted && edits.open ? undefined : event);
+          edits.finish(event);
           if (!preview || !dispatched) this.#flushEvents();
         },
       );
@@ -885,6 +897,12 @@ export class RowClientHost {
         displays.start(event);
       }
       return reply;
+    };
+    this.#enqueue(() => {
+      // The reply to a gesture also contains what the core has yet to paint.
+      // Paint that first, so that it cannot pass for the gesture's result.
+      const painted = edits.open ? this.#tick() : undefined;
+      return painted ? painted.then(submit) : submit();
     });
   }
 
@@ -1003,10 +1021,12 @@ export class RowClientHost {
     planHash: string,
     view: number,
     hole: number,
+    embedded: boolean,
   ) {
     if (
       typeof HTMLElement === "undefined" || !(element instanceof HTMLElement)
     ) return;
+    if (embedded) return embeddedEditor(element);
     const candidates = [...this.#subscriptions.values()].filter((s) =>
       s.view.view === view
     );
@@ -2238,14 +2258,21 @@ export class RowClientHost {
       this.#tickQueued = true;
       this.#enqueue(() => {
         this.#tickQueued = false;
-        if (this.#recoveringSubs.size) return;
-        this.#dirty = false;
-        const { core } = this.#options;
-        const now = this.#clock.now();
-        return this.#enter("tick", () => core.tick(now), (payload) => {
-          this.#applyTick(payload);
-        });
+        return this.#tick();
       });
+    });
+  }
+
+  /** Paints what the core received since its last tick. */
+  #tick(): void | Promise<void> {
+    if (!this.#dirty || this.#recoveringSubs.size) return;
+    this.#dirty = false;
+    // A review prepared before this tick can name another event.
+    this.#turn++;
+    const { core } = this.#options;
+    const now = this.#clock.now();
+    return this.#enter("tick", () => core.tick(now), (payload) => {
+      this.#applyTick(payload);
     });
   }
 
@@ -2266,7 +2293,7 @@ export class RowClientHost {
     this.#options.onTick?.(batch.changes.length);
   }
 
-  #apply(batch: RenderBatch): void {
+  #apply(batch: RenderBatch, gesture?: RenderEvent): void {
     if (batch.publications) this.#presence?.update(batch.publications);
     for (const template of batch.templates ?? []) {
       this.#renderer.registerTemplate(
@@ -2280,7 +2307,7 @@ export class RowClientHost {
         this.#cancel(change.event);
       }
     }
-    const issues = this.#renderer.apply(batch.changes);
+    const issues = this.#renderer.apply(batch.changes, gesture);
     if (issues.length) this.#options.onRenderIssues?.(issues);
   }
 
@@ -2363,6 +2390,7 @@ export class RowClientHost {
           this.#inFlight = result;
           result.catch((error) => this.#fail(error)).then(() => {
             this.#inFlight = undefined;
+            this.#settleEdits();
             this.#drain();
           });
           return;
@@ -2370,10 +2398,26 @@ export class RowClientHost {
       } catch (error) {
         this.#fail(error);
       }
+      this.#settleEdits();
     }
     this.#running = false;
     this.#prepareIfIdle();
     this.#checkSettlement();
+  }
+
+  /**
+   * Ends the wait of a text field for each gesture that has its answer, or
+   * that was canceled, once the core has nothing left to paint.
+   */
+  #settleEdits(): void {
+    const edits = this.#renderer.pendingEdits;
+    if (this.#dirty || !edits.open) return;
+    try {
+      edits.settle((id) => this.#pending.hasTransmission(id));
+    } catch (error) {
+      // The next job still has to run.
+      this.#fail(error);
+    }
   }
 
   /** Checks the same work queues on both sides of a quiet animation frame. */

@@ -24,7 +24,7 @@ use diagnostics::{Failure, report};
 pub(crate) mod fixture;
 pub(crate) mod roots;
 mod seed;
-pub(crate) use seed::user_singletons;
+pub(crate) use seed::{bound_columns, bound_value, missing_singletons};
 #[cfg(test)]
 mod tests;
 use demand::Demand;
@@ -1402,6 +1402,8 @@ impl BrowserBindings {
             &self.roots.homes,
             self.directory_links.get(&actor.id).map(Arc::as_ref),
             &|id| Ok(overlay.durable_snapshot().external_instance(id)?),
+            // The caller can pass a handle that only an unread wish resolves.
+            &|_| true,
             None,
         )?;
         let owner = if let Some(bytes) = &message.owning_row {

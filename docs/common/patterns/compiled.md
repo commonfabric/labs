@@ -60,8 +60,19 @@ statement that only checks something, such as `check(state.total)`. Inside the
 function of a row, such a statement makes only that row's values unavailable.
 
 A loop, search or lookup table above a list runs once for the list, however many
-rows use its result, and not at all for a list without rows. Work that depends on the row, such as a `.find()` that
-compares with the row, runs for each row.
+rows use its result, and not at all for a list without rows. Work that depends on
+the row, such as a `.find()` that compares with the row, runs for each row. The
+work above a list also runs for each row if the rows use more than about 60
+filtered or sorted lists from above it, or if the pattern is so large that the
+compiler stops looking for shared work. The compiler then gives a notice at the
+list.
+
+A function, a handler, a row's callback and a page each use at most 64 separate
+values from outside them, such as state fields and parameters. The event of a
+handler and the row of a callback each count as one of them. The compiler
+refuses more at the line of that code. An object counts as one value. For a row,
+the results of work above the list, and of its own work that is the same for
+every row, do not count, however many there are.
 
 To hide a child, use a conditional such as
 `{state.ready ? <p>Ready</p> : null}`. The literal `null` can go on either
@@ -186,6 +197,14 @@ from a control on the page, or by calling the verb. When `once` or the response
 to a web request runs the handler, the event is refused with `policy`, and none
 of its changes are saved.
 
+The first instance of a pattern gives the space the tables for all its later
+instances. If you then add, change or remove a field in the created pattern, an
+event that creates an instance is refused with `unavailable`. The same happens
+when its view starts to need another index, for example for the first five rows
+of a list in another order. The server's log names the pattern or the list whose
+fields or indexes changed. Creation works again when you save the earlier
+version. A new list is no problem, because it gets a table of its own.
+
 ```tsx
 // Shown as a compiled pattern.
 import {
@@ -232,6 +251,11 @@ export default pattern((state: PatternState<State>) => ({
   ),
 }));
 ```
+
+A function that you declare in the handler can create the instance too, and can
+return the reference to it. There too, the new instance needs a constant with a
+declared type, such as `bakery` above. A function outside the handler cannot
+create an instance.
 
 A list that you write out for a collection holds the first rows of the new
 instance. They belong to it, and its own handlers change them. As with `push`,

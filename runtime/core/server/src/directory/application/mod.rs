@@ -16,6 +16,7 @@ pub(super) use event::calls::{Answer, Delivered, Delivery};
 pub(crate) mod exports;
 mod member;
 pub(super) use member::Members;
+mod root;
 mod subscription;
 use crate::exec_core::cursor;
 pub(crate) use cursor::prediction_windows;
@@ -156,6 +157,9 @@ struct Sequencing {
     positions: BTreeMap<(RelationKey, [u8; 32]), u64>,
     /// The plans of recent commits that index rows by functions of them.
     checked: crate::exec_core::Checked,
+    /// The plans of the instances that the space could not hold. The log
+    /// names each once.
+    misfits: std::collections::BTreeSet<PlanHash>,
 }
 
 impl Sequencing {
@@ -194,13 +198,21 @@ impl Worker {
 
     pub(super) fn delivery_kind(
         &self,
+        store: &Store,
         installed: &InstancePlan,
         request: &crate::protocol::SubscribeMessage,
     ) -> crate::exec_core::window::DeliveryKind {
+        // A page whose parts cannot be read gets the route that serves both kinds.
+        let mounts_instances = self
+            .assets(store, installed.hash)
+            .ok()
+            .and_then(|assets| assets.mounts_instances(installed.hash))
+            .unwrap_or(true);
         crate::exec_core::window::DeliveryKind::select(
             &installed.plan,
             request,
             installed.plan.windows(),
+            mounts_instances,
             installed.plan.parts.composed(),
         )
     }
@@ -760,21 +772,44 @@ enum Offer {
 }
 
 impl Offer {
+    /// A private branch has its own version of the root's pattern. It can still
+    /// hold a root that is gone from the main line.
     fn read(
         reader: &mut commonfabric_core_store::binding::Reader,
         live: &Live,
+        branch: Option<&(
+            commonfabric_core_exec::space_instance::BranchView,
+            super::branch::Image,
+        )>,
         name: &Text,
     ) -> Option<Self> {
+        let core = &live.core;
+        let gone = |id| branch.is_some_and(|(view, image)| !image.holds(live, view, id));
         let Some(root) = reader.read(|s| s.root_instance()).ok()? else {
-            return Some(Self::NoRoot);
+            let absent =
+                branch.is_none() || !core.root_made() || core.made_root().is_some_and(gone);
+            return Some(if absent { Self::NoRoot } else { Self::Other });
         };
+        if gone(root.id) {
+            return Some(Self::NoRoot);
+        }
         let label = reader.read(|s| s.instance_label(root.id)).ok()?;
-        if !live.core.live_instance(root.id) || label.unwrap_or(0) != 0 {
+        if !core.live_instance(root.id) || label.unwrap_or(0) != 0 {
             return Some(Self::Other);
         }
-        let bytes = reader.read(|s| s.plan_bytes(root.plan)).ok()?;
+        let (hash, bytes) = match branch {
+            None => (root.plan, reader.read(|s| s.plan_bytes(root.plan)).ok()?),
+            Some((_, image)) => {
+                let Some(version) = image.version(root.lineage) else {
+                    return Some(Self::Other);
+                };
+                let hash = PlanHash(version.hash);
+                let stored = || core.executable_bytes(hash).ok().flatten();
+                (hash, version.executable.clone().or_else(stored))
+            }
+        };
         let plans = &live.application.plans;
-        let plan = bytes.and_then(|bytes| plans.declared(live.core.store(), root.plan, &bytes));
+        let plan = bytes.and_then(|bytes| plans.declared(core.store(), hash, &bytes));
         let missing = plan.is_some_and(|plan| {
             let mut outputs = plan.interface.outputs.values();
             outputs.all(|output| output.name.current != *name)
@@ -858,7 +893,7 @@ impl Execution<'_> {
             && installed.branch.is_none()
             && let Some(core) = self.core
         {
-            Some(Ui::load(core.store(), plan, instance)?).filter(Ui::configured)
+            Some(Ui::load(core.store(), plan, installed.hash, instance)?).filter(Ui::configured)
         } else {
             None
         };
@@ -1038,6 +1073,7 @@ impl Execution<'_> {
         let mut dependencies = std::collections::BTreeSet::new();
         let mut borrowed = std::collections::BTreeSet::new();
         let mut member_branch = None;
+        let mut branch_keys = None;
         let mut contextual = context::Rows::new();
         let mut append_positions = BTreeMap::new();
         let mut seeks = BTreeMap::new();
@@ -1092,6 +1128,7 @@ impl Execution<'_> {
                     id,
                 ))
             }));
+            branch_keys = Some(keys.clone());
             if installed.ui.is_some() {
                 keys.retain(|(key, _)| !context::contextual(plan, key.relation));
             }
@@ -1471,16 +1508,35 @@ impl Execution<'_> {
             )?;
         }
         if configured {
-            let defaults = crate::exec_core::user_singletons(
+            let held = |key: RelationKey, id: &[u8; 32]| {
+                // A viewer reads their own row, so only a shared row can be
+                // held and absent from `rows`.
+                if rows.iter().any(|row| row.relation == key.relation) {
+                    return Ok(true);
+                }
+                if plan.relations[&key.relation].scope == Scope::PerUser {
+                    return Ok(false);
+                }
+                if let Some(keys) = &branch_keys {
+                    return Ok(keys.contains(&(key, *id)));
+                }
+                if let Some(render) = &historical {
+                    let rows = render.state.rows.get(&key);
+                    return Ok(rows.is_some_and(|rows| rows.contains_key(id)));
+                }
+                Ok(reader.read(|s| Ok(s.get(key, id)?.is_some()))?)
+            };
+            let missing = crate::exec_core::missing_singletons(
                 &self.application.identity,
                 plan,
                 &policy,
+                &crate::exec_core::bound_columns(&policy.inputs, &bindings),
                 actor,
                 &store,
-                |relation| rows.iter().any(|r| r.relation == relation),
+                held,
             )
             .ok()?;
-            rows.extend(defaults);
+            rows.extend(missing);
         }
         let external_fields = references
             .keys()
@@ -1983,8 +2039,7 @@ impl Execution<'_> {
             };
             // Only the authenticated root declaration can establish that an
             // optional local wish has no export. A denied read stays unavailable.
-            if installed.branch.is_none()
-                && let (Some(live), Some(peer)) = (self.live, peer)
+            if let (Some(live), Some(peer)) = (self.live, peer)
                 && peer.verified.unrestricted()
                 && !peer.session.acts_for
                 && let readable = peer.read_access(live).is_some_and(|role| role.can_read())
@@ -1998,7 +2053,12 @@ impl Execution<'_> {
                     {
                         continue;
                     }
-                    let root = match Offer::read(&mut reader, live, &wish.name)? {
+                    let root = match Offer::read(
+                        &mut reader,
+                        live,
+                        installed.branch.as_ref(),
+                        &wish.name,
+                    )? {
                         Offer::NoRoot => {
                             world.wishes.no_root(live.core.space_id());
                             continue;
@@ -2128,19 +2188,24 @@ pub(crate) fn bind_resolved_inputs(
                 .rules
                 .values()
                 .any(|r| matches!(r.trigger, RuleTrigger::Demand { .. })))
-            || !plan.inputs.values().any(|i| {
-                matches!(
-                    plan.types[i.ty.0 as usize],
-                    TypeDef::Reference {
-                        kind: RefKind::Writable { .. }
-                    }
-                )
-            }))
+            || !writes_inputs(plan))
     {
         return Some(());
     }
     let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
     bind_columns(plan, &lock, policy, bindings, references, rows, public)
+}
+
+/// Whether a handler of the plan can write one of its singleton inputs.
+pub(crate) fn writes_inputs(plan: &ExecutablePlan) -> bool {
+    plan.inputs.values().any(|i| {
+        matches!(
+            plan.types[i.ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::Writable { .. }
+            }
+        )
+    })
 }
 
 pub(crate) fn bind_locked_inputs(
@@ -2162,6 +2227,31 @@ pub(crate) fn bind_locked_inputs(
     )
 }
 
+/// The column each singleton input and each writable slot stands for, as the
+/// lock names them. An unbound wish reads the designated root. A synthetic
+/// singleton containing undefined would shadow that lookup.
+pub(crate) fn input_columns(
+    plan: &ExecutablePlan,
+    lock: &PlanLock,
+    bindings: &BTreeMap<InputId, Binding>,
+) -> Option<BTreeMap<InputId, FieldUse>> {
+    let mut columns = BTreeMap::new();
+    for (root, number, relation, def) in cursor::singletons(plan, lock) {
+        for (name, &field) in &lock.fields.get(&number)?.active {
+            let field = FieldId(field);
+            def.fields.get(&field)?;
+            let (input, state) = cursor::singleton_inputs(plan, lock, root, name, def, field)?;
+            if let Some(writable) = state {
+                columns.insert(writable, FieldUse { relation, field });
+            }
+            if plan.inputs.get(&input)?.wish.is_none() || bindings.contains_key(&input) {
+                columns.insert(input, FieldUse { relation, field });
+            }
+        }
+    }
+    Some(columns)
+}
+
 fn bind_columns(
     plan: &ExecutablePlan,
     lock: &PlanLock,
@@ -2171,38 +2261,21 @@ fn bind_columns(
     rows: &mut Vec<ConfirmedRow>,
     public: &commonfabric_core_kernel::TimedLabel,
 ) -> Option<()> {
+    policy.inputs.extend(input_columns(plan, lock, bindings)?);
     let mut resolved = 0;
     for (root, number, relation, def) in cursor::singletons(plan, lock) {
         let mut seed = commonfabric_core_store::image::Row::default();
         for (name, &field) in &lock.fields.get(&number)?.active {
             let field = FieldId(field);
             let column = def.fields.get(&field)?;
-            let (input, state) = cursor::singleton_inputs(plan, lock, root, name, def, field)?;
-            if let Some(writable) = state {
-                policy.inputs.insert(writable, FieldUse { relation, field });
-            }
-            // An unbound wish reads the designated root. A synthetic
-            // singleton containing undefined would shadow that lookup.
-            if plan.inputs.get(&input)?.wish.is_none() || bindings.contains_key(&input) {
-                policy.inputs.insert(input, FieldUse { relation, field });
-            }
+            let (input, _) = cursor::singleton_inputs(plan, lock, root, name, def, field)?;
             if let Some(binding) = bindings.get(&input) {
-                let (value, label) = match &binding.source {
-                    Source::Reference(_) if references.contains_key(&input) => {
-                        resolved += 1;
-                        continue;
-                    }
-                    Source::Value(value) => (value.value.clone(), value.label),
-                    Source::Instance(edge) => (
-                        commonfabric_core_store::schema::Value::Ref(edge.instance),
-                        edge.label,
-                    ),
-                    Source::Verb(edge) => (
-                        commonfabric_core_store::schema::Value::Ref(edge.handle),
-                        edge.target.label,
-                    ),
-                    _ => return None,
-                };
+                if matches!(binding.source, Source::Reference(_)) && references.contains_key(&input)
+                {
+                    resolved += 1;
+                    continue;
+                }
+                let (value, label) = crate::exec_core::bound_value(binding)?;
                 seed.fields.insert(field.0, value);
                 seed.field_labels.insert(field.0, label);
                 resolved += 1;
@@ -2252,7 +2325,9 @@ fn bind_columns(
             });
         }
     }
-    (resolved == bindings.len()).then_some(())
+    // A binding stays with the instance when a later plan removes its input.
+    let bound = bindings.keys().filter(|id| plan.inputs.contains_key(id));
+    (resolved == bound.count()).then_some(())
 }
 
 #[cfg(test)]

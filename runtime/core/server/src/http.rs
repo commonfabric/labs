@@ -576,6 +576,21 @@ impl PlanAssets {
         Ok(seen)
     }
 
+    /// Whether a page of the plan `hash` can mount an instance that it names.
+    /// A part that names an instance contract counts, because it can mount or
+    /// read what the page passes to it.
+    pub(crate) fn mounts_instances(&self, hash: PlanHash) -> Option<bool> {
+        let page = self.entries.get(&hash)?.installed.verified();
+        let parts = self.delivery_hashes([hash]).ok()?;
+        Some(
+            crate::exec_core::window::mounts_instances(&page)
+                || parts.iter().filter(|part| **part != hash).any(|part| {
+                    let part = self.entries[part].installed.verified();
+                    !part.interface.requires.is_empty()
+                }),
+        )
+    }
+
     pub(crate) fn delivery(
         &self,
         roots: impl IntoIterator<Item = PlanHash>,

@@ -1971,7 +1971,12 @@ impl Live {
         {
             return None;
         }
-        installed.ui = Some(Ui::load(self.core.store(), &installed.plan, instance)?);
+        installed.ui = Some(Ui::load(
+            self.core.store(),
+            &installed.plan,
+            installed.hash,
+            instance,
+        )?);
         let handler = HandlerId(message.handler);
         if !crate::exec_core::is_refresh(message) && !installed.plan.handlers.get(&handler)?.bound {
             return None;
@@ -2578,6 +2583,17 @@ impl Execution<'_> {
             request
                 .bind(&mut world, &mut labels)
                 .ok_or(ReasonClass::Policy)?;
+        }
+        if let Some(peer) = peer {
+            let changed = prefix.is_some_and(|rows| !rows.is_empty());
+            self.attach_root(
+                peer,
+                (instance, installed),
+                handler,
+                changed,
+                &mut world,
+                &mut labels,
+            )?;
         }
         let binding = |id: EffectId| {
             registry
@@ -3955,6 +3971,8 @@ impl Execution<'_> {
             && run.changes.iter().all(|entry| matches!(&entry.change,
                 Change::Set(key,field,_) if plan.relations[&key.relation].scope == Scope::PerSpace
                     && plan.interface.field_scopes.get(&FieldUse {relation:key.relation, field:*field}) == Some(&Scope::PerSession)));
+        let singletons: std::collections::BTreeSet<_> =
+            policy.inputs.values().map(|f| f.relation).collect();
         let mut indexes = BTreeMap::new();
         for k in changed {
             if borrowed.contains(&k.relation) {
@@ -3975,7 +3993,11 @@ impl Execution<'_> {
                 Scope::PerSession => return Err(ReasonClass::Invalid),
             };
             let id = *k.id.as_bytes();
-            let owner = if configured {
+            // A row of a configured collection or of a person's state carries
+            // the author. Shared state belongs to the instance, as the row
+            // that setup seeds does.
+            let shared = def.scope == Scope::PerSpace && singletons.contains(&k.relation);
+            let owner = if configured && !shared {
                 actor.0
             } else {
                 owner(instance, actor.0, def.scope)
@@ -4537,10 +4559,13 @@ impl Live {
                     || !matches!(rule.mode, RuleMode::EveryOccurrence)
                     || !matches!(rule.principal, RulePrincipal::InstanceOwner)
                     || !matches!(plan.queries[&rule.query].nodes.as_slice(),[node] if plan.member_scan(&node.operator)==Some(&[]))
-                    || plan.interface.reviewed_writers.contains(&rule.handler)
-                    || plan.interface.trusted_actions.contains_key(&rule.handler)
-                    || !plan.handlers[&rule.handler].effects.effects.is_empty()
                 {
+                    continue;
+                }
+                let handler = &plan.handlers[&rule.handler];
+                let reviewed = settings.requires_review(installed.hash, plan, rule.handler)
+                    || plan.interface.trusted_actions.contains_key(&rule.handler);
+                if !reviewed && !handler.effects.effects.is_empty() {
                     continue;
                 }
                 let target = EventTarget {
@@ -4563,9 +4588,10 @@ impl Live {
                 let mut seed = [0; 32];
                 getrandom::fill(&mut seed)?;
                 let queued = entry.queue(row.plan.0, vec![], None, time, seed);
-                let prepared = self
-                    .execution()
-                    .run(
+                let prepared = if reviewed {
+                    Err(ReasonClass::Evidence)
+                } else {
+                    self.execution().run(
                         Input::Member(rule_id, key),
                         &installed,
                         target.instance,
@@ -4573,13 +4599,31 @@ impl Live {
                         &queued,
                         &self.application.effects,
                     )
-                    .unwrap_or_else(|reason| {
-                        (
-                            EventOverlay::new(EventOutcome::Refused(RefusalReason::class(reason))),
-                            vec![],
-                            Effects::default(),
-                        )
-                    });
+                };
+                let prepared = prepared.unwrap_or_else(|reason| {
+                    // Nobody is shown this refusal, so the log has it. The
+                    // configuration names an exported verb by its own number.
+                    let name = match handler.exported_verb {
+                        Some(verb) => format!("Verb {}", verb.0),
+                        None => format!("Handler {}", rule.handler.0),
+                    };
+                    crate::auth::log_error(
+                        &format!(
+                            "Rule did not run for a new member in {}",
+                            crate::auth::redacted_space(&self.core.space_id())
+                        ),
+                        format!(
+                            "{name} of plan {} was refused as {}",
+                            crate::auth::hex(&installed.hash.0),
+                            reason.name()
+                        ),
+                    );
+                    (
+                        EventOverlay::new(EventOutcome::Refused(RefusalReason::class(reason))),
+                        vec![],
+                        Effects::default(),
+                    )
+                });
                 let mut store = self.core.into_store()?;
                 let report = commit(
                     &mut store,
@@ -5101,12 +5145,20 @@ fn commit_batch(
         }
     }
     let actor = PrincipalId(queued.principal);
+    let fits = match &effects.child {
+        Some(child) => child.fits(store, &mut sequencing.misfits)?,
+        None => true,
+    };
     // The sequencer checks the rows of the overlay. These values reach the
     // store beside it.
     if store.holds_foreign_file(effects.owned_values())? {
         overlay
             .commit_decision
             .refuse(RefusalReason::class(ReasonClass::Policy));
+    } else if !fits {
+        overlay
+            .commit_decision
+            .refuse(RefusalReason::class(ReasonClass::Unavailable));
     } else if let Some(child) = &effects.child {
         // The creation registers the classes of the new instance's policies.
         // Record the event's own classes first, so that they keep the numbers
@@ -5422,8 +5474,10 @@ impl super::Worker {
             {
                 return Err(ReasonClass::Policy.into());
             }
-            installed.ui =
-                Some(Ui::load(store, &installed.plan, instance).ok_or(ReasonClass::NotFound)?);
+            installed.ui = Some(
+                Ui::load(store, &installed.plan, installed.hash, instance)
+                    .ok_or(ReasonClass::NotFound)?,
+            );
             (handler, Role::Owner)
         } else {
             verb_access(peer, verb, &installed.plan, None).ok_or(ReasonClass::Policy)?
