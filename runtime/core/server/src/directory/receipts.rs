@@ -22,7 +22,11 @@ use commonfabric_core_exec::space_instance::{
 };
 use commonfabric_core_ir::{bundle::content_hash, identity::Id};
 use commonfabric_core_store::{
-    binding::Snapshot, events::EventTarget, history::Branch, log::EventOutcome, schema::Value,
+    binding::{self, Snapshot},
+    events::EventTarget,
+    history::{self, Branch},
+    log::EventOutcome,
+    schema::Value,
 };
 
 pub(super) enum BranchOutcome {
@@ -732,12 +736,17 @@ impl Live {
         self.core.set_call(None);
         let receipt = match result {
             Ok(r) => r,
-            Err(
-                AdminError::Store(e)
-                | AdminError::History(commonfabric_core_store::history::Error::Store(e)),
-            ) => return Err(e.into()),
+            Err(AdminError::Store(e) | AdminError::History(history::Error::Store(e)))
+                if !matches!(e, binding::Error::WalBudgetExceeded) =>
+            {
+                return Err(e.into());
+            }
             Err(e) => {
                 let class = match e {
+                    // Nothing of the commit remains (STORE-83).
+                    AdminError::Store(_) | AdminError::History(history::Error::Store(_)) => {
+                        ReasonClass::Budget
+                    }
                     AdminError::Refused(c) => c,
                     AdminError::Save(r) => r.class(),
                     _ => ReasonClass::Guard,
@@ -754,20 +763,29 @@ impl Live {
                 {
                     return Ok((rejected(class), previous));
                 }
-                self.core.set_authenticated_call(
-                    Call {
-                        instance: self.instance,
-                        key: m.client_event_id.clone(),
-                        digest: presented
-                            .map_or_else(|| content_hash(&m.arguments), Presentation::digest),
-                        created: m.created_at_ms as i64,
-                        provenance: peer.provenance(),
-                    },
-                    peer.verified.invocation_proof(m),
-                );
-                let refusal = self.core.refuse(actor, verb, class, now() as i64);
-                self.core.set_call(None);
-                refusal?
+                let recorded = self.core.store().space_receipt(
+                    actor,
+                    self.target(m.handler),
+                    &m.client_event_id,
+                )?;
+                if let Some(receipt) = recorded {
+                    receipt
+                } else {
+                    self.core.set_authenticated_call(
+                        Call {
+                            instance: self.instance,
+                            key: m.client_event_id.clone(),
+                            digest: presented
+                                .map_or_else(|| content_hash(&m.arguments), Presentation::digest),
+                            created: m.created_at_ms as i64,
+                            provenance: peer.provenance(),
+                        },
+                        peer.verified.invocation_proof(m),
+                    );
+                    let refusal = self.core.refuse(actor, verb, class, now() as i64);
+                    self.core.set_call(None);
+                    refusal?
+                }
             }
         };
         let positions = self.core.store().reader()?.read(|s| s.image_positions())?;
