@@ -105,10 +105,10 @@ describe("ci capabilities", () => {
       ]);
       expect(opened.env).toEqual(expect.objectContaining({
         CARGO_TARGET_DIR: `${core}/target`,
-        CARGO_PROFILE_DEV_DEBUG: "0",
         CARGO_INCREMENTAL: "0",
         RUSTUP_TOOLCHAIN: "1.93.0-x86_64-unknown-linux-gnu",
       }));
+      expect(opened.env).not.toHaveProperty("CARGO_PROFILE_DEV_DEBUG");
     });
 
     it("fetches nothing in a dry run", async () => {
