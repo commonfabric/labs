@@ -182,7 +182,7 @@ impl Machine<'_, '_, '_> {
                         let removed = if first { items.first() } else { items.last() };
                         let removed = match removed {
                             Some(item) => self.select(item)?,
-                            None => self.result(Value::Undefined, true).map(Some)?,
+                            None => self.result(Value::Undefined, false).map(Some)?,
                         };
                         let remove = |items: &mut Vec<Datum>| match first {
                             true => drop(items.remove(0)),

@@ -44,7 +44,7 @@ impl<'a> Lower<'a, '_> {
             return Err(self.plan_error(
                 &f.file,
                 argument.span(),
-                &format!(
+                format!(
                     "`Object.{method}` lists the fields of a record. Copy the fields of a row \
                      into one"
                 ),

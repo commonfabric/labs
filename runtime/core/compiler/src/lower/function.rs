@@ -3503,7 +3503,7 @@ impl<'a> Lower<'a, '_> {
                     return Err(self.plan_error(
                         &f.file,
                         a.span,
-                        &format!(
+                        format!(
                             "`{op}` assigns a `let` or an element of a local array. Write an `if` \
                              statement for a field"
                         ),

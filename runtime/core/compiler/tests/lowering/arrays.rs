@@ -51,7 +51,7 @@ fn local_arrays_and_records_compile_as_typescript_writes_them() {
         "const a = ns.slice(), b = ns.slice(); a.forEach((x) => { a.push(x); b.pop(); }); s.nums = b;",
         r#"const e = os[0]; if (e) s.text = { ...e, v: 3, k: "x" }.k;"#,
         "for (const e of os.slice()) s.size += Object.keys(e).length;",
-        "const g: number[][] = JSON.parse(t); g.push(ns); const f = g[0]?.slice(); if (f) f.push(1);",
+        "const g: number[][] = JSON.parse(t); g.push(ns); const f = (g[0] ?? []).slice(); f.push(1); s.nums = f;",
     ] {
         accepted(&source(body));
     }
@@ -183,10 +183,10 @@ fn a_list_of_groups_that_changed_has_no_certain_first_row() {
 interface Row {{ topic: string; at: number }}
 interface State {{ rows: Default<Row[], []>; text: Default<string, ""> }}
 const add = (list: string[]): number => list.push("w");
-const run = handler<unknown, State>((_, s) => {{
+const run = handler<{{ t: string }}, State>(({{ t }}, s) => {{
   const topics = [...new Set(s.rows.map((row) => row.topic))];
   {change}
-  s.text = topics.map((topic) => s.rows.filter((row) => row.topic === topic).toSorted((a, b) => b.at - a.at){first}).map((row) => row?.topic ?? "none").join();
+  s.text = t + topics.map((topic) => s.rows.filter((row) => row.topic === topic).toSorted((a, b) => b.at - a.at){first}).map((row) => row?.topic ?? "none").join();
 }});
 export default pattern((s: PatternState<State>) => ({{ text: s.text, run: run(s) }}));"#
         )))
