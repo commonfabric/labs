@@ -783,9 +783,12 @@ impl Reconcile<'_> {
                 "invalid retirement",
             )?;
         }
-        // The compiler makes the name of a contract from its members. An author does
-        // not know it, and nothing that is stored depends on its number.
-        let made = |name: &str| label(name) || key == "exports" && name.starts_with("interface:");
+        // A save writes the numbers of a contract and of its members anew wherever they
+        // are stored, so a changed contract needs no decision.
+        let made = |name: &str| {
+            let mut contract = ["interface:", "member:"].iter();
+            label(name) || key == "exports" && contract.any(|part| name.starts_with(part))
+        };
         if !self.mode.keeps_numbers() {
             let missing: Vec<_> = scope
                 .active

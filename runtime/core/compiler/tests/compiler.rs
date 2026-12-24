@@ -825,12 +825,18 @@ fn a_check_reports_each_rename_and_addition_with_its_id() {
 #[test]
 fn a_changed_contract_needs_no_decision() {
     let asks = |contract: &str| Declarations {
-        exports: vec![format!("interface:{contract}"), "title".into()],
+        exports: vec![
+            format!("interface:{contract}"),
+            format!("member:Page.peer.{contract}"),
+            "title".into(),
+        ],
         ..Default::default()
     };
     let lock = initial(&asks("a"));
     let (next, _) = reconciled(LockMode::Update, Some(&lock), &asks("b"), &[]).unwrap();
-    assert_eq!(next.exports.retired, [lock.exports.active["interface:a"]]);
+    let mut retired = ["interface:a", "member:Page.peer.a"].map(|name| lock.exports.active[name]);
+    retired.sort();
+    assert_eq!(next.exports.retired, retired);
     assert_eq!(next.exports.active["title"], lock.exports.active["title"]);
 }
 

@@ -332,9 +332,10 @@ reader declares, or changes its type. The lock has an entry for the exported
 value and none for the fields inside it, so `--rename` cannot name such a field.
 `cf check` and `cf save` refuse such an update when a reader in the same space
 was bound with `instantiate` or `cf bind`. They do not see a reader in another
-space, or one whose reference a handler stored. A read there returns `not-found`
-once the field is gone, or `undefined` when the reader declares the exported
-value as optional. Tuples and the members of a tagged union are matched whole,
+space, or one whose reference a handler stored. There the field is unavailable
+where the reader uses it, and the rest of the page stays. If the reader declares
+the field as optional and the instance has none of that name, it reads
+`undefined`. Tuples and the members of a tagged union are matched whole,
 so adding a field to one member stops its readers in the same way. A wish also
 matches whole records. Keep the order and the tags of a union's members when you
 change it: a reader tells the members apart by their order. No check finds a new
@@ -2142,7 +2143,11 @@ lineage in the space. Preview it with `cf check "$space" main.tsx --lock root.lo
 Use the sections and names in the diagnostic. Pass `--rename SECTION:OLD=NEW`
 to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.
 Repeat the same flags with `cf save` after reviewing the changes. Only a
-successful save updates the lock. You can change what the source asks of the
-instances that its rows refer to, as the `Shown` in `InstanceRef<Shown>`. If a stored
-instance does not give one of these fields, only what reads that field is empty. See [Spaces and source](../../development/cf.md#spaces-and-source)
+successful save updates the lock. See [Spaces and source](../../development/cf.md#spaces-and-source)
 for revision guards and examples.
+
+You can change what the source asks of the instances that its rows refer to, as
+the `Shown` in `InstanceRef<Shown>`. If a stored instance does not give one of
+these fields, only what reads that field is empty, and a handler that reads it
+refuses its event. An instance that is bound to an input still has to give all
+fields, or the save is refused.

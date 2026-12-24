@@ -184,11 +184,12 @@ async fn a_stored_instance_can_give_less_than_its_page_asks() {
     let texts = ["Ann", "Bob", "Cem", "note of Ann", "note"];
     assert_eq!(room.read("cards", texts).await, [1, 1, 1, 0, 0]);
     let (_, page) = Tab::open(&room.server, "the titles", room.app, &room.lock).await;
-    assert_eq!(texts.map(|text| times(&page, text)), [2, 2, 2, 0, 0]);
+    // The page draws no instance of another space.
+    assert_eq!(texts.map(|text| times(&page, text)), [2, 2, 1, 0, 0]);
     assert!(room.save(&with_notes()).await);
     assert_eq!(room.read("cards", texts).await, [2, 1, 1, 1, 1]);
     let (_, page) = Tab::open(&room.server, "the notes", room.app, &room.lock).await;
-    assert_eq!(texts.map(|text| times(&page, text)), [2, 1, 1, 1, 1]);
+    assert_eq!(texts.map(|text| times(&page, text)), [2, 1, 0, 1, 1]);
     room.add("Dan").await;
     assert_eq!(room.read("cards", ["Dan", "note of Dan"]).await, [2, 1]);
     assert!(room.save(PAGE).await);
@@ -201,4 +202,19 @@ async fn a_source_cannot_ask_more_than_a_bound_instance_gives() {
     let mut room = Room::new(&less).await;
     assert!(!room.save(&asking("{title:string;note:string}")).await);
     assert_eq!(room.read("peer", ["Ada"]).await, [1]);
+}
+
+/// A field can be optional for the page. If the instance has it with another type,
+/// the page does not say that there is none.
+#[tokio::test]
+async fn an_optional_field_of_another_type_is_not_absent() {
+    let mut room = Room::new(PEER).await;
+    for (note, name) in [("note:3,", "Bob"), ("", "Eve")] {
+        let source = PEER.replace("note:\"note of \"+s.name,", note);
+        let peer = room.peer(room.space, &source, name).await;
+        room.call("keep", "card", Argument::Handle(peer.1)).await;
+    }
+    let source = with_notes().replace("note:string}", "note?:string}");
+    assert!(room.save(&source).await);
+    assert_eq!(room.read("cards", ["Bob", "Eve", "none"]).await, [1, 1, 1]);
 }

@@ -156,7 +156,7 @@ fn compatible(
 #[derive(Clone, Copy, PartialEq)]
 enum Contracts {
     Compare,
-    /// Each use of a stored reference checks what it needs of it (DATA-78).
+    /// Each use of a stored reference checks what it needs of it (XSPACE-37).
     CheckAtUse,
 }
 

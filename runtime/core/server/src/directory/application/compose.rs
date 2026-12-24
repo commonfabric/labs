@@ -994,8 +994,8 @@ impl Live {
     }
 
     /// Returns the image that shows `peer` a remote instance an event names,
-    /// or `None` while one can still arrive. A refusal and a mismatched
-    /// interface look like an absent instance.
+    /// or `None` while one can still arrive. A refusal looks like an absent
+    /// instance.
     pub(super) fn argument_image(
         &self,
         directory: &crate::directory::Shared,
@@ -1013,11 +1013,7 @@ impl Live {
             ImageKey::new(peer, target, reader, interface, self.remote_path()).ok_or(NotFound)?;
         let mut remote = worker.remote.borrow_mut();
         match remote.read(directory.remote.as_ref(), &key) {
-            RemoteLookup::Ready(image)
-                if image.visible() && reader.accepts_slot(interface, &image.plan.verified()) =>
-            {
-                Ok(Some(image))
-            }
+            RemoteLookup::Ready(image) if image.visible() => Ok(Some(image)),
             RemoteLookup::Pending => Ok(None),
             RemoteLookup::Ready(_) | RemoteLookup::Refused => {
                 // No other image can change this answer.
@@ -2258,7 +2254,11 @@ impl Live {
                         };
                         if input.is_none() && skip && !d.plan.interface.listing_reads.is_empty() {
                             for &export in &fields.fields {
-                                let name = &contract.outputs[&export].name;
+                                let required = &contract.outputs[&export];
+                                if !d.plan.gives_field(required, &declaration.plan) {
+                                    continue;
+                                }
+                                let name = &required.name;
                                 let Some(output) = declaration
                                     .plan
                                     .interface
@@ -2482,7 +2482,12 @@ impl Live {
                                 || matches!(
                                     d.plan.types[required.ty.ty.0 as usize],
                                     TypeDef::Optional { .. }
-                                ) => {}
+                                ) =>
+                        {
+                            let slot = (id, interface, Some(export));
+                            host.world.member_values.remove(&slot);
+                            host.world.member_unavailable.insert(slot, flag(true));
+                        }
                         Err(_) => return None,
                     }
                 }
@@ -2510,15 +2515,11 @@ impl Live {
                 audit: &mut audit,
             };
             host.listing(&d, query, via, &mut current.labels, &mut options, |id| {
-                let value = exports
-                    .get(&(id, interface, field))
-                    .ok_or("Missing listing export")?;
-                Ok((
-                    declarations
-                        .get(&value.instance)
-                        .ok_or("Unknown provider")?,
-                    value,
-                ))
+                let Some(value) = exports.get(&(id, interface, field)) else {
+                    return Ok(None);
+                };
+                let provider = declarations.get(&value.instance);
+                Ok(Some((provider.ok_or("Unknown provider")?, value)))
             })
             .ok()?;
         }

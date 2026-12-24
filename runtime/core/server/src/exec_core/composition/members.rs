@@ -496,12 +496,10 @@ impl Frame {
                             d
                         }
                     })
-                } else if is_optional {
-                    Ok(Datum::new(Value::Undefined, audience.clone()))
-                } else if column.is_none() {
-                    return Err("Missing export field".into());
                 } else {
-                    return Err("Mismatched export".into());
+                    // The instance has a value of another type, so an optional field
+                    // is not absent.
+                    Err(Unreadable::Refused(audience.clone()))
                 }
             } else if is_optional {
                 Ok(Datum::new(Value::Undefined, audience.clone()))
@@ -528,8 +526,8 @@ impl Frame {
             };
             projected.push((slot, plain, value));
         }
-        // A later field can still fail its contract. Install nothing until all
-        // fields have been checked.
+        // A later field can still fail to compute. Install nothing until all fields
+        // have been read.
         world
             .instance_roles
             .insert(handle, (principal.into(), role, audience.clone()));
@@ -907,7 +905,7 @@ impl Frame {
         via: FieldId,
         labels: &mut LabelDictionary,
         options: &mut Listing<'_>,
-        mut resolve: impl FnMut(Id) -> HostResult<(&'a Declaration<'a>, &'a Projection)>,
+        mut resolve: impl FnMut(Id) -> HostResult<Option<(&'a Declaration<'a>, &'a Projection)>>,
     ) -> HostResult<()> {
         let plan = &reader.plan;
         let node = plan
@@ -956,7 +954,10 @@ impl Frame {
             let Value::Reference(Reference::Handle(id)) = *source.value else {
                 return Err("Expected member".into());
             };
-            let (provider, projected) = resolve(id)?;
+            // The row stays. Its field is already marked as unavailable.
+            let Some((provider, projected)) = resolve(id)? else {
+                continue;
+            };
             let readable = self.project(reader, &key, via, provider, projected, labels)?;
             let mut sufficient = true;
             // A row shows that its value failed. No other value has evidence.
