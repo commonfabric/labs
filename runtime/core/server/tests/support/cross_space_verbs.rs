@@ -681,6 +681,36 @@ async fn a_call_needs_the_persons_own_access_to_the_board() {
     spaces.stop().await;
 }
 
+// A verb that is the writer of a reviewed field needs the evidence of a press,
+// also when it would not write that field. A call from another space gets the
+// answer of a direct call.
+#[tokio::test]
+async fn a_call_gets_the_answer_of_a_direct_call_from_a_verb_that_needs_a_review() {
+    let view = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb}
+    from "@commonfabric/pattern-language";
+type Board = InstanceRef<{last:string;sign:Verb<void>}>;
+type State = {board?:Board};
+const connect = handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const sign = handler<void,State>((_,{board})=>{
+    if (board===undefined) throw new Error("Not connected.");
+    board.sign();
+});
+export const View = pattern((s:PatternState<State>)=>({connect:connect(s),sign:sign(s)}));
+"#;
+    let writing = super::instance_bindings::CONFIRMED;
+    let quiet = writing.replace("Default<boolean,false>", "Default<boolean,true>");
+    for board in [writing, &quiet] {
+        let mut spaces = Spaces::with(board, view).await;
+        let direct = spaces.direct("sign", vec![]).await;
+        assert_eq!(refused(&direct), Some(ReasonClass::Evidence), "{direct:?}");
+        let called = spaces.verb("sign", []).await;
+        assert_eq!(refused(&called), Some(ReasonClass::Evidence), "{called:?}");
+        spaces.board_shows("last", Value::Text("none".into())).await;
+        spaces.stop().await;
+    }
+}
+
 /// Handlers of a view that need more than the right to read its page.
 const NOT_FOR_READERS: &str = r#"
 const save = handler<void,State>((_,s)=>{s.saved=6;});

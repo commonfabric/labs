@@ -3448,11 +3448,16 @@ async fn a_button_does_not_skip_the_review_that_a_verb_needs() {
     server.stop().await;
 }
 
-const CONFIRMED: &str = r#"
+/// A board whose verb is the only writer of `last`, and needs a reviewed press
+/// for that. The verb of a quiet board writes nothing.
+pub(super) const CONFIRMED: &str = r#"
 import {handler,pattern,type Default,type PatternState,type TrustedActionWrite,UI}
     from "@commonfabric/pattern-language";
-type State={last:TrustedActionWrite<Default<string,"none">,typeof sign,"Sign","Board">};
-const sign=handler<void,State>((_,s)=>{s.last="view";});
+type State={
+    last:TrustedActionWrite<Default<string,"none">,typeof sign,"Sign","Board">;
+    quiet:Default<boolean,false>;
+};
+const sign=handler<void,State>((_,s)=>{if (!s.quiet) s.last="view";});
 export const Page=pattern((s:PatternState<State>)=>({
     last:s.last, sign:sign(s),
     [UI]:<section data-ui-pattern="Board" data-ui-event-integrity="Board">
@@ -3463,12 +3468,15 @@ export const Page=pattern((s:PatternState<State>)=>({
 "#;
 
 // LABEL-38. A field that only a reviewed press may write keeps its value when a
-// page in the same space calls the verb that writes it.
+// page in the same space calls the verb that writes it. A call that writes
+// nothing needs no review.
 #[tokio::test]
 async fn a_button_does_not_write_a_field_that_needs_a_reviewed_press() {
     let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
     let lock = pattern(&mut owner, space, CONFIRMED, 1).await;
     let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let quiet = [("quiet", Value::Bool(true))];
+    let quiet = instance(&mut owner, space, &lock, 3, &quiet).await;
     let source = SIGNER
         .replace("Verb<{from:string}>", "Verb<void>")
         .replace(r#"sign({from:"view"})"#, "sign()");
@@ -3479,6 +3487,11 @@ async fn a_button_does_not_write_a_field_that_needs_a_reviewed_press() {
     let last = lock.views.active["entry#Page.last"];
     let unsigned = rows(&mut owner, board, last, None).await;
     assert_value(&unsigned, text("none"));
+
+    let (app, input) = (signer.app.1, signer.input);
+    bind_input(&mut owner, space, app, input, 32, Value::Ref(quiet.1)).await;
+    let pressed = signer.press(&mut page, quiet, 33).await;
+    assert!(matches!(pressed, Outcome::Committed { .. }), "{pressed:?}");
     server.stop().await;
 }
 
