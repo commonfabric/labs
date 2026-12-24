@@ -8,8 +8,8 @@ ObjectBindingPattern ArrayBindingPattern BindingElement	handler	fixture.tsx	1	PL
 ObjectBindingPattern ArrayBindingPattern BindingElement	view	fixture.tsx	1	PLAN-61	use a fixed binding
 ArrowFunction FunctionExpression CallExpression	handler	fixture.tsx	1	PLAN-61	use an inline or named array callback
 ArrowFunction FunctionExpression CallExpression	view	fixture.tsx	1	PLAN-61	use an inline or named array callback
-PrefixUnaryExpression PostfixUnaryExpression BinaryExpression ExpressionStatement	handler	fixture.tsx	1	PLAN-61	unsupported expression, use a scalar or a resolved helper
-PrefixUnaryExpression PostfixUnaryExpression BinaryExpression ExpressionStatement	view	fixture.tsx	1	PLAN-61	unsupported expression, use a scalar or a resolved helper
+PrefixUnaryExpression PostfixUnaryExpression BinaryExpression ExpressionStatement	handler	fixture.tsx	1	PLAN-61	an assignment is a statement and not a value, write it on a line of its own
+PrefixUnaryExpression PostfixUnaryExpression BinaryExpression ExpressionStatement	view	fixture.tsx	1	PLAN-61	an assignment is a statement and not a value, write it on a line of its own
 QuestionQuestionToken	handler	fixture.tsx	1	Unresolved type	write a scalar, record or array type
 QuestionQuestionToken	view	fixture.tsx	1	Unresolved type	write a scalar, record or array type
 AmpersandAmpersandToken	handler	fixture.tsx	1	Unresolved type	write a scalar, record or array type
