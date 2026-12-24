@@ -1268,6 +1268,10 @@ fn signed_directory_lifecycle() {
     ]);
     assert_eq!(edited["revision"], 2);
     assert_eq!(edited["plan_hash"], hash);
+    for setting in ["never-relax", "allow"] {
+        let reply = s.ok(&["runtime-updates", space, app, setting]);
+        assert_eq!(reply["status"], "committed", "{reply}");
+    }
     s.ok(&["remove", space, app]);
     s.ok(&["forget", space, lineage]);
     fs::write(
