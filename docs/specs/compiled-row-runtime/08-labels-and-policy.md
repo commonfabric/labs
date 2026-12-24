@@ -266,7 +266,8 @@ Checks run in four places:
   read from another space. So a declared label that is tightened applies to
   rows already stored, and the update that tightens it writes nothing into
   them. In a declaration, the current principal is whoever reads. A rule
-  that names it therefore closes no row that was stored before it.
+  that names it therefore closes a row only if a value of the row brought a
+  label.
 - **LABEL-73.** Every path that writes passes the same admission: a
   handler's write, a statement, a rule's write, a migration, an undo, and a
   merge.

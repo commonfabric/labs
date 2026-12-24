@@ -1397,8 +1397,9 @@ fn open_rows(files: &SourceFiles, comparison: &UpgradePlan) -> Vec<wire::Diagnos
             rule: "stored-rows".into(),
             severity: wire::Severity::Notice,
             message: format!(
-                "`{name}` now names `CurrentPrincipal` as a reader. Rows that are already stored \
-                 stay as readable as before: for them the rule means the person who reads."
+                "`{name}` now has `CurrentPrincipal` among its readers. On a read, that is \
+                 the person who reads. So the rule alone closes neither the rows that are \
+                 already stored nor a new row."
             ),
         })
         .collect()

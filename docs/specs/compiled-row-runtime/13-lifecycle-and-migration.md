@@ -308,8 +308,11 @@ source with the plan.
 
   LIFE-90, LIFE-91, and LIFE-93 are ruled, and LIFE-92 is proposed. None of
   the four is built. LIFE-96 and LIFE-97 are. An upgrade that tightens a label
-  writes nothing into the rows, so a later correction reaches every row that a
-  mistaken compiler closed.
+  writes nothing into the rows. So a later correction opens the rows again that
+  a mistaken compiler closed. It does not open a value that took over the
+  declared label while the mistake was installed: one that a handler derived
+  from such a field, one passed to a new instance in a list, and one that an
+  undo restored.
   [Updating patterns and updating the runtime](../../common/concepts/updating-patterns-and-the-runtime.md)
   states the reasons.
 - **LIFE-62.** A space records, for each plan that an upgrade installed,

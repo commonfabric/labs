@@ -456,8 +456,8 @@ pub struct UpgradePlan {
     /// does not tell the two apart.
     pub by_runtime: Vec<SchemaChange>,
 
-    /// Targets with a new rule that names the person who acts. For a stored row
-    /// that is whoever reads it, so the rule keeps nobody from such a row.
+    /// Shared rows with a new rule for readers that names the person who acts. On
+    /// a read that is whoever reads, so the rule alone keeps nobody from a row.
     pub open_to_reader: Vec<Target>,
 
     pub kept_sites: BTreeSet<SiteId>,
@@ -692,14 +692,12 @@ impl UpgradePlan {
         let source = recompiled
             .filter(|plan| Declared::of(plan, target).is_some())
             .map(|plan| label_changes(plan, input.candidate, target));
-        if total.contains(&Change::TightenedConfidentiality)
-            && let Some(old) = Declared::of(input.current, target)
-            && let Some(new) = Declared::of(input.candidate, target)
-            && new.clauses().any(|clause| {
-                names_actor(clause) && !old.clauses().any(|installed| installed == clause)
-            })
-        {
-            self.open_to_reader.push(target);
+        if total.contains(&Change::TightenedConfidentiality) {
+            let old = shared_readers(input.current, target);
+            let new = shared_readers(input.candidate, target);
+            if new.iter().any(|c| names_actor(c) && !old.contains(c)) {
+                self.open_to_reader.push(target);
+            }
         }
         for change in total {
             let kind = std::mem::discriminant(&change);
@@ -849,14 +847,6 @@ impl<'a> Declared<'a> {
         })
     }
 
-    /// The rules about who may read.
-    fn clauses(&self) -> impl Iterator<Item = &'a PolicyClause> {
-        let policies = self.policies.iter().copied().chain([self.writers]);
-        policies
-            .flatten()
-            .flat_map(|policy| &policy.confidentiality.clauses)
-    }
-
     fn changes(&self, next: &Self, target: Target) -> Vec<Change> {
         let mut pairs: Vec<_> = self
             .policies
@@ -906,6 +896,36 @@ impl<'a> Declared<'a> {
         }
         changes
     }
+}
+
+/// The declared rules about who may read a target that a space shares. State of
+/// one person or of one session has no other reader, so it has none.
+fn shared_readers(plan: &ExecutablePlan, target: Target) -> Vec<&PolicyClause> {
+    let (relation, field) = match target {
+        Target::Relation(r) | Target::Existence(r) | Target::Index(r, _) => (r, None),
+        Target::Field(r, field) => (r, Some(field)),
+    };
+    let scoped = field.is_some_and(|field| {
+        let column = FieldUse { relation, field };
+        plan.interface.field_scopes.contains_key(&column)
+    });
+    let Some(relation) = plan
+        .relations
+        .get(&relation)
+        .filter(|relation| relation.scope == Scope::PerSpace && !scoped)
+    else {
+        return vec![];
+    };
+    let id = match target {
+        Target::Existence(_) => relation.policies.existence,
+        Target::Relation(_) => relation.policies.declared_floor,
+        Target::Field(..) => field.and_then(|field| relation.fields.get(&field)?.floor),
+        Target::Index(..) => None,
+    };
+    policy(plan, id)
+        .into_iter()
+        .flat_map(|policy| &policy.confidentiality.clauses)
+        .collect()
 }
 
 fn names_actor(clause: &PolicyClause) -> bool {

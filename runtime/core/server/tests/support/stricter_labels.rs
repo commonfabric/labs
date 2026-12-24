@@ -8,7 +8,7 @@ use super::*;
 const SHELF: &str = r#"
 import {
     handler, pattern, searchText, UI, type JSX, type PatternState, type Default, type Confidential,
-    type Text, type Verb,
+    type PerUser, type Text, type Verb,
 } from '@commonfabric/pattern-language';
 type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
 type Title<T> = T;
@@ -20,6 +20,7 @@ type State = {
     title: Title<Default<string, "empty">>;
     body: Body<Default<Text, "abc">>;
     items: Items<Default<Item[], []>>;
+    draft: PerUser<Default<string, "">>;
 };
 type Output = {
     add: Verb<void>;
@@ -214,9 +215,9 @@ async fn a_stricter_label_closes_stored_rows() {
         for branch in [None, Some(earlier), Some(later)] {
             let open = shelf.shows(OTHER, branch, view, text).await;
             assert!(!open, "{part}: {text} after the save, branch {branch:?}");
+            let open = shelf.shows(OWNER, branch, view, text).await;
+            assert!(open, "{part}: {text} for the owner, branch {branch:?}");
         }
-        let open = shelf.shows(OWNER, None, view, text).await;
-        assert!(open, "{part}: {text} for the owner");
         shelf.server.stop().await;
     }
 }
@@ -305,7 +306,8 @@ async fn a_save_adds_a_private_field_to_stored_rows() {
 }
 
 /// `CurrentPrincipal` in a declaration is whoever reads, so such a rule closes
-/// no stored row. The save says so.
+/// no row by itself. The save says so for the rows that people share. A draft of
+/// one person has no other reader.
 #[tokio::test]
 async fn a_save_tells_that_a_rule_for_the_current_person_leaves_stored_rows_open() {
     let current = [
@@ -314,12 +316,16 @@ async fn a_save_tells_that_a_rule_for_the_current_person_leaves_stored_rows_open
             "type Confidential, type CurrentPrincipal,",
         ),
         (r#"subject: "OWNER""#, "subject: CurrentPrincipal"),
+        (
+            r#"PerUser<Default<string, "">>"#,
+            r#"PerUser<Confidential<Default<string, "">, Owner>>"#,
+        ),
     ];
     let mut shelf = Shelf::start(&PLACES.map(|(_, _, page, _)| page).concat()).await;
     let notices = shelf.restrict(&["Title", "Words"], &current).await;
     let named = ["title`", "text`"].map(|name| {
         let about = |notice: &&String| {
-            notice.contains(name) && notice.contains("stay as readable as before")
+            notice.contains(name) && notice.contains("already stored nor a new row")
         };
         notices.iter().filter(about).count()
     });

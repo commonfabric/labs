@@ -311,8 +311,9 @@ cf read "$app/count"
   until then, and the notice remains. A `VIEW-11` notice names a read that
   scans or searches a collection. A `PLAN-104` notice says which values and
   grants a guest receives. A `stored-rows` notice names a field or list that
-  now has `CurrentPrincipal` among its readers. That rule does not close rows
-  that are already stored. A replay can return the recorded installation
+  now has `CurrentPrincipal` among its readers. On a read, that is the person
+  who reads, so the rule alone closes neither the rows that are already stored
+  nor a new row. A replay can return the recorded installation
   without compiling again or repeating the notices.
 - Both commands write JSON to stdout. A revision mismatch returns class
   `guard` (exit 26) with the installed `revision` when present. An unknown
