@@ -38,6 +38,9 @@ type Attributes = Vec<(String, Option<Ty>)>;
 pub(crate) const UNKNOWN: &str =
     "Check a value of type `unknown` with `decode<Order>(item)`, and use its `value`.";
 
+/// What to write instead of the `time` of a pattern's context as a value.
+pub(crate) const TIME: &str = "Call `time` with its period where you need the time, as in `time({ minutes: 15 })`. It is not a value that a pattern can keep or pass on.";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Field {
     pub ty: Ty,
@@ -184,6 +187,11 @@ pub(crate) fn literal_shape(text: &commonfabric_core_ir::plan::Text) -> String {
 }
 
 impl Ty {
+    /// Whether this is the `time` of a pattern's context.
+    pub(crate) fn is_time(&self) -> bool {
+        matches!(self, Self::Author(name) if name == "time")
+    }
+
     /// Finds the case selected by a literal on a discriminating field.
     pub(crate) fn tagged_case(
         cases: &[Ty],
