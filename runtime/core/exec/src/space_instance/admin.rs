@@ -973,13 +973,7 @@ impl SpaceInstance {
         else {
             return Err(INVALID.into());
         };
-        Ok((
-            lock.clone(),
-            hashes
-                .chunks_exact(32)
-                .map(|v| v.try_into().unwrap())
-                .collect(),
-        ))
+        Ok((lock.clone(), hashes.as_chunks::<32>().0.to_vec()))
     }
 
     fn write_admin(
