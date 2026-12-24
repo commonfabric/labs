@@ -45,7 +45,8 @@ one of the four rules below requires it.
   value over the rows that remain. A comparison of two strings with `<`
   follows LANG-75 and not the order of UTF-16 code units. `JSON.parse` keeps
   only the fields its declared type names, and `JSON.stringify` writes
-  fields in the order of their names (LANG-141).
+  fields in the order of their names (LANG-141). `Object.keys` gives the
+  fields of the record's type that have a value, in that same order.
   Literal construction and `??` distinguish absence from `null` (LANG-96).
   Where a compound key is admitted, compare its
   [contents](05-data-model.md#value-equality-and-keys) independently
@@ -530,8 +531,19 @@ ends.
   is attributed only after the handler has found it among rows the acting
   principal represents.
 - **LANG-35.** A handler body is ordinary code: records, arrays, optional
-  values, tagged unions, `if`, `switch`, loops, `for ... of` over an array
-  or a collection, destructuring, and calls to helper functions.
+  values, tagged unions, `if`, `switch`, loops, destructuring, and calls to
+  helper functions. The loops are `for ... of` over an array or a
+  collection, `for (init; test; update)` with each part optional, `while`,
+  and `do ... while`. `break` and `continue` act on the innermost loop, and
+  `break` in a `switch` leaves the `switch`. A helper function, and a
+  function that a pattern function calls, has the same statements. What runs
+  after a `break`, a `continue`, a `return`, or the test of a loop depends on
+  the values that decided it (LANG-80). This covers the rest of the pass, the
+  passes after it, and the statements after the loop. The last statement of a
+  function with a result is a `return`, or a `switch` whose every case returns
+  a value. Before the last statement of a helper function, `return` with a
+  value can stand in an `if` and in a loop, but not in a `switch`. A handler
+  returns a value only in its last statement.
 - **LANG-36.** A handler that holds a row writes a field by assignment
   through the row: `mine.mark = mark`, or `state.count += 1` for a pattern's
   own count. Assigning to a binding that was destructured from a row would
@@ -633,12 +645,17 @@ ends.
   wrapper with its rewrite, which is to remove the wrapper and keep the
   function or the expression it was given.
 - **LANG-116.** The body of a pattern function holds `const`
-  declarations, `return`, and `if` statements over these. It holds no
-  loop, no `let`, no assignment, and no call that changes a local value,
-  such as `push` on a local array or `set` on a local `Map`. Each
-  `const` is then one derived value whose inputs are the values its
-  expression reads, and the compiler evaluates and keeps each
-  separately (LANG-48). Code that needs a loop or a local `Map` is a
+  declarations, `return`, and `if` statements over these. The only loop is
+  `for (const x of list)`, which may fill a `Map` or `Set` made in the body
+  with `set`, `add` and `delete`. Its list and conditions count as read by
+  every export. Put a loop over private data in a function at module scope
+  if other exports must stay public. The body holds no `let`, no
+  assignment, and no other call that changes a local value, such as `push`
+  on a local array. Each `const` is then one derived value whose inputs are
+  the values its expression reads, and the compiler evaluates and keeps
+  each separately (LANG-48). A `const` that reads such a `Map` or `Set` is
+  an exception. Each export that uses it runs the loop as well. Code that
+  needs another loop, or changes a local value in another way, is a
   function at module scope that the pattern function calls. It returns
   an array or a record, because a `Map` does not leave the function that
   made it ([The standard library](#the-standard-library)). The function
@@ -648,8 +665,8 @@ ends.
   row of another collection is written inside the `map` over that
   collection, as `comments.filter((c) => c.topic === topic).length`,
   which the engine keeps as an aggregate. The same figures filled into
-  a `Map` by a loop in a helper are recomputed from every row at each
-  change, and get the cost notice of LANG-49.
+  a `Map` by a loop, in the body or in a helper, are recomputed from every
+  row at each change, and get the cost notice of LANG-49.
 - **LANG-46.** A derived value writes nothing and enqueues nothing except a
   repeatable effect (D14). A derived value that reaches a write through a
   helper is a compile error reported at the call. A derived position
@@ -1961,7 +1978,9 @@ not in this table is a compile error that names the method.
 A `for ... of` loop over a local array reads its length before each step and
 visits elements appended during the loop. A `for ... of` loop over a stored
 collection visits the rows the collection held when the loop started, so it
-does not visit a row that its body adds. An `Array.from` mapper over a
+does not visit a row that its body adds. A loop that takes its work from an
+array which its body extends can also use an index:
+`for (let i = 0; i < queue.length; i++)`. An `Array.from` mapper over a
 `Map` or `Set` cannot mutate that collection, including through an alias.
 
 Whether a string is segmented by grapheme, and by which pinned Unicode
@@ -1990,11 +2009,14 @@ Each exclusion has a replacement in the language or outside it.
 | `satisfies` on a pattern's result, with a type that lists the view | The view is not an output | `pattern<Input, Output>(fn)`, which checks the result against `Output` (LANG-58) |
 | Verbs returned in a nested record, or only on one path | A pattern's exports are one record | Verbs returned as properties of the result on every path, each making its own check of who acts |
 | A wish that searches by a tag, a type, or a text, or that is written as a call | A wish names one export (DATA-92) | `Wish<T, From, Name>` on an input; a collection that the root exports, which the wisher filters |
-| A loop, a `let`, or a changed local in a pattern function | Each `const` is one derived value (LANG-116) | A function at module scope that the pattern function calls; an aggregate written inside `map` |
+| A `let`, an assignment, a loop other than `for ... of`, or a changed local other than a `Map` or `Set`, in a pattern function | Each `const` is one derived value, except where a loop fills a `Map` or `Set` (LANG-116) | A function at module scope that the pattern function calls; an aggregate written inside `map` |
 | A value a view computes, bound into a handler's state | Everything a client chooses is in the event's type | An argument of the event, in the arrow form (LANG-56) |
 | A handler exported for tests or repair only | Every verb is callable by a client | Seeding through the pattern's verbs; a migration |
 | Code that holds a credential or waits on a network | A pattern does not wait | A connector, reached through a sink |
 | Unrestricted browser code | The language is closed | A guest frame |
+| Labels, and `break` or `continue` with a label | A jump leaves one loop or one `switch` | The inner loop in a function of its own, which ends with `return` |
+| `for ... in` | It visits property names, and the names of a record are known when the pattern is compiled | `for ... of` over the array, or over `Object.keys(record)` |
+| `var` | A name belongs to the block that declares it | `const` or `let` |
 | Recursion with no end, or a loop with no end | Work is bounded | Fuel and a call depth. Recursion that ends is permitted (PLAN-44). An event that exhausts either is refused. |
 
 ### The language survey
@@ -2305,17 +2327,17 @@ implementation plan sets out.
   statements give different fields; a verb in a record nested in a
   pattern's result; `[UI]` in a written type; a field typed
   `JSX.Element`; an interface that declares an inherited field again
-  with another type; `enum`; and a pattern function that holds a `for`
-  loop, one that holds a `let`, and one that calls `set` on a local
-  `Map`, each reported with its rewrite. The accepted fixtures include an
+  with another type; `enum`; and a pattern function that holds a counted
+  `for` loop, one that holds a `let`, and one that calls `push` on a local
+  array, each reported with its rewrite. The accepted fixtures include an
   intersection of two records, which has the plan type of the interface
   that extends both, a tagged union one of whose members has two
   literals as its tag, narrowed by each literal and read for a field
   every member declares before any narrowing, a row and an instance each
   added by reference to one collection of an interface that both
-  provide, a pattern function that calls a module-scope function which
-  fills a local `Map` in a loop and returns an array, a view value held
-  in a
+  provide, a pattern function that fills a local `Map` in a `for ... of`
+  loop, one that calls a module-scope function which fills a local `Map` in
+  a loop and returns an array, a view value held in a
   `const` typed `JSX.Element | undefined`, a handler whose state holds a
   field with a policy type that names the handler, with the handler's
   `const` given its written type, a pattern with a written
