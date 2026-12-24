@@ -58,25 +58,31 @@ fn page_with(field: &str, value: &str, own: &str, first: &str) -> String {
 }
 
 /// A card that a page made, and the page that a save changes under it.
-struct Older {
+pub(super) struct Older {
     dir: tempfile::TempDir,
-    server: Server,
-    owner: Socket,
+    pub server: Server,
+    pub owner: Socket,
     target: Space,
-    lock: PlanLock,
+    pub lock: PlanLock,
     revision: u64,
-    card: Space,
+    pub page: Space,
+    pub card: Space,
 }
 
 impl Older {
-    async fn new(source: &str) -> Self {
+    /// The card has a list of its own.
+    pub async fn new(source: &str) -> Self {
+        Self::made_by("keep", source).await
+    }
+
+    pub async fn made_by(verb: &str, source: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
         let (mut owner, target) = setup(&server).await;
         let lock = pattern(&mut owner, target, source, 30).await;
         let app = instance(&mut owner, target, &lock, 41, &[]).await;
         let before = ids(&super::rows(&mut owner, target, 9, None).await);
-        invoke_unit(&mut owner, app, "keep", 60).await;
+        invoke_unit(&mut owner, app, verb, 60).await;
         let after = ids(&super::rows(&mut owner, target, 9, None).await);
         let mut made = after.into_iter().filter(|id| !before.contains(id));
         let card = (target.0, made.next().unwrap());
@@ -88,11 +94,12 @@ impl Older {
             target,
             lock,
             revision: 1,
+            page: app,
             card,
         }
     }
 
-    async fn save(&mut self, source: String) {
+    pub async fn save(&mut self, source: String) {
         let (saved, _) = save_message(
             &mut self.owner,
             SourceMessage::SavePattern {
@@ -120,11 +127,11 @@ impl Older {
     }
 
     /// Fails if the space was closed, because the call then has no outcome.
-    async fn call(&mut self, verb: &str, nonce: u8) {
+    pub async fn call(&mut self, verb: &str, nonce: u8) {
         invoke_unit(&mut self.owner, self.card, verb, nonce).await;
     }
 
-    async fn shows(&mut self, view: &str, value: Value) {
+    pub async fn shows(&mut self, view: &str, value: Value) {
         let view = self.lock.views.active[&format!("entry#Card.{view}")];
         let rows = super::rows(&mut self.owner, self.card, view, None).await;
         let shown = contains_value(&rows, value.clone());
@@ -146,7 +153,7 @@ impl Older {
         }
     }
 
-    async fn restart(self) -> Self {
+    pub async fn restart(self) -> Self {
         self.server.stop().await;
         let server = Server::start(self.dir.path(), 99).await;
         let owner = server.connect(1).await;
@@ -158,7 +165,7 @@ impl Older {
     }
 
     /// Stops the server, which holds the store as long as it runs.
-    async fn stop(self) -> Stopped {
+    pub async fn stop(self) -> Stopped {
         self.server.stop().await;
         Stopped {
             space: sharded_path(&self.dir.path().join("directory/data"), self.target.0),
@@ -170,17 +177,17 @@ impl Older {
 }
 
 /// The files of a space without a server.
-struct Stopped {
-    space: std::path::PathBuf,
+pub(super) struct Stopped {
+    pub space: std::path::PathBuf,
     _dir: tempfile::TempDir,
-    lock: PlanLock,
-    card: [u8; 32],
+    pub lock: PlanLock,
+    pub card: [u8; 32],
 }
 
 impl Stopped {
     /// The stored rows that the card has in `relation`, in their order, and
     /// the fields that the installed plan gives them.
-    fn stored(&self, relation: &str) -> (Vec<Row>, BTreeMap<String, u32>) {
+    pub fn stored(&self, relation: &str) -> (Vec<Row>, BTreeMap<String, u32>) {
         let relation = self.lock.relations.active[relation];
         let store = Store::open(self.space.join("space.sqlite")).unwrap();
         let card = Id::from_bytes(self.card);
@@ -196,7 +203,7 @@ impl Stopped {
     }
 }
 
-fn text(value: &str) -> Value {
+pub(super) fn text(value: &str) -> Value {
     Value::text(&value.into())
 }
 

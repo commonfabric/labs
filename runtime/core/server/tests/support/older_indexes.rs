@@ -2,15 +2,20 @@
 //! changed the indexes of a list. All instances keep that list in one table,
 //! and the table has the indexes of the installed plan.
 
-use super::instance_bindings::{instance, pattern};
+use super::instance_bindings::open_view;
+use super::older_fields::{Older, text};
 use super::*;
-use commonfabric_core_compiler::PlanLock;
-use commonfabric_core_ir::{identity::Id, plan::RelationId};
+use commonfabric_core_ir::{
+    identity::Id,
+    plan::{RelationId, ViewId},
+};
+use commonfabric_core_protocol::payload::{Edit, decode_projection};
 use commonfabric_core_store::{
     binding::{Store, Window},
     image::OrderColumn,
     schema::{Index, RelationKey},
 };
+use std::collections::BTreeMap;
 
 /// A page that makes a card. The card has a list of its own, in the table of
 /// the page's list, because the page can also hand its list to a card.
@@ -46,12 +51,13 @@ const keep = handler<void,State>((_,s)=>{
     const piece:InstanceRef<Bare> = Card({lines:[{text:"own", note:"first note", rank:7}]});
     s.cards.push({piece});
 });
+const put = handler<void,State>((_,s)=>{ s.lines.push({text:"own", note:"put", rank:9}); });
 const lend = handler<void,State>((_,s)=>{
     const piece:InstanceRef<Bare> = Card({lines:s.lines});
     s.cards.push({piece});
 });
 export const Page = pattern((s:PatternState<State>)=>({
-    check:check(s), keep:keep(s), lend:lend(s),
+    check:check(s), keep:keep(s), put:put(s), lend:lend(s),
     found:s.linesVIEW.slice(0,3).map(line=>({note:line.note})), [UI]: <main>{s.hit}</main>
 }));
 "#;
@@ -63,85 +69,41 @@ fn page(lookup: &str, filter: &str) -> String {
         .replace("VIEW", &format!("{filter}{SORTED}"))
 }
 
+const SAME: (&str, &str) = (
+    "line.text === text",
+    r#".filter(line=>line.text === "own")"#,
+);
+
 /// Makes a card, saves the page with other indexes, and uses the card. It
 /// shows and finds its own lines, and the ones it adds, as before the save.
 async fn check(lookup: &str, filter: &str) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut server = Server::start(dir.path(), 99).await;
-    let (mut owner, target) = setup(&server).await;
-    let same = page(
-        "line.text === text",
-        r#".filter(line=>line.text === "own")"#,
-    );
-    let lock = pattern(&mut owner, target, &same, 30).await;
-    let app = instance(&mut owner, target, &lock, 41, &[]).await;
-    let before = ids(&super::rows(&mut owner, target, 9, None).await);
-    invoke_unit(&mut owner, app, "keep", 60).await;
-    let after = ids(&super::rows(&mut owner, target, 9, None).await);
-    let mut made = after.into_iter().filter(|id| !before.contains(id));
-    let card = (target.0, made.next().unwrap());
-    assert_eq!(made.next(), None);
-
-    let (saved, _) = save_message(
-        &mut owner,
-        SourceMessage::SavePattern {
-            request_id: 5,
-            space: target.0.to_vec(),
-            expected_plan_hash: None,
-            lock_mode: LockMode::Update,
-            bundle: SourceBundle {
-                entry: "main.tsx".into(),
-                modules: [("main.tsx".into(), page(lookup, filter))].into(),
-                lock: Some(lock.to_json().unwrap().into_bytes()),
-            },
-        },
-        options(31, Condition::ExpectedRevision(1)),
-    )
-    .await;
-    let SaveResult::Accepted { lock, .. } = saved else {
-        panic!("{saved:?}")
-    };
-    let lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
-    let view = |name: &str| lock.views.active[&format!("entry#Card.{name}")];
-    let text = |value: &str| Value::text(&value.into());
+    let mut older = Older::new(&page(SAME.0, SAME.1)).await;
+    older.save(page(lookup, filter)).await;
     for (nonce, notes) in [
         (70, &["first note"][..]),
         (80, &["first note", "second note"]),
     ] {
-        let mut card_shows = async |name: &str, value: &str| {
-            let rows = super::rows(&mut owner, card, view(name), None).await;
-            assert!(
-                contains_value(&rows, text(value)),
-                "no {value:?} in {}",
-                String::from_utf8_lossy(&rows)
-            );
-        };
         for note in notes {
-            card_shows("notes", note).await;
+            older.shows("notes", text(note)).await;
         }
-        invoke_unit(&mut owner, card, "own", nonce).await;
-        let hit = super::rows(&mut owner, card, view("hit"), None).await;
-        assert_value(&hit, text("own found"));
+        older.call("own", nonce).await;
+        older.shows("hit", text("own found")).await;
         // The card has this text in another field.
-        invoke_unit(&mut owner, card, "first", nonce + 1).await;
-        let hit = super::rows(&mut owner, card, view("hit"), None).await;
-        assert_value(&hit, text("first missing"));
+        older.call("first", nonce + 1).await;
+        older.shows("hit", text("first missing")).await;
         if nonce == 70 {
-            invoke_unit(&mut owner, card, "add", nonce + 2).await;
-            server.stop().await;
-            server = Server::start(dir.path(), 99).await;
-            owner = server.connect(1).await;
+            older.call("add", nonce + 2).await;
+            older = older.restart().await;
         }
     }
-    server.stop().await;
+    let stopped = older.stop().await;
 
     // Each index of the table leads to both lines of the card.
-    let relation = lock.relations.active["entry#Page.lines"];
-    let note = lock.fields[&relation].active["note"];
-    let file = sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite");
-    let store = Store::open(&file).unwrap();
+    let relation = stopped.lock.relations.active["entry#Page.lines"];
+    let note = stopped.lock.fields[&relation].active["note"];
+    let store = Store::open(stopped.space.join("space.sqlite")).unwrap();
     let head = store
-        .read(|s| s.instance(Id::from_bytes(card.1)))
+        .read(|s| s.instance(Id::from_bytes(stopped.card)))
         .unwrap()
         .unwrap();
     let key = RelationKey {
@@ -198,4 +160,292 @@ async fn an_older_instance_does_not_read_the_index_of_another_field() {
         r#".filter(line=>line.note === "own")"#,
     )
     .await;
+}
+
+/// A card whose views and verbs use the index of its list in several ways.
+const LISTED: &str = r#"
+import {handler,pattern,type Default,type InstanceRef,type JSX,type PatternState,type Verb,UI} from "@commonfabric/pattern-language";
+interface Bare {}
+interface Line {text:string; group:string; rank:number}
+interface Shown {
+    fill:Verb<void>; add:Verb<void>; raise:Verb<void>; drop:Verb<void>; ensure:Verb<void>;
+    top:{text:string}[]; all:{text:string}[]; best:string; count:number; none:number; [UI]:JSX.Element;
+}
+type CardInput = {lines:Line[]};
+const fill = handler<void,CardInput>((_,s)=>{
+    for (const text of ["one","two","three","four","five","other"]) {
+        s.lines.push({text, group:text === "other" ? "b" : "a", rank:text === "five" ? 1 : 2});
+    }
+});
+const add = handler<void,CardInput>((_,s)=>{ s.lines.push({text:"added", group:"a", rank:3}); });
+const raise = handler<void,CardInput>((_,s)=>{
+    const text = "five";
+    for (const line of s.lines.filter(line=>LOOKUP)) line.rank = 7;
+});
+const drop = handler<void,CardInput>((_,s)=>{
+    const text = "five";
+    for (const line of s.lines.filter(line=>LOOKUP)) s.lines.remove(line);
+});
+const ensure = handler<void,CardInput>((_,s)=>{
+    const text = "single";
+    if (!s.lines.some(line=>LOOKUP)) s.lines.push({text, group:"a", rank:0});
+});
+export const Card = pattern<CardInput,Shown>((s:PatternState<CardInput>)=>({
+    fill:fill(s), add:add(s), raise:raise(s), drop:drop(s), ensure:ensure(s),
+    top:s.linesSELECT.slice(0,2).map(line=>({text:line.text})),
+    all:s.linesSELECT.map(line=>({text:line.text})),
+    best:s.linesSELECT.at(0)?.text ?? "nothing",
+    count:s.lines.filter(line=>line.group === "a").length,
+    none:s.lines.filter(line=>line.group === "z").length,
+    [UI]: <div>{s.linesSELECT.slice(0,2).map(line=><p>{line.text}</p>)}</div>
+}));
+type State = {lines:Line[]; found:Default<string,"-">; cards:Default<{piece:InstanceRef<Bare>}[],[]>};
+const check = handler<void,State>((_,s)=>{
+    const text = "five";
+    if (s.lines.some(line=>LOOKUP)) s.found = text;
+});
+const keep = handler<void,State>((_,s)=>{
+    const piece:InstanceRef<Bare> = Card({lines:[]});
+    s.cards.push({piece});
+});
+const lend = handler<void,State>((_,s)=>{
+    const piece:InstanceRef<Bare> = Card({lines:s.lines});
+    s.cards.push({piece});
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    check:check(s), keep:keep(s), lend:lend(s),
+    top:s.linesSELECT.slice(0,2).map(line=>({text:line.text})),
+    [UI]: <main>page</main>
+}));
+"#;
+
+/// The first form is the one that a card is made with. The others give the
+/// list no index, or one for other fields.
+const FORMS: [(&str, &str); 3] = [
+    (
+        r#".filter(line=>line.group === "a").toSorted((a,b)=>b.rank-a.rank)"#,
+        "line.text === text",
+    ),
+    ("", "line.text >= text && line.text <= text"),
+    (
+        r#".filter(line=>line.text === "a").toSorted((a,b)=>a.rank-b.rank)"#,
+        "line.group === text",
+    ),
+];
+
+fn listed((select, lookup): (&str, &str)) -> String {
+    LISTED.replace("SELECT", select).replace("LOOKUP", lookup)
+}
+
+/// What a tab shows of the lists of a view.
+#[derive(Default)]
+struct Lists(BTreeMap<(ViewId, u32), (Vec<Id>, BTreeMap<Id, String>)>);
+
+impl Lists {
+    fn apply(&mut self, bytes: &[u8], delta: bool) {
+        for (&list, edits) in decode_projection(bytes, delta).unwrap().iter() {
+            let (order, texts) = self.0.entry(list).or_default();
+            for edit in edits {
+                match edit {
+                    Edit::Remove(id) => order.retain(|shown| shown != id),
+                    Edit::Place { id, at } => {
+                        order.retain(|shown| shown != id);
+                        order.insert(*at as usize, *id);
+                    }
+                    Edit::Update {
+                        support: None,
+                        id,
+                        fields,
+                        ..
+                    } => {
+                        let mut values = fields.values().flatten();
+                        if let Some(Value::Text(text)) = values.find_map(|f| f.value.as_ref()) {
+                            texts.insert(*id, String::from_utf8(text.to_vec()).unwrap());
+                        }
+                    }
+                    Edit::Update { .. } | Edit::Existence(_) => {}
+                }
+            }
+        }
+    }
+
+    fn texts(&self) -> Vec<&str> {
+        let lists = self.0.values();
+        lists
+            .flat_map(|(order, texts)| order.iter().filter_map(|id| texts.get(id)))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// The last row, from which a tab asks for the next ones.
+    fn last(&self) -> Vec<u8> {
+        let (order, _) = self.0.values().next().unwrap();
+        order.last().unwrap().as_bytes().to_vec()
+    }
+}
+
+/// A tab that has a view of a card open.
+struct Tab {
+    socket: Socket,
+    lists: Lists,
+}
+
+impl Tab {
+    async fn open(older: &Older, view: &str) -> Self {
+        let url = format!("ws://{}/ws", older.server.addr);
+        let mut socket = socket::authenticate_url(url, 1).await;
+        let view = older.lock.views.active[&format!("entry#Card.{view}")];
+        let request = subscription(older.card.0, older.card.1, view);
+        let ServerMessage::First(first) = open_view(&mut socket, request).await else {
+            panic!("The view is refused")
+        };
+        let mut lists = Lists::default();
+        lists.apply(&first.rows, false);
+        Self { socket, lists }
+    }
+
+    /// Follows the view until it shows these texts.
+    async fn until(&mut self, texts: &[&str]) {
+        while self.lists.texts() != texts {
+            let bytes = receive(&mut self.socket).await;
+            let (frame, ended) = FrameMessage::decode_batch(&bytes).unwrap();
+            assert!(ended.is_empty(), "{:?}", self.lists.texts());
+            for delta in &frame.deltas {
+                self.lists.apply(&delta.delta, true);
+            }
+        }
+    }
+}
+
+/// Two rows of a view of the card, after the one that `cursor` names.
+async fn window(older: &Older, view: &str, cursor: Vec<u8>) -> FirstMessage {
+    let mut tab = older.server.connect(1).await;
+    let view = older.lock.views.active[&format!("entry#Card.{view}")];
+    let request = subscription(older.card.0, older.card.1, view);
+    let ClientMessage::Subscribe(mut request) = ClientMessage::decode(&request).unwrap() else {
+        unreachable!()
+    };
+    request.window = ViewWindow { cursor, count: 2 };
+    let request = ClientMessage::Subscribe(request).encode().unwrap();
+    match open_view(&mut tab, request).await {
+        ServerMessage::First(first) => first,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Rows with equal keys keep their order, and a tab goes on from the row where
+/// it was before the save.
+#[tokio::test]
+async fn an_older_instance_reads_the_same_windows_after_its_index_is_gone() {
+    for form in &FORMS[1..] {
+        let mut older = Older::new(&listed(FORMS[0])).await;
+        older.call("fill", 70).await;
+        let mut before: Vec<FirstMessage> = vec![];
+        for step in 0..3 {
+            let mut cursor = vec![];
+            for (n, texts) in [&["one", "two"][..], &["three", "four"], &["five"]]
+                .into_iter()
+                .enumerate()
+            {
+                let first = window(&older, "all", cursor).await;
+                let mut lists = Lists::default();
+                lists.apply(&first.rows, false);
+                assert_eq!(lists.texts(), texts);
+                cursor = lists.last();
+                match before.get(n) {
+                    Some(old) => {
+                        assert_eq!(first.rows, old.rows);
+                        assert_eq!(first.dictionaries, old.dictionaries);
+                    }
+                    None => before.push(first),
+                }
+            }
+            for (view, value) in [
+                ("best", text("one")),
+                ("count", Value::number(5.0)),
+                ("none", Value::number(0.0)),
+            ] {
+                older.shows(view, value).await;
+            }
+            match step {
+                0 => older.save(listed(*form)).await,
+                1 => older = older.restart().await,
+                _ => {}
+            }
+        }
+        older.server.stop().await;
+    }
+}
+
+/// A tab that was open during the save gets each later change, and so does one
+/// that is opened after it.
+#[tokio::test]
+async fn an_open_view_of_an_older_instance_follows_its_list() {
+    for form in &FORMS[1..] {
+        let mut older = Older::new(&listed(FORMS[0])).await;
+        older.call("fill", 70).await;
+        let mut tabs = vec![];
+        for (view, shown) in [("top", 2), ("[UI]", 2), ("all", 6)] {
+            tabs.push((shown, Tab::open(&older, view).await));
+        }
+        older.save(listed(*form)).await;
+        for (view, shown) in [("top", 2), ("[UI]", 2), ("all", 6)] {
+            tabs.push((shown, Tab::open(&older, view).await));
+        }
+        for (nonce, verb, texts) in [
+            (
+                71,
+                "add",
+                &["added", "one", "two", "three", "four", "five"][..],
+            ),
+            (
+                72,
+                "raise",
+                &["five", "added", "one", "two", "three", "four"],
+            ),
+            (73, "drop", &["added", "one", "two", "three", "four"]),
+        ] {
+            older.call(verb, nonce).await;
+            for (shown, tab) in &mut tabs {
+                tab.until(&texts[..texts.len().min(*shown)]).await;
+            }
+        }
+        older.server.stop().await;
+    }
+}
+
+/// The page writes a list that a card shows with its earlier plan.
+#[tokio::test]
+async fn an_open_view_follows_the_list_that_its_page_shares() {
+    let mut older = Older::made_by("lend", &page(SAME.0, SAME.1)).await;
+    let mut tab = Tab::open(&older, "notes").await;
+    older
+        .save(page(
+            "line.note === text",
+            r#".filter(line=>line.note === "own")"#,
+        ))
+        .await;
+    invoke_unit(&mut older.owner, older.page, "put", 70).await;
+    tab.until(&["put"]).await;
+    invoke_unit(&mut older.owner, older.page, "put", 71).await;
+    tab.until(&["put", "put"]).await;
+    older.server.stop().await;
+}
+
+/// Each call adds the line only if it finds none.
+#[tokio::test]
+async fn an_older_instance_finds_a_line_that_another_call_adds() {
+    let mut older = Older::new(&listed(FORMS[0])).await;
+    older.save(listed(FORMS[1])).await;
+    let mut calls = vec![];
+    for nonce in 100..108 {
+        let mut tab = older.server.connect(1).await;
+        let event = unit_event(&mut tab, older.card, "ensure", nonce).await;
+        calls.push(async move { invoke(&mut tab, event).await });
+    }
+    for frame in futures_util::future::join_all(calls).await {
+        assert_eq!(result(&frame), &Value::Unit);
+    }
+    let (rows, _) = older.stop().await.stored("entry#Page.lines");
+    assert_eq!(rows.len(), 1);
 }
