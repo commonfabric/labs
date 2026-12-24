@@ -44,6 +44,7 @@ export function showUnconfirmed(
 /** Shows text that was not saved, whatever the page shows behind it. */
 export function showUnsaved(notice: HTMLElement) {
   const dialog = document.createElement("dialog");
+  dialog.dataset.unsaved = "";
   const done = document.createElement("button");
   done.textContent = "Close";
   done.onclick = () => dialog.close();
@@ -53,6 +54,9 @@ export function showUnsaved(notice: HTMLElement) {
   document.documentElement.append(dialog);
   dialog.showModal();
 }
+
+/** Whether a dialog of `showUnsaved` is open. */
+export const unsavedShown = () => !!document.querySelector("[data-unsaved]");
 
 /** Shell services constructed only for ordinary, authenticated navigation. */
 export interface Runtime {

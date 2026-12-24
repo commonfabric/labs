@@ -373,6 +373,8 @@ describe("CollaborativeEditor", { ignore: unitOnly }, () => {
           document.createElement("div"),
           f.host,
         );
+        const settled: boolean[] = [];
+        f.host.settled = (saved) => settled.push(saved);
         later.finish(typed, address, () => f.released++);
         // The person has lost the right to edit the text in between.
         later.settle({
@@ -381,9 +383,9 @@ describe("CollaborativeEditor", { ignore: unitOnly }, () => {
           reason: { class: "policy" },
           generation: 0n,
         });
-        return [f.notices, f.released];
+        return [f.notices, f.released, settled[0]];
       }, address);
-      expect(result).toEqual([["This text was not saved: and"], 1]);
+      expect(result).toEqual([["This text was not saved: and"], 1, false]);
     }));
 
   it("stops waiting when an input method inserts nothing", () =>

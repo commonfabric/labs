@@ -1217,7 +1217,7 @@ export class RowClientHost {
         return relayed && message.action !== "leave" || this.#send(message);
       },
       submit: (edit, id) => this.#submitEdit(edit, bound, id),
-      settled: () => this.#textSettled(bound),
+      settled: (saved) => this.#textSettled(bound, saved),
       unsaved: (notice) => this.#options.onUnsavedText?.(notice),
     };
     const bound: BoundEditor = {
@@ -1280,28 +1280,38 @@ export class RowClientHost {
   /**
    * Leaves typed text to a later page of the tab. It then has one sender: not
    * this host any more, and not the journal, whose events name editors of this
-   * page.
+   * page. Reports a text that the tab has no room for.
    */
   #handOverTexts(): void {
     for (const bound of this.#editors) {
-      const kept = this.#keep(bound);
+      if (!this.#keep(bound)) {
+        bound.editor.close("unavailable");
+        this.#retireEditor(bound);
+        continue;
+      }
       const id = bound.editor.unsaved()?.sent?.id;
-      if (!kept || !id) continue;
+      if (!id) continue;
       this.#pending.drop(id);
       this.#options.dropEvent?.(id);
     }
   }
 
-  /** Runs when the server has confirmed everything typed into an editor. */
-  #textSettled(bound: BoundEditor): void {
+  /**
+   * Runs when nothing typed into an editor waits any more: the server has
+   * confirmed it, or without `saved` the editor has reported it.
+   */
+  #textSettled(bound: BoundEditor, saved: boolean): void {
     // A closing host drops its editors. What it has kept has to stay.
     if (this.#closing) return;
     if (bound.kept) this.#options.unsavedTexts?.keep(bound.key);
     bound.kept = false;
-    if (this.#textSaved && !this.#textWaits()) {
-      this.#textSaved.resolve();
-      this.#textSaved = undefined;
-    }
+    // What the person types next belongs to the history that is shown now.
+    const sub = bound.place && this.#subscriptions.get(bound.place.subId);
+    bound.generation = sub?.positions?.generation ?? bound.generation;
+    if (saved && this.#textWaits()) return;
+    if (saved) this.#textSaved?.resolve();
+    else this.#textSaved?.reject(new Error("Typed text was not saved"));
+    this.#textSaved = undefined;
   }
 
   #textWaits(): boolean {
@@ -1311,7 +1321,8 @@ export class RowClientHost {
 
   /**
    * Resolves once the server has confirmed what a person typed into editors.
-   * Returns nothing when it has already.
+   * Rejects as soon as an editor reports text that was not saved. Returns
+   * nothing when no text waits.
    */
   textSaved(): Promise<void> | undefined {
     if (this.#closing || !this.#textWaits()) return;
@@ -1320,13 +1331,18 @@ export class RowClientHost {
   }
 
   /**
-   * Ends the editors of a page that nobody sees any more, and returns as
-   * `textSaved` does. The host stays open for what was typed until `close`.
+   * Ends the editors of a page that nobody sees any more. Resolves once each
+   * text is confirmed or reported, and returns nothing when no text waits. The
+   * host stays open for what was typed until `close`.
    */
   leave(): Promise<void> | undefined {
     this.keepTexts();
     for (const bound of this.#editors) this.#retireEditor(bound);
-    return this.textSaved();
+    return this.#textWaits() ? this.#textEnds() : undefined;
+  }
+
+  async #textEnds(): Promise<void> {
+    for (let saved; (saved = this.textSaved());) await saved.catch(() => {});
   }
 
   /**

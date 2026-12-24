@@ -2,7 +2,7 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { notices } from "../src/row/notices.ts";
+import { addReport, notices, showReportsOf } from "../src/row/notices.ts";
 
 /** An element with the few operations that the notices use. */
 class TestElement {
@@ -78,5 +78,26 @@ describe("notices", () => {
     shown.refused("Enter a title.");
     shown.close();
     expect(page.texts).toEqual([]);
+  });
+});
+
+describe("addReport", () => {
+  it("shows a report only while its person was the last to mount a view", () => {
+    const page = new TestElement();
+    const body = page as unknown as HTMLElement;
+    const lose = (text: string, owner: string) => {
+      const report = new TestElement();
+      report.textContent = text;
+      addReport(report as unknown as HTMLElement, owner, body);
+    };
+    showReportsOf("avery", body);
+    lose("Milk", "avery");
+    expect(page.texts).toEqual(["Milk"]);
+    showReportsOf("robin", body);
+    // The answer for this text came after the other person had mounted a view.
+    lose("Eggs", "avery");
+    expect(page.texts).toEqual([]);
+    showReportsOf("avery", body);
+    expect(page.texts).toEqual(["Milk", "Eggs"]);
   });
 });

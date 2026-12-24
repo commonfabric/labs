@@ -9,8 +9,9 @@ const noticeMs = 300;
 /** The typed text of all views on a page. */
 export interface TypedText {
   /**
-   * Resolves once the server has the text. Returns nothing when it has it
-   * already, and while there is no connection to wait for.
+   * Resolves once the server has the text, and rejects when the page shows
+   * text that was not saved. Returns nothing when no text waits, and while
+   * there is no connection to wait for.
    */
   saved(): Promise<void> | undefined;
 
@@ -20,11 +21,14 @@ export interface TypedText {
    */
   keep(): boolean;
 
-  /** Whether the tab still has text that an earlier page kept. */
+  /** Whether a text would be lost or forgotten if the tab closed now. */
   unsent(): boolean;
 
   /** Tells the person that the page waits, until the returned call. */
   waiting(): () => void;
+
+  /** Tells the person why the page did not go. */
+  stays(): void;
 }
 
 /** The parts of a page that a navigation needs. */
@@ -36,7 +40,8 @@ type Page = Pick<typeof globalThis, "location" | "addEventListener"> & {
 /**
  * Holds a navigation to another page while `text` is not saved. After five
  * seconds, or when the person asks for a page again, it goes on, and the tab
- * keeps the text. Returns a function that stops this.
+ * keeps the text. It ends when a text was not saved, because only this page
+ * shows it. Returns a function that stops this.
  */
 export function holdNavigation(text: TypedText, page: Page = globalThis) {
   const { location, navigation } = page;
@@ -61,7 +66,8 @@ export function holdNavigation(text: TypedText, page: Page = globalThis) {
       return;
     }
     event.preventDefault();
-    const { signal } = held = new AbortController();
+    const hold = held = new AbortController();
+    const { signal } = hold;
     let done: (() => void) | undefined;
     const go = () => {
       if (signal.aborted) return;
@@ -78,7 +84,12 @@ export function holdNavigation(text: TypedText, page: Page = globalThis) {
       timers.forEach(clearTimeout);
       done?.();
     });
-    wait.then(go);
+    wait.then(go, () => {
+      if (signal.aborted) return;
+      hold.abort();
+      held = undefined;
+      text.stays();
+    });
   }
 
   /**

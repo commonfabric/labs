@@ -24,6 +24,9 @@ class FakePage extends EventTarget {
   /** Whether the tab has text of an earlier page. */
   unsent = false;
   notices = 0;
+
+  /** How often the page said that it stays, because a text was not saved. */
+  stays = 0;
   readonly location = {
     origin,
     assign: (url: string) => this.go(url),
@@ -39,6 +42,7 @@ class FakePage extends EventTarget {
         this.notices++;
         return () => this.notices--;
       },
+      stays: () => this.stays++,
     },
     this as unknown as typeof globalThis,
   );
@@ -105,6 +109,21 @@ describe("holdNavigation", () => {
     await time.tickAsync(10_000);
     expect(page.left).toEqual(left);
     expect(page.notices).toBe(0);
+    page.stop();
+  });
+
+  it("stays when a text was not saved, until the person asks again", async () => {
+    using time = new FakeTime();
+    const page = new FakePage();
+    page.go(origin + "/members");
+    await time.tickAsync(1_000);
+    page.saved.reject(new Error("Not saved"));
+    await time.tickAsync(10_000);
+    expect(page.left).toEqual([]);
+    expect([page.notices, page.stays]).toEqual([0, 1]);
+    page.waits = false;
+    page.go(origin + "/members");
+    expect(page.left).toEqual([{ url: origin + "/members", asked: false }]);
     page.stop();
   });
 

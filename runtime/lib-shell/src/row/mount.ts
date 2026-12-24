@@ -47,7 +47,7 @@ import {
 } from "./connection.ts";
 import type { DeviceIdentity } from "./device-identity.ts";
 import { untilSaved } from "./leaving.ts";
-import { notices } from "./notices.ts";
+import { addReport, notices, showReportsOf } from "./notices.ts";
 import {
   type Deployment,
   type Recovered,
@@ -64,9 +64,6 @@ export type {
   PersonResult,
   PersonState,
 } from "../../../client/src/bindings/people.ts";
-
-/** The reports of unsaved text at the end of the page, by person. */
-const reports = new Map<HTMLElement, string>();
 
 /** Only public handler text carries displayable detail. */
 export function refusalMessage(reason: Reason): string {
@@ -103,7 +100,8 @@ type MountCallbacks =
     /**
      * Shows text that was not saved after its view had left the page. It
      * belongs to the person who used the view, so show it to nobody else. By
-     * default it is at the end of the page until another person mounts a view.
+     * default it is at the end of the page while that person is the last who
+     * mounted a view.
      */
     onUnsavedText?: (notice: HTMLElement) => void;
   };
@@ -178,11 +176,7 @@ export async function mountPattern(
   // A view that was left is off the page, and still sends what was typed.
   let left = false;
   let closed = false;
-  for (const [report, principal] of reports) {
-    if (principal === device.principal) continue;
-    report.remove();
-    reports.delete(report);
-  }
+  showReportsOf(device.principal);
   const startWorker = () =>
     openWorkerCore(
       new URL(assets.wasm, location.origin),
@@ -369,8 +363,7 @@ export async function mountPattern(
         if (!left) return shown.unsaved(notice);
         const { onUnsavedText } = callbacks;
         if (onUnsavedText) return onUnsavedText(notice);
-        document.body.append(notice);
-        reports.set(notice, device.principal);
+        addReport(notice, device.principal);
       },
       onError: report,
       onRenderIssues: (issues) =>
@@ -403,8 +396,9 @@ export async function mountPattern(
       setTheme,
       whenSettled: () => left ? Promise.resolve() : drawing.whenSettled(),
       /**
-       * Resolves once the server has what a person typed. Returns nothing when
-       * it has already, and while the session sends nothing.
+       * Resolves once the server has what a person typed. Rejects when the
+       * view shows text that was not saved. Returns nothing when no text waits,
+       * and while the session sends nothing.
        */
       textSaved: () =>
         closed || session.paused ||
@@ -422,8 +416,9 @@ export async function mountPattern(
        */
       leave() {
         if (!departure) {
-          const saved = drawing.leave();
+          // A report on the page moves to the place for views that were left.
           left = true;
+          const saved = drawing.leave();
           shown.close();
           provider.remove();
           departure = saved ? untilSaved(saved) : Promise.resolve();
@@ -432,9 +427,11 @@ export async function mountPattern(
       },
       close() {
         if (ending) return ending;
-        left = closed = true;
-        // The host gives its waiting events to the journal first.
+        left = true;
+        // The host reports text that the tab has no room for, and gives its
+        // waiting events to the journal.
         ending = drawing.close();
+        closed = true;
         view.close();
         session.releaseBaseline(sub.space, sub.subId);
         session.releaseRecovered(forwardRecovered);
@@ -645,15 +642,18 @@ export async function mountAddress(
     return active?.close().catch(report);
   }
 
-  // The page of the host can go without closing the mount.
+  // The page of the host can go without closing the mount, and a hidden page
+  // can go without another event.
   const keepTexts = () => void pattern?.keepTexts();
   globalThis.addEventListener("pagehide", keepTexts);
+  document.addEventListener("visibilitychange", keepTexts);
 
   function finish(end: MountEnd) {
     if (done) return;
     if (closing) end = { kind: "closed" };
     done = true;
     globalThis.removeEventListener("pagehide", keepTexts);
+    document.removeEventListener("visibilitychange", keepTexts);
     stopRenewals();
     session.close();
     const released = release();

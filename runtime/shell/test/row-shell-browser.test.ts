@@ -8,8 +8,13 @@ import { dirname, join } from "@std/path";
 import { didFromDigest } from "@commonfabric/lib-shell/row";
 
 import {
+  type Bytes,
+  decodeClientMessage,
   decodeServerMessage,
+  decodeTextEdit,
+  encodeMessage,
   FrameReader,
+  textHandler,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -263,6 +268,19 @@ async function exerciseInstance(
   );
 }
 
+/** Returns the edit of a shared text in a message of the page, if it has one. */
+function editIn(bytes: Bytes) {
+  let message: ReturnType<typeof decodeClientMessage>;
+  try {
+    message = decodeClientMessage(bytes);
+  } catch {
+    // The messages of the session itself have another format.
+    return;
+  }
+  if (message.kind !== "event" || message.handler !== textHandler) return;
+  return decodeTextEdit(message.arguments);
+}
+
 describe("directory instances", { ignore: unavailable }, () => {
   for (const standalone of [true, false]) {
     const location = standalone
@@ -484,8 +502,54 @@ describe("directory instances", { ignore: unavailable }, () => {
         await page.getByRole("link", { name: "Members" }).click();
         await page.waitForURL((url) => url.href !== address);
         expect(asked).toEqual([]);
+        // The page waited for the server, and left nothing for the next one.
+        expect(
+          await page.evaluate(() => sessionStorage.getItem("cf.row.unsaved.1")),
+        ).toBe(null);
         await page.goto(address);
         await saved(page);
+      }, true);
+    });
+
+    it("stays on the page when a text was not saved, and shows it", async () => {
+      await exerciseInstance(note, async (page) => {
+        await open(page).waitFor();
+        const asked = questions(page);
+        let refuse: (() => void) | undefined;
+        await page.routeWebSocket(/\/ws$/, (socket) => {
+          const server = socket.connectToServer();
+          socket.onMessage((message) => {
+            const edit = typeof message !== "string" &&
+              editIn(new Uint8Array(message));
+            if (!edit) return server.send(message);
+            // The edit gets lost, and then the person may not see the text.
+            const { subId, view, hole, at } = edit;
+            refuse = () =>
+              socket.send(Buffer.from(encodeMessage({
+                kind: "editorClosed",
+                seq: 1n,
+                subId,
+                view,
+                hole,
+                at,
+                reason: "withheld",
+              })));
+          });
+        });
+        await page.reload();
+        await open(page).pressSequentially(text);
+        const address = page.url();
+        const members = page.getByRole("link", { name: "Members" });
+        await members.click();
+        await page.getByText("Saving what you typed").waitFor();
+        refuse!();
+        await page.getByText("Some of what you typed was not saved.").waitFor();
+        expect(page.url()).toBe(address);
+        const report = page.locator("cf-code-editor").getByText(text);
+        expect(await report.count()).toBe(1);
+        await members.click();
+        await page.waitForURL((url) => url.href !== address);
+        expect(asked).toEqual([]);
       }, true);
     });
 
@@ -500,6 +564,13 @@ describe("directory instances", { ignore: unavailable }, () => {
           server.onMessage((message) => {
             if (sockets.has(socket)) socket.send(message);
           });
+        });
+        // Without this timer, only the second press ends the wait.
+        await page.addInitScript(() => {
+          const { setTimeout } = globalThis;
+          const timer = (run: () => void, ms?: number, ...rest: []) =>
+            ms === 5_000 ? 0 : setTimeout(run, ms, ...rest);
+          Object.assign(globalThis, { setTimeout: timer });
         });
         await page.reload();
         await open(page).waitFor();

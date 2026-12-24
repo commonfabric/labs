@@ -643,6 +643,15 @@ describe("row-host-browser", () => {
           async (deployment) => {
             const { url, identity } = deployment;
             const { space } = await createSpace(url, identity, owner);
+            // A server admits a device only when it hosts the person's home.
+            await createSpace(
+              url,
+              identity,
+              owner,
+              undefined,
+              undefined,
+              owner,
+            );
             const driver = await RowDriver.connectDirectory(
               url,
               owner,
@@ -663,10 +672,11 @@ describe("row-host-browser", () => {
             const address = `cf://${new URL(url).host}/${did}/cfrow1:${note}`;
             await chrome(async (page) => {
               // A second letter waits this long for the answer to the first.
+              let answers = true;
               await page.routeWebSocket(/\/ws$/, (socket) => {
                 const server = socket.connectToServer();
                 server.onMessage((message) => {
-                  setTimeout(() => socket.send(message), 300);
+                  if (answers) setTimeout(() => socket.send(message), 300);
                 });
               });
               await page.goto(listed.origin + "/");
@@ -704,11 +714,22 @@ describe("row-host-browser", () => {
               expect(await page.evaluate(() => host.errors)).toEqual([]);
 
               // The host's own page can go without closing the mount.
-              page.on("dialog", (dialog) => dialog.accept());
+              const asked: string[] = [];
+              page.on("dialog", async (dialog) => {
+                asked.push(dialog.type());
+                await dialog.accept();
+              });
               const more = " for tea";
               await saved.press("End");
               await saved.pressSequentially(more);
+              // A browser can end a hidden page without another event.
+              const kept = await page.evaluate(() => {
+                document.dispatchEvent(new Event("visibilitychange"));
+                return sessionStorage.getItem("cf.row.unsaved.1");
+              });
+              expect(kept).not.toBe(null);
               await page.reload();
+              expect(asked).toEqual(["beforeunload"]);
               await page.locator("body[data-ready=true]").waitFor({
                 state: "attached",
               });
@@ -724,6 +745,24 @@ describe("row-host-browser", () => {
                 },
                 text + more,
               );
+
+              // Nothing else has a text that the tab cannot keep.
+              await page.evaluate(() => {
+                const { setItem } = Storage.prototype;
+                Storage.prototype.setItem = function (key, value) {
+                  if (this === sessionStorage) throw new Error("No room");
+                  setItem.call(this, key, value);
+                };
+              });
+              answers = false;
+              const lost = " and coffee";
+              await saved.press("End");
+              await saved.pressSequentially(lost);
+              await page.evaluate(() => host.close("second"));
+              const report = page.locator("body > div").filter({
+                hasText: "This text may not have been saved:",
+              });
+              expect(await report.locator("p").textContent()).toBe(lost);
             });
           },
           install,

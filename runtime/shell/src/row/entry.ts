@@ -66,6 +66,7 @@ import {
   type Runtime,
   showUnsaved,
   startSession,
+  unsavedShown,
 } from "./update-controller.ts";
 
 // Embedding applications can serve the same verified inventory independently.
@@ -631,6 +632,15 @@ async function browserRuntime(
     listen(active) {
       session = active;
       const views = () => [pattern, ...inlinePatterns];
+      const status = element("p", "");
+      status.setAttribute("role", "status");
+      const say = (text: string) => {
+        status.textContent = text;
+        (document.querySelector(".row-shell") ?? document.body).append(status);
+      };
+      const keep = () =>
+        !unsavedShown() &&
+        views().map((view) => view?.keepTexts() ?? true).every(Boolean);
       const stopHolding = holdNavigation({
         saved() {
           const waiting = views().flatMap((view) => view?.textSaved() ?? []);
@@ -638,23 +648,26 @@ async function browserRuntime(
             ? Promise.all(waiting).then(() => {})
             : undefined;
         },
-        keep: () => views().every((view) => view?.keepTexts() ?? true),
+        keep,
         unsent: () =>
+          unsavedShown() ||
           !!unsavedTexts(server.identity, device.principal)?.waiting,
         waiting() {
-          const notice = element(
-            "p",
-            "Saving what you typed… Press again to leave now.",
-          );
-          notice.setAttribute("role", "status");
-          (document.querySelector(".row-shell") ?? document.body)
-            .append(notice);
-          return () => notice.remove();
+          say("Saving what you typed… Press again to leave now.");
+          return () => status.remove();
         },
+        stays: () =>
+          say(
+            "Some of what you typed was not saved. This page shows it, so that you can copy it before you leave.",
+          ),
       });
+      // A browser can end a hidden page without another event.
+      const keepNow = () => void keep();
+      document.addEventListener("visibilitychange", keepNow);
       return () => {
         stopped = true;
         stopHolding();
+        document.removeEventListener("visibilitychange", keepNow);
         release();
         server.channels?.close();
       };

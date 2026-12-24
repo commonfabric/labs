@@ -71,8 +71,11 @@ export interface EditorHost {
   /** Queues a durable edit as the event `id`. */
   submit(edit: TextEdit, id: string): void;
 
-  /** Called when nothing that a person typed waits any more. */
-  settled?(): void;
+  /**
+   * Called when nothing that a person typed waits any more. Without `saved`,
+   * the editor has reported text that was not saved.
+   */
+  settled?(saved: boolean): void;
 
   /** Shows a notice of unsaved text after the page has removed its editor. */
   unsaved?(notice: HTMLElement): void;
@@ -545,7 +548,7 @@ export class CollaborativeEditor {
     else this.#surface.alert.replaceChildren(this.#notice = notice);
     this.#sent = undefined;
     this.#waiting = [];
-    this.#guardBuffer();
+    this.#guardBuffer(false);
     this.#surface.input.readOnly = true;
   }
 
@@ -586,12 +589,12 @@ export class CollaborativeEditor {
    * not sent: input after an edit whose answer has not arrived, and that edit
    * too while there is no connection.
    */
-  #guardBuffer() {
+  #guardBuffer(saved = true) {
     const page = this.#element.ownerDocument.defaultView;
     if (this.#waiting.length || this.#sent && this.#offline) {
       page?.addEventListener("beforeunload", this.#warn);
     } else page?.removeEventListener("beforeunload", this.#warn);
-    if (!this.#sent && !this.#waiting.length) this.#host.settled?.();
+    if (!this.#sent && !this.#waiting.length) this.#host.settled?.(saved);
   }
 
   /** Carries the committed edit across both local batches in the core. */
