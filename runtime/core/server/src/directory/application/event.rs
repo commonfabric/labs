@@ -2957,9 +2957,13 @@ impl Execution<'_> {
             };
             let missing = match &value {
                 Ok(value) => matches!(*value.value, Value::Reason(_)),
-                Err(_) => world.withheld.read().is_none(),
+                Err(_) => true,
             };
-            if missing && let Some(refusal) = evaluator.wish_refusal(input) {
+            // A withheld read declines the event below, whatever it held.
+            if missing
+                && world.withheld.read().is_none()
+                && let Some(refusal) = evaluator.wish_refusal(input)
+            {
                 return declined(refusal);
             }
             args.push(value.map_err(|error| self.application.unread(&world, error.into()))?);

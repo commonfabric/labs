@@ -1459,10 +1459,10 @@ impl BrowserBindings {
                 None => evaluator.input(input, dictionary),
             };
             match value {
-                Err(_) if world.withheld.read().is_some() => {
+                Ok(value) if !matches!(*value.value, Value::Reason(_)) => args.push(value),
+                _ if world.withheld.read().is_some() => {
                     return decline(ReasonClass::Unavailable);
                 }
-                Ok(value) if !matches!(*value.value, Value::Reason(_)) => args.push(value),
                 value => match (evaluator.wish_refusal(input), value) {
                     (Some(refusal), _) => return finish(refusal),
                     (None, Ok(value)) => args.push(value),

@@ -73,8 +73,8 @@ impl Sources {
         self.roots.insert(space, Some(root));
     }
 
-    /// The plan and the name of each misfit found since the last call. Each
-    /// pair of plans is compared once, so each misfit is returned once.
+    /// The plan and the name of each misfit found since the last call. Inputs
+    /// that wish for the same name are returned as one.
     pub fn take_misfits(&self) -> Vec<(PlanHash, String)> {
         self.misfits.take()
     }
@@ -158,7 +158,10 @@ impl Evaluator<'_> {
                 let found = resolve(self.plan, def, spec, &provider);
                 if matches!(found, Err(Unavailable::Shape)) {
                     let misfit = (self.plan.hash(), name(spec));
-                    sources.misfits.borrow_mut().push(misfit);
+                    let mut misfits = sources.misfits.borrow_mut();
+                    if !misfits.contains(&misfit) {
+                        misfits.push(misfit);
+                    }
                 }
                 found
             });

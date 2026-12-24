@@ -584,7 +584,7 @@ fn a_refused_wish_fails_a_rule_that_also_reads_an_unmatched_one() {
     }
 }
 
-/// Renders `body` for Bob in a space with each of `roots`. Returns the values
+/// Renders `body` for Bob in a space with one saved row and each of `roots`. Returns the values
 /// that each page shows, or nothing for a page that is refused as a whole.
 #[cfg(not(target_arch = "wasm32"))]
 fn pages(wish: &str, body: &str, roots: &[Option<Arc<Source>>]) -> Vec<Option<Vec<String>>> {
@@ -608,6 +608,20 @@ export const Page = pattern((s: PatternState<State>) => ({{ [UI]: {body} }}));
             data.existence.insert(relation, labels.public());
             for &field in definition.fields.keys() {
                 data.field_labels.insert((relation, field), labels.public());
+            }
+            // The one saved row, which holds the text of the offer.
+            if let [(&field, note)] = definition.fields.iter().collect::<Vec<_>>()[..]
+                && matches!(plan.types[note.ty.ty.0 as usize], TypeDef::String)
+            {
+                let note = Datum::new(Value::Text("Hello".into()), labels.public());
+                let row = RowKey {
+                    relation,
+                    id: commonfabric_core_ir::identity::Id::from_bytes([3; 32]),
+                };
+                let fields = [(field, note)].into();
+                let existence = labels.public();
+                data.row_order.insert(row.clone(), (0, existence.clone()));
+                data.rows.insert(row, Row { existence, fields });
             }
         }
         data.wishes.reset([7; 32]);
@@ -663,11 +677,11 @@ fn an_offer_that_cannot_be_read_leaves_the_rest_of_a_page() {
             &offers()
         ),
         [
-            page(["0", "none"]),
-            page(["0", "none"]),
-            page(["0", "Error"]),
-            page(["0", "Error"]),
-            page(["0", "Hello"]),
+            page(["1", "none"]),
+            page(["1", "none"]),
+            page(["1", "Error"]),
+            page(["1", "Error"]),
+            page(["1", "Hello"]),
         ]
     );
     let body = "<main><i>{s.saved.length}</i><b>{s.offer}</b></main>";
@@ -680,11 +694,24 @@ fn an_offer_that_cannot_be_read_leaves_the_rest_of_a_page() {
         [
             None,
             None,
-            page(["0", "Error"]),
-            page(["0", "Error"]),
-            page(["0", "Hello"]),
+            page(["1", "Error"]),
+            page(["1", "Error"]),
+            page(["1", "Hello"]),
         ]
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_count_of_filtered_rows_without_its_wish_leaves_the_rest_of_a_page() {
+    let body = "<main><i>{s.saved.length}</i><b>{s.saved.filter((row) => row.note === s.offer).length}</b></main>";
+    let shown = pages(
+        r#"offer?: Wish<string, "space", "profile">"#,
+        body,
+        &offers(),
+    );
+    let expected = ["0", "0", "Error", "Error", "1"];
+    assert_eq!(shown, expected.map(|n| Some(vec!["1".into(), n.into()])));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
