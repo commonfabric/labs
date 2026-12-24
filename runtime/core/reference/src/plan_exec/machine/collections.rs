@@ -1,14 +1,88 @@
 //! Typed collection instructions and run-local mutation.
 
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_oplib::{collections::MAX_ELEMENTS, text::relative_index};
+use commonfabric_core_oplib::{
+    collections::{self, Data, MAX_ELEMENTS},
+    profile::BootstrapLibraryOp,
+    text::relative_index,
+    value::ScalarValue,
+};
 
 use super::super::value::{CollectionIndex, LocalCollection, ScalarKey};
 use super::{Datum, Frame, Machine, RunFault, Slot, Step, Value};
-use crate::plan_exec::numeric::{as_number, index, number};
+use crate::plan_exec::{
+    library,
+    numeric::{as_number, index, number},
+};
 use std::rc::Rc;
 
 impl Machine<'_, '_, '_> {
+    /// Runs a library operation that only chooses and orders elements. It gets
+    /// numbers in place of the elements, so that each keeps its own label
+    /// (LABEL-116). `from` is the first argument that holds elements after the
+    /// array itself. A sort reads all elements, so their labels count for the
+    /// order.
+    pub(super) fn choose_elements(
+        &mut self,
+        frame: &Frame<'_>,
+        op: LibraryOpId,
+        from: usize,
+        arguments: &[ValueId],
+    ) -> Step<Option<Slot>> {
+        let sorts = op.0 == BootstrapLibraryOp::ArrayToSorted as u32;
+        let concats = op.0 == BootstrapLibraryOp::ArrayConcat as u32;
+        let mut elements = Vec::new();
+        let mut data = Vec::with_capacity(arguments.len());
+        for (i, &id) in arguments.iter().enumerate() {
+            let shape = self.operands.clone();
+            let value = self.frozen_arg(frame, id)?;
+            let first = elements.len();
+            data.push(match &*value.value {
+                Value::Array(items) if i == 0 || concats => {
+                    self.charge(items.len() as u64)?;
+                    elements.extend_from_slice(items);
+                    if sorts {
+                        self.branch_on()?;
+                        self.inspect(&value, true)?;
+                        library::to_data(&value)?
+                    } else {
+                        let places = first..elements.len();
+                        Data::Array(places.map(|i| Data::number(i as f64)).collect())
+                    }
+                }
+                _ if i == 0 => return Err(RunFault::InvalidValue.into()),
+                _ if i >= from => {
+                    // The label of an element does not say where it goes.
+                    self.operands = shape;
+                    elements.push(value);
+                    Data::number(first as f64)
+                }
+                _ => library::to_data(&value)?,
+            });
+        }
+        self.branch_on()?;
+        let element = |place: &Data| match place {
+            Data::Scalar(ScalarValue::Number(place)) => {
+                elements.get(f64::from_bits(*place) as usize)
+            }
+            _ => None,
+        };
+        match library::choose(op, data, &mut self.fuel)? {
+            collections::UNDEFINED => self.result(Value::Undefined, false).map(Some),
+            Data::Array(places) => {
+                let items = places.iter().map(|place| element(place).cloned());
+                let items = items
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(RunFault::InvalidValue)?;
+                self.result(Value::Array(items), true).map(Some)
+            }
+            place => {
+                let chosen = element(&place).ok_or(RunFault::InvalidValue)?;
+                self.select(chosen)
+            }
+        }
+    }
+
     fn mutate(&mut self, slot: &Slot, value: Value) -> Step<()> {
         let cell = slot.mutable.as_ref().ok_or(RunFault::InvalidValue)?;
         self.allocate_value(&value)?;

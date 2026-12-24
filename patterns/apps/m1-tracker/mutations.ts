@@ -364,7 +364,8 @@ export const publishGitHubSnapshotHandler = handler<
     "githubGeneratedAt" | "githubSource" | "githubSnapshotPrs" | "activity"
   >
 >(({ generatedAt, source, pullRequests }, state, { issuer, time }) => {
-  const nextGeneratedAt = generatedAt.trim() || new Date(time).toISOString();
+  const nextGeneratedAt = generatedAt.trim() ||
+    new Date(time * 1000).toISOString();
   if (isOlderTimestamp(nextGeneratedAt, state.githubGeneratedAt)) {
     return;
   }
@@ -452,7 +453,7 @@ export const publishRunScorecardHandler = handler<
       id: mintId(`run-${track}`, time, random()),
       track,
       runLabel,
-      date: date.trim() || new Date(time).toISOString().slice(0, 10),
+      date: date.trim() || new Date(time * 1000).toISOString().slice(0, 10),
       commit: commit.trim() || "unknown",
       passed,
       failed,

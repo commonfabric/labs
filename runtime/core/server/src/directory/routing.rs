@@ -6380,18 +6380,12 @@ pub(super) mod tests {
             )
             .unwrap();
             (vec![link], None)
-        } else if matches!(case, AuthorityCase::Narrowed) {
-            (
-                vec![],
-                Some(
-                    Scope {
-                        verbs: Covered::Only(vec![]),
-                        ..Scope::ALL
-                    }
-                    .encode()
-                    .unwrap(),
-                ),
-            )
+        } else if let AuthorityCase::Verb(lineage, verb) = case {
+            let scope = Scope {
+                verbs: Covered::Only(vec![(lineage, verb.into())]),
+                ..Scope::ALL
+            };
+            (vec![], Some(scope.encode().unwrap()))
         } else if let AuthorityCase::Within(space) = case {
             let scope = Scope {
                 spaces: Covered::Only(vec![crate::auth::did(&space).parse().unwrap()]),
@@ -14841,6 +14835,102 @@ export const Tasks=pattern((s:PatternState<State>)=>({
         Ok(())
     }
 
+    /// The pattern asks for an agent because of what a session did that has less
+    /// access than its person. The list of verbs applies only to what the session
+    /// calls itself.
+    #[tokio::test]
+    async fn an_agent_starts_after_an_act_of_a_limited_session() -> HostResult<()> {
+        use crate::connectors::{Harness, Registry, SinkBinding};
+        use commonfabric_core_exec::outbox::SinkSpec;
+        use commonfabric_core_ir::plan;
+        use commonfabric_core_kernel::{Atom, IntegrityAtom};
+        use commonfabric_core_store::{
+            labels::{Grant, LabelStore},
+            schema::Value,
+        };
+        let code = r#"
+import {pattern,handler,agent,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+export const Tasks=pattern((s:PatternState<State>)=>({
+ add:add(s),
+ tasks:s.tasks.map(task=>({pending:agent<string>({prompt:task.text}).pending})),
+}));"#;
+        let compiled = compile_rules(code);
+        let plan = plan::decode_executable(&compiled.1.plan_bytes)?;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, person, _output) = connect(&host);
+        let user = Atom::User(crate::auth::did(&person.session.principal.0));
+        let mut registry = Registry::default();
+        registry.register_harness(
+            SinkSpec {
+                sink_id: [7; 32],
+                ceiling: vec![vec![user.clone()]],
+                integrity: vec![IntegrityAtom::PolicyCertified {
+                    policy_id: "harness".into(),
+                    enforcer: None,
+                }],
+                response_confidentiality: vec![],
+                repeatable: false,
+                idempotent: true,
+                max_retries: 0,
+                max_response_bytes: 4096,
+            },
+            Harness::new([6; 32], [[5; 32]].into()),
+            vec![SinkBinding {
+                plan: plan::executable_hash(&plan)?,
+                effect: *plan.effects.keys().next().unwrap(),
+                name: "harness".into(),
+                site: commonfabric_core_ir::identity::SiteId([8; 32]),
+                grant: [9; 32],
+                lifetime: std::time::Duration::from_secs(60),
+                demand_installer: None,
+            }],
+        )?;
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory =
+            super::super::Directory::with_effects(dir.path(), policy, Arc::new(registry))?;
+        let space = RuleSpace::install_compiled(&directory, &person, 3, compiled, |_| {}).await?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        space.edit(shared, &mut turn, |store| {
+            LabelStore::open(store)?.write(store, |tx| {
+                tx.record_grant(Grant {
+                    id: [9; 32],
+                    kind: "send".into(),
+                    resource: [7; 32],
+                    grantee: user,
+                    deadline: None,
+                })
+            })?;
+            Ok(())
+        })?;
+        let markers = space.key(plan.rules.keys().next().unwrap().0);
+        let pending = (
+            Value::Bytes(person.session.principal.0.to_vec()),
+            Value::Record([(1, Value::Bool(true))].into()),
+        );
+        let limits = [
+            AuthorityCase::DelegateWriter,
+            AuthorityCase::Verb(plan.header.lineage.0, "add"),
+        ];
+        for (n, limits) in (1..).zip(limits) {
+            let (_lease, session, _output) = connect_writer(&host, limits);
+            space.submit(shared, &mut turn, n, &session, "add")?;
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let rows = store.read(|s| s.scan_relation(markers))?;
+            let runs = rows.iter().map(|row| (&row.fields[&7], &row.fields[&11]));
+            let runs = Vec::from_iter(runs);
+            assert_eq!(runs, vec![(&pending.0, &pending.1); n.into()]);
+        }
+        Ok(())
+    }
+
     /// A handler refuses because of a field that only the person it runs as may
     /// read. The commit is another member's than the creator's.
     #[tokio::test]
@@ -16600,7 +16690,11 @@ export const Relay=pattern((s:PatternState<State>)=>{
                     lifetime: std::time::Duration::from_secs(60),
                     demand_installer: model.then_some(creator.session.principal),
                 }];
+                let user = commonfabric_core_kernel::Atom::User(crate::auth::did(
+                    &creator.session.principal.0,
+                ));
                 if name == "harness" {
+                    spec.ceiling = vec![vec![user.clone()]];
                     spec.integrity =
                         vec![commonfabric_core_kernel::IntegrityAtom::PolicyCertified {
                             policy_id: name.into(),
@@ -16615,9 +16709,7 @@ export const Relay=pattern((s:PatternState<State>)=>{
                     id: [n; 32],
                     kind: "send".into(),
                     resource: [n; 32],
-                    grantee: commonfabric_core_kernel::Atom::User(crate::auth::did(
-                        &creator.session.principal.0,
-                    )),
+                    grantee: user,
                     deadline: None,
                 });
             }
@@ -17235,8 +17327,7 @@ export const Reader=pattern((s:PatternState<State>)=>{
             (By::Writer(|peer| RuleWriter::ended(person(peer))), 0, 0),
             // The session was still open when it changed the board.
             (By::Writer(limited), 0, 0),
-            // The server refuses each agent's call of a delegate.
-            (By::Session(|_| AuthorityCase::DelegateWriter), 1, 0),
+            (By::Session(|_| AuthorityCase::DelegateWriter), 1, 1),
             (By::Session(|board| AuthorityCase::Within(board.id)), 0, 0),
         ];
         for (n, (by, calls, agents)) in writers.into_iter().enumerate() {
@@ -17324,8 +17415,7 @@ export const Reader=pattern((s:PatternState<State>)=>{
             (Within(here), BeforeAnswer::Nothing, 1, 1),
             (Within(here), BeforeAnswer::Ended, 0, 0),
             (Within(here), BeforeAnswer::Restart, 0, 0),
-            // The server refuses each agent's call of a delegate.
-            (DelegateWriter, BeforeAnswer::Nothing, 1, 0),
+            (DelegateWriter, BeforeAnswer::Nothing, 1, 1),
             (DelegateWriter, BeforeAnswer::Ended, 0, 0),
             (DelegateWriter, BeforeAnswer::TakenBack, 0, 0),
         ] {
@@ -17420,8 +17510,7 @@ export const Tasks=pattern((s:PatternState<State>)=>({
             (Asks::Handler, here, 2, false, 1, 1),
             (Asks::Handler, here, 2, true, 0, 0),
             (Asks::Handler, Device, 2, true, 1, 1),
-            // The server refuses each agent's call of a delegate.
-            (Asks::Handler, DelegateWriter, 2, false, 1, 0),
+            (Asks::Handler, DelegateWriter, 2, false, 1, 1),
             // The merge makes the request, and the session has no part in that.
             (Asks::Branch, DelegateWriter, 2, false, 0, 0),
             (Asks::Branch, Device, 2, false, 1, 1),
@@ -19492,7 +19581,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         ReadsFor(u8, SpaceId),
         Delegate,
         DelegateWriter,
-        Narrowed,
+        /// A session that covers one verb.
+        Verb([u8; 32], &'static str),
         /// A session that covers one space.
         Within(SpaceId),
         Revoked,
@@ -19517,11 +19607,6 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Fail(&'static str),
         /// The space reopens after the failure, without a restart.
         Reopen(&'static str),
-    }
-
-    #[tokio::test]
-    async fn parked_writer_obeys_a_self_narrowed_verb_list() -> HostResult<()> {
-        check_rule_delivery(true, Role::Writer, AuthorityCase::Narrowed).await
     }
 
     #[tokio::test]
@@ -19636,12 +19721,12 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         case: AuthorityCase,
     ) -> HostResult<()> {
         // An agent runs as the person whose commit caused it, and `once` as the
-        // creator of the instance.
+        // creator of the instance. The sink here is not a harness, so the event of
+        // an agent is refused.
         let personal = matches!(
             case,
             AuthorityCase::Agent
                 | AuthorityCase::Delegate
-                | AuthorityCase::Narrowed
                 | AuthorityCase::Revoked
                 | AuthorityCase::Independent
                 | AuthorityCase::Deferred
