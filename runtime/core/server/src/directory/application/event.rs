@@ -4400,10 +4400,13 @@ impl Live {
                     || !matches!(rule.mode, RuleMode::EveryOccurrence)
                     || !matches!(rule.principal, RulePrincipal::InstanceOwner)
                     || !matches!(plan.queries[&rule.query].nodes.as_slice(),[node] if plan.member_scan(&node.operator)==Some(&[]))
-                    || plan.interface.reviewed_writers.contains(&rule.handler)
-                    || plan.interface.trusted_actions.contains_key(&rule.handler)
-                    || !plan.handlers[&rule.handler].effects.effects.is_empty()
                 {
+                    continue;
+                }
+                let handler = &plan.handlers[&rule.handler];
+                let reviewed = settings.requires_review(installed.hash, plan, rule.handler)
+                    || plan.interface.trusted_actions.contains_key(&rule.handler);
+                if !reviewed && !handler.effects.effects.is_empty() {
                     continue;
                 }
                 let target = EventTarget {
@@ -4426,19 +4429,20 @@ impl Live {
                 let mut seed = [0; 32];
                 getrandom::fill(&mut seed)?;
                 let queued = entry.queue(row.plan.0, vec![], None, time, seed);
-                let reviewed = plan.handlers[&rule.handler]
-                    .exported_verb
-                    .is_some_and(|verb| settings.reviews(installed.hash, verb));
                 let prepared = if reviewed {
-                    // Nobody is shown this refusal, so the log has it.
+                    // Nobody is shown this refusal, so the log has it. The
+                    // configuration names an exported verb by its own number.
+                    let name = match handler.exported_verb {
+                        Some(verb) => format!("Verb {}", verb.0),
+                        None => format!("Handler {}", rule.handler.0),
+                    };
                     crate::auth::log_error(
                         &format!(
                             "Rule did not run for a new member in {}",
                             crate::auth::redacted_space(&self.core.space_id())
                         ),
                         format!(
-                            "The handler of rule {} in plan {} needs a reviewed press",
-                            rule_id.0,
+                            "{name} of plan {} needs a reviewed press",
                             crate::auth::hex(&installed.hash.0)
                         ),
                     );
