@@ -85,9 +85,9 @@ following space has none in the publisher's.
   ([LABEL-25](08-labels-and-policy.md#the-acting-principal-and-evidence)).
   A system pattern that does not compile over its installed lock, or whose
   save is refused, keeps its installed version, and the deployment serves. It
-  logs the reason, and `/health` names the pattern and the kind of reason. The
-  start fails if a pattern without an installed version cannot be installed,
-  or if the storage fails.
+  logs the reason, and `/health` names the pattern and the rule that refused
+  it. The start fails if a pattern without an installed version cannot be
+  installed, if a release cannot be published, or if the storage fails.
 - **FOLLOW-4.** The verb `publish` of the source's space instance takes a
   release statement and, the first time, the audience. It is admitted from
   an owner of the source whose session's principal is the publisher and

@@ -105,6 +105,13 @@ impl Pattern {
         applicable
     }
 
+    /// The name that the pattern's source declares.
+    pub(super) fn name(&self) -> &str {
+        // The lock names the declaration `entry#Name`.
+        let root = &self.compiled.root;
+        root.rsplit('#').next().unwrap_or(root)
+    }
+
     pub fn hash(&self) -> PlanHash {
         PlanHash(self.compiled.plan_hash)
     }
@@ -314,7 +321,8 @@ impl Supplied {
     }
 
     /// The system patterns that this server could not update at its start, each
-    /// with the kind of reason. Their installed versions stay in use.
+    /// with the rule that refused the update. Their installed versions stay in
+    /// use.
     pub(crate) fn refused(&self) -> Option<&BTreeMap<String, String>> {
         self.refused.get().filter(|refused| !refused.is_empty())
     }

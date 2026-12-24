@@ -5194,7 +5194,7 @@ fn a_server_starts_where_the_updates_of_its_own_patterns_are_refused() {
     let mut dir = s.dir;
     for n in 0..2 {
         let s = Server::launch(dir, 9);
-        let refused = json!({"Home":"Compile", "Proposals":"Compile"});
+        let refused = json!({"Home":"compile", "Proposals":"compile"});
         assert_eq!(
             s.health(),
             json!({"status":"ready", "refused_updates":refused})

@@ -92,12 +92,10 @@ fn publish_patterns(
                 let (Some(running), Some(refusal)) = (running, refusal) else {
                     return Err(error);
                 };
-                // The lock names the declaration `entry#Home`.
-                let root = &pattern.compiled.root;
-                let name = root.rsplit('#').next().unwrap_or(root);
+                let name = pattern.name();
                 let context = format!("{name} was not updated and keeps its installed version");
                 log_error(&context, refusal);
-                refused.insert(name.to_string(), refusal.kind.clone());
+                refused.insert(name.into(), refusal.rule.to_string());
                 // A saved version that nobody published stays unpublished.
                 published.unwrap_or(running)
             }
@@ -281,12 +279,12 @@ async fn startup_keeps_the_installed_version_of_a_pattern_whose_update_is_refuse
         let supplied = &dir.shared.policy.supplied;
         if number == 1 {
             let expected = "Home was not updated and keeps its installed version: \
-                            System save failed: LoosenedConfidentiality(";
+                            [upgrade] LoosenedConfidentiality(";
             assert!(
                 matches!(&lines[..], [line] if line.starts_with(expected)),
                 "{lines:?}"
             );
-            let refused = [("Home".into(), "LoosenedConfidentiality".into())].into();
+            let refused = [(home.name().into(), "upgrade".into())].into();
             assert_eq!(supplied.refused(), Some(&refused));
         } else {
             assert_eq!(lines, [""; 0]);
@@ -360,22 +358,80 @@ async fn startup_publishes_a_saved_version_only_where_there_is_no_release() {
     }
 }
 
+/// Runs `sql` in the publication space of a server that has stopped.
+#[cfg(test)]
+fn execute(root: &std::path::Path, key: &SigningKey, sql: &str) {
+    let space = crate::directory::sharded_path(&root.join("data"), key.did().digest());
+    let db = rusqlite::Connection::open(space.join("space.sqlite")).unwrap();
+    db.execute_batch(sql).unwrap();
+}
+
+/// FOLLOW-3, STORE-83. An update that writes more than a commit may leaves
+/// nothing behind. The same start updates the other patterns, and a later start
+/// makes the update.
+#[tokio::test]
+async fn startup_updates_the_other_patterns_where_one_update_is_too_large() {
+    let root = tempfile::tempdir().unwrap();
+    let key = SigningKey::from_seed(&[19; 32]);
+    let id = key.did().digest();
+    let home = edited_home(&[("14px", "13px")]);
+    let proposals = edited(&[("Agent proposals", "Offers")]);
+    let dir = open(root.path(), &key);
+    publish_patterns(&dir, &key, &[&home, &proposals]).unwrap();
+    drop(dir);
+    let size = i64::from(commonfabric_core_store::binding::COMMIT_PAGES) * 4096;
+    let plan = crate::auth::hex(&HOME_ROOT.hash().0);
+    let limit = format!(
+        "CREATE TABLE padding(data BLOB);
+         CREATE TRIGGER large AFTER INSERT ON plans WHEN NEW.hash = x'{plan}'
+         BEGIN INSERT INTO padding VALUES(zeroblob({size})); END"
+    );
+    execute(root.path(), &key, &limit);
+    for (installed, number) in [(&home, 1), (&*HOME_ROOT, 2)] {
+        let dir = open(root.path(), &key);
+        publish_patterns(&dir, &key, &[&HOME_ROOT, &PROPOSALS]).unwrap();
+        let refused = (number == 1).then(|| [(home.name().into(), "commit-pages".into())].into());
+        assert_eq!(dir.shared.policy.supplied.refused(), refused.as_ref());
+        let mut turn = dir.shared.available(id).unwrap();
+        turn.slot.wake(&dir.shared, id).unwrap();
+        let core = &turn.slot.live.as_ref().unwrap().core;
+        let stored = core.installed_source(HOME_ROOT.hash()).unwrap();
+        assert_eq!(stored.is_some(), number == 2);
+        let heads = core.publications(PrincipalId(id)).unwrap();
+        for (pattern, number) in [(installed, number), (&PROPOSALS, 2)] {
+            let lineage = pattern.plan.header.lineage;
+            let running = core.running(lineage).unwrap();
+            assert_eq!(
+                (running.plan_hash, running.revision),
+                (pattern.hash(), number)
+            );
+            let head = heads.iter().find(|h| h.publication.lineage == lineage.0);
+            let head = &head.unwrap().publication;
+            assert_eq!((head.plan, head.number), (pattern.hash(), number));
+        }
+        drop(turn);
+        drop(dir);
+        execute(
+            root.path(),
+            &key,
+            "DROP TRIGGER IF EXISTS large; DROP TABLE IF EXISTS padding",
+        );
+    }
+}
+
 /// FOLLOW-3. A storage error is no refusal, also where a version is installed.
 #[tokio::test]
 async fn startup_fails_where_the_storage_fails_during_an_update() {
     let root = tempfile::tempdir().unwrap();
     let key = SigningKey::from_seed(&[18; 32]);
-    let id = key.did().digest();
     let dir = open(root.path(), &key);
     publish_patterns(&dir, &key, &[&PROPOSALS]).unwrap();
     drop(dir);
-    let file = crate::directory::sharded_path(&root.path().join("data"), id).join("space.sqlite");
-    let db = rusqlite::Connection::open(file).unwrap();
-    db.execute_batch(
+    execute(
+        root.path(),
+        &key,
         "CREATE TRIGGER disk BEFORE INSERT ON plans BEGIN SELECT RAISE(ABORT, 'disk'); END",
-    )
-    .unwrap();
-    drop(db);
+    );
     let dir = open(root.path(), &key);
     let next = edited(&[("Agent proposals", "Offers")]);
     let error = publish_patterns(&dir, &key, &[&next]).unwrap_err();
@@ -392,7 +448,7 @@ async fn startup_fails_where_a_pattern_cannot_be_installed_for_the_first_time() 
     broken.compiled.plan_hash = [0; 32];
     let dir = open(root.path(), &key);
     let error = publish_patterns(&dir, &key, &[&broken]).unwrap_err();
-    assert_eq!(error.to_string(), "Compiler output mismatch");
+    assert_eq!(error.to_string(), "[compile] Compiler output mismatch");
     assert!(dir.shared.policy.supplied.refused().is_none());
 }
 
@@ -646,7 +702,7 @@ export const Counter = pattern((s: PatternState<State>) => ({
             matches!(&lines[..], [line] if line.contains("PLAN-11") && line.contains("handlers")),
             "expected PLAN-11 handler diagnostic, got: {lines:?}"
         );
-        let refused = [("Counter".into(), "Compile".into())].into();
+        let refused = [(v1.name().into(), "compile".into())].into();
         assert_eq!(dir.shared.policy.supplied.refused(), Some(&refused));
     }
     let dir = open();

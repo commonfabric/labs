@@ -260,33 +260,13 @@ impl Reply<'_> {
     }
 
     fn refusal(&mut self, reason: SaveRefusal) -> Option<Vec<u8>> {
-        match reason {
-            SaveRefusal::Condition { present_revision } => self.options.revision = present_revision,
-            SaveRefusal::Upgrade(error) => return self.diagnostic("upgrade", format!("{error:?}")),
-            SaveRefusal::MigrationRequired => {
-                return self.diagnostic(
-                    "migration-required",
-                    "The schema change requires a migration",
-                );
-            }
-            SaveRefusal::TooLarge => {
-                return self.classified(
-                    reason.class(),
-                    "commit-pages",
-                    "The save is larger than one commit can hold",
-                );
-            }
-            SaveRefusal::Compile => {
-                return self.diagnostic("compile", "The source could not be compiled");
-            }
-            SaveRefusal::Claim { .. } => {
-                return self.diagnostic(
-                    "claim",
-                    "The expected plan hash differs from the compiled plan",
-                );
-            }
+        if let SaveRefusal::Condition { present_revision } = reason {
+            self.options.revision = present_revision;
         }
-        self.failure(reason.class(), SaveResult::Refused)
+        match diagnosis(reason) {
+            Some((rule, message)) => self.classified(reason.class(), rule, message),
+            None => self.failure(reason.class(), SaveResult::Refused),
+        }
     }
 
     fn accepted(
@@ -1515,15 +1495,118 @@ impl Live {
         });
         match result {
             Ok(core::SaveResult::Saved(_)) => Ok(()),
-            Err(AdminError::Save(SaveRefusal::Upgrade(reason))) => {
-                Err(SystemRefusal::save(&reason).into())
-            }
-            Err(AdminError::Save(reason)) => Err(SystemRefusal::save(&reason).into()),
-            Err(AdminError::Refused(reason)) => Err(SystemRefusal::save(&reason).into()),
+            Err(AdminError::Save(reason)) => Err(SystemRefusal::save(reason).into()),
+            Err(AdminError::Refused(class)) => Err(SystemRefusal::class(class).into()),
             Err(AdminError::Store(binding::Error::WalBudgetExceeded)) => {
-                Err(SystemRefusal::save(&SaveRefusal::TooLarge).into())
+                Err(SystemRefusal::save(SaveRefusal::TooLarge).into())
             }
+            // Only a save on a branch returns the errors of its history.
             other => Err(format!("System save failed: {other:?}").into()),
+        }
+    }
+}
+
+/// The rule that refused a save, with a message for its author. A condition on
+/// the revision has neither.
+fn diagnosis(reason: SaveRefusal) -> Option<(&'static str, String)> {
+    let (rule, message) = match reason {
+        SaveRefusal::Condition { .. } => return None,
+        SaveRefusal::Upgrade(error) => return Some(("upgrade", format!("{error:?}"))),
+        SaveRefusal::MigrationRequired => (
+            "migration-required",
+            "The schema change requires a migration",
+        ),
+        SaveRefusal::TooLarge => (
+            "commit-pages",
+            "The save is larger than one commit can hold",
+        ),
+        SaveRefusal::Compile => ("compile", "The source could not be compiled"),
+        SaveRefusal::Claim { .. } => (
+            "claim",
+            "The expected plan hash differs from the compiled plan",
+        ),
+    };
+    Some((rule, message.into()))
+}
+
+/// `/health` returns the same rules for the server's own patterns.
+#[test]
+fn a_refused_save_reports_its_class_and_rule() {
+    use commonfabric_core_verify::upgrade::UpgradeRejection;
+    let rejected = |rule: &'static str, message: &'static str| Some((rule, message));
+    for (reason, class, revision, expected) in [
+        (
+            SaveRefusal::Condition {
+                present_revision: Some(4),
+            },
+            "guard",
+            Some(4),
+            None,
+        ),
+        (
+            SaveRefusal::Upgrade(UpgradeRejection::InvalidLock),
+            "invalid",
+            None,
+            rejected("upgrade", "InvalidLock"),
+        ),
+        (
+            SaveRefusal::MigrationRequired,
+            "invalid",
+            None,
+            rejected(
+                "migration-required",
+                "The schema change requires a migration",
+            ),
+        ),
+        (
+            SaveRefusal::TooLarge,
+            "budget",
+            None,
+            rejected(
+                "commit-pages",
+                "The save is larger than one commit can hold",
+            ),
+        ),
+        (
+            SaveRefusal::Compile,
+            "invalid",
+            None,
+            rejected("compile", "The source could not be compiled"),
+        ),
+        (
+            SaveRefusal::Claim {
+                actual: PlanHash([1; 32]),
+            },
+            "invalid",
+            None,
+            rejected(
+                "claim",
+                "The expected plan hash differs from the compiled plan",
+            ),
+        ),
+    ] {
+        let mut reply = Reply {
+            entry: "main.tsx",
+            id: 1,
+            options: Options::default(),
+            generation: 1,
+        };
+        let bytes = reply.refusal(reason).unwrap();
+        let (message, options) = SourceMessage::decode_with(&bytes).unwrap();
+        let SourceMessage::SavePatternResult { result, .. } = message else {
+            panic!("{message:?}")
+        };
+        assert_eq!(options.revision, revision);
+        assert_eq!(options.report.unwrap().refusal.as_deref(), Some(class));
+        match (result, expected) {
+            (SaveResult::Refused, None) => {}
+            (SaveResult::Rejected { diagnostics }, Some(expected)) => {
+                let [only] = &diagnostics[..] else {
+                    panic!("{diagnostics:?}")
+                };
+                assert_eq!((only.rule.as_str(), only.message.as_str()), expected);
+            }
+            (result, _) => panic!("{result:?}"),
         }
     }
 }
@@ -1532,9 +1615,9 @@ impl Live {
 /// and its rows are unchanged.
 #[derive(Debug)]
 pub(super) struct SystemRefusal {
-    /// The name that the reason also has in the log. It names no part of the
-    /// pattern.
-    pub kind: String,
+    /// The rule that a signed save of the pattern would report, or the class of
+    /// a refusal without one. It names no part of the pattern.
+    pub rule: &'static str,
 
     detail: String,
 }
@@ -1542,25 +1625,30 @@ pub(super) struct SystemRefusal {
 impl SystemRefusal {
     fn compile(detail: impl std::fmt::Display) -> Self {
         Self {
-            kind: "Compile".into(),
+            rule: "compile",
             detail: detail.to_string(),
         }
     }
 
-    fn save(reason: &impl std::fmt::Debug) -> Self {
-        let reason = format!("{reason:?}");
-        // What follows the name of the variant is a part of the pattern.
-        let kind = reason.split(|c: char| !c.is_alphanumeric()).next();
+    fn save(reason: SaveRefusal) -> Self {
+        let class = reason.class();
+        diagnosis(reason).map_or_else(
+            || Self::class(class),
+            |(rule, detail)| Self { rule, detail },
+        )
+    }
+
+    fn class(class: ReasonClass) -> Self {
         Self {
-            kind: kind.unwrap_or_default().into(),
-            detail: format!("System save failed: {reason}"),
+            rule: class.name(),
+            detail: "The save was refused".into(),
         }
     }
 }
 
 impl std::fmt::Display for SystemRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.detail)
+        write!(f, "[{}] {}", self.rule, self.detail)
     }
 }
 

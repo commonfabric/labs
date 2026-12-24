@@ -43,12 +43,19 @@ names the lineages, the publisher and the space in `system_patterns`. The
 catalog can park between requests.
 
 If a bundled pattern does not compile over the installed lock, or if its save is
-refused, for example because it loosens a label, the server starts anyway.
-People keep the version that was last published. The log says
-`<name> was not updated and keeps its installed version` with the reason, and
-`/health` names the pattern until a server starts that can update it. The start
-fails if a pattern without an installed version cannot be installed, or if the
-storage fails.
+refused, for example because it loosens a label, the server starts anyway. The
+installed version stays installed, and people keep the version that was last
+published. If none was published yet, the server publishes the installed one.
+The log says `<name> was not updated and keeps its installed version` with the
+reason. Until a server starts that can update the pattern, `/health` returns its
+name and the rule that refused it:
+
+```json
+{ "status": "ready", "refused_updates": { "Home": "upgrade" } }
+```
+
+The start fails if a pattern without an installed version cannot be installed,
+if a release cannot be published, or if the storage or its checkpoint fails.
 
 Repeat `--creator-key FILE_OR_DID` for each named creator. The limit is eight
 spaces per named creator unless set with `--creator-limit N`. Use
