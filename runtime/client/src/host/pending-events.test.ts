@@ -80,6 +80,36 @@ describe("pending-events", () => {
     expect(queue.hasTransmission("03")).toBe(true);
   });
 
+  it("names no delivery in an event for another connection", async () => {
+    const statement = Uint8Array.of(7, 0, 0, 0, 0, 0, 0, 0, 1);
+    const event = { ...events()[0], statement };
+    const again = {
+      ...event,
+      statement: Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 0, 1),
+    };
+    const queue = new PendingEvents();
+    queue.add(1, event);
+    const wire: EventMessage[] = [];
+    const flush = () =>
+      queue.flush(1, new Map(), (bytes) => {
+        const message = decodeClientMessage(bytes);
+        if (message.kind === "event") wire.push(message);
+        return true;
+      });
+    flush();
+    queue.disconnect([]);
+    queue.resend();
+    flush();
+    expect(wire).toEqual([event, again]);
+
+    const disk = storage();
+    const open = () => new PendingEventsStore("server", "actor", "tab", disk);
+    const before = open();
+    before.track(event, labels[0]);
+    expect((await before.persist()).saved).toBe(true);
+    expect(await sent(open())).toEqual([encodeMessage(again)]);
+  });
+
   describe("event window (T-CLIENT-38)", () => {
     const burst = Array.from({ length: 45 }, (_, i): EventMessage => ({
       ...events()[0],

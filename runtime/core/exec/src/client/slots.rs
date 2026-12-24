@@ -181,6 +181,16 @@ pub(super) fn explicit(instance: &mut InstanceRef) -> &mut u32 {
 
 pub(super) const CHILD: u32 = 1 << 31;
 
+impl Tree {
+    /// The number that the renderer of a child gave to a painted template.
+    fn local(&self, painted: &InstanceRef) -> Option<InstanceRef> {
+        let mut painted = painted.clone();
+        let target = explicit(&mut painted);
+        *target = *self.ids.iter().find(|(_, global)| *global == target)?.0;
+        Some(painted)
+    }
+}
+
 impl Trees {
     pub fn contains(&self, id: u32) -> bool {
         self.trees.contains_key(&id)
@@ -209,13 +219,40 @@ impl Trees {
         }
     }
 
+    /// Everything that the page shows of a subscription. Also returns whether the
+    /// view itself shows `painted`, and the number that its renderer gave it.
+    pub fn shown<'a>(
+        &'a self,
+        subscription: u32,
+        page: Option<&'a render::Mounted>,
+        painted: &InstanceRef,
+    ) -> Option<(provenance::Shown<'a>, bool, InstanceRef)> {
+        let tree = self.trees.get(&subscription);
+        let in_page = page.is_some_and(|page| page.find(painted).is_some());
+        let instance = if in_page {
+            painted.clone()
+        } else {
+            tree?.local(painted)?
+        };
+        let mut parts = Vec::new();
+        if let Some(windows) = tree.and_then(|tree| tree.windows.as_ref()) {
+            parts.extend(windows.parts());
+        } else if let Some(tree) = tree {
+            let children = tree.composition.children();
+            parts.extend(children.map(|(slot, root)| provenance::Part {
+                in_page: *explicit(&mut slot.instance.clone()) & CHILD == 0,
+                slot: slot.clone(),
+                root,
+            }));
+        }
+        Some((provenance::Shown { page, parts }, in_page, instance))
+    }
+
     /// Finds a painted template in an embedded view of a subscription.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn occurrence(&self, subscription: u32, painted: &InstanceRef) -> Option<Occurrence<'_>> {
         let tree = self.trees.get(&subscription)?;
-        let mut painted = painted.clone();
-        let target = explicit(&mut painted);
-        *target = *tree.ids.iter().find(|(_, global)| *global == target)?.0;
+        let painted = tree.local(painted)?;
         if let Some(windows) = &tree.windows {
             return windows.occurrence(&painted, subscription);
         }
@@ -245,6 +282,7 @@ impl Trees {
             evaluator,
             library,
             root,
+            typed,
             remaining,
             labels,
             counters,
@@ -271,6 +309,7 @@ impl Trees {
                 node: root,
                 changes: &roots.changes,
                 first_child: CHILD,
+                typed,
             }),
         )?;
         tree.active = library.into_contexts();
@@ -389,6 +428,7 @@ pub(super) struct Paint<'a> {
     pub evaluator: &'a Evaluator<'a>,
     pub library: Library<'a>,
     pub root: Option<&'a render::Mounted>,
+    pub typed: render::Typed,
     pub remaining: u64,
     pub labels: &'a mut LabelDictionary,
     pub counters: &'a mut EvalCounters,

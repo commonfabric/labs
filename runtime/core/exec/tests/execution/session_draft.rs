@@ -10,7 +10,10 @@ use commonfabric_core_verify::verify_plan_with_imports;
 
 const SESSION_LIST: &str = include_str!("../../../../shell/test/session-list.fixture.tsx");
 
-fn mount_draft(source: &str, prepare: impl FnOnce(&mut ExecutablePlan)) -> (BrowserCore, u32) {
+pub(super) fn mount_draft(
+    source: &str,
+    prepare: impl FnOnce(&mut ExecutablePlan),
+) -> (BrowserCore, u32) {
     let (first, _) = draft(source, prepare);
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
@@ -26,7 +29,7 @@ fn mount_draft(source: &str, prepare: impl FnOnce(&mut ExecutablePlan)) -> (Brow
     (core, instance)
 }
 
-fn draft(
+pub(super) fn draft(
     source: &str,
     prepare: impl FnOnce(&mut ExecutablePlan),
 ) -> (First, Box<commonfabric_core_compiler::CompiledPlan>) {

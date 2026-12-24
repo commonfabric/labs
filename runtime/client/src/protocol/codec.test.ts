@@ -25,6 +25,7 @@ import {
   encodeSettled,
   outcomeQuery,
   outcomeTarget,
+  withoutDelivery,
 } from "./codec.ts";
 import { decodeTextEdit, encodeTextEdit } from "./collaborative.ts";
 import { readCoseRecord } from "@commonfabric/identity/cose";
@@ -622,6 +623,35 @@ describe("codec", () => {
       ).toThrow();
       expect(() => decodeClientMessage(withFields(frame, 1, [1, 0, 0, 0, 0])))
         .toThrow();
+    });
+
+    it("carries what the core states with an event, and removes its delivery number", () => {
+      const frame = vectors().find((bytes) => bytes[5] === 3)!;
+      const event = decodeClientMessage(frame);
+      if (event.kind !== "event") throw new Error("Expected event");
+      const statement = Uint8Array.of(7, 1, 0, 0, 0, 0, 0, 0, 2, 3);
+      const stated = { ...event, statement };
+      const bytes = encodeMessage(stated);
+      const field = [12, 10, 0, 0, 0, ...statement];
+      expect(bytes).toEqual(withFields(frame, 1, field));
+      expect(decodeClientMessage(bytes)).toEqual(stated);
+      // The bytes can be a part of a larger buffer.
+      const part = new Uint8Array(bytes.length + 3);
+      part.set(bytes, 3);
+      const again = withoutDelivery(part.subarray(3));
+      expect(again).toEqual(encodeMessage({
+        ...event,
+        statement: Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 0, 2, 3),
+      }));
+      expect(part.subarray(3)).toEqual(bytes);
+      expect(withoutDelivery(frame)).toBe(frame);
+      expect(() =>
+        decodeClientMessage(withFields(frame, 1, [12, 1, 0, 0, 0, 0]))
+      )
+        .toThrow();
+      expect(() =>
+        decodeClientMessage(withFields(frame, 2, [...field, ...field]))
+      ).toThrow();
     });
 
     it("skips one opaque frame without interpreting its body", () => {

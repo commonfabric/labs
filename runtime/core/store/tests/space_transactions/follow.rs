@@ -1169,6 +1169,7 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
                 evidence: None,
                 admitted_at_ms: 100,
                 random_seed: [0; 32],
+                provenance: None,
             },
             overlay,
         )

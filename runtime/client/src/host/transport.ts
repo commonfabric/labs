@@ -44,6 +44,7 @@ import {
   encodeResolution,
   type EndSession,
   type EventMessage,
+  eventProvenance,
   openKeys,
   outcomeQuery,
   type Positions,
@@ -297,11 +298,15 @@ class SocketSigner {
       didFromDigest(Uint8Array.fromHex(request.space)),
     );
     if (!space) throw new Error("Space signing coordinates unavailable");
+    // A server without the feature computes another signature.
+    const states = welcomes.get(this.socket)?.offers?.includes(eventProvenance);
     return request.kind === "event"
       ? signInvocation(
-        request.planHash
-          ? request
-          : { ...request, planHash: this.#plans.get(request.space) },
+        {
+          ...request,
+          planHash: request.planHash ?? this.#plans.get(request.space),
+          statement: states ? request.statement : undefined,
+        },
         space,
         this.binding,
         this.key,

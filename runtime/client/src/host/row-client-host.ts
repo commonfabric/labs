@@ -50,6 +50,7 @@ import {
   type ViewMessage,
   type ViewWindow,
   type WindowMessage,
+  withDelivery,
 } from "../protocol/mod.ts";
 import {
   baselineMode,
@@ -223,6 +224,8 @@ interface Subscription {
   /** The answered request that a server names when it ends the open view. */
   opened?: number;
   render?: { seq: bigint; labels: ReviewLabels };
+  /** The number of the last delivery of this view that the core has. */
+  delivered?: bigint;
   request?: Request;
   cancelRetry?: () => void;
   retryAt?: number;
@@ -233,6 +236,8 @@ interface Subscription {
    * if the view reads such values and none of them can be sent.
    */
   sessionValues?: Bytes;
+  /** What the core states about the origin of `sessionValues`. */
+  provenance?: Bytes;
 }
 
 function compareBytes(a: object, b: object) {
@@ -358,6 +363,9 @@ export class RowClientHost {
   #nextRequest = 0;
   #heldPlanHashes: readonly string[] = [];
   #dirty = false;
+  /** For each subscription, the last delivery that the page shows. */
+  #shown: ReadonlyMap<number, bigint> = new Map();
+
   /** How many new baselines of a shown view the page has painted. */
   #baselines = 0;
   #editorPaints = 0;
@@ -847,7 +855,10 @@ export class RowClientHost {
     this.#submit(event, evidence);
   }
 
-  /** `baselines` is the page's count when the person made the gesture. */
+  /**
+   * `baselines` and `shown` tell what the page showed when the person made the
+   * gesture.
+   */
   #submit(
     event: RenderEvent,
     evidence?: Bytes,
@@ -855,6 +866,7 @@ export class RowClientHost {
     signal?: AbortSignal,
     prepared?: PreparedReview,
     baselines = this.#baselines,
+    shown = this.#shown,
   ): void {
     if (this.#closing) return;
     const mounted = activation(event);
@@ -887,9 +899,13 @@ export class RowClientHost {
         if (mounted && epoch === this.#recoveryEpoch && mounted()) {
           this.#activations.set(invocation.clientEventId, { subId, mounted });
         }
+        const delivery = epoch === this.#recoveryEpoch
+          ? shown.get(subId)
+          : undefined;
+        const numbered = withDelivery(invocation, delivery ?? 0n);
         this.#pending.add(
           subId,
-          evidence ? { ...invocation, evidence } : invocation,
+          evidence ? { ...numbered, evidence } : numbered,
           undefined,
           sub.positions?.generation ?? 0n,
         );
@@ -941,6 +957,7 @@ export class RowClientHost {
           submitted?.(result);
           if (result.event) edits.sent(event, result.event.clientEventId);
           this.#apply(result, unpainted && edits.open ? undefined : event);
+          this.#markShown();
           edits.finish(event);
           if (!preview || !dispatched) this.#flushEvents();
         },
@@ -1267,6 +1284,8 @@ export class RowClientHost {
     }
     this.#restoringConnection = connected;
     this.#lastSeq = 0n;
+    for (const sub of this.#subscriptions.values()) sub.delivered = undefined;
+    this.#markShown();
     this.#activations.clear();
     this.#renderer.pendingDisplays.clear();
     this.#recoveryEpoch++;
@@ -1314,7 +1333,11 @@ export class RowClientHost {
               read.list(() => {
                 const sub = this.#subscriptions.get(read.u32());
                 const values = read.blob().slice();
-                if (sub) sub.sessionValues = values;
+                const provenance = read.blob().slice();
+                if (sub) {
+                  sub.sessionValues = values;
+                  sub.provenance = provenance;
+                }
               });
               read.end();
             },
@@ -1849,6 +1872,8 @@ export class RowClientHost {
       ];
       this.#applied = ordinal;
       this.#applyDelivery(delivery, epoch, baselineMode.get(input) === "live");
+      // The page already shows a baseline that came with its own changes.
+      if (delivery.kind === "first" && delivery.changes) this.#markShown();
     };
     if (action === "paint" && core.deliverAndTick) {
       const now = this.#clock.now();
@@ -2008,6 +2033,8 @@ export class RowClientHost {
 
   #applyDelivery(message: ViewMessage, epoch: number, live: boolean): void {
     const transport = this.#options.transport;
+    const sequence = (projection: Bytes) =>
+      this.#renderSequences.get(projection) ?? message.seq;
     const render = (projection: Bytes, previous?: ReviewLabels) => {
       if (
         !transport.welcome?.interaction ||
@@ -2022,7 +2049,7 @@ export class RowClientHost {
         throw error;
       }
       return {
-        seq: this.#renderSequences.get(projection) ?? message.seq,
+        seq: sequence(projection),
         labels,
       };
     };
@@ -2039,6 +2066,9 @@ export class RowClientHost {
         if (sub) {
           sub.policyEpoch = epoch;
           sub.render = render(message.rows);
+          if (epoch === this.#recoveryEpoch) {
+            sub.delivered = sequence(message.rows);
+          }
           this.#renderer.validateReviewPresses();
           sub.positions = message.positions;
           sub.includeChanges = false;
@@ -2065,6 +2095,9 @@ export class RowClientHost {
             }
           }
           sub.render = render(delta.delta, sub.render?.labels);
+          if (epoch === this.#recoveryEpoch) {
+            sub.delivered = sequence(delta.delta);
+          }
           this.#renderer.validateReviewPresses();
           sub.positions = delta.positions;
           if (
@@ -2143,6 +2176,7 @@ export class RowClientHost {
   #finishBaseline(sub: Subscription): void {
     this.#options.renderer?.guests?.resume();
     sub.sessionValues = undefined;
+    sub.provenance = undefined;
     const subId = sub.view.subId;
     for (const [space, waiting] of this.#reloadingSpaces) {
       if (waiting.delete(subId) && waiting.size === 0) {
@@ -2301,6 +2335,8 @@ export class RowClientHost {
         includeChanges: sub.includeChanges,
         heldPlanHashes: this.#heldPlanHashes,
         sessionValues: sub.sessionValues,
+        // Values that the core did not return have none.
+        provenance: sub.sessionValues?.length ? sub.provenance : undefined,
       }
       : { kind, requestId, subId, window };
     sub.request = request;
@@ -2481,7 +2517,17 @@ export class RowClientHost {
       }, Math.max(0, batch.deadlineMs - this.#clock.now()));
     }
     this.#apply(batch);
+    this.#markShown();
     this.#options.onTick?.(batch.changes.length);
+  }
+
+  /** Records that the page shows all that the core has. */
+  #markShown(): void {
+    const shown = new Map<number, bigint>();
+    for (const [subId, { delivered }] of this.#subscriptions) {
+      if (delivered !== undefined) shown.set(subId, delivered);
+    }
+    this.#shown = shown;
   }
 
   #apply(batch: RenderBatch, gesture?: RenderEvent): void {

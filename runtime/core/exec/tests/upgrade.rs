@@ -470,6 +470,7 @@ fn live(ingress: u64, hash: PlanHash) -> Vec<QueuedEvent> {
         evidence: None,
         admitted_at_ms: 10,
         random_seed: [0; 32],
+        provenance: None,
     }]
 }
 

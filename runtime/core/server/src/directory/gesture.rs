@@ -448,6 +448,21 @@ fn rendered(
     Some((review, render))
 }
 
+/// The number of the delivery that a signed review names.
+pub(super) fn reviewed_delivery(message: &EventMessage) -> Option<u64> {
+    use commonfabric_core_protocol::interaction::{Action, Authority, Body, Signed};
+    match Signed::decode(message.evidence.as_deref()?).ok()?.body {
+        Body::Invoke(invocation) => match invocation.action {
+            Action::Event(event) => match event.authority {
+                Authority::Reviewed(review) => Some(review.render_seq),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Returns only a slice matching both signed digests, including the labels
 /// and provenance that distinguish otherwise identical displayed values.
 /// A decision on a Home proposal has no template and discloses no binding.

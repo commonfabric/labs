@@ -1254,6 +1254,7 @@ impl Edits {
                     session_values: vec![],
                     dependencies: vec![],
                     evidence: None,
+                    statement: vec![],
                 };
                 if let Some(prior) = b.after_burst_id
                     && !routing

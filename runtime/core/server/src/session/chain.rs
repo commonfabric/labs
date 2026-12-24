@@ -11,7 +11,7 @@ use commonfabric_core_identity::{
     ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target,
     verify_chain, verify_cose, verify_sign1,
 };
-use commonfabric_core_kernel::{Atom, Label, is_more_restrictive_cnf};
+use commonfabric_core_kernel::{Atom, Clause, Label, is_more_restrictive_cnf};
 use commonfabric_core_store::events::PrincipalId;
 
 use crate::{HostResult, protocol::ReasonClass};
@@ -161,6 +161,10 @@ pub struct Event<'a> {
     pub evidence: Option<Gesture<'a>>,
 }
 
+/// The most replaced atoms that a session keeps, about 10 MiB. A limit whose
+/// atom has no place is still a limit, under its digest.
+const MAX_ORIGINALS: usize = 65_536;
+
 /// RULING-PENDING(IDENT-12) No serialization or diagnostic dump of the chain.
 #[derive(Clone)]
 pub struct Verified {
@@ -180,6 +184,8 @@ pub struct Verified {
     redaction: [u8; 32],
     stated_reads: bool,
     entries: Arc<std::sync::Mutex<std::collections::BTreeMap<Label, u32>>>,
+    /// The atoms that [`Self::redact`] replaced for this session, by digest.
+    originals: Arc<std::sync::Mutex<std::collections::BTreeMap<[u8; 32], Atom>>>,
     signer: MlDsa65Did,
     authority: Authority,
     read: Option<(ReadDelegation, ReadAuthority)>,
@@ -295,6 +301,7 @@ pub(crate) fn direct(
         redaction,
         stated_reads: false,
         entries: Default::default(),
+        originals: Default::default(),
         signer,
         authority,
         read: None,
@@ -483,6 +490,7 @@ pub(crate) fn verify_delegated(
         redaction,
         stated_reads: stated.is_some_and(|s| s.reads.is_some()),
         entries: Default::default(),
+        originals: Default::default(),
         signer,
         authority,
         read,
@@ -493,22 +501,24 @@ pub(crate) fn verify_delegated(
 
 /// RULING-PENDING(CLIENT-20) RULING-PENDING(CLIENT-89) The issuer scopes
 /// comparisons across devices and delegated sessions. Kernel atom
-/// variants have fixed field order and contain no unordered maps.
+/// variants have fixed field order and contain no unordered maps. `replaced`
+/// gets each confidentiality atom with the digest that stands for it.
 pub(crate) fn redact_for_viewer(
     mut label: Label,
     viewer: &str,
     reader: Option<&str>,
     secret: &[u8; 32],
+    mut replaced: impl FnMut([u8; 32], Atom),
 ) -> Label {
     use hmac::{Hmac, Mac};
-    let redact = |atom: &mut Atom| {
+    let redact = |atom: &mut Atom| -> Option<([u8; 32], Atom)> {
         match atom {
             Atom::User(id) | Atom::DisplayableToUser(id)
                 if id == viewer || reader == Some(id.as_str()) =>
             {
-                return;
+                return None;
             }
-            Atom::Expires(_) | Atom::Ttl(_) | Atom::Redacted { .. } => return,
+            Atom::Expires(_) | Atom::Ttl(_) | Atom::Redacted { .. } => return None,
             _ => {}
         }
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret).expect("fixed key");
@@ -517,12 +527,13 @@ pub(crate) fn redact_for_viewer(
         mac.update(viewer.as_bytes());
         mac.update(&[0]);
         mac.update(&serde_json::to_vec(atom).expect("serializable kernel atom"));
-        *atom = Atom::Redacted {
-            digest: mac.finalize().into_bytes().into(),
-        };
+        let digest = mac.finalize().into_bytes().into();
+        Some((digest, std::mem::replace(atom, Atom::Redacted { digest })))
     };
     for atom in label.confidentiality.iter_mut().flatten() {
-        redact(atom);
+        if let Some((digest, original)) = redact(atom) {
+            replaced(digest, original);
+        }
     }
     for witness in &mut label.integrity {
         if let commonfabric_core_kernel::IntegrityAtom::PolicyCertified {
@@ -548,7 +559,36 @@ impl Verified {
             .read
             .as_ref()
             .map(|(_, r)| r.reads_for_principal.as_str());
-        redact_for_viewer(label, self.issuer().as_str(), reader, &self.redaction)
+        let mut replaced = Vec::new();
+        let label = redact_for_viewer(
+            label,
+            self.issuer().as_str(),
+            reader,
+            &self.redaction,
+            |digest, original| replaced.push((digest, original)),
+        );
+        if !replaced.is_empty() {
+            let mut originals = self.originals.lock().expect("replaced atoms");
+            for (digest, original) in replaced {
+                if originals.len() < MAX_ORIGINALS {
+                    originals.entry(digest).or_insert(original);
+                }
+            }
+        }
+        label
+    }
+
+    /// Puts back the atoms that [`Self::redact`] replaced in clauses that this
+    /// session states. A digest that it does not know stays, and still limits.
+    pub(crate) fn restore(&self, clauses: &mut [Clause]) {
+        let originals = self.originals.lock().expect("replaced atoms");
+        for atom in clauses.iter_mut().flatten() {
+            if let Atom::Redacted { digest } = atom
+                && let Some(original) = originals.get(digest)
+            {
+                *atom = original.clone();
+            }
+        }
     }
 
     pub(crate) fn bind_observation(
@@ -899,4 +939,28 @@ impl super::Lease {
             .ok()
             .map(Arc::unwrap_or_clone)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_stated_limit_names_again_whom_the_page_was_not_told() {
+    let session = || direct(PrincipalId([1; 32]), None, 0, [7; 32]).unwrap();
+    let person = |n| Atom::User(MlDsa65Did::from_digest([n; 32]).to_string());
+    let limits = vec![vec![person(1), person(2)], vec![Atom::Expires(9)]];
+    let page = session();
+    let shown = page.redact(Label {
+        confidentiality: limits.clone(),
+        ..Default::default()
+    });
+    let shown = shown.confidentiality;
+    assert_eq!(shown[0][0], person(1));
+    assert!(matches!(shown[0][1], Atom::Redacted { .. }));
+
+    let mut stated = shown.clone();
+    page.restore(&mut stated);
+    assert_eq!(stated, limits);
+    // Another session did not show it. The clause still limits the value.
+    let mut stated = shown.clone();
+    session().restore(&mut stated);
+    assert_eq!(stated, shown);
 }

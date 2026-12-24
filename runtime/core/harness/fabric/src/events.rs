@@ -199,6 +199,7 @@ impl Engine {
             return Err(client::usage("Unknown tool").into());
         }
         let mut proposal = None;
+        let limits = &call.context.conversation.0.confidentiality;
         let result = if let Some((_, verb, args)) = entry {
             if verb == "propose" && args["proposalId"] == hex::encode(id) {
                 proposal = Some(args);
@@ -266,7 +267,13 @@ impl Engine {
             }
             Some(
                 self.client
-                    .call_pinned(&export(&base, verb)?, args, id, self.catalog.space_plan)
+                    .call_pinned(
+                        &export(&base, verb)?,
+                        args,
+                        id,
+                        self.catalog.space_plan,
+                        limits,
+                    )
                     .await,
             )
         } else {
@@ -341,13 +348,13 @@ impl Engine {
                 proposal = Some(offer.clone());
                 Some(
                     self.client
-                        .call_pinned(&export(&inbox, "propose")?, offer, id, plan)
+                        .call_pinned(&export(&inbox, "propose")?, offer, id, plan, limits)
                         .await,
                 )
             } else {
                 Some(
                     self.client
-                        .call_pinned(&export(&address, &e.name)?, args, id, plan)
+                        .call_pinned(&export(&address, &e.name)?, args, id, plan, limits)
                         .await,
                 )
             }

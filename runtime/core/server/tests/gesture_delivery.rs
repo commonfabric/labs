@@ -1027,6 +1027,84 @@ export const Editor = pattern((s: PatternState<State>) => ({
     app.shutdown().await;
 }
 
+/// The page draws the button only because of a text that its person alone may
+/// read, so a press tells the server something about that text.
+#[tokio::test]
+async fn the_log_has_the_limits_that_a_page_states_with_an_event() {
+    use commonfabric_core_kernel::{Atom, IntegrityAtom};
+    use commonfabric_core_store::{binding::Store, labels::LabelStore, log::read_batch};
+    let source = r#"
+import {
+  type Confidential, type CurrentPrincipal, type Default, handler, pattern,
+  type PatternState, type PerUser, UI,
+} from "@commonfabric/pattern-language";
+type Own<T> = PerUser<Confidential<T, readonly [{
+  type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+}]>>;
+interface State { memo: Own<Default<string, "">>; presses: Default<number, 0> }
+const write = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
+  s.memo = detail.value;
+});
+const press = handler<void, State>((_, s) => { s.presses += 1; });
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    <cf-input oncf-input={write(s)} />
+    {s.memo === "Milk" ? <button onClick={press(s)}>Bought</button> : <i>Nothing</i>}
+    <p>{s.presses}</p>
+  </div>,
+}));
+"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    for gesture in [edit("Milk"), click("Bought")] {
+        let sent = app.fire(0, gesture).await;
+        assert!(
+            matches!(sent.outcome, Some(Outcome::Committed { .. })),
+            "{:?}",
+            sent.outcome
+        );
+    }
+    assert_eq!(app.view(0).one("p").text, "1");
+    let dir = app.stop().await;
+    let store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    let stated = store.read(|snapshot| {
+        let head = snapshot.image_positions()?;
+        let mut stated = Vec::new();
+        for number in 1..=head.batch {
+            let batch = read_batch(snapshot, head.generation, number)?.unwrap();
+            stated.extend(
+                batch
+                    .events
+                    .into_iter()
+                    .filter_map(|event| event.provenance),
+            );
+        }
+        Ok(stated)
+    });
+    let [written, pressed] = &stated.unwrap()[..] else {
+        panic!("the page states the origin of both events")
+    };
+    let class = |id| labels.class_shape(id).unwrap();
+    let person = socket::key(1).did().to_string();
+    let [(_, text)] = &written.arguments[..] else {
+        panic!("the field sends one text")
+    };
+    assert!(class(written.trigger.label).is_public());
+    assert!(class(text.label).is_public());
+    assert!(matches!(
+        class(text.label).integrity(),
+        [IntegrityAtom::AuthoredBy { sender, .. }] if *sender == person
+    ));
+    let own = vec![Atom::User(person)];
+    assert!(
+        class(pressed.trigger.label)
+            .confidentiality()
+            .contains(&own)
+    );
+    assert_eq!(pressed.arguments, []);
+    store.park().unwrap();
+}
+
 #[tokio::test]
 async fn mixed_write_clears_committed_draft_and_preserves_refused_draft() {
     check_publication(compile(EDITOR), false).await;
@@ -2392,6 +2470,7 @@ async fn reviewed_commit(case: Reception) {
                     session_values: if mounted { vec![0; 4] } else { vec![] },
                     owning_row: None,
                     dependencies: vec![],
+                    statement: vec![],
                 };
                 let reply = exchange(ws, ClientMessage::Event(m).encode().unwrap()).await;
                 let ServerMessage::Frame(frame) = ServerMessage::decode(&reply).unwrap() else {

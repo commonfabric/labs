@@ -3,6 +3,7 @@
 
 use crate::{
     Error, Result,
+    statement::FIELD,
     wire::{Reader, Writer},
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -15,13 +16,21 @@ pub type Id = [u8; 16];
 fn check(ok: bool) -> Result<()> {
     ok.then_some(()).ok_or(Error::Encoding)
 }
-fn finish(mut r: Reader<'_>) -> Result<()> {
+/// Reads the optional fields at the end of a message and returns the statement
+/// of an event, which is empty if there is none.
+fn finish(mut r: Reader<'_>) -> Result<Vec<u8>> {
+    let mut statement = Vec::new();
     for _ in 0..r.count(65536, 5)? {
-        check(!matches!(r.byte()?, 6 | 13))?;
-        let n = r.u32()?;
-        r.take(n as usize)?;
+        let tag = r.byte()?;
+        check(!matches!(tag, 6 | 13))?;
+        let field = read_blob(&mut r)?;
+        if tag == FIELD {
+            check(statement.is_empty() && !field.is_empty())?;
+            statement = field;
+        }
     }
-    r.finish()
+    r.finish()?;
+    Ok(statement)
 }
 fn short(r: &mut Reader<'_>) -> Result<u16> {
     Ok(u16::from_le_bytes(r.fixed()?))
@@ -295,6 +304,9 @@ pub struct Event {
     pub dependencies: Vec<u8>,
     pub session_scope_values: Vec<u8>,
     pub authority: Authority,
+    /// The encoded [`Statement`](crate::statement::Statement), or empty. The
+    /// signature covers it.
+    pub statement: Vec<u8>,
 }
 
 impl Event {
@@ -337,6 +349,18 @@ impl Event {
             blob(&mut w, x)?
         }
         Ok(w.finish())
+    }
+
+    /// What the signature covers of the values. An event without a statement
+    /// has the signature that a server without the feature expects.
+    fn signed_data(&self) -> Result<Vec<u8>> {
+        let mut data = self.data()?;
+        if !self.statement.is_empty() {
+            let mut w = Writer::payload();
+            blob(&mut w, &self.statement)?;
+            data.extend(w.finish());
+        }
+        Ok(data)
     }
 
     fn read(r: &mut Reader<'_>) -> Result<Self> {
@@ -387,6 +411,7 @@ impl Event {
             dependencies,
             session_scope_values,
             authority,
+            statement: vec![],
         })
     }
 }
@@ -430,6 +455,7 @@ impl ReplayBurst {
                 dependencies: vec![],
                 session_scope_values: vec![],
                 authority: Authority::Ordinary,
+                statement: vec![],
             })),
         }
     }
@@ -524,7 +550,8 @@ impl Signed {
                                         && e.after_burst_id.is_none()
                                         && e.target.owning_row.is_none()
                                         && e.dependencies.is_empty()
-                                        && e.session_scope_values.is_empty(),
+                                        && e.session_scope_values.is_empty()
+                                        && e.statement.is_empty(),
                                 )?;
                                 w.byte(2)?;
                                 w.byte(*surface)?
@@ -551,6 +578,14 @@ impl Signed {
         check(self.signature.len() == 3309)?;
         let mut w = self.unsigned()?;
         w.bytes(&self.signature)?;
+        if let Body::Invoke(Invocation {
+            action: Action::Event(event),
+            ..
+        }) = &self.body
+            && !event.statement.is_empty()
+        {
+            return w.finish_message_with(FIELD, &event.statement);
+        }
         w.finish_message()
     }
 
@@ -559,7 +594,7 @@ impl Signed {
         let request_id = r.u32()?;
         let session_slot = short(&mut r)?;
         let space = r.take(if kind == 40 { 32 } else { 1952 })?.to_vec();
-        let body = match kind {
+        let mut body = match kind {
             40 => Body::Seal {
                 burst: LiveBurst::read(&mut r)?,
                 sealed_at_ms: r.u64()?,
@@ -590,7 +625,14 @@ impl Signed {
             _ => return Err(Error::Encoding),
         };
         let signature = r.take(3309)?.to_vec();
-        finish(r)?;
+        let statement = finish(r)?;
+        if let Body::Invoke(Invocation {
+            action: Action::Event(event),
+            ..
+        }) = &mut body
+        {
+            event.statement = statement;
+        }
         let message = Self {
             request_id,
             session_slot,
@@ -660,7 +702,7 @@ impl Signed {
                                     .encode(matches!(e.authority, Authority::Export))?,
                                 plan_hash: e.plan_hash,
                                 ordering_and_seal: &e.ordering(&i.client_event_id)?,
-                                data_digest: hash(&e.data()?),
+                                data_digest: hash(&e.signed_data()?),
                             },
                             kind,
                         ))

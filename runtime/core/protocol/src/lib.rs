@@ -7,6 +7,8 @@ pub mod argument;
 pub use commonfabric_core_cose as cose;
 pub mod interaction;
 pub mod payload;
+pub mod place;
+pub mod statement;
 pub mod wire;
 pub use payload::outcome;
 #[cfg(feature = "tooling")]

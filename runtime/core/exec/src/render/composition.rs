@@ -126,6 +126,7 @@ pub(crate) struct MountedRoot<'a> {
     pub node: Option<&'a Mounted>,
     pub changes: &'a [Change],
     pub first_child: u32,
+    pub typed: Typed,
 }
 
 impl Composition {
@@ -172,6 +173,7 @@ impl Composition {
         };
         let root = if let Some(mounted) = mounted {
             frame.renderer.reserve_below(mounted.first_child);
+            frame.renderer.typed = mounted.typed;
             for change in mounted.changes {
                 frame.remember_region(change);
             }
@@ -187,6 +189,12 @@ impl Composition {
         let output = frame.output;
         self.children = crate::table(frame.children);
         Ok(output)
+    }
+
+    /// The slots that show a child, with its outermost template.
+    pub(crate) fn children(&self) -> impl Iterator<Item = (&SlotRef, &Mounted)> {
+        let children = self.children.iter();
+        children.filter_map(|(slot, child)| Some((slot, child.root.as_deref()?)))
     }
 
     /// Finds a painted template of a child, and the row that it shows.

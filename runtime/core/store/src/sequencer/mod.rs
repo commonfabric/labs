@@ -21,8 +21,8 @@ use crate::{
     binding::{Error, Result, Snapshot, Store, Writer},
     image::{self, MemoryImage},
     log::{
-        BatchRecord, EventOutcome, LoggedArgument, LoggedEvent, PlaneRecord, RefusalReason,
-        RemoteBasisEntry, read_batch,
+        BatchRecord, EventOutcome, LoggedArgument, LoggedEvent, LoggedProvenance, PlaneRecord,
+        RefusalReason, RemoteBasisEntry, read_batch,
     },
     schema::RelationKey,
 };
@@ -71,6 +71,8 @@ pub struct QueuedEvent {
     pub evidence: Option<Vec<u8>>,
     pub admitted_at_ms: i64,
     pub random_seed: [u8; 32],
+    /// What the session stated about the origin of the inputs.
+    pub provenance: Option<Box<LoggedProvenance>>,
 }
 
 impl QueuedEvent {
@@ -86,6 +88,7 @@ impl QueuedEvent {
             evidence: event.evidence.clone(),
             admitted_at_ms: event.admitted_at_ms,
             random_seed: event.random_seed,
+            provenance: event.provenance.clone(),
         }
     }
 
@@ -103,6 +106,7 @@ impl QueuedEvent {
             self.evidence.as_deref(),
             &self.arguments,
         )
+        .saturating_add(self.provenance.as_ref().map_or(0, |p| p.byte_len()))
     }
 
     pub(crate) fn into_logged(self, outcome: EventOutcome) -> LoggedEvent {
@@ -118,6 +122,7 @@ impl QueuedEvent {
             outcome,
             signer_id: None,
             signature: None,
+            provenance: self.provenance,
         }
     }
 }

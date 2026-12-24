@@ -47,9 +47,11 @@ use commonfabric_core_store::{
 use std::collections::BTreeMap;
 
 use super::compose::{Effects, Trail};
+use provenance::Origins;
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
+mod provenance;
 pub(in crate::directory) use issues::RuleRetry;
 pub(super) use issues::{RuleKey, Settled};
 
@@ -337,6 +339,7 @@ impl Live {
             evidence: None,
             admitted_at_ms: time as i64,
             random_seed: [0; 32],
+            provenance: None,
         };
         let prepared = binding::Reader::with_snapshot(&self.reader, time / 1000, || {
             self.execution().prepare(
@@ -588,6 +591,7 @@ impl Live {
                 evidence: None,
                 admitted_at_ms: time,
                 random_seed,
+                provenance: None,
             };
             let signed = peer.verified.invocation_proof(m);
             bytes = bytes.saturating_add(submission_len(queued.byte_len(), signed.as_ref()));
@@ -808,6 +812,10 @@ impl Live {
         {
             return Ok((self, Some(rejected(ReasonClass::Invalid)), None));
         }
+        let origins = match Origins::read(peer, message) {
+            Ok(origins) => origins,
+            Err(reason) => return Ok((self, Some(Outcome::Rejected { reason }), None)),
+        };
         let controls = ui.and_then(|_| {
             let id = branch.unwrap_or(0);
             self.application
@@ -873,6 +881,17 @@ impl Live {
         if branch.is_none() && self.await_call(peer, message)? {
             return Ok((self, None, None));
         }
+        let mut provenance = None;
+        let mut unknown = Vec::new();
+        if let Some(origins) = &origins {
+            let labels = LabelStore::open(self.core.store())?;
+            provenance = origins.logged(&labels);
+            // The entry of an event on a branch names only classes that the
+            // space has.
+            if branch.is_none() {
+                unknown = origins.unknown(&labels);
+            }
+        }
         let mut certificates = Vec::new();
         // Directory instances can receive an event before any subscription.
         if branch.is_none() {
@@ -905,7 +924,11 @@ impl Live {
         let mut argument_class = self.application.public;
         let mut capture_class = None;
         if branch.is_none()
-            && (home || direct_prompt || !certificates.is_empty() || bound.is_some())
+            && (home
+                || direct_prompt
+                || !certificates.is_empty()
+                || !unknown.is_empty()
+                || bound.is_some())
         {
             let (mut store, resume) = self.core.pause_rows()?;
             if home {
@@ -931,6 +954,13 @@ impl Live {
             }
             if bound.is_some() || direct_prompt {
                 argument_class = ids.pop().ok_or("Missing argument label")?;
+            }
+            if let Some(origins) = origins.as_ref().filter(|_| !unknown.is_empty()) {
+                labels.write(&mut store, |tx| {
+                    let mut classes = unknown.iter();
+                    classes.try_for_each(|class| tx.intern_class_shape(class).map(drop))
+                })?;
+                provenance = origins.logged(&labels);
             }
             self.core = resume(store)?;
         }
@@ -1180,7 +1210,8 @@ impl Live {
                     entry.queued_len_with_retry_key(&arguments, evidence, Some(&[0; 32]))
                 } else {
                     entry.queued_len(&arguments, evidence)
-                };
+                }
+                .saturating_add(provenance.as_ref().map_or(0, |p| p.byte_len()));
                 if submission_len(queued_len, signed.as_ref()) > limits.max_bytes {
                     release(&mut self.application)?;
                     let reason = call::Reason::detailed(call::Detail::Limit {
@@ -1196,6 +1227,7 @@ impl Live {
                     time,
                     seed,
                 );
+                queued.provenance = provenance;
                 let missing_evidence = message.evidence.is_none()
                     && settings.requires_review(installed.hash, &installed.plan, handler);
                 let prepared = if missing_evidence || branch.is_some() && message.evidence.is_some()
@@ -2125,6 +2157,7 @@ fn resolved_input_bytes_match_the_browser_record() {
         session_values: Default::default(),
         created_at: 1.,
         owning_row: None,
+        provenance: Default::default(),
         dependencies: vec![],
         arguments: [
             (
@@ -3139,7 +3172,13 @@ impl Execution<'_> {
                     &mut labels,
                 )
                 .ok_or(ReasonClass::Invalid)?;
-                if let Some((_, template)) = template {
+                if let Some((review, template)) = template {
+                    if cfg!(debug_assertions)
+                        && let Input::Verb(peer, message, ..) = input
+                        && review.positions == template.positions
+                    {
+                        provenance::check_captures(peer, message, &template.captures, &labels);
+                    }
                     let Value::Record(fields) = std::rc::Rc::make_mut(&mut argument.value) else {
                         return Err(ReasonClass::Invalid);
                     };
@@ -4312,6 +4351,7 @@ impl Response {
                 // Set when the event runs, after those before it.
                 admitted_at_ms: 0,
                 random_seed,
+                provenance: None,
             };
             if let Some(row) = &target.owning_row {
                 causes.extend(store.request_causes(row)?);
@@ -5042,6 +5082,7 @@ fn refused_export_upload_leaves_no_classes() -> HostResult<()> {
         evidence: None,
         admitted_at_ms: 7,
         random_seed: [0; 32],
+        provenance: None,
     };
     let mut effects = Effects::default();
     effects.staged_labels.push(shape);
@@ -5534,6 +5575,7 @@ impl super::Worker {
             } else {
                 vec![]
             },
+            statement: vec![],
         };
         let queued = entry.queue(
             hash.0,
@@ -5698,6 +5740,7 @@ fn oversized_render_slice_is_an_event_budget_refusal() {
         evidence: None,
         admitted_at_ms: 0,
         random_seed: [0; 32],
+        provenance: None,
     };
     let limit = BatchLimits::default().max_bytes;
     for paired in [None, Some(128)] {
@@ -5807,6 +5850,7 @@ fn expired_pair_refuses_both_then_another_writer_indexes_a_setter_despite_send_r
             evidence: None,
             admitted_at_ms: now() as i64,
             random_seed: [i; 32],
+            provenance: None,
         };
         let mut edit = EventOverlay::new(EventOutcome::Accepted(vec![]));
         let mut row = empty([n; 32], [0; 32], 0, &store.indexes(relation)?);

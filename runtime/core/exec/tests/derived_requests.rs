@@ -218,6 +218,7 @@ impl Fixture {
             evidence: None,
             admitted_at_ms: time,
             random_seed: [0; 32],
+            provenance: None,
         }
     }
 

@@ -540,6 +540,7 @@ impl Counter {
             session_values: vec![],
             owning_row: None,
             dependencies: vec![],
+            statement: vec![],
         });
         send(session, event.encode().unwrap()).await;
         let reply = ServerMessage::decode(&receive(session).await);

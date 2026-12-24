@@ -3455,6 +3455,7 @@ export const Note=pattern((s:PatternState<State>)=>({[UI]:<cf-code-editor $value
             evidence: None,
             admitted_at_ms: 0,
             random_seed: [0; 32],
+            provenance: None,
         })
         .collect();
     let report = seq

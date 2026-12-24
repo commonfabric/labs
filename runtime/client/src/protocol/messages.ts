@@ -45,6 +45,8 @@ export interface SubscribeMessage extends Session {
    * A new session starts without them (CLIENT-7).
    */
   readonly sessionValues?: Bytes;
+  /** What the core states about the origin of `sessionValues`. */
+  readonly provenance?: Bytes;
 }
 
 /** Moves a subscription's window. */
@@ -80,6 +82,12 @@ export interface EventMessage extends Session {
   readonly sessionValues: Bytes;
   readonly dependencies: readonly string[];
   readonly evidence?: Bytes;
+  /**
+   * What the core states about the control and the origin of the values. Only
+   * the core and the server read it. It starts with the number of the delivery
+   * that the page showed.
+   */
+  readonly statement?: Bytes;
 }
 
 /** One event's outcome, carried in the same frame as its confirmed effects. */

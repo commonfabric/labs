@@ -91,6 +91,7 @@ fn t_store_30_sequencer_commits_the_signer_and_log_together() {
                 evidence: Some(vec![3; 3309]),
                 admitted_at_ms: 1,
                 random_seed: [1; 32],
+                provenance: None,
             };
             let mut options = BatchOptions::default();
             let signer = Box::new(if ingress == 3 { other } else { key });

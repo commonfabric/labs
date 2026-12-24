@@ -254,6 +254,7 @@ async fn exercise_editors(source: &str) {
             session_values: vec![],
             dependencies: vec![],
             evidence: None,
+            statement: vec![],
         })
         .encode()
         .unwrap()

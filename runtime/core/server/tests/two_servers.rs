@@ -576,6 +576,7 @@ fn event(principal: Key, ingress: u64) -> QueuedEvent {
         evidence: None,
         admitted_at_ms: NOW as i64,
         random_seed: [8; 32],
+        provenance: None,
     }
 }
 

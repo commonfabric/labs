@@ -2189,6 +2189,7 @@ mod tests {
             evidence: None,
             admitted_at_ms: 1,
             random_seed: [1; 32],
+            provenance: None,
         };
         let report = Sequencer::open(&mut store, Default::default())?.submit_with_image(
             vec![event(1), event(2)],

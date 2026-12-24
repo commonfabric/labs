@@ -453,6 +453,7 @@ impl Fixture {
             evidence,
             admitted_at_ms: self.now_ms,
             random_seed: [0; 32],
+            provenance: None,
         };
         d.run_compiled(
             self.outbox.as_mut().unwrap(),

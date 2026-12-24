@@ -1031,6 +1031,7 @@ impl Roots {
                 viewer,
                 None,
                 secret.expect("standalone deployment"),
+                |_, _| {},
             ),
         })
     }

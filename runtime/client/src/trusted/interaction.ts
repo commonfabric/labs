@@ -19,6 +19,7 @@ import {
   FrameWriter,
   readEnvelope,
 } from "../protocol/binary.ts";
+import { statementTag } from "../protocol/codec.ts";
 import { editorOccurrence } from "../protocol/collaborative.ts";
 import {
   lockModes,
@@ -411,6 +412,8 @@ export interface Event extends Stamp {
     | { kind: "export" }
     | { kind: "space"; surface: number }
     | { kind: "guest"; taint: Bytes };
+  /** What the core states with the event. The signature covers it. */
+  statement?: Bytes;
 }
 export interface Save extends Stamp {
   kind: "save";
@@ -506,6 +509,11 @@ function data(e: Event) {
     w.blob(e.sessionScopeValues);
   });
 }
+/** An event without a statement has the signature that every server expects. */
+function signedData(e: Event) {
+  const { statement } = e;
+  return statement ? cat(data(e), payload((w) => w.blob(statement))) : data(e);
+}
 function review(a: Review, signing: boolean) {
   return payload((w) => {
     w.bytes(fixed(a.templateHash));
@@ -585,7 +593,8 @@ function unsigned(i: Interaction) {
       check(
         [1, 2, 3].includes(a.surface) && i.branch === undefined &&
           !i.afterBurstId && !i.sealedBurst && !i.target.owningRow &&
-          !i.dependencies.length && !i.sessionScopeValues.length,
+          !i.dependencies.length && !i.sessionScopeValues.length &&
+          !i.statement,
       );
       w.u8(2);
       w.u8(a.surface);
@@ -600,7 +609,9 @@ function unsigned(i: Interaction) {
 export function encodeSigned(i: Signed) {
   const w = unsigned(i);
   w.bytes(fixed(i.signature, SIGNATURE_LENGTH));
-  return w.finishMessage();
+  return w.finishMessage(
+    i.kind === "event" && i.statement ? [[statementTag, i.statement]] : [],
+  );
 }
 function readAuthority(r: FrameReader): Event["authority"] {
   switch (r.u8()) {
@@ -697,7 +708,16 @@ export function decodeSigned(bytes: Bytes): Signed {
   const r = new FrameReader(body, "payload");
   const i = readAction(kind, r);
   const signature = r.bytes(SIGNATURE_LENGTH);
-  check(!r.endMessage((tag) => check(tag !== 6)).session);
+  let statement: Bytes | undefined;
+  check(
+    !r.endMessage((tag, value) => {
+      check(tag !== 6);
+      if (tag !== statementTag) return;
+      check(!statement && value.length > 0);
+      statement = value;
+    }).session,
+  );
+  if (i.kind === "event" && statement) i.statement = statement;
   unsigned(i);
   return { ...i, signature };
 }
@@ -759,7 +779,7 @@ export function signingPayload(
     i.planHash,
     stamp,
     ordering(i),
-    hash(data(i)),
+    hash(signedData(i)),
   );
   switch (a.kind) {
     case "export":
@@ -1155,6 +1175,8 @@ export function signInvocation(
       sessionScopeValues: request.sessionValues,
       dependencies: dependencyBytes(request.dependencies),
       authority,
+      // The log of a space event has no place for it.
+      statement: reviewedSpace ? undefined : request.statement,
     },
     binding.sessionAnchor,
     key,

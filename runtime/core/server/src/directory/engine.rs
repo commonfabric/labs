@@ -4050,6 +4050,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                     session_values: Default::default(),
                     created_at: crate::lifecycle::now() as f64,
                     owning_row: None,
+                    provenance: Default::default(),
                     arguments: if budget || links || editor.is_some() {
                         Default::default()
                     } else {

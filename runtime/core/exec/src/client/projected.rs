@@ -372,6 +372,21 @@ pub(super) struct Windows {
 }
 
 impl Windows {
+    /// The children that are drawn, each with the slot that shows it.
+    pub(super) fn parts(&self) -> impl Iterator<Item = provenance::Part<'_>> {
+        self.entries.iter().filter_map(|entry| {
+            let mut slot = entry.parent.clone();
+            let owner = slots::explicit(&mut slot.instance);
+            let in_page = *owner & slots::CHILD != 0;
+            *owner &= !slots::CHILD;
+            Some(provenance::Part {
+                in_page,
+                slot,
+                root: self.renderer.root(entry.id)?,
+            })
+        })
+    }
+
     pub(super) fn occurrence(
         &self,
         painted: &InstanceRef,
@@ -432,6 +447,7 @@ impl Windows {
         counters: &mut EvalCounters,
         ids: &mut PlanTable<u32, u32>,
     ) -> Result<Vec<Command>, Refusal> {
+        self.renderer.share_typed(subscriptions);
         let mut output = vec![];
         let old_texts = std::mem::take(&mut self.texts);
         let mut old = std::mem::take(&mut self.entries);

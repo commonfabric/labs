@@ -495,6 +495,7 @@ fn cold_bound_input_and_first_event_charge_external_reads_to_the_store() -> Host
                 evidence: None,
                 dependencies: vec![],
                 session_values: vec![],
+                statement: vec![],
             };
             queue.request(session, ClientMessage::Event(event), 1)?;
             Some(queue.take_step().unwrap().batch().unwrap())
@@ -1224,6 +1225,7 @@ export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}<
             evidence: None,
             dependencies: vec![],
             session_values: vec![],
+            statement: vec![],
         };
         queue.request(session.clone(), ClientMessage::Event(event), 1)?;
         sessions.push((session, output));

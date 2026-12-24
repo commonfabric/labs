@@ -279,6 +279,16 @@ impl BrowserMounts {
         }
     }
 
+    /// The texts that the person entered in the fields of the page.
+    pub(crate) fn typed(&self) -> &render::Typed {
+        &self.renderer.typed
+    }
+
+    /// Counts texts together with the rest of the page.
+    pub(crate) fn share_typed(&mut self, page: &Self) {
+        self.renderer.typed = page.renderer.typed.clone();
+    }
+
     /// Moves the mounts of one subscription out.
     pub(crate) fn take(&mut self, id: u32) -> Self {
         let taken = self.entries.remove(&id).map(|it| (id, it));

@@ -117,6 +117,34 @@ function dictionaries(read: FrameReader) {
 
 const eventPlanTag = 1;
 
+/** The feature of a server that reads what the core states with an event. */
+export const eventProvenance = "event-provenance";
+export const statementTag = 12;
+
+function readStatement(value: Bytes, previous: Bytes | undefined) {
+  if (previous || value.length < 8) throw new TypeError("Invalid statement");
+  return value;
+}
+
+/**
+ * Removes the number of the delivery that the page showed, before an event goes
+ * out on another connection. The numbers start again there.
+ */
+export function withoutDelivery(bytes: Bytes): Bytes {
+  const event = decodeMessage(bytes);
+  if (event.kind !== "event" || !event.statement) return bytes;
+  const start = event.statement.byteOffset - bytes.byteOffset;
+  return bytes.slice().fill(0, start, start + 8);
+}
+
+/** States which delivery the page showed when the person made an event. */
+export function withDelivery(event: EventMessage, delivery: bigint) {
+  if (!event.statement) return event;
+  const statement = event.statement.slice();
+  new DataView(statement.buffer).setBigUint64(0, delivery, true);
+  return { ...event, statement };
+}
+
 /** Encodes a session message with its tagged fields. */
 export function encodeMessage(message: RowMessage): Bytes {
   const writer = new FrameWriter();
@@ -331,6 +359,12 @@ export function encodeMessage(message: RowMessage): Bytes {
     if (message.sessionValues?.length) {
       extensions.push([10, message.sessionValues]);
     }
+    if (message.provenance?.length) {
+      extensions.push([statementTag, message.provenance]);
+    }
+  }
+  if (message.kind === "event" && message.statement?.length) {
+    extensions.push([statementTag, message.statement]);
   }
   if (
     message.kind === "save" || message.kind === "saved" ||
@@ -380,8 +414,10 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
   let branch: bigint | undefined;
   if (message.kind === "event") {
     let planHash: string | undefined;
+    let statement: Bytes | undefined;
     const route = reader.endMessage((tag, value) => {
       if (tag === 6) branch = readBranch(value, branch);
+      if (tag === statementTag) statement = readStatement(value, statement);
       if (tag !== eventPlanTag) return;
       if (planHash !== undefined || value.length !== 32) {
         throw new TypeError("Invalid event plan hash");
@@ -393,6 +429,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
       ...route,
       ...(planHash !== undefined && { planHash }),
       ...(branch !== undefined && { branch }),
+      ...(statement && { statement }),
     };
   } else if (
     message.kind === "first" || message.kind === "frame" ||
@@ -405,6 +442,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
     let rows: boolean | undefined;
     let projection: number[] | undefined;
     let sessionValues: Bytes | undefined;
+    let provenance: Bytes | undefined;
     const route = reader.endMessage((tag, value) => {
       if (message.kind === "subscribe" && tag === 6) {
         branch = readBranch(value, branch);
@@ -421,6 +459,10 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
           throw new TypeError("Invalid session values");
         }
         sessionValues = value;
+        return;
+      }
+      if (message.kind === "subscribe" && tag === statementTag) {
+        provenance = readStatement(value, provenance);
         return;
       }
       if (message.kind === "subscribe" && (tag === 3 || tag === 4)) {
@@ -473,6 +515,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
         ...(rows ? { rows } : {}),
         ...(projection ? { projection } : {}),
         ...(sessionValues ? { sessionValues } : {}),
+        ...(provenance ? { provenance } : {}),
       };
     }
     if (
