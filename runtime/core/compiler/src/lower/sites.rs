@@ -353,7 +353,22 @@ pub(super) fn paths(
             .then(|| format!("{root}{}{}", site.prefix, site.number))
             .filter(|path| locked(path) && !locked(name));
         if uses[name] > 1 && old.is_none() {
-            let example = match site.prefix {
+            let error = |start, message| {
+                graph.error(owner.file, Span::new(start, start), "PLAN-12", message)
+            };
+            let other = sites
+                .iter()
+                .zip(&names)
+                .find(|(other, used)| *used == name && other.start != site.start)
+                .map_or(site.start, |(other, _)| other.start);
+            let other = error(other, String::new());
+            let (call, reference) = site.target.split_once(':').unwrap_or((&site.target, ""));
+            let (call, example) = if matches!(call, "call" | "slot") {
+                (reference, String::new())
+            } else {
+                (call, format!(", such as `const first = {call}(...)`"))
+            };
+            let hint = match site.prefix {
                 // Other JSX cannot show a constant that holds an element.
                 SLOT => {
                     " A child in a view has the name of the constant for its reference, such as \
@@ -366,17 +381,12 @@ pub(super) fn paths(
                 }
                 _ => "",
             };
-            let kind = match site.prefix {
-                REQUEST | CALL | SLOT => "request or child",
-                _ => "call",
-            };
-            return Err(graph.error(
-                owner.file,
-                Span::new(site.start, site.start),
-                "PLAN-12",
+            return Err(error(
+                site.start,
                 format!(
-                    "The compiler cannot tell this {kind} from another one here. Give each one a \
-                     constant with its own name.{example}"
+                    "The compiler cannot tell `{call}` here from the one at line {}, column {}. \
+                     Give each one a constant with its own name{example}.{hint}",
+                    other.line, other.column
                 ),
             ));
         }

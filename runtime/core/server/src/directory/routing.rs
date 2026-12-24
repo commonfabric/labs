@@ -12792,10 +12792,10 @@ export default pattern((s: PatternState<State>) => {{
             "{result:?}"
         );
         assert_eq!(started.as_ref(), Ok(&lock));
-        let edited = source("", &format!("{two} + {one}"));
+        let other_order = source("", &format!("{two} + {one}"));
         for lock_mode in [LockMode::Check, LockMode::Update] {
             assert_eq!(
-                check(&space_of_two, None, &edited, lock_mode).await?,
+                check(&space_of_two, None, &other_order, lock_mode).await?,
                 Err("PLAN-12".to_owned())
             );
         }

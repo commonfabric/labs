@@ -713,10 +713,17 @@ fn calls_that_share_a_name_need_constants() {
             "{{searchText(s.items, s.text, {{fields: (row) => [row.{fields}]}}).slice(0, 3).map((hit) => <p>{{hit.row.title}}</p>)}}"
         )
     };
-    let shown = format!("<div>{}{}</div>", search("title"), search("note"));
+    let shown = format!("<div>{}\n{}</div>", search("title"), search("note"));
     let source = calls("", &[]).replace("<div></div>", &shown);
     let message = refused(compile(&source, None, LockMode::Init), "PLAN-12");
-    assert!(message.contains("this call from another"), "{message}");
+    let line = source.lines().position(|l| l.starts_with("{searchText"));
+    let line = line.unwrap() + 1;
+    let place = format!("`searchText` here from the one at line {line}, column 2.");
+    assert!(message.contains(&place), "{message}");
+    assert!(
+        message.contains("`const first = searchText(...)`"),
+        "{message}"
+    );
     first(&calls("", &[TITLES, NOTES_FOUND]));
 
     let branches = |one: &str, two: &str| {
@@ -728,7 +735,7 @@ fn calls_that_share_a_name_need_constants() {
     let set = "s.one = s.make({title});";
     let response = compile(&branches(set, set), None, LockMode::Init);
     let message = refused(response, "PLAN-12");
-    assert!(message.contains("a constant with its own"), "{message}");
+    assert!(message.contains("tell `make` here"), "{message}");
     assert!(
         message.contains("the constant inside each branch"),
         "{message}"
