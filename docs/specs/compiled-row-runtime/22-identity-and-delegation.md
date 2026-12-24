@@ -426,7 +426,8 @@ to enter on a device, and IDENT-10 alone would let them link none.
   3. An event is admitted when its verb is covered by each link. An event that
      a rule sends because of an admitted event needs no verb in the scope of a
      link: the pattern decides what the admitted verb leads to. Points 1 and 2
-     apply to it.
+     apply to it. If a handler sends an event to a verb of another instance,
+     each link covers that verb as well.
   4. Its user-scope partition is the first issuer's.
 
   An entry for the delegate in a member relation adds nothing to such a

@@ -46,8 +46,9 @@ rules and the commit.
 | An agent, a sender, a restricted session | no | exported verbs | senders only |
 | Evidence, effects, new instances | no | yes; one new instance for each event | yes |
 | Paired edits, branches, a system verb | no | yes | no |
-| A call to another instance as the only change | yes | yes, not for agents, branches or receivers with effects | "unsupported" |
-| Several calls, a call and a write, a call from a called handler | yes | `policy` | "unsupported" |
+| A call to another instance as the only change | yes | yes, not for branches or receivers with effects | "unsupported" |
+| Several calls, a call and a write | yes | `policy` | "unsupported" |
+| A call from a called handler | yes | `policy`, except for one call from a verb that a limited session calls from another space | "unsupported" |
 | A called handler that uses a `PerSession` value | "Unbound provider session" | `policy` | "unsupported" |
 | An instance on another server, a call into another space | no | yes | no |
 | An event of a rule (`once`, `agent`), as creator or as the person | no | yes, needs a writer | yes, needs a writer |
@@ -190,11 +191,11 @@ quickly would fail after 7.
 **4a. Calls, on the server.** (+650/-450) Replace the branch for a single
 `SendMember` in `prepare` by a loop over `Participant`s that share one amount of
 fuel, as `Transaction::deliver` does. It accepts several calls, calls with
-writes, calls from a called handler, agents, restricted sessions, branches, and
-receivers with effects or new instances. An argument keeps its label, which the
-branch cannot pass on: it refuses every argument that is not public, and so
-every one that an agent states, because that has the agent's read limit. Each
-write of each receiver gets the check of 1. *Tests,* `event_paths.rs`,
+writes, calls from a called handler, branches, and receivers with effects or new
+instances. An argument keeps its label, which the branch cannot pass on: it
+refuses every argument that is not public. What a session states has the limit
+of what it may read, if it has one (IDENT-26), and so is refused too. Each write
+of each receiver gets the check of 1. *Tests,* `event_paths.rs`,
 `member_delivery.rs`: two calls and a write commit together, also for an agent;
 a number that an agent states arrives with its label; if the caller may not read
 one receiver, nothing is committed.

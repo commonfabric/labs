@@ -1703,6 +1703,57 @@ async fn a_call_by_an_agent_has_the_limits_of_its_grant() {
     spaces.stop().await;
 }
 
+/// The counter is in the space of the board.
+#[tokio::test]
+async fn an_agent_calls_a_verb_that_calls_another_instance() {
+    let board = r#"
+import {pattern,handler,type PatternState,type Default,type InstanceRef,type Verb,UI}
+    from "@commonfabric/pattern-language";
+interface Counter {n:number;put:Verb<{by:number}>}
+type CountState = {n:Default<number,0>};
+const put = handler<{by:number},CountState>(({by},s)=>{s.n=s.n+by;});
+export const Count = pattern<CountState,Counter>((s:PatternState<CountState>)=>({
+    n:s.n,put:put(s),[UI]:<p>{s.n}</p>
+}));
+type State = {count?:InstanceRef<Counter>};
+const start = handler<void,State>((_,s)=>{
+    const count: InstanceRef<Counter> = Count({n:0});
+    s.count=count;
+});
+const add = handler<{by:number},State>((_,{count})=>{
+    if (count===undefined) throw new Error("Not started.");
+    count.put({by:1});
+});
+const reset = handler<{},State>((_,s)=>{s.count=undefined;});
+export const Board = pattern((s:PatternState<State>)=>({
+    n:s.count?.n??0,add:add(s),start:start(s),reset:reset(s),[UI]:<p>{s.count?.n??0}</p>
+}));
+"#;
+    let mut spaces = Spaces::with(board, VIEW).await;
+    let started = spaces.direct("start", vec![]).await;
+    assert_eq!(refused(&started), None, "{started:?}");
+    let query = "SELECT id FROM instances WHERE id<>?";
+    let made = spaces
+        .database(spaces.board)
+        .query_row(query, [spaces.board.1], |row| row.get(0));
+    let counter = (spaces.board.0, made.unwrap());
+    let counter = described(&mut spaces.tab, counter).await;
+    let mut verbs = vec![
+        (spaces.view_shape.lineage.0, "addOne".into()),
+        (spaces.board_shape.lineage.0, "add".into()),
+    ];
+    for (n, expected) in [(0.0, Some(ReasonClass::Policy)), (1.0, None)] {
+        let covered = Covered::Only(verbs.clone());
+        let mut agent = agent(&spaces, scope(&[10, 11], covered, Ceiling::Writer)).await;
+        let event = spaces.exported("addOne", []);
+        let called = reply(&mut agent, event).await;
+        assert_eq!(refused(&called), expected, "{called:?}");
+        spaces.count(n).await;
+        verbs.push((counter.lineage.0, "put".into()));
+    }
+    spaces.stop().await;
+}
+
 /// A call changes what an instance in a third space reads. The event of its
 /// `once` call runs as the creator of that instance, whoever made the change.
 /// That of its `agent` call runs for the person who made it, within the grant of
