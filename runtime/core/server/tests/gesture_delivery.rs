@@ -5500,6 +5500,7 @@ import {
 } from "@commonfabric/pattern-language";
 
 interface ChildInput {
+  label: string;
   add: Verb<{ text: string }>;
   open: PerSession<Default<boolean, false>>;
 }
@@ -5509,7 +5510,7 @@ const toggle = handler<void, Pick<ChildInput, "open">>((_, s) => {
 const Controls = pattern((s: PatternState<ChildInput>) => ({
   [UI]: (
     <div>
-      <span>{s.open ? "open" : "closed"}</span>
+      <span>{s.label}:{s.open ? "open" : "closed"}</span>
       <button type="button" onClick={toggle(s)}>Toggle</button>
       <button type="button" onClick={() => s.add({ text: "hello" })}>Add</button>
     </div>
@@ -5530,7 +5531,7 @@ export default pattern((s: PatternState<Root>) => ({
   note: s.note,
   [UI]: (
     <main>
-      <Controls add={seed(s)} />
+      <Controls label={s.title} add={seed(s)} />
       <p>{s.message}</p>
     </main>
   ),
@@ -5539,26 +5540,26 @@ export default pattern((s: PatternState<Root>) => ({
 
     // Order 1: Toggle first, then Add.
     let mut app = Harness::install(compile(source), &[1, 2]).await;
-    assert_eq!(app.view(0).one("span").text, "closed");
-    assert_eq!(app.view(1).one("span").text, "closed");
+    assert_eq!(app.view(0).one("span").text, "Board:closed");
+    assert_eq!(app.view(1).one("span").text, "Board:closed");
     assert_eq!(app.view(0).one("p").text, "");
 
     let toggled = app.fire(0, click("Toggle")).await;
     assert!(toggled.submission.event.is_none());
-    assert_eq!(app.view(0).one("span").text, "open");
-    assert_eq!(app.view(1).one("span").text, "closed");
+    assert_eq!(app.view(0).one("span").text, "Board:open");
+    assert_eq!(app.view(1).one("span").text, "Board:closed");
 
     let added = app.fire(0, click("Add")).await;
     assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
     assert_eq!(app.view(0).one("p").text, "hello");
     assert_eq!(app.view(1).one("p").text, "hello");
     // Viewer 0 keeps its local open state across parent commits; viewer 1 stays closed.
-    assert_eq!(app.view(0).one("span").text, "open");
-    assert_eq!(app.view(1).one("span").text, "closed");
+    assert_eq!(app.view(0).one("span").text, "Board:open");
+    assert_eq!(app.view(1).one("span").text, "Board:closed");
 
     let toggled_back = app.fire(0, click("Toggle")).await;
     assert!(toggled_back.submission.event.is_none());
-    assert_eq!(app.view(0).one("span").text, "closed");
+    assert_eq!(app.view(0).one("span").text, "Board:closed");
     app.shutdown().await;
 
     // Order 2: Add first, then Toggle, then reload.
@@ -5567,16 +5568,16 @@ export default pattern((s: PatternState<Root>) => ({
     assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
     for viewer in [0, 1] {
         assert_eq!(app.view(viewer).one("p").text, "hello");
-        assert_eq!(app.view(viewer).one("span").text, "closed");
+        assert_eq!(app.view(viewer).one("span").text, "Board:closed");
     }
 
     let toggled = app.fire(0, click("Toggle")).await;
     assert!(toggled.submission.event.is_none());
-    assert_eq!(app.view(0).one("span").text, "open");
-    assert_eq!(app.view(1).one("span").text, "closed");
+    assert_eq!(app.view(0).one("span").text, "Board:open");
+    assert_eq!(app.view(1).one("span").text, "Board:closed");
 
     app.reload(0).await;
     assert_eq!(app.view(0).one("p").text, "hello");
-    assert_eq!(app.view(0).one("span").text, "closed");
+    assert_eq!(app.view(0).one("span").text, "Board:closed");
     app.shutdown().await;
 }

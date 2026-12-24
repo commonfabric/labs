@@ -885,9 +885,10 @@ impl Windows {
                     )
                 })
                 .flatten();
-            let mut world = session_world.clone().unwrap_or_default();
-            if session_world.is_some() {
-                refresh_session_views(
+            let has_session = session_world.is_some();
+            let mut world = session_world.unwrap_or_default();
+            if has_session {
+                match refresh_session_views(
                     &child,
                     &mut world,
                     captured,
@@ -900,7 +901,14 @@ impl Windows {
                     evaluator.identity,
                     labels,
                     counters,
-                )?;
+                ) {
+                    Ok(()) => {}
+                    Err(Refusal::Refused) => {
+                        // Leave the previous entry in `old` for the removal pass.
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             let bindings = Default::default();
             let authority = Default::default();
@@ -1002,7 +1010,7 @@ impl Windows {
                 host_instance,
                 plan: m.plan,
                 verbs,
-                session_world,
+                session_world: has_session.then_some(world),
             });
         }
         for place in undrawn {
@@ -1259,20 +1267,25 @@ fn refresh_session_views(
             | Operator::Input { .. } => false,
             _ => true,
         });
-        if params_ready
-            && nodes_ready
-            && let Ok(mut live) =
-                local_eval
-                    .as_view()
-                    .query(query_id, &[], labels, BUDGET, counters)
-        {
-            if let Some(prev) = delivered.get(&(query_id, 0))
-                && prev.rows.len() == 1
-                && live.rows.len() == 1
+        if params_ready && nodes_ready {
+            match local_eval
+                .as_view()
+                .query(query_id, &[], labels, BUDGET, counters)
             {
-                live.rows[0].id = prev.rows[0].id;
+                Ok(mut live) => {
+                    if let Some(prev) = delivered.get(&(query_id, 0))
+                        && prev.rows.len() == 1
+                        && live.rows.len() == 1
+                    {
+                        live.rows[0].id = prev.rows[0].id;
+                    }
+                    delivered.insert((query_id, 0), live);
+                }
+                Err(err) => {
+                    delivered.remove(&(query_id, 0));
+                    return Err(err);
+                }
             }
-            delivered.insert((query_id, 0), live);
         }
     }
     if let Some(inputs) = policy.children.get(&plan) {
