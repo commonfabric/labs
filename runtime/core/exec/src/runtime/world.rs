@@ -367,6 +367,12 @@ impl World {
             + self.rows.slices.borrow().bytes()
             + self.rows.keyed.borrow().estimated_bytes()
     }
+
+    /// Drops the indexes of filters, which a later read builds again. A host
+    /// calls this before it gives up an image that is too large with them.
+    pub fn forget_filters(&mut self) {
+        *self.rows.cache.get_mut() = Default::default();
+    }
 }
 
 /// Installed repeatable sink and the labels governing each derived request.

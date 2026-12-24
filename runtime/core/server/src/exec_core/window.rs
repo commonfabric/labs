@@ -853,6 +853,9 @@ impl super::Worlds {
                 return Some(Err((ReadFailure { cause, bound: None }, false)));
             }
         }
+        if retain && world.projection_bytes() > PAGE_BYTES {
+            world.forget_filters();
+        }
         if retain && world.member_queries.is_empty() && world.projection_bytes() <= PAGE_BYTES {
             if self.windows.len() == 4 {
                 self.windows.pop_front();

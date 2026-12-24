@@ -877,14 +877,18 @@ impl Worlds {
         }
         // The row table accounts for only dirty rows after the first read.
         // Secondary indexes may grow even on a read with no changed rows.
-        projection.retained_bytes = projection.world.projection_bytes()
-            + projection.pages.bytes
+        let beside = projection.pages.bytes
             // Expired rows are still reference targets even though they
             // have no decoded row in the world.
             + projection.references.len() * size_of::<([u8; 32], RelationId)>()
             + projection.expired.len() * size_of::<RelationId>()
             + projection.classes.len() * 128
             + projection.local_classes.len() * 128;
+        projection.retained_bytes = projection.world.projection_bytes() + beside;
+        if projection.retained_bytes > MAX_CACHED_PROJECTION_BYTES {
+            projection.world.forget_filters();
+            projection.retained_bytes = projection.world.projection_bytes() + beside;
+        }
         let mut bytes = projection.retained_bytes;
         if rows > MAX_CACHED_PROJECTION_ROWS || bytes > MAX_CACHED_PROJECTION_BYTES {
             if bytes > MAX_ACTIVE_BYTES
