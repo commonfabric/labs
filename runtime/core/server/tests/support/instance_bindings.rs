@@ -3448,10 +3448,10 @@ async fn a_button_does_not_skip_the_review_that_a_verb_needs() {
     server.stop().await;
 }
 
-// CLIENT-70. The handler of a rule can also be a verb that needs a reviewed
-// press, or the writer of a field that does. No press causes the run when a
-// member joins, so it is refused. The person joins, and the space keeps the
-// refused event.
+// CLIENT-70 and T-LABEL-38. The handler of a rule can also be a verb that needs
+// a reviewed press, or the writer of a field that does. No press causes the run
+// when a member joins, so it is refused. The person joins, and the space keeps
+// the refused event.
 #[tokio::test]
 async fn a_rule_on_joining_does_not_skip_the_review_that_a_verb_needs() {
     use commonfabric_core_store::log::{EventOutcome, RefusalReason};
@@ -3471,19 +3471,27 @@ export const Page=pattern((s:PatternState<State>)=>{
     let lock = pattern(&mut owner, space, source, 1).await;
     let app = instance(&mut owner, space, &lock, 2, &[]).await;
     let writer = r#"
-import {handler,members,onInsert,pattern,type Default,type PatternState,type Principal,type TrustedActionWrite}
-    from "@commonfabric/pattern-language";
+import {handler,members,onInsert,pattern,type Default,type PatternState,type Principal,
+    type TrustedActionUiContract,type TrustedActionWrite} from "@commonfabric/pattern-language";
 type State={last:TrustedActionWrite<Default<string,"none">,typeof record,"Record","Joined">};
 type Entry={role:"sender"|"reader"|"writer"|"owner";subject?:Principal};
 const record=handler<Entry,State>((_,s)=>{s.last="joined";});
 export const Page=pattern((s:PatternState<State>)=>{
     const joined=record(s);
     onInsert(members(),joined);
-    return {last:s.last};
+    return {record:joined,last:s.last};
 });
 "#;
+    // An event with this contract needs the press for any write.
+    let field = r#"TrustedActionWrite<Default<string,"none">,typeof record,"Record","Joined">"#;
+    let event = r#"handler<TrustedActionUiContract<Entry,"Record","Joined">,"#;
+    let contract = writer
+        .replace(field, r#"Default<string,"none">"#)
+        .replace("handler<Entry,", event);
     let writer = pattern(&mut owner, space, writer, 3).await;
     let writer = instance(&mut owner, space, &writer, 4, &[]).await;
+    let contract = pattern(&mut owner, space, &contract, 5).await;
+    let contract = instance(&mut owner, space, &contract, 6, &[]).await;
     let counts = lock.views.active["entry#Page.counts"];
     let join = |n| SpaceVerb::Grant(person(n), Role::Reader);
     commit(&mut owner, space, 230, join(3)).await;
@@ -3516,13 +3524,17 @@ export const Page=pattern((s:PatternState<State>)=>{
     let database = rusqlite::Connection::open(data.join("space.sqlite")).unwrap();
     let last = "SELECT outcome FROM events WHERE substr(target,1,32)=?1
         ORDER BY ingress DESC LIMIT 1";
-    for instance in [app, writer] {
+    for (instance, reason) in [
+        (app, ReasonClass::Evidence),
+        (writer, ReasonClass::Policy),
+        (contract, ReasonClass::Evidence),
+    ] {
         let outcome: Vec<u8> = database
             .query_row(last, [&instance.1[..]], |row| row.get(0))
             .unwrap();
         assert_eq!(
             EventOutcome::decode(&outcome).unwrap(),
-            EventOutcome::Refused(RefusalReason::class(ReasonClass::Evidence))
+            EventOutcome::Refused(RefusalReason::class(reason))
         );
     }
 }

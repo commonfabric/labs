@@ -4430,22 +4430,6 @@ impl Live {
                 getrandom::fill(&mut seed)?;
                 let queued = entry.queue(row.plan.0, vec![], None, time, seed);
                 let prepared = if reviewed {
-                    // Nobody is shown this refusal, so the log has it. The
-                    // configuration names an exported verb by its own number.
-                    let name = match handler.exported_verb {
-                        Some(verb) => format!("Verb {}", verb.0),
-                        None => format!("Handler {}", rule.handler.0),
-                    };
-                    crate::auth::log_error(
-                        &format!(
-                            "Rule did not run for a new member in {}",
-                            crate::auth::redacted_space(&self.core.space_id())
-                        ),
-                        format!(
-                            "{name} of plan {} needs a reviewed press",
-                            crate::auth::hex(&installed.hash.0)
-                        ),
-                    );
                     Err(ReasonClass::Evidence)
                 } else {
                     self.execution().run(
@@ -4458,6 +4442,23 @@ impl Live {
                     )
                 };
                 let prepared = prepared.unwrap_or_else(|reason| {
+                    // Nobody is shown this refusal, so the log has it. The
+                    // configuration names an exported verb by its own number.
+                    let name = match handler.exported_verb {
+                        Some(verb) => format!("Verb {}", verb.0),
+                        None => format!("Handler {}", rule.handler.0),
+                    };
+                    crate::auth::log_error(
+                        &format!(
+                            "Rule did not run for a new member in {}",
+                            crate::auth::redacted_space(&self.core.space_id())
+                        ),
+                        format!(
+                            "{name} of plan {} was refused as {}",
+                            crate::auth::hex(&installed.hash.0),
+                            reason.name()
+                        ),
+                    );
                     (
                         EventOverlay::new(EventOutcome::Refused(RefusalReason::class(reason))),
                         vec![],
