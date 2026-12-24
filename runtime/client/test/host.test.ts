@@ -252,6 +252,7 @@ function fixture(
       | "shutdownTimeoutMs"
       | "releaseCore"
       | "onLoadingChange"
+      | "onSubscriptionRefused"
       | "onTick"
       | "confirmReview"
       | "recoverEvents"
@@ -2246,6 +2247,30 @@ describe("host", () => {
         delta: empty,
       }]));
       expect(f.loading).toEqual([[1, true], [1, false], [1, true], [1, false]]);
+    });
+
+    it("gives the embedder the limit that a refused view reached", () => {
+      const refusals: unknown[][] = [];
+      const f = fixture(undefined, {
+        onSubscriptionRefused: (...refusal) => refusals.push(refusal),
+      });
+      f.open();
+      const request = f.transport.sent.at(-1)!;
+      if (request.kind !== "subscribe") {
+        throw new Error("Expected a subscribe request");
+      }
+      const refusal = {
+        kind: "refusal",
+        seq: 1n,
+        subId: 1,
+        requestId: request.requestId,
+        reason: "refused",
+        code: "budget",
+        bound: { limit: "fuel", value: 16_777_216n },
+      } as const;
+      f.transport.receive(refusal);
+      f.scheduler.paint();
+      expect(refusals).toEqual([[1, refusal.bound]]);
     });
 
     it("keeps the loading deadline when a busy window is replaced by a reconnect subscribe", () => {

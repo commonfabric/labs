@@ -385,11 +385,9 @@ export const LunchPoll = pattern(
                   <div style="min-width:56px;width:18%;max-width:96px;aspect-ratio:1;border-radius:12px;overflow:hidden;background-color:#fbf6ea;border:1px solid #f2e8ce;display:flex;align-items:center;justify-content:center;font-size:34px">
                     {option.imageUrl !== undefined
                       ? (
-                        <img
-                          alt=""
-                          src={option.imageUrl}
-                          style="width:100%;height:100%;object-fit:cover"
-                        />
+                        <a href={option.imageUrl} style="font-size:13px">
+                          Picture
+                        </a>
                       )
                       : <span>{dish(option.title)}</span>}
                   </div>
