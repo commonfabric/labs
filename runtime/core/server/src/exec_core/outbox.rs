@@ -125,7 +125,7 @@ impl Edits {
                         || binding.site != site.call_site
                         || binding.demand_installer != Some(context.actor.principal)
                         || !sink.repeatable
-                        || fields.values().any(|v| v.label != projection.dictionary.public())
+                        || fields.values().any(|v| !projection.dictionary.is_public(&v.label))
                         || payload.label != projection.dictionary.public()
                         || entry.label != projection.dictionary.public()
                     {

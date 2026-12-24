@@ -417,13 +417,7 @@ impl ReadFailure {
     ) -> bool {
         self.cause == commonfabric_core_exec::Refusal::Limit
             && self.bound.is_some()
-            && world.rows.iter().all(|(_, row)| {
-                row.fields
-                    .values()
-                    .map(|field| &field.label)
-                    .chain([&row.existence])
-                    .all(|label| labels.can_access_id(display, label) == Ok(true))
-            })
+            && world.visible(display, labels)
     }
 }
 

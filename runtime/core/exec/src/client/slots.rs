@@ -325,7 +325,7 @@ impl Trees {
                     Change::ListMove { list, .. }
                     | Change::ListRemove { list, .. }
                     | Change::Rekey { list, .. } => id(explicit(&mut list.instance))?,
-                    Change::Refused { .. } => {}
+                    Change::Refused { .. } | Change::Threw { .. } => {}
                 },
             }
             out.push(command);
