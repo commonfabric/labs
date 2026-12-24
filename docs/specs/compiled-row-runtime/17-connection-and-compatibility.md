@@ -484,10 +484,12 @@ struct Welcome {
     `restart` it did not ask for, and after a reason it does not know. It
     waits the longer of two times, and a random part more, so that clients
     that were ended together do not return together. The two times are the
-    stated one and the client's own wait between attempts. Its own wait grows
-    with each attempt up to a longest wait. It starts again from the shortest
-    only after a session has served something: a `first`, or an answer to a
-    request.
+    stated one and the client's own wait between attempts. Its own wait starts
+    at 250 ms and doubles with each attempt up to 10 s, as the browser shell's
+    does today. It starts again from 250 ms only after a session has served
+    something: a `first`, or an answer to a request. The random part is at
+    most as long as the wait that it follows, as in the native client's wait
+    after `busy`.
   - _It stops_ in every other case, and connects again only when its program
     asks. Each request makes one attempt. An interactive program asks only
     when its person asks.
