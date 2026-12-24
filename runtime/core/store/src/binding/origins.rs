@@ -1,7 +1,7 @@
 //! Durable rule provenance and the handoff to the directory's rule queue.
 
 use super::{Result, Store};
-use crate::events::{EventTarget, PrincipalId};
+use crate::events::EventTarget;
 
 impl Store {
     /// A rule firing changes the pending event's batch when it settles. Preserve
@@ -104,14 +104,14 @@ impl Store {
             .pop())
     }
 
-    /// The people whose chains wait for the answer to a request, in the order in
-    /// which they came to it. `request` is the identifier of the stored response,
-    /// or the random seed of the event of a call that made the request.
-    pub fn request_causes(&self, request: &[u8; 32]) -> Result<Vec<PrincipalId>> {
+    /// Who waits for the answer to a request, as the caller has encoded them, in
+    /// the order in which they came to it. `request` is the identifier of the
+    /// stored response, or the random seed of the event that made the request.
+    pub fn request_causes(&self, request: &[u8; 32]) -> Result<Vec<Vec<u8>>> {
         self.db.query(
             "SELECT person FROM request_causes WHERE request=? ORDER BY rowid",
             [request],
-            |r| r.get(0).map(PrincipalId),
+            |r| r.get(0),
         )
     }
 
@@ -306,18 +306,18 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut store = Store::open(root.path().join("space")).unwrap();
         store.install_origins().unwrap();
-        let people = [3, 1, 2].map(|n| PrincipalId([n; 32]));
+        let people = [3, 1, 2].map(|n| vec![n; 32]);
         store
             .transact(|db, _| {
-                for person in people {
-                    let row = params![[7u8; 32], person.0];
+                for person in &people {
+                    let row = params![[7u8; 32], person];
                     db.execute("INSERT INTO request_causes VALUES(?,?)", row)?;
                 }
                 Ok(())
             })
             .unwrap();
         assert_eq!(store.request_causes(&[7; 32]).unwrap(), people);
-        assert_eq!(store.request_causes(&[8; 32]).unwrap(), []);
+        assert!(store.request_causes(&[8; 32]).unwrap().is_empty());
     }
 
     #[test]

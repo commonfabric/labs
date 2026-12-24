@@ -11,8 +11,8 @@ use crate::{
     connectors::{OutboxDispatcher, Registry},
     describe::verb_role,
     directory::{
-        CreationPolicy, SpaceId,
-        routing::{NOBODY, Publication, RuleWriter},
+        CreationPolicy, SpaceId, restore,
+        routing::{Publication, RuleWriter, Waiter},
         views::InstancePlan,
     },
     exec_core::{ExecSpaceCore, Retry},
@@ -43,7 +43,10 @@ use commonfabric_core_store::{
     },
     signers::SignedBy,
 };
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Weak},
+};
 
 use super::compose::Effects;
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
@@ -4155,7 +4158,7 @@ impl Execution<'_> {
 struct Response {
     queued: QueuedEvent,
     /// The people whose events began the chains that wait for the answer.
-    causes: Vec<PrincipalId>,
+    causes: Vec<Waiter>,
     target: EventTarget,
     result: ResponseEvent,
     request: commonfabric_core_store::outbox::Request,
@@ -4207,7 +4210,7 @@ impl Response {
                     {
                         return Err("Invalid effect origin".into());
                     }
-                    causes = outbox.store().request_causes(&source.random_seed)?;
+                    causes = restore::waiters(outbox.store(), &source.random_seed)?;
                     source.plan_hash
                 }
                 // Without its origin the answer has no plan to run in. No plan
@@ -4230,7 +4233,7 @@ impl Response {
                 random_seed,
             };
             if let Some(row) = &target.owning_row {
-                causes.extend(outbox.store().request_causes(row)?);
+                causes.extend(restore::waiters(outbox.store(), row)?);
             }
             replies.push(Self {
                 queued,
@@ -4650,18 +4653,21 @@ impl Live {
             // A fetched value is read by the clock that decides its freshness.
             reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
             // The answer starts what is due as a change of one person does: the
-            // first who may write of those who waited for it.
-            let writes =
-                |person: &&PrincipalId| self.core.role(**person).is_some_and(Role::can_write);
-            let mut people = reply.causes.iter().filter(|&&person| person != NOBODY);
-            let first = people.clone().next();
-            let person = people.find(writes).or(first).copied();
-            let nobody = person.is_none() && !reply.causes.is_empty();
-            let person = person.unwrap_or(reply.request.principal);
-            self.application.response_writer = Some(match nobody {
-                true => RuleWriter::ended(person),
-                false => RuleWriter::new(person, None),
+            // first who may write of those who waited for it. Nobody is recorded
+            // for a request that only a session without limits made.
+            let alone = Waiter {
+                person: reply.request.principal,
+                session: None,
+            };
+            let waiter = self.answered(&reply.causes).unwrap_or(alone);
+            let session = waiter.session.and_then(|id| self.limited_session(id));
+            let person = waiter.person;
+            let peer = session.as_deref();
+            self.application.response_writer = Some(match peer {
+                None if waiter.session.is_some() => RuleWriter::ended(person),
+                peer => RuleWriter::new(person, peer),
             });
+            self.application.writer = session.as_ref().map(Arc::downgrade).unwrap_or_default();
             let mut installed = reply.installation(&self, registry)?;
             let lost = installed.is_none() && reply.target.owning_row.is_some();
             if lost {
@@ -4695,7 +4701,7 @@ impl Live {
                 let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
                 let staged = self.stage_issues(
                     &reply.queued,
-                    (person, None),
+                    (person, peer),
                     reply.target.instance,
                     installed,
                     &mut overlay,
@@ -4718,9 +4724,10 @@ impl Live {
                 if !report.changed.is_empty() {
                     self.publish_response(reply.target.instance)?;
                     if staged {
-                        self = self.drain_issues(None, settings)?.0;
+                        self = self.drain_issues(peer, settings)?.0;
                     }
                 }
+                self.application.writer = Weak::new();
                 continue;
             }
             reply.queued.admitted_at_ms =
@@ -4751,7 +4758,7 @@ impl Live {
             if let Some(plan) = &installed {
                 staged = self.stage_issues(
                     &reply.queued,
-                    (person, None),
+                    (person, peer),
                     reply.target.instance,
                     plan,
                     &mut prepared.0,
@@ -4762,7 +4769,7 @@ impl Live {
             {
                 staged |= self.stage_issues(
                     &reply.queued,
-                    (person, None),
+                    (person, peer),
                     *target,
                     plan,
                     &mut prepared.0,
@@ -4787,6 +4794,10 @@ impl Live {
                 )?;
             }
             let mut store = self.core.into_store()?;
+            if !prepared.1.is_empty() && waiter != alone {
+                let event = BTreeSet::from([reply.queued.random_seed]);
+                restore::record_causes(&store, &event, waiter)?;
+            }
             let report = commit(
                 &mut store,
                 &mut self.application.sequencing,
@@ -4802,13 +4813,32 @@ impl Live {
             self.core = SpaceInstance::open(store, settings.sender_role)?;
             settings.configure(&mut self.core);
             if staged {
-                self = self.drain_issues(None, settings)?.0;
+                self = self.drain_issues(peer, settings)?.0;
             }
             if !report.changed.is_empty() {
                 self.publish_response(reply.target.instance)?;
             }
+            self.application.writer = Weak::new();
         }
         Ok(self)
+    }
+
+    /// For whom an answer starts what is due (VIEW-90): the first of `waiters`
+    /// who may write. If none may, it is the first whose authority the answer can
+    /// use, or else the first.
+    fn answered(&self, waiters: &[Waiter]) -> Option<Waiter> {
+        let role = |waiter: &Waiter| match waiter.session {
+            None => Some(self.core.role(waiter.person)),
+            Some(id) => self.limited_session(id).map(|peer| peer.access(self)),
+        };
+        let writes = |waiter: &&Waiter| role(waiter).flatten().is_some_and(Role::can_write);
+        let first = waiters.iter().find(|waiter| role(waiter).is_some());
+        let found = waiters.iter().find(writes).or(first).or(waiters.first());
+        found.copied()
+    }
+
+    fn limited_session(&self, id: SpaceId) -> Option<Arc<Peer>> {
+        self.application.directory.upgrade()?.limited_session(id)
     }
 }
 
@@ -4995,6 +5025,13 @@ fn commit_batch(
     (overlay, requests, effects): Prepared,
     caller: Option<Caller<'_>>,
 ) -> binding::Result<BatchReport> {
+    if !requests.is_empty()
+        && let Some(waiter) = caller.and_then(|caller| Waiter::limited(caller.peer))
+    {
+        let event = BTreeSet::from([queued.random_seed]);
+        restore::record_causes(store, &event, waiter)
+            .map_err(|_| binding::Error::Format("Cannot record who waits for an answer"))?;
+    }
     let limits = BatchLimits::default();
     let time = queued.admitted_at_ms;
     let mut overlay = overlay;

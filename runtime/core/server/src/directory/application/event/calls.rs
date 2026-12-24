@@ -1394,6 +1394,12 @@ impl Live {
             }
             issues |= self.stage_created_issues(&queued, person, &effects, &mut overlay)?;
         }
+        if !requests.is_empty()
+            && let Some(waiter) = maker.as_deref().and_then(Waiter::limited)
+        {
+            let event = BTreeSet::from([queued.random_seed]);
+            restore::record_causes(self.core.store(), &event, waiter)?;
+        }
         let report;
         (self, report, _) = self.commit_alone(
             Some(&installed.plan),

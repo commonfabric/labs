@@ -928,6 +928,8 @@ pub(crate) struct Shared {
     /// The chain of rules that runs in each space (VIEW-70).
     pub(super) chains: Mutex<BTreeMap<SpaceId, super::routing::Chain>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
+    /// The open sessions that have limits, by their identifiers.
+    pub(super) limited: Mutex<BTreeMap<SpaceId, std::sync::Weak<super::routing::Peer>>>,
     /// What follows the gate for each space in `watchers`. Locked after it.
     pub(super) followed: Mutex<BTreeMap<SpaceId, tokio_util::sync::DropGuard>>,
     /// The peer streams that read each space.
@@ -1289,6 +1291,7 @@ impl Directory {
             published: Default::default(),
             chains: Default::default(),
             watchers: Default::default(),
+            limited: Default::default(),
             followed: Default::default(),
             commits: Default::default(),
             columns: Default::default(),

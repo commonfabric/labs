@@ -1037,6 +1037,7 @@ pub(crate) fn register(
         peers.retain(|_, v| v.strong_count() > 0);
         peers.insert(lease.token, Arc::downgrade(&peer));
     }
+    state.directory.shared.open_session(&peer);
 
     Some(Routing {
         state: state.clone(),

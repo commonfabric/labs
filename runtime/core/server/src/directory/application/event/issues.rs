@@ -7,7 +7,7 @@ use crate::{
     directory::{
         catalog::{PendingRule, RuleCut},
         restore::{self, DeferredScan, Holder},
-        routing::{HeldBy, RuleWriter},
+        routing::{HeldBy, RuleWriter, Waiter},
     },
     exec_core::reads_call,
 };
@@ -336,7 +336,7 @@ impl Live {
                 let fired;
                 let deferred;
                 (self, fired, deferred) = self.evaluate_issues(
-                    (scan.writer.began(peer), admitted.then_some((actor, peer))),
+                    (scan.writer.waiter(), admitted.then_some((actor, peer))),
                     (target.instance, &installed),
                     None,
                     (Some(&mut scan), None),
@@ -482,7 +482,7 @@ impl Live {
             let changed;
             let deferred;
             (self, changed, deferred) = self.evaluate_issues(
-                (writer.began(peer), person),
+                (writer.waiter(), person),
                 (target, &installed),
                 None,
                 (
@@ -635,7 +635,10 @@ impl Live {
         }
         let actor = peer.session.principal;
         let (mut live, changed, held) = self.evaluate_issues(
-            (actor, Some((actor, Some(peer)))),
+            (
+                RuleWriter::new(actor, Some(peer)).waiter(),
+                Some((actor, Some(peer))),
+            ),
             (instance, installed),
             Some(view),
             (None, None),
@@ -759,12 +762,12 @@ impl Live {
     }
 
     /// Evaluates the trigger queries and sends the events that have no marker.
-    /// The event of the person who `began` the chain led to the evaluation, or
-    /// that of `NOBODY` whose authority the chain can use. They are also the
-    /// `person` whose own events it sends, unless they may not write.
+    /// The event of the person who `began` the chain led to the evaluation. They
+    /// are also the `person` whose own events it sends, unless they may not write
+    /// or their session has ended.
     fn evaluate_issues(
         mut self,
-        (began, person): (PrincipalId, Option<Person<'_>>),
+        (began, person): (Waiter, Option<Person<'_>>),
         (instance, installed): ([u8; 32], &InstancePlan),
         view: Option<ViewId>,
         (mut local, mut remote): (Option<&mut LocalScan>, Option<Remote<'_>>),

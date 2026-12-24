@@ -3,8 +3,13 @@
 
 use super::{BrowserPolicy, Execution, InstancePlan, Live, Peer, ProviderExpiry, Subscription};
 use crate::{
-    HostResult, auth::did, connectors::Registry, directory::CreationPolicy, lifecycle::now,
-    protocol::ReasonClass, queue::journal,
+    HostResult,
+    auth::did,
+    connectors::Registry,
+    directory::{CreationPolicy, routing::Waiter},
+    lifecycle::now,
+    protocol::ReasonClass,
+    queue::journal,
 };
 use commonfabric_core_exec::{
     Datum, Reference, Refusal, RowKey, Value, World,
@@ -50,8 +55,9 @@ pub(in crate::directory) struct Reader<'a> {
     pub actor: PrincipalId,
     pub peer: Option<&'a Peer>,
     pub consumer: Consumer,
-    /// The person whose event began the chain in which a rule reads them.
-    pub cause: Option<PrincipalId>,
+    /// Who began the chain in which a rule reads them, or the viewer if their
+    /// session has limits.
+    pub cause: Option<Waiter>,
 }
 
 impl<'a> Reader<'a> {
@@ -63,7 +69,7 @@ impl<'a> Reader<'a> {
                 session: u64::from_le_bytes(peer.id[..8].try_into()?),
                 id: sub.into(),
             },
-            cause: None,
+            cause: Waiter::limited(peer),
         })
     }
 
