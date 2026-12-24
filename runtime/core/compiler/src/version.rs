@@ -42,6 +42,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A row can use more shared values than a function has parameters.",
     "A function in a handler can create an instance.",
     "The lock names the `fetch` calls of a handler.",
+    "A request that only a function with a parameter reads has a query of its own. [refused]",
     "A call can wait for a time and can repeat, and `once` takes its key in a record.",
 ];
 

@@ -420,21 +420,24 @@ the meaning. In summary:
   assigned it. A value that an untaken arm would have assigned, an early
   return, and a failed assertion are therefore all covered.
 - **LABEL-116.** A value that a function passes on unchanged keeps its
-  integrity, however it was chosen (§8.4.3). This holds for an element read
-  by its position, a value of a `Map`, the result of an arm or of a loop,
-  an argument and a result of a call, and a value held in a local. What led
-  to the choice adds its confidentiality and takes no integrity away
-  (§8.9.2): the condition, the position, and the branch label. A text that
-  Ada wrote is therefore Ada's wherever a pattern shows it, stores it from
-  a firing (LABEL-108), or sends it. The value's integrity does not state
-  who made the choice. Evidence that an endorsed operation produced the
-  value (§8.7.2) covers what the operation read, so the value loses it
-  where a module policy governs what led to the choice (§3.8.4). A value
-  that an operation computes, from one operand or from several, is a new
-  value. It has only the integrity that all operands and the branch label
-  share and that LABEL-15 lets survive a computation. A constant chosen by
-  a condition has no author either, also where a person wrote what the
-  condition reads.
+  integrity, however it was chosen (§8.4.3). This holds for an element read by
+  its position, an element of a list made with `concat`, `with`, `toSpliced`,
+  or `toSorted`, a value of a `Map`, the result of an arm or of a loop, an
+  argument and a result of a call, a value held in a local, and a value that
+  an instance reads from the output of another one. What led to the choice
+  adds its confidentiality and takes no integrity away (§8.9.2): the
+  condition, the position, and the branch label. A text that Ada wrote is
+  therefore Ada's wherever a pattern shows it, stores it from a firing
+  (LABEL-108), or sends it. The value's integrity does not state who made the
+  choice. Evidence that an endorsed operation produced the value (§8.7.2)
+  covers what the operation read, so the value loses it where a module policy
+  governs what led to the choice (§3.8.4). A value that an operation computes,
+  from one operand or from several, is a new value. It has only the integrity
+  that all operands and the branch label share and that LABEL-15 lets survive
+  a computation. A record of which an instance reads only some fields from
+  another one is a new value too, and each field keeps what it had. A constant
+  chosen by a condition has no author either, also where a person wrote what
+  the condition reads.
 - **LABEL-31.** Ending a branch's contribution where the branch ends is a
   narrowing, and this design has none (PLAN-40). A list of the values the
   arms assign is not enough to make one sound: an arm that returns, faults,
@@ -999,11 +1002,13 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   of that class on an input is present or absent on a derived output as the
   registry says.
   A text that a person wrote is passed on by position, through `map`,
-  `filter`, `find`, and `reduce`, through `?:`, `&&`, `??`, and `switch`,
+  `filter`, `find`, and `reduce`, through `concat`, `with`, `toSpliced`, and
+  `toSorted`, through `?:`, `&&`, `??`, and `switch`,
   through a loop, and through a helper. It keeps its author each time, and
   so does a text that a condition on another person's row selects
-  (LABEL-116). The same text with a character added has no author, and
-  neither has a constant that a condition selects.
+  (LABEL-116). A text that an instance reads from another one keeps it too.
+  The same text with a character added has no author, and neither has a
+  constant that a condition selects.
 - **T-LABEL-8. Lattice.** A plan that relies on a pair the kernel cannot
   derive is refused at installation. Renumbering identifiers changes no
   decision.

@@ -56,6 +56,11 @@ pub struct CreationPolicy {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) stopped_timer: bool,
+    /// Gives a turn no time, so that it sends one request, records one response
+    /// and runs the event of at most one.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) single_response: bool,
     #[serde(skip)]
     pub composition: CompositionPolicy,
     #[serde(skip)]
@@ -166,6 +171,16 @@ impl CreationPolicy {
                 .sender_bytes_per_principal
                 .unwrap_or(defaults.bytes_per_principal),
         }
+    }
+
+    /// The time that a turn has for the responses of its requests before a
+    /// waiting event of the space can run (EFFECT-83).
+    pub(super) fn response_share(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if self.single_response {
+            return std::time::Duration::ZERO;
+        }
+        crate::connectors::RESPONSE_SHARE
     }
 
     pub(super) fn configure(&self, core: &mut SpaceInstance) {

@@ -932,10 +932,12 @@ ends.
 - **LANG-84.** A member of a collection of instances is placed in JSX as a
   value, as `{member}` inside an element. That mounts the member's own view
   there, or the reader's minimum where the member's plan exports no view
-  (CLIENT-41). It holds inside an item of the reader's own sub-pattern,
-  beside the reader's own elements, as in a chat message that frames a
-  body of a kind the chat does not name. The spelling is a placeholder that
-  [the language survey](#the-language-survey) settles.
+  (CLIENT-41). A member that cannot be drawn leaves the rest of the page as
+  it is, and a short text stands in its place. The form holds inside an item
+  of the reader's own sub-pattern, beside the reader's own elements, as in a
+  chat message that frames a body of a kind the chat does not name. The
+  spelling is a placeholder that [the language survey](#the-language-survey)
+  settles.
 - **LANG-85.** An interface can export a field typed `Writable<T>` and a
   verb. A reader writes such a field with `set`, and sends such a verb an
   event, through any member. The reader's plan declares the write and the
@@ -1395,7 +1397,8 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
 - **LANG-146.** `every(period, verb, event)` sends `event` to `verb` once in
   each period for as long as the instance exists. `period` is a literal record
   of whole `hours` and `minutes`, which are added. The shortest period is one
-  minute, and a shorter one is a compile error. The first event is sent one
+  minute. The longest is 150,119,987,579 minutes, because its milliseconds have
+  to fit an exact number. Any other is a compile error. The first event is sent one
   period after the instance was created, and each later one at a multiple of
   the period from that time. An upgrade that adds the call or changes its
   period starts the times anew. Where several came due while none could be
