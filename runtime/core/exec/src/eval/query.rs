@@ -1473,16 +1473,23 @@ impl Read<'_, '_> {
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(source) = self.evaluator.world.member_arrays.get(input) {
                     use crate::runtime::ArraySource;
+                    let named;
                     let (handle, array, member) = match source {
-                        ArraySource::Member(handle, interface, field) => (
-                            *handle,
-                            self.evaluator
+                        ArraySource::Member(handle, interface, field, mark) => {
+                            let array = self
+                                .evaluator
                                 .world
                                 .member_values
                                 .get(&(*handle, *interface, Some(*field)))
-                                .ok_or(Refusal::Refused)?,
-                            true,
-                        ),
+                                .ok_or(Refusal::Refused)?;
+                            let mut value = array.clone();
+                            value.label = self
+                                .labels
+                                .observe(&array.label, mark)
+                                .map_err(|_| Refusal::Refused)?;
+                            named = value;
+                            (*handle, &named, true)
+                        }
                         ArraySource::Passed(handle, value) => (*handle, value, true),
                         ArraySource::Capture(parent, value) => (*parent, value, false),
                     };

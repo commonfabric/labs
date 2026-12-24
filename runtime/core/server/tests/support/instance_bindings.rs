@@ -1158,32 +1158,39 @@ async fn newly_granted_reader_sees_the_space_wish() {
 
 #[tokio::test]
 async fn direct_provider_tracks_home_on_the_same_socket() {
-    track_home(false).await;
+    track_home(false, false).await;
 }
 
 #[tokio::test]
 async fn required_home_wish_recovers_on_the_same_socket() {
-    track_home(true).await;
+    track_home(true, false).await;
 }
 
-async fn track_home(required: bool) {
+#[tokio::test]
+async fn direct_provider_tracks_a_set_up_home_on_the_same_socket() {
+    track_home(false, true).await;
+}
+
+#[tokio::test]
+async fn required_home_wish_recovers_in_a_set_up_home_on_the_same_socket() {
+    track_home(true, true).await;
+}
+
+/// Saves a revision of a home that hides its title from the reader, and then
+/// one that shows it again. `set_up` makes the home as `cf home setup` does.
+async fn track_home(required: bool, set_up: bool) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let (home, lock, home_space) = install_instance(
-        &server,
-        1,
-        "main.tsx",
-        &[("main.tsx", CARD)],
-        |lock| {
-            [(
-                lock.exports.active["input:entry#Page.title"],
-                text("initial"),
-            )]
-            .into()
-        },
-        true,
-    )
-    .await;
+    let modules = [("main.tsx", CARD)];
+    let title = |lock: &PlanLock| {
+        let input = lock.exports.active["input:entry#Page.title"];
+        [(input, text("initial"))].into()
+    };
+    let (home, lock, home_space) = if set_up {
+        set_up_home(&server, &modules, title).await
+    } else {
+        install_instance(&server, 1, "main.tsx", &modules, title, true).await
+    };
     let Value::Bytes(instance_id) = result(&home) else {
         panic!("{home:?}")
     };
@@ -6552,22 +6559,27 @@ type State"#
 // field would learn from a missing value that both name the same instance.
 #[tokio::test]
 async fn a_root_shows_an_instance_that_a_private_field_names_too() {
-    let sources = ["aside", "zone"].map(|private| {
-        [FRONT.into(), guarded_front()].map(|source| {
-            owned(&source.replace("s.shown=shown;", "s.shown=shown; s.PRIVATE=shown;"))
-                .replace(
-                    "shown?:InstanceRef<Titled>}",
-                    "shown?:InstanceRef<Titled>;PRIVATE?:Confidential<InstanceRef<Titled>,Owner>}",
-                )
-                .replace("PRIVATE", private)
-        })
-    });
-    for source in sources.concat() {
+    for private in ["aside", "zone"] {
+        // One event cannot write both, because the public write would tell of the
+        // private one.
+        let state = format!(
+            "shown?:InstanceRef<Titled>;{private}?:Confidential<InstanceRef<Titled>,Owner>}}"
+        );
+        let hide = format!(
+            "const hide = handler<RequiresOwner<{{note:InstanceRef<Titled>}}>,State>((({{note}},s)=>{{s.{private}=note;}}));\nexport const Page"
+        );
+        let source = owned(FRONT)
+            .replace("shown?:InstanceRef<Titled>}", &state)
+            .replace("export const Page", &hide)
+            .replace("show:show(s),", "show:show(s), hide:hide(s),");
         each_front(|rooted, elsewhere| {
             let source = source.clone();
             async move {
                 let dir = tempfile::tempdir().unwrap();
                 let mut front = Front::new(dir.path(), &source, NOTE, rooted, elsewhere).await;
+                let note = front.at(front.note, &[]).to_string();
+                let args = serde_json::json!({ "note": note });
+                front.call(front.app, "hide", args, 19).await;
                 front.show_note(20).await;
                 for viewer in [1, 2] {
                     shows(front.open(viewer).await, "first");
@@ -6575,57 +6587,6 @@ async fn a_root_shows_an_instance_that_a_private_field_names_too() {
                 let (mut reader, _) = front.read(2).await;
                 front.rename("second", 21).await;
                 follows(&mut reader, "second").await;
-            }
-        })
-        .await;
-    }
-}
-
-// A page gets each field of a bound instance as an input of its own. The field
-// must keep the label of the input that names the instance, also when a public
-// field names the same one.
-#[tokio::test]
-async fn a_private_input_keeps_the_fields_of_its_instance_private() {
-    let note = r#"
-import {pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
-export const Page = pattern((s:PatternState<{title:string;items:Default<{name:string}[],[{name:"listed"}]>}>)=>({
-    title:s.title, mark:s.title+" marked", items:s.items.map(i=>({name:i.name}))
-}));
-"#;
-    let reads = [
-        ("<b>{s.card.mark}</b>", "first marked"),
-        (
-            "<ul>{s.card.items.map(i=><li>{i.name}</li>)}</ul>",
-            "listed",
-        ),
-    ];
-    for (read, private) in reads {
-        each_case("text editor", move |shared, editing| async move {
-            let dir = tempfile::tempdir().unwrap();
-            let mut front = Front::new(dir.path(), FRONT, note, false, false).await;
-            let source = owned(&front_page(editing))
-                .replace(
-                    "{title:string}",
-                    "{title:string;mark:string;items:{name:string}[]}",
-                )
-                .replace(
-                    "type State = {",
-                    "type State = {card:Confidential<InstanceRef<Titled>,Owner>;",
-                )
-                .replace("<section>", &format!("<section>{read}"));
-            let mut owner = front.server.connect(1).await;
-            let place = front.spaces[0];
-            let lock = pattern(&mut owner, place, &source, 30).await;
-            let card = [("card", Value::Ref(front.note.1))];
-            let page = instance(&mut owner, place, &lock, 31, &card).await;
-            if shared {
-                front.show(page, front.note, 20).await;
-            }
-            shows(open(&front.server, 1, page, &lock).await, private);
-            if let ServerMessage::First(first) = open(&front.server, 2, page, &lock).await {
-                for rows in [&first.rows, &first.support_rows] {
-                    assert!(!contains_value(rows, text(private)));
-                }
             }
         })
         .await;
@@ -6908,8 +6869,8 @@ export const Page"#,
     .await;
 }
 
-// The page opens while the note's own input leads nowhere. The instance that the
-// owner binds next has a pattern that the space did not have then.
+// The page opens while the note's own input leads nowhere. No page showed the
+// instance that the owner binds next.
 #[tokio::test]
 async fn a_root_shows_what_an_instance_reads_after_it_is_bound_again() {
     each_case("text editor", |rooted, editing| async move {
@@ -6931,6 +6892,8 @@ export const Page = pattern((s:PatternState<State>)=>({
 "#;
         let mut owner = front.server.connect(1).await;
         let place = front.spaces[0];
+        let list = pattern(&mut owner, place, list, 30).await;
+        let next = instance(&mut owner, place, &list, 31, &[("title", text("next"))]).await;
         let lock = pattern(&mut owner, place, reading, 32).await;
         let card = [("card", Value::Ref(front.note.1))];
         let bound = instance(&mut owner, place, &lock, 33, &card).await;
@@ -6941,8 +6904,6 @@ export const Page = pattern((s:PatternState<State>)=>({
         for expected in ["mine", "nothing"] {
             assert_value(&first.rows, text(expected));
         }
-        let list = pattern(&mut owner, place, list, 30).await;
-        let next = instance(&mut owner, place, &list, 31, &[("title", text("next"))]).await;
         let input = lock.exports.active["input:entry#Page.card"];
         bind_input(&mut owner, place, bound.1, input, 35, Value::Ref(next.1)).await;
         follows(&mut reader, "next kept").await;
@@ -7158,8 +7119,7 @@ async fn a_root_does_not_show_a_protected_instance_that_another_one_passes_on() 
 }
 
 // The space's root names the instance, so the page has no handle in its own rows.
-// The handle that the wish returns is public, and must not tell of an instance
-// whose existence is not.
+// The handle that the wish returns does not say who may know of the instance.
 #[tokio::test]
 async fn a_page_with_a_text_editor_reads_the_instance_that_a_wish_returns() {
     let board = r#"
@@ -7168,10 +7128,7 @@ export const Page = pattern((s:PatternState<{shown:InstanceRef<{title:string}>}>
     shown:s.shown, [UI]:<p>board</p>
 }));
 "#;
-    // The page can also name the instance in a private field of its own.
-    let cases = ["", "protected", "named"].map(|case| [(false, case), (true, case)]);
-    for (editing, case) in cases.concat() {
-        let protected = case == "protected";
+    for (editing, protected) in [(false, false), (false, true), (true, false), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
         let mut owner = server.connect(1).await;
@@ -7197,15 +7154,8 @@ export const Page = pattern((s:PatternState<{shown:InstanceRef<{title:string}>}>
                 "shown?:InstanceRef<Titled>",
                 "shown?:Wish<InstanceRef<Titled>,\"space\",\"shown\">",
             );
-        let named = "type State = {mine?:Confidential<InstanceRef<Titled>,Owner>;";
-        let (source, bound) = if case == "named" {
-            let source = owned(&source).replace("type State = {", named);
-            (source, vec![("mine", Value::Ref(note.1))])
-        } else {
-            (source, vec![])
-        };
         let page = pattern(&mut owner, place, &source, 15).await;
-        let app = instance(&mut owner, place, &page, 16, &bound).await;
+        let app = instance(&mut owner, place, &page, 16, &[]).await;
         shows(open(&server, 2, app, &page).await, "first");
         drop(owner);
         server.stop().await;
@@ -7213,13 +7163,13 @@ export const Page = pattern((s:PatternState<{shown:InstanceRef<{title:string}>}>
             protect(dir.path(), note);
         }
         let server = Server::start(dir.path(), 99).await;
-        let expected = if protected { "gone" } else { "first" };
-        // The first person may read the instance through a handle with its label.
         for viewer in [1, 2] {
+            let readable = viewer == 1 || !protected;
+            let expected = if readable { "first" } else { "gone" };
             let opened = shows(open(&server, viewer, app, &page).await, expected);
             assert_value(&opened.rows, text("mine"));
             for rows in [&opened.rows, &opened.support_rows] {
-                assert_eq!(contains_value(rows, text("first")), !protected, "{case}");
+                assert!(readable || !contains_value(rows, text("first")));
             }
         }
         server.stop().await;
@@ -7500,4 +7450,234 @@ export const Page = pattern((s:PatternState<State>)=>{
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
     panic!("the marker was never read");
+}
+
+/// A page over a state with a field that only the first person may read, and
+/// with a text editor if `editing`.
+fn owned_page(state: &str, content: &str, editing: bool) -> String {
+    let source = r#"
+import {handler,isUnavailable,pattern,type Confidential,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type Titled = {title:string;note?:string;items:{name:string}[]};
+type State = {STATE;log:Default<string,"empty">;body:Default<Text,"">};
+const copy = handler<void,State>((_,s)=>{s.log=COPIED;});
+export const Page = pattern((s:PatternState<State>)=>({
+    copy:copy(s), [UI]:<div>EDITOR CONTENT</div>
+}));
+"#;
+    let copied = if state.contains("card:") {
+        "s.card.title"
+    } else {
+        "\"none\""
+    };
+    let editor = if editing {
+        "<cf-code-editor $value={s.body}/>"
+    } else {
+        ""
+    };
+    source
+        .replace("OWNER", &did(&id(1)))
+        .replace("STATE", state)
+        .replace("COPIED", copied)
+        .replace("EDITOR", editor)
+        .replace("CONTENT", content)
+}
+
+const TITLED: &str = r#"
+import {pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string;items:Default<{name:string}[],[{name:"listed"}]>}>)=>({
+    title:s.title, items:s.items.map(i=>({name:i.name}))
+}));
+"#;
+
+/// The ways that a page of the first space reaches [`TITLED`]: whether the
+/// instance is in another space, and whether the page has a text editor.
+const REACHES: [(bool, bool); 3] = [(false, false), (true, false), (true, true)];
+
+// LABEL-32. Two fields can name one instance. What the public one shows does
+// not depend on the private one. A person who may not read the private field
+// would otherwise learn from a missing value what that field names.
+#[tokio::test]
+async fn a_public_field_shows_an_instance_that_a_private_field_names_too() {
+    let (_dir, server, mut owner, [near, far, _]) = three_spaces().await;
+    let mut n = 0;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    let mut notes = vec![];
+    for space in [near, far] {
+        let lock = pattern(&mut owner, space, TITLED, next()).await;
+        notes.push(
+            instance(
+                &mut owner,
+                space,
+                &lock,
+                next(),
+                &[("title", text("first"))],
+            )
+            .await,
+        );
+    }
+    let public = "shown?:InstanceRef<Titled>";
+    let private = "Confidential<InstanceRef<Titled>,Owner>";
+    let reads = [
+        ("{s.shown.title}", "first"),
+        ("{isUnavailable(s.shown.title)?\"gone\":\"there\"}", "there"),
+        ("{s.shown.note??\"no note\"}", "no note"),
+    ];
+    let mut wrong = vec![];
+    for (read, expected) in reads {
+        let content = format!("{{s.shown===undefined?null:<p>{read}</p>}}");
+        for editing in [false, true] {
+            for (name, state) in [
+                ("aside", format!("aside?:{private};{public}")),
+                ("zone", format!("{public};zone?:{private}")),
+            ] {
+                let source = owned_page(&state, &content, editing);
+                let page = pattern(&mut owner, near, &source, next()).await;
+                for (elsewhere, _) in REACHES.iter().filter(|r| r.1 == editing) {
+                    let note = if *elsewhere {
+                        address(&server, notes[1])
+                    } else {
+                        Value::Ref(notes[0].1)
+                    };
+                    let bound = [("shown", note.clone()), (name, note)];
+                    let app = instance(&mut owner, near, &page, next(), &bound).await;
+                    for viewer in [1, 2] {
+                        let reply = open(&server, viewer, app, &page).await;
+                        if !matches!(&reply, ServerMessage::First(first)
+                            if contains_value(&first.rows, text(expected)))
+                        {
+                            wrong.push((expected, name, *elsewhere, editing, viewer));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
+
+// LABEL-32. A page gets each field of a bound instance as an input of its own.
+// The field keeps the label of the input that names the instance.
+#[tokio::test]
+async fn a_private_input_keeps_the_fields_of_its_instance_private() {
+    let (_dir, server, mut owner, [near, far, _]) = three_spaces().await;
+    let mut n = 0;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    let mut notes = vec![];
+    for space in [near, far] {
+        let lock = pattern(&mut owner, space, TITLED, next()).await;
+        notes.push(
+            instance(
+                &mut owner,
+                space,
+                &lock,
+                next(),
+                &[("title", text("first"))],
+            )
+            .await,
+        );
+    }
+    let reads = [
+        ("<p>{s.card.title}</p>", "first"),
+        (
+            "<ul>{s.card.items.map(i=><li>{i.name}</li>)}</ul>",
+            "listed",
+        ),
+        (
+            "<p>{isUnavailable(s.card.title)?\"gone\":\"there\"}</p>",
+            "there",
+        ),
+    ];
+    let mut wrong = vec![];
+    for (read, private) in reads {
+        for editing in [false, true] {
+            let state = "card:Confidential<InstanceRef<Titled>,Owner>";
+            let source = owned_page(state, read, editing);
+            let page = pattern(&mut owner, near, &source, next()).await;
+            for (elsewhere, _) in REACHES.iter().filter(|r| r.1 == editing) {
+                let note = if *elsewhere {
+                    address(&server, notes[1])
+                } else {
+                    Value::Ref(notes[0].1)
+                };
+                let app = instance(&mut owner, near, &page, next(), &[("card", note)]).await;
+                shows(open(&server, 1, app, &page).await, private);
+                let case = (private, *elsewhere, editing);
+                if !matches!(
+                    open(&server, 2, app, &page).await,
+                    ServerMessage::Refusal(_)
+                ) {
+                    wrong.push((case, "opens for another person"));
+                }
+                // A handler may not store the field where others can read it.
+                let copy = unit_event(&mut owner, app, "copy", next()).await;
+                let reply = invoke(&mut owner, copy).await;
+                if matches!(reply.outcomes[0].kind, Outcome::Committed { .. }) {
+                    wrong.push((case, "is copied to a public field"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
+
+// LABEL-32. A wish returns a handle that does not say who may know of the
+// instance. What the wish reads keeps the label of the instance's existence, and
+// is the same whether or not a private field names the instance too.
+#[tokio::test]
+async fn a_wish_keeps_the_label_of_an_instance_that_a_private_field_names() {
+    let board = r#"
+import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{shown:InstanceRef<{title:string}>}>)=>({shown:s.shown}));
+"#;
+    let state = "mine?:Confidential<InstanceRef<Titled>,Owner>;shown?:Wish<InstanceRef<Titled>,\"space\",\"shown\">";
+    let content = "{s.shown===undefined?null:<p>{s.shown.title}</p>}";
+    for (editing, named) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        let place = space_for_root(&mut owner).await;
+        let reader = SpaceVerb::Grant(person(2), Role::Reader);
+        commit(&mut owner, place, 10, reader).await;
+        let lock = pattern(&mut owner, place, TITLED, 11).await;
+        let note = instance(&mut owner, place, &lock, 12, &[("title", text("first"))]).await;
+        let lock = save_as(&mut owner, place, board, 13, true).await;
+        let shown = [("shown", Value::Ref(note.1))];
+        let root = instance(&mut owner, place, &lock, 14, &shown).await;
+        designate(&mut owner, root).await;
+        let source = owned_page(state, content, editing)
+            .replace("{handler,", "{handler,type Wish,")
+            .replace("\"none\"", "s.shown===undefined?\"none\":s.shown.title");
+        let page = pattern(&mut owner, place, &source, 15).await;
+        let mine = [("mine", Value::Ref(note.1))];
+        let bound = if named { &mine[..] } else { &[] };
+        let app = instance(&mut owner, place, &page, 16, bound).await;
+        drop(owner);
+        server.stop().await;
+        let class = intern(dir.path(), place.0, alice());
+        let data = sharded_path(&dir.path().join("directory/data"), place.0);
+        let mut store = Store::open(data.join("space.sqlite")).unwrap();
+        let id = Id::from_bytes(note.1);
+        store.write(|w| w.label_instance(id, class)).unwrap();
+        drop(store);
+
+        let server = Server::start(dir.path(), 99).await;
+        shows(open(&server, 1, app, &page).await, "first");
+        let mut owner = server.connect(1).await;
+        let copy = unit_event(&mut owner, app, "copy", 20).await;
+        let reply = invoke(&mut owner, copy).await;
+        assert!(
+            !matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
+            "{editing} {named}"
+        );
+        server.stop().await;
+    }
 }

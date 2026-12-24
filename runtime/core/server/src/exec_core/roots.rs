@@ -267,6 +267,7 @@ impl WishInputs {
                 instance: root.policy.instance,
                 plan: root.hash,
                 export_rev: root.revisions.get(&wish.name).copied().unwrap_or_default(),
+                loaded: root.loaded,
                 authority: root.policy.position,
                 roles: root.role_revision,
                 clock: root.clock(&wish.name, policy.time),
@@ -654,6 +655,8 @@ pub(crate) struct Snapshot {
     generation: u64,
     role_revision: u64,
     pub(super) revisions: BTreeMap<Text, u64>,
+    /// The batch at which the image was last loaded from the store.
+    loaded: u64,
     pub(super) refused: BTreeSet<Text>,
     assets: Arc<PlanAssets>,
     hash: PlanHash,
@@ -751,6 +754,8 @@ impl Snapshot {
             generation: pos.generation,
             role_revision: 0,
             refused: BTreeSet::new(),
+            // The revisions already hold the batch of this load.
+            loaded: 0,
             revisions: plan
                 .interface
                 .outputs
@@ -862,6 +867,7 @@ impl Snapshot {
             generation: image.positions().generation,
             role_revision: self.role_revision,
             revisions,
+            loaded: self.loaded,
             refused: self.refused.clone(),
             assets: self.assets.clone(),
             hash: self.hash,
@@ -1469,6 +1475,7 @@ impl BrowserBindings {
                 generation: image.positions().generation,
                 role_revision: self.publication.role_revision,
                 revisions: revisions.clone(),
+                loaded: self.loaded,
                 refused: refused.clone(),
                 assets: self.assets.clone(),
                 hash,
@@ -1588,6 +1595,7 @@ fn cached_projection_releases_replaced_home_and_its_query_parameter() -> HostRes
             generation,
             role_revision: 0,
             revisions: Default::default(),
+            loaded: 0,
             refused: Default::default(),
             assets: Default::default(),
             externals: Default::default(),

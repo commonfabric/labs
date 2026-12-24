@@ -961,11 +961,7 @@ impl Source for Windows<'_, '_> {
         let mut handles = Handles::new();
         let selected = |id: &InputId| open.contains(id);
         wished_handles(&eval, &supplied, labels, selected, &mut handles).ok()?;
-        let mut neighbors = provider::Neighbors::new(read, self.worlds, self.demand, 0);
-        let stored = Handles::new();
-        neighbors
-            .withhold(part, world, page.session, labels, &mut handles, &stored)
-            .ok()?;
+        let neighbors = provider::Neighbors::new(read, self.worlds, self.demand, 0);
         provider::project_handles(
             part,
             world,

@@ -791,7 +791,7 @@ impl Live {
         if ui.is_none()
             && (!matches!(message.session_values.as_slice(), [] | [0, 0, 0, 0])
                 || message.owning_row.is_some())
-            || message.session_values.len() > 65536
+            || message.session_values.len() > commonfabric_core_protocol::MAX_SESSION_VALUES
             || message.owning_row.as_ref().is_some_and(|r| r.len() != 32)
             || !message.dependencies.is_empty()
             || message.client_event_id.len() < 16
@@ -2670,10 +2670,6 @@ impl Execution<'_> {
                 &mut external,
             )
             .ok_or(ReasonClass::Invalid)?;
-            let mut edge_marks = BTreeMap::new();
-            for edge in edges {
-                edge_marks.insert(edge, argument.label.clone());
-            }
             if installed.branch.is_none()
                 && !plan.interface.requires.is_empty()
                 && plan.inputs.iter().any(|(id, slot)| {
@@ -2694,7 +2690,7 @@ impl Execution<'_> {
                     &wish_bindings,
                     &wish_authority,
                 );
-                let mut wish_edges = Vec::new();
+                let mut wished = std::collections::BTreeSet::new();
                 for (&input, slot) in &plan.inputs {
                     if slot.wish.is_none()
                         || world.inputs.contains_key(&input)
@@ -2707,31 +2703,17 @@ impl Execution<'_> {
                     let Ok(datum) = eval.wish(input, &mut labels) else {
                         continue;
                     };
-                    let public = labels.public();
                     commonfabric_core_exec::instances::visit_handles(
                         plan,
                         slot.ty,
                         &datum,
-                        &public,
-                        &mut labels,
-                        &mut |id, interface, mark| {
-                            wish_edges.push((id, interface, mark));
+                        &mut |id, interface| {
+                            wished.insert((id, interface));
                         },
                     )
                     .map_err(|_| ReasonClass::Policy)?;
                 }
-                for (id, interface, mark) in wish_edges {
-                    match edge_marks.entry((id, interface)) {
-                        std::collections::btree_map::Entry::Vacant(slot) => {
-                            slot.insert(mark);
-                        }
-                        std::collections::btree_map::Entry::Occupied(mut slot) => {
-                            let joined = labels
-                                .join_ids(slot.get(), &mark)
-                                .map_err(|_| ReasonClass::Policy)?;
-                            slot.insert(joined);
-                        }
-                    }
+                for &(id, _) in &wished {
                     if let Some(target) = self.application.homes.external(
                         peer.session.principal,
                         Some(&peer.verified),
@@ -2740,8 +2722,9 @@ impl Execution<'_> {
                         external.entry(id).or_insert(target);
                     }
                 }
+                edges.append(&mut wished);
             }
-            if !edge_marks.is_empty() {
+            if !edges.is_empty() {
                 let live = self
                     .live
                     .filter(|_| installed.branch.is_none())
@@ -2754,7 +2737,7 @@ impl Execution<'_> {
                     world,
                     positions.space,
                 );
-                for ((id, interface), mut mark) in edge_marks {
+                for (id, interface) in edges {
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
                     let target = self.foreign_instance(&external, id);
@@ -2779,7 +2762,7 @@ impl Execution<'_> {
                             peer,
                             &mut host,
                             &verified,
-                            (id, interface, &mut mark),
+                            (id, interface, &mut labels.public()),
                             target,
                             (&mut labels, &mut Default::default()),
                         )
@@ -5504,35 +5487,15 @@ impl Live {
             &projection.policy,
             web.into_iter().chain(controllers),
         );
-        let values = commonfabric_core_abi::Core::session_inputs(
+        let edits = super::bindings::checked_controls(
+            plan,
+            &projection.policy,
+            &fields,
             &message.session_values,
-            &projection.labels.public(),
-            &Default::default(),
+            &projection.labels,
+            false,
         )?;
-        if values.is_empty() {
-            return None;
-        }
-        let mut edits = BTreeMap::new();
-        for ((row, field), value) in values {
-            let slot = FieldUse {
-                relation: row.relation,
-                field,
-            };
-            if !fields.contains(&slot)
-                || row != client::session_key(instance, row.relation, projection.policy.partition)
-            {
-                return None;
-            }
-            let ty = &plan.relations[&row.relation].fields[&field].ty;
-            if !crate::resolve::valid_principals(&value) || !client::valid_input(plan, ty, &value) {
-                return None;
-            }
-            edits.insert(
-                slot,
-                client::views::Field::pack(plan, ty, &value, &projection.labels).ok()?,
-            );
-        }
-        Some((edits, projection.positions.space))
+        (!edits.is_empty()).then_some((edits, projection.positions.space))
     }
 }
 

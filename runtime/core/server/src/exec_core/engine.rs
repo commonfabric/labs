@@ -541,12 +541,13 @@ impl ExecSpaceCore {
     /// wish readers. A dynamic instance has no configured installation.
     pub(crate) fn directory_home(
         &mut self,
-        core: &commonfabric_core_exec::space_instance::SpaceInstance,
+        core: &mut commonfabric_core_exec::space_instance::SpaceInstance,
         homes: &roots::Homes,
         plans: &SpacePlans,
     ) -> HostResult<()> {
         let space = core.space_id();
-        self.refresh_home(core, core.store().read(|s| s.root_instance())?, plans)?;
+        let root = core.store().read(|s| s.root_instance())?;
+        self.refresh_home(core, root, plans)?;
         let image = self.image.as_ref().ok_or("Missing directory image")?;
         self.bindings.publish(image.sequenced());
         homes.mount(space, self.head_reader());
@@ -555,7 +556,7 @@ impl ExecSpaceCore {
 
     fn refresh_home(
         &mut self,
-        core: &commonfabric_core_exec::space_instance::SpaceInstance,
+        core: &mut commonfabric_core_exec::space_instance::SpaceInstance,
         root: Option<instances::Instance>,
         plans: &SpacePlans,
     ) -> HostResult<()> {
@@ -618,10 +619,15 @@ impl ExecSpaceCore {
                 assets.entries[&root.plan].installed.verified().executable(),
                 root.plan,
             )?;
-            self.configure_directory(assets, vec![PrincipalId(space)], seed);
+            let owner = [PrincipalId(space)];
+            self.configure_directory(assets, owner.to_vec(), seed);
             self.bind_directory_instances(core)?;
             self.bindings.preflight(store)?;
-            self.image = self.bindings.load(store)?;
+            // No browser may have opened this plan yet, so the store can lack
+            // the classes of its policies. A new plan arrives here before the
+            // write permit of its commit finishes.
+            core.reserve_classes(&self.bindings.principal_classes(&owner, &owner)?)?;
+            self.image = self.bindings.load(core.store())?;
         } else {
             let snapshot = roots::Snapshot::dynamic(
                 core,
@@ -1093,12 +1099,6 @@ impl ExecSpaceCore {
         if prepare {
             self.bindings
                 .prepare_exports(resources.sequencer.store(), image)?;
-        }
-        if std::mem::take(&mut self.bindings.instances_changed) {
-            let store = resources.sequencer.store();
-            let peers = self.bindings.peers.values();
-            let demands = peers.flat_map(|p| p.demand.values());
-            self.bindings.promote_neighbors(image, store, demands)?;
         }
         if !exports.is_empty() {
             let state = &mut self.bindings.publication;
