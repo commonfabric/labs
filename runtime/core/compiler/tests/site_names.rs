@@ -757,6 +757,71 @@ fn calls_that_share_a_name_need_constants() {
     assert_eq!(numbers(&lock, "/set:one/call:make,other").len(), 1);
 }
 
+/// The handler makes an instance in two cases of a `switch`. The helper `find`,
+/// which the pattern calls twice, searches in a case and after a `return`.
+#[test]
+fn calls_in_a_switch_and_after_a_return_have_their_own_names() {
+    let source = |more: [&str; 2], [card, copy]: [&str; 2], [all, some]: [&str; 2]| {
+        let search = |text: &str| {
+            format!("searchText(s.items, {text}, {{fields: (row) => [row.title]}}).length")
+        };
+        let make = format!(
+            "switch (title) {{ {} case \"card\": {{ {card} break; }} case \"copy\": {{ {copy} break; }} default: s.log = title; }}",
+            more[0],
+        );
+        let find = format!(
+            "const speak = say(s);
+  const find = (text: string): number => {{
+    switch (text) {{ {} case \"all\": {{ {} }} }}
+    if (text === \"\") return 0;
+    {}
+  }};
+  const one = find(s.text);
+  const two = find(s.log);",
+            more[1],
+            all.replace("SEARCH", &search("s.log")),
+            some.replace("SEARCH", &search("text")),
+        );
+        calls(&make, &[])
+            .replace("const speak = say(s);", &find)
+            .replace("<div></div>", "<div>{one}{two}</div>")
+    };
+    let made = [
+        "const card = s.make({title}); s.one = card;",
+        "const copy = s.make({title}); s.one = copy;",
+    ];
+    let found = [
+        "const all = SEARCH; return all;",
+        "const some = SEARCH; return some;",
+    ];
+
+    let base = first(&source(["", ""], made, found)).updated_lock;
+    for site in [
+        "entry#add/const:card/call:make",
+        "entry#add/const:copy/call:make",
+        "entry#default/const:find/const:all/searchText:items",
+        "entry#default/const:find/const:some/searchText:items",
+    ] {
+        assert_eq!(numbers(&base, site).len(), 1, "{site} is not in {base:?}");
+    }
+    let more = [
+        "case \"none\": s.log = \"\"; break;",
+        "case \"none\": return 0;",
+    ];
+    let next = compile(&source(more, made, found), Some(&base), LockMode::Check);
+    assert_eq!(compiled(next).updated_lock, base);
+
+    // Without constants the calls of one field or one helper share a name.
+    let alike = ["s.one = s.make({title});"; 2];
+    let response = compile(&source(["", ""], alike, found), None, LockMode::Init);
+    let message = refused(response, "PLAN-12");
+    assert!(message.contains("tell `make` here"), "{message}");
+    let alike = ["return SEARCH;"; 2];
+    let response = compile(&source(["", ""], made, alike), None, LockMode::Init);
+    let message = refused(response, "PLAN-12");
+    assert!(message.contains("tell `searchText` here"), "{message}");
+}
+
 /// The numbers are the ones that version 15 of the compiler gave this source.
 #[test]
 fn a_stored_source_names_the_calls_that_its_lock_numbers() {
