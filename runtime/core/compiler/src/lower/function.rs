@@ -92,7 +92,7 @@ pub(super) struct Frame {
     pub calls: Vec<(String, Rc<crate::explanation::SourceRange>)>,
     pub branch: Trace,
     /// What the earlier passes of the loops around this block added to `branch`.
-    pub(super) earlier: Trace,
+    pub(super) earlier: Rc<Trace>,
     pub pure: bool,
     /// The frame belongs to a function that runs each of its statements in
     /// turn. A view computes an output from the instructions that it needs.
@@ -181,7 +181,7 @@ impl Frame {
             path: vec![],
             calls: vec![],
             branch: Trace::new(),
-            earlier: Trace::new(),
+            earlier: Rc::default(),
         }
     }
 
@@ -1167,7 +1167,7 @@ impl<'a> Lower<'a, '_> {
 
     // A writable binding identifies a field, but the label of an event,
     // an indirect destination, or a path-dependent read needs the runtime.
-    fn read_label(&self, trace: &Trace) -> LabelExpr {
+    pub(super) fn read_label(&self, trace: &Trace) -> LabelExpr {
         if trace.is_empty() || trace.iter().any(|i| i.dynamic) {
             return LabelExpr::Dynamic;
         }
@@ -1485,6 +1485,10 @@ impl<'a> Lower<'a, '_> {
                     }
                     _ => return Err(f.fail("expected a record or array")),
                 }
+                let ty = match e.get_inner_expression() {
+                    Expression::ObjectExpression(literal) => self.row_fields(f, literal, ty),
+                    _ => ty,
+                };
                 self.expected(f, e, ty)
             }
             Expression::ChainExpression(c) => {
@@ -2013,7 +2017,7 @@ impl<'a> Lower<'a, '_> {
     pub(super) fn branch_frame(&mut self, f: &Frame, index: u32) -> Result<Frame> {
         self.graph.budget.charge(
             &f.file,
-            64 * (f.env.len() + 1) + flow::TRACE_ENTRY_WORK * (f.branch.len() + f.earlier.len())
+            64 * (f.env.len() + 1) + flow::TRACE_ENTRY_WORK * f.branch.len()
                 // Each forwarded value copies two type IDs and one arm argument.
                 + f.types.len() * (2 * size_of::<TypeId>() + size_of::<ValueId>()),
         )?;
@@ -2855,7 +2859,7 @@ impl<'a> Lower<'a, '_> {
             &f.file,
             64 * (arguments.len() + inner.env.len() + 1)
                 + inner.binding_work()
-                + flow::TRACE_ENTRY_WORK * (inner.branch.len() + inner.earlier.len()),
+                + flow::TRACE_ENTRY_WORK * inner.branch.len(),
         )?;
         if let Ty::Function(_, ret, _) = signature
             && !matches!(ret.as_ref(), Ty::Void | Ty::Undefined)
@@ -2886,11 +2890,13 @@ impl<'a> Lower<'a, '_> {
             view::prune(&mut arguments, &ids);
         }
         // The result exists only where the jumps in the helper let it return.
-        let decided = inner.branch.difference(&f.branch).cloned().collect();
+        let decided: Trace = inner.branch.difference(&f.branch).cloned().collect();
         if inner.pure
+            && !decided.is_empty()
             && let Some(value) = &mut result
         {
-            value.trace = flow::control(&value.trace, &decided, &f.file, self.graph.budget)?;
+            value.trace =
+                flow::control(&value.trace, &decided, &f.file, self.graph.budget)?.into_owned();
         }
         // Statements that run after the call depend on its return as well.
         if f.in_turn || result.is_none() {
@@ -3044,8 +3050,9 @@ impl<'a> Lower<'a, '_> {
                 let v = self.expected(f, r.argument.as_ref().unwrap(), f.returns.unwrap())?;
                 f.return_allocations.merge(&v.allocations);
                 if f.pure {
-                    f.return_trace
-                        .extend(f.branch.iter().chain(&f.earlier).chain(&v.trace).cloned());
+                    self.early_returns.push(f.id);
+                    let reads = f.branch.iter().chain(f.earlier.iter()).chain(&v.trace);
+                    f.return_trace.extend(reads.cloned());
                 }
                 f.branch.extend(v.trace);
                 f.block.exit = Exit::Return { value: Some(v.id) };

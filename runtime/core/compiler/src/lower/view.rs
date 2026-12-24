@@ -1786,7 +1786,12 @@ impl<'a> Lower<'a, '_> {
                             } else {
                                 None
                             };
-                        if component && self.takes_public_data(tag, key, &sink, value.ty) {
+                        // The row holds an empty text for a bound editor. The text
+                        // itself comes in the editor's stream, whose readers the
+                        // server checks.
+                        let editor = tag == "cf-code-editor" && id.name == "$value";
+                        if component && !editor && self.takes_public_data(tag, key, &sink, value.ty)
+                        {
                             let at = self.graph.error(&f.file, a.span, "D18", "");
                             let field = FieldId(p.values.len() as u32);
                             p.public.push((field, format!("{tag} {key}"), at));
@@ -1797,7 +1802,7 @@ impl<'a> Lower<'a, '_> {
                         };
                         let hole = p.hole(value, sink);
                         p.private_texts.extend(private.map(|text| (hole, text)));
-                        if tag == "cf-code-editor" && id.name == "$value" {
+                        if editor {
                             let Some(Binding::Field(name)) = self.binding(f, e) else {
                                 return Err(f.fail("bind the editor to a stored Text field"));
                             };
@@ -3615,320 +3620,97 @@ fn operands(op: &mut Operation, visit: impl FnMut(&mut ValueId)) -> Result<()> {
 fn block_operands(
     op: &mut Operation,
     projection: bool,
-    mut visit: impl FnMut(&mut ValueId),
+    visit: impl FnMut(&mut ValueId),
 ) -> Result<()> {
     use Operation::*;
-    match op {
-        RowSeek { values, .. } => values.iter_mut().for_each(visit),
-        Constant { .. } | RowScan { .. } | OptionalNone | Null | LocalGet { .. } => {}
-        Block { arm } => arm.arguments.iter_mut().for_each(visit),
-        If { condition, yes, no } => {
-            visit(condition);
-            yes.arguments
-                .iter_mut()
-                .chain(&mut no.arguments)
-                .for_each(visit)
-        }
-        Switch {
-            value,
-            arms,
-            default,
-        } => {
-            visit(value);
-            for a in arms.values_mut().chain(default.as_deref_mut()) {
-                a.arguments.iter_mut().for_each(&mut visit)
-            }
-        }
-        Loop { initial, .. } => initial.iter_mut().for_each(visit),
-        RequireIntegrity {
-            value: left,
-            meets: right,
-        }
-        | NumberArithmetic { left, right, .. }
-        | NumberCompare { left, right, .. }
-        | IntCompare { left, right, .. }
-        | IntArithmetic { left, right, .. }
-        | EnumEq { left, right }
-        | BoolEq { left, right }
-        | BlobEq { left, right }
-        | RefEq { left, right }
-        | ArrayPush {
-            array: left,
-            value: right,
-        }
-        | ArrayGet {
-            array: left,
-            index: right,
-            ..
-        }
-        | MapGet {
-            map: left,
-            key: right,
-        }
-        | MapHas {
-            map: left,
-            key: right,
-        }
-        | MapDelete {
-            map: left,
-            key: right,
-        }
-        | SetDelete {
-            set: left,
-            value: right,
-        }
-        | SetHas {
-            set: left,
-            value: right,
-        }
-        | SetAdd {
-            set: left,
-            value: right,
-        }
-        | SearchRanks {
-            keys: left,
-            target: right,
-            ..
-        } => {
-            visit(left);
-            visit(right)
-        }
-        LabelMeets { value, .. }
-        | FieldGet { reference: value }
-        | ToVector { numbers: value }
-        | ContextNumber { value }
-        | ReasonIs { value, .. }
-        | OptionalIsSome { value }
-        | OptionalSome { value }
-        | OptionalGet { value }
-        | Not { value }
-        | BlobType { value }
-        | BlobSize { value }
-        | NumberNegate { value }
-        | ArrayLen { array: value }
-        | Convert { value, .. }
-        | RowProbe { row: value, .. }
-        | RowResolve { row: value, .. }
-        | RowGet { row: value, .. }
-        | RecordGet { record: value, .. }
-        | SetValues { set: value }
-        | MapEntries { map: value }
-        | SetSize { set: value }
-        | SetClear { set: value }
-        | MapClear { map: value }
-        | ArrayPop { array: value }
-        | ArrayShift { array: value }
-        | Embedding { text: value, .. }
-        | LocalSet { value, .. }
-        | UnionGet { union: value, .. }
-        | UnionNew { value, .. }
-        | ArrayReverse { array: value } => visit(value),
-        Request {
-            arguments, owner, ..
-        } => {
-            arguments.iter_mut().for_each(&mut visit);
-            if let Some(owner) = owner {
-                visit(owner);
-            }
-        }
-        Issue {
-            event, key, owner, ..
-        } => {
-            visit(event);
-            visit(key);
-            if let Some(owner) = owner {
-                visit(owner);
-            }
-        }
-        MyRole { viewer, reference } => {
-            visit(viewer);
-            if let Some(reference) = reference {
-                visit(reference);
-            }
-        }
-        PrincipalOf {
-            values: elements, ..
-        }
-        | ArrayNew { elements }
-        | ArrayConcat { arrays: elements }
-        | Library {
-            arguments: elements,
-            ..
-        }
-        | Query {
-            arguments: elements,
-            ..
-        }
-        | Call {
-            arguments: elements,
-            ..
-        }
-        | SetNew { values: elements } => elements.iter_mut().for_each(visit),
-        RecordNew { fields } => fields.iter_mut().for_each(|field| visit(&mut field.value)),
-        ArraySort {
-            array, captures, ..
-        } => {
-            visit(array);
-            captures.iter_mut().for_each(visit)
-        }
-        ArraySet {
-            array,
-            index,
-            value,
-        } => {
-            visit(array);
-            visit(index);
-            visit(value)
-        }
-        ArraySplice {
-            array,
-            start,
-            delete,
-            insert,
-        } => {
-            visit(array);
-            visit(start);
-            visit(delete);
-            insert.iter_mut().for_each(visit)
-        }
-        ArrayFill {
-            array,
-            value,
-            start,
-            end,
-        } => {
-            visit(array);
-            visit(value);
-            visit(start);
-            end.iter_mut().for_each(visit)
-        }
-        ArraySlice { array, start, end } => {
-            visit(array);
-            visit(start);
-            end.iter_mut().for_each(visit)
-        }
-        MapNew { entries } => {
-            for e in entries {
-                visit(&mut e.key);
-                visit(&mut e.value)
-            }
-        }
-        MapSet { map, key, value } => {
-            visit(map);
-            visit(key);
-            visit(value)
-        }
-        _ if projection => {
-            return Err(Error::error(
-                "",
-                "PLAN-61",
-                "unsupported projection operation",
-            ));
-        }
-        Context { .. } | PatternRef { .. } => {}
-        RowCreate { record: value, .. }
-        | RowRemove { row: value }
-        | Enqueue { request: value, .. }
-        | Send { event: value, .. }
-        | Copy { value } => visit(value),
-        FieldSet {
-            reference: left,
-            value: right,
-        }
-        | RowSet {
-            row: left,
-            value: right,
-            ..
-        }
-        | RowMoveAfter {
-            row: left,
-            previous: right,
-        }
-        | SendVerb {
-            reference: left,
-            event: right,
-        }
-        | SendMember {
-            member: left,
-            event: right,
-            ..
-        }
-        | Distance { left, right, .. } => {
-            visit(left);
-            visit(right)
-        }
-        InstanceCreate { bindings, .. } => bindings.values_mut().for_each(visit),
-        InstanceCreateRef {
-            reference,
-            bindings,
-            ..
-        }
-        | PatternBind {
-            reference,
-            bindings,
-        } => {
-            visit(reference);
-            bindings.values_mut().for_each(visit)
-        }
-        ReasonOf { .. } => {}
-        IntNegate { value }
-        | DecimalNegate { value }
-        | UnionTag { value }
-        | MapSize { map: value }
-        | RowExists { row: value }
-        | CollectionRead { collection: value }
-        | OutputRead { output: value, .. } => visit(value),
-        DecimalArithmetic { left, right, .. }
-        | DecimalCompare { left, right, .. }
-        | CollectionAppend {
-            collection: left,
-            value: right,
-        }
-        | CollectionRemove {
-            collection: left,
-            occurrence: right,
-        }
-        | CollectionPointRead {
-            collection: left,
-            reference: right,
-        } => {
-            visit(left);
-            visit(right)
-        }
-        RecordWith { record, fields } => {
-            visit(record);
-            fields.iter_mut().for_each(|field| visit(&mut field.value))
-        }
-        CollectionInsert {
-            collection,
-            value,
-            before,
-        } => {
-            visit(collection);
-            visit(value);
-            visit(before)
-        }
-        CollectionMove {
-            collection,
-            occurrence,
-            before,
-        } => {
-            visit(collection);
-            visit(occurrence);
-            before.iter_mut().for_each(visit)
-        }
-        TextSearch { arguments, .. } | Nearest { arguments, .. } => {
-            arguments.iter_mut().for_each(visit)
-        }
-        QueryRef {
-            reference,
-            arguments,
-            ..
-        } => {
-            visit(reference);
-            arguments.iter_mut().for_each(visit)
-        }
+    if projection
+        && !matches!(
+            op,
+            RowSeek { .. }
+                | Constant { .. }
+                | RowScan { .. }
+                | OptionalNone
+                | Null
+                | LocalGet { .. }
+                | Block { .. }
+                | If { .. }
+                | Switch { .. }
+                | Loop { .. }
+                | RequireIntegrity { .. }
+                | NumberArithmetic { .. }
+                | NumberCompare { .. }
+                | IntCompare { .. }
+                | IntArithmetic { .. }
+                | EnumEq { .. }
+                | BoolEq { .. }
+                | BlobEq { .. }
+                | RefEq { .. }
+                | ArrayPush { .. }
+                | ArrayGet { .. }
+                | MapGet { .. }
+                | MapHas { .. }
+                | MapDelete { .. }
+                | SetDelete { .. }
+                | SetHas { .. }
+                | SetAdd { .. }
+                | SearchRanks { .. }
+                | LabelMeets { .. }
+                | FieldGet { .. }
+                | ToVector { .. }
+                | ContextNumber { .. }
+                | ReasonIs { .. }
+                | OptionalIsSome { .. }
+                | OptionalSome { .. }
+                | OptionalGet { .. }
+                | Not { .. }
+                | BlobType { .. }
+                | BlobSize { .. }
+                | NumberNegate { .. }
+                | ArrayLen { .. }
+                | Convert { .. }
+                | RowProbe { .. }
+                | RowResolve { .. }
+                | RowGet { .. }
+                | RecordGet { .. }
+                | SetValues { .. }
+                | MapEntries { .. }
+                | SetSize { .. }
+                | SetClear { .. }
+                | MapClear { .. }
+                | ArrayPop { .. }
+                | ArrayShift { .. }
+                | Embedding { .. }
+                | LocalSet { .. }
+                | UnionGet { .. }
+                | UnionNew { .. }
+                | ArrayReverse { .. }
+                | Request { .. }
+                | Issue { .. }
+                | MyRole { .. }
+                | PrincipalOf { .. }
+                | ArrayNew { .. }
+                | ArrayConcat { .. }
+                | Library { .. }
+                | Query { .. }
+                | Call { .. }
+                | SetNew { .. }
+                | RecordNew { .. }
+                | ArraySort { .. }
+                | ArraySet { .. }
+                | ArraySplice { .. }
+                | ArrayFill { .. }
+                | ArraySlice { .. }
+                | MapNew { .. }
+                | MapSet { .. }
+        )
+    {
+        return Err(Error::error(
+            "",
+            "PLAN-61",
+            "unsupported projection operation",
+        ));
     }
+    op.visit_operands(visit);
     Ok(())
 }
 

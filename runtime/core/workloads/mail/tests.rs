@@ -568,7 +568,7 @@ export default pattern((s:PatternState<State>)=>({
             let source = Postings {
                 snapshot,
                 sites: &[(id, site)].into(),
-                classes: &Default::default(),
+                classes: &std::collections::BTreeMap::new(),
                 expired: &Default::default(),
             };
             for (label, expected) in [
@@ -618,7 +618,7 @@ fn t_tgt_14_mail_text_search_uses_declared_columns() {
         })
         .unwrap();
     assert!(
-        site.fields
+        site.columns()
             .iter()
             .copied()
             .eq(fields.iter().map(|f| f.column))
