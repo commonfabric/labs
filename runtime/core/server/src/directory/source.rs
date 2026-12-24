@@ -1390,6 +1390,8 @@ pub(super) fn replay(
 
 impl Live {
     /// Resolves the bundled plan against IDs reserved by earlier releases.
+    /// Fails with a `SystemRefusal` where the pattern does not compile over the
+    /// installed lock.
     pub(super) fn compile_system(
         &self,
         pattern: &super::system::Pattern,
@@ -1399,15 +1401,19 @@ impl Live {
         request.lock = self
             .core
             .lineage_lock(lineage)?
-            .map(|bytes| -> HostResult<_> {
-                PlanLock::parse(std::str::from_utf8(&bytes)?)
-                    .map_err(|_| "Invalid system lock".into())
+            .map(|bytes| {
+                PlanLock::parse(&String::from_utf8_lossy(&bytes))
+                    .map_err(|e| SystemRefusal::compile(format!("Invalid system lock: {e:?}")))
             })
             .transpose()?;
         let compiled = if let Some(lock) = &request.lock {
             request.lock_mode = LockMode::Update;
             request.edits = pattern.edits_for(lock);
-            match checked_response(commonfabric_core_compiler::compile_in_process(&request)) {
+            let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                commonfabric_core_compiler::compile_in_process(&request)
+            }))
+            .map_err(|_| SystemRefusal::compile("The compiler failed"))?;
+            match checked_response(response) {
                 CompileResponse::Analyzed {
                     executable: Some(compiled),
                     ..
@@ -1423,14 +1429,14 @@ impl Live {
                         })
                         .collect::<Vec<_>>()
                         .join("; ");
-                    return Err(
-                        format!("Cannot extend the deployment's system lock: {detail}").into(),
-                    );
+                    let detail = format!("Cannot extend the deployment's system lock: {detail}");
+                    return Err(SystemRefusal::compile(detail).into());
                 }
                 CompileResponse::Analyzed {
                     executable: None, ..
                 } => {
-                    return Err("Cannot extend the deployment's system lock: no executable".into());
+                    let detail = "Cannot extend the deployment's system lock: no executable";
+                    return Err(SystemRefusal::compile(detail).into());
                 }
             }
         } else {
@@ -1440,7 +1446,8 @@ impl Live {
     }
 
     /// Installs a bundled compile through the same owner, lock and revision
-    /// checks as a signed save.
+    /// checks as a signed save. Fails with a `SystemRefusal` where these refuse
+    /// it, and with another error where the storage fails.
     pub(super) fn save_system(
         &mut self,
         session: core::Session,
@@ -1454,14 +1461,14 @@ impl Live {
             .as_ref()
             .map(PlanLock::upgrade_snapshot)
             .transpose()
-            .map_err(|_| "Invalid system lock")?;
-        let mut prepared = Prepared::new(&request, compiled)?;
+            .map_err(|_| SystemRefusal::compile("Invalid system lock"))?;
+        let mut prepared = Prepared::new(&request, compiled).map_err(SystemRefusal::compile)?;
         let mut imports = std::mem::take(&mut prepared.installed);
-        let plans = prepared.plans()?;
+        let plans = prepared.plans().map_err(SystemRefusal::compile)?;
         let lock = prepared
             .lock
             .upgrade_snapshot()
-            .map_err(|_| "Invalid bundled lock")?;
+            .map_err(|_| SystemRefusal::compile("Invalid bundled lock"))?;
         let files = SourceFiles {
             entry: request.entry,
             modules: request
@@ -1469,11 +1476,11 @@ impl Live {
                 .into_iter()
                 .map(commonfabric_core_ir::bundle::file_bytes)
                 .collect::<std::result::Result<_, _>>()
-                .map_err(|_| "Invalid bundle bytes")?,
+                .map_err(|_| SystemRefusal::compile("Invalid bundle bytes"))?,
             lock: prepared
                 .lock
                 .to_json()
-                .map_err(|_| "Invalid bundled lock")?
+                .map_err(|_| SystemRefusal::compile("Invalid bundled lock"))?
                 .into_bytes(),
         };
         let mut event = [0; 32];
@@ -1508,7 +1515,53 @@ impl Live {
         });
         match result {
             Ok(core::SaveResult::Saved(_)) => Ok(()),
+            Err(AdminError::Save(SaveRefusal::Upgrade(reason))) => {
+                Err(SystemRefusal::save(&reason).into())
+            }
+            Err(AdminError::Save(reason)) => Err(SystemRefusal::save(&reason).into()),
+            Err(AdminError::Refused(reason)) => Err(SystemRefusal::save(&reason).into()),
+            Err(AdminError::Store(binding::Error::WalBudgetExceeded)) => {
+                Err(SystemRefusal::save(&SaveRefusal::TooLarge).into())
+            }
             other => Err(format!("System save failed: {other:?}").into()),
         }
     }
 }
+
+/// Why a bundled pattern does not replace its installed version. That version
+/// and its rows are unchanged.
+#[derive(Debug)]
+pub(super) struct SystemRefusal {
+    /// The name that the reason also has in the log. It names no part of the
+    /// pattern.
+    pub kind: String,
+
+    detail: String,
+}
+
+impl SystemRefusal {
+    fn compile(detail: impl std::fmt::Display) -> Self {
+        Self {
+            kind: "Compile".into(),
+            detail: detail.to_string(),
+        }
+    }
+
+    fn save(reason: &impl std::fmt::Debug) -> Self {
+        let reason = format!("{reason:?}");
+        // What follows the name of the variant is a part of the pattern.
+        let kind = reason.split(|c: char| !c.is_alphanumeric()).next();
+        Self {
+            kind: kind.unwrap_or_default().into(),
+            detail: format!("System save failed: {reason}"),
+        }
+    }
+}
+
+impl std::fmt::Display for SystemRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for SystemRefusal {}

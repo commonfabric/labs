@@ -1,6 +1,8 @@
 //! The deployment acts as publisher before the listener opens. Its signed
 //! genesis has a stable digest so a restart can resume either publication.
 
+use std::collections::BTreeMap;
+
 use commonfabric_core_abi::space::{CreateResult, Genesis};
 use commonfabric_core_exec::{
     space_instance::{
@@ -19,7 +21,12 @@ use commonfabric_core_store::schema::outcome::Disposition;
 use super::{HOME_ROOT, PROFILE_ROOT, PROPOSALS, Pattern};
 use crate::{
     HostResult,
-    directory::{Directory, create::checkpoint},
+    auth::log_error,
+    directory::{
+        Directory,
+        create::{Live, checkpoint},
+        source::SystemRefusal,
+    },
     lifecycle::now,
 };
 
@@ -27,9 +34,10 @@ pub(crate) fn publish(directory: &Directory, key: &SigningKey) -> HostResult<()>
     publish_patterns(directory, key, &[&HOME_ROOT, &PROPOSALS, &PROFILE_ROOT])
 }
 
-/// Publishes each pattern whose plan differs from its last release. Then the
-/// directory recognizes every release of the Proposals pattern. A second call
-/// adds none to them.
+/// Publishes each pattern whose plan differs from its last release. An update
+/// that is refused leaves the installed version in use, and the server starts.
+/// Then the directory recognizes every release of the Proposals pattern. A
+/// second call adds none to them.
 fn publish_patterns(
     directory: &Directory,
     key: &SigningKey,
@@ -60,6 +68,7 @@ fn publish_patterns(
     let mut turn = dir.available(id).map_err(|_| "Publication space busy")?;
     turn.slot.wake(dir, id)?;
     let live = turn.slot.live.as_mut().ok_or("Missing publication space")?;
+    let mut refused = BTreeMap::new();
     for pattern in patterns {
         let lineage = pattern.plan.header.lineage;
         let head = live
@@ -74,21 +83,28 @@ fn publish_patterns(
         {
             return Err("Unexpected system publication authority or audience".into());
         }
-        let (request, compiled) = live.compile_system(pattern)?;
-        let effective_hash = PlanHash(compiled.plan_hash);
-        if head
-            .as_ref()
-            .is_some_and(|h| h.publication.plan == effective_hash)
-        {
-            continue;
-        }
+        let published = head.as_ref().map(|h| h.publication.plan);
+        let running = live.core.running(lineage).map(|s| s.plan_hash);
+        let plan = match install(live, session, pattern, &[published, running]) {
+            Ok(plan) => plan,
+            Err(error) => {
+                let refusal = error.downcast_ref::<SystemRefusal>();
+                let (Some(running), Some(refusal)) = (running, refusal) else {
+                    return Err(error);
+                };
+                // The lock names the declaration `entry#Home`.
+                let root = &pattern.compiled.root;
+                let name = root.rsplit('#').next().unwrap_or(root);
+                let context = format!("{name} was not updated and keeps its installed version");
+                log_error(&context, refusal);
+                refused.insert(name.to_string(), refusal.kind.clone());
+                // A saved version that nobody published stays unpublished.
+                published.unwrap_or(running)
+            }
+        };
         // A restart may find a committed save awaiting publication.
-        if live
-            .core
-            .running(lineage)
-            .is_none_or(|s| s.plan_hash != effective_hash)
-        {
-            live.save_system(session, lineage, request, compiled)?;
+        if published == Some(plan) {
+            continue;
         }
         let candidate = live
             .core
@@ -138,6 +154,7 @@ fn publish_patterns(
             return Err(format!("System publication failed: {:?}", receipt.disposition).into());
         }
     }
+    dir.policy.supplied.refused.get_or_init(|| refused);
     let proposals = PROPOSALS.plan.header.lineage;
     if patterns.iter().any(|p| p.plan.header.lineage == proposals) {
         dir.policy.supplied.load(&live.core, session.principal)?;
@@ -146,6 +163,21 @@ fn publish_patterns(
     drop(turn);
     directory.park_idle(std::time::Duration::ZERO)?;
     Ok(())
+}
+
+/// Saves `pattern` unless its plan is one of `present`, and returns the plan.
+fn install(
+    live: &mut Live,
+    session: Session,
+    pattern: &Pattern,
+    present: &[Option<PlanHash>],
+) -> HostResult<PlanHash> {
+    let (request, compiled) = live.compile_system(pattern)?;
+    let plan = PlanHash(compiled.plan_hash);
+    if !present.contains(&Some(plan)) {
+        live.save_system(session, pattern.plan.header.lineage, request, compiled)?;
+    }
+    Ok(plan)
 }
 
 #[tokio::test]
@@ -163,20 +195,7 @@ async fn startup_publishes_only_changed_bundles_and_parks_the_catalog() {
         )
         .unwrap()
     };
-    let modules: Vec<_> = HOME_ROOT
-        .request
-        .modules
-        .iter()
-        .map(|(file, text)| (file.as_str(), text.replace("14px", "13px")))
-        .collect();
-    let earlier = Pattern::compile(
-        &modules
-            .iter()
-            .map(|(file, text)| (*file, text.as_str()))
-            .collect::<Vec<_>>(),
-        Some(HOME_ROOT.plan.header.lineage.0),
-        Default::default(),
-    );
+    let earlier = edited_home(&[("14px", "13px")]);
     assert_ne!(earlier.hash(), HOME_ROOT.hash());
     {
         let dir = open();
@@ -209,6 +228,172 @@ async fn startup_publishes_only_changed_bundles_and_parks_the_catalog() {
                 .is_some()
         );
     }
+}
+
+/// Compiles the Home pattern with the first text of each edit replaced by the
+/// second.
+#[cfg(test)]
+fn edited_home(edits: &[(&str, &str)]) -> Pattern {
+    let mut modules = HOME_ROOT.request.modules.clone();
+    for (from, to) in edits {
+        let text = modules.values_mut().find(|text| text.contains(from));
+        let text = text.unwrap_or_else(|| panic!("{from}"));
+        *text = text.replace(from, to);
+    }
+    let modules: Vec<_> = modules
+        .iter()
+        .map(|(file, text)| (file.as_str(), text.as_str()))
+        .collect();
+    Pattern::compile(
+        &modules,
+        Some(HOME_ROOT.plan.header.lineage.0),
+        Default::default(),
+    )
+}
+
+/// FOLLOW-3. The other patterns are published, the next start refuses the same
+/// update again, and a later version that the space accepts replaces the
+/// installed one.
+#[tokio::test]
+async fn startup_keeps_the_installed_version_of_a_pattern_whose_update_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let key = SigningKey::from_seed(&[14; 32]);
+    let id = key.did().digest();
+    let home = edited_home(&[("14px", "13px")]);
+    let proposals = edited(&[("Agent proposals", "Offers")]);
+    let looser = edited_home(&[(
+        "journal: PerSpace<Private<Default<Journal[], []>>>;",
+        "journal: PerSpace<Default<Journal[], []>>;",
+    )]);
+    let dir = open(root.path(), &key);
+    publish_patterns(&dir, &key, &[&home, &proposals]).unwrap();
+    assert!(dir.shared.policy.supplied.refused().is_none());
+    drop(dir);
+    for (bundled, installed, number) in [
+        (&looser, &home, 1),
+        (&looser, &home, 1),
+        (&*HOME_ROOT, &*HOME_ROOT, 2),
+    ] {
+        let dir = open(root.path(), &key);
+        crate::auth::LOGGED.with_borrow_mut(Vec::clear);
+        publish_patterns(&dir, &key, &[bundled, &PROPOSALS, &PROFILE_ROOT]).unwrap();
+        let lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
+        let supplied = &dir.shared.policy.supplied;
+        if number == 1 {
+            let expected = "Home was not updated and keeps its installed version: \
+                            System save failed: LoosenedConfidentiality(";
+            assert!(
+                matches!(&lines[..], [line] if line.starts_with(expected)),
+                "{lines:?}"
+            );
+            let refused = [("Home".into(), "LoosenedConfidentiality".into())].into();
+            assert_eq!(supplied.refused(), Some(&refused));
+        } else {
+            assert_eq!(lines, [""; 0]);
+            assert!(supplied.refused().is_none());
+        }
+        assert!(supplied.contains(proposals.hash()));
+        let mut turn = dir.shared.available(id).unwrap();
+        turn.slot.wake(&dir.shared, id).unwrap();
+        let core = &turn.slot.live.as_ref().unwrap().core;
+        let heads = core.publications(PrincipalId(id)).unwrap();
+        for (pattern, number) in [(installed, number), (&PROPOSALS, 2), (&PROFILE_ROOT, 1)] {
+            let lineage = pattern.plan.header.lineage;
+            let head = heads.iter().find(|h| h.publication.lineage == lineage.0);
+            let head = &head.unwrap().publication;
+            assert_eq!((head.plan, head.number), (pattern.hash(), number));
+            assert_eq!(core.running(lineage).unwrap().plan_hash, pattern.hash());
+        }
+    }
+}
+
+/// The bundled Proposals with another name for a handler. This needs an entry in
+/// the lock edits, so the version does not replace the bundled one.
+#[cfg(test)]
+fn renamed() -> Pattern {
+    edited(&[
+        ("const expire =", "const withdraw ="),
+        ("expire: expire(state)", "expire: withdraw(state)"),
+    ])
+}
+
+/// FOLLOW-3. The deployment's owner can save a version without publishing it,
+/// and a refused update does not publish it either. A deployment that stopped
+/// between its first save and the release has none yet, and publishes the saved
+/// version.
+#[tokio::test]
+async fn startup_publishes_a_saved_version_only_where_there_is_no_release() {
+    let key = SigningKey::from_seed(&[17; 32]);
+    let id = key.did().digest();
+    let [published, saved] = ["Offers", "Requests"].map(|t| edited(&[("Agent proposals", t)]));
+    for (first, expected) in [
+        (&[&published, &*PROFILE_ROOT][..], &published),
+        (&[&*PROFILE_ROOT][..], &saved),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = open(root.path(), &key);
+        publish_patterns(&dir, &key, first).unwrap();
+        let session = Session {
+            principal: PrincipalId(id),
+            session_signing_key: id,
+            acts_for: false,
+        };
+        {
+            let mut turn = dir.shared.available(id).unwrap();
+            turn.slot.wake(&dir.shared, id).unwrap();
+            let live = turn.slot.live.as_mut().unwrap();
+            install(live, session, &saved, &[]).unwrap();
+        }
+        drop(dir);
+        let dir = open(root.path(), &key);
+        publish_patterns(&dir, &key, &[&renamed()]).unwrap();
+        assert!(dir.shared.policy.supplied.refused().is_some());
+        let mut turn = dir.shared.available(id).unwrap();
+        turn.slot.wake(&dir.shared, id).unwrap();
+        let core = &turn.slot.live.as_ref().unwrap().core;
+        let lineage = PROPOSALS.plan.header.lineage;
+        assert_eq!(core.running(lineage).unwrap().plan_hash, saved.hash());
+        let heads = core.publications(PrincipalId(id)).unwrap();
+        let head = heads.iter().find(|h| h.publication.lineage == lineage.0);
+        let head = &head.unwrap().publication;
+        assert_eq!((head.plan, head.number), (expected.hash(), 1));
+    }
+}
+
+/// FOLLOW-3. A storage error is no refusal, also where a version is installed.
+#[tokio::test]
+async fn startup_fails_where_the_storage_fails_during_an_update() {
+    let root = tempfile::tempdir().unwrap();
+    let key = SigningKey::from_seed(&[18; 32]);
+    let id = key.did().digest();
+    let dir = open(root.path(), &key);
+    publish_patterns(&dir, &key, &[&PROPOSALS]).unwrap();
+    drop(dir);
+    let file = crate::directory::sharded_path(&root.path().join("data"), id).join("space.sqlite");
+    let db = rusqlite::Connection::open(file).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER disk BEFORE INSERT ON plans BEGIN SELECT RAISE(ABORT, 'disk'); END",
+    )
+    .unwrap();
+    drop(db);
+    let dir = open(root.path(), &key);
+    let next = edited(&[("Agent proposals", "Offers")]);
+    let error = publish_patterns(&dir, &key, &[&next]).unwrap_err();
+    assert!(error.to_string().contains("disk"), "{error}");
+    assert!(dir.shared.policy.supplied.refused().is_none());
+}
+
+/// FOLLOW-3. Without an installed version there is nothing to keep in use.
+#[tokio::test]
+async fn startup_fails_where_a_pattern_cannot_be_installed_for_the_first_time() {
+    let root = tempfile::tempdir().unwrap();
+    let key = SigningKey::from_seed(&[15; 32]);
+    let mut broken = edited(&[]);
+    broken.compiled.plan_hash = [0; 32];
+    let dir = open(root.path(), &key);
+    let error = publish_patterns(&dir, &key, &[&broken]).unwrap_err();
+    assert_eq!(error.to_string(), "Compiler output mismatch");
+    assert!(dir.shared.policy.supplied.refused().is_none());
 }
 
 /// Opens the directory of a deployment that signs with `key`.
@@ -396,7 +581,6 @@ async fn startup_keeps_a_release_that_it_cannot_read() {
 #[tokio::test]
 async fn startup_applies_declared_system_lock_edits_and_reports_diagnostics() {
     use commonfabric_core_compiler::lock::Edits as LockEdits;
-    use std::collections::BTreeMap;
 
     let root = tempfile::tempdir().unwrap();
     let key = SigningKey::from_seed(&[11; 32]);
@@ -453,13 +637,17 @@ export const Counter = pattern((s: PatternState<State>) => ({
     {
         let dir = open();
         publish_patterns(&dir, &key, &[&v1]).unwrap();
-        let err = publish_patterns(&dir, &key, &[&v2_without_edits])
-            .unwrap_err()
-            .to_string();
+        drop(dir);
+        let dir = open();
+        crate::auth::LOGGED.with_borrow_mut(Vec::clear);
+        publish_patterns(&dir, &key, &[&v2_without_edits]).unwrap();
+        let lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
         assert!(
-            err.contains("PLAN-11") && err.contains("handlers"),
-            "expected PLAN-11 handler diagnostic, got: {err}"
+            matches!(&lines[..], [line] if line.contains("PLAN-11") && line.contains("handlers")),
+            "expected PLAN-11 handler diagnostic, got: {lines:?}"
         );
+        let refused = [("Counter".into(), "Compile".into())].into();
+        assert_eq!(dir.shared.policy.supplied.refused(), Some(&refused));
     }
     let dir = open();
     publish_patterns(&dir, &key, &[&v2_with_edits]).unwrap();
