@@ -15,7 +15,7 @@ use crate::{
         routing::{RuleCause, RuleWriter},
         views::members_label,
     },
-    exec_core::Retry,
+    exec_core::{Retry, composition::Unreached},
     interconnect::GateRefusal,
     persistence,
 };
@@ -41,7 +41,7 @@ use commonfabric_core_store::{
     schema::Value as Stored,
     space::Provenance,
 };
-use commonfabric_core_verify::PlanRejection;
+use commonfabric_core_verify::{PlanRejection, upgrade::Arguments};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -735,17 +735,11 @@ impl Call {
         &self,
         source: &commonfabric_core_exec::VerifiedPlan,
         provider: &commonfabric_core_exec::VerifiedPlan,
-        row: TypeId,
+        received: Arguments<'_>,
         labels: &mut LabelDictionary,
     ) -> Option<Datum> {
-        let contract = source
-            .interface
-            .requires
-            .get(&InterfaceId(self.interface))?
-            .verbs
-            .get(&VerbId(self.verb))?;
-        let TypeDef::Row { fields: types } = &source.types[contract.argument_row_type.0 as usize]
-        else {
+        let sent = Arguments::required(source, InterfaceId(self.interface), VerbId(self.verb))?;
+        let TypeDef::Row { fields: types } = &source.types[sent.row.0 as usize] else {
             return None;
         };
         let mut values = PlanTable::new();
@@ -763,7 +757,8 @@ impl Call {
             values.insert(slot, value);
         }
         let label = labels.intern(self.label.clone()).ok()?;
-        member_argument(provider, row, &Datum::new(Value::Record(values), label)).ok()
+        let event = Datum::new(Value::Record(values), label);
+        member_argument(provider, sent, received, &event).ok()
     }
 
     fn target(&self) -> EventTarget {
@@ -1232,9 +1227,16 @@ impl Live {
         let provider = program.declaration();
         let source = source.declaration();
         let export = provider.receiver(&source, InterfaceId(call.interface), VerbId(call.verb));
-        let Some((export, verb)) = export.ok().and_then(|export| {
+        if matches!(export, Err(Unreached::Changed)) && self.shows(delivery, id)? {
+            let answer = Answer {
+                refusal: Some(Disposition::PlanChanged),
+                observation: None,
+            };
+            return Ok((self, Delivered::Answered(answer)));
+        }
+        let Some((received, export, verb)) = export.ok().and_then(|(received, export)| {
             let verb = provider.plan.handlers.get(&export.handler)?.exported_verb?;
-            Some((export, verb))
+            Some((received, export, verb))
         }) else {
             return Ok((self, Delivered::refused(ReasonClass::NotFound)));
         };
@@ -1301,12 +1303,8 @@ impl Live {
             return Ok((self, Delivered::refused(ReasonClass::Policy)));
         }
         let mut labels = LabelDictionary::new();
-        let Some(argument) = call.argument(
-            &source.plan,
-            &provider.plan,
-            export.argument_row_type,
-            &mut labels,
-        ) else {
+        let argument = call.argument(&source.plan, &provider.plan, received, &mut labels);
+        let Some(argument) = argument else {
             return Ok((self, Delivered::refused(ReasonClass::Invalid)));
         };
         let Value::Record(fields) = &*argument.value else {

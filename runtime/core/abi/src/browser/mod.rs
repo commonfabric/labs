@@ -1432,6 +1432,38 @@ impl Core {
         Some(Datum::new(value, label.clone()))
     }
 
+    /// Gives each argument of an event the number that `slot` returns for its
+    /// number in the event. The bytes of the values stay the same.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn renumbered_arguments(
+        bytes: &[u8],
+        label: &commonfabric_core_kernel::TimedLabel,
+        slot: impl Fn(u32) -> Option<u32>,
+    ) -> Option<Vec<u8>> {
+        let created = NewRows::default();
+        let inputs = Inputs(&created, true);
+        let mut read = Reader::payload(bytes);
+        let mut fields = BTreeMap::new();
+        for _ in 0..read.count(MAX_ITEMS, 5).ok()? {
+            let id = read.u32().ok()?;
+            let start = read.remaining();
+            let tag = read.byte().ok()?;
+            inputs.input_value(&mut read, 0, tag, label).ok()?;
+            let value = &start[..start.len() - read.remaining().len()];
+            if fields.insert(slot(id)?, value).is_some() {
+                return None;
+            }
+        }
+        read.finish().ok()?;
+        let mut write = Writer::payload();
+        count(&mut write, fields.len()).ok()?;
+        for (id, value) in fields {
+            write.u32(id).ok()?;
+            write.bytes(value).ok()?;
+        }
+        Some(write.finish())
+    }
+
     /// Decodes exactly one value per session field with the host-supplied label.
     pub fn session_inputs(
         bytes: &[u8],

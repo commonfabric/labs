@@ -9,6 +9,7 @@ use commonfabric_core_exec::{
     runtime::{Destination, Run, WritePolicy, collaborative::TextState},
 };
 use commonfabric_core_kernel::{LabelDictionary, MemoPosition};
+use commonfabric_core_verify::upgrade::Arguments;
 
 mod members;
 pub use commonfabric_core_compiler::PlanLock as Lock;
@@ -925,13 +926,14 @@ impl Frame {
         {
             return Err("Wrong destination".into());
         }
-        let export = provider.receiver(source, *interface, *verb)?;
-        let mut event = commonfabric_core_exec::members::member_argument(
-            &provider.plan,
-            export.argument_row_type,
-            event,
-        )
-        .map_err(|_| "Invalid verb argument")?;
+        let (received, export) = provider
+            .receiver(source, *interface, *verb)
+            .map_err(|_| "Incompatible verb")?;
+        let sent =
+            Arguments::required(&source.plan, *interface, *verb).ok_or("Missing contract")?;
+        let mut event =
+            commonfabric_core_exec::members::member_argument(&provider.plan, sent, received, event)
+                .map_err(|_| "Invalid verb argument")?;
         let (TypeDef::Row { fields }, Value::Record(values)) = (
             &provider.plan.types[export.argument_row_type.0 as usize],
             &*event.value,
@@ -968,42 +970,62 @@ impl Frame {
     }
 }
 
+/// Why a provider's plan does not take a call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unreached {
+    /// The provider exports no such verb to this caller.
+    Missing,
+
+    /// The arguments or the result of the verb are not those that the caller
+    /// was written for. The author of either pattern changed them.
+    Changed,
+}
+
 impl Declaration<'_> {
     /// Finds the verb that a sender's contract names, if both plans agree on
-    /// its event and its result.
+    /// its event and its result. Returns its arguments as well.
     pub fn receiver(
         &self,
         source: &Declaration,
         interface: InterfaceId,
         verb: VerbId,
-    ) -> HostResult<&ExportVerb> {
+    ) -> Result<(Arguments<'_>, &ExportVerb), Unreached> {
         let expected = source
             .plan
             .interface
             .requires
             .get(&interface)
             .and_then(|i| i.verbs.get(&verb))
-            .ok_or("Missing contract")?;
+            .ok_or(Unreached::Missing)?;
+        let sent = Arguments::required(&source.plan, interface, verb);
         let mut candidates = self
             .plan
             .interface
             .verbs
-            .values()
-            .filter(|v| v.name.accepts(&expected.name));
-        let export = candidates.next().ok_or("Missing verb")?;
-        if candidates.next().is_some()
-            || export.caller_requirements.is_some()
-            || !self.accepts_event(export.argument_row_type, source, expected.argument_row_type)
+            .iter()
+            .filter(|(_, v)| v.name.accepts(&expected.name));
+        let (&id, export) = candidates.next().ok_or(Unreached::Missing)?;
+        let received = Arguments::exported(&self.plan, id);
+        let (sent, received) = sent.zip(received).ok_or(Unreached::Missing)?;
+        if candidates.next().is_some() || export.caller_requirements.is_some() {
+            return Err(Unreached::Missing);
+        }
+        if !self.accepts_event(received, source, sent)
             || !source
                 .plan
                 .accepts_export(expected.result, &self.plan, export.result)
         {
-            return Err("Incompatible verb".into());
+            return Err(Unreached::Changed);
         }
-        Ok(export)
+        Ok((received, export))
     }
 
-    fn accepts_event(&self, local: TypeId, source: &Declaration, remote: TypeId) -> bool {
+    fn accepts_event(
+        &self,
+        local: Arguments<'_>,
+        source: &Declaration,
+        remote: Arguments<'_>,
+    ) -> bool {
         commonfabric_core_verify::upgrade::accepts_arguments_with(
             &source.plan,
             remote,

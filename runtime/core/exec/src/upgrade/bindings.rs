@@ -619,11 +619,20 @@ fn handle_fits(
             else {
                 return false;
             };
-            let Some(h) = provider.handlers.get(&HandlerId(v.handler)) else {
+            let id = HandlerId(v.handler);
+            let Some((h, received)) = provider
+                .handlers
+                .get(&id)
+                .zip(Arguments::received(provider, id))
+            else {
                 return false;
             };
-            return accepts_arguments(reader, parameters[0], provider, h.argument_row_type)
-                && reader.accepts_export(*result, provider, h.result)
+            return keeps_arguments(
+                reader,
+                Arguments::unnamed(parameters[0]),
+                provider,
+                received,
+            ) && reader.accepts_export(*result, provider, h.result)
                 && verb_fits(bound, provider, v);
         }
         (Source::Instance(t), RefKind::Collection { row_type }) => {
@@ -666,11 +675,12 @@ fn handle_fits(
         }
         _ => return false,
     };
-    let Some(minimum) = reader.interface.requires.get(id) else {
+    let id = *id;
+    let Some(minimum) = reader.interface.requires.get(&id) else {
         return false;
     };
     if inherited.is_empty() {
-        return minimum_fits(reader, provider, bound, minimum);
+        return minimum_fits(reader, provider, bound, id, minimum);
     }
     // A local declaration reserves its name across kinds. Compare stable
     // column, handler and query numbers only within the declaring plan.
@@ -685,7 +695,7 @@ fn handle_fits(
         local.outputs.retain(|_, f| owns(&f.name));
         local.verbs.retain(|_, v| owns(&v.name));
         local.queries.retain(|_, q| owns(&q.name));
-        if !minimum_fits(reader, current, prior, &local) {
+        if !minimum_fits(reader, current, prior, id, &local) {
             return false;
         }
         remaining
@@ -698,13 +708,14 @@ fn handle_fits(
         prior = next;
         current = next;
     }
-    minimum_fits(reader, current, prior, &remaining)
+    minimum_fits(reader, current, prior, id, &remaining)
 }
 
 fn minimum_fits(
     reader: &PlanSchema<'_>,
     provider: &PlanSchema<'_>,
     bound: &PlanSchema<'_>,
+    interface: InterfaceId,
     minimum: &MinimumInterface,
 ) -> bool {
     if !reader.accepts_minimum(minimum, provider) {
@@ -780,7 +791,7 @@ fn minimum_fits(
             }
         }
     }
-    for verb in minimum.verbs.values() {
+    for (&id, verb) in &minimum.verbs {
         let Some((&key, _)) = bound
             .interface
             .verbs
@@ -792,12 +803,12 @@ fn minimum_fits(
         let Some(v) = provider.interface.verbs.get(&key) else {
             return false;
         };
-        if !accepts_arguments(
-            reader,
-            verb.argument_row_type,
-            provider,
-            v.argument_row_type,
-        ) || !reader.accepts_export(verb.result, provider, v.result)
+        let sent = Arguments::required(reader, interface, id);
+        let received = Arguments::exported(provider, key);
+        if !sent
+            .zip(received)
+            .is_some_and(|(sent, received)| keeps_arguments(reader, sent, provider, received))
+            || !reader.accepts_export(verb.result, provider, v.result)
         {
             return false;
         }
@@ -881,7 +892,9 @@ fn verb_fits(old: &PlanSchema<'_>, new: &PlanSchema<'_>, v: &VerbSource) -> bool
         queries: Default::default(),
     };
     contract.accepts(new)
-        && accepts_arguments(old, a.argument_row_type, new, b.argument_row_type)
+        && Arguments::received(old, id)
+            .zip(Arguments::received(new, id))
+            .is_some_and(|(sent, received)| keeps_arguments(old, sent, new, received))
         && old.accepts_export(a.result, new, b.result)
         && a.bound == b.bound
         && a.exported_verb == b.exported_verb

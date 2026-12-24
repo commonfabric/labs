@@ -78,6 +78,9 @@ struct Provenance {
 }
 ```
 
+If the event was formed under an earlier plan, `upgraded_plan` moves each entry
+together with its argument.
+
 - `typed`: the limits, written by the sender, and the mark `cf:direct-event` of
   plan 4. A session that acts for somebody never sends `typed`. Its harness
   states the limits of the whole conversation for every value, also for one that

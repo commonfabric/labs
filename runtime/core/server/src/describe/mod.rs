@@ -10,6 +10,7 @@ use commonfabric_core_abi::describe::{
 use commonfabric_core_exec::roles::Role;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_store::events::PrincipalId;
+use commonfabric_core_verify::upgrade::Arguments;
 pub(crate) use delivery::Delivery;
 pub use space::{ROW, ReferencedRow};
 pub(crate) use space::{clearance, clearance_at, visible, visible_in};
@@ -679,9 +680,34 @@ pub(crate) fn verb_role(plan: &ExecutablePlan, handler: HandlerId) -> Role {
     }
 }
 
+/// CALL-8. Returns the arguments of an event for the verb `id` of `previous`
+/// under the numbers of `current`, if `current` takes them.
+pub(crate) fn moved_arguments(
+    previous: &ExecutablePlan,
+    current: &ExecutablePlan,
+    id: VerbId,
+    arguments: &[u8],
+) -> Option<Vec<u8>> {
+    if !same_call(previous, current, id) {
+        return None;
+    }
+    // Admission refuses an event without an argument record.
+    if arguments.is_empty() {
+        return Some(Vec::new());
+    }
+    let sent = Arguments::exported(previous, id)?;
+    let received = Arguments::exported(current, id)?;
+    let public = commonfabric_core_kernel::LabelDictionary::new().public();
+    commonfabric_core_abi::Core::renumbered_arguments(arguments, &public, |id| {
+        Some(sent.slot(FieldId(id), &received)?.0)
+    })
+}
+
 /// CALL-8 compares the permanent verb's input and caller requirements across
 /// retained plans. A body, result type or display name can change independently.
-pub(crate) fn same_call(previous: &ExecutablePlan, current: &ExecutablePlan, id: VerbId) -> bool {
+/// The arguments are matched by name, and the later plan can have more optional
+/// ones. Two plans of which one states no names have to have equal rows.
+fn same_call(previous: &ExecutablePlan, current: &ExecutablePlan, id: VerbId) -> bool {
     let (Some(a), Some(b)) = (
         previous.interface.verbs.get(&id),
         current.interface.verbs.get(&id),
@@ -702,9 +728,45 @@ pub(crate) fn same_call(previous: &ExecutablePlan, current: &ExecutablePlan, id:
     {
         return false;
     }
+    let (Some(sent), Some(received)) = (
+        Arguments::exported(previous, id),
+        Arguments::exported(current, id),
+    ) else {
+        return false;
+    };
+    let (Some(TypeDef::Row { fields: a }), Some(TypeDef::Row { fields: b })) = (
+        previous.types.get(sent.row.0 as usize),
+        current.types.get(received.row.0 as usize),
+    ) else {
+        return false;
+    };
+    let named = sent.names.is_some() && received.names.is_some();
+    if !named && a.len() != b.len() {
+        return false;
+    }
+    let same_field = |a: &FieldType, b: &FieldType| {
+        a.optional == b.optional && same_policy(a.requires_integrity, b.requires_integrity)
+    };
+    let mut pending = Vec::new();
+    let mut supplied = std::collections::BTreeSet::new();
+    for (&id, field) in a {
+        let slot = sent.slot(id, &received);
+        let Some((slot, other)) = slot.and_then(|slot| Some((slot, b.get(&slot)?))) else {
+            return false;
+        };
+        if !same_field(field, other) {
+            return false;
+        }
+        supplied.insert(slot);
+        pending.push((field.ty, other.ty));
+    }
+    if b.iter()
+        .any(|(id, field)| !field.optional && !supplied.contains(id))
+    {
+        return false;
+    }
     // Compare the type graph directly. The public description intentionally
     // presents sets as arrays and hides the distinction between reference kinds.
-    let mut pending = vec![(a.argument_row_type, b.argument_row_type)];
     let mut seen = std::collections::BTreeSet::new();
     while let Some((x, y)) = pending.pop() {
         if !seen.insert((x, y)) {
@@ -721,8 +783,7 @@ pub(crate) fn same_call(previous: &ExecutablePlan, current: &ExecutablePlan, id:
         };
         let mut field = |left: &FieldType, right: &FieldType| {
             pending.push((left.ty, right.ty));
-            left.optional == right.optional
-                && same_policy(left.requires_integrity, right.requires_integrity)
+            same_field(left, right)
         };
         match (x, y) {
             (TypeDef::Row { fields: a }, TypeDef::Row { fields: b }) => {

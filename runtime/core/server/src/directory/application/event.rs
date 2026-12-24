@@ -1083,32 +1083,37 @@ impl Live {
                     }
                     Ok(())
                 };
-                let compatible = message.plan.is_none_or(|hash| {
-                    hash == installed.hash.0
-                        || self
-                            .core
-                            .executable_bytes(PlanHash(hash))
-                            .ok()
-                            .flatten()
-                            .and_then(|bytes| {
-                                self.application.plans.declared(
-                                    self.core.store(),
-                                    PlanHash(hash),
-                                    &bytes,
-                                )
-                            })
-                            .is_some_and(|old| {
-                                crate::describe::same_call(
-                                    &old,
-                                    &installed.plan,
-                                    VerbId(message.handler),
-                                )
-                            })
-                });
+                // The numbers of the arguments belong to the plan that the
+                // event names (CALL-8).
+                let arguments = match message.plan {
+                    Some(hash) if hash != installed.hash.0 => self
+                        .core
+                        .executable_bytes(PlanHash(hash))
+                        .ok()
+                        .flatten()
+                        .and_then(|bytes| {
+                            self.application.plans.declared(
+                                self.core.store(),
+                                PlanHash(hash),
+                                &bytes,
+                            )
+                        })
+                        .and_then(|old| {
+                            crate::describe::moved_arguments(
+                                &old,
+                                &installed.plan,
+                                VerbId(message.handler),
+                                &message.arguments,
+                            )
+                        }),
+                    _ => Some(message.arguments.clone()),
+                };
                 let resolved = if let Some(resolved) = resolved_pair {
                     Ok(resolved)
-                } else if compatible {
-                    self.resolve_arguments(peer, message, &installed, handler)
+                } else if let Some(arguments) = arguments {
+                    let mut moved = message.clone();
+                    moved.arguments = arguments;
+                    self.resolve_arguments(peer, &moved, &installed, handler)
                 } else {
                     Ok(message.clone())
                 };
@@ -3448,6 +3453,12 @@ impl Execution<'_> {
             labels = recipient.labels;
             external_fields = recipient.external_fields;
             borrowed = recipient.borrowed;
+            if matches!(
+                destination.receiver(&origin.declaration(), *interface, *verb),
+                Err(crate::exec_core::composition::Unreached::Changed)
+            ) {
+                return declined(Disposition::PlanChanged);
+            }
             let (handler, argument) = frame
                 .receive(&origin.declaration(), &destination, &routed, &mut labels)
                 .map_err(|_| ReasonClass::Policy)?;
