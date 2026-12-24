@@ -1,5 +1,6 @@
 //! Directory instances opened by browser clients in a space with multiple bindings.
 
+use super::gesture::{Viewer, click};
 use super::*;
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_kernel::{Atom, Label};
@@ -468,6 +469,71 @@ export const Page=pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
+/// Opens the view of a `Page` instance in a browser's core.
+async fn browse(server: &Server, app: Space, page: &PlanLock) -> Viewer {
+    let socket = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    let view = page.views.active["entry#Page.[UI]"];
+    let (socket, first) =
+        socket::subscription(socket, app.0.to_vec(), app.1.to_vec(), false, view).await;
+    Viewer::start(socket, first, 1)
+}
+
+/// Presses a button and returns the text that the page shows after the commit.
+/// Until then, the page shows the same text or the one before (CLIENT-50).
+async fn press(viewer: &mut Viewer, button: &str) -> String {
+    let before = viewer.view().one("p").text.clone();
+    let event = viewer.submit(click(button)).unwrap();
+    let predicted = viewer.view().one("p").text.clone();
+    let outcome = viewer.settle(&event).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    let shown = viewer.view().one("p").text.clone();
+    assert!([before, shown.clone()].contains(&predicted), "{predicted}");
+    shown
+}
+
+#[tokio::test]
+async fn a_page_shows_its_changes_of_a_list_that_another_instance_passed_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let source = r#"
+import {handler,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+interface Row {title:string}
+type State={items:Row[]};
+const add=handler<void,State>((_,s)=>{s.items.push({title:"added"});});
+const mark=handler<void,State>((_,s)=>{for(const row of s.items) row.title=row.title+"!";});
+export const Page=pattern((s:PatternState<State>)=>({[UI]:<div>
+    <button type="button" onClick={add(s)}>Add</button>
+    <button type="button" onClick={mark(s)}>Mark</button>
+    <p>{s.items.map(row=>row.title).join(",")}</p>
+</div>}));
+"#;
+    let page = pattern(&mut owner, target, source, 1).await;
+    let list = [("items", items(&page, "source"))];
+    let a = instance(&mut owner, target, &page, 2, &list).await;
+    let b = instance(&mut owner, target, &page, 3, &[("items", Value::Ref(a.1))]).await;
+    let mut shown = Vec::new();
+    for app in [b, a] {
+        let mut viewer = browse(&server, app, &page).await;
+        shown.push(viewer.view().one("p").text.clone());
+        for button in ["Add", "Mark"] {
+            shown.push(press(&mut viewer, button).await);
+        }
+    }
+    assert_eq!(
+        shown,
+        [
+            "source",
+            "source,added",
+            "source!,added!",
+            "source!,added!",
+            "source!,added!,added",
+            "source!!,added!!,added!"
+        ]
+    );
+    server.stop().await;
+}
+
 /// A created child keeps its plan, which has the policies that the list had
 /// at that time.
 #[tokio::test]
@@ -566,7 +632,11 @@ async fn a_handler_sets_a_field_that_another_instance_passed_to_it() {
 import {handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
 type State={title:string;count:Default<number,0>};
 const change=handler<{},State>((_,s)=>{s.title=s.title+"!";s.count=s.count+1;});
-export const Page=pattern((s:PatternState<State>)=>({change:change(s),[UI]:<p>{s.title}{s.count}</p>}));
+const press=handler<void,State>((_,s)=>{s.title=s.title+"!";s.count=s.count+1;});
+export const Page=pattern((s:PatternState<State>)=>({change:change(s),[UI]:<div>
+    <button type="button" onClick={press(s)}>Change</button>
+    <p>{s.title}{s.count}</p>
+</div>}));
 "#;
         let page = pattern(&mut owner, target, page, 3).await;
         let app = instance(&mut owner, target, &page, 4, &[("title", text("own"))]).await;
@@ -623,6 +693,10 @@ export const Page=pattern((s:PatternState<State>)=>({change:change(s),[UI]:<p>{s
             &[("source!", allowed), ("source", !allowed)],
         )
         .await;
+        if allowed {
+            let mut viewer = browse(&server, app, &page).await;
+            assert_eq!(press(&mut viewer, "Change").await, "source!!2");
+        }
         server.stop().await;
     }
 }

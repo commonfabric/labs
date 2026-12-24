@@ -125,7 +125,7 @@ fn passes_list(
             return false;
         };
         matches!(
-            graph.checked(module, property.value.span()),
+            graph.checked(module, property.value.get_inner_expression().span()),
             Ok(Ty::Array(ty, crate::types::Mode::Collection))
                 if matches!(ty.as_ref(), Ty::Row(key, _) if key == row)
         )

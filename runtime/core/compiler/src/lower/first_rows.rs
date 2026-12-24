@@ -51,7 +51,8 @@ impl<'a> Lower<'a, '_> {
     /// Passes a collection of the creating pattern by reference (LANG-59).
     /// Both plans then name one relation, so the new instance's input has to
     /// declare the same row type and no default. Only an `interface` gives a
-    /// list the same identity in two patterns.
+    /// list the same identity in two patterns. The creating pattern's own list
+    /// can have a default, because the handler takes a reference to it.
     pub(super) fn lent_collection(
         &mut self,
         f: &mut Frame,
@@ -72,7 +73,7 @@ impl<'a> Lower<'a, '_> {
         } else if let Some(value) = f.slots.get(source) {
             return Ok(value.clone());
         } else {
-            format!("a handler cannot pass `{source}` by reference, because it has a default")
+            format!("a handler cannot pass `{source}` by reference here")
         };
         Err(self.plan_error(
             &f.file,
