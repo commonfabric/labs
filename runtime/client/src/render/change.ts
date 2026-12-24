@@ -95,7 +95,9 @@ export type Change =
     readonly kind: "Refused";
     readonly event: unknown;
     readonly reason: Reason;
-  };
+  }
+  /** The batch paints the new baseline of a view that the page already showed. */
+  | { readonly kind: "Baseline" };
 
 /** A guest record carries the plan's numeric field order. */
 export type EventValue =
