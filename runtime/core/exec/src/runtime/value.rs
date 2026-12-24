@@ -306,7 +306,7 @@ impl Datum {
 
     /// Joins the labels of this value and of every value that it holds.
     pub fn joined_label(&self, labels: &mut LabelDictionary) -> Result<TimedLabel, KernelFault> {
-        join_labels(self.label.clone(), self.children(), labels)
+        join_nested_labels(self.label.clone(), self.children(), labels)
     }
 
     /// Whether this value is a failed computation, which a view goes on
@@ -441,7 +441,7 @@ pub(super) fn btree_allocation_bytes(entries: usize) -> usize {
 }
 
 /// Joins to `label` the labels of `values` and of every value that they hold.
-pub(crate) fn join_labels<'a>(
+pub(crate) fn join_nested_labels<'a>(
     mut label: TimedLabel,
     values: impl IntoIterator<Item = &'a Datum>,
     labels: &mut LabelDictionary,

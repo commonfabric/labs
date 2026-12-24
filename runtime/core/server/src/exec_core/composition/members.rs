@@ -669,7 +669,7 @@ impl Frame {
                     label,
                 }) => {
                     report_export(decl, view, true);
-                    let label = checked(label)?.unwrap_or_else(|| labels.public());
+                    let label = checked(label)?.ok_or("Unlabeled export failure")?;
                     Datum::new(Value::Reason(UnavailableReason::Error), label)
                 }
                 value => checked(value.map_err(|failed| failed.refusal))?,

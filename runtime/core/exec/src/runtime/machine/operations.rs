@@ -672,10 +672,11 @@ impl Machine<'_, '_, '_> {
                             let (value, bytes) = match result {
                                 Ok(answer) => answer,
                                 Err(failed) => {
-                                    let label = failed.label;
-                                    if let Some(label) =
-                                        label.map_err(|_| Failure::policy_unavailable())?
-                                    {
+                                    // A run cannot go on without a label.
+                                    let label = failed
+                                        .label
+                                        .map_err(|_| Failure(Box::new(FailureKind::Policy)))?;
+                                    if let Some(label) = label {
                                         self.use_read_label(&label)?;
                                     }
                                     return Err(match failed.refusal {
@@ -687,6 +688,8 @@ impl Machine<'_, '_, '_> {
                             self.use_read_label(&value.label)?;
                             if let Err(error) = self.allocate(bytes) {
                                 // The size depends on the nested values too.
+                                // The answer to a compiled query has their
+                                // labels already.
                                 let label = value.joined_label(self.labels)?;
                                 self.use_read_label(&label)?;
                                 return Err(error);
