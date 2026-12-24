@@ -1181,7 +1181,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         role: Role::Reader,
         ..Scope::ALL
     };
-    let mut capped = scoped(dir, addr, 2, 7, &[], limits).await;
+    let mut capped = scoped(dir, addr, 2, 7, None, limits).await;
     for _ in 0..2 {
         let own = capped.read(&view("mine"), Read::default()).await.unwrap();
         assert_ne!(fields(&own).get("2"), Some(&json!(true)), "{own}");
