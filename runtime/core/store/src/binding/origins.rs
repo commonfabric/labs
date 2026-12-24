@@ -19,14 +19,15 @@ impl Store {
                 'retain_rule_origins','outbox_origins','remember_rule_source',
                 'deferred_issue_scans','finish_deferred_scan','issue_writers',
                 'queued_issues','issue_cause','consume_queued_issue',
-                'issue_sources','consume_issue_source','request_causes','{}'))={}
+                'issue_sources','issue_source','consume_issue_source',
+                'request_causes','{}'))={}
         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN
             ('remember_issue_scan','remember_deferred_issue_source','remember_issue_source',
              'issue_scans','consume_issue_writer'))
         AND (NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='outbox')
           OR EXISTS(SELECT 1 FROM sqlite_schema WHERE name='remember_effect_origins'))",
                 due.join("','"),
-                15 + due.len(),
+                16 + due.len(),
             ),
             [],
             |r| r.get::<_, bool>(0),

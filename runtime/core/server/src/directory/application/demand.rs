@@ -22,7 +22,7 @@ use commonfabric_core_exec::{
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::{Clearance, Label, LabelDictionary};
 use commonfabric_core_store::{
-    binding::Store,
+    binding::{Began, Store},
     events::{Admission, AdmissionConfig, EventAdmission},
     outbox::Outbox,
 };
