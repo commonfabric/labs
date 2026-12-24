@@ -448,7 +448,8 @@ over authenticated peer connections as follows:
   vector, or reviewed text; a verb that needs a reviewed gesture, or that
   calls another instance or reads its exports; and a space that this server
   does not hold. A call waits without an outcome while the called space cannot
-  run it, or if that space leaves this server after the call is recorded.
+  run it, or if that space leaves this server after the call is recorded. A
+  call to an instance whose plan the core cannot run does not wait (LIFE-98).
 
 ### Two commits
 
