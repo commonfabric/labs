@@ -426,6 +426,8 @@ pub(crate) fn check(
                 expand(trace, bindings, budget)?;
             }
             if !sink.earlier.is_empty() {
+                // The writes of one pass share this trace, so this copies it.
+                budget.charge(&sink.at.file, TRACE_ENTRY_WORK * sink.earlier.len())?;
                 expand(Rc::make_mut(&mut sink.earlier), bindings, budget)?;
             }
             source.is_some().then_some(local)

@@ -2884,8 +2884,9 @@ impl<'a> Lower<'a, '_> {
             view::prune(&mut arguments, &ids);
         }
         // The result exists only where the jumps in the helper let it return.
-        let decided = inner.branch.difference(&f.branch).cloned().collect();
+        let decided: Trace = inner.branch.difference(&f.branch).cloned().collect();
         if inner.pure
+            && !decided.is_empty()
             && let Some(value) = &mut result
         {
             value.trace =

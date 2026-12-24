@@ -728,9 +728,11 @@ impl<'a> Lower<'a, '_> {
         // The caller of a pure callback uses only the value. It exists only
         // where the statements before it let the callback return.
         if let Some(entry) = entry {
-            let decided = f.branch.difference(&entry).cloned().collect();
-            value.trace =
-                flow::control(&value.trace, &decided, &f.file, self.graph.budget)?.into_owned();
+            let decided: Trace = f.branch.difference(&entry).cloned().collect();
+            if !decided.is_empty() {
+                value.trace =
+                    flow::control(&value.trace, &decided, &f.file, self.graph.budget)?.into_owned();
+            }
         }
         Ok(value)
     }
