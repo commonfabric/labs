@@ -531,7 +531,7 @@ impl Live {
                 ReasonClass::Policy,
             )));
             let mut effects = Effects::default();
-            effects.refused_writer = writer.proof.clone();
+            effects.writer = writer.proof.clone();
             let report = commit(
                 &mut store,
                 &mut self.application.sequencing,
@@ -1155,7 +1155,7 @@ impl Live {
                         // person's session may have ended.
                         let caller = peer.filter(|p| first && !p.detached);
                         if !first {
-                            prepared.2.refused_writer = peer.and_then(Peer::provenance);
+                            prepared.2.writer = peer.and_then(Peer::provenance);
                         }
                         if !prepared.1.is_empty() {
                             let event = BTreeSet::from([queued.random_seed]);
@@ -1501,7 +1501,39 @@ fn marker_row(
 }
 
 impl Live {
-    pub(super) fn progress_marker(
+    /// Records what a verb of a request queue did for its request: progress
+    /// in the row that made the request, and a notice to the worker.
+    pub(super) fn stage_notice(
+        &mut self,
+        source: &QueuedEvent,
+        target: EventTarget,
+        id: [u8; 32],
+        overlay: &mut EventOverlay,
+        effects: &mut Effects,
+    ) -> HostResult<Option<[u8; 32]>> {
+        use crate::directory::system::REQUESTS;
+        if !overlay.commit_decision.applied() {
+            return Ok(None);
+        }
+        let is = |name| target.handler == REQUESTS.verb(name);
+        let marked = if is("claim") || is("reportProgress") || is("recordProgress") {
+            self.progress_marker(id, overlay, effects)?
+        } else {
+            None
+        };
+        if is("claim") || is("recordResult") || crate::connectors::ends_request(target.handler) {
+            self.stage_internal(
+                (source, PrincipalId(source.principal)),
+                target.instance,
+                id,
+                crate::connectors::NOTICE,
+                overlay,
+            )?;
+        }
+        Ok(marked)
+    }
+
+    fn progress_marker(
         &self,
         id: [u8; 32],
         overlay: &EventOverlay,
