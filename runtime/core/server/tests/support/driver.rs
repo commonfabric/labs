@@ -284,6 +284,7 @@ impl RowDriver {
                 .unwrap_or_default(),
             positions,
             include_changes: false,
+            session_values: vec![],
         };
         self.view(ClientMessage::Subscribe(message), sub_id).await
     }
