@@ -125,12 +125,7 @@ pub fn is_response_input(plan: &ExecutablePlan, input: InputId) -> bool {
 
 /// Includes the presence of every optional and every nested author value.
 pub fn disclosure(data: &Datum, labels: &mut LabelDictionary) -> Option<TimedLabel> {
-    let mut label = data.label.clone();
-    for child in data.children() {
-        let nested = disclosure(child, labels)?;
-        label = labels.join_ids(&label, &nested).ok()?;
-    }
-    Some(label)
+    data.joined_label(labels).ok()
 }
 
 fn present(data: &Datum) -> &Value {
