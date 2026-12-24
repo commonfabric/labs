@@ -3,7 +3,7 @@
 use crate::{Datum, Refusal, Value, eval::order::Key};
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, IdentityKey, SpaceIdentity, mint},
-    plan::{PlanTable, RuleId, SiteId},
+    plan::{PlanTable, RelationId, RuleId, SiteId},
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -43,8 +43,7 @@ impl Candidates {
 /// stored one, whose key stays on the host. Only a call without a key has one
 /// state for each owner.
 pub fn held(rule: RuleId, owner: Id) -> Id {
-    let bytes = [&rule.0.to_le_bytes()[..], owner.as_bytes()].concat();
-    Id::from_bytes(commonfabric_core_ir::bundle::content_hash(&bytes))
+    crate::client::session_key(*owner.as_bytes(), RelationId(rule.0), 0).id
 }
 
 pub fn marker(

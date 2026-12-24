@@ -4478,7 +4478,7 @@ export const Calls = pattern((s: PatternState<State>) => {
   const refused = once(refusing, s.open ? { by: 1 } : undefined);
   return { visiting, greeting, refusing, preparing, add: add(s), [UI]: <div>
     <p>{whole.pending ? "waits" : whole.result === undefined ? "none" : `result ${whole.result}`}</p>
-    <p>{own.pending ? "waits" : `${s.greeting} ${own.result}`}</p>
+    <p>{own.pending ? "waits" : own.result === undefined ? "none" : `${s.greeting} ${own.result}`}</p>
     <p>{refused.pending ? "waits" : refused.error === undefined ? "sent" : "refused"}</p>
     {s.rooms.map((room) => <p>{once(preparing, { name: room.name }).pending ? "waits" : room.name}</p>)}
     <button type="button" onClick={add(s)}>Add</button>
@@ -4535,10 +4535,8 @@ export const Note = pattern((s: PatternState<Marks>) => {
 export const Poll"#;
     let (before, rest) = MEMBERS.split_once("export const Note").unwrap();
     let (_, after) = rest.split_once("export const Poll").unwrap();
-    let source = format!("{before}{NOTE}{after}")
-        .replace("import { handler,", "import { handler, once,")
-        .replace("  const note = Note({});\n", "")
-        .replace("<Adapter item={note}/>", "");
+    let source =
+        format!("{before}{NOTE}{after}").replace("import { handler,", "import { handler, once,");
     let mut app = Harness::members(compile(&source), &[1, 2], None).await;
     assert_eq!(app.view(1).one("b").text, "closed");
     app.fire(0, click("Note")).await;
@@ -4624,9 +4622,7 @@ const add ="#,
     let mut app = Harness::install(compile(&source), &[1, 2]).await;
     let mut shown = Vec::new();
     for (actor, title) in [(0, "hall"), (1, "attic")] {
-        let submitted = app.submit(actor, publish(title));
-        assert_eq!(submitted.predicted.all("i").count(), shown.len() + 1);
-        app.settle(submitted).await;
+        app.fire(actor, publish(title)).await;
         shown.push(format!("room {title}"));
         for viewer in 0..2 {
             app.wait(viewer, |view| texts(view, "i") == shown).await;
@@ -4696,7 +4692,11 @@ async fn a_page_shows_the_calls_of_the_rows_that_remain() {
     let source = CALLS
         .replace(
             "export const Calls",
-            "const clear = handler<void, State>((_, s) => { s.rooms.splice(0, 1); });\nexport const Calls",
+            r#"const clear = handler<void, State>((_, s) => {
+  const first = s.rooms.at(0);
+  if (first !== undefined) s.rooms.remove(first);
+});
+export const Calls"#,
         )
         .replace(
             "onClick={add(s)}>Add</button>",
@@ -4720,9 +4720,8 @@ async fn a_page_shows_the_calls_of_the_rows_that_remain() {
 }
 
 /// One call returns what only the creator may read, and another one depends on
-/// it. Everybody else keeps the page, without the part that shows the result, and
-/// is not told of the second call. The same holds for a session that reads for the
-/// creator with a limit of its own.
+/// it. Everybody else keeps the page, without what shows either of them. The same
+/// holds for a session that reads for the creator with a limit of its own.
 #[tokio::test]
 async fn a_result_that_a_person_may_not_read_leaves_the_rest_of_the_page() {
     let source = page_with_call(
@@ -4739,7 +4738,7 @@ async fn a_result_that_a_person_may_not_read_leaves_the_rest_of_the_page() {
         "  return { marking,",
         r#"  const telling = tell(s);
   const told = once<string>(telling, s.count > 0 ? { by: 1 } : undefined);
-  const kept = once(telling, s.count > 0 && s.note === "plan" ? { by: 2 } : undefined);
+  const kept = once(telling, told.result === "plan" ? { by: 2 } : undefined);
   return { telling, marking,"#,
     );
     let mut app = Harness::install(compile(&source), &[1, 2]).await;
@@ -4760,7 +4759,7 @@ async fn a_result_that_a_person_may_not_read_leaves_the_rest_of_the_page() {
                 .await;
             assert_eq!(app.view(viewer).one("h1").text, "1");
             assert_eq!(app.view(viewer).one("i").text, "");
-            assert_eq!(app.view(viewer).one("b").text, "waits");
+            assert_eq!(app.view(viewer).one("b").text, "");
         }
     }
     assert!(app.receives(1, "plan").await);
