@@ -5783,7 +5783,9 @@ export const Page = pattern((s:PatternState<State>)=>({
         let proof = evidence(1, target.0, SpaceVerbId::Recover, &args, challenge);
         event(target, n, SpaceVerbId::Recover, args, Some(proof))
     };
+    // The proof of the recovery is valid for a minute, so that call comes first.
     let calls = [
+        recover(&mut owner, 36).await,
         create(20),
         remove(30),
         undo(31),
@@ -5791,7 +5793,6 @@ export const Page = pattern((s:PatternState<State>)=>({
         number(33, SpaceVerbId::Branch, 2),
         number(34, SpaceVerbId::Discard, branches[0]),
         number(35, SpaceVerbId::Merge, branches[1]),
-        recover(&mut owner, 36).await,
     ];
     // The same calls again answer from their receipts.
     for _ in 0..2 {
