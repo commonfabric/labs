@@ -32,6 +32,7 @@ const PLAN_CHANGES: &[&str] = &[
     "`src` takes only a stored file.",
     "The lock names requests and applied references by what holds them.",
     "A handler takes no state field that it does not use.",
+    "A private value is refused for a component property that takes public data only.",
     "The row of a pattern's fields needs no value for a wish.",
 ];
 
