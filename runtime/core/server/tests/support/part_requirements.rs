@@ -136,22 +136,33 @@ async fn a_part_of_another_program_keeps_its_own_policies() {
 }
 
 /// The browser composes the parts of the first page, and the server those of the
-/// second.
+/// second. A page that shows either one leaves out the same part of it.
 #[tokio::test]
 async fn an_unmet_requirement_empties_only_its_part() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, space) = setup(&server).await;
-    for (n, added) in [(1, ""), (5, ADDED)] {
+    let outer = format!(
+        r#"{SHARED}
+type State = {{item:InstanceRef<{{[UI]:JSX.Element}}>}};
+export const Page = pattern((s:PatternState<State>)=>({{[UI]:<main><i>Around</i>{{s.item}}</main>}}));"#
+    );
+    for (n, added) in [(1, ""), (11, ADDED)] {
         let source = page("<Mine text={s.text}/><Subjects text={s.text}/>", added);
         let lock = save_with(&mut owner, space, &source, n, lineage(n)).await;
         let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
         call(&mut owner, app, "write", n + 2, text("text", "written")).await;
-        let (_, shown) = Tab::open(&server, "Page", app, &lock).await;
-        assert_eq!(
-            ["page written", "mine written", "subject written"].map(|text| paints(&shown, text)),
-            [true, true, false],
-            "{added}"
-        );
+        let around = save_with(&mut owner, space, &outer, n + 3, lineage(n + 3)).await;
+        let bound = [("item", address(&server, app))];
+        let shows = instance(&mut owner, space, &around, n + 4, &bound).await;
+        for (app, lock, outside) in [(app, &lock, false), (shows, &around, true)] {
+            let (_, shown) = Tab::open(&server, "Page", app, lock).await;
+            let texts = ["Around", "page written", "mine written", "subject written"];
+            assert_eq!(
+                texts.map(|text| paints(&shown, text)),
+                [outside, true, true, false],
+                "{added}"
+            );
+        }
     }
 }
