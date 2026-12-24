@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod branch;
+mod declarations;
 pub(crate) use branch::{replay_branch_inputs, step_blobs};
 mod policy;
 mod recovery;

@@ -452,7 +452,9 @@ impl Branch {
         }
     }
 
-    /// Reads the executor's row, subject to live membership and raised floors.
+    /// Reads the executor's row, subject to live membership and to policies
+    /// that no projection applies. The labels of the row and the declarations
+    /// of its plan can withhold it or one of its values.
     pub fn get(
         &self,
         store: &Store,
@@ -467,8 +469,8 @@ impl Branch {
         if let Some(row) = row {
             let mut policy = Policy::load(store, &self.overrides)?;
             let mut effective = row.clone();
-            policy.prepare(relation, &mut effective, None, None, Action::Inspect)?;
-            policy.check_read(&effective, clearance, actor)?;
+            policy.prepare(store, relation, &mut effective, None, None, Action::Inspect)?;
+            policy.check_raised(store, relation, row, &effective, clearance, actor)?;
             if !policy.failures.is_empty() {
                 return Err(Error::Floors(policy.failures));
             }
@@ -491,12 +493,12 @@ impl Branch {
         authorize(store, actor, Role::Reader)?;
         let mut policy = Policy::load(store, &self.overrides)?;
         let Some(mut row) = self.lookup(relation, id).cloned() else {
-            if !policy.public_absence(relation, *id)? {
+            if !policy.public_absence(store, relation, *id)? {
                 return Err(Error::Unauthorized(actor));
             }
             return Ok(None);
         };
-        policy.prepare(relation, &mut row, None, None, Action::Inspect)?;
+        policy.prepare(store, relation, &mut row, None, None, Action::Inspect)?;
         if !policy.failures.is_empty() {
             return Err(Error::Floors(policy.failures));
         }
@@ -599,6 +601,7 @@ impl Branch {
             }
             for (relation, row) in overlay.upserts {
                 policy.prepare(
+                    store,
                     relation,
                     &mut row.clone(),
                     None,
@@ -612,7 +615,7 @@ impl Branch {
                     if row.issuer.is_some_and(|issuer| issuer != actor.0) {
                         authorize(store, actor, Role::Owner)?;
                     }
-                    policy.delete(relation, row, &[])?;
+                    policy.delete(store, relation, row, &[])?;
                 }
                 writes.insert((relation, id), None);
             }
@@ -706,7 +709,7 @@ pub fn merge_branch(
         for (relation, rows) in rows {
             for mut row in rows {
                 let before = row.clone();
-                policy.prepare(relation, &mut row, None, None, Action::Inspect)?;
+                policy.prepare(store, relation, &mut row, None, None, Action::Inspect)?;
                 if before != row {
                     overlay.upserts.push((relation, row));
                 }

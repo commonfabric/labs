@@ -226,7 +226,7 @@ pub enum LabelPosition {
 }
 
 impl LabelPosition {
-    fn class(self, row: &Row) -> Option<LabelClassId> {
+    pub(crate) fn class(self, row: &Row) -> Option<LabelClassId> {
         Some(match self {
             Self::RowDeclared => row.labels.declared,
             Self::RowDerived => row.labels.derived,
