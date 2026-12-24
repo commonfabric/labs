@@ -5124,6 +5124,8 @@ export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
         let bound = [("board", Value::Ref(board.1))];
         let page = instance(&mut owner, space, &paper, next(), &bound).await;
         let at = |lock: &PlanLock| lock.views.active["entry#Page.[UI]"];
+        // A page can draw the private field once its owner has opened the board.
+        shows(open(&server, 1, board, &lock).await, "in use");
         // Two tabs with the page, and one with the board alone.
         let mut app = Harness::visit(
             server.addr,

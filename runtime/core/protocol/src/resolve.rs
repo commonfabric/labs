@@ -336,7 +336,8 @@ pub fn session_rows(frame: &mut Reader<'_>) -> Result<Vec<[u8; 32]>> {
     let mut r = Reader::payload(frame.take(len)?);
     let mut ids = Identifiers::default();
     crate::payload::identifier(&mut r)?;
-    r.take(32)?;
+    // The instance and the plan.
+    r.take(64)?;
     for _ in 0..r.count(65536, 9)? {
         r.take(8)?;
         if r.byte()? == 2 {
