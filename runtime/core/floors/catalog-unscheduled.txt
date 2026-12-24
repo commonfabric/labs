@@ -77,3 +77,4 @@ T-LIFE-27
 # server/src/follow/compare/tests.rs and
 # exec/src/space_instance/following/cutover.rs.
 T-LIFE-28
+T-CONN-17
