@@ -796,10 +796,11 @@ async function serverBinaries() {
     "--locked",
     "--target-dir",
     target,
-    "-p",
-    "commonfabric-core-server",
-    "-p",
-    "commonfabric-core-compiler",
+    "--workspace",
+    "--bin",
+    "commonfabric-row-server",
+    "--bin",
+    "commonfabric-compiler",
   ], core);
   return join(target, "debug");
 }
