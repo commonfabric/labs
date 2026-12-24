@@ -9008,25 +9008,265 @@ fn guest_row_collections_must_be_unambiguous() {
 }
 
 #[test]
-fn guest_private_input_cannot_drive_a_public_row_write() {
-    let mut req = guest_row_request();
-    let source = req.modules[&req.entry]
-        .replace("type Default", "type Confidential, type CurrentPrincipal, type Default")
-        .replace("interface State {", r#"interface State { note: Confidential<Default<number,0>,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;"#)
-        .replace("<Pad ", "<Pad note={s.note} ");
-    req.modules.insert(req.entry.clone(), source);
-    let contract =
-        req.modules["contract.ts"].replace("items: Item[]", "items: Item[]; note: number");
-    req.modules.insert("contract.ts".into(), contract);
-    let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
-        panic!("accepted a private input on the row editor")
+fn every_drawn_property_belongs_to_its_component() {
+    let table = commonfabric_core_compiler::table::language();
+    for (tag, name) in commonfabric_core_verify::drawn_properties() {
+        if tag != "*" {
+            let component = &table.components[tag];
+            assert!(component.attributes.contains_key(name), "{tag} {name}");
+        }
+    }
+}
+
+#[test]
+fn private_values_reach_only_the_component_properties_that_stay_with_the_viewer() {
+    let page = |readers: &str, value: &str, jsx: &str| {
+        let library = value.starts_with("Label(");
+        let import = if library {
+            "import { Label } from \"./label\";"
+        } else {
+            ""
+        };
+        let mut page = request(&format!(
+            r#"
+import {{ type Confidential, type CurrentPrincipal, type Default, type InstanceRef, pattern, type PatternState, type Principal, UI, type UserRole }} from "@commonfabric/pattern-language";{import}
+type Me = {{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }};
+type Alice = {{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }};
+type State = {{
+  editors: Default<Principal[], []>;
+  open: Default<string, "open">;
+  note: Confidential<Default<string, "">, {readers}>;
+  notes: Confidential<Default<{{ text: string }}[], []>, {readers}>;
+  done: Confidential<Default<boolean, false>, {readers}>;
+  marks: Confidential<Default<{{ active: boolean; range: {{ from: number; to: number }} }}[], []>, {readers}>;
+  people: Confidential<Default<{{ displayName: string; principal: Principal }}[], []>, {readers}>;
+  rows: Default<{{ text: string; mine: Confidential<string, {readers}> }}[], []>;
+  links: Confidential<Default<{{ source: InstanceRef<Titled> }}[], []>, {readers}>;
+}};
+type Titled = {{ title: string; body: string }};
+const Copy = pattern((s: PatternState<{{ text: string }}>) => ({{ [UI]: <cf-copy-button text={{s.text}} /> }}));
+export default pattern((s: PatternState<State>) => {{
+  const value = {value};
+  return {{ [UI]: <div>{jsx}</div> }};
+}});
+type Two = {{ open: string; note: string }};
+const Pair = pattern((s: PatternState<Two>) => {{
+  const both = {{ open: s.open, note: s.note }};
+  return {{ [UI]: <p>{{both.note}}<cf-copy-button text={{both.open}} /><Copy text={{both.open}} /></p> }};
+}});
+const Source = pattern((s: PatternState<Two>) => ({{ title: s.open, body: s.note, [UI]: <p>{{s.note}}</p> }}));
+const Reader = pattern((s: PatternState<{{ source: InstanceRef<Titled> }}>) => ({{
+  [UI]: <p>{{s.source.body}}<cf-copy-button text={{s.source.title}} /></p>,
+}}));
+const Maybe = pattern((s: PatternState<{{ source?: InstanceRef<Titled> }}>) => ({{
+  [UI]: <cf-copy-button text={{s.source?.title ?? ""}} />,
+}}));
+function trimmed(text: string): string {{
+  let start = 0;
+  while (start < text.length && text.slice(start, start + 1) === " ") start++;
+  return text.slice(start);
+}}
+"#
+        ));
+        if library {
+            page.modules.insert(
+                "label.ts".into(),
+                r#"
+import { pattern, type PatternState } from "@commonfabric/pattern-language";
+export const Label = pattern((s: PatternState<{ open: string; note: string }>) => ({ short: s.open + "!", long: s.note }));
+"#
+                .into(),
+            );
+        }
+        page
     };
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.message.contains("note") && e.message.contains("count")),
-        "{errors:?}"
-    );
+    let mine = "readonly [Me]";
+    for readers in [mine, "readonly [Alice]", "readonly [UserRole<\"editors\">]"] {
+        let error = refused(
+            &page(readers, "s.note", "<cf-copy-button text={value} />"),
+            "D18",
+        );
+        for part in ["cf-copy-button text", "public data only", "note"] {
+            assert!(error.message.contains(part), "{error:?}");
+        }
+        assert_eq!(error.line, 20);
+    }
+    for (value, jsx) in [
+        ("`${s.open}: ${s.note}`", "<cf-copy-button text={value} />"),
+        (
+            "s.note === \"\" ? \"\" : s.open",
+            "<cf-copy-button text={value} />",
+        ),
+        ("trimmed(s.note)", "<cf-copy-button text={value} />"),
+        ("s.note", "<Copy text={value} />"),
+        ("s.note", "<cf-link-preview url={value} />"),
+        ("s.note", "<cf-button aria-label={value}>Go</cf-button>"),
+        ("s.done", "<cf-checkbox checked={value} />"),
+        ("s.note", "<cf-message-input value={value} />"),
+        ("s.note", "<cf-tabs value={value} />"),
+        (
+            "s.done",
+            "{value ? <cf-copy-button text={`${s.open}!`} /> : null}",
+        ),
+        (
+            "s.notes",
+            "{value.map((n) => <cf-copy-button text={n.text} />)}",
+        ),
+        (
+            "s.rows",
+            "{value.map((r) => <cf-copy-button text={r.mine} />)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <cf-copy-button text={r.text} />)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map(({ text }) => <cf-copy-button text={text} />)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <Copy text={r.text} />)}",
+        ),
+        (
+            "s.rows.toSorted((a, b) => a.mine < b.mine ? -1 : 1)",
+            "{value.map((r) => <cf-copy-button text={r.text} />)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <p>{s.rows.map((q) => <i>{q.text}</i>)}<cf-copy-button text={r.text} /></p>)}",
+        ),
+        (
+            "s.rows.at(0)?.mine",
+            "<cf-button aria-label={value}>Go</cf-button>",
+        ),
+        ("s.rows.map((r) => r.mine)", "<cf-tags tags={value} />"),
+        (
+            "s.open",
+            "<p><Copy text={value} />{s.rows.map((r) => <Copy text={r.mine} />)}</p>",
+        ),
+    ] {
+        refused(&page(mine, value, jsx), "D18");
+    }
+    for (value, jsx) in [
+        ("s.open", "<cf-copy-button text={value} />"),
+        (
+            "trimmed(s.note)",
+            "<p>{value}<cf-copy-button text={trimmed(s.open)} /></p>",
+        ),
+        ("s.note", "<cf-avatar name={value} />"),
+        ("s.note", "<cf-input value={value} />"),
+        ("s.note", "<cf-textarea value={value} />"),
+        (
+            "s.note.length",
+            "<cf-copy-button text={s.open} feedbackDuration={value} />",
+        ),
+        ("s.marks", "<cf-code-editor highlights={value} />"),
+        ("s.people", "<cf-code-editor profiles={value} />"),
+        ("s.note", "<cf-pattern-install patternTitle={value} />"),
+        (
+            "{ open: s.open, note: s.note }",
+            "<cf-copy-button text={value.open} />",
+        ),
+        (
+            "{ open: s.open, note: s.note }",
+            "<Copy text={value.open} />",
+        ),
+        ("s.open", "<Pair open={value} note={s.note} />"),
+        (
+            "s.open; const pair: [string, string] = [value, s.note]",
+            "<cf-copy-button text={pair[0]} />",
+        ),
+        (
+            "s.open; const pairs: [string, string][] = [[\"Note\", s.note]]",
+            "{pairs.map(([name, text]) => <p>{text}<cf-copy-button text={name} /></p>)}",
+        ),
+        ("[s.note]", "<cf-copy-button text={`${value.length}`} />"),
+        (
+            "Label({ open: s.open, note: s.note })",
+            "<p>{value.long}<cf-copy-button text={value.short} /></p>",
+        ),
+        (
+            "Source({ open: s.open, note: s.note })",
+            "<Reader source={value} />",
+        ),
+        (
+            "s.links",
+            "{value.map((r) => <Reader source={r.source} />)}",
+        ),
+        ("s.links.at(0)?.source", "<Maybe source={value} />"),
+        (
+            "s.rows",
+            "{value.map((r) => <cf-copy-button text={r.text} />)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <p>{r.text}<cf-copy-button text={s.open} /></p>)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <p>{r.text}<Copy text={s.open} /></p>)}",
+        ),
+        ("s.done", "{value ? <Copy text={s.open} /> : null}"),
+        (
+            "s.done",
+            "{value ? <cf-copy-button text={s.open} /> : null}",
+        ),
+        ("s.note", "<p title={value}>{value}</p>"),
+    ] {
+        let response = parity(&page(mine, value, jsx));
+        let CompileResponse::Analyzed { executable, .. } = &response else {
+            panic!("{value} in {jsx}: {response:?}")
+        };
+        assert!(executable.is_some(), "{value} in {jsx}");
+    }
+}
+
+/// The text of `$value` comes in the editor's own stream, whose readers the
+/// server checks. The server sends an empty text for a private `value`.
+#[test]
+fn an_editor_can_be_bound_to_a_private_text() {
+    let page = |jsx: &str| {
+        request(&format!(
+            r#"
+import {{ type Confidential, type CurrentPrincipal, type Default, pattern, type PatternState, type Text, UI }} from "@commonfabric/pattern-language";
+type Mine<T> = Confidential<T, readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }}]>;
+type State = {{ body: Mine<Default<Text, "">>; note: Mine<Default<string, "">> }};
+export default pattern((s: PatternState<State>) => ({{ [UI]: <div>{jsx}</div> }}));
+"#
+        ))
+    };
+    let (_, plan) = accepted(&page("<cf-code-editor $value={s.body} />"));
+    assert_eq!(plan.interface.text_editors.len(), 1);
+    let error = refused(&page("<cf-code-editor value={s.note} />"), "D18");
+    assert!(error.message.contains("cf-code-editor value"), "{error:?}");
+}
+
+#[test]
+fn guest_private_input_cannot_drive_a_public_row_write() {
+    for reader in [
+        r#"{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}"#,
+        r#"UserRole<"editors">"#,
+    ] {
+        let mut req = guest_row_request();
+        let source = req.modules[&req.entry]
+            .replace("type Default", "type Confidential, type CurrentPrincipal, type Principal, type UserRole, type Default")
+            .replace("interface State {", &format!("interface State {{ editors: Default<Principal[],[]>; note: Confidential<Default<number,0>,readonly [{reader}]>;"))
+            .replace("<Pad ", "<Pad note={s.note} ");
+        req.modules.insert(req.entry.clone(), source);
+        let contract =
+            req.modules["contract.ts"].replace("items: Item[]", "items: Item[]; note: number");
+        req.modules.insert("contract.ts".into(), contract);
+        let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+            panic!("accepted a private input of {reader} on the row editor")
+        };
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("note") && e.message.contains("count")),
+            "{errors:?}"
+        );
+    }
 }
 
 #[test]
@@ -11767,6 +12007,9 @@ mod nested;
 
 #[path = "lowering/dates.rs"]
 mod dates;
+
+#[path = "lowering/search.rs"]
+mod search;
 
 #[test]
 fn nested_join_drops_conditional_influences_already_in_the_guard() {

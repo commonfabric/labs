@@ -254,6 +254,11 @@ impl<'a> CheckedFrame<'a> {
                 }
                 state.request.window = window.clone();
             }
+            for result in &delta.session {
+                if !release.may_hold(result)? {
+                    return Err(cfc::Cause::Clearance.refused());
+                }
+            }
             if let Some(edits) = views.get(&sub) {
                 views::apply(Arc::make_mut(&mut state.views), edits)?;
             }
@@ -370,6 +375,30 @@ fn check_table(labels: &[(u32, Label)], used: &BTreeSet<u32>) -> Result<(), Refu
 }
 
 impl Release<'_> {
+    /// Whether the session may read each value that its event left in its tab,
+    /// and show it.
+    pub fn may_hold(&self, result: &SessionResult) -> Result<bool, Refusal> {
+        let mut dictionary = LabelDictionary::new();
+        dictionary
+            .advance_positions(self.policy.position)
+            .map_err(|_| Refusal::Refused)?;
+        let (viewer, display) = self.policy.session(self.session, 0, &dictionary)?;
+        for label in result.values.iter().flat_map(|(_, value)| &value.labels) {
+            let label = dictionary
+                .intern(label.clone())
+                .map_err(|_| Refusal::Refused)?;
+            for clearance in [viewer.clearance(), &display] {
+                if !dictionary
+                    .can_access_id(clearance, &label)
+                    .map_err(|_| Refusal::Refused)?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     pub fn first<'a>(
         &self,
         message: &'a First,
