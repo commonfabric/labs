@@ -1415,6 +1415,17 @@ async fn save(addr: std::net::SocketAddr, lock: &PlanLock, revision: u64, source
     socket::save_pattern(addr, installed::id(7), lock, revision, source).await
 }
 
+/// The plan that the root of the space runs now.
+async fn current_plan(addr: std::net::SocketAddr) -> PlanHash {
+    let (_page, token) = socket::open_engine(format!("ws://{addr}/ws"), 1).await;
+    let url = format!("{}/api/bootstrap", installed::prefix(7));
+    let (status, body) = socket::get_with_bearer(addr, &url, Some(&socket::hex(&token))).await;
+    assert_eq!(status, 200);
+    let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let hash = page["instances"][0]["planHash"].as_str().unwrap();
+    PlanHash(hex::decode(hash).unwrap().try_into().unwrap())
+}
+
 /// What the older page's clicks get once the pattern was saved again.
 struct Upgraded {
     /// The answer to the click that committed before the upgrade.
@@ -1534,6 +1545,44 @@ async fn a_click_that_creates_an_instance_runs_once_across_an_upgrade() {
         stored(upgraded.dir.path(), &upgraded.lock, "piece").len(),
         2
     );
+}
+
+/// The space keeps the tables of the first instance. An instance that needs
+/// other tables is refused, and the space answers the next event.
+#[tokio::test]
+async fn a_click_cannot_create_an_instance_whose_pattern_got_a_field() {
+    let title = r#"type NoteInput = { title: Default<string, "Note"> };"#;
+    let edited = NOTES.replace(
+        title,
+        r#"type NoteInput = { title: Default<string, "Note">; color: Default<string, "red"> };"#,
+    );
+    assert_ne!(edited, NOTES);
+    let (dir, hash, lock) = seed_pattern(NOTES);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let revision = save(addr, &lock, 1, NOTES).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let make = click(&page, hash, &lock, "make", 1);
+    let made = settle(&mut page, &make).await;
+    assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
+    save(addr, &lock, revision, &edited).await;
+    drop(page);
+    let hash = current_plan(addr).await;
+    let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let make = click(&page, hash, &lock, "make", 2);
+    let refused = settle(&mut page, &make).await;
+    assert!(
+        matches!(&refused, Outcome::Refused { reason, .. } if reason.class == ReasonClass::Policy),
+        "{refused:?}"
+    );
+    let add = click(&page, hash, &lock, "add", 3);
+    let added = settle(&mut page, &add).await;
+    assert!(matches!(added, Outcome::Committed { .. }), "{added:?}");
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored(dir.path(), &lock, "piece").len(), 1);
+    assert_eq!(stored(dir.path(), &lock, "count"), [number(1)]);
 }
 
 /// One member's button creates an instance, and both members keep working.

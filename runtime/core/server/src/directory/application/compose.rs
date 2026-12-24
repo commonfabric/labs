@@ -2497,6 +2497,13 @@ impl Child {
         Ok(())
     }
 
+    /// Whether the space can hold the new instance. A save changes only the
+    /// tables of the pattern itself. Those of a pattern that it creates keep
+    /// the layout that the first instance brought.
+    pub fn fits(&self, store: &Store) -> binding::Result<bool> {
+        store.admits_child(&self.plan)
+    }
+
     /// Registers the child’s tables and input labels before the sequencer
     /// opens its transaction. If the commit is then refused, the tables stay
     /// behind empty, and a later creation uses them. A label class that stays

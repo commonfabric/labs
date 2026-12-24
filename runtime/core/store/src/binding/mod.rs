@@ -1111,6 +1111,21 @@ impl Store {
         Ok(())
     }
 
+    /// Whether `install_child` accepts a plan. It adds tables that the lineage
+    /// lacks, and does not change those that instances already use.
+    pub fn admits_child(&self, plan: &ExecutablePlan) -> Result<bool> {
+        let lineage = plan.header.lineage;
+        let schemas = Schema::derive(plan).map_err(Error::Format)?;
+        Ok(schemas.into_iter().all(|(relation, mut schema)| {
+            let key = RelationKey { lineage, relation };
+            self.catalog.schemas.get(&key).is_none_or(|prior| {
+                schema.generation = prior.generation;
+                schema.layout = prior.layout;
+                schema == *prior
+            })
+        }))
+    }
+
     /// Saves a stable instance descriptor in the same space as its state.
     pub fn record_installation(&mut self, lineage: LineageId, descriptor: &[u8]) -> Result<()> {
         if let Some(existing) = self.installation(lineage)? {
