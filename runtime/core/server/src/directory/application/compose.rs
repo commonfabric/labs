@@ -3548,7 +3548,10 @@ enum Check {
     Diamond,
     Triangle,
     Between,
-    Home,
+    /// Presses `verb` while another request uses the person's home.
+    Home {
+        verb: &'static str,
+    },
     /// A press while the space of the title is in use, or one that makes a rule
     /// of the page run.
     Press {
@@ -3599,7 +3602,14 @@ async fn a_rule_does_not_separate_what_a_press_left_in_the_tab_from_its_outcome(
 #[tokio::test]
 async fn a_home_in_use_defers_the_page_and_its_events() -> HostResult<()> {
     let page = include_str!("../../../tests/fixtures/home-title.tsx");
-    foreign_windows(page, Check::Home).await
+    foreign_windows(page, Check::Home { verb: "add" }).await
+}
+
+// The wish has no value while the home is in use. This does not refuse the event.
+#[tokio::test]
+async fn a_home_in_use_defers_an_event_that_requires_its_value() -> HostResult<()> {
+    let page = include_str!("../../../tests/fixtures/home-title.tsx");
+    foreign_windows(page, Check::Home { verb: "sign" }).await
 }
 
 #[tokio::test]
@@ -3787,7 +3797,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
     let mut client = connect(1, "journal").await?;
     let intersecting = matches!(check, Check::Intersecting);
     let mut note = install_with_bindings(&mut client, 10, provider, intersecting).await?;
-    if matches!(check, Check::Home) {
+    if let Check::Home { verb } = check {
         let desc = client.describe_labeled(&note).await?;
         let Some(Entity::Row(id)) = note.entity() else {
             panic!()
@@ -3813,7 +3823,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         .encode_read(&ReadOptions::default())
         .unwrap();
         let press = |nonce| {
-            ClientMessage::Event(event(consumer, *id, export("add"), desc.plan_hash, nonce))
+            ClientMessage::Event(event(consumer, *id, export(verb), desc.plan_hash, nonce))
         };
         let batch = || shared.heads.get(consumer).unwrap().root.positions().batch;
         let before = batch();
