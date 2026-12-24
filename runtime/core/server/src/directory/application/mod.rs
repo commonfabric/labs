@@ -197,13 +197,21 @@ impl Worker {
 
     pub(super) fn delivery_kind(
         &self,
+        store: &Store,
         installed: &InstancePlan,
         request: &crate::protocol::SubscribeMessage,
     ) -> crate::exec_core::window::DeliveryKind {
+        // A page whose parts cannot be read gets the route that serves both kinds.
+        let mounts_instances = self
+            .assets(store, installed.hash)
+            .ok()
+            .and_then(|assets| assets.mounts_instances(installed.hash))
+            .unwrap_or(true);
         crate::exec_core::window::DeliveryKind::select(
             &installed.plan,
             request,
             installed.plan.windows(),
+            mounts_instances,
             installed.plan.parts.composed(),
         )
     }
