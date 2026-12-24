@@ -1102,17 +1102,24 @@ impl SpaceInstance {
             return Err(ReasonClass::NotFound.into());
         }
         let saved = self.admin.current(lineage).ok_or(INVALID)?;
-        // A release and a later save can run one plan from different sources.
-        let current = |b: &StoredSourceBundle| Some(b.bundle_hash) == saved.bundle_id;
-        let source = match self.installed_source(saved.plan_hash)?.filter(current) {
-            Some(source) => source,
-            None => self
-                .store
-                .source_bundle(saved.plan_hash)?
-                .filter(current)
-                .ok_or(INVALID)?,
-        };
+        let bundle = saved.bundle_id.ok_or(INVALID)?;
+        let source = self.saved_source(saved.plan_hash, bundle)?.ok_or(INVALID)?;
         Ok((saved, source))
+    }
+
+    /// The source from which `plan` was saved as the bundle `id`, if the space
+    /// still has it. A release and a later save can run one plan from different
+    /// sources. The caller checks who may read it.
+    pub fn saved_source(
+        &self,
+        plan: PlanHash,
+        id: Hash,
+    ) -> binding::Result<Option<StoredSourceBundle>> {
+        let saved = |b: &StoredSourceBundle| b.bundle_hash == id;
+        Ok(match self.installed_source(plan)?.filter(saved) {
+            Some(source) => Some(source),
+            None => self.store.source_bundle(plan)?.filter(saved),
+        })
     }
 
     /// Enumerates handler destinations for a host-triggered change.

@@ -45,6 +45,7 @@ fn support_becomes_visible_in_one_checked_delivery() {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             subscription: 1,
             request_id: None,
             space_position: 2,

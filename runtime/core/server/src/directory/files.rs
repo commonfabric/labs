@@ -3,12 +3,14 @@
 
 use super::{
     CreationPolicy, Peer, SpaceId,
-    create::{Shared, Turn},
+    application::exports::Isolated,
+    create::{Live, Shared, Turn},
     views::Demand,
 };
 use crate::{
     HostResult,
     auth::hex,
+    http::LookupPool,
     lifecycle::now,
     protocol::{Dictionaries, ReadOptions, SubscribeMessage},
 };
@@ -21,7 +23,11 @@ use commonfabric_core_store::{
 };
 use hmac::Mac;
 use rusqlite::{Connection, params};
-use std::rc::Rc;
+use std::{
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    rc::Rc,
+    sync::Arc,
+};
 
 pub(crate) struct Delivery {
     pub request: SubscribeMessage,
@@ -30,12 +36,63 @@ pub(crate) struct Delivery {
     pub controls: super::application::Controls,
 }
 
+/// What one attempt to fetch a file received from the place it names.
+#[derive(Debug)]
+pub(super) enum Fetched {
+    File {
+        media_type: String,
+        bytes: Vec<u8>,
+    },
+
+    /// The value could not be read without a turn of each of these spaces.
+    Needs(BTreeSet<SpaceId>),
+
+    /// The value cannot be read now, but a later request might succeed.
+    Unavailable,
+
+    Refused,
+}
+
 pub(crate) struct Location {
     pub instance: SpaceId,
     pub view: u32,
     pub row: SpaceId,
     pub column: u32,
     pub path: Vec<u32>,
+}
+
+/// Whether the peer has a role that reads in the space of `live` now.
+fn may_read(live: &Live, peer: &Peer) -> bool {
+    peer.verified.live(now()).is_ok()
+        && peer.active()
+        && peer.read_access(live).is_some_and(|role| role.can_read())
+}
+
+/// The spaces of the files that the peer was sent at `at`.
+fn sent_from(live: &Live, peer: &Peer, at: &Location) -> BTreeSet<SpaceId> {
+    let demands = live
+        .subscribers
+        .get(&peer.id)
+        .into_iter()
+        .flat_map(|watcher| &watcher.demands)
+        .filter_map(|(&sub, demand)| Some(demand.application.as_ref()?.file(sub, at)?.space));
+    let delivered = live
+        .engine
+        .as_ref()
+        .and_then(|engine| engine.delivered_file(peer, at));
+    demands.chain(delivered.map(|d| d.file.space)).collect()
+}
+
+fn stored(live: &Live, file: &BlobRef) -> Option<Vec<u8>> {
+    let bytes = connector(live.core.store())
+        .ok()?
+        .query_row(
+            "SELECT bytes FROM files WHERE hash=? AND length(bytes)=?",
+            (file.hash, file.size),
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .ok()?;
+    (content_hash(&bytes) == file.hash).then_some(bytes)
 }
 
 fn connector(store: &Store) -> HostResult<Connection> {
@@ -253,18 +310,152 @@ impl Shared {
         )))
     }
 
-    pub(crate) fn fetch(
-        &self,
-        mut turn: Turn,
-        peer: &Peer,
+    /// Returns the media type and the bytes of the file at `at` in the page's
+    /// `space`, or `None` if the peer may not have it. An error means that a
+    /// later request can succeed.
+    ///
+    /// The value can read other spaces. An attempt that lacks one of them names
+    /// it, and the next attempt takes its turn as well. An attempt that names
+    /// no further space ends the read.
+    pub(crate) async fn read_file(
+        self: &Arc<Self>,
+        lookups: &LookupPool,
+        space: SpaceId,
+        peer: Arc<Peer>,
         at: Location,
-    ) -> Option<(String, Vec<u8>)> {
-        turn.slot.wake(self, turn.id).ok()?;
-        let live = turn.slot.live.as_ref()?;
-        peer.verified.live(now()).ok()?;
-        if !peer.active() || !peer.read_access(live)?.can_read() {
-            return None;
+    ) -> Option<Result<(String, Vec<u8>), ()>> {
+        const ATTEMPTS: usize = 4;
+        let at = Arc::new(at);
+        let mut spaces = BTreeSet::from([space]);
+        for _ in 0..ATTEMPTS {
+            let Some(mut turns) = self.ordered_turns(&spaces).await else {
+                break;
+            };
+            let (shared, peer, at) = (self.clone(), peer.clone(), at.clone());
+            let fetched = lookups
+                .lookup(move || {
+                    let mut turn = turns.remove(&space).expect("page turn");
+                    shared.fetch(&mut turn, turns, &peer, &at)
+                })
+                .await
+                .ok()?;
+            match fetched {
+                Fetched::File { media_type, bytes } => return Some(Ok((media_type, bytes))),
+                Fetched::Refused => return None,
+                Fetched::Needs(more) if !more.is_subset(&spaces) => spaces.extend(more),
+                Fetched::Needs(_) | Fetched::Unavailable => break,
+            }
         }
+        Some(Err(()))
+    }
+
+    /// Evaluates the value at `at` for the peer and reads the file it holds,
+    /// which can belong to another space (EFFECT-59). `sources` are the turns
+    /// that the caller holds besides `turn`.
+    pub(super) fn fetch(
+        &self,
+        turn: &mut Turn,
+        sources: BTreeMap<SpaceId, Turn>,
+        peer: &Peer,
+        at: &Location,
+    ) -> Fetched {
+        #[cfg(any(test, debug_assertions))]
+        let _turn = super::remote::Active::enter();
+        let id = turn.id;
+        if turn.slot.wake(self, id).is_err() {
+            return Fetched::Refused;
+        }
+        let Some(live) = turn.slot.live.as_deref() else {
+            return Fetched::Refused;
+        };
+        let _isolated = Isolated::new(&live.application, &[]);
+        live.application.sources.replace(sources);
+        self.fetch_from(live, id, peer, at)
+    }
+
+    fn fetch_from(&self, live: &Live, id: SpaceId, peer: &Peer, at: &Location) -> Fetched {
+        if !may_read(live, peer) {
+            return Fetched::Refused;
+        }
+        // The evaluation and the read below use one turn of the file's space,
+        // so no change of a role, a label or a row there can come between.
+        let worker = &live.application;
+        let mut readable = BTreeSet::new();
+        let mut missing = BTreeSet::new();
+        for space in sent_from(live, peer, at) {
+            if space == id {
+                readable.insert(space);
+                continue;
+            }
+            // Another server's space has no files here.
+            if self.elsewhere(space) {
+                continue;
+            }
+            let mut sources = worker.sources.borrow_mut();
+            let turn = match sources.entry(space) {
+                Entry::Occupied(turn) => turn.into_mut(),
+                Entry::Vacant(place) => match self.available(space) {
+                    Ok(turn) => place.insert(turn),
+                    Err(_) => {
+                        missing.insert(space);
+                        continue;
+                    }
+                },
+            };
+            if turn.slot.wake(self, space).is_err() {
+                missing.insert(space);
+                continue;
+            }
+            if turn
+                .slot
+                .live
+                .as_ref()
+                .is_some_and(|live| may_read(live, peer))
+            {
+                readable.insert(space);
+            }
+        }
+        if !missing.is_empty() {
+            return Fetched::Needs(missing);
+        }
+        if readable.is_empty() {
+            return Fetched::Refused;
+        }
+        let Some(file) = self.evaluate(live, id, peer, at) else {
+            let mut lacking = worker.busy_sources.take();
+            let remote = worker.remote.borrow();
+            lacking.extend(remote.lacking.union(&remote.closed));
+            if lacking.is_empty() {
+                return Fetched::Refused;
+            }
+            // The page can show a server that does not answer beside the file.
+            // The turns of the spaces here can then be enough.
+            lacking.retain(|&space| !self.elsewhere(space));
+            return if lacking.is_empty() {
+                Fetched::Unavailable
+            } else {
+                Fetched::Needs(lacking)
+            };
+        };
+        if !readable.contains(&file.space) {
+            return Fetched::Refused;
+        }
+        let bytes = if file.space == id {
+            stored(live, &file)
+        } else {
+            let sources = worker.sources.borrow();
+            let Some(turn) = sources.get(&file.space) else {
+                return Fetched::Unavailable;
+            };
+            turn.slot.live.as_ref().and_then(|live| stored(live, &file))
+        };
+        bytes.map_or(Fetched::Refused, |bytes| Fetched::File {
+            media_type: file.media_type,
+            bytes,
+        })
+    }
+
+    fn evaluate(&self, live: &Live, space: SpaceId, peer: &Peer, at: &Location) -> Option<BlobRef> {
         let verify = |request: SubscribeMessage, branch, sent: &BlobRef, engine| {
             let mut fresh =
                 Demand::new(live, peer, &request, &ReadOptions::default(), branch, None)?;
@@ -278,19 +469,18 @@ impl Shared {
                 &mut Dictionaries::default(),
                 false,
             )?;
-            let current = fresh.application.as_ref()?.file(request.sub_id, &at)?;
-            (current == sent && current.space == turn.id).then(|| current.clone())
+            let current = fresh.application.as_ref()?.file(request.sub_id, at)?;
+            (current == sent).then(|| current.clone())
         };
-        let file = live
-            .subscribers
+        live.subscribers
             .get(&peer.id)
             .and_then(|watcher| {
                 watcher.demands.iter().find_map(|(&sub, demand)| {
-                    let sent = demand.application.as_ref()?.file(sub, &at)?;
+                    let sent = demand.application.as_ref()?.file(sub, at)?;
                     let request = SubscribeMessage {
                         sub_id: sub,
                         request_id: demand.request,
-                        space: turn.id.to_vec(),
+                        space: space.to_vec(),
                         instance: at.instance.to_vec(),
                         view: demand.view,
                         parameters: demand.parameters.clone(),
@@ -303,23 +493,14 @@ impl Shared {
                 })
             })
             .or_else(|| {
-                let delivery = live.engine.as_ref()?.delivered_file(peer, &at)?;
+                let delivery = live.engine.as_ref()?.delivered_file(peer, at)?;
                 verify(
                     delivery.request,
                     None,
                     &delivery.file,
                     Some((delivery.hash, delivery.controls)),
                 )
-            })?;
-        let db = connector(live.core.store()).ok()?;
-        let bytes = db
-            .query_row(
-                "SELECT bytes FROM files WHERE hash=? AND length(bytes)=?",
-                (file.hash, file.size),
-                |r| r.get::<_, Vec<u8>>(0),
-            )
-            .ok()?;
-        (content_hash(&bytes) == file.hash).then_some((file.media_type, bytes))
+            })
     }
 
     fn schedule_file_collection(&self, id: SpaceId, deadline: u64) {
