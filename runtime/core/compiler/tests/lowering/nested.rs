@@ -27,15 +27,11 @@ pub fn check_write<'a>(flows: &[flow::Verdict], plan: &'a ExecutablePlan) -> &'a
         block_path: write.block_path.clone(),
         instruction: write.instruction,
     };
-    assert_eq!(
-        write
-            .value
-            .iter()
-            .map(|i| (i.read.as_str(), i.dynamic))
-            .collect::<Vec<_>>(),
-        [("flag", false)]
-    );
-    assert!(write.branch.is_empty());
+    // The second pass writes after the first one tested `b`.
+    for trace in [&write.value, &write.branch] {
+        let reads = trace.iter().map(|i| (i.read.as_str(), i.dynamic));
+        assert_eq!(reads.collect::<Vec<_>>(), [("flag", false)]);
+    }
     assert_eq!(write.decision, flow::Decision::Allowed);
     &plan.labels[&LabelTarget::SinkValue { site }]
 }
