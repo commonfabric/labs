@@ -7915,22 +7915,27 @@ type State={named?:InstanceRef<{}>;read?:InstanceRef<Card>};
 export const Page=pattern((s:PatternState<State>)=>({
     role:s.named===undefined?"none":myRole(s.named)==="owner"?"mine":"other",
     people:s.named===undefined?0:members(s.named).length,
-    found:s.read===undefined?0:s.read.found({limit:1}).length
+    first:s.named===undefined?"none":members(s.named)[0]?.role==="owner"?"owner":"other",
+    found:s.read===undefined?0:s.read.found({limit:1}).length,
+    name:s.read===undefined?"none":s.read.found({limit:1})[0]?.name??"none"
 }));
 "#;
     let source = r#"
 import {handler,isUnavailable,pattern,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
 type Card={title:string;items:{name:string}[]};
-type Between={role:string;people:number;found:number};
+type Between={role:string;people:number;first:string;found:number;name:string};
 type State={card:InstanceRef<Card>;between:InstanceRef<Between>;log:Default<string,"empty">;body:Default<Text,"">};
 const title=handler<void,State>((_,s)=>{s.log=s.card.title;});
 const list=handler<void,State>((_,s)=>{s.log=s.card.items.length===1?"one":"other";});
 const asks=handler<void,State>((_,s)=>{s.log=isUnavailable(s.card.title)?"gone":"there";});
 const role=handler<void,State>((_,s)=>{s.log=s.between.role;});
 const people=handler<void,State>((_,s)=>{s.log=s.between.people===1?"one":"other";});
+const first=handler<void,State>((_,s)=>{s.log=s.between.first;});
 const found=handler<void,State>((_,s)=>{s.log=s.between.found===1?"one":"other";});
+const name=handler<void,State>((_,s)=>{s.log=s.between.name;});
 export const Page=pattern((s:PatternState<State>)=>({
-    title:title(s),list:list(s),asks:asks(s),role:role(s),people:people(s),found:found(s),
+    title:title(s),list:list(s),asks:asks(s),role:role(s),people:people(s),first:first(s),
+    found:found(s),name:name(s),
     [UI]:<div>EDITOR<p>{s.log}</p></div>
 }));
 "#;
@@ -7963,7 +7968,10 @@ export const Page=pattern((s:PatternState<State>)=>({
             }
             let server = Server::start(dir.path(), 99).await;
             let mut owner = server.connect(1).await;
-            for (n, verb) in (20..).zip(["title", "list", "asks", "role", "people", "found"]) {
+            let verbs = [
+                "title", "list", "asks", "role", "people", "first", "found", "name",
+            ];
+            for (n, verb) in (20..).zip(verbs) {
                 let event = unit_event(&mut owner, app, verb, n + 10 * u8::from(protected)).await;
                 let reply = invoke(&mut owner, event).await;
                 let outcome = &reply.outcomes[0].kind;
@@ -8034,10 +8042,15 @@ export const Page = pattern((s:PatternState<State>)=>({title:s.title,renamed:s.r
 /// An instance that passes on [`PASSED`] through an input that only the first
 /// person may read, or through a public one.
 fn passing_on(private: bool) -> String {
+    wrapping("{title:string;renamed:string;rename:Verb<{}>}", private)
+}
+
+/// The same for an instance with other fields.
+fn wrapping(fields: &str, private: bool) -> String {
     let source = r#"
 import {pattern,type Confidential,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
-type Card = InstanceRef<{title:string;renamed:string;rename:Verb<{}>}>;
+type Card = InstanceRef<FIELDS>;
 export const Page = pattern(({card}:PatternState<{card:DECLARED}>)=>({...card}));
 "#;
     let declared = if private {
@@ -8048,6 +8061,7 @@ export const Page = pattern(({card}:PatternState<{card:DECLARED}>)=>({...card}))
     source
         .replace("OWNER", &did(&id(1)))
         .replace("DECLARED", declared)
+        .replace("FIELDS", fields)
 }
 
 /// What a person's own client gets from an address.
@@ -8162,10 +8176,10 @@ async fn an_instance_of_a_followed_release_passes_on_fields() {
     use commonfabric_core_client::releases::{Apply, Audience, Mode, Publish, Settings, Source};
     use commonfabric_core_client::{Entity, Read, at, parse_lenient};
     let wrapper = r#"
-import {pattern,type Confidential,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+import {pattern,type Confidential,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
 type State = {card:InstanceRef<{title:string}>;note:Confidential<string,Owner>};
-export const Page = pattern(({card,note}:PatternState<State>)=>({...card,note}));
+export const Page = pattern(({card,note}:PatternState<State>)=>({...card,[UI]:<p>{note}</p>}));
 "#
     .replace("OWNER", &did(&id(1)));
     let (dir, server, mut owner, [near, far, _]) = three_spaces().await;
@@ -8300,11 +8314,14 @@ async fn a_private_input_passes_on_its_fields_only_to_its_readers() {
             };
             for (case, elsewhere, app, page) in &pages {
                 let reply = open(&server, viewer, *app, page).await;
-                let seen = matches!(&reply, ServerMessage::First(first)
-                    if [&first.rows, &first.support_rows]
-                        .iter()
-                        .any(|rows| contains_value(rows, text("first"))));
-                check(format!("page, {case}"), seen, expected);
+                let seen = |wanted| {
+                    matches!(&reply, ServerMessage::First(first)
+                        if [&first.rows, &first.support_rows]
+                            .iter()
+                            .any(|rows| contains_value(rows, text(wanted))))
+                };
+                check(format!("page, {case}"), seen("first"), expected);
+                check(format!("placeholder, {case}"), seen("gone"), !expected);
                 // Nobody can put a value of a private input, or one of another
                 // space, where others read it.
                 let mut socket = server.connect(viewer).await;
@@ -8348,4 +8365,122 @@ async fn a_private_input_passes_on_its_fields_only_to_its_readers() {
         server.stop().await;
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// DATA-12. A page opens for a person who may not read its private input, or that of
+// an instance on it, whether or not they may read the instance that the input names.
+// Their role in the space of the instance on the page does not depend on that either.
+#[tokio::test]
+async fn a_page_does_not_tell_what_a_private_input_leads_to() {
+    // Nobody may open a note without a team, because its secret has no reader.
+    let note = r#"
+import {pattern,type Confidential,type PatternState,type Principal,type UserRole,UI} from "@commonfabric/pattern-language";
+type State = {team:Principal[];title:string;secret:Confidential<string,readonly [UserRole<"team">]>};
+export const Page = pattern((s:PatternState<State>)=>({title:s.title,[UI]:<p>{s.secret}</p>}));
+"#;
+    let reads = r#"
+import {isUnavailable,myRole,pattern,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
+type State = {card:InstanceRef<{title:string}>;body:Default<Text,"">};
+export const Page = pattern((s:PatternState<State>)=>({
+    [UI]:<div>EDITOR<p>{myRole(s.card)==="writer"?"writes":"other"}</p><p>{isUnavailable(s.card.title)?"gone":s.card.title}</p></div>
+}));
+"#;
+    let state = "card:Confidential<InstanceRef<{title:string}>,Owner>";
+    let (_dir, server, mut owner, [near, far, _]) = three_spaces().await;
+    let mut n = 0;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    for space in [near, far] {
+        let writer = SpaceVerb::Grant(person(2), Role::Writer);
+        commit(&mut owner, space, next(), writer).await;
+    }
+    let lock = pattern(&mut owner, near, note, next()).await;
+    let passes = pattern(&mut owner, near, &wrapping("{title:string}", true), next()).await;
+    let mut wrong = vec![];
+    for (readable, team) in [(true, team(2)), (false, Value::Array(vec![]))] {
+        let bound = [
+            ("team", team),
+            ("title", text("first")),
+            ("secret", text("secret")),
+        ];
+        let note = instance(&mut owner, near, &lock, next(), &bound).await;
+        let bound = [("card", Value::Ref(note.1))];
+        let middle = instance(&mut owner, near, &passes, next(), &bound).await;
+        for editing in [false, true] {
+            let editor = if editing {
+                "<cf-code-editor $value={s.body}/>"
+            } else {
+                ""
+            };
+            let reads = reads.replace("EDITOR", editor);
+            let holds = owned_page(state, "<p>open</p>", editing);
+            for (source, space, card, expected) in [
+                (&holds, near, Value::Ref(note.1), &["open"][..]),
+                (&reads, near, Value::Ref(middle.1), &["gone", "writes"]),
+                (&reads, far, address(&server, middle), &["gone", "writes"]),
+            ] {
+                let page = pattern(&mut owner, space, source, next()).await;
+                let app = instance(&mut owner, space, &page, next(), &[("card", card)]).await;
+                let reply = open(&server, 2, app, &page).await;
+                let shown = matches!(&reply, ServerMessage::First(first)
+                    if expected.iter().all(|t| contains_value(&first.rows, text(t))));
+                if !shown {
+                    let elsewhere = space == far;
+                    wrong.push((readable, editing, elsewhere, expected, format!("{reply:?}")));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
+
+// LANG-61. A page that draws an instance shows other people nothing of the view that
+// the instance passes on from a private input.
+#[tokio::test]
+async fn a_drawn_instance_keeps_the_view_of_its_private_input() {
+    let note = r#"
+import {pattern,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title,[UI]:<p>{s.title}</p>}));
+"#;
+    let draws = r#"
+import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({[UI]:<div>{s.card}</div>}));
+"#;
+    let (_dir, server, mut owner, [near, _, _]) = three_spaces().await;
+    let mut n = 0;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    let lock = pattern(&mut owner, near, note, next()).await;
+    let note = instance(&mut owner, near, &lock, next(), &[("title", text("first"))]).await;
+    let page = pattern(&mut owner, near, draws, next()).await;
+    let mut wrong = vec![];
+    for private in [false, true] {
+        let passes = pattern(
+            &mut owner,
+            near,
+            &wrapping("{title:string}", private),
+            next(),
+        )
+        .await;
+        let bound = [("card", Value::Ref(note.1))];
+        let middle = instance(&mut owner, near, &passes, next(), &bound).await;
+        let bound = [("card", Value::Ref(middle.1))];
+        let app = instance(&mut owner, near, &page, next(), &bound).await;
+        for (viewer, expected) in [(1, true), (2, !private)] {
+            let shown = matches!(open(&server, viewer, app, &page).await, ServerMessage::First(first)
+                if [&first.rows, &first.support_rows, &first.dictionaries.identifiers]
+                    .iter()
+                    .any(|table| contains_value(table, text("first"))));
+            if shown != expected {
+                wrong.push((private, viewer, shown));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
 }
