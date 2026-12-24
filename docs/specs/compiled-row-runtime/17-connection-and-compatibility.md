@@ -87,12 +87,16 @@ named features.
   who creates a space
   ([SPACE-5](21-spaces-and-membership.md#what-a-space-is)) and decides
   nothing else about a principal: a principal that authenticates is refused
-  a session for no reason outside CONN-11. There is one exception: an
-  operator can stop a key, or a person with every key that acts for them,
-  until a time that the operator states. Until then the deployment refuses
-  their sessions with `authentication`, and ends their open ones with
-  `closing` and `authority`. It refuses none of their waiting events for
-  that reason, so the client keeps them. A server that lacks what the
+  a session for no reason outside CONN-11. There is one exception. An
+  operator can stop a key or a person until a time that the operator states.
+  The stop covers each session whose proven chain names that key or person,
+  as signer, issuer or delegate: a person's devices, agents and profiles. A
+  service that acts for several people keeps its sessions for the others,
+  unless its own key is stopped. A device that opens a session with no
+  delegation is stopped by its own key. Until the stated time the deployment
+  refuses such a session with `authentication`, and ends an open one with
+  `closing` and `authority`. An event already admitted runs and settles. One
+  not yet admitted is not refused as IDENT-20 says, so the client keeps it. A server that lacks what the
   handshake needs, such as the deployment's signing key, does not start. The
   operator's own routes report the state of the process and stop it. None of
   them changes a member relation, a delegation, a revocation, or a row: an
@@ -303,7 +307,7 @@ reads them only after it has sent `welcome`.
   | --- | --- | --- |
   | `features` | The client requires a feature the server lacks | Reports the features. A new build of the server is needed |
   | `update-required` | The client lacks a feature the server requires, or its core runs none of the server's plan formats and profiles | Loads a newer build (CONN-21) or reports that the tool has to be updated |
-  | `authentication` | The signature, the chain, or the stated scope does not hold | Does not retry with the same credentials |
+  | `authentication` | The signature, the chain, or the stated scope does not hold, or an operator stopped the client (CONN-23) | Does not retry by itself with the same credentials |
   | `unavailable` | The server cannot open a session now | Waits the stated time and connects again |
 
   A principal the deployment's configuration does not admit gets
@@ -456,7 +460,7 @@ struct Welcome {
   | --- | --- | --- |
   | `restart` | The process is stopping, the deployment is being upgraded, or the client released this session | On a requested release, expects no retry delay and stops. Otherwise waits the stated time, reads the server description again, and connects |
   | `expired` | The session was not renewed | Connects again |
-  | `authority` | A delegation in the chain no longer holds ([IDENT-20](22-identity-and-delegation.md#ending-a-delegation)) | Does not connect with the same chain |
+  | `authority` | A delegation in the chain no longer holds ([IDENT-20](22-identity-and-delegation.md#ending-a-delegation)), or an operator stopped the client (CONN-23) | Does not connect by itself with the same chain |
   | `protocol` | The session sent a message the server could not read, or one that its state does not allow | Reports a fault of the client, and does not expect the same client to fare better on a new session |
 | `features` | The server now requires a feature the session did not list, or no longer offers one it requires | As for `refused` with the matching reason |
 
@@ -654,9 +658,11 @@ struct Welcome {
   relation, a delegation, a revocation, or a row. An operator stops one key
   while an event of it waits: its session ends with `authority`, the event
   gets no refusal, and a new `open` is refused with `authentication`. Another
-  key of the same person is still served, until the operator stops the
-  person. After the stated time each key opens a session again, and the event
-  settles once.
+  device of the same person is still served, until the operator stops the
+  person. Then a profile and an agent of the person are refused too, and a
+  service that acts for two people keeps its session for the second. After
+  the stated time each opens a session again when its program asks, and an
+  event within the retry window settles once.
 - **T-CONN-14. Several sessions on one connection.** On one connection a
   client opens a session as a person and a second as a profile of that
   person. Each gets its own `welcome` and number. A subscription on one is
