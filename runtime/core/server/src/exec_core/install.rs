@@ -528,6 +528,16 @@ impl BrowserBindings {
         let mut labels = None;
         self.installations
             .retain(|_, state| state.selection.directory.is_none());
+        // A bind writes the root's shared row. A person's row can still be
+        // missing, and it is made with the values that are bound now.
+        for state in self.installations.values_mut() {
+            let owner = Id::from_bytes(state.owner);
+            let bindings = store.read(|s| {
+                let root = s.instance(owner)?.filter(|i| i.lineage == state.lineage);
+                root.map(|root| s.bindings(root.id)).transpose()
+            })?;
+            state.bound = seed::bound_columns(&state.inputs, &bindings.unwrap_or_default());
+        }
         self.reference_consumers.clear();
         self.programs.clear();
         let mut locks = BTreeMap::new();
