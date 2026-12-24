@@ -906,6 +906,9 @@ pub(crate) struct Shared {
     pub(super) hold_fences: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(super) issue_busy: tokio::sync::Notify,
+    /// How often each space was refreshed for a source.
+    #[cfg(test)]
+    pub(super) refreshes: Mutex<BTreeMap<SpaceId, usize>>,
     #[cfg(test)]
     pub(super) completed_rules: Mutex<BTreeMap<(super::catalog::RuleCut, SpaceId), usize>>,
     pub(super) federation: super::federation::Federation,
@@ -923,7 +926,6 @@ pub(crate) struct Shared {
     revocations_read: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
-    pub(super) gated: Mutex<super::routing::Gated>,
     /// What follows the gate for each space in `watchers`. Locked after it.
     pub(super) followed: Mutex<BTreeMap<SpaceId, tokio_util::sync::DropGuard>>,
     /// The peer streams that read each space.
@@ -1274,12 +1276,13 @@ impl Directory {
             #[cfg(test)]
             issue_busy: Default::default(),
             #[cfg(test)]
+            refreshes: Default::default(),
+            #[cfg(test)]
             completed_rules: Default::default(),
             federation: Default::default(),
             waves: Default::default(),
             published: Default::default(),
             watchers: Default::default(),
-            gated: Default::default(),
             followed: Default::default(),
             commits: Default::default(),
             columns: Default::default(),

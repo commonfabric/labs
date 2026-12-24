@@ -726,10 +726,6 @@ impl Peer {
 
 pub(super) type Watchers = BTreeMap<SpaceId, BTreeMap<(SpaceId, SpaceId), Weak<Peer>>>;
 
-/// The refreshes that wait for the gate, each as the space to refresh, the
-/// source it reads and the space the gate refused.
-pub(super) type Gated = BTreeSet<(SpaceId, SpaceId, SpaceId)>;
-
 pub(super) struct Subscriber {
     pub(super) peer: Weak<Peer>,
     pub(super) demands: BTreeMap<u32, Demand>,
@@ -2633,6 +2629,19 @@ impl Shared {
         if let Some(engine) = &live.engine {
             engine.watches(leases, id, &mut next);
         }
+        // A view that waits for a provider also waits for the spaces behind
+        // it, so a change of one of them refreshes the view.
+        for read in live
+            .subscribers
+            .values_mut()
+            .flat_map(|sub| sub.demands.values_mut())
+            .filter_map(|demand| demand.application.as_mut())
+        {
+            let waits = blocked
+                .iter()
+                .filter(|(provider, _)| read.dependencies.contains(*provider));
+            read.upstream.extend(waits.flat_map(|(_, b)| &b.asked));
+        }
         use super::catalog::EdgeKind;
         let mut edges: BTreeMap<_, _> = next
             .keys()
@@ -2644,7 +2653,6 @@ impl Shared {
                     continue;
                 };
                 let trigger = demand.branch.is_none() && read.change_trigger();
-                let waits = || read.dependencies.intersection(&busy);
                 for &source in read
                     .window
                     .lease
@@ -2652,12 +2660,7 @@ impl Shared {
                     .iter()
                     .filter_map(|t| leases.get(t))
                     .chain(&read.upstream)
-                    .chain(waits())
-                    .chain(
-                        waits()
-                            .filter_map(|source| blocked.get(source))
-                            .flat_map(|b| &b.asked),
-                    )
+                    .chain(read.dependencies.intersection(&busy))
                 {
                     if trigger {
                         edges.insert(source, EdgeKind::RuleTrigger);
@@ -2678,7 +2681,8 @@ impl Shared {
             self.catalog.replace_views(id, &edges)?;
             live.application.catalog_edges = edges;
         }
-        let mut retry = BTreeMap::new();
+        let mut retry = BTreeSet::new();
+        let mut waits = vec![];
         live.application
             .foreign
             .get_mut()
@@ -2697,11 +2701,6 @@ impl Shared {
                 });
                 retained && entry.current(self.heads.get(source).as_ref())
             });
-        // A blocked provider is retried for the spaces behind it, so they need
-        // no retry of their own.
-        let hidden = |source: &SpaceId| {
-            !dependencies.contains(source) && blocked.values().any(|b| b.asked.contains(source))
-        };
         let mut watchers = self.watchers.lock().unwrap();
         for source in std::mem::take(&mut live.application.watching) {
             if let Some(entries) = watchers.get_mut(&source) {
@@ -2728,106 +2727,63 @@ impl Shared {
                                 .is_none_or(|head| !old.cut.is_head(&head)))
                 });
             if changed {
-                retry.insert(source, BTreeSet::new());
-            } else if busy.contains(&source) && !hidden(&source) {
-                let obstacles = match blocked.get(&source) {
-                    Some(provider) => provider.obstacles.clone(),
-                    None => [source].into(),
-                };
-                retry.insert(source, obstacles);
+                retry.insert(source);
+            } else if busy.contains(&source) {
+                waits.push(source);
             }
         }
         drop(watchers);
+        // While the gate refuses a space, another attempt would meet the same
+        // answer. `watch` has started to follow the gate before this check, so
+        // the views are refreshed when it admits the space. A space on another
+        // server is no obstacle, because a view reads its image.
+        let readable = |&space: &SpaceId| self.elsewhere(space) || self.admit_local(space).is_ok();
+        let behind: BTreeSet<_> = blocked.values().flat_map(|b| &b.asked).collect();
+        retry.extend(
+            waits
+                .into_iter()
+                .filter(|source| match blocked.get(source) {
+                    // Nothing but `id` itself can have blocked it.
+                    Some(provider) if provider.obstacles.is_empty() => true,
+                    Some(provider) => provider.obstacles.iter().any(readable),
+                    // The retry of the provider reads the spaces behind it.
+                    None => {
+                        (dependencies.contains(source) || !behind.contains(source))
+                            && readable(source)
+                    }
+                }),
+        );
         // A retry reserves every space that the turn read or tried to read. One
         // that held only some of them while it waited for the rest could block
         // another retry, also one of a later turn, again and again.
         let mut spaces = dependencies;
-        spaces.extend(blocked.values().flat_map(|b| &b.asked));
+        spaces.extend(behind);
         spaces.extend(observed.keys());
-        for (source, obstacles) in retry {
-            self.retry_source(id, source, &spaces, &obstacles);
+        for source in retry {
+            self.retry_source(id, source, spaces.clone());
         }
         self.schedule_views(id, live.view_expiry());
         Ok(())
     }
 
     /// Refreshes the views of `id` that read `source`, and reserves `spaces`
-    /// for them. `obstacles` kept `source` from being read. While the gate
-    /// refuses all of them, another attempt would meet the same answer, so the
-    /// refresh follows the gate's next change for one of them. A space on
-    /// another server is no obstacle, because a view reads its image.
-    fn retry_source(
-        self: &Arc<Self>,
-        id: SpaceId,
-        source: SpaceId,
-        spaces: &BTreeSet<SpaceId>,
-        obstacles: &BTreeSet<SpaceId>,
-    ) {
-        let mut refused = vec![];
-        for &space in obstacles {
-            let changed = self.gate_changed(space);
-            if self.elsewhere(space) || self.admit_local(space).is_ok() {
-                refused.clear();
-                break;
-            }
-            refused.push((space, changed));
-        }
-        // The caller holds the turn of `id`, so `id` has not departed yet.
-        let retry = |refused| {
-            let departed = self.departed_token(id);
-            self.tasks.spawn(self.clone().refresh_admitted(
-                id,
-                source,
-                spaces.clone(),
-                departed,
-                refused,
-            ));
-        };
-        if refused.is_empty() {
-            retry(None);
-        }
-        for (space, changed) in refused {
-            if self.gated.lock().unwrap().insert((id, source, space)) {
-                retry(Some((space, changed)));
-            }
-        }
-    }
-
-    /// Refreshes the views of `id` that read `source`, after the gate's next
-    /// change for the space in `refused`. The caller has added that wait to
-    /// `gated`. Ends when `id` departs.
-    async fn refresh_admitted(
-        self: Arc<Self>,
-        id: SpaceId,
-        source: SpaceId,
-        spaces: BTreeSet<SpaceId>,
-        departed: tokio_util::sync::CancellationToken,
-        mut refused: Option<(SpaceId, futures_util::future::BoxFuture<'static, ()>)>,
-    ) {
-        loop {
-            if let Some((space, changed)) = refused.take() {
-                let ended = tokio::select! {
-                    _ = self.stop.cancelled() => true,
-                    _ = departed.cancelled() => true,
-                    () = changed => false,
-                };
-                self.gated.lock().unwrap().remove(&(id, source, space));
-                if ended {
-                    return;
+    /// for them. If the gate refuses `id` itself, waits until it admits the
+    /// space or the space departs. The caller holds the turn of `id`.
+    fn retry_source(self: &Arc<Self>, id: SpaceId, source: SpaceId, spaces: BTreeSet<SpaceId>) {
+        let shared = self.clone();
+        let departed = self.departed_token(id);
+        self.tasks.spawn(async move {
+            while let Ok(Refreshed::Refused { changed, .. }) = shared
+                .refresh_sources(id, [source].into(), None, spaces.clone(), false, None)
+                .await
+            {
+                tokio::select! {
+                    _ = shared.stop.cancelled() => return,
+                    _ = departed.cancelled() => return,
+                    () = changed => (),
                 }
             }
-            let refresh = self
-                .refresh_sources(id, [source].into(), None, spaces.clone(), false, None)
-                .await;
-            // Only `id` itself can be refused here.
-            let Ok(Refreshed::Refused { space, changed, .. }) = refresh else {
-                return;
-            };
-            if !self.gated.lock().unwrap().insert((id, source, space)) {
-                return;
-            }
-            refused = Some((space, changed));
-        }
+        });
     }
 
     /// Has the readers in `entries` refreshed when `source` changes or moves.
@@ -3527,6 +3483,10 @@ impl Shared {
         cause: Option<RuleTurn>,
     ) -> Result<Refreshed, BTreeSet<SpaceId>> {
         use Refreshed::{Departed, Done, Failed, Refused};
+        #[cfg(test)]
+        {
+            *self.refreshes.lock().unwrap().entry(id).or_default() += 1;
+        }
         let directory = self.clone();
         let mut held = spaces.clone();
         held.insert(id);
@@ -6905,12 +6865,11 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// A refresh leaves out a space that the gate refuses. A source that only
-    /// refused spaces keep from being read is read again after the gate
-    /// changes, also when they had left the host. The wait ends when the
-    /// reader leaves.
+    /// A refresh leaves out another space that the gate refuses. If the gate
+    /// refuses the space to refresh, the refresh runs again once the gate
+    /// admits the space, and it ends when the space leaves.
     #[tokio::test]
-    async fn a_refresh_waits_for_the_gate_only_where_it_blocks_the_source() -> HostResult<()> {
+    async fn a_refresh_waits_for_the_gate_only_for_its_own_space() -> HostResult<()> {
         use std::time::Duration;
 
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
@@ -6924,58 +6883,34 @@ pub(super) mod tests {
         let directory = super::super::Directory::gated(dir.path(), policy, Some(gate.clone()))?;
         let shared = &directory.shared;
         let name = |n: u8| crate::auth::did(&SigningKey::from_seed(&[n; 32]).did().digest());
-        for n in [3, 5, 7] {
+        for n in [3, 5] {
             gate.open(&name(n), 1);
         }
         let (source, _) = create_seeded(&directory, &peer, 3)?;
         let (reader, _) = create_seeded(&directory, &peer, 5)?;
-        let (other, _) = create_seeded(&directory, &peer, 7)?;
         shared.tasks.close();
-        let settled = async || {
-            tokio::time::timeout(Duration::from_secs(10), shared.tasks.wait()).await?;
-            assert!(shared.gated.lock().unwrap().is_empty());
-            HostResult::Ok(())
-        };
-        let retry = |obstacles: &[SpaceId]| {
-            let obstacles = obstacles.iter().copied().collect();
-            shared.retry_source(reader, source, &[source, other].into(), &obstacles);
-        };
+        let ends = async |limit: Duration| tokio::time::timeout(limit, shared.tasks.wait()).await;
+        let refreshes = || shared.refreshes.lock().unwrap()[&reader];
 
         gate.seal(&name(3));
-        let refresh = shared.refresh_sources(
-            reader,
-            [source].into(),
-            None,
-            [source, other].into(),
-            false,
-            None,
-        );
+        let refresh =
+            shared.refresh_sources(reader, [source].into(), None, [source].into(), false, None);
         assert!(matches!(refresh.await?, Refreshed::Done));
-        retry(&[source, other]);
-        settled().await?;
 
-        for leaves in [false, true] {
-            if leaves {
-                gate.forget(&name(3));
-                shared.evict(source).await?;
-            }
-            // One wait is enough for a space.
-            retry(&[source]);
-            retry(&[source]);
-            assert_eq!(
-                *shared.gated.lock().unwrap(),
-                [(reader, source, source)].into()
-            );
-            gate.open(&name(3), 2);
-            settled().await?;
-            gate.seal(&name(3));
-        }
-
-        retry(&[source]);
         gate.seal(&name(5));
+        shared.retry_source(reader, source, [source].into());
+        assert!(ends(Duration::from_millis(100)).await.is_err());
+        assert_eq!(refreshes(), 2);
+        gate.open(&name(5), 2);
+        ends(Duration::from_secs(10)).await?;
+        assert_eq!(refreshes(), 3);
+
+        gate.seal(&name(5));
+        shared.retry_source(reader, source, [source].into());
         gate.forget(&name(5));
         shared.evict(reader).await?;
-        settled().await
+        ends(Duration::from_secs(10)).await?;
+        Ok(())
     }
 
     #[test]
