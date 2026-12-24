@@ -59,8 +59,9 @@ impl<'a> PathReader<'a> {
     }
 
     /// The label of an input, if this person may read it: the audiences of its
-    /// policies and the class of the stored reference. A reference whose class they
-    /// may not read looks like an empty input. The flag tells whether to follow it.
+    /// policies and the class of the stored reference. The flag tells whether to
+    /// follow the reference. They may read nothing through one whose class they may
+    /// not read, as if the input were empty.
     pub(crate) fn input_label(
         &self,
         policies: &[&PolicyDef],
@@ -89,8 +90,9 @@ impl<'a> PathReader<'a> {
     }
 }
 
-/// The label of a wrapper's input and the instance that the input names.
-type Step = (Label, Option<Identifier>);
+/// The label of a wrapper's input, the instance that the input names, and whether the
+/// person may read the stored reference.
+type Step = (Label, Option<Identifier>, bool);
 
 /// The instances that supply the exports which a wrapper does not declare.
 /// Bounds a lookup to sixteen installed edges. A repeated instance, a missing
@@ -100,7 +102,8 @@ pub(crate) struct ExportPath<'a> {
     seen: std::collections::BTreeSet<Identifier>,
     reader: &'a PathReader<'a>,
     label: Label,
-    /// Whether the last wrapper has an input that the reader may not read.
+    /// Whether the reader may not read the input of the last wrapper, or the
+    /// reference that is stored in it.
     hidden: bool,
 }
 
@@ -168,10 +171,11 @@ impl<'a> ExportPath<'a> {
                 step
             }
         };
-        let Some((label, next)) = step else {
+        let Some((label, next, readable)) = step else {
             self.hidden = true;
             return Ok(None);
         };
+        self.hidden = !readable;
         self.enter(label);
         Ok(next.filter(|next| !self.seen.contains(next)))
     }
@@ -225,7 +229,7 @@ impl PathReader<'_> {
         let label = self.delegate_label(store, hash, plan, input, &bindings, class)?;
         Ok(label.map(|(label, follows)| {
             let next = edge.filter(|(.., known)| *known && follows);
-            (label, next.map(|(instance, ..)| instance))
+            (label, next.map(|(instance, ..)| instance), follows)
         }))
     }
 

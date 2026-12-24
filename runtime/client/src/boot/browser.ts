@@ -180,9 +180,9 @@ export const host = createHost({
   recoverSaves: () => socket?.readyState === WebSocket.OPEN,
   codec: {
     ...codec,
-    encodeGesture(gesture) {
+    encodeGesture(gesture, behind) {
       try {
-        return codec.encodeGesture(gesture);
+        return codec.encodeGesture(gesture, behind);
       } catch (error) {
         finishGesture();
         throw error;

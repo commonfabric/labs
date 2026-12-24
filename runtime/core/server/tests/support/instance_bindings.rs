@@ -8508,9 +8508,9 @@ async fn a_private_input_passes_on_its_fields_only_to_its_readers() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-// DATA-10, DATA-12. A person can bind a wrapper whose input they may not read, because
-// a reference shows its values to nobody. They get the values that the wrapper
-// declares for the input, and the answer is the same as for its owner.
+// LANG-61, DATA-12. A person can bind a wrapper whose input they may not read, because
+// a reference shows its values to nobody. The page that they make shows the values to
+// the readers of the input only.
 #[tokio::test]
 async fn a_wrapper_can_be_bound_by_a_person_who_may_not_read_its_input() {
     let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
@@ -8590,6 +8590,138 @@ export const Page = pattern(({card}:PatternState<{card:InstanceRef<CONTRACT>}>)=
     server.stop().await;
 }
 
+// LANG-61, XSPACE-37. A person who may not read the input of a wrapper gets the same
+// answers wherever it leads: to an instance of the space or of another one, to another
+// wrapper, to an instance that they may not know of, or to one behind a reference with a
+// label, which can be in a public input too. What they bind does not stop an upgrade of
+// the wrapper or of their page.
+#[tokio::test]
+async fn a_private_input_decides_neither_a_binding_nor_an_upgrade() {
+    let page = |contract: &str, more: &str| {
+        r#"
+import {isUnavailable,pattern,type InstanceRef,type PatternState,type Verb,UI} from "@commonfabric/pattern-language";
+export const Page = pattern(({card}:PatternState<{card:InstanceRef<CONTRACT>}>)=>({MORE
+    [UI]:<p>{isUnavailable(card.title)?"gone":card.title}</p>
+}));
+"#
+        .replace("CONTRACT", contract)
+        .replace("MORE", more)
+    };
+    let (dir, server, mut owner, [near, _, far]) = three_spaces().await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, near, 1, grant).await;
+    let title = [("title", text("first"))];
+    let lock = pattern(&mut owner, near, PASSED, 2).await;
+    let note = instance(&mut owner, near, &lock, 3, &title).await;
+    let guarded = instance(&mut owner, near, &lock, 4, &title).await;
+    let lock = pattern(&mut owner, far, PASSED, 5).await;
+    let distant = instance(&mut owner, far, &lock, 6, &title).await;
+    let wrapper = pattern(&mut owner, near, &passing_on(true), 7).await;
+    let mut wrappers = vec![];
+    for (n, (name, target)) in (8..).zip([
+        ("near", Value::Ref(note.1)),
+        ("far", address(&server, distant)),
+        ("guarded", Value::Ref(guarded.1)),
+        ("labelled", Value::Ref(note.1)),
+    ]) {
+        let bound = [("card", target)];
+        let made = instance(&mut owner, near, &wrapper, n, &bound).await;
+        wrappers.push((name, made));
+    }
+    let bound = [("card", Value::Ref(wrappers[0].1.1))];
+    let outer = instance(&mut owner, near, &wrapper, 12, &bound).await;
+    wrappers.push(("wrapper", outer));
+    let open_wrapper = pattern(&mut owner, near, &passing_on(false), 16).await;
+    let bound = [("card", Value::Ref(note.1))];
+    let made = instance(&mut owner, near, &open_wrapper, 17, &bound).await;
+    wrappers.push(("public", made));
+    let contracts = [
+        ("{title:string;rename:Verb<{}>}", None),
+        ("{title:number}", Some(ReasonClass::Invalid)),
+        ("{title:string;later:string}", Some(ReasonClass::Invalid)),
+    ];
+    let mut pages = vec![];
+    for (n, (contract, expected)) in (13..).zip(contracts) {
+        let source = if expected.is_none() {
+            page(contract, "")
+        } else {
+            page(contract, "").replace("{isUnavailable(card.title)?\"gone\":card.title}", "nothing")
+        };
+        pages.push((pattern(&mut owner, near, &source, n).await, expected));
+    }
+    drop(owner);
+    server.stop().await;
+    protect(dir.path(), guarded);
+    let class = intern(dir.path(), near.0, alice());
+    for (n, lock) in [(3, &wrapper), (5, &open_wrapper)] {
+        super::root_upgrades::label_link(dir.path(), wrappers[n].1, lock, class);
+    }
+
+    let server = Server::start(dir.path(), 99).await;
+    let mut other = server.connect(2).await;
+    let mut wrong = vec![];
+    let mut made = vec![];
+    let mut n = 20;
+    for &(name, wrapper) in &wrappers {
+        for (page, expected) in &pages {
+            let input = page.exports.active["input:entry#Page.card"];
+            let mut request = instantiate(near, page, [(input, Value::Ref(wrapper.1))].into());
+            request.client_event_id = vec![n; 32];
+            n += 1;
+            let reply = invoke(&mut other, request).await;
+            let refused = match &reply.outcomes[0].kind {
+                Outcome::Refused { reason } => Some(reason.class()),
+                _ => None,
+            };
+            if refused != *expected {
+                wrong.push(format!("{name}: {refused:?} instead of {expected:?}"));
+            }
+            if refused.is_none() {
+                let Value::Bytes(app) = result(&reply) else {
+                    panic!("{reply:?}")
+                };
+                made.push((name, (near.0, app.as_slice().try_into().unwrap())));
+            }
+        }
+    }
+    drop(other);
+
+    let mut owner = server.connect(1).await;
+    let [wider, open_wider] = [true, false]
+        .map(|private| passing_on(private).replace("({...card})", "({...card,more:\"more\"})"));
+    let changed = page(contracts[0].0, "more:\"more\",");
+    for (n, source, lock) in [
+        (50, &wider, &wrapper),
+        (51, &changed, &pages[0].0),
+        (52, &open_wider, &open_wrapper),
+    ] {
+        let updated = upgrade(&mut owner, near, source, lock, n, 1).await;
+        if !matches!(updated, SaveResult::Accepted { .. }) {
+            wrong.push(format!("{n}: {updated:?}"));
+        }
+    }
+    drop(owner);
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    for (name, app) in made {
+        for viewer in [1, 2] {
+            let first = match open(&server, viewer, app, &pages[0].0).await {
+                ServerMessage::First(first) => first,
+                refused => panic!("{name} {viewer}: {refused:?}"),
+            };
+            let shown = match (viewer, name) {
+                (1, "near" | "labelled" | "wrapper" | "public") => "first",
+                _ => "gone",
+            };
+            if !contains_value(&first.rows, text(shown)) {
+                wrong.push(format!("{name}: {viewer} does not get {shown}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
+
 // LANG-61. A wrapper passes on the fields of its public input also while another of its
 // fields has no readers.
 #[tokio::test]
@@ -8626,31 +8758,66 @@ export const Page = pattern(({card}:PatternState<State>)=>({...card}));
 }
 
 // DATA-12. Someone who reads the space for the owner gets what the private
-// input of a wrapper leads to, as the owner does.
+// input of a wrapper leads to, as the owner does. The same holds if the policy
+// names the current person, and if the reader may only send or is no member. An
+// input for the reader alone needs their own right to read the space.
 #[tokio::test]
 async fn a_private_input_passes_on_its_fields_to_a_reader_for_its_owner() {
     let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
     let lock = pattern(&mut owner, near, PASSED, 1).await;
     let note = instance(&mut owner, near, &lock, 2, &[("title", text("first"))]).await;
-    let wrapper = pattern(&mut owner, near, &passing_on(true), 3).await;
-    let bound = [("card", Value::Ref(note.1))];
-    let wrapper = instance(&mut owner, near, &wrapper, 4, &bound).await;
+    let private = passing_on(true);
+    let fixed = format!("subject:\"{}\"", did(&id(1)));
+    let current = private
+        .replace(&fixed, "subject:CurrentPrincipal")
+        .replace("import {", "import {type CurrentPrincipal,");
+    let own = private.replace(&fixed, &format!("subject:\"{}\"", did(&id(2))));
+    assert_ne!(private, current);
+    assert_ne!(private, own);
     let content = r#"<p>{isUnavailable(s.card.title)?"gone":s.card.title}</p>"#;
+    let mut n = 3;
+    let mut pages = vec![];
+    let sources = [
+        (&private, "gone", "first"),
+        (&current, "first", "first"),
+        (&own, "first", "gone"),
+    ];
+    for (source, direct, delegated) in sources {
+        let wrapper = pattern(&mut owner, near, source, n).await;
+        let bound = [("card", Value::Ref(note.1))];
+        let wrapper = instance(&mut owner, near, &wrapper, n + 1, &bound).await;
+        n += 2;
+        for editing in [false, true] {
+            let page = owned_page("card:InstanceRef<{title:string}>", content, editing);
+            let page = pattern(&mut owner, near, &page, n).await;
+            let bound = [("card", Value::Ref(wrapper.1))];
+            let app = instance(&mut owner, near, &page, n + 1, &bound).await;
+            n += 2;
+            shows(open(&server, 2, app, &page).await, direct);
+            pages.push((app, page, delegated));
+        }
+    }
     let url = format!("ws://{}/ws", server.addr);
     let grant = observations::read_grant(10, false);
-    for (n, editing) in [(5, false), (7, true)] {
-        let page = owned_page("card:InstanceRef<{title:string}>", content, editing);
-        let page = pattern(&mut owner, near, &page, n).await;
-        let bound = [("card", Value::Ref(wrapper.1))];
-        let app = instance(&mut owner, near, &page, n + 1, &bound).await;
-        shows(open(&server, 2, app, &page).await, "gone");
-        let kind = socket::browser();
-        let (mut tab, _) = socket::open_with_reader(url.clone(), 2, kind, Some(&grant)).await;
-        let view = page.views.active["entry#Page.[UI]"];
-        shows(
-            open_view(&mut tab, subscription(app.0, app.1, view)).await,
-            "first",
-        );
+    let changes = [
+        (None, true),
+        (Some(SpaceVerb::Grant(person(2), Role::Sender)), false),
+        (Some(SpaceVerb::Revoke(person(2))), false),
+    ];
+    for (change, reads) in changes {
+        if let Some(change) = change {
+            commit(&mut owner, near, n, change).await;
+            n += 1;
+        }
+        for (app, page, delegated) in &pages {
+            let kind = socket::browser();
+            let (mut tab, _) = socket::open_with_reader(url.clone(), 2, kind, Some(&grant)).await;
+            let view = page.views.active["entry#Page.[UI]"];
+            shows(
+                open_view(&mut tab, subscription(app.0, app.1, view)).await,
+                if reads { "first" } else { delegated },
+            );
+        }
     }
     server.stop().await;
 }

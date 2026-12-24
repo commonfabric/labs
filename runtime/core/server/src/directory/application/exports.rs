@@ -130,9 +130,8 @@ pub(in crate::directory) struct Isolated<'a> {
 struct ReadingState {
     held: Vec<SpaceId>,
     observed: BTreeMap<SpaceId, Observation>,
-    busy: BTreeSet<SpaceId>,
+    attempt: Attempt,
     cuts: BTreeSet<SpaceId>,
-    dependencies: BTreeSet<SpaceId>,
     sources: BTreeMap<SpaceId, Turn>,
     remote: Pass,
     height: usize,
@@ -142,12 +141,8 @@ impl ReadingState {
     fn swap(&mut self, worker: &Worker) {
         std::mem::swap(&mut self.held, &mut worker.held.borrow_mut());
         std::mem::swap(&mut self.observed, &mut worker.observed.borrow_mut());
-        std::mem::swap(&mut self.busy, &mut worker.busy_sources.borrow_mut());
+        self.attempt.swap(worker);
         std::mem::swap(&mut self.cuts, &mut worker.cuts.borrow_mut());
-        std::mem::swap(
-            &mut self.dependencies,
-            &mut worker.remote_dependencies.borrow_mut(),
-        );
         std::mem::swap(&mut self.sources, &mut worker.sources.borrow_mut());
         std::mem::swap(&mut self.remote, &mut worker.remote.borrow_mut());
         self.height = worker.height.replace(self.height);
@@ -170,7 +165,7 @@ impl<'a> Isolated<'a> {
         read.swap(self.worker);
         read.sources.clear();
         // This server does not read through a third one for a peer.
-        read.busy.append(&mut read.remote.touched);
+        read.attempt.busy.append(&mut read.remote.touched);
         read
     }
 }
@@ -262,10 +257,10 @@ impl SourceRead<'_> {
         let read = isolated.finish();
         let (mut fields, expiry) = match projected {
             Some(projected) => projected,
-            None if read.busy.is_empty() => return None,
+            None if read.attempt.busy.is_empty() => return None,
             None => Default::default(),
         };
-        if !read.busy.is_empty() {
+        if !read.attempt.busy.is_empty() {
             // An export can hide a busy source behind a default, so none of
             // them is known to be complete.
             fields.clear();
@@ -317,17 +312,17 @@ impl SourceRead<'_> {
                         .saturating_mul(1000)
                 }),
                 read_at,
-                dependencies: read.dependencies,
-                busy: read.busy,
+                dependencies: read.attempt.all().collect(),
+                busy: read.attempt.busy,
             },
         })
     }
 
     /// Finds the instance and plan that declare the first of `names` that any
-    /// plan does, and the label of the inputs that lead to the first name. A
-    /// delegating instance inherits exports from others, and one read covers one
-    /// plan and one such label. A name with another label is separate, whether or
-    /// not a plan declares it.
+    /// plan does, and the label of the inputs that lead to the first name whose
+    /// lookup succeeds. A delegating instance inherits exports from others, and
+    /// one read covers one plan and one such label. A name with another label is
+    /// separate, whether or not a plan declares it.
     fn declaring(
         &self,
         instance: [u8; 32],
@@ -349,9 +344,12 @@ impl SourceRead<'_> {
             let name_of = export_name(name);
             let passed = self
                 .live
-                .member_owner(self.peer, &person, instance, &name_of)
-                .ok();
-            let (owner, path) = passed.map(|p| (p.owner, p.label)).unwrap_or_default();
+                .member_owner(self.peer, &person, instance, &name_of);
+            let Ok(passed) = passed else {
+                missing.insert(name.clone(), Missing::Unavailable);
+                continue;
+            };
+            let (owner, path) = (passed.owner, passed.label);
             if *label.get_or_insert_with(|| path.clone()) != path {
                 missing.insert(name.clone(), Missing::Separate);
                 continue;
