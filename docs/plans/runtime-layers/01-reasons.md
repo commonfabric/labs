@@ -70,19 +70,11 @@ read the reference.
 
 ## Target
 
-Only the kernel creates a `Denied`, and only a `Denied` gives a reason `label`:
-
-```rust
-// kernel/src/decisions/denied.rs. Private fields, not Clone. The checks are
-// methods of LabelDictionary, each with &mut self.
-pub struct Denied { check: Check, value: LabelId, required: Option<LabelId> }
-pub enum Check { Readers, Writers, Integrity }
-pub enum Access { Allowed, Refused(Denied), Unknown([u8; 32]) } // Unknown: ask that space
-type Checked = Result<Access, KernelFault>;
-fn check_read(who: &Clearance, value: &TimedLabel) -> Checked;
-fn check_write(value: &TimedLabel, field: &TimedLabel) -> Checked;
-fn check_evidence(floor: &Clearance, value: &TimedLabel) -> Checked;
-```
+Only the kernel creates a `Denied` (`kernel/src/denied.rs`), and only a `Denied`
+gives a reason `label`. `check_read`, `check_write` and `check_evidence` of
+`LabelDictionary` answer `Allowed` or `Refused(Denied)`, or a `KernelFault` if
+the kernel cannot decide. Nothing calls them yet. Plan 2 adds the answer
+`Unknown` with the space to ask.
 
 `Refusal` gets `Denied(Denied)` and `Fault(Internal)` in place of `Refused`, and
 is no longer `Copy`. `Internal` is a `KernelFault` or the name of a missing
@@ -131,22 +123,20 @@ same words. *Removed:* the literal `policy` in `abi/browser-codec.ts` and
 about an action), `runtime/shell/test/row-shell.test.ts`,
 `runtime/client/src/driver/driver.test.ts`. +270 −120. Depends on nothing.
 
-**3. Only the kernel can say `label`.** Add `Denied`, split `Refusal::Refused`,
-change the return types, and convert the last two groups. A verb that runs in
-another pattern of the same event returns its `Disposition` as it is, because it
-was made for the same person. `Answer`, for a call into another space, carries
+**3. Only the kernel can say `label`.** Split `Refusal::Refused`, change the
+return types, and convert the last two groups. A verb that runs in another
+pattern of the same event returns its `Disposition` as it is, because it was
+made for the same person. The test of the declared writers (`writer_allowed` in
+`exec/src/runtime/machine/state.rs`) becomes a fourth check of the kernel, so
+that it gives a `Denied` too. `Answer`, for a call into another space, carries
 the `Reason` with its label. *Removed:* `From<Refusal> for ReasonClass`,
 `Reason::new`, `RefusalReason::class`, and `cfc::Cause` where `Denied` says the
 same. `cfc::Access` is another type than the kernel's: it is renamed to
-`Stored`, or becomes part of `Read` of plan 4. *Tests:* in `kernel`, each check
-against its boolean form on the existing vectors;
-`exec/tests/execution/handler_admission.rs`;
-`server/tests/engine_verb_routing.rs` (the text of an inner `throw` reaches the
-person, or `Undisclosed` if that text is private to somebody else). *A person
-notices:* "Enter a title". The first commit (1.3a in the overview) adds `Denied`
-and the three checks to the kernel, with no caller, and depends on nothing.
-Change 1 of plan 2 (`Access::Unknown`) and change 2a of plan 6 need only this
-commit. Then `exec`, then the server, which depend on 1. +1,200 −1,100.
+`Stored`, or becomes part of `Read` of plan 4. *Tests:*
+`exec/tests/execution/handler_admission.rs`; `server/tests/engine_verb_routing.rs`
+(the text of an inner `throw` reaches the person, or `Undisclosed` if that text
+is private to somebody else). *A person notices:* "Enter a title". First `exec`,
+then the server. Both depend on 1. +1,150 −1,100.
 
 **4. A write that is refused says why.** `Machine::admit`
 (`exec/src/runtime/machine/state.rs`) has the field and both labels, and fills
@@ -201,6 +191,40 @@ place, and its fixed text goes. *Removed:* the option `onUnavailable` in
 `server/tests/support/instance_bindings.rs`: a second list stays; adding and
 removing the private row changes the mark and nothing else; a member's `PerUser`
 row leaves the list of another member whole. +600 −300. Depends on 5.
+
+**7. An undo looks up the version that each row uses.** `Policy::load` in
+`store/src/history/policy.rs` collects the declarations of every pattern in the
+space, by lineage, for each undo, merge, event on a branch and restore. A part
+from the same source as an installed pattern shares its lineage, and `load` uses
+the installed version. A lineage without an installation of its own, for example
+of a card that a list creates from another pattern, has no current version, so
+`load` reads every version that the space keeps. If two of them declare a
+relation differently, it fails with `AmbiguousPlan` for the whole space. After
+labs#11040, a row of such a lineage is also refused as `unavailable` if one
+version can no longer be read. Instead, a row uses the declarations of the plan
+that its own instance runs, and `load` reads only the plans of the instances
+that the undo touches. This comes from reading the code, and the first test says
+how often it happens. *Tests,* first through the server: a list creates cards,
+once from its own source and once from a pattern of another lineage, an update
+adds a field to the card, and then somebody undoes something unrelated. In
+`store/tests/`: an undo of a card and one of an unrelated row, with an old
+version that cannot be read; two cards on two versions in one undo; a change
+that a declaration of the row's own version forbids is still refused. *A person
+notices:* after an update of the cards, "Undo" still works. +200 −60. Depends on
+labs#11040.
+
+**8. Later: a version that cannot be read takes only its own pattern from a
+branch.** Opening a branch replays its events in order. If one of them saved a
+version that the server can no longer read (`decode_branch_installation` in
+`exec/src/space_instance/admin.rs`), the whole branch is unavailable. The branch
+marks that pattern instead. It leaves out the events that ran on that version,
+and each later event that read a row which one of these wrote, and lists what it
+left out. A merge of the branch waits until a build of the server reads the
+version. *Tests:* another pattern on the branch opens and takes an event; an
+event that read a left-out row is on the list; with a build that reads the
+version, all events are back in their order. *A person notices:* on a branch
+where they tried a change, the other pages still open. +350. Depends on
+labs#11040.
 
 Plan 2 needs 5 before it stores a private field in a shared row.
 

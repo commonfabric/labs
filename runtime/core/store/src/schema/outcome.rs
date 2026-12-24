@@ -76,7 +76,8 @@ pub enum Unsupported {
     /// A file that belongs to another space (change 5 of plan 9).
     File = 4,
     /// A change to a field that shows a value of another instance (change 4a of
-    /// plan 5).
+    /// plan 5), or a link to a field in the user or the session scope. No plan
+    /// changes such a link.
     Linked = 5,
     /// A new instance from a rule or a response, or more than one in an event
     /// (change 4a of plan 5).

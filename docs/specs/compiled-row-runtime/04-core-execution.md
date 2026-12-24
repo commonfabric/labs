@@ -579,6 +579,8 @@ run's inputs and of nothing else.
   the cost table. An operation whose work depends on the size of a value
   (a string or byte operation, a regular-expression match, an array
   operation, a scan) is charged per byte or per element it examines.
+  `array.shift` examines one element and moves the others, which is charged one
+  unit for each 64 of them.
 - **CORE-70.** A charge is made before the work it pays for. A run that
   cannot pay faults without doing the work.
 - **CORE-71.** A regular expression is matched by simulating all of its

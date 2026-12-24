@@ -96,12 +96,10 @@ a restart and through a restore that the restore journal covers
   An event that fails a check is not admitted. It gets a _response_ and no
   outcome, and nothing about it is recorded.
 - **CALL-7.** There are two responses that are not outcomes. `busy` says
-  when to send again (SERVER-23, SERVER-24). An event also gets it if it read
-  another space of the same server while that space was in use or changed.
-  `rejected` carries one reason of the table in CALL-14 and says that this
-  message will be rejected again unless something it names changes. After
-  either, the client event identifier is unused, and a query for it
-  (CALL-18) finds no record.
+  when to send again (SERVER-21, SERVER-23, SERVER-24). `rejected` carries
+  one reason of the table in CALL-14 and says that this message will be
+  rejected again unless something it names changes. After either, the client
+  event identifier is unused, and a query for it (CALL-18) finds no record.
 - **CALL-8.** Every admitted event settles, and settles once. Its outcome is
   one of four: committed, refused, `fault`, or `plan-changed`, with the
   meanings of [the outcome table](09-client-and-rendering.md#the-protocol).
@@ -258,7 +256,7 @@ enum Shown<T> { Value(T), Withheld }
   | `argument` | Send a reference, a file or a vector to another space |
   | `tab-value` | Use a value of a tab in an event that no page of the instance sent |
   | `file` | Store a file that belongs to another space |
-  | `linked` | Change a field or a collection that belongs to another instance |
+  | `linked` | Change a field or a collection that belongs to another instance, or link an input to a field in the user or the session scope (DATA-23) |
   | `instance` | Create an instance from a rule or a response, or more than one in an event |
   | `tables` | Create an instance of a pattern whose tables the space holds in an earlier layout |
   | `service` | Send a request to a service that the server does not offer |

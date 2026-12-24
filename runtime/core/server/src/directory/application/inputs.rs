@@ -2,7 +2,7 @@
 //! its compiler lock. Collection occurrences are minted inside the writer turn.
 
 use super::*;
-use crate::{exec_core, protocol::ReasonClass};
+use crate::{exec_core, plans::verified::Declared, protocol::ReasonClass};
 use commonfabric_core_exec::space_instance::{
     AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
 };
@@ -715,11 +715,13 @@ impl Reference {
     }
 }
 
-/// Resolves the source at the reader's snapshot.
+/// Resolves the source at the reader's snapshot. `plan` returns the plan that the
+/// source instance runs. It is asked for every link, so it should not decode one.
 pub(crate) fn reference(
     snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
     labels: &mut LabelStore,
     binding: &Binding,
+    plan: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
     live: impl Fn(Id) -> bool,
 ) -> commonfabric_core_store::binding::Result<Option<Reference>> {
     use commonfabric_core_store::labels::LabelPosition;
@@ -744,6 +746,17 @@ pub(crate) fn reference(
         || stored.partition != 0
         || stored.reference_labels.contains_key(&edge.field)
     {
+        return Ok(None);
+    }
+    // Each person or session has its own value of such a field, and a link has
+    // one value for every reader.
+    let column = FieldUse {
+        relation: key.relation,
+        field: FieldId(edge.field),
+    };
+    let personal =
+        plan(src.plan)?.is_none_or(|plan| plan.interface.field_scopes.contains_key(&column));
+    if personal {
         return Ok(None);
     }
     Ok((|| {

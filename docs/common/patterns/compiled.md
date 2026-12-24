@@ -44,8 +44,10 @@ export default pattern((state: PatternState<State>) => ({
 Keep views and derived values pure. Read fields directly and derive lists
 with `.toSorted(compare)`, `.toReversed()`, `.filter()`, `.map()` and `.slice()`.
 Sorting stored rows requires a comparator.
-Never mutate an array in a view or derived value with `.sort()`, `.reverse()`,
-`.splice()` or `.push()`.
+`.sort()`, `.reverse()`, `.splice()` and `.push()` change their array. Use them
+in a handler or in a function at module scope, on an array that this code made
+itself
+([Work with local arrays and records](#work-with-local-arrays-and-records)).
 
 If a function that computes a displayed value throws, that value shows nothing
 and the rest of the view stays. Use `isUnavailable` to show something in its
@@ -794,6 +796,66 @@ which only the browser has: clear a draft in another handler. One handler run
 can store about 450,000 bytes of Markdown, which is far more than an ordinary
 page has. LANG-144 lists what is kept.
 
+## Work with local arrays and records
+
+A function and a handler can change an array that they made. An array from the
+state or from an event stays as it is, so copy it first:
+
+```tsx
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  next: Default<string, "">;
+  waiting: Default<string[], []>;
+  totals: Default<string[], []>;
+}
+
+const load = handler<{ lines: string[] }, State>(({ lines }, state) => {
+  const queue = lines.slice();
+  queue.sort();
+  const next = queue.shift();
+  if (next !== undefined) state.next = next;
+  state.waiting = queue;
+
+  const counts = new Map<string, number>();
+  for (const line of lines) {
+    const [name = "none", ...items] = line.split(",");
+    counts.set(name, (counts.get(name) ?? 0) + items.length);
+  }
+  state.totals = [...counts].map(([name, count]) => `${name}: ${count}`);
+});
+
+export default pattern((state: PatternState<State>) => ({
+  next: state.next,
+  waiting: state.waiting,
+  totals: state.totals,
+  load: load(state),
+}));
+```
+
+`list[i]` can be `undefined`, and the compiler asks for a check, as in
+`const row = list[i]; if (row !== undefined) …` or `list[i] ?? other`. An editor
+does not ask for it. `list[i]!` is refused, because nothing checks it.
+
+As in JavaScript, two names can hold the same array, and a change through one
+shows in the other. A function can change an array that its caller made and
+passed. `[...list]` and `list.slice()` make a copy. An assignment to the state
+stores what the array holds at that moment.
+
+`pop` takes one element and leaves the rest where it is. `shift` moves the rest
+by one place, which costs a sixty-fourth of its length: taking all of 4,096
+entries, the most that an array holds, costs about 14% of the fuel of a handler.
+
+A local record is not changed. Write a new one, as in `{ ...record, count: 2 }`,
+and leave a field out with `const { count, ...others } = record`. For the state
+and for a stored row, `Object.assign(row, { title, done: true })` writes several
+fields at once.
+
 ## Take a text apart
 
 `match` gives the first match of a regular expression without the flag `g`, or
@@ -949,6 +1011,13 @@ send `null` yet.
 | `PerUser<T>` | Personal settings or notes that follow a person across tabs and sessions. |
 | `PerSession<T>` | A draft or selection local to one tab. It lasts until the page closes or reloads, also when the connection is lost. After a lost connection, a confidential value or a selected row can start with its default again, and so can what the server computes from a value in an embedded pattern. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
+
+`PerUser` and `PerSession` do not make a value private. A value keeps the
+readers that it has. If a handler copies text that every member of the space may
+read into a `PerUser` draft, another handler can write the draft back for the
+members without a release. Text that only some members may read keeps that limit
+in the draft too. To keep a value from others, declare its readers with
+`Confidential`.
 
 A `PerUser` field that a person has not written yet reads as its default, and
 reading it stores nothing. So people can open a page that they have not used

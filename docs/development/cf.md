@@ -86,6 +86,8 @@ Without a binding the server has no destination for the effect. Each entry
 selects a space DID, an immutable sink ID and a connector. Use a new sink ID
 for a different destination. The HTTP transport connects to a loopback IP.
 For an external provider run a local TLS proxy that fixes the upstream.
+A server also starts when `server.json` has the field `services`, which a later
+release reads. It writes one line to the log and has no such service.
 
 For example, put the following entry in the array, substituting the actual
 space, digests and effect information. All digests are 64 lowercase hex
