@@ -785,7 +785,11 @@ async fn a_change_made_while_a_call_waits_stays() {
             r#"const edit = handler<void,State>((_,s)=>{s.note=s.draft>0?"Later":"";});
             const send ="#,
         )
-        .replace("send:send(s),", "send:send(s),edit:edit(s),");
+        .replace(
+            "<button onClick={send(s)}>Send</button>",
+            "<button onClick={send(s)}>Send</button><button onClick={edit(s)}>Edit</button>",
+        );
+    assert!(source.contains("onClick={edit(s)}"));
     for source in both_pages(source) {
         let mut spaces = sending_from(serde_json::json!({"sender_rate": 1}), &source).await;
         let mut page = spaces.page(2).await;
