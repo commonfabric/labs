@@ -810,8 +810,13 @@ fn a_nested_element_decides_whether_a_value_is_too_deep() {
             export default pattern((s: PatternState<State>) => ({{ out: s.out, load: load(s) }}));"
         ));
         let results = app.compare_executors(text);
-        let [result] = results.as_slice() else {
-            panic!("expected one function of a text")
+        // The function that makes the first row of the state returns a list.
+        let mut counts = results.iter().filter(|result| match result {
+            Ok(value) => matches!(*value.value, Value::Number(_)),
+            Err(_) => true,
+        });
+        let (Some(result), None) = (counts.next(), counts.next()) else {
+            panic!("{body}: {results:?}")
         };
         if fits {
             let result = result.as_ref().unwrap();

@@ -709,14 +709,14 @@ mod tests {
             policy_id: policy.into(),
             enforcer: None,
         };
-        let shared = certified("shared");
+        let both = certified("both");
         let list = Label {
-            integrity: vec![shared.clone(), certified("list")],
+            integrity: vec![both.clone(), certified("list")],
             ..readers(&[Atom::User("did:alice".into())])
         };
         let list = labels.intern(list).unwrap();
         let added = Label {
-            integrity: vec![shared.clone(), certified("added")],
+            integrity: vec![both.clone(), certified("added")],
             ..readers(&[Atom::User("did:bob".into())])
         };
         let added = labels.intern(added).unwrap();
@@ -725,7 +725,7 @@ mod tests {
         let readers = labels.resolve(&list).unwrap().confidentiality().to_vec();
         let kept = labels.resolve(&kept).unwrap();
         assert_eq!(kept.confidentiality(), readers);
-        assert_eq!(kept.integrity(), [shared]);
+        assert_eq!(kept.integrity(), [both]);
 
         let public = labels.public();
         assert_eq!(labels.shared_integrity(&public, &added), Ok(public));

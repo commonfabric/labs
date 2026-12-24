@@ -4868,6 +4868,10 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringSlice, LibraryOp::String("slice")),
         (StringSplit, LibraryOp::String("split")),
         (ArrayJoin, LibraryOp::Collection(Family::Array, "join")),
+        (
+            ArrayIncludes,
+            LibraryOp::Collection(Family::Array, "includes"),
+        ),
         (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
         (
             ArrayToSorted,
