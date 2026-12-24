@@ -115,9 +115,10 @@ impl SpaceInstance {
         {
             return Err(field(4));
         }
-        if !(i64::from_le_bytes(review.nonce[..8].try_into().unwrap())..=now_ms)
-            .contains(&review.gesture_time_ms)
-        {
+        // The device's clock may be ahead of `now_ms`, so the signed time is
+        // held to the life of its claim.
+        let issued_at = i64::from_le_bytes(review.nonce[..8].try_into().unwrap());
+        if !(issued_at..=issued.expires_at_ms).contains(&review.gesture_time_ms) {
             return Err(field(5));
         }
         bytes.extend_from_slice(&evidence.signature);

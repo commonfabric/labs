@@ -956,7 +956,8 @@ impl Live {
         let expires = gesture_time_ms
             .checked_add(peer.verified.validity as i64)
             .ok_or(invalid)?;
-        if !(gesture_time_ms..=expires).contains(&time) {
+        // Admission bounds how far the device's time may lie ahead (CALL-6).
+        if time > expires {
             return Err(invalid.into());
         }
         // The executor consumes this claim in the space transaction. Its key

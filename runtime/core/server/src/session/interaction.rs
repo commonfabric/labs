@@ -565,7 +565,6 @@ impl Renders {
             && r.row_handle == event.owning_row.as_ref().unwrap_or(instance).as_slice()
             && r.path.get(4..8)? == view.to_le_bytes()
             && pos == r.rendered_positions
-            && (render.at..=now).contains(&(event.created_at_ms as u64))
             && now.checked_sub(render.at)? <= validity)
             .then(|| render.clone())
     }

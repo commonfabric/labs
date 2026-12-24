@@ -265,7 +265,10 @@ struct MembershipChange {
   the session anchor, the 32-byte `space_digest` (SPACE-1), the verb's
   permanent identifier, the digest of the event's arguments in the encoding
   of the `abi` crate, the client event identifier, the per-space event
-  sequence (`be64(event_seq)`, CLIENT-112), the time of the gesture, and the
+  sequence (`be64(event_seq)`, CLIENT-112), the time of the gesture on the
+  device's clock, which is no more than `render_validity_ms` behind the
+  server's and no further ahead of it than
+  [CALL-6](20-invocation-and-outcomes.md) lets any event be, and the
   kind of surface that showed the arguments. The tags are 1 for `shell`, 2
   for `terminal`, and 3 for `native` (proposed, pending Q22). No pre-flight
   `review` or `nonce` message is sent, and no space-instance verb carries a
@@ -491,7 +494,8 @@ struct MembershipChange {
   space, under another session's anchor, outside the retry window,
   replayed under a second client event identifier, or signed by a key that
   is not the session's signing key is refused, and each is refused again
-  after a restart. Changing the signed surface also fails. A native
+  after a restart. Changing the signed surface also fails. A `grant` from a
+  device whose clock is ahead by less than the bound of CALL-6 commits. A native
   confirmation of `grant`, `revoke`, `invite`, or `delete` commits in one
   message with zero pre-flight round trips and its log record retains
   `native` across reopening. For `delete`, the test reopens the final batch
