@@ -32,6 +32,7 @@ import {
   type KnownClientMessage,
   type KnownServerMessage,
   type LockMode,
+  maxPath,
   type OutcomeQuery,
   outcomeQuery,
   type Positions,
@@ -1190,7 +1191,9 @@ export class RowClientHost {
   ): void {
     const view = this.#subscriptions.get(place.subId)?.view;
     if (!view) return editor.close("changed");
-    if (view.branch !== undefined) return editor.close("unsupported");
+    if (view.branch !== undefined || place.path.length > maxPath) {
+      return editor.close("unsupported");
+    }
     const address = { subId: place.subId, view: place.view, hole };
     const { offers } = this.#options.transport.welcome ?? {};
     if (offers?.includes(editorOccurrence)) {
