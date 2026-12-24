@@ -14931,15 +14931,18 @@ export const Tasks=pattern((s:PatternState<State>)=>({
         Ok(())
     }
 
-    /// As above, with a call for each user in place of an agent.
+    /// As above, with a call for each user in place of an agent. Its argument has
+    /// the limit of what the session may read, so the handler keeps it in a field
+    /// that only the person can read.
     #[tokio::test]
     async fn a_call_for_each_user_runs_after_an_act_of_a_limited_session() -> HostResult<()> {
         use commonfabric_core_store::schema::Value;
         let code = r#"
-import {pattern,handler,once,type PatternState,type Default,type PerUser} from "@commonfabric/pattern-language";
-interface State {tasks:Default<{text:string}[],[]>; seen:Default<{note:string}[],[]>}
+import {pattern,handler,once,type PatternState,type Default,type PerUser,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+interface State {tasks:Default<{text:string}[],[]>; last:PerUser<Confidential<Default<string,"">,Own>>}
 const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
-const see=handler<{text:string},State>(({text},s)=>{s.seen.push({note:text});});
+const see=handler<{text:string},State>(({text},s)=>{s.last=text;});
 export const Tasks=pattern((s:PatternState<State>)=>{
  const seeTask=see(s);
  return {add:add(s),seeTask,tasks:s.tasks.map(task=>({pending:once<PerUser<boolean>>(seeTask,{text:task.text}).pending}))};
