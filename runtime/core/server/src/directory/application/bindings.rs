@@ -549,10 +549,13 @@ pub(super) fn collection<'a>(
                             let mut data = execution
                                 .project_for(principal, Some(peer), row.instance, &child, false)
                                 .ok_or_else(unavailable)?;
+                            let checked;
                             let verified = match asset {
-                                Some(asset) => asset.installed.verified(),
-                                None => commonfabric_core_verify::verify_plan(&child.plan)
-                                    .map_err(|_| unavailable())?,
+                                Some(asset) => asset.verified(),
+                                None => {
+                                    checked = child.checked().ok_or_else(unavailable)?;
+                                    checked.verified()
+                                }
                             };
                             let (session, _) = data
                                 .policy
@@ -1155,7 +1158,7 @@ impl Subscription {
         scan: &mut Option<super::TextRead>,
         delta: bool,
     ) -> Option<crate::exec_core::window::Rendered> {
-        let plan = installed.plan.as_ref();
+        let plan: &ExecutablePlan = &installed.plan;
         let mut windows = windows::Windows::new(installed, projection.policy.time);
         let browser = self.browser.is_some();
         let saved = if let Some(mount) = &self.browser {
@@ -1192,7 +1195,7 @@ impl Subscription {
             plan.views[&request.view].template.is_some()
         };
         let mut image = if let Some(inputs) = projection.page.take() {
-            let installed = live.application.checked(installed)?;
+            let installed = installed.checked()?;
             let identity = live.application.identity.clone();
             let token = self.window.token.clone();
             let labels = std::mem::take(labels);
@@ -1508,7 +1511,7 @@ impl Browser {
         rendered: &crate::exec_core::window::Rendered,
         delta: bool,
     ) -> Option<Vec<u8>> {
-        let plan = installed.plan.as_ref();
+        let plan: &ExecutablePlan = &installed.plan;
         let session = release.session;
         let policy = &rendered.policy;
         let positions = rendered.positions;
