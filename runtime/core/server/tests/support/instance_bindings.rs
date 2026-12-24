@@ -913,16 +913,17 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
 }
 
 /// A page whose verb writes what a wish for an export of the root gives.
-fn noting(field: &str, export: &str, value: &str) -> String {
+fn noting(field: &str, export: &str, value: &str, scope: &str) -> String {
     r#"
-import {handler,pattern,type AdmitsSender,type Default,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
-type State = {FIELD:Wish<string,"space","EXPORT">, seen:Default<string,"nothing">};
+import {handler,pattern,type AdmitsSender,type Default,type PatternState,type PerSpace,type PerUser,type Wish,UI} from "@commonfabric/pattern-language";
+type State = {FIELD:Wish<string,"space","EXPORT">, seen:SCOPE<Default<string,"nothing">>};
 const note = handler<AdmitsSender<{}>,State>((_,s)=>{ s.seen = VALUE; });
 export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{s.seen}</p> }));
 "#
     .replace("FIELD", field)
     .replace("EXPORT", export)
     .replace("VALUE", value)
+    .replace("SCOPE", scope)
 }
 
 const MAYBE: &str = r#"s.name ?? "missing""#;
@@ -951,9 +952,24 @@ export const Page = pattern((s:PatternState<State>)=>({
 
     let mut apps = Vec::new();
     for (n, source, first, second) in [
-        (10, noting("name", "title", "s.name"), "first", "second"),
-        (20, noting("name?", "title", MAYBE), "first", "second"),
-        (30, noting("name", "loud", "s.name"), "first!", "second!"),
+        (
+            10,
+            noting("name", "title", "s.name", "PerUser"),
+            "first",
+            "second",
+        ),
+        (
+            20,
+            noting("name?", "title", MAYBE, "PerSpace"),
+            "first",
+            "second",
+        ),
+        (
+            30,
+            noting("name", "loud", "s.name", "PerUser"),
+            "first!",
+            "second!",
+        ),
     ] {
         let page = pattern(&mut owner, target, &source, n).await;
         let app = instance(&mut owner, target, &page, n + 1, &[]).await;
@@ -991,7 +1007,7 @@ async fn a_called_handler_reads_a_private_root_as_absent() {
     let private = Value::Record([(1, text("Alice only")), (2, Value::Int(class.into()))].into());
     let root = instance(&mut owner, target, &card, 2, &[("title", private)]).await;
     designate(&mut owner, root).await;
-    let source = noting("name?", "title", MAYBE);
+    let source = noting("name?", "title", MAYBE, "PerSpace");
     let page = pattern(&mut owner, target, &source, 3).await;
     let app = instance(&mut owner, target, &page, 4, &[]).await;
 
