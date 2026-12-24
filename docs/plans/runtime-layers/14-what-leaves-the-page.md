@@ -37,7 +37,7 @@ Paths are in `runtime/`. "Everyone" means the label for everyone.
 | Link preview | Nobody | `cf-link-preview` passes the compiler and the verifier, but no such element exists | Remove | - |
 | Picture in Markdown | Nobody | Drawn as its `alt` text (`webLinksOnly`). `sink_at` (`core/exec/src/cfc/sinks.rs`) still withholds a whole private text that contains `![` | 1 | The `alt` text |
 | Styles, fonts, drawings, `target`, `ping`, `download`, form targets | Nobody | Nothing that loads or opens is admitted: `core/verify/src/css.rs`, `client/src/render/svg.ts`, `attribute_sink` and `element-attributes.txt` in `core/verify/src/plan/` | Stays | The usual font |
-| Referrer | The site, or another server | None: the page sends `no-referrer` | Stays | - |
+| Referrer | The site, or another server | None: the page sends `no-referrer`. A request for a map tile sends the origin of the page, without the path (`map-layer.ts`) | Stays | - |
 | The address of a page, pasted into a messenger or a mail | The robot that fetches a preview, without a session | `navigation` (`core/server/src/http.rs`) answers every address with the same empty shell | The answer holds no title, name or picture, and a `GET` changes nothing | - |
 | Copy, save, file name, page title, print, share menu | The person | `cf-copy-button.text` and `cf-file.name` take public data only. The runtime has no call for print or share | None: whoever may read a value may copy, print or save it | - |
 | `#name=value` in the address bar (`cf-url-param`) | The person; whoever gets a copy from them | Private values are allowed after the `#`, which no request carries (CLIENT-132) | None | - |
@@ -49,8 +49,8 @@ On the server, `release_links` (`core/exec/src/client/views.rs`) applies the
 kernel's answer. Its callers are `exec_core/links.rs` and, in
 `directory/application/`, `bindings.rs`, `windows.rs` and `subscription.rs`. A
 value of a private space has empty labels, so its label cannot say whether a
-composed address may leave. Change 2 of plan 2 ends that, and opens a composed
-address that everyone may read.
+composed address may leave. Change 2 of plan 2 supplies that label, and change 3
+of this plan then opens a composed address that everyone may read.
 
 ## Target
 

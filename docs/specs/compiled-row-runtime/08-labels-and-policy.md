@@ -647,8 +647,10 @@ timing the engine reports, and an audit record.
   (LABEL-116), such as those of the row that code draws it for. It is withheld
   where they do not admit everyone, because a pattern could otherwise tell a
   site a private value by which of its own URLs it shows. Spaces around a stored
-  URL are not part of it, and the viewer is sent the URL without them. No
-  surface of the host reviews a URL, and nothing is sent before the person acts
+  URL are not part of it, and the viewer is sent the URL without them. Whoever
+  reads for another person by a grant is the viewer here: the grant lets them
+  read what that person may read, and not send it to a site. No surface of the
+  host reviews a URL, and nothing is sent before the person acts
   ([CLIENT-110](09-client-and-rendering.md#links-and-the-title)).
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states

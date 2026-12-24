@@ -285,8 +285,10 @@ class MarkdownTemplate {
     ) return content;
     const href = safeUrl(link);
     if (href === null) return content;
-    // A title could name another site than the address does.
-    const target = URL.canParse(href) ? "_blank" : nothing;
+    // A title could name another site than the address does. An address such as
+    // `//example.org` has no scheme and still names another site.
+    const base = "https://page.invalid";
+    const target = URL.parse(href, base)?.origin === base ? nothing : "_blank";
     return html`<a href=${href} rel="noopener noreferrer" target=${target}>${content}</a>`;
   }
 
