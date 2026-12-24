@@ -3648,6 +3648,9 @@ export const Rooms = pattern((s:PatternState<State>)=>{
         }
 
         if matches!(check, Check::Press) {
+            use commonfabric_core_exec::{Datum, client as browser};
+            use commonfabric_core_kernel::LabelDictionary;
+
             let (page, lock) = install_bound(
                 &mut client,
                 20,
@@ -3702,6 +3705,32 @@ export const Page=pattern((s:PatternState<State>)=>({
             };
             assert!(holds(&press.client_event_id) && holds(&text("0 rows")));
             assert!(!holds(&text("After")));
+
+            // The tab names its own row with the next press, while the rows of
+            // the page still wait.
+            let relation = RelationId(lock.relations.active["entry#Page/PerSession"]);
+            let field = FieldId(lock.fields[&relation.0].active["count"]);
+            let partition = crate::exec_core::partition(PrincipalId(key(1).did().digest()));
+            let row = browser::session_key(*instance, relation, partition);
+            let plan = PlanHash(press.plan.unwrap());
+            let mut next = socket::browser_event(&reader, 0, plan, &[71; 32]);
+            next.space = id.to_vec();
+            next.handler = HandlerId(press.handler);
+            next.arguments.clear();
+            let count = Value::text(&"0 rows".into());
+            let count = Datum::new(count, LabelDictionary::new().public());
+            next.session_values.insert((row, field), count);
+            let bytes = commonfabric_core_abi::Core::encode_event(&next).unwrap();
+            reader.send(Message::Binary(bytes.into())).await?;
+            let ServerMessage::Frame(settled) = socket::receive(&mut reader).await else {
+                panic!("Expected the outcome")
+            };
+            assert_eq!(settled.replies.len(), 1);
+            let committed = matches!(
+                settled.replies[0].kind,
+                crate::protocol::Outcome::Committed { .. }
+            );
+            assert!(committed, "{settled:?}");
 
             drop(held);
             let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {

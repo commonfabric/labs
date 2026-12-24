@@ -1088,7 +1088,9 @@ fn released_value(value: &Value, shown: Option<&Value>, link: Option<&[u8; 32]>)
 pub(super) struct Browser {
     pub(super) unchanged: bool,
     policy: Option<BrowserPolicy>,
-    session_inputs: BTreeSet<[u8; 32]>,
+    /// The session rows that the tab may name, until the frame that brings
+    /// their policy is sent.
+    session_inputs: Option<BTreeSet<[u8; 32]>>,
     pub(super) paint: Option<Vec<u8>>,
     include_changes: bool,
     held: Vec<[u8; 32]>,
@@ -1118,7 +1120,7 @@ impl Subscription {
     }
 
     pub(in crate::directory) fn take_session_inputs(&mut self) -> Option<BTreeSet<[u8; 32]>> {
-        Some(std::mem::take(&mut self.browser.as_mut()?.session_inputs))
+        self.browser.as_mut()?.session_inputs.take()
     }
 }
 
@@ -1128,7 +1130,7 @@ impl Browser {
             unchanged: false,
             policy: None,
             paint: None,
-            session_inputs: Default::default(),
+            session_inputs: None,
             providers: Default::default(),
             include_changes: request.include_changes,
             held: request.held_plan_hashes.clone(),
@@ -1747,7 +1749,7 @@ impl Browser {
         };
         // Session rows are derived locally from the released binding table.
         // The socket must recognize their keys when the browser echoes a draft.
-        self.session_inputs = policy
+        let session_inputs = policy
             .inputs
             .values()
             .filter(|field| plan.relations[&field.relation].scope == Scope::PerSession)
@@ -1757,6 +1759,7 @@ impl Browser {
                     .as_bytes()
             })
             .collect();
+        self.session_inputs = Some(session_inputs);
         self.policy = Some(policy.clone());
         self.held.extend(delivered);
         self.providers
