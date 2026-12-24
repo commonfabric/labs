@@ -1093,7 +1093,7 @@ impl Runner<'_> {
                         }
                         let mut args = vec![arg];
                         for &input in plan.handlers[&id].state.values() {
-                            let Ok(arg) = snap.state_input(&eval, input, &mut self.labels) else {
+                            let Ok(arg) = eval.input(input, &mut self.labels) else {
                                 return Ok(None);
                             };
                             args.push(arg);

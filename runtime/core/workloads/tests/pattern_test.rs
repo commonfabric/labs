@@ -467,8 +467,9 @@ export const members = test("reads the members of a board", t => {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
-/// VIEW-84. Only staff can read the board's note. Sam reads it, so the refusal
-/// is about the write to a field that everybody can read.
+/// VIEW-84. Only staff can read the board's note. A handler that does not get to
+/// a read of it runs for Ada. Sam reads it, so the refusal is about the write to
+/// a field that everybody can read.
 #[test]
 fn a_handler_is_refused_when_its_actor_cannot_read_a_member() {
     let board = r#"import {pattern, type Confidential, type Default, type PatternState, type Principal, type UserRole} from "@commonfabric/pattern-language";
@@ -478,8 +479,13 @@ export const Board = pattern((s: PatternState<State>) => ({ note: s.note, count:
     let app = r#"import {handler, pattern, type Default, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
 type State = { board: InstanceRef<{ note: string; count: number }>; count: Default<number, 0> };
 const copy = handler<void, State>((_, s) => { s.count = s.board.count; });
+const either = handler<void, State>((_, s) => {
+  if (s.count > 5) s.count = s.board.note.length; else s.count += 4;
+});
 const check = handler<void, State>((_, s) => { if (s.board.note === "open") s.count = 0; });
-export const App = pattern((s: PatternState<State>) => ({ copy: copy(s), check: check(s), count: s.count }));"#;
+export const App = pattern((s: PatternState<State>) => ({
+  copy: copy(s), either: either(s), check: check(s), count: s.count,
+}));"#;
     let test = r#"import {test} from "@commonfabric/pattern-language/test";
 import {App} from "./app.ts";
 import {Board} from "./board.ts";
@@ -490,16 +496,18 @@ export const members = test("reads the members of a board", t => {
   const app = App({ board });
   return [
     ada.sends(app.copy, undefined), ada.sees(app.count, 3),
-    ada.sends(app.check, undefined).refused("not-found"), ada.sees(app.count, 3),
-    sam.sends(app.check, undefined).refused("policy"), ada.sees(app.count, 3),
+    ada.sends(app.either, undefined), ada.sees(app.count, 7),
+    ada.sends(app.either, undefined).refused("not-found"),
+    ada.sends(app.check, undefined).refused("not-found"), ada.sees(app.count, 7),
+    sam.sends(app.check, undefined).refused("policy"), ada.sees(app.count, 7),
   ];
 });"#;
     let report = app_report(app, board, test);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
-/// The server gives the same reasons. The member itself has no value for
-/// `small`, and a record that holds a failed field is no argument for a handler.
+/// The server gives the same reasons. A handler does not read a record of which
+/// a part failed.
 #[test]
 fn a_handler_is_refused_for_a_member_that_its_provider_cannot_compute() {
     let board = r#"import {pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
@@ -528,8 +536,8 @@ export const members = test("reads members that failed", t => {
   return [
     ada.sends(app.count, undefined), ada.sees(app.seen, 3),
     ada.sends(app.small, undefined).refused("not-found"),
-    ada.sends(app.good, undefined).refused("policy"),
-    ada.sends(app.bad, undefined).refused("policy"),
+    ada.sends(app.good, undefined).refused("not-found"),
+    ada.sends(app.bad, undefined).refused("not-found"),
     ada.sees(app.seen, 3),
   ];
 });"#;
@@ -574,7 +582,7 @@ export const members = test("reads the members of a board", t => {
 }
 
 /// LABEL-93. Only a reviewed score carries what the app requires, for an event
-/// that a person sends and for one that a rule sends.
+/// that a person sends and for one that a rule sends. `add` does not read it.
 #[test]
 fn a_handler_runs_over_a_member_with_the_integrity_that_it_requires() {
     let board = r#"import {handler, pattern, type AddIntegrity, type Default, type PatternState, type WriteAuthorizedBy} from "@commonfabric/pattern-language";
@@ -587,11 +595,10 @@ type State = {
   board: Board; score: Default<number, 0>;
   names: Default<{ name: string }[], []>; copies: Default<{ name: string; score: number }[], []>;
 };
-type Names = { names: Default<{ name: string }[], []> };
 function current(board: Board): number { return board.score; }
 const copy = handler<void, State>((_, s) => { s.score = s.board.score; });
 const help = handler<void, State>((_, s) => { s.score = current(s.board); });
-const add = handler<{ name: string }, Names>(({ name }, s) => { s.names.push({ name }); });
+const add = handler<{ name: string }, State>(({ name }, s) => { s.names.push({ name }); });
 const copyName = handler<{ name: string }, State>(({ name }, s) => {
   s.copies.push({ name, score: s.board.score });
 });

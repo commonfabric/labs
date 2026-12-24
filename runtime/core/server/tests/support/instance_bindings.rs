@@ -5065,8 +5065,8 @@ export const Page=pattern((s:PatternState<State>)=>({send:send(s)}));
     server.stop().await;
 }
 
-/// VIEW-84. Only another person can read the note. A handler that does not
-/// read it runs, also one that stores the reference (XSPACE-56).
+/// VIEW-84. Only another person can read the note. A handler runs if it does
+/// not get to a read of the note, also if it stores the reference (XSPACE-56).
 #[tokio::test]
 async fn a_handler_needs_only_the_members_that_it_reads() {
     let dir = tempfile::tempdir().unwrap();
@@ -5087,9 +5087,10 @@ type State={board:InstanceRef<Board>;count:Default<number,0>;kept:Default<{board
 const touch=handler<{},State>((_,s)=>{s.count+=1;});
 const keep=handler<{},State>((_,s)=>{s.kept.push({board:s.board});});
 const copy=handler<{},State>((_,s)=>{s.count=s.board.count;});
+const either=handler<{},State>((_,s)=>{if(s.count>5) s.count=s.board.note.length; else s.count+=4;});
 const check=handler<{},State>((_,s)=>{if(s.board.note==="open") s.count=0;});
 export const Page=pattern((s:PatternState<State>)=>({
-    touch:touch(s), keep:keep(s), copy:copy(s), check:check(s),
+    touch:touch(s), keep:keep(s), copy:copy(s), either:either(s), check:check(s),
     [UI]:<p>{`${s.count}/${s.kept.length}`}</p>
 }));
 "#;
@@ -5098,13 +5099,26 @@ export const Page=pattern((s:PatternState<State>)=>({
     let page = pattern(&mut owner, space, reader, 3).await;
     let inputs = [("board", Value::Ref(board.1))];
     let app = instance(&mut owner, space, &page, 4, &inputs).await;
-    for (n, (verb, expected)) in (5..).zip([("touch", "1/0"), ("keep", "1/1"), ("copy", "3/1")]) {
+    let steps = [
+        ("touch", "1/0"),
+        ("keep", "1/1"),
+        ("copy", "3/1"),
+        ("either", "7/1"),
+    ];
+    for (n, (verb, expected)) in (5..).zip(steps) {
         invoke_unit(&mut owner, app, verb, n).await;
         shows(open(&server, 1, app, &page).await, expected);
     }
-    let check = unit_event(&mut owner, app, "check", 8).await;
-    let reply = invoke(&mut owner, check).await;
-    assert_eq!(refusal_reason(&reply).class(), ReasonClass::NotFound);
+    for (n, verb) in [(9, "either"), (10, "check")] {
+        let event = unit_event(&mut owner, app, verb, n).await;
+        let reply = invoke(&mut owner, event).await;
+        assert_eq!(
+            refusal_reason(&reply).class(),
+            ReasonClass::NotFound,
+            "{verb}"
+        );
+    }
+    shows(open(&server, 1, app, &page).await, "7/1");
     server.stop().await;
 }
 
@@ -5440,15 +5454,10 @@ export const Page=pattern((s:PatternState<State>)=>({
         let reply = invoke(&mut owner, event).await;
         seen.push((verb, refusal_reason(&reply).class()));
     }
-    // The member itself has no value for `small`. A record that holds a failed
-    // field is no argument for a handler.
+    // A handler does not read a record of which a part failed.
     assert_eq!(
         seen,
-        [
-            ("small", ReasonClass::NotFound),
-            ("good", ReasonClass::Policy),
-            ("bad", ReasonClass::Policy)
-        ]
+        ["small", "good", "bad"].map(|verb| (verb, ReasonClass::NotFound))
     );
     shows(open(&server, 1, app, &page).await, "count 3");
     server.stop().await;

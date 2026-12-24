@@ -980,7 +980,6 @@ pub(crate) fn captured_world(
         member_arrays: Default::default(),
         member_values: parent.member_values.clone(),
         plain_members: parent.plain_members.clone(),
-        member_inputs: Default::default(),
         member_text: parent.member_text.clone(),
         borrowed_text: parent.borrowed_text.clone(),
         positions: parent.positions.clone(),

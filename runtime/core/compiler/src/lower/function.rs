@@ -691,36 +691,13 @@ impl<'a> Lower<'a, '_> {
     /// Omits each state argument that no instruction uses, as if the author
     /// had left the field out of the handler's state type. A browser holds
     /// only some of an instance's inputs and refuses a handler that asks for
-    /// another. An input or a member of an instance that requires integrity
-    /// (LABEL-93) keeps its argument, and so does a captured row. So does a
-    /// member in `asked`, each with the input that selects its instance.
-    fn compact_state(
-        &self,
-        f: &mut Frame,
-        asked: &Set<(InputId, String)>,
-    ) -> Result<Option<Map<ValueId, ValueId>>> {
-        let requires_integrity =
-            |input: &InputId| self.plan.inputs[input].requires_integrity.is_some();
-        let required = |name: &str| {
-            self.state
-                .get(name)
-                .is_some_and(|slot| requires_integrity(&slot.input))
-                || self.projections.iter().any(|((source, label), input)| {
-                    let instance = self.state[source].input;
-                    (requires_integrity(input) || asked.contains(&(instance, label.clone())))
-                        && name
-                            .strip_prefix(source.as_str())
-                            .and_then(|rest| rest.strip_prefix('.'))
-                            == Some(label.as_str())
-                })
-        };
+    /// another. A captured row keeps its argument.
+    fn compact_state(&self, f: &mut Frame) -> Result<Option<Map<ValueId, ValueId>>> {
         let candidates = f
             .slots
-            .iter()
-            .filter(|(name, value)| {
-                (value.id.0 as usize) < f.block.parameters.len() && !required(name)
-            })
-            .map(|(_, value)| value.id)
+            .values()
+            .map(|value| value.id)
+            .filter(|id| (id.0 as usize) < f.block.parameters.len())
             .collect();
         view::compact_arguments(&mut f.block, candidates)
     }
@@ -733,7 +710,6 @@ impl<'a> Lower<'a, '_> {
         args: &[Ty],
     ) -> Result<Trace> {
         let mut f = self.frame(file, false);
-        self.asked.clear();
         let replaced = self.graph.replaced_instances(file, body)?;
         let event = match &args[0] {
             Ty::Void | Ty::Undefined => Map::new(),
@@ -952,13 +928,6 @@ impl<'a> Lower<'a, '_> {
                             let v = f.param(self.plan.inputs[&input].ty);
                             state.insert(ParameterId(v.id.0), input);
                             f.slots.insert(name.clone(), v);
-                            for ((source, label), &member) in &self.projections {
-                                if input == slot.input && name == source {
-                                    let value = f.param(self.plan.inputs[&member].ty);
-                                    state.insert(ParameterId(value.id.0), member);
-                                    f.slots.insert(format!("{source}.{label}"), value);
-                                }
-                            }
                         }
                     }
                     f.bind(&p.pattern, Binding::State)?;
@@ -986,10 +955,7 @@ impl<'a> Lower<'a, '_> {
             Ty::Void
         };
         self.tool_signatures.insert(id, (args[0].clone(), returned));
-        // `isUnavailable` and `isSyncing` read the instance. The argument of
-        // the handler has the member loaded, so no helper needs one for that.
-        let asked = std::mem::take(&mut self.asked);
-        if let Some(ids) = self.compact_state(&mut f, &asked)? {
+        if let Some(ids) = self.compact_state(&mut f)? {
             state = state
                 .into_iter()
                 .filter_map(|(param, input)| {
@@ -2954,7 +2920,7 @@ impl<'a> Lower<'a, '_> {
         if inner.pure && !(inner.slots.is_empty() && inner.context.is_empty()) {
             view::compact_helper(&self.plan.functions, &mut inner.block, &mut arguments)?;
         } else if !inner.pure
-            && let Some(ids) = self.compact_state(&mut inner, &Set::new())?
+            && let Some(ids) = self.compact_state(&mut inner)?
         {
             view::prune(&mut arguments, &ids);
         }

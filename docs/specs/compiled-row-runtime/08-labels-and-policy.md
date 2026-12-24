@@ -59,9 +59,12 @@ across viewers is in
   their existence (LABEL-36). Nothing gains integrity by being read. This
   requirement is proposed, and is a row of
   [Rulings needed](#rulings-needed).
-- **LABEL-93.** A handler that requires integrity of an input is not run
-  when the input does not carry it, and its event is refused as an event
-  of the wrong type is (VIEW-84). A derived computation that requires it
+- **LABEL-93.** A handler that requires integrity of an input that its code
+  uses is not run when the input does not carry it, and its event is
+  refused as an event of the wrong type is (VIEW-84). A member of an
+  instance is tested when the handler reads it. A requirement on an input
+  that the handler does not read decides nothing, as CFC §8.10.3 says for
+  inputs that are not consumed. A derived computation that requires it
   is not run either, and its result is unavailable and refused, which its
   consumers propagate (VIEW-80). Where declared labels already show that
   the requirement holds, the static check accepts the site and nothing is

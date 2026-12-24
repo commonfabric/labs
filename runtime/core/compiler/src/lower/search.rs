@@ -591,12 +591,17 @@ impl<'a> Lower<'a, '_> {
                             .iter()
                             .find(|(_, f)| f.name.current.index_key() == name.as_bytes())
                             .ok_or_else(|| f.fail("unknown export"))?;
+                        // A handler that asks about a member needs access to it.
                         // The trace holds the inputs that select the instance,
                         // also through an alias or a helper.
-                        if !f.pure {
-                            let inputs = member.trace.iter().filter_map(|read| read.input);
-                            let asked = inputs.map(|input| (InputId(input), name.into()));
-                            self.asked.extend(asked);
+                        let mut projections = self.projections.keys();
+                        if !f.pure
+                            && projections.any(|(source, label)| {
+                                let input = Some(self.state[source].input.0);
+                                label == name && member.trace.iter().any(|read| read.input == input)
+                            })
+                        {
+                            self.held_member(f, member.clone(), &name, source.span())?;
                         }
                         let kind = if syncing {
                             LibraryOpId::MEMBER_SYNCING

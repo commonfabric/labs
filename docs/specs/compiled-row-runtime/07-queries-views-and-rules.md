@@ -684,8 +684,9 @@ computation never receives an unavailable value as if it were data.
 - **VIEW-84.** A handler is not run while its event, or a state input that
   its code uses, is unavailable. Its event is refused, with the reason and
   the input named as LABEL-50 allows. An input that the handler's state type
-  lists and its code never uses decides nothing, except as LABEL-93 says for
-  required integrity. A derived relation stores no row for an unavailable
+  lists and its code never uses decides nothing. A handler reads a member of an
+  instance when its code gets there, and its event is refused then if the member
+  is unavailable. A derived relation stores no row for an unavailable
   result, except as VIEW-85 says for an interface relation, and keeps the
   reason beside the view, so a transient reason
   writes nothing durable.

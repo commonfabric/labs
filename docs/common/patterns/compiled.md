@@ -369,20 +369,23 @@ other reason, such as a reader without access, leaves `isSyncing` false.
 A handler can read a member too, for example with
 `state.total = state.board.count`. It reads with the access of the person who
 sent the event and gets the value at that moment, so the stored copy does not
-follow later changes. The event is refused when that person cannot read the
-member. A handler cannot read a member of a board on another server: the event
-is refused as unavailable and changes nothing. A handler that only stores or
-passes the reference does not need to read the board. The exception is a member
-declared with `RequiresIntegrity`: every handler whose state type lists the board
-needs it. When the board is in another space on the same server, the handler can
-use the value, but the runtime refuses to store it in a field that everyone in
-the handler's own space can read, unless everyone can read the board's space. It
-can pass the value back to a verb of the board, as
+follow later changes. If the handler reads a member that this person cannot
+read, the event is refused. Members that the handler does not read, because they
+are in another branch or because it only stores or passes the reference, do not
+matter. The same holds for the integrity that a member's type requires with
+`RequiresIntegrity`.
+
+A handler cannot read a member of a board on another server yet: the event is
+refused as unavailable and changes nothing. When the board is in another space
+on the same server, the handler can use the value, but the runtime cannot yet
+store it in a field that everyone in the handler's own space can read, unless
+everyone can read the board's space. The handler can pass the value back to a
+verb of the board, as
 [Call an instance in another space](#call-an-instance-in-another-space) says.
 
 A handler that asks `isUnavailable` or `isSyncing` about a member needs access
 to it, so `isUnavailable(state.board.count) ? 0 : state.board.count` does not
-help in a handler: without access, the event is refused.
+help in a handler yet: without access, the event is refused.
 
 A handler that `once` calls runs as the creator of its instance and can read
 members at any time. Any other handler cannot read members yet when it runs

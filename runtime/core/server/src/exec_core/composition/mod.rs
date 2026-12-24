@@ -594,7 +594,7 @@ impl Frame {
     }
 
     /// Supplies state inputs that no row of the instance holds, such as the
-    /// members of an instance that one of its fields names.
+    /// wishes that a profile answers for its person.
     pub(crate) fn bind_arguments(&mut self, inputs: BTreeMap<InputId, Datum>) {
         self.arguments.extend(inputs);
     }

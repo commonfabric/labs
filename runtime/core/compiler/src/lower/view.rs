@@ -307,7 +307,6 @@ impl<'a> Lower<'a, '_> {
             || h.state.values().any(|id| {
                 self.plan.inputs[id].wish.is_some()
                     || self.plan.inputs[id].requires_integrity.is_some()
-                    || self.projections.values().any(|member| member == id)
             })
             || self.uses(h.function, |op| op.member_parts().is_some())
         {
