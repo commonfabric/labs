@@ -326,6 +326,28 @@ fn a_stored_source_names_no_requests_that_it_does_not_tell_apart() {
     assert!(!message.contains("/request/0"), "{message}");
 }
 
+/// A plan from an earlier compiler reads the response through an input. The
+/// input keeps its number when the request gets its name.
+#[test]
+fn a_stored_source_names_the_input_of_a_response() {
+    let source = include_str!("../../exec/tests/fixtures/response-input/main.tsx");
+    let lock = include_str!("../../exec/tests/fixtures/response-input/root.lock");
+    let old = PlanLock::parse(lock).unwrap();
+    let named = compiled(compile(source, Some(&old), LockMode::NameSites)).updated_lock;
+    let input =
+        |lock: &PlanLock, site: &str| lock.exports.active[&format!("response:entry#default{site}")];
+    assert_eq!(
+        input(&named, "/const:page/fetchText"),
+        input(&old, "/request/0")
+    );
+    assert!(!named.numbers_sites());
+
+    let mut taken = old;
+    taken.take_site_names(&named, &BTreeMap::new());
+    assert_eq!(taken, named);
+    assert_eq!(update(source, &named), named);
+}
+
 /// The lock does not show which request had the number, also if there is one.
 #[test]
 fn a_number_goes_to_no_request_without_the_source_of_the_lock() {
@@ -392,6 +414,11 @@ fn a_name_has_the_lists_and_the_properties_around_a_request() {
     let response = compile(&lists("", &visits), Some(&base), LockMode::Update);
     let message = refused(response, "PLAN-11");
     assert!(message.contains("map:visits"), "{message}");
+
+    // An expression that chooses a list has the names of all its sources.
+    let either = tasks.replace("s.tasks", "(s.more ?? s.tasks)");
+    let either = lists("", &either).replace("type State = {", "type State = {more?: Task[]; ");
+    named(&either, "/key:all/map:more,tasks/key:waiting/once:say");
 
     // One list can have a request in two properties.
     let both = format!("{tasks}, {}", list("again", "tasks"));
@@ -517,6 +544,16 @@ fn the_name_of_the_state_does_not_matter() {
         .replace("keep(s)", "keep(room)");
     assert_ne!(renamed, source);
     let same = compiled(compile(&renamed, Some(&base), LockMode::Check));
+    assert_eq!(same.updated_lock, base);
+}
+
+/// A name has the handler itself, not the constant that binds it.
+#[test]
+fn a_request_can_bind_its_handler_in_place() {
+    let base = first(&notes(&[FIRST], "{first.pending}")).updated_lock;
+    let in_place = FIRST.replace("speak", "say(s)");
+    let same = notes(&[&in_place], "{first.pending}");
+    let same = compiled(compile(&same, Some(&base), LockMode::Check));
     assert_eq!(same.updated_lock, base);
 }
 
