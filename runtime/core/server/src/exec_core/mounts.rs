@@ -1430,7 +1430,6 @@ export const Offer = pattern((_s:PatternState<{}>)=>({title:"Ada"}));
             &display,
             &image,
             &mut labels,
-            Default::default(),
             &|_: &LabelDictionary| None,
         );
         assert!(collected.is_some());
