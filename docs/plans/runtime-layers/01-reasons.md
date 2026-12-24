@@ -78,19 +78,10 @@ read the reference.
 
 ## Target
 
-Only the kernel creates a `Denied`, and only a `Denied` gives a reason `label`:
-
-```rust
-// kernel/src/decisions/denied.rs. Private fields, not Clone. The checks are
-// methods of LabelDictionary, each with &mut self.
-pub struct Denied { check: Check, value: LabelId, required: Option<LabelId> }
-pub enum Check { Readers, Writers, Integrity }
-pub enum Access { Allowed, Refused(Denied), Unknown([u8; 32]) } // Unknown: ask that space
-type Checked = Result<Access, KernelFault>;
-fn check_read(who: &Clearance, value: &TimedLabel) -> Checked;
-fn check_write(value: &TimedLabel, field: &TimedLabel) -> Checked;
-fn check_evidence(floor: &Clearance, value: &TimedLabel) -> Checked;
-```
+Only the kernel creates a `Denied` (`kernel/src/denied.rs`), and only a `Denied`
+gives a reason `label`. `check_read`, `check_write` and `check_evidence` of
+`LabelDictionary` return one. Nothing calls them yet. Plan 2 adds the answer
+`Unknown` with the space to ask.
 
 `Refusal` gets `Denied(Denied)` and `Fault(Internal)` in place of `Refused`, and
 is no longer `Copy`. `Internal` is a `KernelFault` or the name of a missing
@@ -159,22 +150,18 @@ same words. *Removed:* the literal `policy` in `abi/browser-codec.ts` and
 about an action), `runtime/shell/test/row-shell.test.ts`,
 `runtime/client/src/driver/driver.test.ts`. +270 −120. Depends on 1.
 
-**3. Only the kernel can say `label`.** Add `Denied`, split `Refusal::Refused`,
-change the return types, and convert the last two groups. A verb that runs in
-another pattern of the same event returns its `Disposition` as it is, because it
-was made for the same person. `Answer`, for a call into another space, carries
+**3. Only the kernel can say `label`.** Split `Refusal::Refused`, change the
+return types, and convert the last two groups. A verb that runs in another
+pattern of the same event returns its `Disposition` as it is, because it was
+made for the same person. `Answer`, for a call into another space, carries
 the `Reason` with its label. *Removed:* `From<Refusal> for ReasonClass`,
 `Reason::new`, `RefusalReason::class`, and `cfc::Cause` where `Denied` says the
 same. `cfc::Access` is another type than the kernel's: it is renamed to
-`Stored`, or becomes part of `Read` of plan 4. *Tests:* in `kernel`, each check
-against its boolean form on the existing vectors;
-`exec/tests/execution/handler_admission.rs`;
-`server/tests/engine_verb_routing.rs` (the text of an inner `throw` reaches the
-person, or `Undisclosed` if that text is private to somebody else). *A person
-notices:* "Enter a title". The first commit (1.3a in the overview) adds `Denied`
-and the three checks to the kernel, with no caller, and depends on nothing.
-Change 1 of plan 2 (`Access::Unknown`) and change 2a of plan 6 need only this
-commit. Then `exec`, then the server, which depend on 1. +1,200 −1,100.
+`Stored`, or becomes part of `Read` of plan 4. *Tests:*
+`exec/tests/execution/handler_admission.rs`; `server/tests/engine_verb_routing.rs`
+(the text of an inner `throw` reaches the person, or `Undisclosed` if that text
+is private to somebody else). *A person notices:* "Enter a title". First `exec`,
+then the server. Both depend on 1. +1,150 −1,100.
 
 **4. A write that is refused says why.** `Machine::admit`
 (`exec/src/runtime/machine/state.rs`) has the field and both labels, and fills
