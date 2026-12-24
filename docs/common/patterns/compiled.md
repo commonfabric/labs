@@ -1461,6 +1461,75 @@ notice. If a decision depends on a roster, the pattern can compile
 without a notice and the write can still be refused. Test the signed action,
 an unsigned call and what a reader outside the roster can see after each.
 
+## Call an instance in another space
+
+A view can show a board from another space and call its verbs. Declare the
+board as an `InstanceRef` with the exports and verbs you use, and call a verb
+as in one space:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  handler,
+  type InstanceRef,
+  pattern,
+  type PatternState,
+  UI,
+  type Verb,
+} from "@commonfabric/pattern-language";
+
+type Board = InstanceRef<{ total: number; add: Verb<{ by: number }> }>;
+type State = { board?: Board };
+
+const addTwo = handler<void, State>((_, { board }) => {
+  if (board === undefined) throw new Error("Choose a board first.");
+  board.add({ by: 2 });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const { board } = s;
+  return {
+    [UI]: (
+      <div>
+        <button type="button" onClick={addTwo(s)}>Add two</button>
+        {board !== undefined && (
+          <button type="button" onClick={() => board.add({ by: 1 })}>
+            Add one
+          </button>
+        )}
+      </div>
+    ),
+  };
+});
+```
+
+The person who presses needs their own access to the board. The board's space
+checks it as for a call made there. If it refuses, the person sees the kind of
+refusal. The text of an error thrown by the board stays in its space, so check
+what you can in your own view.
+
+Data keeps its label when a call takes it to the board. If the handler uses
+data saved beside your view, in the argument or in a condition, that data goes
+to the board with the label of your view's space. A field of the board admits
+it if everybody can read your view's space, or if the field declares
+confidentiality for people who can read it. Any other field refuses it, and the
+person sees `policy`. What the person typed, constants, and the board's own
+exports do not add this label. An export of another board does, because which
+boards your view names is data of its space.
+
+The server receives the value of a press, but not which button sent it. If one
+button passes saved data to `board.add`, the values of every button in the view
+that calls `board.add` get the label. Pass saved data and other values to
+different verbs, or through different handlers of the view.
+
+A handler that calls another space makes that one call and can change
+`PerSession` state, such as clearing a draft. It cannot write anything else
+yet.
+
+[XSPACE-67 to XSPACE-70](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md#writes-across-spaces)
+say how labels cross and which calls the runtime does not support yet, such as
+several calls in one handler and calls to a space on another server.
+
 ## Show a pending action
 
 The browser shows the result of some events before the server answers. For each
