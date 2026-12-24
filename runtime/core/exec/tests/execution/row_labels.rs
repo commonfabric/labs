@@ -664,7 +664,7 @@ fn a_filter_that_needs_a_withheld_field_withholds_its_row() {
     };
     let mut tasks = Tasks::new(list);
     insert(&mut tasks);
-    let unavailable = tasks.view().unwrap_err();
+    let unavailable = tasks.view().err().unwrap();
     assert_eq!(unavailable.reason, Reason::Refused);
 
     let mut tasks = Tasks::new(list);
