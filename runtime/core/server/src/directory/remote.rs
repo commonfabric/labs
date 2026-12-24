@@ -31,7 +31,7 @@ use tokio_util::sync::DropGuard;
 use super::{Shared, SpaceId, routing::Peer};
 use crate::{
     auth::did,
-    exec_core::composition::{Frame, ReferenceSite, Unreadable},
+    exec_core::composition::{Exported, Frame, ReferenceSite, Unreadable},
     interconnect::{GateRefusal, SpaceLocation},
 };
 
@@ -205,7 +205,11 @@ impl ExportImage {
                     return Ok(Err(Unreadable::Syncing(labels.public())));
                 }
                 let value = self.export(&plan, name, ty, shape, labels);
-                Ok(value.ok_or(Unreadable::Refused(labels.public())))
+                let export = value.map(|value| Exported {
+                    value,
+                    plain: false,
+                });
+                Ok(export.ok_or(Unreadable::Refused(labels.public())))
             },
         )
         .ok()?;
@@ -679,7 +683,7 @@ impl Shared {
         let directory = self.clone();
         let opened = tokio::task::spawn_blocking(move || {
             directory
-                .open_home(turn, space)
+                .publish_loaded(turn)
                 .map_err(|error| error.to_string())
         });
         match opened.await {
