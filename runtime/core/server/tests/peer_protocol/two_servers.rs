@@ -130,6 +130,25 @@ export const Profile = pattern((s: PatternState<{name: Default<string,"Ada">}>)=
 }));
 "#;
 
+/// A profile with a text of which a rule of its module asks who computed it.
+const WITNESSED: &str = r#"
+import {exchangeRule, exchangeRules, pattern, THIS_POLICY, type PatternState, type Default}
+    from "@commonfabric/pattern-language";
+export const release = exchangeRule({
+    appliesTo: THIS_POLICY,
+    pre: {integrity: [{
+        type: "https://commonfabric.org/cfc/atom/TransformedBy",
+        identity: {kind: "verified", moduleIdentity: THIS_POLICY.moduleIdentity, symbol: "greet"},
+    }]},
+    post: {dropClause: true},
+});
+export const rules = exchangeRules([release]);
+export const greet = (name: string): string => "Hello " + name;
+export const Profile = pattern((s: PatternState<{name: Default<string,"Ada">}>)=>({
+    name: s.name, greeting: greet(s.name)
+}));
+"#;
+
 /// Joins the servers. The test says where each space is, and can hold up the
 /// streams.
 #[derive(Default)]
@@ -710,6 +729,32 @@ impl Page {
 
 /// XSPACE-66, T-XSPACE-19. An event that names a remote instance waits for it
 /// while others commit, and the view then shows the remote value.
+/// The evidence of who computed a text does not keep the other values of its
+/// instance from another server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_with_evidence_of_its_function_crosses_with_the_others() {
+    let home = HOME
+        .replace(
+            "InstanceRef<{name: string}>",
+            "InstanceRef<{name: string; greeting: string}>",
+        )
+        .replace(
+            "    names:",
+            r#"    greetings: s.profiles.map(row=>isUnavailable(row.profile.greeting) ? "none" : row.profile.greeting),
+    names:"#,
+        );
+    let pair = Pair::start_with("source", &home, WITNESSED).await;
+    let mut session = pair.session(OWNER).await;
+    pair.add(&mut session, 1).await;
+    pair.follow(&mut session).await;
+    session.shows("Ada").await;
+    let mut other = pair.session(OWNER).await;
+    pair.follow_view(&mut other, "greetings").await;
+    other.shows("Hello Ada").await;
+    drop((session, other));
+    pair.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_home_reads_a_profile_that_another_server_holds() {
     let pair = Pair::start().await;
