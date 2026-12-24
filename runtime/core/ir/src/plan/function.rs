@@ -65,45 +65,6 @@ pub enum EventOrigin {
     Delegate,
 }
 
-/// Provenance of field reads in one handler's entry block (LABEL-108).
-/// A read keeps the origin it saw even if the handler replaces the field again.
-#[derive(Default)]
-pub struct FieldProvenance {
-    derived: PlanKeys<(RelationId, crate::identity::Id, FieldId)>,
-    derived_reads: PlanKeys<usize>,
-}
-
-impl FieldProvenance {
-    /// Records whether the latest staged value is an unchanged copy.
-    pub fn write(
-        &mut self,
-        relation: RelationId,
-        row: crate::identity::Id,
-        field: FieldId,
-        copied: bool,
-    ) {
-        let key = (relation, row, field);
-        if copied {
-            self.derived.remove(&key);
-        } else {
-            self.derived.insert(key);
-        }
-    }
-
-    /// Binds a projection to the version visible at its result slot.
-    pub fn read(
-        &mut self,
-        relation: RelationId,
-        row: crate::identity::Id,
-        field: FieldId,
-        slot: usize,
-    ) {
-        if self.derived.contains(&(relation, row, field)) {
-            self.derived_reads.insert(slot);
-        }
-    }
-}
-
 impl Operation {
     /// A structured exit can choose a value from different control paths.
     pub fn merges_values(&self) -> bool {
@@ -303,85 +264,6 @@ impl Block {
                 _ => {}
             }
         }
-    }
-
-    /// A fixed copy needs both the destination and the source to follow
-    /// unchanged projections from parameters (LABEL-108).
-    pub fn copies_field(
-        &self,
-        pc: usize,
-        field: FieldId,
-        slots: usize,
-        provenance: &FieldProvenance,
-    ) -> bool {
-        use Operation::*;
-        match self.instructions[pc].operation {
-            RowSet {
-                row: reference,
-                value,
-                ..
-            }
-            | FieldSet { reference, value } => {
-                self.direct_source(pc, slots, provenance, reference, vec![])
-                    && self.direct_source(pc, slots, provenance, value, vec![])
-            }
-            RowCreate { record, .. } => {
-                self.direct_source(pc, slots, provenance, record, vec![field.0])
-            }
-            _ => false,
-        }
-    }
-
-    fn direct_source(
-        &self,
-        pc: usize,
-        slots: usize,
-        provenance: &FieldProvenance,
-        mut source: ValueId,
-        mut path: Vec<u32>,
-    ) -> bool {
-        use Operation::*;
-        if (source.0 as usize) < self.parameters.len() {
-            return true;
-        }
-        let results = self.instructions[..pc]
-            .iter()
-            .rev()
-            .filter(|i| i.result.is_some());
-        for (index, instruction) in (self.parameters.len()..slots).rev().zip(results) {
-            if source.0 as usize != index {
-                continue;
-            }
-            if provenance.derived_reads.contains(&index) {
-                return false;
-            }
-            source = match &instruction.operation {
-                RowGet { row, field } => {
-                    path.push(field.0);
-                    *row
-                }
-                RecordGet { record, field } => {
-                    path.push(*field);
-                    *record
-                }
-                FieldGet { reference } => *reference,
-                RecordNew { fields } | RecordWith { fields, .. } => {
-                    let Some(&next) = path.last() else {
-                        return false;
-                    };
-                    if let Some(entry) = fields.iter().rev().find(|entry| entry.field == next) {
-                        path.pop();
-                        entry.value
-                    } else if let RecordWith { record, .. } = instruction.operation {
-                        record
-                    } else {
-                        return false;
-                    }
-                }
-                _ => return false,
-            };
-        }
-        (source.0 as usize) < self.parameters.len()
     }
 
     /// Whether a viewer's membership is read anywhere in this structured body.

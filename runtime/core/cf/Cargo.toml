@@ -44,3 +44,4 @@ commonfabric-core-kernel = { path = "../kernel" }
 commonfabric-core-server = { path = "../server", features = ["measure"] }
 harness-fabric = { path = "../harness/fabric" }
 harness-records = { path = "../harness/records" }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
