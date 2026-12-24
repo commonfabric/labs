@@ -316,7 +316,7 @@ impl BrowserCore {
         let pages = self.snapshots.iter();
         let pages = pages.filter(|(_, shown)| shown.request.space == space);
         let pages: PlanSet<u32> = pages.map(|(&id, _)| id).collect();
-        // The person can have changed the reference since the page showed it. The
+        // Somebody can have changed the reference since the page showed it. The
         // server then refuses the event if the instance is drawn here. For any
         // other instance, the event names the values that this browser holds.
         let painted = self.trees.instances(|id| pages.contains(&id));

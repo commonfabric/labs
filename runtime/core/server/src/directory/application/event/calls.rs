@@ -871,7 +871,7 @@ impl Live {
         source: Source,
     ) -> Option<Vec<Id>> {
         use commonfabric_core_abi::Core;
-        let labels = LabelDictionary::new();
+        let mut labels = LabelDictionary::new();
         let public = labels.public();
         if let Source::Event(field) = source {
             let arguments = Core::pending_arguments(&event.arguments, &public)?;
@@ -890,7 +890,7 @@ impl Live {
             instance,
             installed,
             false,
-            labels,
+            &mut labels,
             Some(super::super::cursor::Named::rows(relations)),
         )?;
         let column = match source {

@@ -4321,9 +4321,11 @@ const write = handler<void, Pin>((_, s) => { s.draft = "DRAFT"; });"#,
     };
     let drawn = app.view(0).all("em").count();
     eprintln!("drawn {drawn}");
+    let filled = std::time::Instant::now();
     for index in 0..drawn {
         app.fire(0, click("Write").nth(index)).await;
     }
+    eprintln!("filled {:?}", filled.elapsed());
     assert_eq!(count(&app, "em"), drawn);
     let title = if members > 1 { "Copy" } else { "Note" };
     let gesture = if members > 1 {

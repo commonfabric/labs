@@ -51,6 +51,8 @@ pub struct BrowserPolicy {
     /// Checked views for each visible directory application or member slot.
     /// Some with no entries keeps parent addresses for later deltas.
     pub mounts: Option<Vec<views::Mount>>,
+    /// Member slots that have no window in `mounts`.
+    pub undrawn: Vec<views::Undrawn>,
     /// The instance owning the subscription's session rows.
     pub instance: [u8; 32],
     /// Durable event targets for independently installed children.
@@ -2379,6 +2381,7 @@ impl BrowserCore {
                         &sub,
                         &self.plans,
                         mounts,
+                        &snapshot.policy.undrawn,
                         &snapshot.delivered,
                         &evaluator,
                         &mut roots,

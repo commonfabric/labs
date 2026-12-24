@@ -876,6 +876,33 @@ impl Execution<'_> {
         let mount = (self.core?.space_id(), instance, hash);
         values.fields.get(&mount).cloned()
     }
+
+    /// Adds those fields to the rows of an instance. An instance with a page of
+    /// its own has them in the browser.
+    pub(super) fn add_session_fields(
+        &self,
+        peer: &Peer,
+        installed: &InstancePlan,
+        current: &mut Projection,
+    ) -> Option<()> {
+        let instance = current.policy.instance;
+        let Some(mut fields) = self.session_fields(peer, instance, installed.hash) else {
+            return Some(());
+        };
+        // A projection can leave out the singleton that holds a field.
+        fields.retain(|field, _| {
+            let key = client::session_key(instance, field.relation, current.policy.partition);
+            current.world.rows.contains_key(&key)
+        });
+        apply_fields(
+            &fields,
+            &installed.plan,
+            &current.policy,
+            &mut current.world,
+            &mut current.labels,
+        )?;
+        Some(())
+    }
 }
 
 impl Mounts {
@@ -1480,8 +1507,6 @@ impl Subscription {
                     &display,
                     &image,
                     labels,
-                    0,
-                    0,
                     views::LinkAudience::new(live.core.store().members()),
                     &with_members,
                 );
@@ -1568,7 +1593,7 @@ impl Subscription {
                 .values()
                 .any(|t| !client::projected::sites(&t.root).is_empty())
         {
-            policy.mounts = Some(windows.mounts);
+            crate::exec_core::mounts::Places::deliver(Some(windows.places), &mut policy);
         }
         let rows = if !browser {
             // A row export checks direct editor copies against session

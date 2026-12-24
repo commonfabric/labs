@@ -5725,6 +5725,86 @@ export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
     server.stop().await;
 }
 
+/// CLIENT-41 and CLIENT-53: the page draws a board, and the board reads a card.
+/// The tab keeps its values of the board when the card is removed, and only a
+/// verb that reads the card is refused.
+#[tokio::test]
+async fn a_board_keeps_the_values_of_the_tab_without_its_card() {
+    use super::gesture::{Harness, click, on};
+    let card = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{title:string}>)=>({title:s.title}));
+"#;
+    let board = r#"
+import {handler,pattern,type Default,type InstanceRef,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
+type State={card:InstanceRef<{title:string}>;note:Default<string,"">;draft:PerSession<Default<string,"">>};
+const save=handler<void,State>((_,s)=>{s.note=s.draft;});
+const quote=handler<void,State>((_,s)=>{s.note=s.card.title+" "+s.draft;s.draft="quoted";});
+export const Page=pattern((s:PatternState<State>)=>({
+    note:s.note, save:save(s), quote:quote(s),
+    [UI]:<section><strong>{s.note}</strong><em>{s.draft}</em><cf-input $value={s.draft}/></section>
+}));
+"#;
+    let page = r#"
+import {type InstanceRef,pattern,type PatternState,UI,type Verb} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{note:string;save:Verb<void>;quote:Verb<void>}>;
+export const Page=pattern((s:PatternState<{board:Board}>)=>({
+    [UI]:<div>{s.board}<button onClick={()=>s.board.save()}>Save</button>
+    <button onClick={()=>s.board.quote()}>Quote</button></div>
+}));
+"#;
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, card, 1).await;
+    let card = instance(&mut owner, space, &lock, 2, &[("title", text("Card"))]).await;
+    let lock = pattern(&mut owner, space, board, 3).await;
+    let bound = [("card", Value::Ref(card.1))];
+    let board = instance(&mut owner, space, &lock, 4, &bound).await;
+    let lock = pattern(&mut owner, space, page, 5).await;
+    let bound = [("board", Value::Ref(board.1))];
+    let page = instance(&mut owner, space, &lock, 6, &bound).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut app = Harness::visit(server.addr, &[(page, view, 1), (page, view, 1)]).await;
+    let show = |app: &Harness, tab: usize| {
+        let view = app.view(tab);
+        ["strong", "em"].map(|tag| view.one(tag).text.clone())
+    };
+    let draft = |value: &str| {
+        on(
+            "cf-input",
+            "cf-input",
+            serde_json::json!({ "value": value }),
+        )
+    };
+
+    app.fire(0, draft("tea")).await;
+    assert_eq!(show(&app, 0), ["", "tea"]);
+    app.fire(0, click("Quote")).await;
+    assert_eq!(show(&app, 0), ["Card tea", "quoted"]);
+    assert_eq!(show(&app, 1), ["Card tea", ""]);
+
+    app.fire(0, draft("milk")).await;
+    let args = one(card.1);
+    let remove = event(space, 7, SpaceVerbId::Remove, args, None);
+    assert_eq!(result(&invoke(&mut owner, remove).await), &Value::Unit);
+    let quoted = app.fire(0, click("Quote")).await.outcome;
+    assert!(
+        matches!(
+            &quoted,
+            Some(Outcome::Refused { .. } | Outcome::Rejected { .. })
+        ),
+        "{quoted:?}"
+    );
+    assert_eq!(show(&app, 0), ["Card tea", "milk"]);
+    let saved = app.fire(0, click("Save")).await.outcome;
+    assert!(
+        matches!(saved, Some(Outcome::Committed { .. })),
+        "{saved:?}"
+    );
+    assert_eq!(show(&app, 0), ["milk", "milk"]);
+    assert_eq!(show(&app, 1), ["milk", ""]);
+    server.stop().await;
+}
+
 // Handlers create notes from the page's own bundle. The page imports their plan
 // as a library, and each note also runs it as an instance.
 const NOTES: &str = r#"
