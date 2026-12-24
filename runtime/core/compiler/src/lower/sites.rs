@@ -1,6 +1,7 @@
 //! Names the sites of a pattern and its handlers that have an identifier: its
 //! requests and searches, the integrity that it requires, and the instances
-//! that it makes through a reference (PLAN-12).
+//! that it makes through a reference (PLAN-12). A `fetch` in a handler is one of
+//! the requests.
 
 use super::*;
 use crate::{LockMode, ast_lib::AstKind, types::SymbolId};
@@ -185,6 +186,168 @@ pub(super) fn request_target<'a>(
     }
 }
 
+/// The length from which a digest stands for a text.
+const LONG_TEXT: usize = 4096;
+/// The length of an address up to which the lock shows it.
+const SHOWN_ADDRESS: usize = 120;
+
+/// The first half of the SHA-256 digest of `text`.
+fn digest(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = format!("{:x}", Sha256::digest(text));
+    digest[..32].into()
+}
+
+/// Returns `text` with the code of each character that has a meaning in an
+/// address or in [`address_text`].
+fn coded(text: &str) -> String {
+    let mut coded = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '{' | '}' | '?' | '&' | '=' | '#') {
+            coded += &format!("%{:02X}", u32::from(c));
+        } else {
+            coded.push(c);
+        }
+    }
+    coded
+}
+
+/// Returns the text that an address always has, without a brace, which stands
+/// for a value.
+fn fixed(text: &str) -> String {
+    escaped(text).replace('{', "%7B").replace('}', "%7D")
+}
+
+/// The text of an address, such as `%2Fitems%2F{id}`. A constant counts by the
+/// text that it holds, and any other value by its name in braces. A choice has
+/// both sides in braces. `known` has the texts of the constants so far.
+fn address_text<'a>(
+    graph: &mut Graph<'a, '_>,
+    owner: &Owner,
+    file: &str,
+    expr: &'a Expression<'a>,
+    known: &mut Map<(String, SymbolId), String>,
+) -> Result<String> {
+    use Expression as E;
+    let expr = expr.get_inner_expression();
+    // The state is a parameter of the handler, so only its file has it.
+    let state = owner.state.filter(|_| file == owner.file);
+    let name = |graph: &Graph<'a, '_>| {
+        let name = last_name(graph, file, state, expr).unwrap_or_default();
+        format!("{{{}}}", coded(&name))
+    };
+    let mut choice = |graph: &mut Graph<'a, '_>, first, second| -> Result<String> {
+        let first = address_text(graph, owner, file, first, known)?;
+        let second = address_text(graph, owner, file, second, known)?;
+        Ok(format!("{{{first},{second}}}"))
+    };
+    let text = match expr {
+        E::StringLiteral(text) => fixed(&text.value),
+        E::NumericLiteral(number) => escaped(&number.value.to_string()),
+        E::BooleanLiteral(boolean) => boolean.value.to_string(),
+        E::ConditionalExpression(e) => choice(graph, &e.consequent, &e.alternate)?,
+        E::LogicalExpression(e) => choice(graph, &e.left, &e.right)?,
+        E::TemplateLiteral(template) => {
+            let mut text = String::new();
+            let mut values = template.expressions.iter();
+            for quasi in &template.quasis {
+                text += &fixed(&quasi.value.cooked.unwrap_or(quasi.value.raw));
+                if let Some(value) = values.next() {
+                    text += &address_text(graph, owner, file, value, known)?;
+                }
+            }
+            text
+        }
+        E::BinaryExpression(sum) if sum.operator.as_str() == "+" => {
+            let left = address_text(graph, owner, file, &sum.left, known)?;
+            left + &address_text(graph, owner, file, &sum.right, known)?
+        }
+        E::Identifier(id) => {
+            let key = graph.target(file, id);
+            if let Some(text) = key.as_ref().and_then(|key| known.get(key)) {
+                text.clone()
+            } else if let Some(key) = key
+                && let Some(
+                    value @ (E::StringLiteral(_)
+                    | E::NumericLiteral(_)
+                    | E::BooleanLiteral(_)
+                    | E::ConditionalExpression(_)
+                    | E::LogicalExpression(_)
+                    | E::TemplateLiteral(_)
+                    | E::BinaryExpression(_)
+                    | E::Identifier(_)),
+                ) = graph.initializer(&key)
+            {
+                known.insert(key.clone(), name(graph));
+                let text = address_text(graph, owner, &key.0, value, known)?;
+                known.insert(key, text.clone());
+                text
+            } else {
+                name(graph)
+            }
+        }
+        _ => name(graph),
+    };
+    graph.budget.charge(file, 1 + text.len())?;
+    Ok(if text.len() > LONG_TEXT {
+        format!("#{}", digest(&text))
+    } else {
+        text
+    })
+}
+
+/// The address that a `fetch` sends to, for its name in the lock. The part from
+/// the query on has only its digest, because it can hold a key that the lock
+/// must not repeat. A value before it can already have the `?`, so any character
+/// that separates the fields of a query begins that part.
+fn address<'a>(
+    graph: &mut Graph<'a, '_>,
+    owner: &Owner,
+    url: &'a Expression<'a>,
+) -> Result<String> {
+    let text = address_text(graph, owner, owner.file, url, &mut Map::new())?;
+    let shown = text
+        .char_indices()
+        .find(|&(at, c)| at >= SHOWN_ADDRESS || matches!(c, '?' | '&' | '=' | '#'));
+    Ok(match shown {
+        Some((at, _)) => format!("{}?{}", &text[..at], &digest(&text[at..])[..16]),
+        None => text,
+    })
+}
+
+/// The method and the address of a `fetch` in a handler, such as
+/// `fetch:POST:%2Fsave`. The operator binds a sink to such a call, so another
+/// address makes another call of it.
+pub(super) fn fetch_target<'a>(
+    graph: &mut Graph<'a, '_>,
+    owner: &Owner,
+    call: &'a CallExpression<'a>,
+) -> Result<String> {
+    let mut target = String::from("fetch");
+    let request = call.arguments.first().and_then(Argument::as_expression);
+    let Some(Expression::ObjectExpression(request)) = request.map(|e| e.get_inner_expression())
+    else {
+        return Ok(target);
+    };
+    let field = |name: &str| {
+        request.properties.iter().find_map(|property| {
+            let ObjectPropertyKind::ObjectProperty(p) = property else {
+                return None;
+            };
+            (p.key.static_name()? == name).then_some(&p.value)
+        })
+    };
+    if let Some(Expression::StringLiteral(method)) =
+        field("method").map(|e| e.get_inner_expression())
+    {
+        target += &format!(":{}", method.value);
+    }
+    if let Some(url) = field("url") {
+        target += &format!(":{}", address(graph, owner, url)?);
+    }
+    Ok(target)
+}
+
 /// The name of the reference that a call or an element applies. Reports an
 /// expression that names no single reference, such as a conditional.
 pub(super) fn reference_target(graph: &Graph, owner: &Owner, start: u32) -> Result<String> {
@@ -363,10 +526,15 @@ pub(super) fn paths(
                 .map_or(site.start, |(other, _)| other.start);
             let other = error(other, String::new());
             let (call, reference) = site.target.split_once(':').unwrap_or((&site.target, ""));
-            let (call, example) = if matches!(call, "call" | "slot") {
-                (reference, String::new())
-            } else {
-                (call, format!(", such as `const first = {call}(...)`"))
+            let (call, example) = match site.prefix {
+                CALL | SLOT | DYNAMIC => (reference, String::new()),
+                // The call has no result for a constant to hold.
+                FETCH => (
+                    call,
+                    ", such as `const first = () => { fetch(...); };`, and call it as `first()`"
+                        .into(),
+                ),
+                _ => (call, format!(", such as `const first = {call}(...)`")),
             };
             let hint = match site.prefix {
                 // Other JSX cannot show a constant that holds an element.
@@ -408,3 +576,4 @@ pub(super) const SEARCH: &str = "/searchText/";
 pub(super) const NEAREST: &str = "/nearest/";
 pub(super) const INTEGRITY: &str = "/integrity/";
 pub(super) const DYNAMIC: &str = "/dynamic:";
+pub(super) const FETCH: &str = "/fetch/";

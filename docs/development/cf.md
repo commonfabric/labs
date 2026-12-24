@@ -114,6 +114,14 @@ membership command cannot provision an outbox grant.
 }
 ```
 
+A binding holds for one plan, so a saved change needs a binding of its own.
+The exception is a replacement map, as `cf deprecate --replacement-map` signs
+it. The binding of the deprecated pattern then also holds for the paired
+request of the replacement and of its later releases. In a later release the
+publisher decides which request that is, and a pattern can compute an address
+while it runs. Treat such a binding as permission to send any request that the
+entry allows: to every path of its `url`, with its methods and its credential.
+
 `max_response_bytes` limits a response twice: the body as the destination
 sends it, and the bytes that are stored. For `http` and `post`, 28 bytes or
 more of these are the status and the kept headers, so the largest body is

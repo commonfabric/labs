@@ -186,9 +186,16 @@ with it.
   with the same name are refused, and a constant for each one gives them names.
   A slice of a list allocates nothing and has no entry.
 
-  The compiler still numbers the `fetch` calls of a handler by their order in
-  the handler. A call that is added, removed or moved can therefore give its
-  entry to another one.
+  A `fetch` in a handler is named by its place in the same way, and by its
+  method and its address. A sink is bound to such a call (FOLLOW-36), so a
+  constant in the address counts by the text that it holds, also in a template,
+  a sum or either side of a conditional: another text is another call. Any
+  other value, such as the result of a function, gives its name, as in
+  `/items/{id}`, and what it can hold changes no name. A query can hold a key
+  that the lock must not repeat, so from the first `?`, `&`, `=` or `#` on, the
+  name has only a digest of the address. The same holds for the end of a long
+  address. Such a call has no result for a constant to hold. Two calls with the
+  same name need a function each, declared in the handler.
 
   A lock can also number these sites by their order. Such a lock says
   which entry a site continues only together with the source that it was made

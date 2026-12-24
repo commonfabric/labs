@@ -1,6 +1,6 @@
-//! Checks that a request, a search, required integrity, and a child or an
-//! instance made through a reference keep their identifiers when other sites
-//! are added, removed or moved (PLAN-12).
+//! Checks that a request, a search, required integrity, a `fetch` in a handler,
+//! and a child or an instance made through a reference keep their identifiers
+//! when other sites are added, removed or moved (PLAN-12).
 #![cfg(not(target_arch = "wasm32"))]
 
 use commonfabric_core_compiler::*;
@@ -1096,4 +1096,210 @@ export default pattern((s: PatternState<{{title: string}}>) => ({{[UI]: <{child}
     assert!(!base.numbers_sites());
     let message = refused(compile("Tile", Some(&base), LockMode::Update), "PLAN-11");
     assert!(message.contains("cards.tsx#Card"), "{message}");
+}
+
+/// A pattern whose handler `save` has this body.
+fn saves(body: &str) -> String {
+    format!(
+        r#"import {{fetch, handler, pattern, UI, type Default, type PatternState}} from "@commonfabric/pattern-language";
+type State = {{hook: Default<string, "/hook">; item: Default<string, "">}};
+const ROOT = "/api";
+const SAVE = "/save";
+const save = handler<{{text: string}}, State>(({{text}}, s) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{save: save(s), [UI]: <p>{{s.item}}</p>}}));"#
+    )
+}
+
+/// A `fetch` that sends `text` to `url`.
+fn post(url: &str) -> String {
+    format!(r#"fetch({{method: "POST", url: {url}, body: text}});"#)
+}
+
+#[test]
+fn a_fetch_in_a_handler_has_its_method_and_its_address_as_name() {
+    for (body, name) in [
+        (post(r#""/save""#), "fetch:POST:%2Fsave"),
+        (post("SAVE"), "fetch:POST:%2Fsave"),
+        (
+            post("SAVE").replace("POST", "DELETE"),
+            "fetch:DELETE:%2Fsave",
+        ),
+        (
+            post("`${ROOT}/items/${s.item}?key=secret`"),
+            "fetch:POST:%2Fapi%2Fitems%2F{item}?c28002e9704924a2",
+        ),
+        (
+            post(r##""/items/" + text + "#secret""##),
+            "fetch:POST:%2Fitems%2F{text}?be657c0527e122bf",
+        ),
+        // The value can already have a query.
+        (
+            post(r#"s.item + "&key=secret""#),
+            "fetch:POST:{item}?29ea3d84f5ea85aa",
+        ),
+        (post(r#""/a=secret""#), "fetch:POST:%2Fa?3eb96dd24a0c5e4f"),
+        (post("s.hook"), "fetch:POST:{hook}"),
+        (post(r#""/{item}""#), "fetch:POST:%2F%7Bitem%7D"),
+        (
+            post(r#"text === "" ? "/blank?secret" : SAVE"#),
+            "fetch:POST:{%2Fblank?06faf59ffbc9cd81",
+        ),
+        (
+            post(r#""/api" + (text === "" ? "/blank" : SAVE)"#),
+            "fetch:POST:%2Fapi{%2Fblank,%2Fsave}",
+        ),
+        (post(r#"s.hook || SAVE"#), "fetch:POST:{{hook},%2Fsave}"),
+        (
+            format!("const version = 1; {}", post("`/v${version}`")),
+            "fetch:POST:%2Fv1",
+        ),
+        (
+            post(&format!("\"/{}\"", "a".repeat(200))),
+            "fetch:POST:%2Faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?e14eff3310babb7d",
+        ),
+        (
+            format!("const path = `${{SAVE}}/all`; {}", post("path")),
+            "fetch:POST:%2Fsave%2Fall",
+        ),
+        (
+            format!("const send = () => {{ {} }}; send();", post("SAVE")),
+            "const:send/fetch:POST:%2Fsave",
+        ),
+    ] {
+        let lock = first(&saves(&body)).updated_lock;
+        let site = format!("entry#save/{name}");
+        let found: Vec<_> = numbers(&lock, "fetch:").into_keys().collect();
+        let expected = [
+            format!("handler {site}/receive"),
+            format!("relation {site}"),
+            format!("site {site}"),
+        ];
+        assert_eq!(found, expected, "{body}");
+        assert!(!lock.to_json().unwrap().contains("secret"), "{body}");
+    }
+}
+
+#[test]
+fn a_fetch_keeps_its_numbers_when_another_one_is_added_or_moved() {
+    let [one, two] = ["SAVE", r#""/audit""#].map(post);
+    let base = first(&saves(&one)).updated_lock;
+    let both = update(&saves(&[&*two, &one].concat()), &base);
+    let kept = |lock: &PlanLock| numbers(lock, "/fetch:POST:%2Fsave");
+    assert_eq!(kept(&base).len(), 3);
+    assert_eq!(kept(&both), kept(&base));
+    let turned = saves(&[one, two.clone()].concat());
+    let turned = compiled(compile(&turned, Some(&both), LockMode::Check));
+    assert_eq!(turned.updated_lock, both);
+    // A call that goes leaves its numbers to no other.
+    let left = update(&saves(&two), &both);
+    assert!(kept(&left).is_empty());
+    assert_eq!(
+        numbers(&left, "/fetch:POST:%2Faudit"),
+        numbers(&both, "/fetch:POST:%2Faudit")
+    );
+}
+
+#[test]
+fn a_fetch_to_another_address_is_another_call() {
+    let source = saves(&post("SAVE"));
+    let base = first(&source).updated_lock;
+    let moved = source.replace(r#"SAVE = "/save""#, r#"SAVE = "/other""#);
+    let message = refused(compile(&moved, Some(&base), LockMode::Update), "PLAN-11");
+    assert!(message.contains("fetch:POST:%2Fsave"), "{message}");
+    let query = |text: &str| saves(&post(&format!("`/save?draft=${{text}}&{text}`")));
+    let queried = first(&query("a=1")).updated_lock;
+    assert!(!queried.to_json().unwrap().contains("a=1"));
+    for changed in ["a=2", "a=1&b=1"] {
+        let response = compile(&query(changed), Some(&queried), LockMode::Update);
+        refused(response, "PLAN-11");
+    }
+    // The same address in another form is the same call.
+    let same = saves(&post(r#"`/${"sa" + "ve"}`"#));
+    let same = compiled(compile(&same, Some(&base), LockMode::Check));
+    assert_eq!(same.updated_lock, base);
+}
+
+/// Each constant is twice as long as the one before it.
+#[test]
+fn a_long_address_has_a_short_name() {
+    let name = |text: &str| {
+        let doubled = |n: usize| format!("const a{} = a{n} + a{n}; ", n + 1);
+        let constants = (0..40).map(doubled).collect::<String>();
+        let body = format!("const a0 = \"{text}\"; {constants}{}", post("a40"));
+        let lock = first(&saves(&body)).updated_lock;
+        let sites = lock.derived_sites.active.into_keys();
+        let mut names = sites.filter(|site| site.contains("/fetch:"));
+        names.next().unwrap()
+    };
+    assert_eq!(name("/ab").len(), name("/cd").len());
+    assert!(name("/ab").len() < 200);
+    assert_ne!(name("/ab"), name("/cd"));
+}
+
+/// The numbers are the ones that earlier compilers gave these calls.
+#[test]
+fn a_stored_source_names_the_fetches_that_its_lock_numbers() {
+    let [one, two] = ["SAVE", r#""/audit""#].map(post);
+    let source = saves(&[one, two].concat());
+    let plan = first(&source);
+    let named = &plan.updated_lock;
+    let old = numbered(
+        named,
+        &[
+            ("/fetch:POST:%2Fsave", "/fetch/0"),
+            ("/fetch:POST:%2Faudit", "/fetch/1"),
+        ],
+    );
+    assert!(old.numbers_sites());
+    let stored = compiled(compile(&source, Some(&old), LockMode::Stored));
+    assert_eq!(stored.updated_lock, old);
+    assert_eq!(stored.plan_hash, plan.plan_hash);
+    let names = compiled(compile(&source, Some(&old), LockMode::NameSites)).updated_lock;
+    let mut taken = old.clone();
+    taken.take_site_names(&old, &names, &BTreeMap::new());
+    assert_eq!(&taken, named);
+}
+
+/// A stored pattern can send to one address in both branches of an `if`. It keeps
+/// running. Its author learns what to write with the next save.
+#[test]
+fn fetches_that_share_a_name_need_functions() {
+    let branches =
+        |one: &str, two: &str| saves(&format!("if (text === \"\") {{ {one} }}\nelse {{ {two} }}"));
+    let send = |name: &str| format!("const {name} = () => {{ {} }}; {name}();", post("SAVE"));
+    let functions = branches(&send("first"), &send("second"));
+    let named = &first(&functions).updated_lock;
+    let old = numbered(
+        named,
+        &[
+            ("/const:first/fetch:POST:%2Fsave", "/fetch/0"),
+            ("/const:second/fetch:POST:%2Fsave", "/fetch/1"),
+        ],
+    );
+    let source = branches(&post("SAVE"), &post(r#""/save""#));
+    let stored = compiled(compile(&source, Some(&old), LockMode::Stored));
+    assert_eq!(stored.updated_lock, old);
+    let names = compiled(compile(&source, Some(&old), LockMode::NameSites)).updated_lock;
+    let mut taken = old.clone();
+    taken.take_site_names(&old, &names, &BTreeMap::new());
+    assert_eq!(taken, old);
+
+    for lock in [None, Some(&taken)] {
+        let mode = lock.map_or(LockMode::Init, |_| LockMode::Update);
+        let message = refused(compile(&source, lock, mode), "PLAN-12");
+        assert!(
+            message.contains("`fetch` here from the one at line"),
+            "{message}"
+        );
+        assert!(
+            message.contains("`const first = () => { fetch(...); };`, and call it as `first()`"),
+            "{message}"
+        );
+    }
+    // The author then says which number each call has.
+    let message = refused(
+        compile(&functions, Some(&taken), LockMode::Update),
+        "PLAN-11",
+    );
+    assert!(message.contains("fetch/0"), "{message}");
 }
