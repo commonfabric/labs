@@ -31,8 +31,8 @@ export default pattern((s: PatternState<State>) => {
       <cf-message-input
         aria-label="Note"
         buttonText="Pin"
-        oncf-send={(e: { detail: { message: string } }) =>
-          send({ round: s.round, text: e.detail.message })}
+        oncf-send={(e: { message: string }) =>
+          send({ round: s.round, text: e.message })}
       />
     ),
   };

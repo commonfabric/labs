@@ -413,10 +413,14 @@ Assumptions could not send a typed text with a value of the row.
 <input onChange={(e) => rename({ row: row.id, name: e.value })} />
 ```
 
-- One parameter, whose type is what that element's event sends (`sent_data` in `types/jsx.rs`). Its fields can be used in the
-  arguments of the one call in the arrow, in the same expressions as other view values. Every event that sends data has this.
-- Use the shape that a bound handler receives today. The test patterns write both `e.files` and `e.detail.files`; `<cf-file>` is
-  declared as `{ files }`. State the final shape in the guide.
+- One parameter, whose type is what that element's event sends (`sent_data` in `types/jsx.rs`). The arrow passes a value
+  of the event on as it is, to any field of the argument of its one call. Other fields can use the view as before. A
+  computation with a value of the event is refused, and the error says to compute in the handler. Every event that sends data
+  has this.
+- The shape is the one in `sent_data`, so `e.message` and `e.files`, and `e.detail.from` for the selection of `cf-code-editor`.
+  The declared types say the same. State it in the guide.
+- This replaces `forwards_message` in `lower/view.rs`, which accepts only `(event) => send(event.detail)` on `cf-message-input`.
+  `patterns/apps/bookmarks` and `client/integration/review.rs` use that and change with it.
 - A value that the person entered keeps the integrity that a directly bound handler gets for it. A value from the view gets
   none from the gesture. This may be a question for CFC: classify it with `docs/development/cfc-spec-correspondence.md`.
 - An event that sends nothing gives the present error and names the events that do send data.
@@ -424,8 +428,8 @@ Assumptions could not send a typed text with a value of the row.
 **Confirm.**
 - [ ] `cases/6-event-arrow` compiles, runs in `cf test` and in Chrome.
 - [ ] Bar 42: a file added while bar 42 is open belongs to bar 42.
-- [ ] A handler that requires text typed by the person accepts `e.value` through an arrow, and refuses the same text when the
-  arrow takes it from the view.
+- [ ] `cases/6-event-arrow/typed-note.tsx`, with an arrow in place of the bound handler: the form's text is saved. With
+  `s.saved` in place of `e.message`, the pattern is refused, because the form does not disclose `s.saved`.
 
 ### 7. Where a press or a drop happened
 
