@@ -334,6 +334,8 @@ export class RowClientHost {
   #nextRequest = 0;
   #heldPlanHashes: readonly string[] = [];
   #dirty = false;
+  /** How many new baselines of a shown view the page has painted. */
+  #baselines = 0;
   #editorPaints = 0;
   #settlement?: PromiseWithResolvers<void>;
   #cancelSettlement?: () => void;
@@ -381,15 +383,15 @@ export class RowClientHost {
             if (result?.event) {
               id = result.event.clientEventId;
               this.#guestCalls.set(id, finish);
-            } else if (
-              !result || result.changes.some((c) => c.kind === "Refused")
-            ) {
-              finish({
-                kind: "refused",
-                class: "policy",
-                reason: "Guest call refused",
-              });
-            } else finish({ kind: "committed" });
+              return;
+            }
+            const refusal = result?.changes.find((c) => c.kind === "Refused");
+            if (result && !refusal) return finish({ kind: "committed" });
+            finish({
+              kind: "refused",
+              class: refusal?.reason.class ?? "policy",
+              reason: "Guest call refused",
+            });
           }, signal);
         }),
     });
@@ -574,11 +576,7 @@ export class RowClientHost {
     const sub = this.#subscriptions.values().next().value;
     // A component may submit directly without a pointer or Space press.
     if (direct && !this.#reviewReady(sub)) {
-      this.#options.renderer?.onRefused?.({
-        kind: "Refused",
-        event: undefined,
-        reason: changedReview,
-      });
+      this.#refuseChanged();
       return;
     }
     if (
@@ -629,6 +627,7 @@ export class RowClientHost {
     const epoch = this.#recoveryEpoch;
     return (event: RenderEvent) => {
       const mounted = activation(event);
+      const baselines = this.#baselines;
       // Native form submission can be requested by script. Only a
       // forwarded submitter activation can replace shell confirmation.
       const activate = direct && (mounted !== undefined ||
@@ -641,11 +640,16 @@ export class RowClientHost {
           !globalThis.navigator.userActivation.isActive
         )
       ) return;
+      // A person who left the view needs no message about its button.
+      const left = () =>
+        this.#closing || !this.#subscriptions.has(sub.view.subId);
       void reply.promise.then(async (challenge) => {
-        if (
-          !challenge || this.#closing || epoch !== this.#recoveryEpoch ||
-          this.#subscriptions.get(sub.view.subId) !== sub
-        ) return;
+        const replaced = () =>
+          epoch !== this.#recoveryEpoch ||
+          this.#subscriptions.get(sub.view.subId) !== sub;
+        if (left()) return;
+        if (replaced()) return this.#refuseChanged();
+        if (!challenge) return;
         const values = Object.fromEntries(
           Object.entries(event.payload ?? {}).map(([k, v]) => [k, String(v)]),
         );
@@ -680,7 +684,14 @@ export class RowClientHost {
             positions,
             gesturePayload(review, values, time),
           );
-          this.#submit(event, evidence);
+          this.#submit(
+            event,
+            evidence,
+            undefined,
+            undefined,
+            undefined,
+            baselines,
+          );
           return;
         }
         if (!confirm) return;
@@ -713,23 +724,37 @@ export class RowClientHost {
             this.#prepareWhenIdle = undefined;
           }
         }
-        if (
-          epoch === this.#recoveryEpoch &&
-          this.#subscriptions.get(sub.view.subId) === sub
-        ) {
-          const evidence = render
-            ? templateEvidence(render, sub.view, positions, proof.payload)
-            : encodeSignedGestureEvidence(proof);
-          this.#submit(event, evidence, undefined, undefined, prepared);
-        }
-      }).catch(() =>
+        if (left()) return;
+        if (replaced()) return this.#refuseChanged();
+        const evidence = render
+          ? templateEvidence(render, sub.view, positions, proof.payload)
+          : encodeSignedGestureEvidence(proof);
+        this.#submit(
+          event,
+          evidence,
+          undefined,
+          undefined,
+          prepared,
+          baselines,
+        );
+      }).catch(() => {
+        if (left()) return;
         this.#options.renderer?.onRefused?.({
           kind: "Refused",
           event: undefined,
           reason: { class: "evidence" },
-        })
-      );
+        });
+      });
     };
+  }
+
+  /** Tells the person that the page changed after they made a gesture. */
+  #refuseChanged(): void {
+    this.#options.renderer?.onRefused?.({
+      kind: "Refused",
+      event: undefined,
+      reason: changedReview,
+    });
   }
 
   /** Only start a preview when all earlier gestures and paints have settled. */
@@ -798,12 +823,14 @@ export class RowClientHost {
     this.#submit(event, evidence);
   }
 
+  /** `baselines` is the page's count when the person made the gesture. */
   #submit(
     event: RenderEvent,
     evidence?: Bytes,
     submitted?: (result?: ReturnType<HostCoreCodec["decodeSubmit"]>) => void,
     signal?: AbortSignal,
     prepared?: PreparedReview,
+    baselines = this.#baselines,
   ): void {
     if (this.#closing) return;
     const mounted = activation(event);
@@ -815,7 +842,7 @@ export class RowClientHost {
       if (this.#closing || signal?.aborted) return edits.finish(event);
       let bytes: Bytes;
       try {
-        bytes = codec.encodeGesture(event);
+        bytes = codec.encodeGesture(event, this.#baselines - baselines);
       } catch (error) {
         if (!(error instanceof RangeError)) throw error;
         submitted?.();
@@ -2353,6 +2380,7 @@ export class RowClientHost {
       );
     }
     for (const change of batch.changes) {
+      if (change.kind === "Baseline") this.#baselines++;
       if (change.kind === "Refused" && typeof change.event === "string") {
         this.#cancel(change.event);
       }

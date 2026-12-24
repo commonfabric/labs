@@ -773,6 +773,64 @@ async fn a_button_saves_the_optional_draft_that_a_person_typed() {
     app.shutdown().await;
 }
 
+/// The fixture of an optional draft, for a field of one tab or of one person.
+/// `save` stores the draft.
+fn optional_draft(scope: &str, save: &str) -> CompiledPlan {
+    let source = include_str!("../../../shell/test/optional-draft.fixture.tsx")
+        .replace("type PerSession,", &format!("principalOf, type {scope},"))
+        .replace("PerSession<", &format!("{scope}<"))
+        .replace("((_, s) =>", "((_, s, { issuer }) =>")
+        .replace(r#"s.saved = s.draft ?? "No draft";"#, save);
+    assert!(source.contains(save) && source.contains(&format!("{scope}<")));
+    compile(&source)
+}
+
+/// The server reads the draft of a tab from the event, and that of a person from
+/// its own store.
+#[tokio::test]
+async fn a_condition_reads_a_present_or_absent_draft() {
+    for scope in ["PerSession", "PerUser"] {
+        for save in [
+            r#"s.saved = s.draft !== undefined ? s.draft : "No draft";"#,
+            r#"if (s.draft === undefined) s.saved = "No draft"; else s.saved = s.draft;"#,
+            r#"s.saved = s.draft !== undefined && s.draft !== "" ? s.draft : "No draft";"#,
+        ] {
+            let mut app = Harness::install(optional_draft(scope, save), &[1, 2]).await;
+            app.fire(0, edit("Milk")).await;
+            for stored in ["Milk", "No draft"] {
+                let saved = app.fire(0, click("Save draft")).await;
+                assert!(
+                    matches!(saved.outcome, Some(Outcome::Committed { .. })),
+                    "{scope} {save} {stored}: {:?}",
+                    saved.outcome
+                );
+                assert_eq!(app.view(1).one("p").text, stored, "{scope} {save}");
+            }
+            app.shutdown().await;
+        }
+    }
+}
+
+/// The event states no author for the draft. The server takes the person whose
+/// session sent it (CLIENT-53).
+#[tokio::test]
+async fn a_draft_has_the_author_of_the_session_that_sends_it() {
+    let save = r#"s.saved = s.draft === undefined ? "No draft"
+      : principalOf(s.draft, "authored-by") === issuer ? s.draft : "Another author";"#;
+    let mut app = Harness::install(optional_draft("PerSession", save), &[1, 2]).await;
+    for (page, text) in ["Milk", "Rye"].into_iter().enumerate() {
+        app.fire(page, edit(text)).await;
+        let saved = app.fire(page, click("Save draft")).await;
+        assert!(
+            matches!(saved.outcome, Some(Outcome::Committed { .. })),
+            "{:?}",
+            saved.outcome
+        );
+        assert_eq!(app.view(page).one("p").text, text);
+    }
+    app.shutdown().await;
+}
+
 fn publish(text: &str) -> Gesture<'_> {
     on("cf-input", "cf-submit", json!({"value":text}))
 }
@@ -4463,5 +4521,104 @@ async fn a_handler_can_choose_a_row_that_the_page_does_not_show() {
     let written = app.fire(0, click("Write")).await;
     assert!(matches!(written.outcome, Some(Outcome::Committed { .. })));
     assert_eq!(app.view(0).one("p").text, "spring: written*");
+    app.shutdown().await;
+}
+
+const COPIED_DRAFT: &str = r#"
+import { handler, pattern, UI, type Default, type PatternState, type PerSession } from "@commonfabric/pattern-language";
+interface State {
+  saved: Default<string, "">;
+  draft: PerSession<Default<string, "">>;
+  open: PerSession<Default<boolean, false>>;
+}
+const start = handler<void, State>((_, s) => {
+  s.open = true;
+  s.draft = s.saved;
+});
+const edit = handler<{ detail: { value: string } }, Pick<State, "draft" | "open">>(({ detail }, s) => {
+  if (!s.open) throw new Error("Start first.");
+  s.draft = detail.value;
+});
+const save = handler<void, State>((_, s) => {
+  s.saved = s.draft;
+  if (s.open) {
+    s.open = false;
+    s.draft = "";
+  }
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    <button onClick={start(s)}>Start</button>
+    <cf-input value={s.draft} oncf-input={edit(s)} />
+    <button onClick={save(s)}>Save</button>
+  </div>,
+}));
+"#;
+
+/// CLIENT-54: a browser that held the saved text could predict these handlers.
+/// The page does not show it, so the values of the tab come from the server.
+#[tokio::test]
+async fn a_tab_value_that_the_browser_failed_to_predict_reaches_the_next_handler() {
+    // The engine delivers the first page. The directory delivers the second,
+    // which can show an answer.
+    let answers = COPIED_DRAFT
+        .replace("import { handler,", "import { generateText, handler,")
+        .replace(
+            "  </div>",
+            r#"    <b>{generateText({ prompt: "" }).result ?? "idle"}</b>
+  </div>"#,
+        );
+    assert_ne!(answers, COPIED_DRAFT);
+    // The third page lists two instances, and one of them is the draft.
+    let (_, draft) = COPIED_DRAFT.split_once("interface State").unwrap();
+    let (state, view) = draft.split_once("export default pattern(").unwrap();
+    let view = view.replacen("({", "({ title: \"Note\", toggle: save(s),", 1);
+    let (before, rest) = MEMBERS.split_once("export const Note").unwrap();
+    let (_, after) = rest.split_once("export const Poll").unwrap();
+    let before = before.replace("type PerUser,", "type PerUser, type PerSession,");
+    let listed = format!(
+        "{before}interface State{state}export const Note = pattern({view}export const Poll{after}"
+    );
+    let apps = [
+        Harness::install(compile(COPIED_DRAFT), &[1]).await,
+        Harness::install(compile(&answers), &[1]).await,
+        Harness::members(compile(&listed), &[1, 2], None).await,
+    ];
+    for mut app in apps {
+        let mut saved = "";
+        for text in ["Bread", "Rolls"] {
+            let started = app.fire(0, click("Start")).await;
+            assert!(matches!(started.outcome, Some(Outcome::Committed { .. })));
+            assert_eq!(app.view(0).one("cf-input").value, saved);
+            app.fire(0, edit(text)).await;
+            assert!(!app.view(0).refused, "{text}");
+            let stored = app.fire(0, click("Save")).await;
+            assert!(matches!(stored.outcome, Some(Outcome::Committed { .. })));
+            assert_eq!(app.view(0).one("cf-input").value, "", "{text}");
+            saved = text;
+        }
+        app.fire(0, click("Start")).await;
+        assert_eq!(app.view(0).one("cf-input").value, saved);
+        app.shutdown().await;
+    }
+}
+
+/// CLIENT-54: an answer to an earlier event does not replace what the person
+/// typed while it was on its way.
+#[tokio::test]
+async fn a_returned_tab_value_preserves_newer_typing() {
+    let source = COPIED_DRAFT.replace("if (!s.open) throw new Error(\"Start first.\");", "");
+    assert_ne!(source, COPIED_DRAFT);
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    app.fire(0, edit("Bread")).await;
+    app.fire(0, click("Save")).await;
+    let start = app.submit(0, click("Start"));
+    app.fire(0, edit("Rolls")).await;
+    let started = app.settle(start).await;
+    assert!(matches!(started.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("cf-input").value, "Rolls");
+    app.fire(0, click("Save")).await;
+    app.fire(0, click("Start")).await;
+    assert_eq!(app.view(0).one("cf-input").value, "Rolls");
     app.shutdown().await;
 }
