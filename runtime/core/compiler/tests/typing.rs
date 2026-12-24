@@ -867,11 +867,12 @@ fn a_loop_uses_the_declared_type_of_what_it_changes() {
             "for (const t of list) { if ((last?.length ?? 0) > 1) out += t; last = t; }",
             None,
         ),
-        // The loop changes nothing, so the comparison has one result.
+        // The loop changes nothing, so each comparison has one result. Only
+        // the test for absence is accepted then.
         (
             constant,
             "for (const t of list) { out += use(x) + (x === undefined ? 'a' : t); }",
-            Some("invalid operands for ==="),
+            None,
         ),
         (
             "let mode: 'first' | 'rest' = 'first';",

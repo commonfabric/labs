@@ -18,8 +18,8 @@ use harness_fabric::{Delegated, Settings};
 use harness_loop::{Canceled, Clock};
 use harness_records::{
     Digest, EventBody, IdempotencyKey, Label, NoticeBody, ProfileChoice, ProfileName, PromptPart,
-    PromptRole, ProtocolError, ProviderSource, RunOutcome, RunStatus, SessionId, SessionOpenParams,
-    SessionStatus, Timestamp, TurnStartParams,
+    PromptRole, ProtocolError, ProviderSource, RESULT_SCHEMA_HEADING, ResultSchema, RunOutcome,
+    RunStatus, SessionId, SessionOpenParams, SessionStatus, Timestamp, TurnStartParams,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -94,7 +94,7 @@ struct Task {
     parts: Vec<(String, Label)>,
     tools: Vec<String>,
     profile: String,
-    schema: serde_json::Value,
+    schema: ResultSchema,
     ceiling: Option<Label>,
     inputs: serde_json::Value,
 }
@@ -499,16 +499,22 @@ impl Worker {
     fn parts(&self, row: &Request) -> Vec<PromptPart> {
         let subject = self.engine.issuer.to_string();
         let mut parts = vec![];
-        if row.claims > 1 {
-            let mut context = row.response.clone();
-            context.0.integrity.clear();
+        let mut context = |content: String| {
+            let mut label = row.response.clone();
+            label.0.integrity.clear();
             parts.push(PromptPart {
                 role: PromptRole::Context,
-                content: "An earlier run may have acted on this request.".into(),
-                label: (!context.is_public()).then_some(context),
+                content: content.into(),
+                label: (!label.is_public()).then_some(label),
                 evidence: None,
                 data: None,
             });
+        };
+        if row.claims > 1 {
+            context("An earlier run may have acted on this request.".into());
+        }
+        if let Some(task) = &row.task {
+            context(format!("{RESULT_SCHEMA_HEADING}\n{}", task.schema.text()));
         }
         let direct = [(row.prompt.clone(), row.label.clone())];
         for (prompt, label) in row
@@ -811,7 +817,7 @@ impl Worker {
     }
 
     fn choice(&self, row: &Request) -> Result<ProfileChoice> {
-        use harness_records::{LoopTool, ProfileOwed};
+        use harness_records::{LoopTool, ProfileOwed, SchemaPlace};
         let Some(task) = &row.task else {
             return Ok(ProfileChoice::Name(self.queue.profile.clone()));
         };
@@ -868,8 +874,11 @@ impl Worker {
         profile
             .owes
             .retain(|o| !matches!(o, ProfileOwed::Result { .. }));
+        // The pattern wrote the words of the schema, so they reach the model
+        // in a part of the prompt and not with the profile's instructions.
         profile.owes.push(ProfileOwed::Result {
             schema: task.schema.clone(),
+            shown: Some(SchemaPlace::Prompt),
         });
         if !task.inputs.is_object() {
             return Err("Invalid request inputs".into());
