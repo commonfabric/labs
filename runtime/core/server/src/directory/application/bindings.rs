@@ -1120,7 +1120,9 @@ fn released_value(value: &Value, shown: Option<&Value>, link: Option<&[u8; 32]>)
 pub(super) struct Browser {
     pub(super) unchanged: bool,
     policy: Option<BrowserPolicy>,
-    session_inputs: BTreeSet<[u8; 32]>,
+    /// The session rows that the tab may name, until the frame that brings
+    /// their policy is sent.
+    session_inputs: Option<BTreeSet<[u8; 32]>>,
     pub(super) paint: Option<Vec<u8>>,
     include_changes: bool,
     held: Vec<[u8; 32]>,
@@ -1152,7 +1154,7 @@ impl Subscription {
     }
 
     pub(in crate::directory) fn take_session_inputs(&mut self) -> Option<BTreeSet<[u8; 32]>> {
-        Some(std::mem::take(&mut self.browser.as_mut()?.session_inputs))
+        self.browser.as_mut()?.session_inputs.take()
     }
 }
 
@@ -1162,7 +1164,7 @@ impl Browser {
             unchanged: false,
             policy: None,
             paint: None,
-            session_inputs: Default::default(),
+            session_inputs: None,
             providers: Default::default(),
             include_changes: request.include_changes,
             held: request.held_plan_hashes.clone(),
@@ -1375,8 +1377,6 @@ impl Subscription {
                     &display,
                     &image,
                     labels,
-                    0,
-                    0,
                     views::LinkAudience::new(live.core.store().members()),
                     &with_members,
                 );
@@ -1463,7 +1463,7 @@ impl Subscription {
                 .values()
                 .any(|t| !client::projected::sites(&t.root).is_empty())
         {
-            policy.mounts = Some(windows.mounts);
+            crate::exec_core::mounts::Places::deliver(Some(windows.places), &mut policy);
         }
         let rows = if !browser {
             // A row export checks direct editor copies against session
@@ -1543,6 +1543,73 @@ impl Subscription {
     }
 }
 impl Browser {
+    fn mounts(&self) -> impl Iterator<Item = &State> {
+        std::iter::once(&self.controls).chain(self.providers.values())
+    }
+
+    /// Whether an event left values that no frame has brought to the tab.
+    pub(super) fn has_results(&self) -> bool {
+        self.mounts()
+            .any(|mount| mount.lock().is_ok_and(|mount| !mount.returned.is_empty()))
+    }
+
+    /// Takes the results that the session may hold. Each settles one event of
+    /// this connection. A browser without a result replays the handler.
+    fn take_results(&self, release: &Release<'_>) -> Option<Vec<client::SessionResult>> {
+        let mut results = vec![];
+        for mount in self.mounts() {
+            results.append(&mut mount.lock().ok()?.returned);
+        }
+        results.retain(|result| matches!(release.may_hold(result), Ok(true)));
+        Some(results)
+    }
+
+    /// Releases the results alone, for a page whose rows wait for another
+    /// space. A browser uses a result only in the frame that settles its event.
+    /// It keeps the rows, the policy and the positions of its last delivery.
+    pub(super) fn release_results(
+        &self,
+        sub: u32,
+        peer: &Peer,
+        tables: &mut Dictionaries,
+        recipient: &mut Recipient,
+        release: Release<'_>,
+        positions: crate::protocol::Positions,
+    ) -> Option<Vec<u8>> {
+        let policy = self.policy.as_ref()?;
+        let mut session = self.take_results(&release)?;
+        // The browser checks them by the policy that it has.
+        let release = Release { policy, ..release };
+        session.retain(|result| matches!(release.may_hold(result), Ok(true)));
+        if session.is_empty() {
+            return None;
+        }
+        let frame = client::Frame {
+            sequence: 1,
+            plans: vec![],
+            settlements: vec![],
+            deltas: vec![client::ConfirmedDelta {
+                session,
+                subscription: sub,
+                request_id: None,
+                window: None,
+                policy: None,
+                space_position: positions.space,
+                user_position: positions.user,
+                edits: vec![],
+            }],
+        };
+        encode_delta(
+            &frame,
+            &[],
+            peer,
+            tables,
+            recipient,
+            (sub, release),
+            Default::default(),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn release(
         &mut self,
@@ -1597,13 +1664,7 @@ impl Browser {
                 }
             }
             let changed = self.window.as_ref() != Some(&window);
-            // Each result settles one event of this connection. A browser
-            // without a result replays the handler.
-            let mut session = vec![];
-            for mount in std::iter::once(&self.controls).chain(self.providers.values()) {
-                session.append(&mut mount.lock().ok()?.returned);
-            }
-            session.retain(|result| matches!(release.may_hold(result), Ok(true)));
+            let session = self.take_results(&release)?;
             let frame = client::Frame {
                 sequence: 1,
                 plans: extra,
@@ -1629,26 +1690,15 @@ impl Browser {
                     old.time = policy.time;
                     old == policy
                 });
-            let checked = CheckedFrame::check_views(
+            encode_delta(
                 &frame,
                 classes,
+                peer,
+                tables,
                 recipient,
-                &[(sub, release)].into(),
+                (sub, release),
                 [(sub, changes)].into(),
-            )
-            .ok()?;
-            let ServerMessage::Frame(mut frame) = ServerMessage::decode(
-                &commonfabric_core_abi::encode_frame_for(&checked, &|label| {
-                    peer.verified.redact(label.clone())
-                })?,
-            )
-            .ok()?
-            else {
-                return None;
-            };
-            *tables = frame.dictionaries;
-            *recipient = checked.into_recipient();
-            frame.deltas.pop()?.delta
+            )?
         } else {
             let mut plans = vec![];
             let mut seen = BTreeSet::new();
@@ -1725,7 +1775,7 @@ impl Browser {
         };
         // Session rows are derived locally from the released binding table.
         // The socket must recognize their keys when the browser echoes a draft.
-        self.session_inputs = policy
+        let session_inputs = policy
             .inputs
             .values()
             .filter(|field| plan.relations[&field.relation].scope == Scope::PerSession)
@@ -1735,6 +1785,7 @@ impl Browser {
                     .as_bytes()
             })
             .collect();
+        self.session_inputs = Some(session_inputs);
         self.policy = Some(policy.clone());
         self.held.extend(delivered);
         self.providers
@@ -1754,6 +1805,30 @@ impl Browser {
         self.window = Some(window);
         Some(bytes)
     }
+}
+
+/// Checks and encodes the one delta of `frame`, and records what the recipient
+/// then holds.
+fn encode_delta(
+    frame: &client::Frame,
+    classes: &[(u32, Label)],
+    peer: &Peer,
+    tables: &mut Dictionaries,
+    recipient: &mut Recipient,
+    (sub, release): (u32, Release<'_>),
+    changes: views::Frames,
+) -> Option<Vec<u8>> {
+    let releases = [(sub, release)].into();
+    let checked = CheckedFrame::check_views(frame, classes, recipient, &releases, changes).ok()?;
+    let bytes = commonfabric_core_abi::encode_frame_for(&checked, &|label| {
+        peer.verified.redact(label.clone())
+    })?;
+    let ServerMessage::Frame(mut frame) = ServerMessage::decode(&bytes).ok()? else {
+        return None;
+    };
+    *tables = frame.dictionaries;
+    *recipient = checked.into_recipient();
+    Some(frame.deltas.pop()?.delta)
 }
 
 impl MountedSearch {
@@ -1812,6 +1887,10 @@ pub(in crate::directory) fn append_delta(
         *tables = next;
         return Some(());
     }
+    // A delta without rows leaves the policy of its subscription as it is.
+    if next.identifiers.is_empty() {
+        return merge_classes(tables, &next);
+    }
     let policies = count(&tables.identifiers)?.checked_add(count(&next.identifiers)?)?;
     merge_classes(tables, &next)?;
     tables.identifiers[..4].copy_from_slice(&policies.to_le_bytes());
@@ -1842,14 +1921,19 @@ pub(in crate::directory) fn combine_deliveries(
         batch.dictionaries.identifiers = bindings;
     } else if engine_policies.is_some() || !bindings.is_empty() {
         let directory = batch.dictionaries.identifiers.as_slice();
-        let tables = match engine_policies.as_deref() {
-            Some(engine) => &[directory, engine][..],
-            None => &[directory][..],
-        };
+        let tables = [Some(directory), engine_policies.as_deref()];
+        let tables = tables.into_iter().flatten().filter(|t| !t.is_empty());
         let (identifiers, ranges) =
-            commonfabric_core_abi::join_frame_identifiers(tables, &bindings)?;
+            commonfabric_core_abi::join_frame_identifiers(&tables.collect::<Vec<_>>(), &bindings)?;
         batch.dictionaries.identifiers = identifiers;
-        *policies = ranges;
+        let table = &batch.dictionaries.identifiers;
+        let range = |delta: &crate::protocol::SubscriptionDelta| {
+            let id = delta.sub_id.to_le_bytes();
+            let mut ranges = ranges.iter().cloned();
+            let range = ranges.find(|range| table[range.clone()].starts_with(&id));
+            range.unwrap_or_default()
+        };
+        *policies = batch.deltas.iter().map(range).collect();
     }
     if !rows.deltas.is_empty() {
         batch.deltas.append(&mut rows.deltas);
@@ -3488,5 +3572,69 @@ export const Links=pattern((s:PatternState<State>)=>({
                 .flat_map(u32::to_le_bytes)
                 .collect::<Vec<_>>()
         );
+        // A delta that brings only values of the session has no policy.
+        let none = Dictionaries {
+            identifiers: vec![],
+            ..tables(9, &[])
+        };
+        let both = frame.clone();
+        append_delta(&mut frame, none.clone()).unwrap();
+        assert_eq!(frame, both);
+        let mut frame = none;
+        append_delta(&mut frame, tables(8, &[1, 2])).unwrap();
+        assert_eq!(frame, tables(8, &[1, 2]));
+    }
+
+    #[test]
+    fn a_delta_without_a_policy_leaves_the_others_their_own() {
+        use crate::{
+            protocol::{FrameMessage, SubscriptionDelta},
+            queue::FrameDelivery,
+        };
+        let delta = |sub_id| SubscriptionDelta {
+            sub_id,
+            request_id: None,
+            positions: Default::default(),
+            delta: vec![],
+        };
+        let empty = || Dictionaries {
+            plans: vec![0; 4],
+            identifiers: vec![],
+            labels: vec![0; 4],
+        };
+        // One policy with empty access, bindings, floors and inputs.
+        let mut policy: Vec<_> = [1u32, 5].into_iter().flat_map(u32::to_le_bytes).collect();
+        policy.extend([0; 28]);
+        policy.extend(12u32.to_le_bytes());
+        policy.extend([0; 24]);
+        let row = FrameDelivery {
+            dictionaries: Dictionaries {
+                identifiers: vec![0; 73],
+                ..empty()
+            },
+            deltas: vec![delta(0)],
+        };
+        let engine = FrameDelivery {
+            dictionaries: Dictionaries {
+                identifiers: policy,
+                ..empty()
+            },
+            deltas: vec![delta(5)],
+        };
+        let mut batch = FrameMessage {
+            seq: 1,
+            dictionaries: empty(),
+            deltas: vec![delta(7)],
+            outcomes: vec![],
+            replies: vec![],
+        };
+        let mut policies = Vec::from_iter([Default::default()]);
+        combine_deliveries(&mut batch, Some(engine), row, &mut policies).unwrap();
+        let [none, own, rows] = &policies[..] else {
+            panic!("{policies:?}")
+        };
+        assert!(none.is_empty() && rows.is_empty());
+        let table = &batch.dictionaries.identifiers;
+        assert!(table[own.clone()].starts_with(&5u32.to_le_bytes()));
     }
 }

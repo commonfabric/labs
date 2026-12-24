@@ -1963,7 +1963,7 @@ impl BrowserBindings {
         for row in &mut rows {
             demand.mask_editor(plan, &policy.inputs, row);
         }
-        policy.mounts = mounts;
+        mounts::Places::deliver(mounts, &mut policy);
         self.bind_slots(&mut policy, &demand, &applied, &rows)?;
         let support = demand.support(
             image.sequenced(),
@@ -2333,7 +2333,7 @@ impl BrowserBindings {
                         }
                         result => result?,
                     };
-                    policy.mounts = mounts;
+                    mounts::Places::deliver(mounts, &mut policy);
                     let previous = demand.applied.values().copied().collect::<BTreeSet<_>>();
                     new_children.extend(
                         applied
@@ -2399,10 +2399,9 @@ impl BrowserBindings {
                     self.bind_slots(&mut policy, demand, &demand.applied, &[])?;
                 }
                 let policy_changed = role_changed
-                    || peer
-                        .recipient
-                        .policy(sub)
-                        .is_none_or(|prior| prior.mounts != policy.mounts)
+                    || peer.recipient.policy(sub).is_none_or(|prior| {
+                        prior.mounts != policy.mounts || prior.undrawn != policy.undrawn
+                    })
                     || peer.recipient.policy_position(sub) != Some(policy.position);
                 presence_dirty |= policy_changed;
                 let settling_projection = demand.projected_only

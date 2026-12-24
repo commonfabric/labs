@@ -791,3 +791,35 @@ fn a_wrapper_does_not_pass_on_a_method_that_takes_an_instance() {
     assert!(mounts(false));
     assert!(!mounts(true));
 }
+
+/// A reader can keep the evidence for a whole value only where it gets the
+/// provider's value itself.
+#[test]
+fn a_translation_tells_a_copy_from_a_value_with_selected_fields() {
+    let copy = || Box::new(Translation::Copy);
+    let record = || Box::new(Translation::Record(vec![]));
+    let union = |second: Box<Translation>| {
+        Translation::Union(PlanTable::from([(0, *copy()), (1, *second)]))
+    };
+    for (translation, direct, selects_fields) in [
+        (Translation::Copy, true, false),
+        (*record(), false, true),
+        (Translation::Array(copy()), true, false),
+        (Translation::Array(record()), false, true),
+        (Translation::Map(copy()), false, false),
+        (Translation::Map(record()), false, true),
+        (Translation::Optional(copy()), false, false),
+        (Translation::Optional(record()), false, true),
+        (Translation::OptionalColumn(copy()), false, false),
+        (Translation::OptionalColumn(record()), false, true),
+        (union(copy()), true, false),
+        (union(record()), false, true),
+    ] {
+        assert_eq!(translation.direct(), direct, "{translation:?}");
+        assert_eq!(
+            translation.selects_fields(),
+            selects_fields,
+            "{translation:?}"
+        );
+    }
+}
