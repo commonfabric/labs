@@ -326,6 +326,56 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     await press.expect({});
   },
 
+  async "two fast presses that both mean the same"(press, page) {
+    await press.apply([
+      ...insert(list, 2, "a"),
+      setHole(2, 0, "👍"),
+      setHole(2, 1, "3"),
+    ]);
+    await press.wait(SETTLED);
+    const row = "section > button:nth-of-type(3)";
+    for (
+      const act of [
+        () => press.click(row),
+        () => page.locator(row).press("Enter"),
+      ]
+    ) {
+      await act();
+      await press.apply([setHole(2, 1, "4")]);
+      await press.wait(200);
+      await act();
+      await press.expect({ pressed: ["a 👍", "a 👍"] });
+      await press.wait(SETTLED);
+    }
+  },
+
+  async "a button that the first of two presses brings up"(press, page) {
+    await press.apply([
+      ...insert(list, 2, "next"),
+      setHole(2, 0, "Next"),
+      setHole(2, 1, ""),
+    ]);
+    await press.wait(SETTLED);
+    const row = "section > button:nth-of-type(3)";
+    await press.click(row);
+    await press.expect({ pressed: ["next Next"] });
+    await press.apply([
+      { kind: "ListRemove", list, key: "next" },
+      ...insert(list, 3, "share"),
+      setHole(3, 0, "Share"),
+      setHole(3, 1, ""),
+    ]);
+    await press.wait(200);
+    await press.click(row);
+    await press.expect({});
+    await press.wait(200);
+    await page.locator(row).press("Enter");
+    await press.expect({});
+    await press.wait(SETTLED);
+    await page.locator(row).press("Enter");
+    await press.expect({ pressed: ["share Share"] });
+  },
+
   async "text that the person typed just now"(press, page) {
     await page.locator("main").evaluate((main) =>
       main.append(document.createElement("input"))
@@ -348,6 +398,7 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     });
     await page.locator(share).press("Enter");
     await press.expect(changed);
+    await press.wait(SETTLED);
     await page.locator("section").evaluate((section) => {
       const ended = new Promise((resolve) =>
         section.addEventListener("transitionend", resolve, { once: true })

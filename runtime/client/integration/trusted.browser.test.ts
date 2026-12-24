@@ -16,11 +16,13 @@ import {
 import { fromFileUrl, join } from "@std/path";
 import { buildFixture } from "../scripts/native-fixture.ts";
 import {
+  advanceable,
   browserWasm,
   chrome,
   root,
   run,
   serve,
+  settle,
   unitOnly,
   withServer,
 } from "./browser.ts";
@@ -63,21 +65,6 @@ async function open(
   expect(requests).toEqual(
     wasm ? ["/", "/review.js", "/guest.wasm"] : ["/", "/review.js"],
   );
-}
-
-/** Lets a test advance the timer of a page, and not its date. */
-function advanceable() {
-  const now = performance.now.bind(performance);
-  let ahead = 0;
-  performance.now = () => now() + ahead;
-  addEventListener("advance", () => ahead += 500);
-}
-
-/** Makes what the page shows old enough for a press to count. */
-function settle(page: Page) {
-  return page.evaluate(() => {
-    dispatchEvent(new Event("advance"));
-  });
 }
 
 describe("shell boundaries", { ignore: unitOnly }, () => {
