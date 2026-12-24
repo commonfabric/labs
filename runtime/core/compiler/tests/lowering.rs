@@ -4056,7 +4056,7 @@ fn row_parameters(rows: &str) -> Option<usize> {
 import {{pattern,UI,type PatternState}} from "@commonfabric/pattern-language";
 interface Item {{ n:number }}
 interface Input {{ xs:Item[]; words:string[] }}
-function count(items:readonly Item[]):number {{let n=0;for(const item of items)if(item.n>0)n+=1;return n;}}
+function count(items:readonly Item[],n:number):number {{let c=0;for(const item of items)if(item.n>n)c+=1;return c;}}
 export const App=pattern((s:PatternState<Input>)=>({{[UI]:<ul>{{{rows}}}</ul>}}));"#
     )));
     let nodes = plan.queries.values().flat_map(|query| &query.nodes);
@@ -4121,7 +4121,7 @@ fn rows_repeat_their_work_if_no_record_can_hold_it() {
         let lists = numbered(count, "", |k| {
             format!("const l{k}=s.xs.filter(y=>y.n>{k});")
         });
-        let cells = numbered(count, "", |k| format!("<i>{{count(l{k})+x.n}}</i>"));
+        let cells = numbered(count, "", |k| format!("<i>{{count(l{k},x.n)}}</i>"));
         let rows = format!("s.xs.map(x=>{{{lists} return <li>{cells}</li>;}})");
         assert_eq!(row_parameters(&rows), parameters, "{count}");
     }
