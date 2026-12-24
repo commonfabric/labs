@@ -588,10 +588,11 @@ run's inputs and of nothing else.
   own limit on how deep its records and arrays nest. A value past the
   nesting limit refuses the run with the bound `value-depth`
   ([CALL-29](20-invocation-and-outcomes.md#what-an-outcome-holds)).
-- **CORE-73.** A run has a call depth limit. Calls use a stack the
-  interpreter allocates, so a function's recursion cannot exhaust the
-  thread's stack. A call past the limit refuses the run with the bound
-  `call-depth` (CALL-29).
+- **CORE-73.** A run has a call depth limit. A nested call uses the stack of
+  the thread that evaluates it, and the limit bounds how much. A server gives
+  each such thread the same stack
+  ([The process](11-server-host.md#the-process)). A call past the limit
+  refuses the run with the bound `call-depth` (CALL-29).
 - **CORE-74.** The limits are constants of the execution profile. They are
   set so that a run at the fuel limit takes at most a stated time on the
   reference hardware and at most the memory limit. A test runs adversarial

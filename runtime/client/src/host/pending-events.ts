@@ -11,6 +11,19 @@ import {
   type SettledState,
 } from "../protocol/mod.ts";
 
+/**
+ * Events a session sends ahead of the server. The server holds 32 unread
+ * messages for a session and ends the session at the next one, so half of them
+ * stay free for other requests.
+ */
+export const EVENT_WINDOW = 16;
+
+/**
+ * The larger window of a tab that closes. It leaves two places free, and one
+ * more for each view, which then gives up its subscription.
+ */
+const LAST_WINDOW = 30;
+
 /** A miss proves non-execution only inside the retained, continuous history. */
 export function uncertainMiss(
   created: bigint,
@@ -92,6 +105,19 @@ interface Transmission {
 /** Tracks unacknowledged events and their transmission state for one session. */
 export class PendingEvents {
   readonly #events = new Map<string, Pending>();
+
+  /**
+   * Events that the server may not have read, one entry for each send, oldest
+   * first. The server reads a session's messages in order, so a reply to one
+   * shows that it has read all before it, and a slow space cannot keep the
+   * window full. The transport holds a space's events back while it looks up
+   * the space's key, and only a reply from the space shows that this is over.
+   * Until then, `ordered` is false and other spaces' replies do not count.
+   */
+  #unread: { id: string; space: string; ordered: boolean }[] = [];
+
+  /** Spaces that have replied to an event on this connection. */
+  readonly #answered = new Set<string>();
   #replaying = false;
 
   /** Whether an invocation still needs a terminal reply, including retries. */
@@ -125,6 +151,7 @@ export class PendingEvents {
       if (this.#events.has(id)) throw new TypeError("Duplicate stored event");
       this.#events.set(id, pending);
     }
+    this.#unread = [...this.#unread, ...live.#unread];
   }
 
   /** Imports an exact wire image, including fields unknown to this build. */
@@ -186,11 +213,13 @@ export class PendingEvents {
     const retrying = new Set<string>();
 
     for (const outcome of outcomes) {
+      // A second send of an event can be answered after the event is gone.
+      this.#read(outcome.clientEventId);
       const pending = this.#events.get(outcome.clientEventId);
       if (!pending) continue;
       pending.outstandingSends = Math.max(0, pending.outstandingSends - 1);
+      const { transmission } = pending;
       if (outcome.kind === "busy") {
-        const { transmission } = pending;
         if (transmission) {
           transmission.retryAt = Math.max(
             transmission.retryAt ?? 0,
@@ -236,6 +265,24 @@ export class PendingEvents {
       if (retrying.has(pending.space)) transmission.sent = false;
     }
     return reload;
+  }
+
+  /** Drops the sends that a reply to this event shows as read. */
+  #read(id: string): void {
+    const index = this.#unread.findIndex((send) => send.id === id);
+    if (index < 0) return;
+    const { space } = this.#unread[index];
+    this.#answered.add(space);
+    this.#unread = this.#unread.filter((send, i) =>
+      i > index || (send.space !== space && !send.ordered)
+    );
+  }
+
+  /** Forgets the last send of an event that never left the page. */
+  unsent(id: string): void {
+    // The outcome made for it here says nothing about the events before it.
+    const index = this.#unread.findLastIndex((send) => send.id === id);
+    if (index >= 0) this.#unread = this.#unread.toSpliced(index, 1);
   }
 
   /** Finds the journaled invocation without copying the rest of the queue. */
@@ -337,6 +384,8 @@ export class PendingEvents {
   /** Marks all outstanding events for retransmission. */
   resend(): void {
     this.#replaying = true;
+    this.#unread = [];
+    this.#answered.clear();
     for (const { transmission } of this.#events.values()) {
       if (transmission) transmission.sent = false;
     }
@@ -368,12 +417,19 @@ export class PendingEvents {
     this.#cancel((id) => id === event);
   }
 
-  /** Sends ready events in order and returns the next retry deadline. */
+  /**
+   * Sends ready events in order until the server may have `limit` of them
+   * unread, and returns the next retry deadline. A reply makes room for more,
+   * so the caller flushes again after it settles one.
+   */
   flush(
     now: number,
     pausedSpaces: ReadonlyMap<string, ReadonlySet<number>>,
     send: (bytes: Bytes) => boolean,
-    only?: ReadonlySet<string>,
+    { only, limit = EVENT_WINDOW }: {
+      only?: ReadonlySet<string>;
+      limit?: number;
+    } = {},
   ): number | undefined {
     const waiting = new Set<string>();
     let nextRetry: number | undefined;
@@ -396,7 +452,13 @@ export class PendingEvents {
         nextRetry = Math.min(nextRetry ?? Infinity, transmission.retryAt);
         continue;
       }
+      if (this.#unread.length >= limit) {
+        // A space that is busy later must not hold up the rest of the backlog.
+        this.#replaying = false;
+        return nextRetry;
+      }
       if (!send(transmission.bytes)) return nextRetry;
+      this.#unread.push({ id, space, ordered: this.#answered.has(space) });
       transmission.sent = true;
       transmission.attempted = true;
       pending.outstandingSends++;
@@ -409,6 +471,8 @@ export class PendingEvents {
   /** Drops the session's cached events. */
   clear(): void {
     this.#events.clear();
+    this.#unread = [];
+    this.#answered.clear();
   }
 
   #add(
@@ -638,10 +702,17 @@ export class PendingEventsStore {
     }
   }
 
-  /** Sends saved events once per connection and returns the next retry time. */
+  /**
+   * Sends all saved events once per connection and returns the next retry
+   * time. A page whose host sends the new events itself uses this, so no limit
+   * covers both.
+   */
   replay(send: (bytes: Bytes) => boolean, now = Date.now()) {
     if (!this.#loaded) throw new Error("Load the queue before replay");
-    return this.#queue.flush(now, new Map(), send, this.#restored);
+    return this.#queue.flush(now, new Map(), send, {
+      only: this.#restored,
+      limit: Infinity,
+    });
   }
 
   /** Makes unsettled retries ready on the next authenticated connection. */
@@ -650,19 +721,29 @@ export class PendingEventsStore {
     this.#queue.resend();
   }
 
+  /** Forgets a send that failed in the page, before it is settled. */
+  unsent(id: string): void {
+    this.#queue.unsent(id);
+  }
+
   /** Removes terminal receipts and rejected dependencies, retaining busy events. */
   async settle(outcome: EventOutcome, now = Date.now()) {
     const id = outcome.clientEventId;
-    if (!this.#queue.spaceFor(id)) return;
+    const known = this.#queue.spaceFor(id) !== undefined;
     this.#queue.settle([outcome], now);
+    if (!known) return;
     if (outcome.kind !== "busy" && (this.#restored.delete(id) || this.#saved)) {
       await this.#saveQueue();
     }
   }
 
-  /** Sends both restored and new actions when the journal owns transmission. */
-  flush(send: (bytes: Bytes) => boolean, now: number) {
-    return this.#queue.flush(now, new Map(), send);
+  /**
+   * Sends both restored and new actions when the journal owns transmission.
+   * `closing` is the number of views that a closing tab gives up afterwards.
+   */
+  flush(send: (bytes: Bytes) => boolean, now: number, closing?: number) {
+    const limit = closing === undefined ? EVENT_WINDOW : LAST_WINDOW - closing;
+    return this.#queue.flush(now, new Map(), send, { limit });
   }
 
   /** Stops status checks when the authenticated session ends. */

@@ -35,6 +35,7 @@ import {
   type UnsubscribeTarget,
 } from "../src/mod.ts";
 import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
+import { EVENT_WINDOW } from "../src/host/pending-events.ts";
 import { baselineMode, readEnvelope } from "../src/protocol/binary.ts";
 import { editorCodec } from "../src/boot/editors.ts";
 import {
@@ -253,6 +254,7 @@ function fixture(
       | "onLoadingChange"
       | "onTick"
       | "confirmReview"
+      | "recoverEvents"
     >
     & {
       callerOwnedCore?: boolean;
@@ -2292,6 +2294,30 @@ describe("host", () => {
         space: 10n,
         user: 1n,
       });
+    });
+  });
+
+  describe("a burst of events", () => {
+    const names = Array.from({ length: 40 }, (_, i) => "step" + i);
+    const sent = (f: ReturnType<typeof fixture>) =>
+      f.transport.events().map((event) => event.clientEventId);
+
+    it("sends a window of them and one more for each reply", () => {
+      const f = fixture();
+      f.show();
+      for (const name of names) f.submit({ event: event(name), changes: [] });
+      expect(sent(f)).toEqual(names.slice(0, EVENT_WINDOW).map(id));
+      names.forEach((name, i) => {
+        f.transport.receive(frame(BigInt(2 + i), [committed(name)]));
+        expect(sent(f)).toEqual(names.slice(0, EVENT_WINDOW + i + 1).map(id));
+      });
+    });
+
+    it("hands all of them to a transport that keeps a journal", () => {
+      const f = fixture(undefined, { recoverEvents: () => Promise.resolve() });
+      f.show();
+      for (const name of names) f.submit({ event: event(name), changes: [] });
+      expect(sent(f)).toEqual(names.map(id));
     });
   });
 
