@@ -163,7 +163,7 @@ impl LoopTool {
                  returns. `goal` is all the child is told: it starts with an empty context. \
                  `handles` are the handles the child is to hold, and it holds no other. \
                  Children that only read run at the same time where one response starts \
-                 several.",
+                 several in a row.",
                 json!({
                     "type": "object",
                     "properties": {

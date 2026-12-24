@@ -1128,60 +1128,67 @@ async fn agent_18_the_child_closes_its_call_before_its_parent_ends() {
 }
 
 #[tokio::test]
-async fn agent_18_a_run_resumed_after_its_cancel_cancels_the_child_it_had_started() {
-    let mut world = world(parent(), helper(&["peek"]), kit_tools());
-    // The parent's opening, start, attempt, message, decisions, and child,
-    // the child's opening and start, and the request to cancel: the count
-    // is read from a first run, and the second ends at it.
-    let mut halt = None;
-    loop {
-        world.restart(halt);
-        world.script.push([delegate("wait"), Reply::Hang]);
-        let session = world.open(if halt.is_none() { "one" } else { "two" }).await;
-        let start = TurnStart {
-            parts: vec![part(PromptRole::Context, "go")],
-            ..TurnStart::default()
-        };
-        world.harness.start(&session, start).await.unwrap();
-        let asked = child_requests(&world).len();
-        let (ended, _) = tokio::join!(world.harness.drive(&session), async {
-            until(
-                || child_requests(&world).len(),
-                |requests| *requests > asked,
-            )
-            .await;
-            world.harness.cancel(&session).await
-        });
-        let child = child_of(&world, &session).unwrap();
-        if halt.is_none() {
-            assert_eq!(ended.unwrap().outcome, RunOutcome::Cancelled);
-            let events = world.events(&session);
-            let asked = events
-                .iter()
-                .position(|event| event.body.kind() == EventKind::CancelRequested)
-                .unwrap();
-            halt = Some((asked + 1 + 2) as u64);
-            continue;
+async fn agent_18_a_run_resumed_after_its_cancel_cancels_the_children_it_had_started() {
+    for started in [1, 3] {
+        let mut world = world(parent(), helper(&["peek"]), kit_tools());
+        // The parent's opening, start, attempt, message, decisions, and
+        // children, the opening and start of each child, and the request to
+        // cancel: the count is read from a first run, and the second ends at
+        // it.
+        let mut halt = None;
+        loop {
+            world.restart(halt);
+            world
+                .script
+                .push([delegate_all(&vec![("wait", "helper"); started])]);
+            world.script.push((0..started).map(|_| Reply::Hang));
+            let session = world.open(if halt.is_none() { "one" } else { "two" }).await;
+            let start = TurnStart {
+                parts: vec![part(PromptRole::Context, "go")],
+                ..TurnStart::default()
+            };
+            world.harness.start(&session, start).await.unwrap();
+            let asked = child_requests(&world).len();
+            let (ended, _) = tokio::join!(world.harness.drive(&session), async {
+                until(
+                    || child_requests(&world).len(),
+                    |requests| *requests == asked + started,
+                )
+                .await;
+                world.harness.cancel(&session).await
+            });
+            if halt.is_none() {
+                assert_eq!(ended.unwrap().outcome, RunOutcome::Cancelled);
+                let events = world.events(&session);
+                let asked = events
+                    .iter()
+                    .position(|event| event.body.kind() == EventKind::CancelRequested)
+                    .unwrap();
+                halt = Some((asked + 1 + 2 * started) as u64);
+                continue;
+            }
+            assert!(ended.is_err());
+            world.restart(None);
+            assert_eq!(
+                world.events(&session).last().unwrap().body.kind(),
+                EventKind::CancelRequested
+            );
+
+            world.harness.restore(&session, None).await.unwrap();
+            let report = world.harness.drive(&session).await.unwrap();
+
+            assert_eq!(report.outcome, RunOutcome::Cancelled);
+            assert_eq!(report.children.len(), started);
+            for child in &report.children {
+                assert_eq!(child.state, Some(TerminalState::Cancelled));
+                assert_eq!(
+                    world.events(&child.session).last().unwrap().body.kind(),
+                    EventKind::RunCancelled
+                );
+            }
+            assert!(world.store.sessions_in_flight().unwrap().is_empty());
+            break;
         }
-        assert!(ended.is_err());
-        world.restart(None);
-        assert_eq!(
-            world.events(&session).last().unwrap().body.kind(),
-            EventKind::CancelRequested
-        );
-
-        world.harness.restore(&session, None).await.unwrap();
-        let report = world.harness.drive(&session).await.unwrap();
-
-        assert_eq!(report.outcome, RunOutcome::Cancelled);
-        assert_eq!(report.children.len(), 1);
-        assert_eq!(report.children[0].state, Some(TerminalState::Cancelled));
-        assert_eq!(
-            world.events(&child).last().unwrap().body.kind(),
-            EventKind::RunCancelled
-        );
-        assert!(world.store.sessions_in_flight().unwrap().is_empty());
-        break;
     }
 }
 
@@ -1855,12 +1862,26 @@ async fn agent_10_children_together_stop_at_their_parents_limit_on_cost() {
 #[tokio::test]
 async fn agent_47_a_resumed_run_takes_up_every_child_that_was_running() {
     let trip = || {
-        let world = world(parent(), helper(&["peek"]), kit_tools());
-        answer(&world, |goal, outcomes| match (goal, outcomes) {
-            (None, 0) => helpers(),
-            (None, _) => says("done"),
-            (Some(_), 0) => calls(&[("peek", json!({}))]),
-            (Some(goal), _) => says(&format!("I did: {goal}")),
+        // The last child goes on after its siblings have ended. The ten
+        // requests of the four runs cost a dollar each, which stays below the
+        // limit where a resumed run counts each of them once.
+        let (mut parent, mut helper) = (parent(), helper(&["peek"]));
+        for profile in [&mut parent, &mut helper] {
+            profile.limits.cost = Some(CostLimit {
+                amount: 10.5,
+                currency: "USD".into(),
+            });
+        }
+        let world = world(parent, helper, kit_tools());
+        answer(&world, |goal, outcomes| {
+            for_a_dollar(match (goal, outcomes) {
+                (None, 0) => helpers(),
+                (None, _) => says("done"),
+                (Some(goal), read) if read == 0 || (goal == GOALS[2] && read < 3) => {
+                    calls(&[("peek", json!({}))])
+                }
+                (Some(goal), _) => says(&format!("I did: {goal}")),
+            })
         });
         world
     };

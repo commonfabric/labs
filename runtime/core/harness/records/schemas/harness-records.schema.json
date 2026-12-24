@@ -4520,7 +4520,7 @@
           "type": "array"
         },
         "child_runs_at_once": {
-          "description": "How many child runs that only read may go on at the same time. Absent, `DEFAULT_CHILD_RUNS_AT_ONCE` may (AGENT-13).",
+          "description": "How many child runs that only read may go on at the same time. Where the field is absent, four may (AGENT-13).",
           "format": "uint32",
           "minimum": 1,
           "type": [
@@ -7638,7 +7638,7 @@
           "type": "array"
         },
         "child_runs_at_once": {
-          "description": "How many child runs that only read may go on at the same time. Absent, `DEFAULT_CHILD_RUNS_AT_ONCE` may (AGENT-13).",
+          "description": "How many child runs that only read may go on at the same time. Where the field is absent, four may (AGENT-13).",
           "format": "uint32",
           "minimum": 1,
           "type": [

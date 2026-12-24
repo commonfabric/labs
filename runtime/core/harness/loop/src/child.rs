@@ -778,8 +778,14 @@ impl Run {
             return Ok(Opened::Not(unknown_effect()));
         };
         // What a child taken up after a resume had spent counts beside what
-        // its siblings spend now.
-        if !costs.is_empty() {
+        // its siblings spend now. That of a child whose end is recorded is
+        // counted among the earlier children already.
+        let counted = self
+            .state
+            .children
+            .iter()
+            .any(|child| child.call == call && child.state.is_some());
+        if !counted && !costs.is_empty() {
             for (session, records) in recorded_usage(&store, &session)? {
                 for cost in costs {
                     cost.count(&session, &records);

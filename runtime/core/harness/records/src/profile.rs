@@ -549,7 +549,7 @@ pub struct Profile<S = SecretValue> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_ms: Option<u64>,
     /// How many child runs that only read may go on at the same time.
-    /// Absent, `DEFAULT_CHILD_RUNS_AT_ONCE` may (AGENT-13).
+    /// Where the field is absent, four may (AGENT-13).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_runs_at_once: Option<NonZeroU32>,
 }
