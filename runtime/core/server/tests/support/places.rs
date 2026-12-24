@@ -8,7 +8,10 @@ use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 use commonfabric_core_abi::describe::Described;
 use commonfabric_core_exec::space_instance::Role;
 use commonfabric_core_identity::{Delegation, Kind, Scope};
-use commonfabric_core_ir::plan::{Number, UnavailableReason};
+use commonfabric_core_ir::{
+    identity::Id,
+    plan::{Number, UnavailableReason},
+};
 use commonfabric_core_protocol::{
     argument::Argument,
     describe::{ExportKind, Type},
@@ -21,7 +24,7 @@ use commonfabric_core_server::{
     protocol::{Disposition, Outcome, ReasonClass, ServerMessage},
 };
 use commonfabric_core_store::schema::Value;
-use serde_json::{Map, Value as Json};
+use serde_json::Value as Json;
 use tokio::time::timeout;
 
 use super::{
@@ -418,7 +421,10 @@ impl Stage {
                     }
                     rows.answer(expected)
                 };
-                if answer == *expected || Some(&answer) == better {
+                // Nobody may see a withheld value, not even before the reason.
+                let leaked = matches!(step.answer, Missing(_))
+                    && matches!(&answer, Shown(value) if !value.is_null());
+                if leaked || answer == *expected || Some(&answer) == better {
                     return answer;
                 }
                 last = Some(answer);
@@ -459,8 +465,8 @@ fn answer(outcome: &Outcome) -> Answer {
 /// The rows of one output, as a page keeps them.
 #[derive(Default)]
 struct Rows {
-    order: Vec<commonfabric_core_ir::identity::Id>,
-    fields: BTreeMap<commonfabric_core_ir::identity::Id, Vec<Answer>>,
+    order: Vec<Id>,
+    fields: BTreeMap<Id, BTreeMap<u32, Answer>>,
 }
 
 impl Rows {
@@ -477,14 +483,17 @@ impl Rows {
                     self.order.insert(at, *id);
                 }
                 Edit::Update { id, fields, .. } => {
-                    let shown = fields.values().map(|field| match field {
-                        Some(field) => match field.reason {
-                            Some(reason) => Missing(reason),
-                            None => Shown(field.value.as_ref().map_or(Json::Null, json)),
-                        },
-                        None => Shown(Json::Null),
+                    let shown = fields.iter().map(|(name, field)| {
+                        let answer = match field {
+                            Some(field) => match field.reason {
+                                Some(reason) => Missing(reason),
+                                None => Shown(field.value.as_ref().map_or(Json::Null, json)),
+                            },
+                            None => Shown(Json::Null),
+                        };
+                        (*name, answer)
                     });
-                    self.fields.insert(*id, shown.collect());
+                    self.fields.entry(*id).or_default().extend(shown);
                 }
                 Edit::Existence(_) => {}
             }
@@ -495,7 +504,7 @@ impl Rows {
     fn answer(&self, expected: &Answer) -> Answer {
         let mut values = vec![];
         for id in &self.order {
-            for answer in &self.fields[id] {
+            for answer in self.fields[id].values() {
                 match answer {
                     Shown(value) => values.push(value.clone()),
                     other => return other.clone(),

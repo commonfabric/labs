@@ -44,7 +44,7 @@ export const Board = pattern((s: PatternState<State>) => ({
   add: add(s),
   note: note(s),
   reset: reset(s),
-  [UI]: <p>Total: {s.total}</p>,
+  [UI]: <ul>{s.notes.map((row) => <li>{row.text}</li>)}</ul>,
 }));
 "#;
 
@@ -81,7 +81,7 @@ async fn an_output_reads_alike_in_every_place() {
         far_call(call(Writer, "note", note("one", false))),
         far_call(call(Agent, "note", note("two", true))),
         read(Reader, "notes", json!(["one", "**two**"])),
-        look(Reader, "Total: "),
+        look(Reader, "**two**"),
     ];
     let outputs = [("secret", "string"), ("notes", "string[]")];
     places(BOARD, &outputs, &steps).await;
