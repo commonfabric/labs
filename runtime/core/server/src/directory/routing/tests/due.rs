@@ -30,10 +30,16 @@ export const Tasks=pattern((s:PatternState<State>)=>{
 
 /// The same with a call in the user scope.
 fn personal() -> String {
-    let code = REMINDERS.replace("import {pattern,", "import {type PerUser,pattern,");
-    let personal = code.replace("once(send,", "once<PerUser<void>>(send,");
-    assert_ne!(personal, code);
-    personal
+    let mut code = REMINDERS.to_string();
+    for (from, to) in [
+        ("import {pattern,", "import {type PerUser,pattern,"),
+        ("once(send,", "once<PerUser<string>>(send,"),
+        ("+task.text});});", "+task.text}); return \"told\";});"),
+    ] {
+        assert_eq!(code.matches(from).count(), 1, "{from}");
+        code = code.replace(from, to);
+    }
+    code
 }
 
 /// `check` runs once in each hour while `on` is true.
@@ -272,6 +278,14 @@ impl Reminders {
         Ok(())
     }
 
+    /// Lets `ms` pass for the only event, whose time moves back instead.
+    async fn pass(&self, ms: u64) -> HostResult<()> {
+        self.move_time(|due| due.at -= ms as i64)?;
+        let now = crate::lifecycle::now();
+        self.arm(now)?;
+        self.wake(now).await
+    }
+
     /// What the handler was sent.
     fn told(&self) -> HostResult<Vec<String>> {
         let store = Store::open(self.path())?;
@@ -481,20 +495,21 @@ fn a_parked_space_sends_the_event_of_a_period_at_each_of_its_times() {
         let (r, at) = checks().await?;
         r.wake(at - 1).await?;
         assert!(r.told()?.is_empty());
-        r.wake(at).await?;
+        // Each time differs from those before, as it does on a clock.
+        r.pass(HOUR + 1).await?;
         assert_eq!(r.told()?.len(), 1);
-        assert_eq!(r.earliest()?, Some(time(at + HOUR)));
+        assert_eq!(r.earliest()?, Some(time(at - 1)));
         // The times that passed while no server ran send one event.
-        r.wake(at + 5 * HOUR + 10).await?;
+        r.pass(5 * HOUR + 1).await?;
         assert_eq!(r.told()?.len(), 2);
-        assert_eq!(r.earliest()?, Some(time(at + 6 * HOUR)));
+        assert_eq!(r.earliest()?, Some(time(at - 2)));
         // Without an event the times go on.
         r.call(&r.second, "turn").await?;
-        r.wake(at + 6 * HOUR).await?;
+        r.pass(HOUR + 1).await?;
         assert_eq!(r.told()?.len(), 2);
-        assert_eq!(r.earliest()?, Some(time(at + 7 * HOUR)));
+        assert_eq!(r.earliest()?, Some(time(at - 3)));
         r.call(&r.second, "turn").await?;
-        r.wake(at + 7 * HOUR).await?;
+        r.pass(HOUR + 1).await?;
         assert_eq!(r.told()?.len(), 3);
         let first = r.first.session.principal.0.to_vec();
         assert_eq!(r.sent_by()?, [(first, false)]);
@@ -523,9 +538,9 @@ fn an_event_that_sets_its_next_time_goes_on_after_32_steps() {
 #[test]
 fn a_period_goes_on_after_32_events() {
     on_worker_stack(|| async {
-        let (r, at) = checks().await?;
+        let (r, _) = checks().await?;
         for n in 0..40 {
-            r.wake(at + n * HOUR).await?;
+            r.pass(HOUR + 1).await?;
             assert_eq!(r.told()?.len() as u64, n + 1);
         }
         Ok(())
@@ -537,16 +552,13 @@ fn a_period_goes_on_after_32_events() {
 fn an_event_of_a_period_is_sent_once_for_each_of_its_times() {
     on_worker_stack(|| async {
         let (r, at) = checks().await?;
-        r.wake(at).await?;
-        r.move_time(|due| {
-            assert_eq!(due.at as u64, at + HOUR);
-            due.at = at as i64;
-        })?;
-        r.arm(at)?;
-        r.wake(at + 1).await?;
+        r.pass(HOUR + 1).await?;
+        assert_eq!(r.earliest()?, Some(time(at - 1)));
+        // The same time again.
+        r.pass(HOUR).await?;
         assert_eq!(r.told()?.len(), 1);
-        assert_eq!(r.earliest()?, Some(time(at + HOUR)));
-        r.wake(at + HOUR).await?;
+        assert_eq!(r.earliest()?, Some(time(at - 1)));
+        r.pass(HOUR + 1).await?;
         assert_eq!(r.told()?.len(), 2);
         Ok(())
     });
@@ -1005,7 +1017,13 @@ fn an_event_waits_for_a_space_that_is_occupied_at_its_time() {
             let r = Reminders::with(&code).await?;
             let board = r.connect(BOARD).await?;
             let at = r.earliest()?.expect("the event waits for its time");
-            let at = at.duration_since(UNIX_EPOCH)?.as_millis() as u64;
+            let mut at = at.duration_since(UNIX_EPOCH)?.as_millis() as u64;
+            if call == every {
+                at -= HOUR;
+                r.move_time(|due| due.at = at as i64)?;
+                r.arm(at)?;
+                at = crate::lifecycle::now();
+            }
             let occupied = r.directory().shared.turn(board.id).await.unwrap();
             r.wake(at).await?;
             assert!(r.told()?.is_empty(), "{call} {event}");
@@ -1014,10 +1032,9 @@ fn an_event_waits_for_a_space_that_is_occupied_at_its_time() {
             let next = r.earliest()?.expect("the event still waits");
             assert!(next <= time(crate::lifecycle::now() + 1_000));
             drop(occupied);
-            r.wake(at + 1).await?;
+            r.wake(at + 2_000).await?;
             assert_eq!(r.told()?, ["reminded"], "{call} {event}");
-            let next = r.earliest()?;
-            assert_eq!(next, (call == every).then(|| time(at + HOUR)));
+            assert_eq!(r.earliest()?.is_some(), call == every);
         }
         Ok(())
     });

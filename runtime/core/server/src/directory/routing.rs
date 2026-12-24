@@ -17402,6 +17402,7 @@ export const Letter=pattern((s:PatternState<State>)=>({{send:send(s),sent:s.sent
             dir.path(),
             super::super::CreationPolicy {
                 default: Some(1),
+                stopped_timer: !matches!(case, LocalRetry::Busy),
                 ..Default::default()
             },
         )?;
@@ -17473,9 +17474,17 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         // The server evaluates the calls of the new instance on its own.
         shared.tasks.close();
         shared.tasks.wait().await;
-        directory.park_idle(std::time::Duration::ZERO)?;
         let path = super::super::sharded_path(&dir.path().join("data"), id).join("space.sqlite");
-        let mut store = Store::open(&path)?;
+        let mut store = loop {
+            directory.park_idle(std::time::Duration::ZERO)?;
+            match Store::open(&path) {
+                // The timer can have opened the space again.
+                Err(commonfabric_core_store::binding::Error::SpaceLocked) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                store => break store?,
+            }
+        };
         store.set_member(
             Subject::Principal(second.session.principal),
             Some(Role::Writer),
