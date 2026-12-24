@@ -17,7 +17,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | # | Item | Id | Owner | Branch | Built | PR | Commit | Confirmed | Merged | Notes |
 | - | - | - | - | - | - | - | - | - | - | - |
 | 1 | Let every visitor in | SHOW-36 | Showcase builder | `claude/showcase-let-visitors-in` | ✅ | #10989 | `dd7a842f75` | ✅ | ✅ | merged as `84fdfc5521` |
-| 23 | A wish that does not fit leaves the rest of the page | SHOW-41 | Showcase builder | `claude/showcase-wish-misfit` | ✅ | #11056 | | ☐ | ☐ | building: handlers, effects and rules keep what `main` does with an optional wish that the caller may not read; the log names the input's number |
+| 23 | A wish that does not fit leaves the rest of the page | SHOW-41 | Showcase builder | `claude/showcase-wish-misfit` | ✅ | #11056 | | ☐ | ☐ | in review at `59cb79d9d3`, checks green: handlers, effects and rules keep what `main` does with an optional wish that the caller may not read; the log names the input's number; suites that CI leaves out and browser checks are left |
 | 24 | A page can wish for some of the fields of a record | SHOW-42 | | | ☐ | | | ☐ | ☐ | not started; after item 23. #10872 is merged |
 | 2 | Keep buttons working after an update that adds a field | SHOW-37 | Showcase builder | `claude/showcase-added-field` | ☐ | | | ☐ | ☐ | being checked on #10901, which replaces #10898; the case with a `PerUser` field on a root made with `--root` also needs item 1 |
 | 3 | Show a stored file on a page that knows its reader's profile | SHOW-38 | Showcase builder | `claude/showcase-stored-file` | ☐ | | | ☐ | ☐ | building; the fix is committed and its tests pass; the wider tests and the browser check are left |
