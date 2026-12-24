@@ -746,10 +746,6 @@ impl Verified {
             .contains(&crate::auth::did(id).parse().expect("canonical DID"))
     }
 
-    pub(crate) fn restricts_verbs(&self) -> bool {
-        self.authority.scope.verbs != Covered::All
-    }
-
     pub(crate) fn permits(&self, lineage: LineageId, verb: &str) -> bool {
         self.cap().can_write()
             && self
