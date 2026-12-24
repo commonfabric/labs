@@ -43,7 +43,7 @@ A failure names its seeds and prints reduced cases. Run from `runtime/core`:
 ```sh
 cargo test -p commonfabric-core-testgen
 # Many more cases, from another seed.
-TESTGEN_FROM=1000000 TESTGEN_CASES=20000 cargo test -p commonfabric-core-testgen --test paired
+TESTGEN_FROM=1000000 TESTGEN_CASES=20000 cargo test --workspace --test paired
 ```
 
 `tests/paired.rs` documents the other variables. When a generated case finds a

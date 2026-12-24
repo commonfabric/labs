@@ -9,7 +9,7 @@ use crate::{
     lock::{self, Declarations},
     resolve::{Body, Graph, PatternHandlers, Result},
     spans::{GetSpan, Span},
-    types::{Field, Fields, Key, Ty, UNKNOWN},
+    types::{Field, Fields, Key, TIME, Ty, UNKNOWN},
 };
 use commonfabric_core_ir::plan::*;
 use std::{
@@ -29,9 +29,11 @@ mod issue;
 mod iteration;
 mod json;
 mod null;
+mod period;
 mod query;
 mod removal;
 mod schema;
+mod temporal;
 mod view;
 use crate::LinkedPlan;
 use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
@@ -72,6 +74,8 @@ struct Lower<'a, 'b> {
     plan: ExecutablePlan,
     lock: PlanLock,
     operations: Map<FunctionId, (String, String)>,
+    /// The functions of `dates.ts` in use, by name and types of arguments.
+    dates: Map<(String, Vec<TypeId>), temporal::SharedDate>,
     policy_inputs: Map<String, InputId>,
     state: Map<String, Slot>,
     names: Map<TypeId, Vec<String>>,
@@ -88,6 +92,8 @@ struct Lower<'a, 'b> {
     private_texts: Vec<(TemplateId, HoleId, PrivateText)>,
     notices: Vec<Error>,
     active: Set<Key>,
+    /// The call whose sign orders the elements of a sort.
+    ordering: Option<(String, Span)>,
     loop_assignments: Option<LoopAssignments>,
     /// The names that hold a copy of a stored collection's rows.
     copies: Set<Key>,
@@ -427,6 +433,7 @@ pub(crate) fn build(
             plan: emit::new_plan(LineageId(bytes)),
             lock,
             operations: Map::new(),
+            dates: Map::new(),
             policy_inputs: Map::new(),
             state: Map::new(),
             names: Map::new(),
@@ -443,6 +450,7 @@ pub(crate) fn build(
             private_texts: vec![],
             notices: vec![],
             active: Set::new(),
+            ordering: None,
             loop_assignments: None,
             copies: Set::new(),
             sites,

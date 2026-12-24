@@ -406,7 +406,8 @@ impl PlanAssets {
         let mut next = Self::default();
         let mut stack: Vec<_> = plans.keys().copied().collect();
         for row in configured(store)? {
-            if Some(row.plan) == root.map(|r| r.plan) {
+            // The store still has the instance of a removed root.
+            if Some(row.plan) == root.map(|r| r.plan) || space.removed_instance(row.id) {
                 continue;
             }
             stack.push(row.plan);
@@ -1198,8 +1199,9 @@ pub async fn serve(
     if !static_dir.is_dir() {
         return Err("Expected a public directory".into());
     }
-    if let Some(policy) = &mut auth.deployment.config.delegations {
-        directory.install_revocations(policy)?;
+    let deployment = &mut auth.deployment;
+    if let Some(policy) = &mut deployment.config.delegations {
+        directory.install_revocations(policy, &deployment.sessions)?;
     }
     if auth.dev_reload && !listener.local_addr()?.ip().is_loopback() {
         return Err("Development reload requires a loopback listener".into());
@@ -1687,7 +1689,7 @@ pub(crate) fn lookup_pool() -> HostResult<LookupPool> {
         pool.workers.push(
             std::thread::Builder::new()
                 .name("row-directory".into())
-                .stack_size(8 * 1024 * 1024)
+                .stack_size(crate::launch::EVALUATION_STACK_BYTES)
                 .spawn(move || {
                     use tokio::sync::mpsc::error::TryRecvError;
                     let _guard = runtime.enter();
@@ -2223,10 +2225,21 @@ async fn bootstrap(
 }
 
 /// An operator can occasion checks only on the deployment it signed for.
+/// The reply is `committed` only if every follower runs the newest release
+/// that its follow installs, and it counts the followers in each state.
 async fn wake_followers(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
     match state.directory.shared.wake_publication(&body).await {
-        Ok(count) => Json(serde_json::json!({"status":"committed","woken":count})).into_response(),
-        Err(_) => StatusCode::FORBIDDEN.into_response(),
+        Ok(Some(woken)) => Json(serde_json::json!({
+            "status": if woken.complete() { "committed" } else { "incomplete" },
+            "woken": woken.spaces,
+            "states": woken.states,
+        }))
+        .into_response(),
+        Ok(None) => StatusCode::FORBIDDEN.into_response(),
+        Err(error) => {
+            crate::auth::log_error("Follower wake failed", error);
+            unavailable()
+        }
     }
 }
 

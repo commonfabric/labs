@@ -1,12 +1,13 @@
-//! What a firing of a rule that runs as its writer costs and records. The
-//! server and the pattern test runner host these rules and share this code.
+//! Who the events of `once` and `agent` run as, and what each costs and records.
+//! The server and the pattern test runner host their rules and share this code.
 use crate::{
     Refusal, World,
     outbox::native,
     runtime::{Datum, Run, Value},
 };
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, FieldId, RelationId, RuleBudget, RuleId, RulePrincipal, Text, TypeDef, TypeId,
+    ExecutablePlan, FieldId, RelationId, RuleBudget, RuleId, RulePrincipal, Scope, Text, TypeDef,
+    TypeId,
 };
 use commonfabric_core_kernel::{
     Atom, FactoredLabel, KernelFault, Label, LabelDictionary, TimedLabel,
@@ -264,9 +265,26 @@ pub enum Outcome {
     Pending,
     /// Why the event was refused, and the label class of that error.
     Failed(ReasonClass, u32),
+    /// The instance's creator, as whom the event would run, may no longer
+    /// write to the space (VIEW-67). Holds the label class of that error.
+    Stopped(u32),
     /// The handler's result, and the label class of the call's value.
     Returned(Stored, u32),
 }
+
+/// Whether a rule's events run as the person whose act caused them (VIEW-90).
+/// The events in the user scope do, and so does the run of an agent, which works
+/// for the person who asked for it. Others run as the creator of the instance.
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/165
+pub fn personal(rule: &RulePrincipal) -> bool {
+    matches!(
+        rule,
+        RulePrincipal::Writer { scope, agent, .. } if *scope == Scope::PerUser || *agent
+    )
+}
+
+/// The error of a call whose event would run as a creator without access.
+pub const CREATOR_LOST_ACCESS: &str = "creator-lost-access";
 
 /// The row that records an event sent under its key. While it exists, the
 /// call sends nothing more under that key.
@@ -295,6 +313,10 @@ impl Marker {
             Outcome::Pending => {}
             Outcome::Failed(reason, label) => {
                 output.insert(0, Stored::text(&reason.name().into()));
+                result_class = label;
+            }
+            Outcome::Stopped(label) => {
+                output.insert(0, Stored::text(&CREATOR_LOST_ACCESS.into()));
                 result_class = label;
             }
             Outcome::Returned(value, label) => {

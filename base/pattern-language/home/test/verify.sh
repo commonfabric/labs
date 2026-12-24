@@ -5,11 +5,10 @@ cd "$(dirname "$0")/.."
 home=$PWD
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$out/target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$(cd ../../../runtime/core && pwd -P)/target}"
 (
   cd ../../../runtime/core
-  cargo build --locked --offline -p commonfabric-core-compiler \
-    -p commonfabric-core-verify -p commonfabric-core-ir
+  cargo build --locked --offline --workspace --lib --bin commonfabric-compiler
   lib="$CARGO_TARGET_DIR/debug"
   rustc --edition=2024 "$home/test/verify.rs" -o "$out/verify" \
     -L "dependency=$lib/deps" \

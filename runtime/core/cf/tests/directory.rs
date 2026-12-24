@@ -47,10 +47,11 @@ fn build_server() -> PathBuf {
     build.args([
         "build",
         "--locked",
-        "-p",
-        "commonfabric-core-server",
-        "-p",
-        "commonfabric-core-compiler",
+        "--workspace",
+        "--bin",
+        "commonfabric-row-server",
+        "--bin",
+        "commonfabric-compiler",
     ]);
     if dir.ends_with("release") {
         build.arg("--release");
@@ -892,6 +893,62 @@ fn t_ident_11_explicit_profile_control_opens_a_session_as_the_profile() {
 }
 
 #[test]
+fn an_agent_delegation_lasts_30_days_by_default_and_ends_when_revoked() {
+    use commonfabric_core_identity::{Delegation, Kind};
+    let s = Server::start();
+    let created = s.ok(&["create", "--home"]);
+    let home = created["address"].as_str().unwrap();
+    let agent = did(2);
+    s.ok(&[
+        "delegation",
+        "issue",
+        home,
+        &agent,
+        "--acts-for",
+        "--out",
+        "agent.link",
+    ]);
+    let link = Delegation::decode(&fs::read(s.dir.path().join("agent.link")).unwrap()).unwrap();
+    assert_eq!(link.kind, Kind::ActsFor);
+    assert_eq!(link.expires, Some(link.not_before + 30 * 86_400_000));
+    let read = ["members", home, "--delegation", "agent.link"];
+    s.run(2, &read, 0);
+    s.ok(&["delegation", "revoke", home, &hex::encode(link.id)]);
+    let refused = s.command(2, &read).output().unwrap();
+    assert!(!refused.status.success());
+}
+
+#[test]
+fn a_delegation_that_the_home_does_not_record_leaves_no_file() {
+    let s = Server::start();
+    let agent = did(2);
+    let authority = s.origin.strip_prefix("ws://").unwrap();
+    let home = &format!("cf://{authority}/{}", did(1));
+    let issue = [
+        "delegation",
+        "issue",
+        home,
+        &agent,
+        "--acts-for",
+        "--out",
+        "agent.link",
+    ];
+    // The home does not exist yet.
+    s.run(1, &issue, 11);
+    assert!(!s.dir.path().join("agent.link").exists());
+    assert_eq!(s.ok(&["create", "--home"])["address"], **home);
+    let end = (now() + 40 * 86_400_000).to_string();
+    let refused = s.run(1, &[&issue[..], &["--expires", &end]].concat(), 25);
+    let message = refused["message"].as_str().unwrap();
+    for part in ["40.0 days", "`acts_for_ms`", "30 days", "--expires"] {
+        assert!(message.contains(part), "{message}");
+    }
+    assert!(!s.dir.path().join("agent.link").exists());
+    s.ok(&issue);
+    s.run(2, &["members", home, "--delegation", "agent.link"], 0);
+}
+
+#[test]
 fn signed_directory_lifecycle() {
     let s = Server::start();
     let dir = s.dir.path();
@@ -1618,7 +1675,10 @@ fn t_follow_3_8_11_12_mirror_and_owner_apply() {
         "--hold-ms",
         "0",
     ]);
-    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 1);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"staged":1})
+    );
     let view = s.ok(&["follows", space]);
     assert_eq!(field(&view, "17"), "staged");
     let staged_difference = field(&view, "19");
@@ -1685,7 +1745,10 @@ fn t_follow_3_8_11_12_mirror_and_owner_apply() {
     origin.ok(&["retract", &source, lineage, "2", "--reason", "withdrawn"]);
     assert!(field(&observe("current"), "22").is_null());
     drop(origin);
-    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"unavailable":1})
+    );
     assert_eq!(field(&s.ok(&["follows", space]), "17"), "unavailable");
     assert_eq!(
         field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "2"),
@@ -1718,7 +1781,10 @@ fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
         "--hold-ms",
         "3600000",
     ]);
-    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"waiting":1})
+    );
     assert_eq!(field(&s.ok(&["follows", space]), "17"), "waiting");
     s.ok(&["retract", &source, lineage, "1", "--reason", "revoked"]);
     s.ok(&["wake-followers", &source, lineage]);
@@ -1844,7 +1910,10 @@ fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
         &json!(1.0)
     );
     s.ok(&["hand-over", &source, lineage, &did(2)]);
-    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"suspended":1})
+    );
     assert!(
         s.ok(&["follows", space])["edits"]
             .as_array()
@@ -2063,7 +2132,10 @@ fn t_follow_13_restore_replays_reviewed_release_from_the_monotone_journal() {
     }
     let s = Server::launch(s.dir, 9);
     let space = local(&s, &space);
-    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 1);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"unavailable":1})
+    );
     assert_eq!(field(&s.ok(&["follows", &space]), "16"), upgrade);
     assert_eq!(
         field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "2"),
@@ -2159,7 +2231,10 @@ fn t_ident_15_delegated_owner_may_follow_apply_and_unfollow() {
         field(&s.ok(&["follows", space]), "14"),
         hex::encode(SigningKey::from_seed(&[2; 32]).did().digest())
     );
-    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"staged":1})
+    );
     scoped(&["apply", space, lineage, "1"], "apply", "owner", 0);
     assert_eq!(field(&s.ok(&["follows", space]), "17"), "current");
     scoped(&["unfollow", space, lineage], "unfollow", "owner", 0);
@@ -5357,7 +5432,10 @@ export const Reader=pattern((s:PatternState<{list:InstanceRef<List>}>)=>({size:s
     let s = Server::launch(s.dir, 9);
     let local = |address: &str| address.replace(&origin, &s.origin.replace("ws://", "cf://"));
     let space = local(space);
-    s.ok(&["wake-followers", &local(source), lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &local(source), lineage], 15)["states"],
+        json!({"staged":1})
+    );
     let unbound = s.ok(&["branch", &space, &app["position"].to_string()]);
     s.ok(&[
         "apply",

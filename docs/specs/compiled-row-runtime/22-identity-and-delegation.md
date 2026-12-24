@@ -201,10 +201,12 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   (IDENT-11) stands only as the first link of a chain.
 - **IDENT-8.** Every delegation expires, except a control statement
   (IDENT-11). The deployment's configuration bounds the lifetime a server
-  accepts for each kind. A statement is tested against the time of the
+  accepts for each kind. For an `acts-for` delegation the bound is 30 days
+  where the configuration states none. The default for the other kinds is
+  [not ruled](#open-questions). A statement is tested against the time of the
   event or the read it is used for
-  ([SERVER-16](11-server-host.md#sessions)), not against
-  the time the session opened.
+  ([SERVER-16](11-server-host.md#sessions)), not against the time the session
+  opened.
 - **IDENT-30.** Every delegation except a control statement names one
   server, by the identity its deployment signs with
   ([SERVER-13](11-server-host.md#sessions)). A session takes a delegation
@@ -493,8 +495,10 @@ to enter on a device, and IDENT-10 alone would let them link none.
 - **IDENT-20.** The server checks a chain when a session opens and at each
   use of what it conveys (SERVER-15): when an event is admitted, when it
   commits, and when a read or a subscription is evaluated. A use after
-  the expiry, or after a revocation the server holds, is refused. A
-  session whose chain no longer holds receives `closing`
+  the expiry, or after a revocation the server holds, is refused. A host
+  that takes over the files of a home space holds the revocations recorded
+  in them from then on, without a restart. A session whose chain no longer
+  holds receives `closing`
   ([CONN-17](17-connection-and-compatibility.md#ending-a-session)) with
   the reason `authority`, and its events in the queue are refused with
   class `policy`.
@@ -626,8 +630,15 @@ social space, and a profile exists so that it does not.
   receives `closing` with the reason `authority`, the event is refused,
   and a new session with the same chain is refused, before and after a
   restart of the server and after a restore of a backup taken before the
-  revocation. A delegation that expires while its session is open stops
-  at the first use after the expiry, by the event's time.
+  revocation. An idle agent's session under an `acts-for` delegation of 30
+  days, which a server accepts by default, ends in the same way, and a new
+  one is refused before and after a restart. A longer delegation is refused.
+  The home space moves to another host, which records a revocation, and back
+  to the first. If the first host kept running, the agent's idle session
+  there ends. A new session is refused, also if the first host was stopped
+  when the home space returned.
+  A delegation that expires while its session is open stops at the first use
+  after the expiry, by the event's time.
 - **T-IDENT-7. A profile.** A person opens a session as a profile through
   a device. The profile's rows are written and read, and the person's
   user-scope rows and home space are not readable from that session. In
@@ -817,5 +828,6 @@ them: the owner has ruled on it (D37), and it is a row of
   the length of one request is a rule of
   [Effects and agents](10-effects-and-agents.md#open-questions) and of the
   specification.
-- **The lifetime a server accepts** for each kind of delegation is
-  configuration with no default.
+- **The lifetime a server accepts** for a `represents` or a `reads-for`
+  delegation is configuration, and its default is not ruled (Q18). The
+  default for an `acts-for` delegation is 30 days (IDENT-8).
