@@ -6,6 +6,8 @@
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
+#[path = "peer_protocol/parts.rs"]
+mod parts;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;

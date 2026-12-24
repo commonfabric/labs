@@ -6,13 +6,14 @@ use super::*;
 use crate::{
     exec_core::{Handles, composition::Frame, mounts, wished_handles},
     http::{PlanAssets, root_view},
+    protocol::Choice,
 };
 use commonfabric_core_exec::{
     Datum,
     client::{BrowserSubscription, projected, views},
     eval::Evaluator,
 };
-use commonfabric_core_kernel::Clearance;
+use commonfabric_core_kernel::{Clearance, Label};
 use std::collections::BTreeSet;
 
 #[derive(Default)]
@@ -68,7 +69,7 @@ impl Windows {
         labels: &mut LabelDictionary,
         audience: views::LinkAudience,
         with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
-    ) -> Option<()> {
+    ) -> Option<views::PartAddresses> {
         let mut host = DirectoryWindows {
             live,
             peer,
@@ -143,6 +144,24 @@ impl DirectoryWindows<'_> {
 }
 
 impl mounts::Source for DirectoryWindows<'_> {
+    fn opens_parts(&self) -> bool {
+        self.peer.verified.parts
+    }
+
+    fn choice(&self, subscription: u32) -> Choice {
+        self.peer.verified.choice(subscription)
+    }
+
+    fn part(&mut self, id: Id) -> Option<String> {
+        self.live.part_address(self.peer, id)
+    }
+
+    fn watchers(&mut self, id: Id) -> Option<Label> {
+        self.windows.reads_membership = true;
+        self.live
+            .part_watchers(self.peer, id, &mut self.windows.dependencies)
+    }
+
     fn assets(&mut self, hash: PlanHash) -> Option<Arc<PlanAssets>> {
         self.windows.assets(self.live, hash)
     }
@@ -651,15 +670,15 @@ impl Live {
             )?
             .ok()?;
         let owners = projected::owners(&eval, &request, display, &image, labels).ok()?;
-        let mut selected = owners.iter().filter(|(tid, row)| {
-            *tid == id
+        let mut selected = owners.iter().filter(|owner| {
+            owner.template == id
                 && (if template.view == request.view {
                     &instance
                 } else {
-                    row.id.as_bytes()
+                    owner.row.id.as_bytes()
                 }) == &action.owning_row
         });
-        let (_, row) = selected.next()?;
+        let row = &selected.next()?.row;
         if selected.next().is_some() {
             return None;
         }

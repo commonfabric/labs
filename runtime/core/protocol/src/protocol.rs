@@ -107,7 +107,25 @@ pub struct ReadOptions {
     pub generation: Option<u64>,
     pub once: bool,
     pub projection: Option<Vec<u32>>,
+    /// Asks for the view that the instance shows on a page, which the server
+    /// chooses. The message then carries view 0, and `first` says which view it
+    /// holds.
+    pub page: Option<Choice>,
 }
+
+/// Who may know what made a page show an instance.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Choice {
+    #[default]
+    Public,
+    /// Not everybody. The instances that this one shows are then opened by the
+    /// page itself only if nobody sees who opens them.
+    Private,
+}
+
+/// The export whose view a page shows, as a subscription names it.
+const PAGE_EXPORT: &[u8] = b"[UI]";
 
 fn decode_with_generation<T>(
     bytes: &[u8],
@@ -220,6 +238,15 @@ fn decode_extended<T>(
                     return Err(CodecError("Invalid row delivery flag").into());
                 }
                 options.rows = true;
+            } else if kind == 0 && tag == 11 {
+                let choice = match value.split_first() {
+                    Some((0, PAGE_EXPORT)) => Choice::Public,
+                    Some((1, PAGE_EXPORT)) => Choice::Private,
+                    _ => return Err(CodecError("Invalid export name").into()),
+                };
+                if options.page.replace(choice).is_some() {
+                    return Err(CodecError("Invalid export name").into());
+                }
             } else if kind == 0 && tag == 10 {
                 if !session_values.is_empty() || value.is_empty() {
                     return Err(CodecError("Invalid session values").into());
@@ -633,6 +660,9 @@ impl SubscribeMessage {
         if !session_values.is_empty() {
             fields.push((10, session_values));
         }
+        if let Some(choice) = options.page {
+            fields.push((11, [&[choice as u8], PAGE_EXPORT].concat()));
+        }
         bytes.truncate(bytes.len() - 4);
         bytes.extend_from_slice(&(fields.len() as u32).to_le_bytes());
         for (tag, value) in fields {
@@ -773,6 +803,9 @@ impl ClientMessage {
             return Err(CodecError("Missing generation positions").into());
         }
         if let Self::Subscribe(m) = &mut message {
+            if options.page.is_some() && m.view != 0 {
+                return Err(CodecError("A view beside an export name").into());
+            }
             m.session_values = session_values;
         }
         Ok((message, options, branch.or(event_branch)))
@@ -1470,6 +1503,42 @@ mod tests {
         // With them it has a single field more: a tag, a length and 3 bytes.
         assert_eq!(bytes.len(), plain.len() + 8);
         assert_eq!(bytes[bytes.len() - 8..], [10, 3, 0, 0, 0, 7, 8, 9]);
+    }
+
+    #[test]
+    fn a_subscription_names_a_view_or_the_page() {
+        let mut message = SubscribeMessage {
+            sub_id: 1,
+            request_id: 2,
+            space: vec![1; 32],
+            instance: vec![2; 32],
+            view: 0,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+            session_values: vec![],
+        };
+        for choice in [Choice::Public, Choice::Private] {
+            let options = ReadOptions {
+                page: Some(choice),
+                ..Default::default()
+            };
+            let subscribe = ClientMessage::Subscribe(message.clone());
+            let bytes = message.encode_read(&options).unwrap();
+            assert_eq!(
+                ClientMessage::decode_scoped(&bytes).unwrap(),
+                (subscribe, options.clone(), None)
+            );
+            message.view = 3;
+            let bytes = message.encode_read(&options).unwrap();
+            assert!(ClientMessage::decode_scoped(&bytes).is_err());
+            message.view = 0;
+        }
     }
 
     #[test]

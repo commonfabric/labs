@@ -19,7 +19,7 @@ use std::{
 };
 
 use commonfabric_core_abi::session::{
-    ClientKind, Closing, Control, Limits, Nonce, Open, RELEASE_SESSION, Refused,
+    ClientKind, Closing, Control, Limits, Nonce, Open, PARTS, RELEASE_SESSION, Refused,
 };
 
 use commonfabric_core_identity::{PublicKey, Revocation, SigningKey, verify_cose};
@@ -103,7 +103,7 @@ impl Requirements {
         unsupported.retain(|name| {
             !matches!(
                 name.as_str(),
-                "d52" | "live-edits" | "restore-gap" | "mount-reuse" | RELEASE_SESSION
+                "d52" | "live-edits" | "restore-gap" | "mount-reuse" | PARTS | RELEASE_SESSION
             )
         });
         if !unsupported.is_empty() {
@@ -487,6 +487,7 @@ impl Deployment {
         let restore_gap = supports("restore-gap");
         let mount_reuse = supports("mount-reuse");
         let release_session = supports(RELEASE_SESSION);
+        let parts = supports(PARTS);
         let mut requirements = Requirements {
             understands: m.understands,
             requires: m.requires,
@@ -585,6 +586,7 @@ impl Deployment {
             restore_gap,
             mount_reuse,
             release_session,
+            parts,
             interaction,
             presence,
             authority: authority.to_owned(),
@@ -778,6 +780,7 @@ impl Deployment {
             restore_gap: false,
             mount_reuse: false,
             release_session: false,
+            parts: false,
             interaction,
             presence: None,
             authority: authority.to_owned(),
@@ -805,6 +808,7 @@ pub(crate) struct Lease {
     pub restore_gap: bool,
     pub mount_reuse: bool,
     pub release_session: bool,
+    pub parts: bool,
     pub interaction: commonfabric_core_protocol::interaction::Session,
     pub presence: Option<PresenceLimits>,
     pub authority: String,

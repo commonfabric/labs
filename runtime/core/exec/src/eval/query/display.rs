@@ -55,12 +55,15 @@ impl Read<'_, '_> {
             .templates
             .values()
             .filter(|t| t.view == view)
-            .flat_map(|t| t.holes.values())
-            .filter(|h| {
-                matches!(
-                    h.sink,
-                    SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title
-                )
+            .flat_map(|t| {
+                let links = t.holes.values().filter(|h| {
+                    matches!(
+                        h.sink,
+                        SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title
+                    )
+                });
+                let members = crate::client::projected::member_holes(t).map(|h| &t.holes[&h]);
+                links.chain(members)
             })
             .map(|h| h.field.0)
             .collect::<std::collections::BTreeSet<_>>();

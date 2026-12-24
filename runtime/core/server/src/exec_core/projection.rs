@@ -348,6 +348,10 @@ impl Read<'_> {
                     .selection
                     .directory
                     .is_some(),
+                self.roots
+                    .sessions
+                    .get(&self.actor.id)
+                    .is_some_and(|s| s.parts),
             )?;
             cold.controls.clone_from(&demand.controls);
             cold.deferred.clone_from(&demand.deferred);
@@ -948,7 +952,8 @@ impl Read<'_> {
                 &authority,
             );
             let audience = views::LinkAudience::new(self.store.members());
-            let mounts = if demand.project_children {
+            let mut parts = Default::default();
+            let mounts = if demand.project_children || demand.opens_parts {
                 // A mounted reader shares one authorized snapshot per projection.
                 // The parent browser policy receives only its own inputs.
                 let roster = std::cell::OnceCell::new();
@@ -980,6 +985,7 @@ impl Read<'_> {
                     &display,
                     self.host.publication.role_revision,
                 );
+                let draws = demand.project_children;
                 let mut children = mounts::Windows {
                     owners: Some(owners),
                     previous,
@@ -989,7 +995,7 @@ impl Read<'_> {
                     applied: &mut applied,
                     places: Default::default(),
                 };
-                mounts::collect(
+                parts = mounts::collect(
                     &mut children,
                     &evaluator,
                     request,
@@ -1000,12 +1006,13 @@ impl Read<'_> {
                     &with_members,
                 )
                 .ok_or("Child projection unavailable")?;
-                Some(children.places)
+                draws.then_some(children.places)
             } else {
                 views::check(evaluator, request, display, &result, dictionary)
                     .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
                 None
             };
+            views::release_parts(&mut result, &parts);
             self.release_links(
                 plan,
                 audience,
@@ -1289,12 +1296,14 @@ impl ExecSpaceCore {
                 .selection
                 .directory
                 .is_some(),
+            (host.roots.sessions.get(&actor.id)).is_some_and(|s| s.parts),
         )?;
         // These inputs have no historical representation in the row log.
         if collaborative::enabled(plan)
             || host.has_instances(policy.instance)
             || plan.reads_membership()
             || demand.project_children
+            || demand.opens_parts
             || demand.join_responses
             || !host.installations[&policy.instance].members.is_empty()
             || plan.inputs.values().any(|i| i.wish.is_some())

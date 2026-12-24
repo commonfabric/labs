@@ -71,7 +71,7 @@ export const Home = pattern((s: PatternState<State>)=>({
 
 /// A board that draws each instance it lists, beside its own note. It can list
 /// a board.
-const DRAWING: &str = r#"
+pub(super) const DRAWING: &str = r#"
 import {pattern, handler, UI, type PatternState, type InstanceRef, type Default}
     from "@commonfabric/pattern-language";
 type Entry = {profile: InstanceRef<{name: string}>};
@@ -85,7 +85,7 @@ export const Home = pattern((s: PatternState<State>)=>({
 
 /// A board with a public text and a private one of its own. Another engine
 /// prepares the page of a pattern with a text editor.
-const WRITING: &str = r#"
+pub(super) const WRITING: &str = r#"
 import {pattern, handler, UI, type PatternState, type InstanceRef, type Default, type Text,
     type Confidential, type CurrentPrincipal} from "@commonfabric/pattern-language";
 type Entry = {profile: InstanceRef<{name: string}>};
@@ -117,13 +117,13 @@ export const Card = pattern((s: PatternState<State>)=>({
 "#;
 
 /// An instance that exports no view.
-const BLANK: &str = r#"
+pub(super) const BLANK: &str = r#"
 import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
 export const Blank = pattern((s: PatternState<{name: Default<string, "Bo">}>)=>({name: s.name}));
 "#;
 
 /// A profile with a view of its own.
-const DRAWN: &str = r#"
+pub(super) const DRAWN: &str = r#"
 import {pattern, UI, type PatternState, type Default} from "@commonfabric/pattern-language";
 export const Profile = pattern((s: PatternState<{name: Default<string,"Ada">}>)=>({
     name: s.name, [UI]: <b>{s.name}</b>
@@ -248,23 +248,23 @@ impl PeerConnector for Peers {
 }
 
 /// A profile that a home on the consumer can refer to.
-struct Pair {
+pub(super) struct Pair {
     cluster: Arc<Cluster>,
-    source: Host,
-    consumer: Host,
+    pub(super) source: Host,
+    pub(super) consumer: Host,
     view: Arc<RemoteExports>,
     /// The owner's session on the server that holds the profile.
     owner: Client,
-    profile: Installed,
-    home: Installed,
+    pub(super) profile: Installed,
+    pub(super) home: Installed,
     /// The public key of the home's space, which an event names.
     space_key: Vec<u8>,
     /// The home's plan and its hash.
-    plan: (ExecutablePlan, PlanHash),
+    pub(super) plan: (ExecutablePlan, PlanHash),
 }
 
 /// Reads the plan of an instance that exports `note`, with its hash.
-async fn plan_of(host: &Host, installed: &Installed) -> (ExecutablePlan, PlanHash) {
+pub(super) async fn plan_of(host: &Host, installed: &Installed) -> (ExecutablePlan, PlanHash) {
     let mut peer = host.open(OWNER, installed.space()).await;
     peer.watch(1, installed, ["note"]).await;
     let hash = peer.image().await.provider_plan_hash;
@@ -282,7 +282,7 @@ impl Pair {
     }
 
     /// Starts with the profile on the server that `holder` names.
-    async fn start_with(holder: &str, home: &str, profile: &str) -> Self {
+    pub(super) async fn start_with(holder: &str, home: &str, profile: &str) -> Self {
         let cluster = Arc::new(Cluster::default());
         let view = Arc::new(RemoteExports::new(
             Arc::new(Peers(cluster.clone())),
@@ -325,7 +325,7 @@ impl Pair {
     }
 
     /// A session of `viewer` that a router brings to the home's space.
-    async fn session(&self, viewer: u8) -> Session {
+    pub(super) async fn session(&self, viewer: u8) -> Session {
         self.session_of(viewer, &ClientKind::Row).await
     }
 
@@ -431,7 +431,7 @@ impl Pair {
     }
 
     /// Puts the profile on the owner's home.
-    async fn add(&self, session: &mut Session, n: u8) {
+    pub(super) async fn add(&self, session: &mut Session, n: u8) {
         self.call(session, "add", self.reference(), n).await;
         session.committed().await;
     }
@@ -446,7 +446,7 @@ impl Pair {
     /// Creates a space on the consumer whose root runs `source`. `home` makes
     /// it the home of `client`. Its events use the identifiers from `n` to
     /// `n + 3`.
-    async fn install_root(
+    pub(super) async fn install_root(
         &self,
         client: &mut Client,
         n: u8,
@@ -548,7 +548,7 @@ impl Pair {
     }
 
     /// Creates an instance of `source` in the home's space.
-    async fn neighbor(&self, owner: &mut Client, n: u8, source: &str) -> Address {
+    pub(super) async fn neighbor(&self, owner: &mut Client, n: u8, source: &str) -> Address {
         let base = &self.home.base;
         let saved = self.consumer.save(owner, base, n, source).await;
         let args = json!({"lineage": saved["lineage"], "bindings": {}, "root": false});
@@ -581,7 +581,7 @@ impl Pair {
         call(&mut self.owner, &rename, json!({}), n).await;
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         drop(self.owner);
         self.consumer.stop().await;
         self.source.stop().await;
@@ -1044,7 +1044,7 @@ async fn a_directory_without_a_gate_refuses_to_read_other_servers() {
 }
 
 /// Lists `shown` on `board`, as client event `n`.
-async fn show(owner: &mut Client, board: &Address, shown: &Address, n: u8) {
+pub(super) async fn show(owner: &mut Client, board: &Address, shown: &Address, n: u8) {
     let args = json!({"profile": shown.to_string()});
     call(owner, &format!("{board}/add"), args, n).await;
 }

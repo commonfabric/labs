@@ -117,6 +117,9 @@ named features.
   and labels. Indices increase strictly. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
+  The optional `parts` feature says that the page opens the instances it shows
+  with subscriptions of their own. The server then sends the address of each
+  instance and draws none of them (CLIENT-41).
   The optional `lock-edits` feature allows a client to confirm declaration
   renames and retirements on a source save or preview in lock update mode.
   The client checks the offers in `welcome` before sending those decisions,

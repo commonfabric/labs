@@ -5,7 +5,7 @@
 use super::*;
 pub(super) use crate::exec_core::window::{ReadFailure, view_image};
 use crate::{
-    exec_core::{demand::passes_collection, install},
+    exec_core::{demand::passes_collection, embedded, install},
     protocol::{Dictionaries, ServerMessage, SubscribeMessage},
 };
 use commonfabric_core_exec::{
@@ -18,7 +18,7 @@ use commonfabric_core_exec::{
     space_instance::PrincipalId,
 };
 use commonfabric_core_kernel::{FactoredLabel, IntegrityPattern, Label};
-use commonfabric_core_store::schema::Value;
+use commonfabric_core_store::{instances::ExternalInstance, schema::Value};
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex, Weak},
@@ -286,8 +286,15 @@ pub(super) fn is_directory(installed: &InstancePlan) -> bool {
 fn project_windows(
     installed: &InstancePlan,
     assets: Option<&crate::http::PlanAssets>,
+    opens_parts: bool,
 ) -> Option<bool> {
+    // Only the server has the address of an instance that a row names.
+    let names_part = |plan: &ExecutablePlan| {
+        let mut templates = plan.templates.values();
+        opens_parts && templates.any(|t| client::projected::member_holes(t).next().is_some())
+    };
     if is_directory(installed)
+        || names_part(&installed.plan)
         || !installed.plan.interface.reviewed_writers.is_empty()
         || (installed.branch.is_some() && !installed.plan.sub_plans.is_empty())
         || installed.plan.templates.values().any(|template| {
@@ -314,7 +321,9 @@ fn project_windows(
     let mut plans = vec![];
     for hash in assets.delivery_hashes([installed.hash]).ok()? {
         let child = assets.entries.get(&hash)?.installed.verified();
-        if hash != installed.hash && crate::exec_core::demand::needs_mounted_window(&child) {
+        if hash != installed.hash
+            && (crate::exec_core::demand::needs_mounted_window(&child) || names_part(&child))
+        {
             return Some(true);
         }
         plans.push(child.executable());
@@ -400,6 +409,72 @@ impl Live {
             return None;
         };
         Some(canonical)
+    }
+
+    /// Where the instance of a reference is stored. `None` if it cannot be read.
+    fn part_target(&self, peer: &Peer, id: Id) -> Option<ExternalInstance> {
+        let external = self.reader.borrow_mut().read(|s| s.external_instance(id));
+        if let Some(target) = external.ok()? {
+            return Some(target);
+        }
+        let homes = &self.application.homes;
+        let target = homes.external(peer.session.principal, Some(&peer.verified), id);
+        Some(target.unwrap_or(ExternalInstance {
+            space: self.core.space_id(),
+            instance: id,
+        }))
+    }
+
+    /// The address of an instance that a page shows and opens itself. Whether
+    /// the person may open it is for the server that stores it to say.
+    pub(super) fn part_address(&self, peer: &Peer, id: Id) -> Option<String> {
+        embedded::address(&peer.authority, &self.part_target(peer, id)?)
+    }
+
+    /// Those who can see that `peer` opened `id`. `None` means nobody, also if
+    /// `peer` cannot open it.
+    pub(super) fn part_watchers(
+        &self,
+        peer: &Peer,
+        id: Id,
+        dependencies: &mut BTreeSet<[u8; 32]>,
+    ) -> Option<Label> {
+        dependencies.insert(*id.as_bytes());
+        // Nobody can be shown to read the reference while the plan and the
+        // members of the target are not known.
+        let unknown = Some(Label::default());
+        let Some(target) = self.part_target(peer, id) else {
+            return unknown;
+        };
+        if target.space == self.core.space_id() {
+            return self.watchers(peer, target.instance);
+        }
+        dependencies.insert(target.space);
+        if !peer.verified.covers(&target.space) {
+            return None;
+        }
+        let Some(directory) = self.application.directory.upgrade() else {
+            return unknown;
+        };
+        if directory.elsewhere(target.space) {
+            return unknown;
+        }
+        let source = self.source(target.space);
+        match source.as_ref().and_then(|s| s.slot.live.as_deref()) {
+            Some(live) => live.watchers(peer, target.instance),
+            None => unknown,
+        }
+    }
+
+    /// As [`Self::part_watchers`], for an instance of this space.
+    pub(in crate::directory) fn watchers(&self, peer: &Peer, id: Id) -> Option<Label> {
+        peer.read_access(self).filter(|role| role.can_read())?;
+        self.visible_instance(peer, id, None)?;
+        let members = self.core.store().members();
+        self.inspect_plan(peer, *id.as_bytes(), |_, plan| {
+            embedded::watchers(plan, members)
+        })
+        .unwrap_or_else(|| Some(Label::default()))
     }
 
     pub(super) fn release_links(
@@ -1283,10 +1358,11 @@ impl Subscription {
         let labels = &mut projection.labels;
         let world = &mut projection.world;
         let project = if browser {
-            project_windows(installed, assets)?
+            project_windows(installed, assets, peer.verified.parts)?
         } else {
             plan.views[&request.view].template.is_some()
         };
+        let mut parts = views::PartAddresses::default();
         let mut image = if let Some(inputs) = projection.page.take() {
             let installed = installed.checked()?;
             let identity = live.application.identity.clone();
@@ -1429,7 +1505,7 @@ impl Subscription {
                 if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
                     return None;
                 }
-                collected?;
+                parts = collected?;
             }
             if browser {
                 let check = if project {
@@ -1459,6 +1535,7 @@ impl Subscription {
                 }
             }
         }
+        views::release_parts(&mut image, &parts);
         if browser && cursor::check_loads() && !projection.narrowed {
             // The reference read must not inherit cached destination decisions.
             live.release_links(peer, plan, &mut image, dependencies);
