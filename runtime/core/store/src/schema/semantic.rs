@@ -58,7 +58,7 @@ pub(super) enum VectorKind {
     Embedding(String),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) enum ReferenceShape {
     Row(Box<SemanticType>),
     Field(Box<SemanticType>, u32),
@@ -72,6 +72,28 @@ pub(super) enum ReferenceShape {
     Verb(Box<SemanticType>),
     Instance(u32),
 }
+
+/// The number of the contract of an instance or a pattern does not count. What is
+/// stored is only the reference.
+impl PartialEq for ReferenceShape {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Instance(_), Self::Instance(_)) | (Self::Pattern(_), Self::Pattern(_)) => true,
+            (Self::Row(a), Self::Row(b))
+            | (Self::Collection(a), Self::Collection(b))
+            | (Self::Output(a), Self::Output(b))
+            | (Self::Query(a), Self::Query(b))
+            | (Self::Verb(a), Self::Verb(b)) => a == b,
+            (Self::Field(a, x), Self::Field(b, y))
+            | (Self::Writable(a, x), Self::Writable(b, y)) => a == b && x == y,
+            (Self::Members(x), Self::Members(y)) => x == y,
+            (Self::PerRow(x, a), Self::PerRow(y, b)) => x == y && a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ReferenceShape {}
 
 impl FieldTypeShape {
     pub(super) fn derive(plan: &ExecutablePlan, field: &FieldType) -> Result<Self, &'static str> {

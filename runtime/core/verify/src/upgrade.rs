@@ -572,7 +572,7 @@ impl UpgradePlan {
                 if !mapped
                     && (base.ty.optional && !slot.ty.optional
                         || base.nested_path != slot.nested_path
-                        || !old.accepts_export(base.ty.ty, new, slot.ty.ty))
+                        || !old.keeps_stored(base.ty.ty, new, slot.ty.ty))
                 {
                     return Err(IncompatibleTypeWithoutMigration(target));
                 }

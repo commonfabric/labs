@@ -308,17 +308,17 @@ impl Frame {
         }
         use commonfabric_core_exec::eval::member::Member;
         let mut queries = Vec::new();
+        // A call of a method, or a read of a list, that the provider does not give
+        // finds no source and is refused.
         for (id, contract) in site.methods(reader) {
-            if site.selected.is_some() && reader.member_query(contract, &provider.plan).is_none() {
-                return Err("Mismatched provider query".into());
+            if reader.member_query(contract, &provider.plan).is_some() {
+                queries.push(Member::Method(id));
             }
-            queries.push(Member::Method(id));
         }
         for (id, field) in site.windows(reader) {
-            if reader.array_result(field, &provider.plan).is_none() {
-                return Err("Mismatched window source".into());
+            if reader.array_result(field, &provider.plan).is_some() {
+                queries.push(Member::Window(id));
             }
-            queries.push(Member::Window(id));
         }
         let audience = source_labels
             .as_ref()
@@ -373,6 +373,10 @@ impl Frame {
     /// and cached exports. Each lookup returns a value in the reader's
     /// dictionary, or why the reader gets none. `sourced` says that window
     /// reads ask the provider, so an array read only that way is not copied.
+    ///
+    /// Either plan can have changed since the reader stored the reference. A
+    /// field that the provider does not give is unavailable, and the others keep
+    /// their values (VIEW-79).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn project_exports(
         reader: &VerifiedPlan,
@@ -397,9 +401,6 @@ impl Frame {
             role,
             audience,
         } = site;
-        if selected.is_none() && !reader.accepts_slot(interface, provider) {
-            return Err("Mismatched instance".into());
-        }
         if !role.can_read() {
             return Err("Unavailable instance".into());
         }
@@ -413,7 +414,8 @@ impl Frame {
                 continue;
             }
             let slot = (handle, interface, Some(field));
-            if sourced && reader.window_only(interface, field) {
+            let fits = reader.gives_field(required, provider);
+            if fits && sourced && reader.window_only(interface, field) {
                 windows.push(slot);
                 continue;
             }
@@ -455,7 +457,9 @@ impl Frame {
                 .outputs
                 .iter()
                 .find(|(_, out)| out.name.accepts(&required.name));
-            let value = if let Some((view, output)) = output {
+            let value = if !fits {
+                Err(Unreadable::Refused(audience.clone()))
+            } else if let Some((view, output)) = output {
                 let column = output
                     .fields
                     .values()

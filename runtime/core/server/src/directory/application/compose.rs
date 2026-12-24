@@ -1289,9 +1289,6 @@ impl Live {
         }
         let provider = Program::load(self, &target)?;
         let pd = provider.declaration();
-        if target.plan.interface.delegate.is_none() && !reader.accepts_slot(interface, &pd.plan) {
-            return None;
-        }
         let mut execution = self.execution();
         execution.capture = Some(Capture::Provider);
         let current = execution.project_with(
@@ -1409,9 +1406,6 @@ impl Live {
         }
         let provider = Program::load(live, &target)?;
         let pd = provider.declaration();
-        if target.plan.interface.delegate.is_none() && !reader.accepts_slot(interface, &pd.plan) {
-            return None;
-        }
         let trail = if external.is_some() {
             trail.leave(*id.as_bytes())?
         } else {
@@ -2058,6 +2052,7 @@ impl Live {
         let mut counters = Default::default();
         let mut providers = BTreeMap::new();
         let mut exports = BTreeMap::new();
+        let mut missing = BTreeMap::new();
         for (id, edges) in targets {
             current.dependencies.insert(*id.as_bytes());
             let external = self
@@ -2414,7 +2409,21 @@ impl Live {
                         existence.clone(),
                     ),
                 );
+                // What the instance does not give, as in `project_exports`.
+                let missing = missing.entry((interface, target.hash)).or_insert_with(|| {
+                    let fields = contract.outputs.iter();
+                    fields
+                        .filter(|(_, required)| !d.plan.gives_field(required, &pd.plan))
+                        .map(|(&export, _)| export)
+                        .collect::<std::collections::BTreeSet<_>>()
+                });
                 for (&export, required) in &contract.outputs {
+                    if missing.contains(&export) {
+                        let slot = (id, interface, Some(export));
+                        host.world.member_values.remove(&slot);
+                        host.world.member_unavailable.insert(slot, flag(true));
+                        continue;
+                    }
                     let Some(name) = pd.projection_name(&d.plan, required).ok()? else {
                         let slot = (id, interface, Some(export));
                         host.world.member_values.insert(

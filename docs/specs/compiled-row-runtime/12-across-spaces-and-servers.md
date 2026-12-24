@@ -637,7 +637,11 @@ fields may carry.
 
 - **XSPACE-37.** A binding is checked against the contract when it is made
   and when either plan is upgraded. An export that does not satisfy what the
-  consumer's plan expects fails the binding.
+  consumer's plan expects fails the binding. A reference that a row holds is
+  no binding, and an upgrade does not check it. A field that the plan asks
+  for and that such an instance does not give is unavailable where the plan
+  reads it (VIEW-79). The other fields of the instance, its view and the
+  other rows are not affected.
 - **XSPACE-38.** When a binding is made, fields are matched by exported
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never

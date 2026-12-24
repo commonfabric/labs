@@ -2142,5 +2142,7 @@ lineage in the space. Preview it with `cf check "$space" main.tsx --lock root.lo
 Use the sections and names in the diagnostic. Pass `--rename SECTION:OLD=NEW`
 to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.
 Repeat the same flags with `cf save` after reviewing the changes. Only a
-successful save updates the lock. See [Spaces and source](../../development/cf.md#spaces-and-source)
+successful save updates the lock. You can change what the source asks of the
+instances that its rows refer to, as the `Shown` in `InstanceRef<Shown>`. If a stored
+instance does not give one of these fields, only what reads that field is empty. See [Spaces and source](../../development/cf.md#spaces-and-source)
 for revision guards and examples.

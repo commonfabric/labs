@@ -821,6 +821,19 @@ fn a_check_reports_each_rename_and_addition_with_its_id() {
     );
 }
 
+/// The compiler makes these names from the members of the contract.
+#[test]
+fn a_changed_contract_needs_no_decision() {
+    let asks = |contract: &str| Declarations {
+        exports: vec![format!("interface:{contract}"), "title".into()],
+        ..Default::default()
+    };
+    let lock = initial(&asks("a"));
+    let (next, _) = reconciled(LockMode::Update, Some(&lock), &asks("b"), &[]).unwrap();
+    assert_eq!(next.exports.retired, [lock.exports.active["interface:a"]]);
+    assert_eq!(next.exports.active["title"], lock.exports.active["title"]);
+}
+
 #[test]
 fn a_replaced_field_needs_a_rename_or_a_retirement() {
     let items = |field: &str| Declarations {

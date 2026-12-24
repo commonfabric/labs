@@ -152,6 +152,14 @@ fn compatible(
     compatible_unless(&mut seen, budget, plan, local, imported, remote)
 }
 
+/// What a comparison does with the contracts of instance and pattern references.
+#[derive(Clone, Copy, PartialEq)]
+enum Contracts {
+    Compare,
+    /// Each use of a stored reference checks what it needs of it (DATA-78).
+    CheckAtUse,
+}
+
 /// Compares two types, apart from the pairs in `accepted`. The pairs it
 /// compares are added there, also when it does not accept them all.
 pub(super) fn compatible_unless(
@@ -162,7 +170,19 @@ pub(super) fn compatible_unless(
     imported: &ExecutablePlan,
     remote: TypeId,
 ) -> Check<bool> {
-    let mut pairs = vec![(local, remote)];
+    let types = (local, remote);
+    alike(accepted, budget, plan, imported, types, Contracts::Compare)
+}
+
+fn alike(
+    accepted: &mut TypePairs,
+    budget: &schema::Budget,
+    plan: &ExecutablePlan,
+    imported: &ExecutablePlan,
+    types: (TypeId, TypeId),
+    contracts: Contracts,
+) -> Check<bool> {
+    let mut pairs = vec![types];
     while let Some((local, remote)) = pairs.pop() {
         budget.charge(1)?;
         if accepted.insert((local, remote), true).is_some() {
@@ -187,7 +207,7 @@ pub(super) fn compatible_unless(
             .types
             .get(remote.0 as usize)
             .ok_or(UnknownType(remote))?;
-        if !shape(budget, plan, local, imported, remote, &mut pairs)? {
+        if !shape(budget, plan, local, imported, remote, contracts, &mut pairs)? {
             return Ok(false);
         }
     }
@@ -200,6 +220,7 @@ fn shape(
     local: &TypeDef,
     imported: &ExecutablePlan,
     remote: &TypeDef,
+    contracts: Contracts,
     pairs: &mut Vec<(TypeId, TypeId)>,
 ) -> Check<bool> {
     match (local, remote) {
@@ -240,6 +261,22 @@ fn shape(
         (TypeDef::Row { fields: l }, TypeDef::Row { fields: r }) => {
             return Ok(fields(l, r, pairs));
         }
+        (
+            TypeDef::Reference {
+                kind: RefKind::Instance { .. },
+            },
+            TypeDef::Reference {
+                kind: RefKind::Instance { .. },
+            },
+        )
+        | (
+            TypeDef::Reference {
+                kind: RefKind::PatternRef { .. },
+            },
+            TypeDef::Reference {
+                kind: RefKind::PatternRef { .. },
+            },
+        ) if contracts == Contracts::CheckAtUse => {}
         (TypeDef::Reference { kind: l }, TypeDef::Reference { kind: r }) => {
             return reference(budget, plan, l, imported, r, pairs);
         }
@@ -602,6 +639,15 @@ impl VerifiedPlan<'_> {
         self.slot_members(contract, provider, None)
     }
 
+    /// Whether the provider gives a field of an interface, or this plan can do
+    /// without it.
+    pub fn gives_field(&self, field: &ContractField, provider: &VerifiedPlan<'_>) -> bool {
+        field.ty.optional
+            || matches!(self.types[field.ty.ty.0 as usize], TypeDef::Optional { .. })
+            || self.field_result(field, provider).is_some()
+            || self.copies_field(field, provider)
+    }
+
     fn slot_members(
         &self,
         contract: &MinimumInterface,
@@ -611,8 +657,7 @@ impl VerifiedPlan<'_> {
         let forwarded =
             |name: &ExportName| inherited.filter(|_| !provider.interface.declares_member(name));
         contract.outputs.values().all(|f| {
-            f.ty.optional
-                || matches!(self.types[f.ty.ty.0 as usize], TypeDef::Optional { .. })
+            self.gives_field(f, provider)
                 || forwarded(&f.name).is_some_and(|m| {
                     m.outputs.values().any(|p| {
                         p.name.accepts(&f.name)
@@ -620,8 +665,6 @@ impl VerifiedPlan<'_> {
                             && self.forwarded_field(f, provider, p)
                     })
                 })
-                || self.field_result(f, provider).is_some()
-                || self.copies_field(f, provider)
         }) && contract.queries.values().all(|query| {
             // Row contracts belong to template mounts and durable queries.
             // Only a value-returning method calls an output on the provider.
@@ -793,6 +836,21 @@ impl PlanSchema<'_> {
             local,
             provider.plan,
             remote,
+        )
+        .unwrap_or(false)
+    }
+
+    /// Checks that a stored value of the type `local` is one of the type `remote`
+    /// of the next version. The contract of an instance or a pattern that the value
+    /// refers to can be another one.
+    pub fn keeps_stored(&self, local: TypeId, next: &PlanSchema<'_>, remote: TypeId) -> bool {
+        alike(
+            &mut TypePairs::new(),
+            &schema::Budget::default(),
+            self.plan,
+            next.plan,
+            (local, remote),
+            Contracts::CheckAtUse,
         )
         .unwrap_or(false)
     }

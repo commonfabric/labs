@@ -1,0 +1,204 @@
+//! Saves of a source that asks another interface of the instances that it stores
+//! or that are bound to it.
+
+use super::{
+    instance_bindings::{instance, pattern, upgrade},
+    part_lookups::{Tab, call, times},
+    *,
+};
+use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_protocol::argument::Argument;
+
+/// An instance of this source gives a title and a note. Without the note, it gives
+/// less than the page comes to ask for.
+const PEER: &str = r#"
+import {pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{name:string}>)=>({title:s.name,note:"note of "+s.name,[UI]:<p>{s.name}</p>}));
+"#;
+
+/// Makes cards that give the same, and stores them and the cards of others. Shows
+/// each card with its title, and the title of the instance that is bound to it.
+const PAGE: &str = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+interface Shown {title:string}
+type State = {peer?:InstanceRef<Shown>;cards:Default<{card?:InstanceRef<Shown>}[],[]>};
+const Card = pattern((s:PatternState<{name:string}>)=>({title:s.name,note:"note of "+s.name,[UI]:<b>{s.name}</b>}));
+const add = handler<{name:string},State>(({name},s)=>{
+    const card:InstanceRef<Shown> = Card({name});
+    s.cards.push({card});
+});
+const keep = handler<{card:InstanceRef<Shown>},State>(({card},s)=>{s.cards.push({card});});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), keep:keep(s),
+    peer:s.peer===undefined ? "none" : s.peer.title,
+    cards:s.cards.map(c=>({text:c.card?.title ?? "none"})),
+    [UI]:<ul>{s.cards.map(c=><li>{c.card}<i>{c.card?.title}</i></li>)}</ul>
+}));
+"#;
+
+fn asking(shown: &str) -> String {
+    PAGE.replace("{title:string}", shown)
+        .replace("s.peer.title", "s.peer.note")
+        .replace("c.card?.title", "c.card?.note")
+}
+
+/// Asks for the note of each card too.
+fn with_notes() -> String {
+    let text = "text:c.card?.title ?? \"none\"";
+    PAGE.replace("{title:string}", "{title:string;note:string}")
+        .replace(text, &format!("{text},note:c.card?.note ?? \"none\""))
+        .replace("<i>{c.card?.title}</i>", "<i>{c.card?.note}</i>")
+}
+
+struct Room {
+    _dir: tempfile::TempDir,
+    server: Server,
+    owner: Socket,
+    space: Space,
+    app: Space,
+    lock: PlanLock,
+    events: u8,
+    revision: u64,
+}
+
+impl Room {
+    /// Binds the page to an instance of this source with the name "Ada".
+    async fn new(peer: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = serde_json::json!({
+            "creators": {(did(&id(1))): 2},
+            "sender_role": true,
+            "invitation_lifetime_ms": 60_000,
+            "invitation_by_secret": true
+        });
+        std::fs::write(dir.path().join("creation.json"), policy.to_string()).unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        let space = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+        let lock = pattern(&mut owner, space, PAGE, 1).await;
+        let mut room = Self {
+            _dir: dir,
+            server,
+            owner,
+            space,
+            app: space,
+            lock,
+            events: 1,
+            revision: 0,
+        };
+        let peer = room.peer(space, peer, "Ada").await;
+        let n = room.next();
+        let bound = [("peer", Value::Ref(peer.1))];
+        room.app = instance(&mut room.owner, space, &room.lock, n, &bound).await;
+        room
+    }
+
+    fn next(&mut self) -> u8 {
+        self.events += 1;
+        self.events
+    }
+
+    async fn peer(&mut self, space: Space, source: &str, name: &str) -> Space {
+        let n = self.next();
+        let lock = pattern(&mut self.owner, space, source, n).await;
+        let n = self.next();
+        let name = [("name", Value::text(&name.into()))];
+        instance(&mut self.owner, space, &lock, n, &name).await
+    }
+
+    async fn call(&mut self, verb: &str, name: &str, value: Argument) {
+        let n = self.next();
+        call(&mut self.owner, self.app, verb, n, vec![(name, value)]).await;
+    }
+
+    async fn add(&mut self, name: &str) {
+        self.call("add", "name", Argument::Text(name.into())).await;
+    }
+
+    /// Saves the page again, unless the bound instance does not fit it.
+    async fn save(&mut self, source: &str) -> bool {
+        let n = self.next();
+        self.revision += 1;
+        let (space, revision) = (self.space, self.revision);
+        match upgrade(&mut self.owner, space, source, &self.lock, n, revision).await {
+            SaveResult::Accepted { lock, .. } => {
+                self.lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+                true
+            }
+            SaveResult::Rejected { diagnostics } => {
+                assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+                let message = &diagnostics[0].message;
+                assert!(message.starts_with("ConsumerContractBroken"), "{message}");
+                self.revision -= 1;
+                false
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Counts texts in what an export of the page gives.
+    async fn read<const N: usize>(&mut self, name: &str, texts: [&str; N]) -> [usize; N] {
+        let view = self.lock.views.active[&format!("entry#Page.{name}")];
+        let rows = rows(&mut self.owner, self.app, view, None).await;
+        texts.map(|text| times(&rows, text))
+    }
+}
+
+#[tokio::test]
+async fn a_source_can_ask_another_interface_of_its_instances() {
+    let mut room = Room::new(PEER).await;
+    room.add("one").await;
+    assert_eq!(room.read("peer", ["Ada"]).await, [1]);
+    assert_eq!(room.read("cards", ["one"]).await, [1]);
+    // Asks for more, and then for something else than at first.
+    for shown in ["{title:string;note:string}", "{note:string}"] {
+        assert!(room.save(&asking(shown)).await);
+        assert_eq!(room.read("peer", ["note of Ada"]).await, [1]);
+        assert_eq!(room.read("cards", ["note of one"]).await, [1]);
+    }
+    assert!(room.save(PAGE).await);
+    room.add("two").await;
+    assert_eq!(room.read("peer", ["Ada", "note"]).await, [1, 0]);
+    assert_eq!(room.read("cards", ["one", "two", "note"]).await, [1, 1, 0]);
+}
+
+/// The save does not look at the stored cards. What a card does not give is missing
+/// where the page reads it, and nothing else is.
+#[tokio::test]
+async fn a_stored_instance_can_give_less_than_its_page_asks() {
+    let less = PEER.replace("note:\"note of \"+s.name,", "");
+    let mut room = Room::new(PEER).await;
+    let far = (id(11), create(&mut room.owner, &genesis(11, 1, 8)).await);
+    room.add("Ann").await;
+    let bob = room.peer(room.space, &less, "Bob").await;
+    let cem = room.peer(far, &less, "Cem").await;
+    for card in [
+        Argument::Handle(bob.1),
+        Argument::ExternalInstance {
+            space: cem.0,
+            instance: cem.1,
+        },
+    ] {
+        room.call("keep", "card", card).await;
+    }
+    let texts = ["Ann", "Bob", "Cem", "note of Ann", "note"];
+    assert_eq!(room.read("cards", texts).await, [1, 1, 1, 0, 0]);
+    let (_, page) = Tab::open(&room.server, "the titles", room.app, &room.lock).await;
+    assert_eq!(texts.map(|text| times(&page, text)), [2, 2, 2, 0, 0]);
+    assert!(room.save(&with_notes()).await);
+    assert_eq!(room.read("cards", texts).await, [2, 1, 1, 1, 1]);
+    let (_, page) = Tab::open(&room.server, "the notes", room.app, &room.lock).await;
+    assert_eq!(texts.map(|text| times(&page, text)), [2, 1, 1, 1, 1]);
+    room.add("Dan").await;
+    assert_eq!(room.read("cards", ["Dan", "note of Dan"]).await, [2, 1]);
+    assert!(room.save(PAGE).await);
+    assert_eq!(room.read("cards", texts).await, [1, 1, 1, 0, 0]);
+}
+
+#[tokio::test]
+async fn a_source_cannot_ask_more_than_a_bound_instance_gives() {
+    let less = PEER.replace("note:\"note of \"+s.name,", "");
+    let mut room = Room::new(&less).await;
+    assert!(!room.save(&asking("{title:string;note:string}")).await);
+    assert_eq!(room.read("peer", ["Ada"]).await, [1]);
+}

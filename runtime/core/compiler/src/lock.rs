@@ -783,12 +783,15 @@ impl Reconcile<'_> {
                 "invalid retirement",
             )?;
         }
+        // The compiler makes the name of a contract from its members. An author does
+        // not know it, and nothing that is stored depends on its number.
+        let made = |name: &str| label(name) || key == "exports" && name.starts_with("interface:");
         if !self.mode.keeps_numbers() {
             let missing: Vec<_> = scope
                 .active
                 .keys()
                 .filter(|n| {
-                    !label(n)
+                    !made(n)
                         && !is_slice(key, n)
                         && !declared.contains(*n)
                         && !confirmed.contains(*n)
@@ -798,7 +801,7 @@ impl Reconcile<'_> {
             if !missing.is_empty() {
                 let added: Vec<_> = declared
                     .iter()
-                    .filter(|n| !label(n) && !scope.active.contains_key(*n))
+                    .filter(|n| !made(n) && !scope.active.contains_key(*n))
                     .cloned()
                     .collect();
                 if !added.is_empty() {
