@@ -244,7 +244,10 @@ and this section is built on its proposal.
      starts the turn the request holds. A request delivered twice opens
      one session. The worker captures no command, so it presents no
      evidence with a part, and a request holds no direct command
-     (AGENT-50). A part whose label names another person or an outside
+     (AGENT-50). The session's snapshot holds the number that the queue lists
+     for the request (EFFECT-55), so a resumed run and each child of the run
+     have it too, and every provider that connects for them states it
+     (CONN-8). A part whose label names another person or an outside
      source is quoted material, and every other part is context. The schema
      of the result is the pattern's text. It is a part of the prompt with
      the request's response label, and none of its words are in a message

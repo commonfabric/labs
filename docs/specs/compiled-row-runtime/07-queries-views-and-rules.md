@@ -770,7 +770,8 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   principal of the person whose event began the chain that made it due, because
   a run works for one person. For this the chain goes on through the events and
   the answers that an event leads to, also through those of the creator, while
-  VIEW-70 counts from each answer anew. Where a rule or one of its events waits
+  VIEW-70 counts from each answer anew, but not from each act of a run. Where a
+  rule or one of its events waits
   for a request, the host records who began the chain, so the answer makes
   `agent` calls due for that person and not for the creator. An evaluation
   starts every `agent` call that is due in the instance for one person, also a
@@ -885,8 +886,18 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   read.
 - **VIEW-70.** An event carries the number of rule firings between it and
   the gesture, response, or schedule that started the chain. The engine
-  sets that number when it creates the firing, and no caller supplies it. A
-  firing past a stated limit is refused and recorded. A change that wakes a
+  sets that number when it creates the firing. A firing past a stated limit is
+  refused and recorded, and the error of its call says that the count starts
+  again when a person acts. What a run of an `agent` call does goes on from the
+  number of the firing that started the run, so agents that start each other
+  stop at the limit. For this the request holds that number (EFFECT-55), and
+  the harness states it when it opens a session for the run or for a child of
+  it (CONN-8). All firings that follow one act of the run have the same number,
+  however many they are. A number that a session states can only bring the limit
+  nearer to what the session causes. A session that states none counts from
+  zero, as the session of a person does. So the limit stops a loop that nobody
+  intended, and not an agent that wants one. A result that a run records is a
+  response and starts the count again. A change that wakes a
   rule in another space passes its number on, so a chain through several
   spaces has the same limit. An evaluation reads the last state of every space
   that it watches. If changes of other spaces wait, it counts from the least
@@ -963,7 +974,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | A collection grows until its rule's trigger query passes a bound, the rule never fires again, and nothing reports it | VIEW-95 | T-VIEW-15 | |
 | A rule takes another space that is occupied for a moment for a refusal, and never fires for that change | VIEW-95 | T-VIEW-15 | |
 | One row of a shared list that a writer may not read, that faults, or that is expensive stops the events of all rows, or shows in the event of another row | VIEW-110 | T-VIEW-30 | |
-| Changes to one key coalesce only when they arrive in one call, and the depth of a chain is whatever the caller says | VIEW-64, VIEW-70 | T-VIEW-15 | C-139 |
+| Changes to one key coalesce only when they arrive in one call, and a caller can make a chain longer than the limit by stating a lower depth | VIEW-64, VIEW-70 | T-VIEW-15 | C-139 |
 | Pending firings are kept in a journal that a second engine over the same store overwrites, so firings are lost and an identifier is reused | VIEW-65, STORE-13, STORE-19 | T-VIEW-15, T-STORE-4 | C-139 |
 | A rule reported as halted fires again, and a rule's writes and removals skip the checks a handler's writes pass | VIEW-67, VIEW-75 | T-VIEW-15 | C-139 |
 | A sorted window breaks a tie by row identifier where JavaScript's stable sort keeps the input's order, so the author sees another row | VIEW-2 | T-VIEW-21 | D-007 |
@@ -1053,7 +1064,10 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   is killed between a triggering commit and its firing, the space is opened
   by a new process that admits a new event first, and the rule fires
   exactly once with an unused ingress identifier. A rule's output fed back
-  to its own trigger stops at the limit. With a budget of 6 and a handler
+  to its own trigger stops at the limit. So do runs of `agent` calls that each
+  make the next one due, and an act of a person in the same instance then starts
+  a run again. Two runs at work at the same time keep their own numbers, and a
+  run that adds 40 rows starts a run for each. With a budget of 6 and a handler
   that costs 5, fifty triggers run the handler once per interval and charge
   every run. A rule whose principal lost access does not fire, and fires
   again only after access returns. A rule's write that the commit check

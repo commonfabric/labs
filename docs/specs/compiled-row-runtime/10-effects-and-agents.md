@@ -595,6 +595,9 @@ and the server treats its events as it treats any session's.
   (300,000 by default). Only the current claimant can `recordResult`.
   The response confidentiality bounds writes to the request (IDENT-26).
   Completion supplies the durable response to the original effect.
+  The row also holds the number of the firing that made the request (VIEW-70).
+  The export `hops` lists it for each pending or claimed row. A request that is
+  not listed there counts from zero.
   The server opens no connection to the harness.
 
   The requester ends a request with the verb `cancel` and deletes an ended

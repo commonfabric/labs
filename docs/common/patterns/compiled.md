@@ -1615,6 +1615,14 @@ the `agent` calls of the instance and the calls in the scope of a person, with
 the error `policy`. To go on without the creator, another person makes a new
 instance.
 
+The events that calls send can make other calls due, and an agent can change
+data that starts the next agent. A chain of calls ends after 32 steps. The next
+call is not sent, and its `error` says that the count starts again when a person
+acts. Show `error` where the person sees the call, so that they learn why the
+work stopped. An agent that adds many rows is one step in the chain of each row.
+The answer of a model or a service and the result of an `agent` call start the
+count again, so make sure that a chain through answers comes to an end.
+
 An order can be private to some members, so that the creator may not read it.
 Write the callback so that this does not stop the other rows:
 
