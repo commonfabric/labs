@@ -1,7 +1,7 @@
 //! Durable rule provenance and the handoff to the directory's rule queue.
 
 use super::{Result, Store};
-use crate::events::EventTarget;
+use crate::events::{EventTarget, PrincipalId};
 
 impl Store {
     /// A rule firing changes the pending event's batch when it settles. Preserve
@@ -17,7 +17,8 @@ impl Store {
                 'retain_rule_origins','outbox_origins','remember_rule_source',
                 'deferred_issue_scans','finish_deferred_scan','issue_writers',
                 'queued_issues','issue_cause','consume_queued_issue',
-                'issue_sources','consume_issue_source'))=14
+                'issue_sources','issue_source','consume_issue_source',
+                'request_causes'))=16
         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN
             ('remember_issue_scan','remember_deferred_issue_source','remember_issue_source',
              'issue_scans','consume_issue_writer'))
@@ -101,6 +102,27 @@ impl Store {
                 |r| r.get(0),
             )?
             .pop())
+    }
+
+    /// The people whose chains wait for the answer to a request, in the order in
+    /// which they came to it. `request` is the identifier of the stored response,
+    /// or the random seed of the event of a call that made the request.
+    pub fn request_causes(&self, request: &[u8; 32]) -> Result<Vec<PrincipalId>> {
+        self.db.query(
+            "SELECT person FROM request_causes WHERE request=? ORDER BY rowid",
+            [request],
+            |r| r.get(0).map(PrincipalId),
+        )
+    }
+
+    /// Whether an event that `batch` caused has not been sent.
+    pub fn holds_issues(&self, batch: u64) -> Result<bool> {
+        let held: Vec<bool> = self.db.query(
+            "SELECT EXISTS(SELECT 1 FROM issue_sources WHERE source=?)",
+            [batch as i64],
+            |r| r.get(0),
+        )?;
+        Ok(held == [true])
     }
 
     /// Returns markers in deterministic order for the cause being settled.
@@ -252,6 +274,8 @@ const ORIGINS: &str = "
       WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
       BEGIN DELETE FROM queued_issues WHERE target=NEW.target; END;
       CREATE TABLE IF NOT EXISTS issue_sources(target BLOB PRIMARY KEY,source INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS issue_source ON issue_sources(source);
+      CREATE TABLE IF NOT EXISTS request_causes(request BLOB, person BLOB, PRIMARY KEY(request, person));
       CREATE TRIGGER IF NOT EXISTS consume_issue_source AFTER INSERT ON events
       WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
       BEGIN

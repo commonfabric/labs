@@ -12,7 +12,7 @@ if [[ ${1:-} != browser ]]; then
     import {linkTool} from "../../../runtime/client/scripts/native-fixture.ts";
     const base=Deno.cwd();
     await linkTool(base+"/verify.rs",base+"/.work/verify","commonfabric-compiler",
-      ["--offline","-p","commonfabric-core-compiler"]);
+      ["--offline","--workspace","--bin","commonfabric-compiler"]);
   '
   deno run -A --frozen test/compare.ts main.tsx portable.tsx open.tsx catalog.tsx pieces.tsx probes/*.tsx ../survey/fabrichat/main.tsx
   if [[ ${1:-} == compare ]]; then exit 0; fi
@@ -25,7 +25,7 @@ deno eval --frozen '
   const base=Deno.cwd();
   await buildFixture(base+"/.work",base+"/../../../runtime/client/demo/fixtures.rs");
   await linkTool(base+"/members.rs",base+"/.work/members","commonfabric-row-server",
-    ["--offline","-p","commonfabric-core-server","-p","commonfabric-core-compiler"]);
+    ["--offline","--workspace","--bin","commonfabric-row-server","--bin","commonfabric-compiler"]);
 '
 
 # The stock Wasm packaging step fixes its target directory under runtime/core.

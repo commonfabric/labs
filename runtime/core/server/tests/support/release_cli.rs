@@ -130,7 +130,7 @@ pub fn setup(root: &Path) -> PathBuf {
             .parent()
             .unwrap();
         let mut build = Command::new(env!("CARGO"));
-        build.args(["build", "--locked", "-p", "commonfabric-core-cf"]);
+        build.args(["build", "--locked", "--workspace", "--bin", "cf"]);
         if bin.ends_with("release") {
             build.arg("--release");
         }

@@ -188,22 +188,23 @@ describe("openDirectory()", () => {
           { kind: "text", value },
         ]),
       );
-      const update = row(1, {
-        spaces: { kind: "array", items: [{ kind: "record", fields }] },
-      });
+      // Neither of the first two answers settles the event.
+      const answers = [
+        { kind: "busy", retryAfterMs: 1 },
+        { kind: "rejected", reason: { class: "unavailable" } },
+        { kind: "committed" },
+      ];
+      const sent: unknown[] = [];
       const driver = {
         describe(instance: string) {
           expect(instance).toBe(local.instance);
           return description;
         },
-        read(view: number, options: unknown, api: unknown) {
-          expect(view).toBe(2);
-          expect(options).toEqual({ instance: list.instance, projection: [1] });
+        list(view: unknown, options: unknown, api: unknown) {
+          expect(view).toBe(description.exports[0]);
+          expect(options).toEqual({ instance: list.instance });
           expect(api).toBe(description);
-          return {
-            hasMore: false,
-            edits: [{ kind: "place", id: update.id, at: 0 }, update],
-          };
+          return [{ kind: "record", fields }];
         },
         event(
           handler: number,
@@ -219,7 +220,8 @@ describe("openDirectory()", () => {
             eventId: "event",
             binding: { instance: verb.instance, planHash: verb.planHash },
           });
-          return { kind: "committed" };
+          sent.push(event);
+          return answers.shift();
         },
       };
       const directory = await openDirectory(
@@ -236,6 +238,8 @@ describe("openDirectory()", () => {
       expect((await directory.acknowledge("run", "step", "event")).kind).toBe(
         "committed",
       );
+      expect(sent.length).toBe(3);
+      expect(new Set(sent).size).toBe(1);
     });
   }
 });

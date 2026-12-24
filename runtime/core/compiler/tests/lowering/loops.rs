@@ -439,8 +439,8 @@ open: {open} }}; }});"#
     ))
 }
 
-/// The body of a function whose number `limit` decides how its loop ends.
-const LIMITED: [&str; 7] = [
+/// The body of a function whose number `limit` decides how the function ends.
+const LIMITED: [&str; 9] = [
     "let n = 0; while (true) { if (limit > n) break; n++; } return 0;",
     "let n = 0; do { if (limit > n) break; n++; } while (n < 3); return 0;",
     "let n = 0; do { n++; } while (n < limit); return 0;",
@@ -448,6 +448,9 @@ const LIMITED: [&str; 7] = [
     "for (const x of [1, 2]) { if (x > limit) break; } return 0;",
     "for (const x of [1, 2]) { if (x > limit) return 1; } return 0;",
     "const a: number[] = []; do { a.push(1); } while (a.length < limit); return a.length;",
+    // This call throws where the date is out of range.
+    "const at = Temporal.Instant.fromEpochMilliseconds(limit); return 0;",
+    "for (const x of [1, 2]) { const at = Temporal.Instant.fromEpochMilliseconds(limit); } return 0;",
 ];
 
 fn open_reads(request: &CompileRequest) -> Vec<String> {
@@ -854,4 +857,69 @@ export default pattern((s: PatternState<State>) => ({{ run: run(s) }}));"
     assert_eq!(d.message, "work budget exhausted");
     together.limits.work_budget = 700_000;
     accepted(&together);
+}
+
+/// The compiler lowers a loop again until the facts about its variables settle.
+/// Each time it needs the pattern that a creation in the loop names, and the
+/// default of a column that a first row leaves out.
+#[test]
+fn an_instance_is_created_in_each_form_of_a_loop() {
+    use commonfabric_core_ir::plan::Number;
+    let create = "const shop: InstanceRef<Shown> = Shop({ name: 'Rye', reviews: [{ text }] }); s.shops.push({ shop });";
+    let from_reference = "for (const kind of s.kinds) { const shop: InstanceRef<Shown> = kind.make({ name: 'Rye' }); s.shops.push({ shop }); }";
+    let bind = "s.kinds.push({ make: Shop.bind({}) });";
+    let send = "for (const { shop } of s.held) shop.add({ text });";
+    for looped in [
+        "CALL",
+        "for (const word of ['a', 'b']) { CALL }",
+        "for (const word of s.words) { CALL }",
+        "for (const word of s.words) { if (word.text === text) { CALL break; } }",
+        "for (const word of s.words) { if (word.text !== text) continue; CALL return; }",
+        "let n = 0; for (const word of s.words) { n++; CALL } s.count = n;",
+        "for (let i = 0; i < 2; i++) { CALL }",
+        "let i = 0; while (i < 2) { i++; CALL }",
+        "let i = 0; do { i++; CALL } while (i < 2);",
+        "for (const word of s.words) { for (let i = 0; i < 2; i++) { if (i > 0) { CALL break; } } }",
+    ] {
+        for (call, targets) in [(create, 1), (from_reference, 1), (bind, 1), (send, 0)] {
+            let body = looped.replace("CALL", call);
+            let request = request(&format!(
+                r#"import {{ type Default, handler, type InstanceRef, pattern, type PatternRef, type PatternState, UI, type Verb }} from "@commonfabric/pattern-language";
+interface Shown {{ total: number }}
+interface Review {{ text: string; stars: Default<number, 3> }}
+type Inner = {{ name: string; reviews: Default<Review[], []> }};
+export const Shop = pattern((s: PatternState<Inner>) => ({{ total: s.reviews.length, [UI]: <p>{{s.name}}</p> }}));
+type State = {{
+  shops: Default<{{ shop: InstanceRef<Shown> }}[], []>; words: Default<{{ text: string }}[], []>; count: Default<number, 0>;
+  held: Default<{{ shop: InstanceRef<{{ add: Verb<{{ text: string }}> }}> }}[], []>;
+  kinds: Default<{{ make: PatternRef<{{ name: string }}, Shown> }}[], []>;
+}};
+const run = handler<{{ text: string }}, State>(({{ text }}, s) => {{
+{body}
+}});
+export default pattern((s: PatternState<State>) => ({{ run: run(s), totals: s.shops.map((row) => row.shop.total) }}));"#
+            ));
+            let (_, plan) = linked(&request);
+            // The calls, and the places that give a review its default of 3.
+            let (mut calls, mut defaults) = (0, 0);
+            for function in &plan.functions {
+                function.body.operations(&mut |op| match op {
+                    Operation::InstanceCreate { .. }
+                    | Operation::InstanceCreateRef { .. }
+                    | Operation::PatternBind { .. }
+                    | Operation::SendMember { .. } => calls += 1,
+                    Operation::Constant { constant } => {
+                        defaults += usize::from(matches!(
+                            plan.constants[constant.0 as usize],
+                            Constant::Value { value: Literal::Number { value }, .. }
+                                if value == Number::new(3.)
+                        ));
+                    }
+                    _ => {}
+                });
+            }
+            let found = (calls, defaults, plan.sub_plans.len());
+            assert_eq!(found, (1, usize::from(call == create), targets), "{body}");
+        }
+    }
 }

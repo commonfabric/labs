@@ -699,7 +699,7 @@ impl<'s> UpgradeSpace<'s> {
             random_seed: [0; 32],
         };
         // An indeterminate sync may already have published the pointer.
-        stage.cleanup.0 = None;
+        let unpublished = stage.cleanup.0.take();
         let report = sequencer.submit(
             vec![input],
             &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
@@ -709,6 +709,9 @@ impl<'s> UpgradeSpace<'s> {
             },
             options,
         )?;
+        let report = report.require_accepted().inspect_err(|_| {
+            stage.cleanup.0 = unpublished;
+        })?;
         self.chain.anchor = anchor;
         self.chain.generation = event.ingress;
         self.chain
@@ -757,15 +760,17 @@ impl Background {
                         ..Default::default()
                     };
                     let mut overlay = Some(overlay);
-                    Sequencer::resume(&mut stage.store, &mut stage.state).submit(
-                        vec![event],
-                        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
-                            overlay
-                                .take()
-                                .ok_or(binding::Error::Format("Repeated migration batch"))
-                        },
-                        options,
-                    )?;
+                    Sequencer::resume(&mut stage.store, &mut stage.state)
+                        .submit(
+                            vec![event],
+                            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                                overlay
+                                    .take()
+                                    .ok_or(binding::Error::Format("Repeated migration batch"))
+                            },
+                            options,
+                        )?
+                        .require_accepted()?;
                     let _ = done.send(());
                 }
                 Ok(stage)

@@ -491,6 +491,53 @@ fn predictions(plan: &ExecutablePlan) -> Vec<Prediction> {
 }
 
 #[test]
+fn bytes_and_their_converters_say_how_to_use_them() {
+    let direct = "call encode or decode on the new object directly";
+    for (outside, inside, message) in [
+        (
+            "",
+            "s.same = Uint8Array.fromHex(text) === Uint8Array.fromHex('00');",
+            "a.toHex() === b.toHex()",
+        ),
+        (
+            "",
+            "s.same = JSON.stringify({ file: Uint8Array.fromHex(text) }) === '';",
+            "write bytes as text with toBase64()",
+        ),
+        (
+            "",
+            "const c = new TextEncoder(); s.same = c.encode(text).length === 1;",
+            direct,
+        ),
+        (
+            "",
+            "const c = new TextDecoder(); s.same = c.decode(Uint8Array.fromHex(text)) === '';",
+            direct,
+        ),
+        (
+            "const c = new TextEncoder();",
+            "s.same = c.encode(text).length === 1;",
+            direct,
+        ),
+        (
+            "const c = new TextDecoder();",
+            "s.same = c.decode(Uint8Array.fromHex(text)) === '';",
+            direct,
+        ),
+    ] {
+        let source = r#"
+import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = { same: Default<boolean, false> };
+OUTSIDE
+const load = handler<{ text: string }, State>(({ text }, s) => { INSIDE });
+export default pattern((s: PatternState<State>) => ({ same: s.same, load: load(s) }));"#
+            .replace("OUTSIDE", outside)
+            .replace("INSIDE", inside);
+        refused_with(&request(&source), message, inside);
+    }
+}
+
+#[test]
 fn only_the_server_runs_a_handler_that_converts_html() {
     let source = r#"
 import {handler,htmlToMarkdown,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
@@ -1818,6 +1865,167 @@ fn context_inputs_are_separate_for_each_output() {
 }
 
 #[test]
+fn each_output_reads_the_context_that_it_uses() {
+    use commonfabric_core_ir::plan::{QueryId, ViewInput};
+    use std::collections::{BTreeMap, BTreeSet};
+    let src = r#"
+    import {pattern,UI,type PatternState,type Principal} from '@commonfabric/pattern-language';
+    type State={count:number; owner:Principal; slots:{start:number; label:string}[]};
+    const late=(now:number)=>now%86400>=64800;
+    export const App=pattern((s:PatternState<State>,context)=>{
+        const now=context.time({minutes:15});
+        const mine=(person:Principal)=>person===context.viewer;
+        const later=(seconds:number)=>context.time({hours:1})+seconds;
+        const today=()=>context.utcDay;
+        const both=(seconds:number)=>later(seconds)-now;
+        return {
+            quarter:now, hour:context.time({hours:1}), same:context.time({minutes:60}),
+            difference:now-context.time({hours:1}), evening:late(now), count:s.count,
+            mine:mine(s.owner), later:later(60), today:today(), both:both(s.count),
+            next:s.slots.find((slot)=>slot.start>context.time({minutes:15}))?.label,
+            [UI]:<ul>{s.slots.filter((slot)=>slot.start>now).map((slot)=><li>{slot.label}</li>)}</ul>
+        };
+    });
+    "#;
+    let (_, p) = accepted(&request(src));
+    let context = |query: QueryId| {
+        let inputs = p.queries[&query].inputs.iter();
+        let context = inputs.filter(|input| {
+            matches!(
+                input,
+                ViewInput::Viewer | ViewInput::CurrentDate | ViewInput::TimeBucket { .. }
+            )
+        });
+        context.cloned().collect::<BTreeSet<_>>()
+    };
+    let bucket = |seconds| ViewInput::TimeBucket { seconds };
+    let mut expected = BTreeMap::from([
+        ("quarter", vec![bucket(900)]),
+        ("hour", vec![bucket(3600)]),
+        ("same", vec![bucket(3600)]),
+        ("difference", vec![bucket(900), bucket(3600)]),
+        ("evening", vec![bucket(900)]),
+        ("count", vec![]),
+        ("mine", vec![ViewInput::Viewer]),
+        ("later", vec![bucket(3600)]),
+        ("today", vec![ViewInput::CurrentDate]),
+        ("both", vec![bucket(900), bucket(3600)]),
+        ("next", vec![bucket(900)]),
+        // The list in the page is a view of its own.
+        ("[UI]", vec![]),
+    ]);
+    let outputs = p.interface.outputs.iter();
+    let outputs = outputs.map(|(id, output)| (p.views[id].query, &output.name));
+    let views = p.interface.queries.values();
+    let views = views.map(|view| (view.query, &view.name));
+    let mut exported = BTreeSet::new();
+    for (query, name) in outputs.chain(views) {
+        let name = std::str::from_utf8(name.current.index_key()).unwrap();
+        let inputs = expected.remove(name).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(context(query), inputs.into_iter().collect(), "{name}");
+        exported.insert(query);
+    }
+    assert!(expected.is_empty(), "{expected:?}");
+    let views = p.views.values().map(|view| view.query);
+    let lists: Vec<_> = views.filter(|query| !exported.contains(query)).collect();
+    let [list] = lists[..] else {
+        panic!("expected one list: {lists:?}")
+    };
+    assert_eq!(context(list), [bucket(900)].into());
+}
+
+#[test]
+fn a_period_is_a_literal_that_divides_a_day_evenly() {
+    let source = |period: &str| {
+        format!(
+            "import {{pattern,type PatternState}} from '@commonfabric/pattern-language';
+export const App=pattern((s:PatternState<{{count:number}}>,{{time}})=>({{
+    now:time({period})
+}}));"
+        )
+    };
+    for period in ["{minutes:1}", "{minutes:1440}", "{hours:8}", "({hours:24})"] {
+        accepted(&request(&source(period)));
+    }
+    for period in [
+        "{minutes:7}",
+        "{minutes:0}",
+        "{minutes:0.5}",
+        "{minutes:2880}",
+        "{hours:5}",
+        "{minutes:s.count}",
+        "{minutes:15,hours:1}",
+        "{days:1}",
+        "{}",
+        "s.count",
+    ] {
+        let CompileResponse::Rejected(errors) = compile_in_process(&request(&source(period)))
+        else {
+            panic!("admitted {period}")
+        };
+        assert_eq!(errors[0].rule, "LANG-47", "{period}: {errors:?}");
+        assert_eq!((errors[0].line, errors[0].column), (3, 9), "{period}");
+    }
+}
+
+#[test]
+fn time_is_called_where_a_pattern_needs_it() {
+    let source = |body: &str| {
+        request(&format!(
+            "import {{pattern,UI,type PatternContext,type PatternState}} from '@commonfabric/pattern-language';
+const soon=(clock:PatternContext['time'])=>clock({{minutes:15}});
+const Part=pattern((s:PatternState<{{now:number}}>)=>({{[UI]:<b>{{s.now}}</b>}}));
+export default pattern((s:PatternState<{{count:number}}>,{{time}})=>{body});"
+        ))
+    };
+    for body in [
+        "({now:time({minutes:15})})",
+        "{const later=(n:number)=>time({minutes:15})+n; return {now:later(60)};}",
+        "({now:time({minutes:15})>s.count?time({hours:1}):0})",
+        "{const later=(time:number)=>time+1; return {now:later(s.count)};}",
+    ] {
+        accepted(&source(body));
+    }
+    // A plan with a child pattern is verified together with the child's plan.
+    let response = parity(&source("({[UI]:<Part now={time({minutes:15})}/>})"));
+    let CompileResponse::Analyzed {
+        executable: Some(page),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    assert_eq!(page.links.len(), 1);
+    for body in [
+        "({now:time})",
+        "({now:time?1:2})",
+        "{const clock=time; return {now:clock({minutes:15})};}",
+        "({now:soon(time)})",
+    ] {
+        let error = refused(&source(body), "LANG-47");
+        assert!(
+            error.message.starts_with("Call `time`"),
+            "{body}: {error:?}"
+        );
+        assert_eq!(error.line, 4, "{body}");
+    }
+    for body in [
+        "({now:s.count>time})",
+        "({now:time-60})",
+        "({now:time===s.count})",
+        "({now:time===time})",
+        "({now:time!==time})",
+        "({now:`${time}`})",
+    ] {
+        refused_with(&source(body), "Call `time`", body);
+    }
+    accepted(&request(
+        "import {pattern,type PatternState} from '@commonfabric/pattern-language';
+export const App=pattern((s:PatternState<{count:number}>,{time:clock})=>({now:clock({hours:1})}));",
+    ));
+}
+
+#[test]
 fn a_reference_and_its_collection_share_one_row_type() {
     use commonfabric_core_ir::plan::{RefKind, TypeDef};
     let src = r#"
@@ -1860,6 +2068,17 @@ fn private_map_aggregation_only_affects_its_consumers() {
         &request(&source.replace("total:s.visible", "total:totals.get('subtotal') ?? 0")),
         "D18",
     );
+}
+
+#[path = "fixtures/bytes.rs"]
+mod bytes;
+
+/// The executor's tests run the same patterns.
+#[test]
+fn a_handler_converts_between_bytes_and_text() {
+    for (body, ..) in bytes::CONVERSIONS {
+        accepted(&request(&bytes::handler(body)));
+    }
 }
 
 #[path = "fixtures/null.rs"]
@@ -3210,6 +3429,128 @@ fn stored_row_references_mount_and_dispatch_from_a_list() {
 }
 
 #[test]
+fn a_private_field_can_be_exported_under_its_own_name() {
+    let source = r#"
+    import {pattern,UI,type Confidential,type Default,type PatternState} from '@commonfabric/pattern-language';
+    type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+    type State={title:Confidential<Default<string,''>,Team>;size:Default<number,1>};
+    type Output={title:Confidential<string,Team>};
+    export const Page=pattern((s:PatternState<State>):Output=>({title:s.title}));
+    "#;
+    for source in [
+        source.to_owned(),
+        source
+            .replace(
+                "title:Confidential<Default<string,''>,Team>",
+                "title?:Confidential<string,Team>",
+            )
+            .replace(
+                "{title:Confidential<string,Team>}",
+                "{title?:Confidential<string,Team>}",
+            ),
+        source
+            .replace("string,Team>}", "string,Team>;size:number}")
+            .replace("title:s.title", "title:s.title,size:s.size"),
+        source.replace("title:s.title", "title:s.title,[UI]:<p>{s.size}</p>"),
+        source.replace("({title:s.title})", "({title:`${s.title}!`})"),
+        source
+            .replace(
+                "title:Confidential<Default<string,''>,Team>",
+                "title:Confidential<Default<{text:string}[],[]>,Team>",
+            )
+            .replace(
+                "{title:Confidential<string,Team>}",
+                "{title:Confidential<number,Team>}",
+            )
+            .replace("title:s.title", "title:s.title.length"),
+    ] {
+        let mut request = request(&source);
+        let (compiled, _) = accepted(&request);
+        let policies = &compiled.updated_lock.policies.active;
+        assert_ne!(
+            policies["entry#Page.title:floor"],
+            policies["output:entry#Page.title:floor"]
+        );
+        request.lock = Some(compiled.updated_lock.clone());
+        request.lock_mode = LockMode::Check;
+        assert_eq!(accepted(&request).0.plan_bytes, compiled.plan_bytes);
+    }
+    // The field stays private to its own readers.
+    refused(
+        &request(&source.replace(
+            "Output={title:Confidential<string,Team>}",
+            "Output={title:Confidential<string,readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'bob'}]>}",
+        )),
+        "D18",
+    );
+}
+
+#[test]
+fn an_output_with_the_name_of_a_passed_list_does_not_widen_its_readers() {
+    let source = r#"
+    import {pattern,UI,type Confidential,type Default,type MaxConfidentiality,type PatternState} from '@commonfabric/pattern-language';
+    type Alice=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+    type Bob=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'bob'}];
+    interface Item {name:string}
+    type List=Confidential<Default<Item[],[]>,Alice>;
+    export const Child=pattern((s:PatternState<{items:Item[]}>):{size:Confidential<number,Bob>}=>({size:s.items.length,[UI]:<p>x</p>}));
+    export const Page=pattern((s:PatternState<{list:List}>)=>({[UI]:<Child items={s.list}/>}));
+    "#;
+    let named = source.replace("size:", "items:");
+    for source in [source, &named] {
+        let diagnostic = refused(&request(source), "D18");
+        assert!(diagnostic.message.contains("alice"), "{diagnostic:?}");
+        let source = source.replace("number,Bob", "number,Alice");
+        linked(&request(&source));
+        // The input can declare the readers itself.
+        let source = source.replace("{items:Item[]}", "{items:Confidential<Item[],Alice>}");
+        linked(&request(&source));
+        linked(&request(&source.replace(
+            "List=Confidential<Default<Item[],[]>,Alice>",
+            "List=Confidential<MaxConfidentiality<Default<Item[],[]>,Alice>,Alice>",
+        )));
+    }
+}
+
+#[test]
+fn a_grandchild_reads_a_list_with_the_readers_that_its_parent_declares() {
+    let source = r#"
+    import {pattern,UI,type Confidential,type PatternState} from '@commonfabric/pattern-language';
+    type Alice=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+    interface Item {name:string}
+    export const Grand=pattern((s:PatternState<{items:Item[]}>):{size:Confidential<number,Alice>}=>({size:s.items.length,[UI]:<p>x</p>}));
+    export const Child=pattern((s:PatternState<{items:Confidential<Item[],Alice>}>)=>({[UI]:<Grand items={s.items}/>}));
+    export const Page=pattern((s:PatternState<{list:Item[]}>)=>({[UI]:<Child items={s.list}/>}));
+    "#;
+    linked(&request(source));
+    refused(
+        &request(&source.replace(":{size:Confidential<number,Alice>}", "")),
+        "D18",
+    );
+}
+
+#[test]
+fn a_write_ceiling_does_not_take_the_readers_of_an_output() {
+    let source = r#"
+    import {pattern,type Confidential,type Default,type MaxConfidentiality,type PatternState} from '@commonfabric/pattern-language';
+    type Alice=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+    type Bob=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'bob'}];
+    type State={size:MaxConfidentiality<Default<number,1>,Alice>};
+    export const Page=pattern((s:PatternState<State>):{size:Confidential<number,Bob>}=>({size:s.size}));
+    "#;
+    let (_, plan) = accepted(&request(source));
+    let field = plan
+        .relations
+        .values()
+        .flat_map(|relation| relation.fields.values())
+        .find(|field| field.write_ceiling.is_some())
+        .unwrap();
+    let ceiling = &plan.policies[&field.write_ceiling.unwrap()];
+    assert_eq!(ceiling.confidentiality.clauses.len(), 1);
+    assert_eq!(field.floor, None);
+}
+
+#[test]
 fn a_confidential_member_output_cannot_be_published() {
     refused(
         &request(
@@ -4005,10 +4346,41 @@ fn member_text_resolves_the_provider_reference_and_refuses_a_computed_string() {
 }
 
 #[test]
+fn a_guard_asks_whether_a_member_of_an_instance_is_syncing() {
+    use commonfabric_core_ir::plan::LibraryOpId;
+    let source = r#"
+import {pattern,UI,isSyncing,isUnavailable,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+interface Entry { target:InstanceRef<{name?:string}> }
+const label = (entry:Entry): string => isSyncing(entry.target.name) ? "Loading"
+    : isUnavailable(entry.target.name) ? "Unavailable" : entry.target.name ?? "Unnamed";
+export default pattern((s:PatternState<{xs:Entry[]; one:InstanceRef<{name:string}>}>)=>({[UI]:<div>
+    {s.xs.map(entry=><p>{label(entry)}</p>)}
+    <p>{isSyncing(s.one.name) ? "Loading" : "Settled"}</p>
+</div>}));"#;
+    let (_, plan) = accepted(&request(source));
+    for kind in [LibraryOpId::MEMBER_SYNCING, LibraryOpId::MEMBER_UNAVAILABLE] {
+        let reads = plan.functions.iter().any(|function| {
+            function.body.contains_op(|op| {
+                matches!(op, Operation::Library { op, .. }
+                    if op.member_parts().is_some_and(|(found, ..)| found == kind))
+            })
+        });
+        assert!(reads, "{kind:#x}");
+    }
+
+    // Only the runtime can give this reason, and only for another instance.
+    refused_with(
+        &request(&source.replace("isSyncing(s.one.name)", "isSyncing(s.xs.length)")),
+        "check a member of a referenced instance",
+        "a count of the pattern's own rows",
+    );
+}
+
+#[test]
 fn system_wished_list_guards_its_own_query() {
     use commonfabric_core_ir::plan::Operator;
     let source = r#"
-import {pattern,UI,isReady,isUnavailable,isRefused,type PatternState,type Wish} from "@commonfabric/pattern-language";
+import {pattern,UI,isReady,isUnavailable,isRefused,isSyncing,type PatternState,type Wish} from "@commonfabric/pattern-language";
 interface Piece { name:string }
 interface Input { xs:Wish<Piece[],"home","favorites"> }
 export default pattern((s:PatternState<Input>)=>({[UI]:<div>
@@ -4028,7 +4400,7 @@ export default pattern((s:PatternState<Input>)=>({[UI]:<div>
         ),
         "PLAN-61",
     );
-    for guard in ["isUnavailable", "isRefused"] {
+    for guard in ["isUnavailable", "isRefused", "isSyncing"] {
         let (_, plan) = accepted(&request(
             &source.replace("isUnavailable(s.xs)", &format!("{guard}(s.xs)")),
         ));
@@ -6337,14 +6709,14 @@ export default pattern((s: PatternState<State>) => ({
         .filter(|hole| hole.sink == SinkClass::BlobSource)
         .collect::<Vec<_>>();
     assert_eq!(sources.len(), 4);
-    let optional = sources
-        .iter_mut()
-        .find(|hole| plan.types[hole.ty.0 as usize] != TypeDef::Blob)
-        .unwrap();
-    // An installed plan can present an optional file as an address. Its space
-    // still opens, and the display check refuses the file.
-    optional.sink = SinkClass::Url;
-    verify_plan(&plan).unwrap();
+    // The guard makes the optional file a file, which is no address.
+    assert!(
+        sources
+            .iter()
+            .all(|hole| plan.types[hole.ty.0 as usize] == TypeDef::Blob)
+    );
+    sources[0].sink = SinkClass::Url;
+    assert!(verify_plan(&plan).is_err());
 
     for replacement in [
         "s.file.hash",
@@ -11324,6 +11696,9 @@ export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
 #[path = "lowering/nested.rs"]
 mod nested;
 
+#[path = "lowering/dates.rs"]
+mod dates;
+
 #[test]
 fn nested_join_drops_conditional_influences_already_in_the_guard() {
     // Collection reads and writes have local origins inside loops. The
@@ -12894,8 +13269,21 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
             "Default<Review[], []>",
             create("s.mine"),
             "PLAN-61",
-            "`reviews` keeps rows of its own. To share `mine`, declare `reviews` without a default"
+            "the input `reviews` of `Bakery` cannot take the rows of `mine`, because it has a default"
                 .into(),
+        ),
+        (
+            "Review[] | null",
+            create("s.mine"),
+            "PLAN-61",
+            "the input `reviews` of `Bakery` cannot take the rows of `mine`, because it can be absent or `null`"
+                .into(),
+        ),
+        (
+            "Other[]",
+            create("s.mine"),
+            "PLAN-61",
+            "because its rows are `Other` and the rows of `mine` are `Review`".into(),
         ),
         (
             "Review[]",
@@ -12929,7 +13317,16 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
             "missing required row field `text`".into(),
         ),
     ] {
-        let diagnostic = refused(&bakery(list, &call), rule);
+        let mut shop = bakery(list, &call);
+        let source = shop.modules.values_mut().next().unwrap();
+        *source = source.replace(
+            "interface Review ",
+            "interface Other { text: string } interface Review ",
+        );
+        if list.ends_with("null") {
+            *source = source.replace("s.reviews.length", "(s.reviews?.length ?? 0)");
+        }
+        let diagnostic = refused(&shop, rule);
         assert!(diagnostic.message.contains(&message), "{diagnostic:?}");
         assert_eq!(diagnostic.line, 19, "{diagnostic:?}");
     }
@@ -12955,6 +13352,95 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
     let message = "a view passes a stored collection here";
     assert!(diagnostic.message.contains(message), "{diagnostic:?}");
     assert_eq!(diagnostic.line, 22, "{diagnostic:?}");
+}
+
+#[test]
+fn a_view_shares_a_stored_list_only_with_a_child_that_names_its_interface() {
+    let page = |child: &str, own: &str| {
+        request(&format!(
+            r#"
+import {{pattern, UI, type Default, type PatternState}} from '@commonfabric/pattern-language';
+interface Link {{ url: string }}
+interface Item {{ url: string }}
+type Alias = {{ url: string }};
+export const List = pattern((s: PatternState<{{ title: string; {child} }}>) => ({{ [UI]: <p>{{s.title}}</p> }}));
+export const Page = pattern((s: PatternState<{{ {own} }}>) => ({{
+  [UI]: <div>{{s.saved && <List title="Links"
+    links={{s.saved}}/>}}</div>
+}}));
+"#
+        ))
+    };
+    let assert_refused = |page: &CompileRequest, reason: &str, line: usize| {
+        let diagnostic = refused(page, "PLAN-61");
+        let message = format!(
+            "the input `links` of `List` cannot take the rows of `saved`, because {reason}. To share the list, declare both as lists of the same `interface`"
+        );
+        assert!(diagnostic.message.contains(&message), "{diagnostic:?}");
+        assert_eq!(diagnostic.line, line, "{diagnostic:?}");
+    };
+    let links = "saved: Default<Link[], []>";
+    linked(&page("links: Link[]", links));
+    linked(&page("links?: Link[]", "saved?: Link[]"));
+    let types = "the rows of the two lists do not have the same `interface`";
+    let interfaces = "its rows are `Link` and the rows of `saved` are `Item`";
+    for (child, own, reason) in [
+        (
+            "links: { url: string }[]",
+            "saved: Default<{ url: string }[], []>",
+            types,
+        ),
+        ("links: Alias[]", "saved: Default<Alias[], []>", types),
+        // The rows have no fields that could differ.
+        ("links: {}[]", "saved: Default<{}[], []>", types),
+        ("links: Link[]", "saved: Default<Item[], []>", interfaces),
+        // The child takes the rows of `other`, which has a default.
+        (
+            "links: Link[]",
+            "other: Default<Link[], []>; saved: Default<Item[], []>",
+            interfaces,
+        ),
+        ("links: Default<Link[], []>", links, "it has a default"),
+        ("links?: Link[]", links, "it can be absent or `null`"),
+        ("links: Link[] | null", links, "it can be absent or `null`"),
+        (
+            "links: Link[]",
+            "saved?: Link[]",
+            "`saved` can be absent or `null`",
+        ),
+    ] {
+        assert_refused(&page(child, own), reason, 9);
+    }
+
+    // A wish finds a list of another space.
+    let mut wished = page("links: Link[]", r#"saved: Wish<Link[], "home", "links">"#);
+    let source = wished.modules.values_mut().next().unwrap();
+    *source = source
+        .replace(
+            "type PatternState}",
+            "type PatternState, type Wish, isReady}",
+        )
+        .replace("s.saved &&", "isReady(s.saved) &&");
+    let diagnostic = refused(&wished, "PLAN-61");
+    let message = "because `saved` is a wish. Show its rows in this pattern";
+    assert!(diagnostic.message.contains(message), "{diagnostic:?}");
+    assert_eq!(diagnostic.line, 9, "{diagnostic:?}");
+
+    let list = r#"import {pattern, UI, type PatternState} from '@commonfabric/pattern-language';
+interface Link { url: string }
+const List = pattern((s: PatternState<{ links: Link[] }>) => ({ [UI]: <p>{s.links.length}</p> }));
+export default List;"#;
+    let main = r#"import {pattern, UI, type Default, type PatternState} from '@commonfabric/pattern-language';
+import List from './list.tsx';
+interface Link { url: string }
+export default pattern((s: PatternState<{ saved: Default<Link[], []> }>) => ({ [UI]: <div><List links={s.saved}/></div> }));"#;
+    let mut files = request(main);
+    files.modules.insert("list.tsx".into(), list.into());
+    assert_refused(
+        &files,
+        "its rows are `Link` of list.tsx and the rows of `saved` are `Link` of main.tsx",
+        4,
+    );
 }
 
 #[test]
@@ -13391,6 +13877,197 @@ export const Page = pattern((s:PatternState<{items:{title:string}[]}>)=>({
         };
         *value = Literal::Int { value: bad };
         assert!(verify_plan(&altered).is_err());
+    }
+}
+
+#[test]
+fn an_interface_whose_list_or_query_mixes_record_types_is_refused_with_its_name() {
+    const MIXED: &str = r#"{ kind: "text"; body: string } | { kind: "image"; width: number }"#;
+    let source = |board: &str, field: &str| {
+        format!(
+            r#"import {{ type Available, type InstanceRef, pattern, type PatternState, UI }} from "@commonfabric/pattern-language";
+interface Board {{ title: string; {board} }}
+type State = {{ size: number; {field} }};
+export default pattern((s: PatternState<State>) => ({{ size: s.size, [UI]: <p>{{s.size}}</p> }}));
+"#
+        )
+    };
+    let one = "board: InstanceRef<Board>";
+    for (board, field, member) in [
+        (format!("notes: ({MIXED})[]"), one, "board.notes"),
+        (format!("notes?: ({MIXED})[]"), one, "board.notes"),
+        (format!("notes: {{ body: {MIXED} }}[]"), one, "board.notes"),
+        (format!("notes: Available<({MIXED})[]>"), one, "board.notes"),
+        (format!("notes: Available<{MIXED}>[]"), one, "board.notes"),
+        (format!("find: (n: number) => {MIXED}"), one, "board.find()"),
+        (
+            format!("find: (n: number) => ({MIXED})[]"),
+            "boards: InstanceRef<Board>[]",
+            "boards.find()",
+        ),
+        (
+            format!("notes: ({MIXED})[]"),
+            "rows: { board?: InstanceRef<Board> }[]",
+            "rows.board.notes",
+        ),
+        (
+            format!("find: (note: {MIXED}) => string"),
+            one,
+            "board.find()",
+        ),
+        (
+            format!("notes: ({MIXED})[]"),
+            "outer: InstanceRef<{ title: string; children: InstanceRef<Board>[] }>",
+            "outer.children.notes",
+        ),
+    ] {
+        let refusal = refused(&request(&source(&board, field)), "PLAN-14");
+        assert_eq!((refusal.line, refusal.column), (4, 24), "{board}");
+        assert_eq!(
+            refusal.message,
+            format!(
+                "No instance can supply `{member}`, because it mixes record types. Declare one \
+                 record type with a field that names the kind and optional fields for the rest, \
+                 or one list or query for each record type."
+            )
+        );
+    }
+    for board in [
+        r#"notes: { kind: "text" | "image"; body?: string; width?: number }[]"#.to_owned(),
+        "texts: { body: string }[]; images: { width: number }[]".to_owned(),
+        format!("note: {MIXED}"),
+    ] {
+        accepted(&request(&source(&board, one)));
+    }
+    // An event can be the only use of an interface.
+    let event = source(&format!("notes: ({MIXED})[]"), "")
+        .replace("import {", "import { handler,")
+        .replace(
+            "export default",
+            "const open = handler<{ board: InstanceRef<Board> }, State>(({ board }, s) => { \
+             s.size = board.title.length; });\nexport default",
+        )
+        .replace("({ size: s.size,", "({ size: s.size, open: open(s),");
+    // One case of an event can be the only use too.
+    let case = event
+        .replace(
+            "handler<{ board: InstanceRef<Board> }, State>",
+            r#"handler<{ kind: "size"; size: number } | { kind: "open"; board: InstanceRef<Board> }, State>"#,
+        )
+        .replace(
+            "({ board }, s) => { s.size = board.title.length; }",
+            r#"(e, s) => { s.size = e.kind === "open" ? e.board.title.length : e.size; }"#,
+        );
+    for source in [event, case] {
+        let refusal = refused(&request(&source), "PLAN-14");
+        assert!(
+            refusal
+                .message
+                .starts_with("No instance can supply `board.notes`"),
+            "{refusal:?}"
+        );
+        assert_eq!(refusal.line, 4);
+    }
+}
+
+// DATA-34, LANG-104, XSPACE-38. The two plans number the fields of a record
+// apart, so an equal number says nothing about the field.
+#[test]
+fn a_reader_matches_the_fields_of_an_exported_record_by_name() {
+    let provider = |value: &str| {
+        accepted(&request(&format!(
+            r#"
+import {{pattern,type InstanceRef,type PatternState}} from "@commonfabric/pattern-language";
+type Dry = {{kind:"dry";heat:number}};
+type State = {{
+    card:InstanceRef<{{title:string;count:number}}>;
+    title:string;
+    pair:[number,string];
+    same:{{kind:"wash";load:number}}|Dry;
+    wider:{{kind:"wash";load:number;rpm:number}}|Dry;
+    maybe:{{load:number;name:string}}|null;
+    more:{{dryer:boolean;load:number;name:string}}|null;
+    other:{{liters:number;name:string}}|null;
+}};
+export const Page = pattern((s:PatternState<State>)=>({{ room: {value} }}));
+"#
+        )))
+        .1
+    };
+    let reader = |ty: &str| {
+        accepted(&request(&format!(
+            r#"
+import {{pattern,type InstanceRef,type PatternState}} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{{card:InstanceRef<{{room:{ty}}}>}}>)=>({{ room: s.card.room }}));
+"#
+        )))
+        .1
+    };
+    let flat = "{load:number,name:string}";
+    let nested = "{list:{load:number,name:string}[],on?:{load:number}}";
+    let tagged = r#"{kind:"wash",load:number}|{kind:"dry",heat:number}"#;
+    let held = format!("{{name:string,state:{tagged}}}");
+    let held = held.as_str();
+    let paired = "{pair:[number,string]}";
+    let nullable = "{load:number,name:string}|null";
+    let linked = "{card:InstanceRef<{title:string}>,name:string}";
+    let rated = "{card:InstanceRef<{rating:number}>,name:string}";
+    // Whether the contract holds, and whether the value has to be selected
+    // from instead of copied whole.
+    for (ty, value, fits, selects) in [
+        (flat, "{load:7,name:s.title}", true, false),
+        (flat, "{dryer:true,load:7,name:s.title}", true, true),
+        (flat, "{load:7,name:s.title,size:3}", true, true),
+        (flat, "{liters:7,name:s.title}", false, false),
+        (flat, "{name:s.title}", false, false),
+        (flat, r#"{load:"7",name:s.title}"#, false, false),
+        (
+            nested,
+            "{list:[{a:1,load:7,name:s.title}],on:{b:1,load:2}}",
+            true,
+            true,
+        ),
+        (
+            nested,
+            "{list:[{a:1,name:s.title}],on:{b:1,load:2}}",
+            false,
+            false,
+        ),
+        (tagged, "s.same", true, false),
+        (tagged, "s.wider", false, false),
+        (held, "{name:s.title,state:s.same}", true, false),
+        (held, "{extra:1,name:s.title,state:s.same}", true, true),
+        (held, "{extra:1,name:s.title,state:s.wider}", false, false),
+        (paired, "{pair:s.pair}", true, false),
+        (paired, "{extra:1,pair:s.pair}", true, true),
+        (paired, "{pair:{load:7,name:s.title}}", false, false),
+        (flat, "s.pair", false, false),
+        (nullable, "s.maybe", true, false),
+        (nullable, "s.more", true, true),
+        (nullable, "s.other", false, false),
+        (nullable, "{load:7,name:s.title}", false, false),
+        (flat, "s.maybe", false, false),
+        (linked, "{card:s.card,name:s.title}", true, false),
+        (linked, "{card:s.card,extra:1,name:s.title}", true, true),
+        (rated, "{card:s.card,extra:1,name:s.title}", false, false),
+    ] {
+        let (consumer, source) = (reader(ty), provider(value));
+        let (consumer, source) = (
+            verify_plan(&consumer).unwrap(),
+            verify_plan(&source).unwrap(),
+        );
+        let contract = consumer.interface.requires.values().next().unwrap();
+        let field = contract.outputs.values().next().unwrap();
+        assert_eq!(
+            consumer.accepts_minimum(contract, &source),
+            fits,
+            "{ty} {value}"
+        );
+        assert_eq!(
+            consumer.field_result(field, &source).is_some(),
+            selects,
+            "{ty} {value}"
+        );
     }
 }
 

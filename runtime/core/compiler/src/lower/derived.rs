@@ -2,6 +2,7 @@
 //! response. The effect, rule and relation share the locked relation number.
 
 use super::*;
+use effects::{RequestProjection, Response};
 
 impl Lower<'_, '_> {
     pub(super) fn member_scan(
@@ -90,7 +91,7 @@ impl Lower<'_, '_> {
         sink: &str,
         payload: &Value,
         interval: i64,
-        native: Option<(InputId, u32)>,
+        response: Response,
     ) -> Result<()> {
         let Some(path) = self.sites.get(&(frame.file.clone(), span.start)) else {
             return Err(self.graph.error(
@@ -112,11 +113,8 @@ impl Lower<'_, '_> {
         let handler = HandlerId(self.lock.handlers.active[path]);
         let receiver = HandlerId(self.lock.handlers.active[&format!("{path}/receive")]);
         let view = ViewId(self.lock.views.active[path]);
-        let dialog = self
-            .lock
-            .handlers
-            .active
-            .contains_key(&format!("{path}/add"));
+        let dialog = matches!(response, Response::Dialog { .. });
+        let embedding = matches!(response, Response::Embedding);
         let query = QueryId(view.0);
         let bytes = self.ty(TypeDef::Bytes);
         let int = self.ty(TypeDef::Int);
@@ -124,10 +122,10 @@ impl Lower<'_, '_> {
 
         // The rule template computes SHA-256 after resolving the sink binding.
         // Its digest is a caller parameter alongside the evaluated payload.
-        let types = if native.is_some() {
-            vec![payload.ty, int]
-        } else {
+        let types = if embedding {
             vec![payload.ty, bytes, int]
+        } else {
+            vec![payload.ty, int]
         };
         let row_type = self.ty(TypeDef::Row {
             fields: types
@@ -148,12 +146,18 @@ impl Lower<'_, '_> {
         let request = self.finish(request, row_type, false)?;
 
         let mut projection = self.frame(file, true);
-        let (arguments, parameters, inputs) = if native.is_some() {
-            self.request_projection(frame, payload, &mut projection, int)?
-        } else {
-            (
-                types.iter().map(|&ty| projection.param(ty).id).collect(),
-                types[..2]
+        let RequestProjection {
+            values: arguments,
+            mut nodes,
+            sources,
+            parameters,
+            inputs,
+        } = if embedding {
+            RequestProjection {
+                values: types.iter().map(|&ty| projection.param(ty).id).collect(),
+                nodes: vec![],
+                sources: vec![],
+                parameters: types[..2]
                     .iter()
                     .enumerate()
                     .map(|(i, &ty)| Parameter {
@@ -162,8 +166,10 @@ impl Lower<'_, '_> {
                         source: ParameterSource::Caller,
                     })
                     .collect(),
-                Set::new(),
-            )
+                inputs: Set::new(),
+            }
+        } else {
+            self.request_projection(frame, payload, &mut projection, int)?
         };
         // Compaction retains the payload and its guards, including reads
         // through helpers that the source checker cannot see.
@@ -204,21 +210,22 @@ impl Lower<'_, '_> {
             .map(|p| QueryArgument::Parameter { id: p.id })
             .collect::<Vec<_>>();
         args.push(QueryArgument::Constant { id: freshness });
-        let operator = Operator::ApplyWithArguments {
-            sources: vec![],
-            function,
-            site,
-            arguments: args,
-        };
+        let node = NodeId(nodes.len() as u32);
+        nodes.push(QueryNode {
+            row_type,
+            operator: Operator::ApplyWithArguments {
+                sources,
+                function,
+                site,
+                arguments: args,
+            },
+        });
         self.plan.queries.insert(
             query,
             QueryDef {
                 parameters,
-                nodes: vec![QueryNode { row_type, operator }],
-                output: QueryEdge {
-                    node: NodeId(0),
-                    row_type,
-                },
+                nodes,
+                output: QueryEdge { node, row_type },
                 viewer_dependent: inputs.contains(&ViewInput::Viewer),
                 inputs: inputs.clone(),
                 identity: ElementIdentity::Untraced,
@@ -228,7 +235,7 @@ impl Lower<'_, '_> {
             },
         );
         let mut inputs = inputs;
-        if let Some((input, _)) = native {
+        if let Response::Dialog { input, .. } = response {
             inputs.insert(ViewInput::Binding { input });
         }
         inputs.insert(ViewInput::Relation {
@@ -246,13 +253,12 @@ impl Lower<'_, '_> {
                 label: LabelExpr::Dynamic,
             },
         );
-        let response = self.response_relation(
-            RelationId(id),
-            bytes,
-            int,
-            native.map(|(input, _)| self.plan.inputs[&input].ty),
-            dialog,
-        );
+        let (output, max) = match response {
+            Response::Embedding => (None, 64),
+            Response::Dialog { input, max } => (Some(self.plan.inputs[&input].ty), max),
+            Response::Typed { output, max } => (Some(output), max),
+        };
+        let response = self.response_relation(RelationId(id), bytes, int, output, dialog);
         let mut receive = self.frame(file, false);
         let settled = receive.param(response);
         self.sinks.push(Sink {
@@ -327,7 +333,7 @@ impl Lower<'_, '_> {
                 mode: RuleMode::LatestState,
                 budget: RuleBudget {
                     fuel: 1_000_000,
-                    effects: native.map_or(64, |(_, max)| max),
+                    effects: max,
                     interval_seconds: 1,
                 },
             },
