@@ -589,6 +589,8 @@ pub(crate) fn build(
                 l.plan.interface.sender_handlers.insert(id);
             }
         }
+        // The view reads the applications that are left.
+        l.drop_used_applications();
         for captures in l.plan.interface.verb_captures.values() {
             for capture in captures.values() {
                 l.plan.handlers.get_mut(&capture.handler).unwrap().bound = true;
@@ -655,10 +657,7 @@ pub(crate) fn build(
             l.provide(&root, &contract)?;
         }
         // A title projection can share an application with the child view.
-        l.applications.retain(|_, app| {
-            !l.pending
-                .contains_key(&SubPlanUseId(l.lock.derived_sites.active[&app.site]))
-        });
+        l.drop_used_applications();
         if let Some(((file, start), _)) = l.applications.first_key_value() {
             return Err(l.graph.error(
                 file,
