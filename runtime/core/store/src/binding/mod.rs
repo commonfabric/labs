@@ -3292,7 +3292,7 @@ mod tests {
                     [byte],
                     |row| row.get::<_, u32>(0),
                 )
-                .unwrap()
+                .unwrap()[0]
         };
         let refused = |write: &mut dyn FnMut() -> Result<()>| {
             let error =
