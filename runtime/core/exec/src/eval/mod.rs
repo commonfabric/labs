@@ -8,7 +8,7 @@ use crate::{
     cfc::{self, Session},
 };
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
-use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod composition;
