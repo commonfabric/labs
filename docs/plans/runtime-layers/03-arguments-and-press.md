@@ -294,10 +294,12 @@ plan 5 lands first, `exec_core.rs` drops out.
    document.
 10. **A press confirms a value that the page predicted.** Ana renames a list and
     presses "Share 'Trip'" at once. The page shows the new name before the
-    server answers. The browser gives evidence only for a value that its last
-    delivery carried (`bindings` with `confirmed` in
-    `client/src/trusted/interaction.ts`). So the press is refused for one round
-    trip, although Ana chose the name.
+    server answers. The evidence of a press rests on the last delivery, which
+    still has the old name. For a press with a pointer or the space bar, the
+    browser then gives no evidence (`bindings` with `confirmed` in
+    `client/src/trusted/interaction.ts`). For the others it does, and the server
+    refuses it (`signed_slice` in `server/src/directory/gesture.rs`). So the
+    press fails for one round trip, although Ana chose the name.
     - _Browser:_ the evidence states the value that the page shows, and marks it
       if a pending event of this page wrote it. The press depends on that event,
       as any event does that read what it wrote (CLIENT-44). A row that the
