@@ -522,7 +522,9 @@ impl Host {
         Ok((host, client, cover))
     }
 
-    /// Fetches the file at `at` without the answers that its page kept.
+    /// Fetches the file at `at` without the answers that its page kept. It
+    /// makes one attempt, while a request repeats when a space is busy. Work
+    /// that can hold a space has to end first.
     async fn fetch(&self, client: &Client, at: &Location) -> HostResult<Fetched> {
         let shared = &self.directory.shared;
         let mut page = shared.turn(self.home).await?;
@@ -733,6 +735,7 @@ impl Host {
             }
         }
         assert_eq!(found.len(), 1);
+        tests::wait_tasks_idle(&self.directory.shared, "after a view opened").await;
         Ok(found.remove(0))
     }
 
@@ -1676,6 +1679,7 @@ async fn a_fetch_refuses_a_file_whose_label_narrowed_after_it_was_sent() -> Host
     // the row from the store when it opens again.
     turn.slot.fence(&std::io::Error::other("test fault"));
     shared.reopen_fenced(turn);
+    tests::wait_tasks_idle(shared, "after a space opened again").await;
     let fetched = host.fetch(&client, &at).await?;
     assert!(matches!(fetched, Fetched::Refused), "{fetched:?}");
     Ok(())
