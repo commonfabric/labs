@@ -551,6 +551,9 @@ fn submit_with_kept_counter(ty: &str) -> Result<Submission, Refusal> {
                 }
             }
         }
+        for policy in plan.policies.values_mut() {
+            policy.integrity = IntegrityExpr::None;
+        }
         for template in plan.templates.values_mut() {
             if let TemplateNode::Component { events, .. } | TemplateNode::Element { events, .. } =
                 &mut template.root
