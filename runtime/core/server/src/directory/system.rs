@@ -264,11 +264,16 @@ impl Proposals {
             PlanLock::parse(std::str::from_utf8(&bytes)?).map_err(|e| format!("{e:?}").into())
         };
         let refused = |what| format!("Proposals release {number} refuses {what}");
-        let plan = plan().inspect_err(|e| log_error(&refused("every verb"), e));
+        let plan = match plan() {
+            Ok(plan) => plan,
+            Err(error) => {
+                log_error(&refused("every verb"), error);
+                return Self::new(hash, None, None);
+            }
+        };
         let lock = lock().inspect_err(|e| log_error(&refused("proposals and decisions"), e));
-        let release = Self::new(hash, plan.as_ref().ok(), lock.as_ref().ok());
-        if plan.is_ok()
-            && lock.is_ok()
+        let release = Self::new(hash, Some(&plan), lock.as_ref().ok());
+        if lock.is_ok()
             && let Some(message) = release.missing()
         {
             log_error(&refused("some verbs"), message);

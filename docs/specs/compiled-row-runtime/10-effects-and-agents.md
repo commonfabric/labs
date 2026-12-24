@@ -545,9 +545,9 @@ declared input and result types.
   no binding. The server accepts it only from a delivery of the `proposals`
   view. Every verb except `propose` is such a decision. These rules hold for
   each release of the pattern that the deployment had published when the
-  server started, since a Home can run an earlier one. The deployment's own
-  release can differ from the plan that the server compiles, because it keeps
-  the numbers of the release before it. Where the deployment has lost the lock
+  server started, since a Home can run an earlier one. The newest release can
+  differ from the plan in the server's code as well, because its lock reserves
+  the numbers of all earlier releases. Where the deployment has lost the lock
   of a release, the server refuses proposals, and no gesture confirms a
   decision. Where it has lost the plan, the server refuses every verb. It logs
   both, and starts.

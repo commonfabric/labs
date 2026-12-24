@@ -294,8 +294,9 @@ async fn startup_recognizes_every_release_of_the_proposals() {
     }
 }
 
-/// EFFECT-54. A release keeps the numbers of the one before it, so the server
-/// can publish another plan than the one it compiles without a lock.
+/// EFFECT-54. The lock reserves the numbers of all earlier releases. A verb
+/// that returns gets another number, so the server publishes another plan than
+/// the one it compiles without a lock.
 #[tokio::test]
 async fn startup_recognizes_the_plan_that_it_publishes() {
     let root = tempfile::tempdir().unwrap();
@@ -305,8 +306,10 @@ async fn startup_recognizes_the_plan_that_it_publishes() {
     let source = super::PROPOSALS_SOURCE;
     let position = |text: &str| source.find(text).unwrap();
     let handler = &source[position("const approve =")..position("const reject =")];
-    let earlier = edited(&[(handler, ""), ("    approve: approve(state),\n", "")]);
-    publish_patterns(&dir, &key, &[&earlier]).unwrap();
+    let without = edited(&[(handler, ""), ("    approve: approve(state),\n", "")]);
+    for pattern in [&*PROPOSALS, &without] {
+        publish_patterns(&dir, &key, &[pattern]).unwrap();
+    }
     drop(dir);
     let dir = open(root.path(), &key);
     publish(&dir, &key).unwrap();
