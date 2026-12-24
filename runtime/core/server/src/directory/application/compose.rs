@@ -3403,6 +3403,11 @@ enum Check {
     Between,
     /// As above, where a rule of the space in the middle copies the title.
     Rule,
+    /// The page opens while the space of the title is closed after a failure.
+    /// The directory delivers the page if its reference is optional.
+    Fenced {
+        optional: bool,
+    },
     /// A press while the space of the title is in use, or one that makes a rule
     /// of the page run.
     Press {
@@ -3454,6 +3459,16 @@ async fn a_rule_does_not_separate_what_a_press_left_in_the_tab_from_its_outcome(
 #[tokio::test]
 async fn a_page_follows_what_a_rule_of_another_space_changes() -> HostResult<()> {
     foreign_windows(RENAMED, Check::Rule).await
+}
+
+/// Neither the page nor the space in the middle changes when the space of the
+/// title opens again.
+#[tokio::test]
+async fn a_page_follows_a_space_that_was_closed_when_the_page_opened() -> HostResult<()> {
+    for optional in [false, true] {
+        foreign_windows(RENAMED, Check::Fenced { optional }).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -3869,7 +3884,10 @@ export const Rooms = pattern((s:PatternState<State>)=>{
         server.await??;
         return Ok(());
     }
-    if matches!(check, Check::Between | Check::Rule | Check::Press { .. }) {
+    if matches!(
+        check,
+        Check::Between | Check::Rule | Check::Fenced { .. } | Check::Press { .. }
+    ) {
         async fn install_bound(
             client: &mut Client,
             n: u8,
@@ -4130,18 +4148,17 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             &note,
         )
         .await?;
-        let (page, lock) = install_bound(
-            &mut client,
-            40,
-            r#"
+        let mut code = r#"
 import {pattern, type PatternState, type InstanceRef, UI} from "@commonfabric/pattern-language";
 export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
     [UI]: <p>{s.card.title}</p>
 }));
-"#,
-            &between,
-        )
-        .await?;
+"#
+        .to_string();
+        if matches!(check, Check::Fenced { optional: true }) {
+            code = code.replace("{card:", "{card?:").replace("card.", "card?.");
+        }
+        let (page, lock) = install_bound(&mut client, 40, &code, &between).await?;
         let Some(Entity::Row(instance)) = page.entity() else {
             panic!()
         };
@@ -4154,6 +4171,14 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                 })
                 .await?;
             assert_eq!(reply["status"], "committed", "{reply}");
+        }
+        let leaf = space(&note)?;
+        if matches!(check, Check::Fenced { .. }) {
+            // It would open again on its own after a moment.
+            let hold = std::sync::atomic::Ordering::Relaxed;
+            shared.hold_fences.store(true, hold);
+            let mut turn = shared.turn(leaf).await.unwrap();
+            turn.slot.fence(&std::fmt::Error);
         }
         let reader = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
         let (mut reader, first) = socket::subscription(
@@ -4189,6 +4214,22 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             server.await??;
             return Ok(());
         }
+        if matches!(check, Check::Fenced { .. }) {
+            assert!(!has_text(&first.rows, false, "Before here"));
+            shared.reopen_fenced(shared.turn(leaf).await.unwrap());
+            loop {
+                let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
+                    panic!("Expected the title")
+                };
+                let mut deltas = update.deltas.iter();
+                if deltas.any(|delta| has_text(&delta.delta, true, "Before here")) {
+                    break;
+                }
+            }
+            stop.cancel();
+            server.await??;
+            return Ok(());
+        }
         assert!(has_text(&first.rows, false, "Before here"));
 
         let held = shared.turn(space(&between)?).await.unwrap();
@@ -4198,7 +4239,6 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             .await?;
         assert_eq!(reply["status"], "committed", "{reply}");
         // Run the refresh here, so it meets the busy space every time.
-        let leaf = space(&note)?;
         let source = shared.turn(leaf).await.unwrap();
         consumer.slot.update(|mut live| {
             live.application.sources.get_mut().insert(leaf, source);
