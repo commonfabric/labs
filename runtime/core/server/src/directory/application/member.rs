@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    exec_core::{MemberInput, install, user_singletons},
+    exec_core::{MemberInput, bound_columns, install, missing_singletons},
     http::PlanAssets,
 };
 use commonfabric_core_exec::{
@@ -270,9 +270,15 @@ fn world(
         });
     }
     // The store has no row of a person who has not written one.
-    let held = |relation| rows.iter().any(|row| row.relation == relation);
+    let held = |key: RelationKey, _: &[u8; 32]| {
+        let mut relations = rows.iter().map(|row| row.relation);
+        Ok(relations.any(|relation| relation == key.relation))
+    };
+    let bindings = snapshot.bindings(Id::from_bytes(policy.instance)).ok()?;
+    let bound = bound_columns(&policy.inputs, &bindings);
     let identity = request.identity;
-    rows.extend(user_singletons(identity, plan, policy, actor, store, held).ok()?);
+    let missing = missing_singletons(identity, plan, policy, &bound, actor, store, held);
+    rows.extend(missing.ok()?);
     labels.advance_positions(policy.position).ok()?;
     let mut classes = BTreeMap::new();
     for class in policy
