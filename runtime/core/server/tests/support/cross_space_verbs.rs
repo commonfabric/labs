@@ -631,7 +631,7 @@ async fn a_call_labels_a_draft_that_the_view_was_created_with() {
 
 /// A page sends what the person typed with its event. The handler's change to
 /// the draft takes effect only if the board accepts the call. The answer brings
-/// the change, since the browser does not run this handler (CLIENT-54).
+/// the change (CLIENT-54).
 #[tokio::test]
 async fn a_draft_changes_only_with_a_call_that_commits() {
     for source in both_pages(drafting()) {
@@ -818,6 +818,34 @@ async fn sending_from(mut limits: serde_json::Value, view: &str) -> Spaces {
     let mut spaces = Spaces::configured(limits, &board, view, &[]).await;
     spaces.role(Some(Role::Sender)).await;
     spaces
+}
+
+/// A sender's call from another space makes an event of the board due. It runs
+/// as the creator of the board, with a verb that a sender may not call.
+#[tokio::test]
+async fn a_call_of_a_sender_starts_the_events_of_the_creator() {
+    let board = BOARD
+        .replace(
+            "type RequiresOwner,",
+            "type RequiresOwner,type AdmitsSender,once,",
+        )
+        .replace("handler<{by:number},", "handler<AdmitsSender<{by:number}>,")
+        .replace(
+            "const reset =",
+            "const note = handler<{by:number},State>(({by},s)=>{s.n=s.n+by;});\nconst reset =",
+        )
+        .replace(
+            "=>({\n",
+            "=>{const noting=note(s); return {\n    noting,done:once(noting,s.n===1?{by:10}:undefined).pending,\n",
+        )
+        .replace("</p>\n}));", "</p>\n}});");
+    let limits = serde_json::json!({ "sender_role": true });
+    let mut spaces = Spaces::configured(limits, &board, VIEW, &[]).await;
+    spaces.role(Some(Role::Sender)).await;
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(11.0).await;
+    spaces.stop().await;
 }
 
 #[tokio::test]
