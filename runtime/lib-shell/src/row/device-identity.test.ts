@@ -302,6 +302,40 @@ describe("DeviceIdentity", () => {
         .toMatchObject({ deviceSeed: expect.any(Uint8Array) });
     });
 
+    it("opens the device from its seed where the browser cannot hold a key", async () => {
+      using _ = stub(
+        crypto.subtle,
+        "importKey",
+        () => Promise.reject(new DOMException("", "NotSupportedError")),
+      );
+      const start = BigInt(Date.now());
+      const { chain, did, port } = await saveSeed(start + hour);
+
+      const devices = [
+        await DeviceIdentity.restore(port, () => start),
+        await DeviceIdentity.restore(port, () => start),
+      ];
+
+      expect(devices.map((device) => device?.did)).toEqual([did, did]);
+      expect(await binaryRecords(port).read("cf.row.device.v1"))
+        .toMatchObject({ deviceSeed: expect.any(Uint8Array), chain });
+    });
+
+    it("throws for a record whose seed or statement is malformed", async () => {
+      const start = BigInt(Date.now());
+      for (
+        const part of [{ deviceSeed: new Uint8Array(31) }, { chain: [1] }]
+      ) {
+        const { port } = await saveSeed(start + hour);
+        await binaryRecords(port).update("cf.row.device.v1", (current) => ({
+          ...current as Record<string, unknown>,
+          ...part,
+        }));
+        await expect(DeviceIdentity.restore(port, () => start))
+          .rejects.toThrow("Invalid stored device");
+      }
+    });
+
     it("refuses a longer statement than 7 days where the browser cannot hold a key", async () => {
       using _ = stub(
         crypto.subtle,

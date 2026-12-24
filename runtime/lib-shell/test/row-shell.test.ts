@@ -4,6 +4,7 @@ import { changedReview } from "@commonfabric/client";
 import { holderLocation, refusalMessage } from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
+import { spy } from "@std/testing/mock";
 import { FakeTime } from "@std/testing/time";
 
 import { sha256 } from "@commonfabric/content-hash";
@@ -144,6 +145,8 @@ async function handshake(root = new SigningKey(), lifetimeMs = 30_000n) {
   const listening = Promise.withResolvers<void>();
   const genesis = Promise.withResolvers<Bytes | undefined>();
   const closed = Promise.withResolvers<void>();
+  const renewed = Promise.withResolvers<string | undefined>();
+  let signingKey: Bytes | undefined;
   class Handshake extends EventTarget {
     override addEventListener(
       ...args: Parameters<EventTarget["addEventListener"]>
@@ -163,9 +166,19 @@ async function handshake(root = new SigningKey(), lifetimeMs = 30_000n) {
     },
     send(bytes: Bytes) {
       const open = decodeControl(bytes);
+      if (open.kind === "renew" && signingKey) {
+        const statement = encoder.encode("cf-row/renew-v2\0");
+        renewed.resolve(verifyCose(
+          signingKey,
+          Uint8Array.of(...statement, ...nonce),
+          open.signature,
+        ));
+        return;
+      }
       if (open.kind !== "open" || open.clientKind !== "engine") {
         throw new Error("Expected engine proof");
       }
+      signingKey = open.signingKey;
       genesis.resolve(open.home);
       deliver(boundWelcome(
         {
@@ -197,6 +210,8 @@ async function handshake(root = new SigningKey(), lifetimeMs = 30_000n) {
     listening: listening.promise,
     genesis: genesis.promise,
     closed: closed.promise,
+    /** The key that signed the renewal, as an identifier. */
+    renewed: renewed.promise,
     device,
     deliver,
     welcome: () =>
@@ -639,6 +654,45 @@ describe("Compiled-row shell", () => {
     await listening;
     socket.close();
     await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
+  });
+
+  it("sends no proof on a socket that closed while the device signed it", async () => {
+    const { server, device, socket, listening, welcome } = await handshake();
+    using opened = spy(device, "open");
+    using sent = spy(socket, "send");
+    const pending = connectDevice(
+      server,
+      device,
+      device.principal,
+      () => Promise.resolve(),
+    );
+    await listening;
+    welcome();
+    socket.close();
+
+    await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
+    await opened.calls[0].returned;
+    expect(sent.calls).toHaveLength(0);
+  });
+
+  it("renews a device session with the device's key halfway to its end", async () => {
+    const { server, device, socket, listening, renewed, welcome } =
+      await handshake();
+    using time = new FakeTime();
+    const opening = connectDevice(
+      server,
+      device,
+      device.principal,
+      () => Promise.resolve(),
+    );
+    await listening;
+    welcome();
+    await opening;
+
+    time.tick(15_000);
+
+    expect(await renewed).toBe(device.did);
+    socket.close();
   });
 
   it("rejects a device welcome that arrives before the challenge", async () => {
