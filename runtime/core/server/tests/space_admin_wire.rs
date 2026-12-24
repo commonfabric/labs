@@ -6782,6 +6782,40 @@ async fn a_save_by_an_older_compiler_keeps_the_labels_of_a_newer_one() {
     notes.server.stop().await;
 }
 
+/// T-LIFE-31. The compiler alone loosened the label, and an owner states that this
+/// needs an owner's decision.
+#[tokio::test]
+async fn a_save_does_not_loosen_what_an_owner_keeps_from_runtime_updates() {
+    let mut notes = Notes::install(95, stricter).await;
+    let edited = format!("{NOTES}// edited\n");
+    let setting = |never_relax: bool, n| {
+        let instance = Value::Bytes(notes.app.1.to_vec());
+        let args = arguments(&[(1, instance), (2, Value::Bool(never_relax))].into()).unwrap();
+        event(notes.target, n, SpaceVerbId::RuntimeUpdates, args, None)
+    };
+    let (state, withdraw) = (setting(true, 5), setting(false, 6));
+
+    let mut reader = notes.server.connect(3).await;
+    let reply = invoke(&mut reader, state.clone()).await;
+    assert!(refused(&reply.outcomes[0].kind).is_some(), "{reply:?}");
+
+    assert_eq!(result(&invoke(&mut notes.owner, state).await), &Value::Unit);
+    let message = notes.update(&edited).await.unwrap_err();
+    assert!(
+        message.starts_with("LoosenedConfidentiality(")
+            && message.contains("an owner states that none may"),
+        "{message}"
+    );
+
+    assert_eq!(
+        result(&invoke(&mut notes.owner, withdraw).await),
+        &Value::Unit
+    );
+    let changes = notes.update(&edited).await.unwrap();
+    assert!(changes.iter().all(|c| c.ends_with("(runtime update)")));
+    notes.server.stop().await;
+}
+
 /// The server cannot compile a source that it cannot read. A save on a branch
 /// does not need that source, and is then judged by the installed plan.
 #[tokio::test]
