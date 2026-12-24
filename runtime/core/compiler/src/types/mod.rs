@@ -493,6 +493,13 @@ pub(crate) struct Source<'a> {
     /// assignments, by their start.
     pub holders: Map<u32, AstKind<'a>>,
 
+    /// The ends of the texts, template parts and regular expressions, by their
+    /// start.
+    pub literals: Map<u32, u32>,
+
+    /// The constants that take a part of a value, as in `const { name } = row`.
+    pub taken: Map<SymbolId, &'a VariableDeclarator<'a>>,
+
     pub origins: Map<SymbolId, Origin>,
     pub type_only: Set<SymbolId>,
     pub value_exports: Map<SymbolId, Vec<String>>,
@@ -521,6 +528,8 @@ impl<'a> Source<'a> {
             accesses: Map::new(),
             decls: Map::new(),
             holders: Map::new(),
+            literals: Map::new(),
+            taken: Map::new(),
             origins: Map::new(),
             type_only: Set::new(),
             value_exports: Map::new(),
@@ -544,6 +553,24 @@ impl<'a> Source<'a> {
                 | AstKind::AssignmentExpression(_)
         ) {
             self.holders.insert(node.span().start, node);
+        }
+        if matches!(
+            node,
+            AstKind::StringLiteral(_) | AstKind::TemplateElement(_) | AstKind::RegExpLiteral(_)
+        ) {
+            let span = node.span();
+            self.literals.insert(span.start, span.end);
+        }
+        if let AstKind::VariableDeclarator(v) = node
+            && v.id.get_binding_identifier().is_none()
+        {
+            for id in v.id.get_binding_identifiers() {
+                if let Some(symbol) = id.symbol_id.get()
+                    && scopes.symbol_flags(symbol).is_const_variable()
+                {
+                    self.taken.insert(symbol, v);
+                }
+            }
         }
         let name = match node {
             AstKind::BindingIdentifier(id) => {

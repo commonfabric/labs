@@ -1158,15 +1158,15 @@ fn a_fetch_in_a_handler_has_its_method_and_its_address_as_name() {
         ),
         (
             post("`/items/${text.length - 1}/done`"),
-            "fetch:POST:%2Fitems%2F{}?94b7f11ef143d54c",
+            "fetch:POST:%2Fitems%2F{}?4e48cc43210bcc25",
         ),
         (
             post(r#"["/a", "/secret"].join("")"#),
-            "fetch:POST:{join()}?59d2773560a03de1",
+            "fetch:POST:{join()}?0a1722104165e88c",
         ),
         (
             format!("const url = s.hook.trim(); {}", post("url")),
-            "fetch:POST:{hook}?e3a52c858d414114",
+            "fetch:POST:{hook}?f63f75c4cdb35d18",
         ),
         (
             post("`/items/${s.item}/done`"),
@@ -1252,8 +1252,7 @@ fn a_fetch_to_another_address_is_another_call() {
     assert_eq!(same.updated_lock, base);
 }
 
-/// The name keeps the operators, the functions, the lists and the records in an
-/// address with what they are given. It does not hold the value that they give.
+/// An expression in an address counts as it is written, whatever it is.
 #[test]
 fn fetches_to_different_addresses_have_different_names() {
     let numbers = |one: &str, two: &str| [one, two].map(|n| format!("`/p/${{{n}}}`"));
@@ -1281,6 +1280,9 @@ fn fetches_to_different_addresses_have_different_names() {
         [r#"["/a", "b"].join("")"#, r#"["/a b"].join("")"#].map(String::from),
         [0, 1].map(|n| format!(r#"[{{to: text}}, {{to: "/b"}}].at({n})?.to ?? SAVE"#)),
         ["/a", "/b"].map(|to| format!(r#"[{{to: "{to}"}}].at(0)?.to ?? SAVE"#)),
+        ["/a", "/b"].map(|to| format!(r#"[text].find((t) => t === "{to}") ?? SAVE"#)),
+        ["text", "s.item"]
+            .map(|of| format!("(() => {{ const {{to}} = {{to: {of}}}; return to; }})()")),
         [
             r#"[{to: text, or: "/a"}].at(0)?.to ?? SAVE"#,
             r#"[{to: text, or: "/a"}].at(0)?.or ?? SAVE"#,
@@ -1328,6 +1330,38 @@ fn addresses_that_look_the_same_in_the_lock_have_different_names() {
         let shown = |name: &str| name.split('?').next().unwrap().to_owned();
         assert_eq!(shown(one), shown(two));
     }
+}
+
+/// An expression in an address counts as it is written, but its layout does not.
+/// Neither does the name of a constant or of the state.
+#[test]
+fn an_address_keeps_its_name_in_another_layout() {
+    let body = |address: &str| {
+        let page = "const page = (q: {of: string; at: number}) => `/${q.of}/${q.at}`;";
+        saves(&format!("{page} {}", post(address)))
+    };
+    let base = first(&body("page({of: SAVE, at: text.length - 1})")).updated_lock;
+    let other = body("page({\n  // The last page\n  of: SAVE,\n  at: text.length\n    - 1,\n})")
+        .replace("SAVE", "PATH")
+        .replace("}, s)", "}, state)");
+    let kept = compiled(compile(&other, Some(&base), LockMode::Check));
+    assert_eq!(kept.updated_lock, base);
+}
+
+/// A constant that takes a part of a value counts by the value.
+#[test]
+fn a_constant_that_takes_a_part_has_the_name_of_its_value() {
+    let names = ["{to}", "{to, more}", "{more, to}", "{more: to}"].map(|taken| {
+        let record = r#"[{to: "/a", more: "/b"}].at(0) ?? {to: "/a", more: "/b"}"#;
+        let body = format!("const {taken} = {record}; {}", post("to"));
+        let lock = first(&saves(&body)).updated_lock;
+        let mut sites = lock.derived_sites.active.into_keys();
+        sites.find(|site| site.contains("/fetch:")).unwrap()
+    });
+    assert!(names[0].contains("/fetch:POST:{to}?"), "{names:?}");
+    assert_eq!(names[0], names[1]);
+    assert_eq!(names[0], names[2]);
+    assert_ne!(names[0], names[3]);
 }
 
 /// The compiler does not read what a function returns or what a record holds.

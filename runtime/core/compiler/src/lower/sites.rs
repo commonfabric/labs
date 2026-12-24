@@ -259,23 +259,6 @@ impl Address {
         }
     }
 
-    /// A value that an operator, a function or a member gives. An operand that
-    /// is a text begins with a quote, so that it differs from a number. A comma
-    /// separates the operands, because [`escaped`] leaves none in a text.
-    fn computed(operation: &str, operands: &[Self], shown: String) -> Self {
-        let mut whole = operation.to_owned();
-        for operand in operands {
-            whole += if operand.text { ",\"" } else { "," };
-            whole += &operand.whole();
-        }
-        Self::value(format!("{{{whole}}}"), shown)
-    }
-
-    /// The values that `...` takes from this list or record.
-    fn spread(self) -> Self {
-        Self::computed("...", &[self], "{}".into())
-    }
-
     /// The text of this value and then of `next`.
     fn join(mut self, next: Self) -> Self {
         for part in next.parts {
@@ -335,204 +318,289 @@ impl Address {
     }
 }
 
-/// The name of the property that a member selects, or the expression that gives
-/// the name.
-fn property<'a>(
-    member: &'a MemberExpression<'a>,
-) -> std::result::Result<String, &'a Expression<'a>> {
-    match (member.static_property_name(), member) {
-        (None, MemberExpression::ComputedMemberExpression(member)) => Err(&member.expression),
-        (name, _) => Ok(coded(
-            &escaped(name.unwrap_or_default()),
-            &['{', '}', '|', '?'],
-        )),
+/// Reads the addresses in the source.
+struct Reader<'g, 'a, 'r> {
+    graph: &'g mut Graph<'a, 'r>,
+    owner: &'g Owner<'g>,
+
+    /// The constants so far.
+    known: Map<(String, SymbolId), Address>,
+}
+
+impl<'a> Reader<'_, 'a, '_> {
+    /// The parameter that holds the state. Only the file of the handler has it.
+    fn state(&self, file: &str) -> Option<SymbolId> {
+        self.owner.state.filter(|_| file == self.owner.file)
+    }
+
+    /// The name of a value, in braces.
+    fn name(&self, file: &str, expr: &'a Expression<'a>) -> Address {
+        let name = last_name(self.graph, file, self.state(file), expr).unwrap_or_default();
+        let name = format!("{{{}}}", coded(&name, &['{', '}', '|', '?']));
+        Address::value(name.clone(), name)
+    }
+
+    /// Reads the address that `expr` gives. A constant counts by what it holds.
+    /// A parameter, a `let` and a field of one count by their name. Every
+    /// expression that this function does not know counts as it is written, so
+    /// two of them never look the same.
+    fn read(&mut self, file: &str, expr: &'a Expression<'a>) -> Result<Address> {
+        use Expression as E;
+        let expr = expr.get_inner_expression();
+        let address = match expr {
+            E::StringLiteral(text) => Address::fixed(&text.value),
+            E::NumericLiteral(number) => {
+                let mut fuel = commonfabric_core_oplib::Fuel::new(4096);
+                match commonfabric_core_oplib::numeric::to_decimal(number.value, &mut fuel) {
+                    Ok(text) => Address {
+                        text: false,
+                        ..Address::fixed(&String::from_utf8_lossy(text.index_key()))
+                    },
+                    Err(_) => self.written_address(file, expr)?,
+                }
+            }
+            E::BooleanLiteral(boolean) => Address {
+                text: false,
+                ..Address::fixed(&boolean.value.to_string())
+            },
+            E::ConditionalExpression(e) => Address::choice(
+                &self.read(file, &e.consequent)?,
+                &self.read(file, &e.alternate)?,
+            ),
+            E::LogicalExpression(e) => {
+                Address::choice(&self.read(file, &e.left)?, &self.read(file, &e.right)?)
+            }
+            E::TemplateLiteral(template) => {
+                let mut address = Address::fixed("");
+                let mut values = template.expressions.iter();
+                for quasi in &template.quasis {
+                    let text = quasi.value.cooked.unwrap_or(quasi.value.raw);
+                    address = address.join(Address::fixed(&text));
+                    if let Some(value) = values.next() {
+                        address = address.join(self.read(file, value)?);
+                    }
+                }
+                address
+            }
+            E::BinaryExpression(e) if e.operator.as_str() == "+" => {
+                let left = self.read(file, &e.left)?;
+                let right = self.read(file, &e.right)?;
+                if left.text || right.text {
+                    left.join(right)
+                } else {
+                    self.written_address(file, expr)?
+                }
+            }
+            E::Identifier(id) => match self.constant(file, id.span.start)? {
+                Some(address) => address,
+                None => self.name(file, expr),
+            },
+            _ => {
+                let member = expr.get_member_expr();
+                let object = member
+                    .filter(|member| member.static_property_name().is_some())
+                    .map(|member| member.object());
+                // The name of a member has its object if that has only a name.
+                match object {
+                    Some(object)
+                        if self.read(file, object)?.whole() == self.name(file, object).whole() =>
+                    {
+                        self.name(file, expr)
+                    }
+                    _ => self.written_address(file, expr)?,
+                }
+            }
+        };
+        let whole = address.whole();
+        self.graph.budget.charge(file, 1 + whole.len())?;
+        Ok(if whole.len() > LONG_TEXT {
+            Address {
+                text: address.text,
+                ..Address::value(format!("#{}", digest(&whole)), address.shown())
+            }
+        } else {
+            address
+        })
+    }
+
+    /// What the constant holds whose name starts here. A function and a record
+    /// have only their name, and so has every other value.
+    fn constant(&mut self, file: &str, start: u32) -> Result<Option<Address>> {
+        let Some(key) = self.graph.target_at(file, start) else {
+            return Ok(None);
+        };
+        if let Some(address) = self.known.get(&key) {
+            return Ok(Some(address.clone()));
+        }
+        let sources = self.graph.sources;
+        let value = self.graph.initializer(&key).filter(|value| {
+            !matches!(
+                value,
+                Expression::ObjectExpression(_)
+                    | Expression::ArrowFunctionExpression(_)
+                    | Expression::FunctionExpression(_)
+            )
+        });
+        let taken = sources[key.0.as_str()].taken.get(&key.1).copied();
+        // A constant that reads itself has no address.
+        self.known.insert(key.clone(), Address::default());
+        let address = if let Some(value) = value {
+            Some(self.read(&key.0, value)?)
+        } else if let Some(declared) = taken
+            && let Some(value) = &declared.init
+        {
+            // `const { name } = row` takes a part of a value.
+            let holds = |part: &BindingPattern| {
+                let ids = part.get_binding_identifiers();
+                ids.iter()
+                    .find(|id| id.symbol_id.get() == Some(key.1))
+                    .map(|id| id.name.to_string())
+            };
+            let part = match &declared.id {
+                BindingPattern::ObjectPattern(object) => {
+                    let mut parts = object.properties.iter();
+                    parts
+                        .find(|part| holds(&part.value).is_some())
+                        .map(|part| part.span)
+                }
+                _ => None,
+            };
+            let part = part.unwrap_or(declared.id.span());
+            let name = holds(&declared.id).unwrap_or_default();
+            let whole = self.written(&key.0, value.span())? + "." + &self.written(&key.0, part)?;
+            Some(Address::value(
+                format!("{{#{}}}", digest(&format!("{name}={whole}"))),
+                format!("{{{name}}}"),
+            ))
+        } else {
+            None
+        };
+        match &address {
+            Some(address) => self.known.insert(key, address.clone()),
+            None => self.known.remove(&key),
+        };
+        Ok(address)
+    }
+
+    /// A value that counts as it is written. The lock shows what it is about, or
+    /// the function that it calls.
+    fn written_address(&mut self, file: &str, expr: &'a Expression<'a>) -> Result<Address> {
+        let whole = format!("{{#{}}}", digest(&self.written(file, expr.span())?));
+        let shown = match self.name(file, expr).shown() {
+            none if none == "{}" => {
+                let function = match expr {
+                    Expression::CallExpression(call) => match &call.callee {
+                        Expression::Identifier(id) => Some(id.name.as_str()),
+                        callee => callee
+                            .get_member_expr()
+                            .and_then(MemberExpression::static_property_name),
+                    },
+                    _ => None,
+                };
+                let function = function.map(|name| coded(&escaped(name), &['{', '}', '|', '?']));
+                function.map_or(none, |name| format!("{{{name}()}}"))
+            }
+            shown => shown,
+        };
+        Ok(Address::value(whole, shown))
+    }
+
+    /// The source text of `span` without comments and the spaces that mean
+    /// nothing. Each constant is replaced by what it holds.
+    fn written(&mut self, file: &str, span: Span) -> Result<String> {
+        let sources = self.graph.sources;
+        let source = &sources[file];
+        let text = source.program.source_text;
+        let within = |start: &u32| (span.start..span.end).contains(start);
+        // What stands for a part of the text, by where that part is.
+        let mut parts = Map::new();
+        for comment in &source.program.comments {
+            if within(&comment.span.start) {
+                parts.insert(comment.span.start, (comment.span.end, None));
+            }
+        }
+        for (&start, &end) in source.literals.range(span.start..span.end) {
+            let literal = text[start as usize..end as usize].to_owned();
+            parts.insert(start, (end, Some(literal)));
+        }
+        let names: Vec<_> = source.refs.range(span.start..span.end).collect();
+        let names: Vec<_> = names
+            .into_iter()
+            .map(|(&at, &symbol)| (at, symbol))
+            .collect();
+        let state = self.state(file);
+        for (start, symbol) in names {
+            let value = if Some(symbol) == state {
+                "{}".to_owned()
+            } else if let Some(address) = self.constant(file, start)? {
+                let quote = if address.text { "\"" } else { "" };
+                format!("{{{quote}{}}}", address.whole())
+            } else {
+                continue;
+            };
+            let name = text[start as usize..].find(|c: char| !is_word(c));
+            let end = name.map_or(span.end, |length| start + length as u32);
+            parts.insert(start, (end, Some(value)));
+        }
+        let mut written = String::new();
+        let mut gap = Gap::None;
+        let mut at = span.start;
+        for (start, (end, part)) in parts.into_iter().chain([(span.end, (span.end, None))]) {
+            for (index, c) in text[at as usize..start as usize].char_indices() {
+                if c.is_whitespace() {
+                    gap = gap.max(if c == '\n' { Gap::Line } else { Gap::Space });
+                } else {
+                    let rest = &text[at as usize + index..start as usize];
+                    separate(&mut written, std::mem::take(&mut gap), rest);
+                    written.push(c);
+                }
+            }
+            match part {
+                Some(part) => {
+                    separate(&mut written, std::mem::take(&mut gap), &part);
+                    written += &part;
+                }
+                None => gap = gap.max(Gap::Space),
+            }
+            at = end;
+        }
+        self.graph.budget.charge(file, 1 + written.len())?;
+        Ok(written)
     }
 }
 
-/// Reads the address that `expr` gives. A constant counts by what it holds, an
-/// operator, a function, a member, a list or a record also by its operands, and
-/// any other value by its name. `known` has the constants so far.
-fn read_address<'a>(
-    graph: &mut Graph<'a, '_>,
-    owner: &Owner,
-    file: &str,
-    expr: &'a Expression<'a>,
-    known: &mut Map<(String, SymbolId), Address>,
-) -> Result<Address> {
-    use Expression as E;
-    let expr = expr.get_inner_expression();
-    // The state is a parameter of the handler, so only its file has it.
-    let state = owner.state.filter(|_| file == owner.file);
-    let name_of = |graph: &Graph<'a, '_>, expr| {
-        let name = last_name(graph, file, state, expr).unwrap_or_default();
-        let name = format!("{{{}}}", coded(&name, &['{', '}', '|', '?']));
-        Address::value(name.clone(), name)
+/// What stands between two parts of the source.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Gap {
+    #[default]
+    None,
+    Space,
+    Line,
+}
+
+/// Whether a name can have this character.
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$')
+}
+
+/// Prepares `written` for `next`. A gap stays only where the source means
+/// something else without it, as in `typeof id` and `a - -b`. A comma before a
+/// closing bracket goes, because formatting adds it.
+fn separate(written: &mut String, gap: Gap, next: &str) {
+    let Some(last) = written.chars().next_back() else {
+        return;
     };
-    let name = |graph: &Graph<'a, '_>| name_of(graph, expr);
-    let mut read = |graph: &mut Graph<'a, '_>, expr| read_address(graph, owner, file, expr, known);
-    let address = match expr {
-        E::StringLiteral(text) => Address::fixed(&text.value),
-        E::NumericLiteral(number) => {
-            let mut fuel = commonfabric_core_oplib::Fuel::new(4096);
-            match commonfabric_core_oplib::numeric::to_decimal(number.value, &mut fuel) {
-                Ok(text) => Address {
-                    text: false,
-                    ..Address::fixed(&String::from_utf8_lossy(text.index_key()))
-                },
-                Err(_) => name(graph),
-            }
-        }
-        E::BooleanLiteral(boolean) => Address {
-            text: false,
-            ..Address::fixed(&boolean.value.to_string())
-        },
-        E::ConditionalExpression(e) => {
-            Address::choice(&read(graph, &e.consequent)?, &read(graph, &e.alternate)?)
-        }
-        E::LogicalExpression(e) => Address::choice(&read(graph, &e.left)?, &read(graph, &e.right)?),
-        E::TemplateLiteral(template) => {
-            let mut address = Address::fixed("");
-            let mut values = template.expressions.iter();
-            for quasi in &template.quasis {
-                let text = quasi.value.cooked.unwrap_or(quasi.value.raw);
-                address = address.join(Address::fixed(&text));
-                if let Some(value) = values.next() {
-                    address = address.join(read(graph, value)?);
-                }
-            }
-            address
-        }
-        E::BinaryExpression(e) => {
-            let left = read(graph, &e.left)?;
-            let right = read(graph, &e.right)?;
-            if e.operator.as_str() == "+" && (left.text || right.text) {
-                left.join(right)
-            } else {
-                Address::computed(e.operator.as_str(), &[left, right], "{}".into())
-            }
-        }
-        E::UnaryExpression(e) => {
-            let operand = read(graph, &e.argument)?;
-            Address::computed(e.operator.as_str(), &[operand], "{}".into())
-        }
-        E::CallExpression(call) => {
-            let mut operands = vec![];
-            let function = if let E::Identifier(id) = &call.callee {
-                format!("{}()", id.name)
-            } else if let Some(member) = call.callee.get_member_expr() {
-                operands.push(read(graph, member.object())?);
-                match property(member) {
-                    Ok(property) => format!("{property}()"),
-                    Err(computed) => {
-                        operands.push(read(graph, computed)?);
-                        "[]()".into()
-                    }
-                }
-            } else {
-                operands.push(read(graph, &call.callee)?);
-                "()".into()
-            };
-            for argument in &call.arguments {
-                operands.push(match argument {
-                    Argument::SpreadElement(e) => read(graph, &e.argument)?.spread(),
-                    argument => read(graph, argument.to_expression())?,
-                });
-            }
-            let shown = match name(graph).shown() {
-                none if none == "{}" => format!("{{{function}}}"),
-                shown => shown,
-            };
-            Address::computed(&function, &operands, shown)
-        }
-        E::ArrayExpression(array) => {
-            let mut operands = vec![];
-            for element in &array.elements {
-                operands.push(match element {
-                    ArrayExpressionElement::SpreadElement(e) => read(graph, &e.argument)?.spread(),
-                    ArrayExpressionElement::Elision(_) => Address::default(),
-                    element => read(graph, element.to_expression())?,
-                });
-            }
-            Address::computed("[]", &operands, name(graph).shown())
-        }
-        E::ObjectExpression(object) => {
-            let mut operands = vec![];
-            for property in &object.properties {
-                match property {
-                    ObjectPropertyKind::SpreadProperty(e) => {
-                        operands.push(read(graph, &e.argument)?.spread());
-                    }
-                    ObjectPropertyKind::ObjectProperty(p) => {
-                        operands.push(match (p.key.static_name(), p.key.as_expression()) {
-                            (Some(key), _) => Address::fixed(&key),
-                            (None, Some(key)) => read(graph, key)?,
-                            (None, None) => Address::default(),
-                        });
-                        operands.push(read(graph, &p.value)?);
-                    }
-                }
-            }
-            Address::computed("{}", &operands, name(graph).shown())
-        }
-        E::Identifier(id) => {
-            let key = graph.target(file, id);
-            if let Some(address) = key.as_ref().and_then(|key| known.get(key)) {
-                address.clone()
-            } else if let Some(key) = key
-                && let Some(
-                    value @ (E::StringLiteral(_)
-                    | E::NumericLiteral(_)
-                    | E::BooleanLiteral(_)
-                    | E::ConditionalExpression(_)
-                    | E::LogicalExpression(_)
-                    | E::TemplateLiteral(_)
-                    | E::BinaryExpression(_)
-                    | E::UnaryExpression(_)
-                    | E::CallExpression(_)
-                    | E::ChainExpression(_)
-                    | E::ComputedMemberExpression(_)
-                    | E::StaticMemberExpression(_)
-                    | E::Identifier(_)),
-                ) = graph.initializer(&key)
-            {
-                known.insert(key.clone(), name(graph));
-                let address = read_address(graph, owner, &key.0, value, known)?;
-                known.insert(key, address.clone());
-                address
-            } else {
-                name(graph)
-            }
-        }
-        _ => match expr.get_member_expr() {
-            Some(member) => {
-                let mut operands = vec![read(graph, member.object())?];
-                let property = property(member);
-                // The name of a member shows its object if that has only a name.
-                let named = operands[0].whole() == name_of(graph, member.object()).whole();
-                match property {
-                    Ok(_) if named => name(graph),
-                    Ok(property) => {
-                        Address::computed(&format!(".{property}"), &operands, name(graph).shown())
-                    }
-                    Err(computed) => {
-                        operands.push(read(graph, computed)?);
-                        Address::computed("[]", &operands, name(graph).shown())
-                    }
-                }
-            }
-            None => name(graph),
-        },
-    };
-    let whole = address.whole();
-    graph.budget.charge(file, 1 + whole.len())?;
-    Ok(if whole.len() > LONG_TEXT {
-        Address {
-            text: address.text,
-            ..Address::value(format!("#{}", digest(&whole)), address.shown())
-        }
-    } else {
-        address
-    })
+    if last == ',' && next.starts_with([')', ']', '}']) {
+        written.pop();
+        return;
+    }
+    let near = |c: char| is_word(c) || matches!(c, '+' | '-');
+    if gap == Gap::None || !near(last) || !next.starts_with(near) {
+        return;
+    }
+    let begins = next.starts_with(is_word) || next.starts_with("++") || next.starts_with("--");
+    let line = gap == Gap::Line && is_word(last) && begins;
+    written.push(if line { '\n' } else { ' ' });
 }
 
 /// The address that a `fetch` sends to, for its name in the lock. A digest
@@ -542,7 +610,12 @@ fn address<'a>(
     owner: &Owner,
     url: &'a Expression<'a>,
 ) -> Result<String> {
-    let address = read_address(graph, owner, owner.file, url, &mut Map::new())?;
+    let address = Reader {
+        graph,
+        owner,
+        known: Map::new(),
+    }
+    .read(owner.file, url)?;
     let (whole, shown) = (address.whole(), address.shown());
     Ok(if whole == shown {
         shown

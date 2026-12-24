@@ -189,18 +189,19 @@ with it.
   A `fetch` in a handler is named by its place in the same way, and by its
   method and its address. A sink is bound to such a call (FOLLOW-36), so a
   constant in the address counts by the text that it holds, also in a template,
-  a sum or either side of a conditional: another text is another call. An
-  operator or a function counts with its operands, as in `page - 1` and
-  `urlOf(id)`, and so does a list or a record that is written in the address.
-  Any other value gives its name, as in `/items/{id}`. What such a value holds
-  changes no name, and neither does the body of a function or the text in a
-  constant record. A query can hold a key that the lock must not repeat, so the
-  name shows an address only up to the first `?`, `&`, `=` or `#`. It also stops
-  after an operator, after a function, after 120 characters and where the text
-  after a value does not start with `/`. It then ends in a digest of the whole
-  address. A key in a path is part of the name. Such a call has no result for a
-  constant to hold. Two calls with the same name need a function each, declared
-  in the handler.
+  a sum or either side of a conditional: another text is another call. A field
+  of the state, a parameter, a `let` and the variable of a loop give their name,
+  as in `/items/{id}`. Every other expression counts as it is written, without
+  its spaces and comments and with its constants replaced, as in `page - 1`,
+  `urlOf(id)` and `s.hooks.at(0)?.url`. Two things in the source can change the
+  address and leave the name: the body of a function that the address calls by
+  its name, and the content of a constant record. A query can hold a key that
+  the lock must not repeat, so the name shows an address only up to the first
+  `?`, `&`, `=` or `#`. It also stops after an expression that counts as it is
+  written, after 120 characters and where the text after a value does not start
+  with `/`. It then ends in a digest of the whole address. A key in a path is
+  part of the name. Such a call has no result for a constant to hold. Two calls
+  with the same name need a function each, declared in the handler.
 
   A lock can also number these sites by their order. Such a lock says
   which entry a site continues only together with the source that it was made
