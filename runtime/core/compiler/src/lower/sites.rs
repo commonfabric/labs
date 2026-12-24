@@ -228,6 +228,9 @@ struct Address {
 
     /// Whether this is certainly a text, which `+` joins to the other side.
     text: bool,
+
+    /// Whether this is only a name, which the name of a property can follow.
+    name: bool,
 }
 
 impl Address {
@@ -238,14 +241,39 @@ impl Address {
         Self {
             parts: parts.into_iter().collect(),
             text: true,
+            name: false,
         }
     }
 
     fn value(whole: String, shown: String) -> Self {
         Self {
             parts: vec![Part::Value { whole, shown }],
-            text: false,
+            ..Self::default()
         }
+    }
+
+    /// A value that has only a name. A state field starts with `.`, and a
+    /// parameter with `@`, so that neither looks like the other.
+    fn named(whole: &str, shown: &str) -> Self {
+        Self {
+            name: true,
+            ..Self::value(format!("{{{whole}}}"), format!("{{{shown}}}"))
+        }
+    }
+
+    /// The name of a property of this value, which has only a name itself.
+    fn property(mut self, property: &str) -> Self {
+        let property = name_part(property);
+        for part in &mut self.parts {
+            if let Part::Value { whole, shown } = part {
+                for name in [whole, shown] {
+                    name.pop();
+                    let dot = if name.ends_with('.') { "" } else { "." };
+                    *name += &format!("{dot}{property}}}");
+                }
+            }
+        }
+        self
     }
 
     /// A value that is one of two. `rule` is what decides, as it is written.
@@ -268,6 +296,7 @@ impl Address {
             }
         }
         self.text = true;
+        self.name = false;
         self
     }
 
@@ -288,9 +317,12 @@ impl Address {
         for (index, part) in self.parts.iter().enumerate() {
             match part {
                 Part::Fixed(text) => {
-                    // A name and a password can stand before the host.
-                    let host = index == 0 && text.starts_with("http") && !text.contains('@');
-                    if !host && !text.starts_with("%2F") {
+                    let begins = if index == 0 {
+                        shows_host(text, self.parts.len() == 1)
+                    } else {
+                        text.starts_with("%2F")
+                    };
+                    if !begins {
                         break;
                     }
                     let end = text.find(['?', '&', '=', '#']);
@@ -318,26 +350,86 @@ impl Address {
     }
 }
 
+/// Whether an address can show the text that it starts with. A name and a
+/// password can stand before the host, so the host must be complete. `all` is
+/// whether nothing follows the text.
+fn shows_host(text: &str, all: bool) -> bool {
+    let host = ["https%3A%2F%2F", "http%3A%2F%2F", "%2F%2F"];
+    match host.iter().find_map(|start| text.strip_prefix(start)) {
+        Some(host) => !text.contains('@') && (all || host.is_empty() || host.contains("%2F")),
+        None => text.starts_with("%2F"),
+    }
+}
+
+/// A name for use in an address.
+fn name_part(name: &str) -> String {
+    coded(&escaped(name), &['{', '}', '|', '?'])
+}
+
+/// The path of what the variable takes from the value that `pattern` declares,
+/// such as `.to` in `{ to: address }`.
+fn path_in(pattern: &BindingPattern, variable: SymbolId) -> Option<String> {
+    let rest = |rest: &BindingRestElement| {
+        let path = path_in(&rest.argument, variable)?;
+        Some(format!("...{path}"))
+    };
+    match pattern {
+        BindingPattern::BindingIdentifier(id) => {
+            (id.symbol_id.get() == Some(variable)).then(String::new)
+        }
+        BindingPattern::ObjectPattern(object) => {
+            let mut properties = object.properties.iter();
+            let path = properties.find_map(|property| {
+                let path = path_in(&property.value, variable)?;
+                let name = property.key.static_name().unwrap_or_default();
+                Some(format!(".{}{path}", name_part(&name)))
+            });
+            path.or_else(|| object.rest.as_deref().and_then(rest))
+        }
+        BindingPattern::ArrayPattern(array) => {
+            let mut elements = array.elements.iter().enumerate();
+            let path = elements.find_map(|(index, element)| {
+                let path = path_in(element.as_ref()?, variable)?;
+                Some(format!(".{index}{path}"))
+            });
+            path.or_else(|| array.rest.as_deref().and_then(rest))
+        }
+        BindingPattern::AssignmentPattern(pattern) => path_in(&pattern.left, variable),
+    }
+}
+
+/// Whether a value of this type stays as it is while a handler runs. Only a list
+/// that the handler made, a map and a set can change, also inside a record.
+fn is_fixed(ty: &Ty) -> bool {
+    match ty {
+        Ty::Array(_, mode) => *mode != crate::types::Mode::Mutable,
+        Ty::Map(..) | Ty::Set(_) => false,
+        Ty::Optional(ty) | Ty::Nullable(ty) | Ty::Available(ty) => is_fixed(ty),
+        Ty::Union(types) | Ty::AnyOf(types) | Ty::Tuple(types) => types.iter().all(is_fixed),
+        Ty::Record(fields) => fields.values().all(|field| is_fixed(&field.ty)),
+        _ => true,
+    }
+}
+
 /// Reads the addresses in the source.
 struct Reader<'g, 'a, 'r> {
     graph: &'g mut Graph<'a, 'r>,
     owner: &'g Owner<'g>,
 
+    /// The calls in the handler that change a list, a map or a set of its own.
+    changes: Vec<Span>,
+
     /// The variables so far.
-    known: Map<(String, SymbolId), Address>,
+    known: Map<Key, Address>,
+
+    /// How many variables are being read, each for the one before it.
+    depth: usize,
 }
 
 impl<'a> Reader<'_, 'a, '_> {
     /// The parameter that holds the state. Only the file of the handler has it.
     fn state(&self, file: &str) -> Option<SymbolId> {
         self.owner.state.filter(|_| file == self.owner.file)
-    }
-
-    /// The name of a value, in braces.
-    fn name(&self, file: &str, expr: &'a Expression<'a>) -> Address {
-        let name = last_name(self.graph, file, self.state(file), expr).unwrap_or_default();
-        let name = format!("{{{}}}", coded(&name, &['{', '}', '|', '?']));
-        Address::value(name.clone(), name)
     }
 
     /// Reads the address that `expr` gives. A constant counts by what it holds.
@@ -393,22 +485,19 @@ impl<'a> Reader<'_, 'a, '_> {
                     self.written_address(file, expr)?
                 }
             }
-            E::Identifier(id) => match self.variable(file, id.span.start)? {
-                Some(address) => address,
-                None => self.name(file, expr),
-            },
+            E::Identifier(id) => self.identifier(file, id.span)?,
             _ => {
                 let member = expr.get_member_expr();
-                let object = member
-                    .filter(|member| member.static_property_name().is_some())
-                    .map(|member| member.object());
-                // The name of a member has its object if that has only a name.
-                match object {
-                    Some(object)
-                        if self.read(file, object)?.whole() == self.name(file, object).whole() =>
-                    {
-                        self.name(file, expr)
-                    }
+                let property = member.and_then(|member| {
+                    let property = member.static_property_name()?;
+                    Some((member.object(), property))
+                });
+                let object = match property {
+                    Some((object, _)) => Some(self.read(file, object)?),
+                    None => None,
+                };
+                match (object, property) {
+                    (Some(object), Some((_, property))) if object.name => object.property(property),
                     _ => self.written_address(file, expr)?,
                 }
             }
@@ -425,108 +514,158 @@ impl<'a> Reader<'_, 'a, '_> {
         })
     }
 
-    /// What the source gives to the variable whose name starts here. A function,
-    /// a constant record, a parameter and the variable of a loop have only their
-    /// name.
-    fn variable(&mut self, file: &str, start: u32) -> Result<Option<Address>> {
-        let Some(key) = self.graph.target_at(file, start) else {
-            return Ok(None);
+    /// What a name stands for.
+    fn identifier(&mut self, file: &str, name: Span) -> Result<Address> {
+        let sources = self.graph.sources;
+        let source = &sources[file];
+        let spelled = &source.program.source_text[name.start as usize..name.end as usize];
+        let Some(&symbol) = source.refs.get(&name.start) else {
+            let spelled = name_part(spelled);
+            return Ok(Address::named(&spelled, &spelled));
         };
-        if let Some(address) = self.known.get(&key) {
+        if Some(symbol) == self.state(file) {
+            return Ok(Address::named(".", "."));
+        }
+        if let Some(parameter) = source.parameters.get(&symbol) {
+            // An inner function can use a name of an outer one again.
+            let mut name = "@".repeat(parameter.functions);
+            if let BindingPattern::BindingIdentifier(id) = parameter.pattern {
+                name += &name_part(&id.name);
+            } else {
+                if parameter.index > 0 {
+                    name += &parameter.index.to_string();
+                }
+                name += &path_in(parameter.pattern, symbol).unwrap_or_default();
+            }
+            return Ok(Address::named(&name, &name));
+        }
+        // The analysis follows a constant that only gives a value another name.
+        // Here the constant itself matters.
+        let key = if source.decls.contains_key(&symbol) || source.taken.contains_key(&symbol) {
+            (file.to_owned(), symbol)
+        } else {
+            let target = self.graph.target_at(file, name.start);
+            target.unwrap_or_else(|| (file.to_owned(), symbol))
+        };
+        if let Some(address) = self.variable(&key)? {
+            return Ok(address);
+        }
+        // A function and a constant record have only their name.
+        let shown = name_part(match sources[key.0.as_str()].decls.get(&key.1) {
+            Some(AstKind::Function(f)) => f.id.as_ref().map_or(spelled, |id| &id.name),
+            Some(AstKind::VariableDeclarator(v)) => {
+                let id = v.id.get_binding_identifier();
+                id.map_or(spelled, |id| &id.name)
+            }
+            _ => spelled,
+        });
+        let whole = if key.0 == self.owner.file {
+            shown.clone()
+        } else {
+            format!("{}:{shown}", name_part(&key.0))
+        };
+        Ok(Address::named(&whole, &shown))
+    }
+
+    /// What the source gives to a variable, or `None` for a function and a
+    /// constant record.
+    fn variable(&mut self, key: &Key) -> Result<Option<Address>> {
+        if let Some(address) = self.known.get(key) {
             return Ok(Some(address.clone()));
         }
-        let source = &self.graph.sources[key.0.as_str()];
-        let value = self.graph.initializer(&key).filter(|value| {
-            !matches!(
-                value,
-                Expression::ObjectExpression(_)
-                    | Expression::ArrowFunctionExpression(_)
-                    | Expression::FunctionExpression(_)
+        let sources = self.graph.sources;
+        let source = &sources[key.0.as_str()];
+        let declared = match source.decls.get(&key.1) {
+            Some(AstKind::VariableDeclarator(declared)) => Some(*declared),
+            _ => None,
+        };
+        let taken = source.taken.get(&key.1);
+        let constant = self.graph.initializer(key);
+        if declared.is_none() && taken.is_none()
+            || matches!(
+                constant,
+                Some(
+                    Expression::ObjectExpression(_)
+                        | Expression::ArrowFunctionExpression(_)
+                        | Expression::FunctionExpression(_)
+                )
             )
-        });
-        let taken = source.taken.get(&key.1).copied();
-        // A variable that reads itself has no address.
-        self.known.insert(key.clone(), Address::default());
-        let address = if let Some(value) = value {
-            Some(self.read(&key.0, value)?)
-        } else if let Some(declared) = taken
-            && let Some(value) = &declared.init
         {
-            // `const { name } = row` takes a part of a value.
-            let holds = |part: &BindingPattern| {
-                let ids = part.get_binding_identifiers();
-                ids.iter()
-                    .find(|id| id.symbol_id.get() == Some(key.1))
-                    .map(|id| id.name.to_string())
-            };
-            let part = match &declared.id {
-                BindingPattern::ObjectPattern(object) => {
-                    let mut parts = object.properties.iter();
-                    parts
-                        .find(|part| holds(&part.value).is_some())
-                        .map(|part| part.span)
-                }
-                _ => None,
-            };
-            let part = part.unwrap_or(declared.id.span());
-            let name = holds(&declared.id).unwrap_or_default();
-            let whole = self.written(&key.0, value.span())? + "." + &self.written(&key.0, part)?;
-            Some(Address::value(
-                format!("{{#{}}}", digest(&format!("{name}={whole}"))),
-                format!("{{{name}}}"),
-            ))
-        } else if let Some(AstKind::VariableDeclarator(declared)) = source.decls.get(&key.1)
-            && !source.constant.contains(&key.1)
-        {
-            // A `let` counts with every value that the source assigns to it.
-            let mut whole = self.written(&key.0, declared.span)?;
-            for start in source.assignments(key.1) {
-                if let Some(assignment) = source.holders.get(&start) {
-                    whole += ";";
-                    whole += &self.written(&key.0, assignment.span())?;
-                }
+            return Ok(None);
+        }
+        // The value of a variable can use the variable itself.
+        self.depth += 1;
+        let itself = format!("{{#{}}}", self.depth);
+        self.known
+            .insert(key.clone(), Address::value(itself.clone(), itself));
+        let ids = match (taken, declared) {
+            (Some(taken), _) => taken.pattern.get_binding_identifiers(),
+            (None, declared) => declared.map_or_else(Default::default, |declared| {
+                declared.id.get_binding_identifiers()
+            }),
+        };
+        let id = ids.iter().find(|id| id.symbol_id.get() == Some(key.1));
+        let shown = id.map_or_else(String::new, |id| format!("{{{}}}", name_part(&id.name)));
+        let place = id.map(|id| (key.0.clone(), id.span.start));
+        let fixed = place
+            .and_then(|place| self.graph.facts.bindings.get(&place))
+            .is_some_and(is_fixed);
+
+        let mut whole = String::new();
+        let mut address = None;
+        if let Some(taken) = taken {
+            let path = path_in(taken.pattern, key.1).unwrap_or_default();
+            let each = if taken.each { "each " } else { "" };
+            let value = self.written(&key.0, taken.value.span())?;
+            whole += &format!("{each}{value} {path}");
+        } else if let Some(value) = constant {
+            let value = self.read(&key.0, value)?;
+            whole += &value.whole();
+            address = Some(value).filter(|_| fixed);
+        } else if let Some(declared) = declared {
+            whole += &self.written(&key.0, declared.span)?;
+        }
+        for assignment in source.assignments(key.1) {
+            whole += ";";
+            whole += &self.written(&key.0, assignment)?;
+        }
+        if !fixed {
+            // A list can have several names, so every list counts with all changes.
+            for index in 0..self.changes.len() {
+                whole += ";";
+                whole += &self.written(self.owner.file, self.changes[index])?;
             }
-            let name = declared.id.get_binding_identifier();
-            let name = name.map(|id| id.name.to_string()).unwrap_or_default();
-            Some(Address::value(
-                format!("{{#{}}}", digest(&whole)),
-                format!("{{{name}}}"),
-            ))
-        } else {
-            None
-        };
-        match &address {
-            Some(address) => self.known.insert(key, address.clone()),
-            None => self.known.remove(&key),
-        };
-        Ok(address)
+        }
+        let address =
+            address.unwrap_or_else(|| Address::value(format!("{{#{}}}", digest(&whole)), shown));
+        self.depth -= 1;
+        self.known.insert(key.clone(), address.clone());
+        Ok(Some(address))
     }
 
     /// A value that counts as it is written. The lock shows what it is about, or
     /// the function that it calls.
     fn written_address(&mut self, file: &str, expr: &'a Expression<'a>) -> Result<Address> {
         let whole = format!("{{#{}}}", digest(&self.written(file, expr.span())?));
-        let shown = match self.name(file, expr).shown() {
-            none if none == "{}" => {
-                let function = match expr {
-                    Expression::CallExpression(call) => match &call.callee {
-                        Expression::Identifier(id) => Some(id.name.as_str()),
-                        callee => callee
-                            .get_member_expr()
-                            .and_then(MemberExpression::static_property_name),
-                    },
-                    _ => None,
-                };
-                let function = function.map(|name| coded(&escaped(name), &['{', '}', '|', '?']));
-                function.map_or(none, |name| format!("{{{name}()}}"))
-            }
-            shown => shown,
+        let about = last_name(self.graph, file, self.state(file), expr);
+        let function = || match expr {
+            Expression::CallExpression(call) => match &call.callee {
+                Expression::Identifier(id) => Some(id.name.as_str()),
+                callee => callee
+                    .get_member_expr()
+                    .and_then(MemberExpression::static_property_name),
+            },
+            _ => None,
         };
-        Ok(Address::value(whole, shown))
+        let shown = match about {
+            Some(about) => coded(&about, &['{', '}', '|', '?']),
+            None => function().map_or_else(String::new, |name| format!("{}()", name_part(name))),
+        };
+        Ok(Address::value(whole, format!("{{{shown}}}")))
     }
 
-    /// The source text of `span` without comments and the spaces that mean
-    /// nothing. Each constant is replaced by what it holds.
+    /// The source text of `span` without its layout and comments. Each variable
+    /// is replaced by what it stands for.
     fn written(&mut self, file: &str, span: Span) -> Result<String> {
         let sources = self.graph.sources;
         let source = &sources[file];
@@ -541,22 +680,28 @@ impl<'a> Reader<'_, 'a, '_> {
             }
             parts.insert(comment.span.start, (comment.span.end, None));
         }
-        for (&start, &end) in source.literals.range(span.start..span.end) {
-            let literal = text[start as usize..end as usize].to_owned();
+        for (&start, &(end, value)) in source.literals.range(span.start..span.end) {
+            let literal = value.map_or_else(
+                || text[start as usize..end as usize].to_owned(),
+                |value| format!("{value:?}"),
+            );
+            self.graph.budget.charge(file, 1 + literal.len())?;
             parts.insert(start, (end, Some(literal)));
         }
-        let state = self.state(file);
-        for (&start, symbol) in source.refs.range(span.start..span.end) {
-            let value = if Some(*symbol) == state {
-                "{}".to_owned()
-            } else if let Some(address) = self.variable(file, start)? {
-                let quote = if address.text { "\"" } else { "" };
-                format!("{{{quote}{}}}", address.whole())
-            } else {
-                continue;
+        for &start in source.refs.range(span.start..span.end).map(|(at, _)| at) {
+            let length = text[start as usize..].find(|c: char| !is_word(c));
+            let end = length.map_or(span.end, |length| start + length as u32);
+            let address = self.identifier(file, Span::new(start, end))?;
+            // `{ to }` is short for `{ to: to }`.
+            let property = match source.holders.get(&start) {
+                Some(AstKind::ObjectProperty(property)) if property.shorthand => {
+                    format!("{}:", &text[start as usize..end as usize])
+                }
+                _ => String::new(),
             };
-            let name = text[start as usize..].find(|c: char| !is_word(c));
-            let end = name.map_or(span.end, |length| start + length as u32);
+            let quote = if address.text { "\"" } else { "" };
+            let value = format!("{property}{{{quote}{}}}", address.whole());
+            self.graph.budget.charge(file, 1 + value.len())?;
             parts.insert(start, (end, Some(value)));
         }
         let mut written = String::new();
@@ -601,8 +746,9 @@ fn is_word(c: char) -> bool {
 }
 
 /// Prepares `written` for `next`. A gap stays only where the source means
-/// something else without it, as in `typeof id` and `a - -b`. A comma before a
-/// closing bracket goes, because formatting adds it.
+/// something else without it, as in `typeof id`, in `a - -b` and before a line
+/// that starts with `++`. A comma before a closing bracket goes, because
+/// formatting adds it.
 fn separate(written: &mut String, gap: Gap, next: &str) {
     let Some(last) = written.chars().next_back() else {
         return;
@@ -611,13 +757,14 @@ fn separate(written: &mut String, gap: Gap, next: &str) {
         written.pop();
         return;
     }
-    let near = |c: char| is_word(c) || matches!(c, '+' | '-');
-    if gap == Gap::None || !near(last) || !next.starts_with(near) {
-        return;
+    let twice = next.starts_with("++") || next.starts_with("--");
+    let words = is_word(last) && next.starts_with(is_word);
+    let signs = matches!(last, '+' | '-') && next.starts_with(last);
+    match gap {
+        Gap::Line if words || twice => written.push('\n'),
+        Gap::Space | Gap::Line if words || signs => written.push(' '),
+        _ => {}
     }
-    let begins = next.starts_with(is_word) || next.starts_with("++") || next.starts_with("--");
-    let line = gap == Gap::Line && is_word(last) && begins;
-    written.push(if line { '\n' } else { ' ' });
 }
 
 /// The address that a `fetch` sends to, for its name in the lock. A digest
@@ -627,10 +774,24 @@ fn address<'a>(
     owner: &Owner,
     url: &'a Expression<'a>,
 ) -> Result<String> {
+    let (file, body) = (owner.file, owner.body);
+    let calls = (file.to_owned(), body.start, 0)..(file.to_owned(), body.end, 0);
+    let mut changes = Vec::new();
+    for ((_, start, end), (_, ty, _)) in graph.facts.calls.range(calls) {
+        graph.budget.charge(file, 1)?;
+        if let Ty::Method(list, method) = ty
+            && !is_fixed(list)
+            && matches!(method.as_str(), "push" | "set" | "add" | "delete")
+        {
+            changes.push(Span::new(*start, *end));
+        }
+    }
     let address = Reader {
         graph,
         owner,
+        changes,
         known: Map::new(),
+        depth: 0,
     }
     .read(owner.file, url)?;
     let (whole, shown) = (address.whole(), address.shown());

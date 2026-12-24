@@ -483,6 +483,26 @@ impl Ty {
         }
     }
 }
+/// A variable that a pattern declares, or the variable of a loop.
+pub(crate) struct Taken<'a> {
+    pub pattern: &'a BindingPattern<'a>,
+    pub value: &'a Expression<'a>,
+
+    /// Whether the variable takes one item of `value` after another.
+    pub each: bool,
+}
+
+/// A variable that a parameter declares.
+pub(crate) struct Parameter<'a> {
+    pub pattern: &'a BindingPattern<'a>,
+
+    /// The place of the parameter in its function.
+    pub index: usize,
+
+    /// How many functions are around the variable.
+    pub functions: usize,
+}
+
 pub(crate) struct Source<'a> {
     pub program: &'a Program<'a>,
     pub refs: Map<u32, SymbolId>,
@@ -494,11 +514,17 @@ pub(crate) struct Source<'a> {
     pub holders: Map<u32, AstKind<'a>>,
 
     /// The ends of the texts, template parts and regular expressions, by their
-    /// start.
-    pub literals: Map<u32, u32>,
+    /// start. A text also has its value.
+    pub literals: Map<u32, (u32, Option<&'a str>)>,
 
-    /// The constants that take a part of a value, as in `const { name } = row`.
-    pub taken: Map<SymbolId, &'a VariableDeclarator<'a>>,
+    /// The variables that take a part of a value, as in `const { name } = row`,
+    /// and those of loops.
+    pub taken: Map<SymbolId, Taken<'a>>,
+
+    pub parameters: Map<SymbolId, Parameter<'a>>,
+
+    /// The ends of the assignments to variables, by their start.
+    writes: Map<u32, u32>,
 
     pub origins: Map<SymbolId, Origin>,
     pub type_only: Set<SymbolId>,
@@ -506,7 +532,6 @@ pub(crate) struct Source<'a> {
     pub constant: Set<SymbolId>,
     /// The symbols declared outside every function.
     module: Set<SymbolId>,
-    parameters: Set<SymbolId>,
     pub early_read: Option<&'a IdentifierReference<'a>>,
     stable: Set<SymbolId>,
     /// The variables that assignments write, by the position of the assignment.
@@ -521,10 +546,15 @@ impl<'a> Source<'a> {
         Some((file.into(), *self.refs.get(&id.span.start)?))
     }
 
-    /// Where the assignments to a variable start.
-    pub fn assignments(&self, variable: SymbolId) -> impl Iterator<Item = u32> {
-        let written = self.assigned.iter();
-        written.filter_map(move |(&start, &symbol)| (symbol == variable).then_some(start))
+    /// The assignments to a variable, such as `to = "/a"` and `page++`.
+    pub fn assignments(&self, variable: SymbolId) -> impl Iterator<Item = Span> {
+        let assigned = self.assigned.iter();
+        let names = assigned.filter(move |(_, symbol)| **symbol == variable);
+        names.filter_map(|(&name, _)| {
+            let mut writes = self.writes.range(..=name).rev();
+            let write = writes.find(|(_, end)| **end > name);
+            write.map(|(&start, &end)| Span::new(start, end))
+        })
     }
 
     pub fn new(program: &'a Program<'a>) -> Self {
@@ -536,12 +566,13 @@ impl<'a> Source<'a> {
             holders: Map::new(),
             literals: Map::new(),
             taken: Map::new(),
+            parameters: Map::new(),
+            writes: Map::new(),
             origins: Map::new(),
             type_only: Set::new(),
             value_exports: Map::new(),
             constant: Set::new(),
             module: Set::new(),
-            parameters: Set::new(),
             early_read: None,
             stable: Set::new(),
             assigned: Map::new(),
@@ -560,23 +591,31 @@ impl<'a> Source<'a> {
         ) {
             self.holders.insert(node.span().start, node);
         }
-        if matches!(
-            node,
-            AstKind::StringLiteral(_) | AstKind::TemplateElement(_) | AstKind::RegExpLiteral(_)
-        ) {
-            let span = node.span();
-            self.literals.insert(span.start, span.end);
-        }
-        if let AstKind::VariableDeclarator(v) = node
-            && v.id.get_binding_identifier().is_none()
-        {
-            for id in v.id.get_binding_identifiers() {
-                if let Some(symbol) = id.symbol_id.get()
-                    && scopes.symbol_flags(symbol).is_const_variable()
-                {
-                    self.taken.insert(symbol, v);
+        let span = node.span();
+        match node {
+            AstKind::StringLiteral(text) => {
+                let value = Some(text.value.as_str());
+                self.literals.insert(span.start, (span.end, value));
+            }
+            AstKind::TemplateElement(_) | AstKind::RegExpLiteral(_) => {
+                self.literals.insert(span.start, (span.end, None));
+            }
+            AstKind::AssignmentExpression(_) | AstKind::UpdateExpression(_) => {
+                self.writes.insert(span.start, span.end);
+            }
+            AstKind::VariableDeclarator(v) if v.id.get_binding_identifier().is_none() => {
+                if let Some(value) = &v.init {
+                    self.take(&v.id, value, false);
                 }
             }
+            AstKind::ForOfStatement(f) => {
+                if let ForStatementLeft::VariableDeclaration(left) = &f.left {
+                    for v in &left.declarations {
+                        self.take(&v.id, &f.right, true);
+                    }
+                }
+            }
+            _ => {}
         }
         let name = match node {
             AstKind::BindingIdentifier(id) => {
@@ -590,13 +629,21 @@ impl<'a> Source<'a> {
                 }
                 None
             }
-            AstKind::FormalParameter(p) => {
-                self.parameters.extend(
-                    p.pattern
-                        .get_binding_identifiers()
-                        .iter()
-                        .filter_map(|id| id.symbol_id.get()),
-                );
+            AstKind::FormalParameters(parameters) => {
+                for (index, p) in parameters.items.iter().enumerate() {
+                    let names = p.pattern.get_binding_identifiers();
+                    for symbol in names.iter().filter_map(|id| id.symbol_id.get()) {
+                        let around = scopes.scope_ancestors(scopes.symbol_scope_id(symbol));
+                        let functions =
+                            around.filter(|scope| scopes.scope_flags(*scope).is_function());
+                        let parameter = Parameter {
+                            pattern: &p.pattern,
+                            index,
+                            functions: functions.count(),
+                        };
+                        self.parameters.insert(symbol, parameter);
+                    }
+                }
                 None
             }
             AstKind::IdentifierReference(id) => {
@@ -662,6 +709,18 @@ impl<'a> Source<'a> {
             if scopes.symbol_flags(s).is_const_variable() {
                 self.constant.insert(s);
             }
+        }
+    }
+
+    fn take(&mut self, pattern: &'a BindingPattern<'a>, value: &'a Expression<'a>, each: bool) {
+        let names = pattern.get_binding_identifiers();
+        for symbol in names.iter().filter_map(|id| id.symbol_id.get()) {
+            let taken = Taken {
+                pattern,
+                value,
+                each,
+            };
+            self.taken.insert(symbol, taken);
         }
     }
 }

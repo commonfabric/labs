@@ -1102,7 +1102,7 @@ export default pattern((s: PatternState<{{title: string}}>) => ({{[UI]: <{child}
 fn saves(body: &str) -> String {
     format!(
         r#"import {{fetch, handler, pattern, UI, type Default, type PatternState}} from "@commonfabric/pattern-language";
-type State = {{hook: Default<string, "/hook">; item: Default<string, "">}};
+type State = {{hook: Default<string, "/hook">; item: Default<string, "">; text: Default<string, "">}};
 const ROOT = "/api";
 const SAVE = "/save";
 const save = handler<{{text: string}}, State>(({{text}}, s) => {{ {body} }});
@@ -1155,6 +1155,19 @@ fn a_fetch_in_a_handler_has_its_method_and_its_address_as_name() {
         (
             post(r#""https://me:secret@example.com/save""#),
             "fetch:POST:?087548a68cbb628c",
+        ),
+        // This text ends inside a password.
+        (
+            post("`https://me:secret${s.item}@example.com/save`"),
+            "fetch:POST:?0",
+        ),
+        (
+            post("`https://example.com/${s.item}`"),
+            "fetch:POST:https%3A%2F%2Fexample%2Ecom%2F{.item}",
+        ),
+        (
+            post("`https://${s.item}/save`"),
+            "fetch:POST:https%3A%2F%2F{.item}%2Fsave",
         ),
         (
             post("`/items/${text.length - 1}/done`"),
@@ -1276,6 +1289,9 @@ fn fetches_to_different_addresses_have_different_names() {
         ["", "a"].map(|with| format!("text === \"{with}\" ? \"/a\" : \"/b\"")),
         ["||", "??"].map(|or| format!("[s.hook].at(0) {or} SAVE")),
         ["s.hook.trim()", "s.hook"].map(String::from),
+        // An event chooses the first address, and the state the second one.
+        ["text", "s.text"].map(String::from),
+        ["`/${text}`", "`/${s.text}`"].map(String::from),
         ["s.hook.trim()", "s.hook.toLowerCase()"].map(String::from),
         ["item()", "s.item"].map(String::from),
         ["`/${text}`.slice(1)", "`/${text}`.slice(2)"].map(String::from),
@@ -1343,35 +1359,98 @@ fn an_address_keeps_its_name_in_another_layout() {
         let page = "const page = (q: {of: string; at: number}) => `/${q.of}/${q.at}`;";
         saves(&format!("{page} {}", post(address)))
     };
-    let base = first(&body("page({of: SAVE, at: text.length - 1})")).updated_lock;
-    let other = body("page({\n  // The last page\n  of: SAVE,\n  at: text.length\n    - 1,\n})")
-        .replace("SAVE", "PATH")
-        .replace("}, s)", "}, state)");
-    let kept = compiled(compile(&other, Some(&base), LockMode::Check));
-    assert_eq!(kept.updated_lock, base);
+    let base = first(&body("page({of: SAVE + \"/\", at: text.length - 1})")).updated_lock;
+    for other in [
+        "page({\n  // The last page\n  of: SAVE + \"/\",\n  at: text.length\n    - 1,\n})",
+        "page({of:SAVE+'/',at:text.length-1})",
+    ] {
+        let other = body(other).replace("SAVE", "PATH");
+        let other = other.replace("}, s)", "}, state)");
+        let kept = compiled(compile(&other, Some(&base), LockMode::Check));
+        assert_eq!(kept.updated_lock, base);
+    }
 }
 
-/// A `let` counts with the values that the handler assigns to it.
+/// The method and the address of the only `fetch` in a handler with this body.
+fn fetch_name(body: &str) -> String {
+    let lock = first(&saves(body)).updated_lock;
+    assert!(!lock.to_json().unwrap().contains("secret"), "{body}");
+    let mut sites = lock.derived_sites.active.into_keys();
+    let site = sites.find(|site| site.contains("/fetch:")).unwrap();
+    site.split("/fetch:").last().unwrap().to_owned()
+}
+
+/// A variable counts with everything that the handler puts in it.
 #[test]
-fn a_fetch_follows_the_values_of_a_let() {
+fn a_fetch_follows_the_values_of_a_variable() {
+    let with = |start: &str, url: &str| start.to_owned() + &post(url);
+    let to = |start: &str| with(start, "to");
+    let page = |step: &str| with(&format!("let page = 1; {step} "), "`/${page}`");
+    let list = |change: &str| {
+        let start = format!("const parts: string[] = []; {change} ");
+        with(&start, r#"parts.join("")"#)
+    };
+    let map = |to: &str| {
+        let start = format!(r#"const all = new Map<string, string>(); all.set("a", "{to}"); "#);
+        with(&start, r#"all.get("a") ?? SAVE"#)
+    };
+    let inner = |part: &str| {
+        let send = format!("const send = ({{{part}: to}}: {{one: string; two: string}}) =>");
+        format!(
+            r#"{send} {{ {} }}; send({{one: "/a", two: "/b"}});"#,
+            to("")
+        )
+    };
+    let each = |list: &str, part: &str| format!("for (const {part} of {list}) {{ {} }}", to(""));
+    let rows = r#"[{one: "/a", two: "/b"}]"#;
+    let both = |step: &str| {
+        with(
+            &format!(r#"let a = "/a"; let b = "/b"; {step} a = b; "#),
+            "a",
+        )
+    };
+    let picked = |name: &str| {
+        let pick = "const pick = (q: {to?: string; cc?: string}) => q.to ?? SAVE;";
+        let start = format!(r#"{pick} const {name} = "/a"; "#);
+        with(&start, &format!("pick({{{name}}})"))
+    };
+    for [one, two] in [
+        // A constant that only gives a value another name
+        ["text", "s.text"].map(|from| to(&format!("const to = {from}; "))),
+        ["one", "two"].map(inner),
+        ["/a", "/secret"].map(|value| to(&format!(r#"let to = "{value}"; "#))),
+        ["/a", "/secret"].map(|value| to(&format!(r#"let to = ""; to = "{value}"; "#))),
+        ["/a", "/secret"].map(|value| to(&format!(r#"let to = ""; (to) = "{value}"; "#))),
+        ["page++;", "page--;"].map(page),
+        ["page++;", ""].map(page),
+        ["page += 1;", "page -= 1;"].map(page),
+        ["b = a + b;", "b = b + a;"].map(both),
+        // A list can also change through another name.
+        ["/a", "/secret"].map(|to| list(&format!(r#"parts.push("{to}");"#))),
+        ["/a", "/secret"].map(|to| list(&format!(r#"const same = parts; same.push("{to}");"#))),
+        ["/a", "/secret"].map(|to| {
+            let add = format!(r#"const add = (to: string[]) => {{ to.push("{to}"); }};"#);
+            list(&format!("{add} add(parts);"))
+        }),
+        ["/a", "/secret"].map(map),
+        ["/a", "/secret"].map(|to| each(&format!(r#"["{to}"]"#), "to")),
+        ["{one: to}", "{two: to}"].map(|part| each(rows, part)),
+        // `{to}` is short for `{to: to}`.
+        ["to", "cc"].map(picked),
+    ] {
+        assert_ne!(fetch_name(&one), fetch_name(&two), "{one} and {two}");
+    }
+
     let base = r#"let to = "/a"; if (text === "") to = "/b"; "#;
-    let names = [r#""/a""#, r#""/b""#, r#""""#].map(|changed| {
-        let body = base.replace(changed, r#""/secret""#) + &post("to");
-        let lock = first(&saves(&body)).updated_lock;
-        assert!(!lock.to_json().unwrap().contains("secret"));
-        let mut sites = lock.derived_sites.active.into_keys();
-        sites.find(|site| site.contains("/fetch:")).unwrap()
-    });
-    let same = first(&saves(&(base.to_owned() + &post("to")))).updated_lock;
-    let mut sites = same.derived_sites.active.into_keys();
-    let name = sites.find(|site| site.contains("/fetch:")).unwrap();
-    assert!(name.contains("/fetch:POST:{to}?"), "{name}");
-    assert!(
-        !names[..2].contains(&name) && names[0] != names[1],
-        "{names:?}"
-    );
+    let name = fetch_name(&to(base));
+    assert!(name.starts_with("POST:{to}?"), "{name}");
     // The name does not say when the handler assigns a value.
-    assert_eq!(names[2], name);
+    for same in [
+        base.replace("===", "!=="),
+        format!("let other = 1; {base} other++; "),
+    ] {
+        assert_eq!(fetch_name(&to(&same)), name, "{same}");
+    }
 }
 
 /// A constant that takes a part of a value counts by the value.
