@@ -384,6 +384,96 @@ impl<'a> Lower<'a, '_> {
         )))
     }
 
+    /// Notes the reads that belong to some of the parts of a new record or list,
+    /// but not to all. A part that is read again has the trace of the whole, but
+    /// at run time it has only its own label.
+    pub(super) fn separate<'t>(
+        &mut self,
+        file: &str,
+        parts: impl IntoIterator<Item = &'t Trace>,
+    ) -> Result<()> {
+        let mut count = 0;
+        let mut uses = Map::<_, usize>::new();
+        for part in parts {
+            self.graph.budget.charge(file, part.len())?;
+            count += 1;
+            for read in part {
+                *uses.entry(read).or_default() += 1;
+            }
+        }
+        for (read, uses) in uses {
+            if uses < count && (read.policy.is_some() || read.input.is_some()) {
+                self.partial_reads.insert(read.place());
+            }
+        }
+        Ok(())
+    }
+
+    /// The reads whose labels a value has in the current list item, if any.
+    pub(super) fn carried(&mut self, file: &str, value: &Trace) -> Result<Trace> {
+        self.graph.budget.charge(file, value.len())?;
+        let mut trace = value.clone();
+        if let Some(item) = &self.item
+            && !value.is_disjoint(&item.reads)
+        {
+            self.graph.budget.charge(file, item.membership.len())?;
+            trace.extend(item.membership.iter().cloned());
+        }
+        Ok(trace)
+    }
+
+    /// Whether `ty` is a row or an instance, which can be absent. The label of
+    /// one is known only at run time.
+    fn referenced(&self, ty: TypeId) -> bool {
+        match self.plan.types[ty.0 as usize] {
+            TypeDef::Reference { .. } => true,
+            TypeDef::Optional { value } => self.referenced(value),
+            _ => false,
+        }
+    }
+
+    /// Records the reads that reach a child's input.
+    pub(super) fn pass(&mut self, f: &Frame, input: InputId, value: &Value) -> Result<()> {
+        if !self.referenced(value.ty) {
+            let carried = self.carried(&f.file, &value.trace)?;
+            self.passed.entry(input).or_default().extend(carried);
+        }
+        self.arguments
+            .entry(input)
+            .or_default()
+            .extend(value.trace.iter().chain(&f.branch).cloned());
+        Ok(())
+    }
+
+    /// Whether this property of a component never shows a private value of type
+    /// `ty`.
+    pub(super) fn takes_public_data(
+        &self,
+        tag: &str,
+        name: &str,
+        sink: &SinkClass,
+        ty: TypeId,
+    ) -> bool {
+        use commonfabric_core_verify::{emptied_property, viewer_property};
+        if !matches!(sink, SinkClass::ComponentProperty { .. })
+            || viewer_property(tag, name)
+            || self.referenced(ty)
+        {
+            return false;
+        }
+        let ty = match self.plan.types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        match self.plan.types[ty.0 as usize] {
+            TypeDef::Array { .. } => !emptied_property(name.as_bytes()),
+            // A text control shows its own private field (CLIENT-62). The
+            // server sends any other component an empty text.
+            TypeDef::String => name != "value" || !matches!(tag, "cf-input" | "cf-textarea"),
+            _ => true,
+        }
+    }
+
     /// Converts a tagged union to the cases that a guard left. `checked` is the
     /// narrower type at the expression. Gives nothing when no guard ran, because
     /// a value of any case can arrive then. The declared type `target` can be
@@ -644,6 +734,10 @@ impl<'a> Lower<'a, '_> {
                 Ok(value)
             }
             TypeDef::Row { .. } | TypeDef::Reference { .. } => {
+                let item = self
+                    .item
+                    .as_ref()
+                    .is_some_and(|item| item.function == f.id && item.row == v.id);
                 let (relation, row) =
                     if matches!(self.plan.types[v.ty.0 as usize], TypeDef::Row { .. }) {
                         let (&relation, _) = self
@@ -667,7 +761,11 @@ impl<'a> Lower<'a, '_> {
                 );
                 let def = self.plan.relations[&relation].fields[&field].clone();
                 let mut trace = row.trace;
-                trace.insert(self.influence(f, name, span, def.floor, def.write_ceiling.is_some()));
+                let read = self.influence(f, name, span, def.floor, def.write_ceiling.is_some());
+                if let Some(item) = self.item.as_mut().filter(|_| item) {
+                    item.reads.insert(read.clone());
+                }
+                trace.insert(read);
                 if !f.pure {
                     f.branch.extend(trace.iter().cloned())
                 }
@@ -1003,7 +1101,7 @@ impl<'a> Lower<'a, '_> {
             if let TypeDef::Record { fields } = &self.plan.types[ty.0 as usize] {
                 let fields = fields.clone();
                 let mut entries = vec![];
-                let mut trace = Trace::new();
+                let mut traces = vec![];
                 let mut children = vec![];
                 for p in &o.properties {
                     let ObjectPropertyKind::ObjectProperty(p) = p else {
@@ -1024,9 +1122,11 @@ impl<'a> Lower<'a, '_> {
                     let want = self.read_type(&fields[&field]);
                     let v = self.expected(f, &p.value, want)?;
                     children.push((field, v.allocations));
-                    trace.extend(v.trace);
+                    traces.push(v.trace);
                     entries.push(RecordEntry { field, value: v.id });
                 }
+                self.separate(&f.file, &traces)?;
+                let mut trace = traces.into_iter().flatten().collect::<Trace>();
                 for (_, child) in &children {
                     f.include_writes(&mut trace, child);
                 }
@@ -1056,6 +1156,7 @@ impl<'a> Lower<'a, '_> {
             for value in &mut values {
                 f.refresh(value);
             }
+            self.separate(&f.file, values.iter().map(|value| &value.trace))?;
             return Ok(self.value_record(f, ty, &values));
         }
         if let Expression::ArrayExpression(a) = e
@@ -1063,6 +1164,7 @@ impl<'a> Lower<'a, '_> {
         {
             let mut elements = vec![];
             let mut trace = Trace::new();
+            let mut traces = vec![];
             let mut arrays = vec![];
             let mut children = Allocations::empty();
             for (i, el) in a.elements.iter().enumerate() {
@@ -1131,7 +1233,8 @@ impl<'a> Lower<'a, '_> {
                     } else {
                         v
                     };
-                    trace.extend(v.trace);
+                    trace.extend(v.trace.iter().cloned());
+                    traces.push(v.trace);
                     arrays.push(v.id);
                     continue;
                 }
@@ -1143,8 +1246,11 @@ impl<'a> Lower<'a, '_> {
                 )?;
                 elements.push(v.id);
                 children.merge(&v.allocations);
-                trace.extend(v.trace);
+                trace.extend(v.trace.iter().cloned());
+                traces.push(v.trace);
             }
+            // The length of the list reads none of its elements.
+            self.separate(&f.file, traces.iter().chain([&Trace::new()]))?;
             f.include_writes(&mut trace, &children);
             let result = if !arrays.is_empty() {
                 arrays.push(

@@ -802,7 +802,11 @@ impl Live {
             else {
                 return Ok((self, Some(rejected(ReasonClass::Invalid)), None));
             };
-            controls.lock().expect("branch controls").extend(edits);
+            controls
+                .lock()
+                .expect("branch controls")
+                .controls
+                .extend(edits);
             let outcome = Outcome::Receipt(Box::new(call::Outcome {
                 observation: peer.verified.entry(Default::default()).map(Box::new),
                 generation: self.generation,
@@ -1042,6 +1046,7 @@ impl Live {
         let mut changed = false;
         let mut origin = DeliveryOrigin::Other;
         let mut session_changed = false;
+        let mut returned = None;
         let mut frames = BTreeMap::new();
         let mut destination = None;
         let mut journal_guard = None;
@@ -1511,8 +1516,18 @@ impl Live {
                                     .install(&peer.columns, flags);
                                 session_changed = true;
                             }
+                            if let Some(values) = ui.and_then(|ui| ui.returned.take())
+                                && self.application.receipts.always_shown(&store, message)?
+                            {
+                                returned = Some(commonfabric_core_exec::client::SessionResult {
+                                    event: message.client_event_id.clone(),
+                                    plan: installed.hash,
+                                    values,
+                                });
+                            }
                             if let Some(engine) = &mut self.engine
                                 && (session_changed
+                                    || returned.is_some()
                                     || ui.is_some_and(|ui| !ui.edits.borrow().is_empty()))
                             {
                                 engine.commit_controls(
@@ -1521,6 +1536,7 @@ impl Live {
                                     installed.hash,
                                     report.durable.batch,
                                     ui.map(|ui| ui.edits.borrow()).as_deref(),
+                                    returned.clone(),
                                     session_changed,
                                 );
                                 session_changed = true;
@@ -1558,8 +1574,10 @@ impl Live {
                 }
                 if applied && let (Some(ui), Some(controls)) = (ui, controls) {
                     let edits = ui.edits.take();
-                    session_changed |= !edits.is_empty();
-                    controls.lock().expect("live controls").extend(edits);
+                    session_changed |= !edits.is_empty() || returned.is_some();
+                    let mut mount = controls.lock().expect("live controls");
+                    mount.controls.extend(edits);
+                    mount.returned.extend(returned);
                 }
                 outcome
             }
@@ -1849,6 +1867,29 @@ impl Live {
             })
     }
 
+    /// The least role that may send an event from a page. A handler that the
+    /// pattern exports admits whoever its verb admits, if that person can read
+    /// the page. An exported handler captures nothing from a list row, so the
+    /// row that the event names does not matter here. Any other handler needs a
+    /// writer, whatever its type declares, because no verb offers it.
+    pub(in crate::directory) fn page_role(
+        &self,
+        peer: &Peer,
+        message: &EventMessage,
+        plan: &ExecutablePlan,
+    ) -> Role {
+        let handler = HandlerId(message.handler);
+        let exported = plan
+            .handlers
+            .get(&handler)
+            .and_then(|def| verb_access(peer, def.exported_verb?.0, plan, Some(&self.core)))
+            .filter(|&(target, _)| target == handler);
+        match exported {
+            Some((_, role)) => role.max(Role::Reader),
+            None => verb_role(plan, handler).max(Role::Writer),
+        }
+    }
+
     /// Checks a bound action without interpreting a colliding verb number.
     fn authorize_mount(
         &self,
@@ -1874,7 +1915,7 @@ impl Live {
         let required = if branch.is_some() {
             Role::Owner
         } else {
-            verb_role(&installed.plan, handler).max(Role::Writer)
+            self.page_role(peer, message, &installed.plan)
         };
         Some((instance, installed, handler, required))
     }
@@ -3069,6 +3110,22 @@ impl Execution<'_> {
                     );
                 }
             }
+            // Nothing says that an event had an effect if its outcome does not
+            // (CALL-16).
+            let disclosed = matches!(disposition, Disposition::Committed { .. });
+            *ui.returned.borrow_mut() = disclosed
+                .then(|| {
+                    client::session_values(
+                        plan,
+                        handler,
+                        &world,
+                        &run,
+                        policy.instance,
+                        policy.partition,
+                        &labels,
+                    )
+                })
+                .flatten();
         }
         // A template-free invocation starts with session defaults. Its draft
         // resets, like a mounted editor's, never enter the durable overlay.
