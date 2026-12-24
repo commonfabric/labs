@@ -334,14 +334,14 @@ result on every target
     with `Limit`, a write that everyone may read is refused after a jump that a
     private value decided, and an output of a pattern depends on such a value
     only if it uses the result of the loop.
-26. [x] **`switch` on any value, and a `return` in it.** A `switch` can test a
-    literal union, a string, a number or a boolean, cases can share statements,
-    and a `return` can stand in a `switch` anywhere in a function (LANG-35,
-    LANG-72). A `for` loop can update two variables, and a function needs a
-    `return` only where its end can be reached.
+26. [x] **`switch` on any value, and a `return` in it.** A `switch` can test the
+    tag of a tagged union, a literal union, a string, a number or a boolean,
+    cases can share statements, and a `return` can stand in a `switch` anywhere
+    in a function (LANG-35, LANG-72). A `for` loop can update two variables, and
+    a function needs a `return` only where its end can be reached.
     _Done when_ each form gives the result that JavaScript gives, a missing case
-    of a type with a known list of values is an error, and a write in or after
-    a `switch` depends on the values that decided it.
+    of a type with a known list of values is an error unless a `default` covers
+    it, and a write in or after a `switch` depends on the values that decided it.
 
 ## Creating an instance with its first rows
 

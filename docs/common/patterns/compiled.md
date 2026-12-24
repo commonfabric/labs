@@ -348,9 +348,9 @@ other's own fields, and what the other reads back from it is unavailable.
 ## Choose with a switch
 
 A `switch` can test the tag of a tagged union, a literal union, a string, a
-number or a boolean. Cases without statements share those of the next case.
-Every other case but the last ends with `break`, `continue`, `return` or
-`throw`.
+number or a boolean. Cases without statements share those of the next case. A
+case with statements ends with `break`, `continue`, `return` or `throw`, unless
+it is the last.
 
 ```tsx
 // Shown as a compiled pattern.

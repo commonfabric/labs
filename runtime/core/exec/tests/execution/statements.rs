@@ -95,6 +95,10 @@ fn a_switch_runs_the_case_that_equals_its_value() {
         ),
         ("switch (text) {} log += '.';", [".", ".", "."]),
         (
+            "const p = stepOf(text); if (p.kind !== 'stop') { switch (p.by) {} } log += '.';",
+            [".", ".", "."],
+        ),
+        (
             "switch (true) { case text === 'a': log += '1'; break; case text !== 'c': log += '2'; break; default: log += '3'; }",
             ["1", "2", "3"],
         ),

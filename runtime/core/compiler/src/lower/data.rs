@@ -1681,8 +1681,8 @@ impl<'a> Lower<'a, '_> {
         Ok(None)
     }
 
-    /// Whether each case has statements of its own and names one variant of a
-    /// tagged union by its tag.
+    /// Whether there are cases, and each has statements of its own and names one
+    /// variant of a tagged union by its tag.
     fn selects_variant(&self, f: &Frame, sw: &'a SwitchStatement<'a>) -> Result<bool> {
         let Expression::StaticMemberExpression(m) = sw.discriminant.get_inner_expression() else {
             return Ok(false);
@@ -1691,13 +1691,14 @@ impl<'a> Lower<'a, '_> {
             return Ok(false);
         };
         let tag = m.property.name.as_str();
-        Ok(sw.cases.iter().all(|case| {
+        let named = |case: &SwitchCase| {
             let Some(Expression::StringLiteral(s)) = &case.test else {
                 return false;
             };
             !case.consequent.is_empty()
                 && Ty::tagged_case(variants, tag, &crate::frontend::literal(s)).is_some()
-        }))
+        };
+        Ok(!sw.cases.is_empty() && sw.cases.iter().all(named))
     }
 
     /// Lowers a `switch` on the tag of a union. With `result`, each case yields
