@@ -71,6 +71,7 @@ fn survey(name: &str, entry: &str, source: &str, json: &str) {
         templates: lock.templates.active.keys().cloned().collect(),
         exports: lock.exports.active.keys().cloned().collect(),
         policies: lock.policies.active.keys().cloned().collect(),
+        renames: vec![],
     };
     let (fresh, _) = LockMode::Init
         .reconcile(None, &lock.lineage, &declarations, &BTreeMap::new())
@@ -699,6 +700,7 @@ fn order_declarations() -> Declarations {
         templates: vec!["list".into()],
         exports: vec!["show".into()],
         policies: vec!["private".into()],
+        renames: vec![],
     }
 }
 

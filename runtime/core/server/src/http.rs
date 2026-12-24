@@ -57,6 +57,7 @@ use crate::{
     HostResult,
     auth::{Auth, PROTOCOL, hex},
     compile::{CompileConfig, CompileError, CompilePool},
+    directory::files::Location,
     page_policy,
     plans::verified::{PlanAsset, SpacePlans, configured},
     protocol::{ClientMessage, DecodeError, MAX_FRAME_BYTES},
@@ -1102,6 +1103,10 @@ async fn cross_origin(
     h.append(header::VARY, HeaderValue::from_static("Origin"));
     if let Some(origin) = listed {
         h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        h.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("retry-after"),
+        );
     }
     response
 }
@@ -2137,21 +2142,20 @@ async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> O
     let peer = session_peer(state, headers)?;
     let request: FileRequest = serde_json::from_slice(body).ok()?;
     let decode = crate::auth::decode_hex::<32>;
-    let at = crate::directory::files::Location {
+    let at = Location {
         instance: decode(&request.instance)?,
         row: decode(&request.row)?,
         view: request.view,
         column: request.column,
         path: request.path,
     };
-    let directory = state.directory.shared.clone();
-    let Some(turn) = open_turn(&directory, decode(&request.space)?).await else {
-        return Some(unavailable());
+    let space = decode(&request.space)?;
+    let directory = &state.directory.shared;
+    let read = directory.read_file(&state.lookups, space, peer.clone(), at);
+    let (media, bytes) = match read.await? {
+        Ok(file) => file,
+        Err(()) => return Some(unavailable()),
     };
-    let (media, bytes) = state
-        .lookup(move || directory.fetch(turn, &peer, at))
-        .await
-        .ok()??;
     let size = bytes.len();
     let mut reply = if let Some(header) = headers.get(header::RANGE) {
         let Some((start, end)) = byte_range(header.to_str().ok()?, size) else {
