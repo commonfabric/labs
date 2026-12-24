@@ -383,7 +383,9 @@ that space's queue.
     the consumer is not upgraded in the same event;
   - an instance is linked to a field, or has a list from its creator, and the
     type of that field or the scope of the field or the list changes in a way
-    that the link or the instance does not accept (DATA-23);
+    that the link or the instance does not accept (DATA-23). An instance
+    accepts a field that is added to the rows of such a list if the field is
+    optional or has a default;
   - the lock is missing, or the plan was compiled against another
     lock than the one the space's current plan extends;
   - a migration function fails verification;
