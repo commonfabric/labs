@@ -158,6 +158,7 @@ it in between. Otherwise composers store posts that nobody else can read.
 | 6. Remove the page analysis | 5 | +60, −4,000 | `across/page.rs` with `Inputs`, `exec/tests/call_pages.rs`, `Given` and `Reads` in `event/calls.rs`. Change 4 of plan 2 has removed `returned` and `holds` there | The existing calls into another space give the same readers | nothing |
 | 7. Guest frames | 5 | +400, −450 | `Guest::can_write` and the `RULING-PENDING(LABEL-92)` of `GuestRow` in `prediction.rs`, `client/src/trusted/guest.ts`, `guest_can_write`, `Public` | `guest.test.ts`. `t-client-16.browser.test.ts` with a private input that comes back in an event, and in Chrome with a host name that is not looked up | Games and charts show their own data |
 | 8. A release through a call | Later. 4, 6, change 4a of plan 5 | +300, −20 | The refusal of a reviewed call into another space (`plain` in `outgoing`) | As 4, with a verb of another instance | "Post" works from a separate composer |
+| 10. A press confirms a value that the page predicted | labs#11184 | +250, −30 | nothing | In the browser, with a server whose answers wait (`client/integration/live-review.ts`): a rename and a press before its answer; the same for a row that the person just added; Enter directly after the last letter, with the typed text as disclosed value. Refused: Ben renames the list in between; the server refuses the rename; the server stores another text than the page predicted. In `server/tests/gesture_delivery.rs`: a value that the evidence calls predicted and that is not stored; an agent that sends such evidence | "Share 'Trip'" works right after the rename |
 
 Change 5 comes late in the whole sequence. Before change 5 of plan 2, which
 needs plan 1 and changes 1 and 2 of plan 4, one private argument refuses the
@@ -291,6 +292,29 @@ plan 5 lands first, `exec_core.rs` drops out.
    to get around it from a guest before it lands. If that works, the alternative
    is a guest that runs in a worker with an `OffscreenCanvas` and has no
    document.
+10. **A press confirms a value that the page predicted.** Ana renames a list and
+    presses "Share 'Trip'" at once. The page shows the new name before the
+    server answers. The browser gives evidence only for a value that its last
+    delivery carried (`bindings` with `confirmed` in
+    `client/src/trusted/interaction.ts`). So the press is refused for one round
+    trip, although Ana chose the name.
+    - _Browser:_ the evidence states the value that the page shows, and marks it
+      if a pending event of this page wrote it. The press depends on that event,
+      as any event does that read what it wrote (CLIENT-44). A row that the
+      person just added is named by the event that creates it (CLIENT-46). A
+      `provisional` change of another person (CLIENT-114) is no such value.
+    - _Server:_ it decides the press after the events on which it depends. It
+      compares a marked value with the one that is stored then, and takes the
+      label and the provenance from its own rows, because the browser cannot
+      know them. The template, the control and every other disclosed value are
+      compared with the delivery, as today. If a value differs, the press is
+      refused as today.
+    - _The 500 ms stay_ for a value that an act of the person changed and that
+      they did not type. Otherwise the second half of a double press on "Next"
+      could confirm the amount that its first half brought up. Text that the
+      person typed on this page needs no wait, also after a handler stored it.
+    - _Order:_ before 4, if possible. A draft that was typed just now is such a
+      value.
 
 ## Stored data and running clients
 
@@ -320,6 +344,7 @@ plan 5 lands first, `exec_core.rs` drops out.
 | The same evidence is sent twice | The claim is consumed with the first commit. A retry of the same event returns its outcome |
 | The draft or the audience changes before the press | The digest differs. "The page changed while you pressed. Look again and press once more." |
 | A rule or a guest sends the event | No press. The arguments keep their labels, and the released field does not take them. The same holds for an agent, unless its event has a statement (plan 8, change 9) |
+| The page predicts another value than the server stores | The server compares both. If they differ, the press is refused (change 10) |
 | The plan changes between display and press | `PlanChanged`. The audience comes from the plan that drew the control |
 | The control exists only while there is a draft | The condition has the limits of the draft, which is disclosed, so the press releases it too |
 | The draft was filled from another private field, and the handler posts it and clears it | Both writes are stored, because the release also covers the label of the replaced draft (change 4). The other private field keeps its value and its limits |
@@ -339,3 +364,6 @@ plan 5 lands first, `exec_core.rs` drops out.
   `release` and `may_lift`, the audience of a field without readers, when a
   press releases that the control was shown, and that the evidence names the
   audience.
+- CLIENT-51, 65 and 72, for change 10: a disclosed value may come from a pending
+  event of the same page. CFC §6.3.1 needs the same (G in
+  [plan 15](15-specification-and-cleanup.md)).
