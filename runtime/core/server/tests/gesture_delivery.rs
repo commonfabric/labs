@@ -1860,6 +1860,45 @@ async fn forwarded_verbs_keep_the_actor_without_signing_generated_text() {
     app.shutdown().await;
 }
 
+/// Nobody has a row of their own in the instance until they mark it. Everybody
+/// sees what the instance shares, with a mark and without one.
+#[tokio::test]
+async fn a_page_shows_the_shared_fields_of_an_instance_without_a_personal_row() {
+    const NOTE: &str = r#"
+interface Marks { saved: Default<string, "Nothing saved">; mark: PerUser<Default<string, "No mark">> }
+const save = handler<void, Pick<Marks, "saved">>((_, s) => { s.saved = "Shared"; });
+const mark = handler<void, Pick<Marks, "mark">>((_, s) => { s.mark = "Marked"; });
+export const Note = pattern((s: PatternState<Marks>) => ({
+  title: "Note", toggle: save(s), [UI]: <main>
+    <button onClick={save(s)}>Save</button><button onClick={mark(s)}>Mark</button>
+    <b>{s.saved}</b><em>{s.mark}</em>
+  </main>
+}));
+export const Poll"#;
+    let (before, rest) = MEMBERS.split_once("export const Note").unwrap();
+    let (_, after) = rest.split_once("export const Poll").unwrap();
+    let mut app = Harness::members(compile(&format!("{before}{NOTE}{after}")), &[1, 2], None).await;
+    let shown = |app: &Harness, viewer| {
+        let view = app.view(viewer);
+        (view.one("b").text.clone(), view.one("em").text.clone())
+    };
+    let row = |saved: &str, mark: &str| (saved.to_owned(), mark.to_owned());
+    assert_eq!(shown(&app, 1), row("Nothing saved", "No mark"));
+    for (button, own) in [("Save", "No mark"), ("Mark", "Marked")] {
+        let result = app.fire(0, click(button)).await;
+        assert!(
+            matches!(result.outcome, Some(Outcome::Committed { .. })),
+            "{:?}",
+            result.outcome
+        );
+        assert_eq!(shown(&app, 0), row("Shared", own));
+        assert_eq!(shown(&app, 1), row("Shared", "No mark"));
+    }
+    app.reload(1).await;
+    assert_eq!(shown(&app, 1), row("Shared", "No mark"));
+    app.shutdown().await;
+}
+
 /// The browser keeps an optional tab field of an instance that the page shows,
 /// one for each tab. The instance also has an optional field that all share.
 #[tokio::test]
@@ -4222,6 +4261,105 @@ export const App = pattern((s: PatternState<State>) => ({ content: s.content, re
             }
         }
     }
+}
+
+/// A page where a member writes a letter to a person that the page lists.
+const LETTERS: &str = r#"
+import {
+  handler, pattern, UI, type Confidential, type Default, type InstanceRef, type PatternState,
+  type Principal, type UserRole,
+} from "@commonfabric/pattern-language";
+interface Shown { title: string }
+interface LetterState {
+  readers: Principal[];
+  title: Default<string, "Letter">;
+  text: Confidential<string, readonly [UserRole<"readers">]>;
+}
+export const Letter = pattern<LetterState, Shown>((s: PatternState<LetterState>) => ({
+  title: s.title, [UI]: <em>{s.text}</em>
+}));
+interface State {
+  people: Default<{ person: Principal }[], []>;
+  letters: Default<{ letter: InstanceRef<Shown> }[], []>;
+}
+const join = handler<void, Pick<State, "people">>((_, s, { issuer }) => {
+  s.people.push({ person: issuer });
+});
+const write = handler<{ person: Principal }, Pick<State, "letters">>(({ person }, s) => {
+  const letter: InstanceRef<Shown> = Letter({ readers: [person], text: "Hello" });
+  s.letters.push({ letter });
+});
+export default pattern((s: PatternState<State>) => {
+  const send = write(s);
+  return { [UI]: <div>
+    <button type="button" onClick={join(s)}>Join</button>
+    {s.people.map((row) =>
+      <button type="button" onClick={() => send({ person: row.person })}>Write</button>)}
+    <i>{s.letters.length}</i>
+  </div> };
+});
+"#;
+
+/// Serves the pattern to two members. The page lists the first.
+async fn letters(source: &str) -> Harness {
+    let compiled = compile(source);
+    let lock = compiled.updated_lock.clone();
+    let app = Harness::install(compiled, &[1, 2]).await;
+    // Creating an instance needs the saved source of the pattern it links. The
+    // server starts again so that the views open after the save.
+    socket::save_pattern(app.addr, installed::id(7), &lock, 1, source).await;
+    let mut app = app.restart(compile(source), &[1, 2]).await;
+    let joined = app.fire(0, click("Join")).await;
+    assert!(matches!(joined.outcome, Some(Outcome::Committed { .. })));
+    app
+}
+
+// The name says who chose it, and everyone may read it. So it can say who reads
+// the new instance.
+#[tokio::test]
+async fn a_person_chosen_in_a_page_can_be_the_reader_of_a_new_instance() {
+    let source = LETTERS
+        .replace("readers: Principal[];", "reader: Principal;")
+        .replace("UserRole<\"readers\">", "UserRole<\"reader\">")
+        .replace("readers: [person]", "reader: person");
+    assert!(!source.contains("readers"));
+    let mut app = letters(&source).await;
+    let written = app.fire(1, click("Write")).await;
+    assert!(
+        matches!(written.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        written.outcome
+    );
+    assert_eq!(app.view(1).one("i").text, "1");
+    // A server reads the name from its store when it starts.
+    let mut app = app.restart(compile(&source), &[1, 2]).await;
+    let written = app.fire(1, click("Write")).await;
+    assert!(matches!(written.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(1).one("i").text, "2");
+    app.shutdown().await;
+}
+
+// An instance whose text nobody may read cannot be created. The event is
+// refused, and the space stays open.
+#[tokio::test]
+async fn a_creation_that_names_no_reader_is_refused() {
+    let source = LETTERS.replace("readers: [person]", "readers: []");
+    assert_ne!(source, LETTERS);
+    let mut app = letters(&source).await;
+    for _ in 0..2 {
+        let written = app.fire(1, click("Write")).await;
+        assert!(
+            matches!(&written.outcome, Some(Outcome::Refused { reason })
+                if reason.class() == ReasonClass::Invalid),
+            "{:?}",
+            written.outcome
+        );
+    }
+    let joined = app.fire(1, click("Join")).await;
+    assert!(matches!(joined.outcome, Some(Outcome::Committed { .. })));
+    app.reload(1).await;
+    assert_eq!(app.view(1).one("i").text, "0");
+    app.shutdown().await;
 }
 
 const SELECTION: &str = r#"
