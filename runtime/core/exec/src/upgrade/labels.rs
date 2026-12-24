@@ -117,11 +117,11 @@ impl Classes {
         let missing = missing_defaults(plan, relation, |id| {
             row.fields.contains_key(&id) || row.field_labels.contains_key(&id)
         })?;
-        for (id, value, label) in missing {
-            if let Some(value) = value {
-                row.fields.insert(id, value);
+        for given in missing {
+            if let Some(value) = given.value {
+                row.fields.insert(given.field, value);
             }
-            row.field_labels.insert(id, class(label?)?);
+            row.field_labels.insert(given.field, class(given.label?)?);
         }
         Ok(())
     }
@@ -315,14 +315,22 @@ pub(super) fn existence_rules(
     ids.into_iter().flatten()
 }
 
-/// The defaults that `plan` declares for the fields that a row lacks, each with
-/// the confidentiality of its field. A default of `undefined` has no value. The
-/// label is an error where it depends on the person or on the time.
+/// The default that a plan declares for a field.
+pub struct FieldDefault {
+    pub field: u32,
+    /// A default of `undefined` has no value.
+    pub value: Option<Stored>,
+    /// The confidentiality of the field, or an error where it depends on the
+    /// person or on the time.
+    pub label: Result<FactoredLabel>,
+}
+
+/// The defaults that `plan` declares for the fields that a row lacks.
 pub fn missing_defaults(
     plan: &ExecutablePlan,
     relation: RelationId,
     has: impl Fn(u32) -> bool,
-) -> Result<Vec<(u32, Option<Stored>, Result<FactoredLabel>)>> {
+) -> Result<Vec<FieldDefault>> {
     let mut missing = vec![];
     for (id, field) in &plan.relations[&relation].fields {
         let Some(default) = field.default.filter(|_| !has(id.0)) else {
@@ -339,7 +347,11 @@ pub fn missing_defaults(
         } else {
             None
         };
-        missing.push((id.0, value, declaration(plan, field.floor)));
+        missing.push(FieldDefault {
+            field: id.0,
+            value,
+            label: declaration(plan, field.floor),
+        });
     }
     Ok(missing)
 }
