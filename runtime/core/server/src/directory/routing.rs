@@ -1177,9 +1177,14 @@ pub(super) struct RuleWriter {
     pub session: Option<SpaceId>,
     pub proof: Option<commonfabric_core_store::space::Provenance>,
     /// How many firings of rules led to the act already, where a session that
-    /// works on a request of an `agent` call did it (VIEW-70).
-    #[serde(default)]
+    /// works on a request of an `agent` call did it (VIEW-70). A stored writer
+    /// without it has none.
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub hops: u32,
+}
+
+fn is_zero(hops: &u32) -> bool {
+    *hops == 0
 }
 
 impl RuleWriter {
@@ -15018,6 +15023,21 @@ export const Form=pattern((s:PatternState<State>)=>({
     {
         check_local_retry(LocalRetry::Live, Call::Once).await?;
         check_local_retry(LocalRetry::Live, Call::Agent).await
+    }
+
+    /// Releases before and after this one can read the same store.
+    #[test]
+    fn a_writer_without_a_count_has_three_stored_fields() -> HostResult<()> {
+        let mut writer = RuleWriter::ended(PrincipalId([1; 32]));
+        writer.session = Some([2; 32]);
+        let fields = (&writer.actor, &writer.session, &writer.proof);
+        let stored = rmp_serde::to_vec(&fields)?;
+        assert_eq!(rmp_serde::to_vec(&writer)?, stored);
+        assert_eq!(rmp_serde::from_slice::<RuleWriter>(&stored)?.hops, 0);
+        writer.hops = 5;
+        let stored = rmp_serde::to_vec(&writer)?;
+        assert_eq!(rmp_serde::from_slice::<RuleWriter>(&stored)?.hops, 5);
+        Ok(())
     }
 
     /// Every session of a person has the same authority, whatever count the
