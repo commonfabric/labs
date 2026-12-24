@@ -23,6 +23,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A function in a pattern body takes only the context values that it uses.",
     "A child cannot take a list whose rows have no fields and no `interface`.",
     "A handler can hold each form of loop, with `break` and `continue`.",
+    "A `switch` takes a plain string or number, and any statement can return.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.
