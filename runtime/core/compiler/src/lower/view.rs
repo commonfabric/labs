@@ -66,6 +66,8 @@ struct Projection {
     editors: PlanMap<HoleId, InputId>,
     private_texts: Vec<(HoleId, PrivateText)>,
     deferred: Map<FieldId, TypeId>,
+    /// Properties that take public data only, with their names and places.
+    public: Vec<(FieldId, String, Error)>,
 }
 
 // Each spelling of item.title may emit another RowResolve and RowGet.
@@ -95,6 +97,7 @@ impl Projection {
             editors: PlanMap::new(),
             private_texts: vec![],
             deferred: Map::new(),
+            public: vec![],
         }
     }
 
@@ -197,7 +200,7 @@ impl<'a> Lower<'a, '_> {
             }
             let target = values.remove(&receiver).unwrap();
             let event = self.event_record(&mut inner, ty, values);
-            self.send_member(&mut inner, m.span, target, interface, verb, event);
+            self.send_member(&mut inner, m.span, target, interface, verb, event)?;
             let result = self.ty(TypeDef::Unit);
             let function = self.finish(inner, result, true)?;
             let effects = self.plan.functions[function.0 as usize].effects.clone();
@@ -788,6 +791,18 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    /// Records the properties of a finished page or list item that take public
+    /// data only. The trace of a computed value holds the conditions around it
+    /// by now.
+    fn record_public(&mut self, file: &str, p: &mut Projection) -> Result<()> {
+        for (field, name, at) in std::mem::take(&mut p.public) {
+            let value = self.carried(file, &p.values[field.0 as usize].1.trace)?;
+            self.public_properties
+                .push(flow::PublicProperty { name, at, value });
+        }
+        Ok(())
+    }
+
     fn install_template(
         &mut self,
         frame: Option<&Frame>,
@@ -1216,6 +1231,7 @@ impl<'a> Lower<'a, '_> {
             }
             p.values = arm.values;
             p.deferred.extend(arm.deferred);
+            p.public.extend(arm.public);
             // Both arms share the delivered row. Keep a protected scalar
             // out of the inactive arm even when reading it emits no code.
             let mut computed = p.values[start..]
@@ -1434,6 +1450,7 @@ impl<'a> Lower<'a, '_> {
             }
             p.values = std::mem::take(&mut shared.values);
             p.deferred.append(&mut shared.deferred);
+            p.public.append(&mut shared.public);
             self.event_tree(f, p, &mut ids.into_iter(), &shared, &node, &mut choices)?
         } else {
             self.element_body(f, p, x, id.name.as_str(), &mut choices)?
@@ -1728,7 +1745,8 @@ impl<'a> Lower<'a, '_> {
                         } else {
                             self.expr(f, e)?
                         };
-                        let sink = if key == "src" && self.stored_file(value.ty) {
+                        let sink = if key == "src" {
+                            // The verifier refuses anything but a stored file.
                             SinkClass::BlobSource
                         } else if key == "href" {
                             if self.member_records.contains(&value.ty) {
@@ -1749,8 +1767,6 @@ impl<'a> Lower<'a, '_> {
                                     );
                                 }
                             }
-                        } else if key == "src" {
-                            SinkClass::Url
                         } else if component || matches!(key, "disabled" | "value" | "checked") {
                             SinkClass::ComponentProperty {
                                 property: key.into(),
@@ -1769,6 +1785,11 @@ impl<'a> Lower<'a, '_> {
                             } else {
                                 None
                             };
+                        if component && self.takes_public_data(tag, key, &sink, value.ty) {
+                            let at = self.graph.error(&f.file, a.span, "D18", "");
+                            let field = FieldId(p.values.len() as u32);
+                            p.public.push((field, format!("{tag} {key}"), at));
+                        }
                         let private = match key {
                             "value" => self.private_text(f, tag, e, &value),
                             _ => None,
@@ -2150,20 +2171,29 @@ impl<'a> Lower<'a, '_> {
                 |(_, t, _)| matches!(t, Ty::Author(name) if name == "myRole" || name == "members"),
             )
         {
-            for (name, definition, source, input) in [
+            let mut context = vec![
                 (
-                    "viewer",
+                    "viewer".to_owned(),
                     TypeDef::Principal,
                     ParameterSource::Viewer,
                     ViewInput::Viewer,
                 ),
                 (
-                    "utcDay",
+                    "utcDay".to_owned(),
                     TypeDef::Date,
                     ParameterSource::CurrentDate,
                     ViewInput::CurrentDate,
                 ),
-            ] {
+            ];
+            context.extend(self.periods()?.into_iter().map(|seconds| {
+                (
+                    period::name(seconds),
+                    TypeDef::Time,
+                    ParameterSource::TimeBucket { seconds },
+                    ViewInput::TimeBucket { seconds },
+                )
+            }));
+            for (name, definition, source, input) in context {
                 let ty = self.ty(definition);
                 let v = f.param(ty);
                 parameters.push(Parameter {
@@ -2172,7 +2202,7 @@ impl<'a> Lower<'a, '_> {
                     ty,
                 });
                 inputs.insert(input);
-                f.context.insert(name.into(), v);
+                f.context.insert(name, v);
             }
         }
         // Allocate caller arguments before the body emits instructions. Each
@@ -2492,6 +2522,7 @@ impl<'a> Lower<'a, '_> {
                 let tid = TemplateId(self.lock.templates.active[&path]);
                 template = Some(tid);
                 self.install_template(Some(&f), tid, root, &mut projection)?;
+                self.record_public(&f.file, &mut projection)?;
                 (
                     projection
                         .values
@@ -2705,6 +2736,7 @@ impl<'a> Lower<'a, '_> {
                 name: format!("output {name}"),
                 value,
                 branch: f.branch.clone(),
+                earlier: f.earlier.clone(),
                 ceiling,
                 dynamic,
             });
@@ -3068,6 +3100,9 @@ fn compact_with_caller(
                 ParameterSource::Input { input } => inputs.remove(&ViewInput::Binding { input }),
                 ParameterSource::Viewer => inputs.remove(&ViewInput::Viewer),
                 ParameterSource::CurrentDate => inputs.remove(&ViewInput::CurrentDate),
+                ParameterSource::TimeBucket { seconds } => {
+                    inputs.remove(&ViewInput::TimeBucket { seconds })
+                }
                 _ => false,
             };
             false
@@ -3257,6 +3292,14 @@ fn needs_iteration(block: &Block) -> bool {
     })
 }
 
+/// Whether a loop starts each pass with the arguments of the pass before. No
+/// argument bounds the passes of such a loop, so it can run until the fuel ends.
+fn repeats(body: &Block) -> bool {
+    matches!(&body.exit, Exit::Branch { target }
+        if target.kind == BranchKind::Continue
+            && target.arguments.iter().zip(0..).all(|(arg, i)| arg.0 == i))
+}
+
 fn compact_block(
     functions: &[Function],
     block: &mut Block,
@@ -3298,8 +3341,9 @@ pub(super) fn compact_arguments(
     compact_slots(Compaction::Arguments(&unused), block, Set::new()).map(Some)
 }
 
-// Handler arms and loops forward the frame in slot order. A parameter
-// used anywhere keeps its transfers on every path, including their labels.
+// Handler arms and loops forward the frame in slot order. A loop can add
+// slots after it, such as the accumulator of `reduce`. A parameter used
+// anywhere keeps its transfers on every path, including their labels.
 fn state_uses(block: &mut Block, unused: &mut Set<ValueId>) -> Result<()> {
     if unused.is_empty() {
         return Ok(());
@@ -3342,13 +3386,11 @@ fn state_uses(block: &mut Block, unused: &mut Set<ValueId>) -> Result<()> {
             })?,
         }
         visit_frames(&mut ins.operation, |args, body| {
-            if !args
-                .iter()
-                .copied()
-                .eq((0..body.parameters.len() as u32).map(ValueId))
-                || unused.last().is_some_and(|id| id.0 as usize >= args.len())
-            {
-                unused.clear();
+            unused.retain(|id| args.get(id.0 as usize) == Some(id));
+            for (i, arg) in args.iter().enumerate() {
+                if arg.0 as usize != i {
+                    unused.remove(arg);
+                }
             }
             state_uses(body, unused)
         })?;
@@ -3524,7 +3566,9 @@ fn retain_projection(
                     || matches!(&ins.operation, Operation::ArraySort { array, .. } if array == id))
         };
         let used = match &ins.operation {
-            Operation::Loop { body, .. } if ins.result.is_none() => needs_iteration(body),
+            Operation::Loop { body, .. } if ins.result.is_none() => {
+                needs_iteration(body) || repeats(body)
+            }
             Operation::Call { .. } if ins.result.is_none() => false,
             _ => ins.result.is_none() || live.contains(&ValueId(next)),
         } || effects.operation(&ins.operation, &private).is_break();

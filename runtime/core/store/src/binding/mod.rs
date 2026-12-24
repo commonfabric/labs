@@ -25,7 +25,7 @@ pub use probe::{ThreadIo, configure_sqlite, thread_io};
 pub fn initialize_sqlite() -> Result<()> {
     Ok(probe::register()?)
 }
-pub use parked::ParkedRead;
+pub use parked::{ParkedRead, is_unused};
 mod read_gate;
 mod release;
 pub(crate) use release::MigrationImage;
@@ -745,7 +745,7 @@ impl Store {
             db.keep_wal_on_close()?;
             let tx = Transaction::new_unchecked(&db.db, TransactionBehavior::Deferred)?;
             let mode = db.query("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))?;
-            let current = mode.as_slice() == ["wal"] && current_metadata(&db)?;
+            let current = mode.as_slice() == ["wal"] && writable_metadata(&db)?;
             let head = current.then(|| validate(&db)).transpose()?;
             tx.rollback()?;
             head.map(|head| (db, head))
@@ -854,7 +854,7 @@ impl Store {
     ) -> Result<SpacePositions> {
         // A current store with a complete head needs no migration budget.
         // The exclusive lock covers this check and the subsequent catalog load.
-        if managed && current_metadata(db)? {
+        if managed && writable_metadata(db)? {
             return validate(db);
         }
         if wal_bytes_read >= wal_high_water_bytes(page_size, BACKPRESSURE_PAGES) {
@@ -1928,6 +1928,17 @@ fn wal_bound_bytes(page_size: u64) -> u64 {
 
 fn wal_high_water_bytes(page_size: u64, pages: u32) -> u64 {
     WAL_HEADER + u64::from(pages) * (page_size + WAL_FRAME_HEADER)
+}
+
+/// Whether a writer can use the store without a migration. A read lease can be
+/// promoted to a writer, so it has the same condition.
+fn writable_metadata(db: &Database) -> Result<bool> {
+    let indexed = db.query(
+        "SELECT 1 FROM sqlite_schema WHERE name='waiting_batch' AND type='index'",
+        [],
+        |_| Ok(()),
+    )?;
+    Ok(!indexed.is_empty() && current_metadata(db)?)
 }
 
 /// Legacy sparse heads can write a verified position during validation.

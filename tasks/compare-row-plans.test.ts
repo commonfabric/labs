@@ -5,12 +5,16 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { compilerPath } from "./check-row-patterns.ts";
 import {
+  checkVersion,
   type Compared,
   compareRowPlans,
   type Difference,
+  planChanges,
   report,
+  versionFault,
   warnings,
 } from "./compare-row-plans.ts";
+import { REPO_ROOT } from "./pattern-files.ts";
 
 const SHELF = `
 import { pattern, type PatternState } from "@commonfabric/pattern-language";
@@ -53,6 +57,16 @@ async function withTree(
   } finally {
     await Deno.remove(root, { recursive: true });
   }
+}
+
+/** Writes the compiler's version list, with `lines` between its brackets. */
+async function writeList(root: string, lines: string[]) {
+  const path = join(root, "runtime/core/compiler/src/version.rs");
+  await Deno.mkdir(dirname(path), { recursive: true });
+  await Deno.writeTextFile(
+    path,
+    ["const PLAN_CHANGES: &[&str] = &[", ...lines, "];", ""].join("\n"),
+  );
 }
 
 /**
@@ -99,6 +113,14 @@ const compared = (
   })),
   refused: [],
   ...more,
+});
+
+const WRITERS = { kind: "writers", urgent: true, part: "handler" };
+
+const looser = (part: string) => ({
+  kind: "confidentiality relaxed",
+  urgent: true,
+  part,
 });
 
 describe("compare-row-plans", () => {
@@ -190,6 +212,11 @@ describe("compare-row-plans", () => {
         const kinds = shelf.differences.filter(({ urgent }) => urgent)
           .map(({ kind }) => kind);
         expect(kinds).toContain("identifier retired");
+        const names = "[identifier retired, integrity relaxed, refused]";
+        expect(versionFault([], ["One."], [shelf])).toContain(
+          `"One. ${names}"`,
+        );
+        expect(versionFault([], [`One. ${names}`], [shelf])).toBeUndefined();
       }, LABELLED);
     });
 
@@ -329,6 +356,204 @@ describe("compare-row-plans", () => {
         "refused by the new compiler in 1 unchanged pattern: c/main.ts",
         "refused with the lock of an installed pattern in 1 unchanged pattern: e/main.ts",
       ]);
+    });
+  });
+
+  describe("planChanges()", () => {
+    it("returns as many lines as the compiler's version says", async () => {
+      const compiler = await compilerPath();
+      await withTree(async (root) => {
+        const out = join(root, "out");
+        const entry = join(root, "patterns/dev/shelf/main.ts");
+        const { success } = await new Deno.Command(compiler, {
+          args: ["--compile", entry, "--out-dir", out],
+        }).output();
+        expect(success).toBe(true);
+        const manifest = await Deno.readTextFile(join(out, "manifest.json"));
+        expect(await planChanges(REPO_ROOT)).toHaveLength(
+          JSON.parse(manifest).compilerVersion,
+        );
+      });
+    });
+
+    it("returns nothing for sources from before the list", async () => {
+      await withTree(async (root) => {
+        expect(await planChanges(root)).toEqual([]);
+      });
+    });
+
+    it("returns each line, also one with quotes or brackets in it", async () => {
+      await withTree(async (root) => {
+        await writeList(root, ['    "One.",', '    "Two `a[0];` \\"b\\".",']);
+        expect(await planChanges(root)).toEqual([
+          "One.",
+          'Two `a[0];` \\"b\\".',
+        ]);
+      });
+    });
+
+    it("refuses a list with anything but one string on each line", async () => {
+      await withTree(async (root) => {
+        for (
+          const line of [
+            '    // "Two.",',
+            "    // Takes back a change.",
+            '    "Two, \\',
+            '    r#"Two."#,',
+            '    "Two.", "Three.",',
+            "",
+          ]
+        ) {
+          await writeList(root, ['    "One.",', line]);
+          await expect(planChanges(root)).rejects.toThrow("one string");
+        }
+      });
+    });
+  });
+
+  describe("checkVersion()", () => {
+    it("compares the lists of two trees", async () => {
+      await withTree(async (base) => {
+        await withTree(async (changed) => {
+          const differ = [compared("a/main.ts", [{}])];
+          await writeList(base, ['    "One.",']);
+          await writeList(changed, ['    "One.",']);
+          await expect(checkVersion(base, changed, differ)).rejects.toThrow(
+            "no new version",
+          );
+          await writeList(changed, ['    "One.",', '    "Two.",']);
+          await checkVersion(base, changed, differ);
+          await expect(checkVersion(changed, base, [])).rejects.toThrow(
+            'The line "Two."',
+          );
+        });
+      });
+    });
+  });
+
+  describe("versionFault()", () => {
+    const differ = [compared("a/main.ts", [{}]), compared("b/main.ts", [])];
+    const same = [compared("a/main.ts", [])];
+
+    it("accepts a change of plans that adds a line", () => {
+      expect(versionFault(["a"], ["a", "b"], differ)).toBeUndefined();
+    });
+
+    it("accepts a line where no pattern shows the change", () => {
+      expect(versionFault(["a"], ["a", "b"], same)).toBeUndefined();
+      expect(versionFault(["a"], ["a"], same)).toBeUndefined();
+    });
+
+    it("asks for a line where a plan differs and none was added", () => {
+      expect(versionFault(["a"], ["a"], differ)).toContain(
+        '    "<What changes.>",',
+      );
+    });
+
+    it("asks for each effect that the new line does not name", () => {
+      const entries = [
+        compared("a/main.ts", [looser("floor"), WRITERS]),
+        compared("b/main.ts", [looser("floor")], { failure: "refused" }),
+      ];
+      const all = "[confidentiality relaxed, refused, writers]";
+      expect(versionFault([], ["One."], entries)?.split("\n").slice(1)).toEqual(
+        [
+          "- confidentiality relaxed: a/main.ts, b/main.ts",
+          "- refused: b/main.ts",
+          "- writers: a/main.ts",
+          expect.stringContaining("use this as the last line"),
+          `    "One. ${all}",`,
+          expect.stringContaining("loosens a label of stored data"),
+        ],
+      );
+      const partly = versionFault([], ["One. [writers]"], entries);
+      expect(partly).not.toContain("- writers");
+      expect(partly).toContain(`    "One. ${all}",`);
+      const none = versionFault([], [], entries);
+      expect(none).toContain("add this as the last line");
+      expect(none).toContain(`    "<What changes.> ${all}",`);
+      expect(versionFault([], [`One. ${all}`], entries)).toBeUndefined();
+    });
+
+    it("reads the effects at the end of every line that is added", () => {
+      const entries = [compared("a/main.ts", [WRITERS], { relocked: "no" })];
+      const lines = ["One. [writers]", "Two. [refused]"];
+      expect(versionFault([], lines, entries)).toBeUndefined();
+      expect(versionFault([], ["One. [writers]", "Two."], entries)).toContain(
+        '    "Two. [refused]",',
+      );
+      for (
+        const line of ["Other writers, not refused.", "[writers, refused] One."]
+      ) {
+        expect(versionFault([], [line], entries)).toContain("- writers");
+      }
+      const later = versionFault(lines, [...lines, "Three."], entries);
+      expect(later).toContain('    "Three. [refused, writers]",');
+    });
+
+    it("asks to name a plan that only one compiler makes", () => {
+      const entry = compared("a/main.ts", [
+        { kind: "only on one side", urgent: true, part: "linked plan" },
+      ]);
+      expect(versionFault([], ["One."], [entry])).toContain(
+        '    "One. [only on one side]",',
+      );
+    });
+
+    it("lists the first five patterns of an effect", () => {
+      const entries = [1, 2, 3, 4, 5, 6, 7].map((n) =>
+        compared(`${n}.ts`, [WRITERS])
+      );
+      expect(versionFault([], ["One."], entries)).toContain(
+        "- writers: 1.ts, 2.ts, 3.ts, 4.ts, 5.ts and 2 more\n",
+      );
+    });
+
+    it("advises to wait only where a stored label is looser", () => {
+      const integrity = { ...looser("floor"), kind: "integrity relaxed" };
+      for (const difference of [looser("view"), integrity, WRITERS]) {
+        const entry = compared("a/main.ts", [difference]);
+        const fault = versionFault([], ["One."], [entry]);
+        expect(fault).toContain("does not name");
+        expect(fault).not.toContain("Do not merge");
+      }
+    });
+
+    it("asks for no name of a stricter label", () => {
+      const entry = compared("a/main.ts", [{
+        kind: "confidentiality tightened",
+      }]);
+      expect(versionFault(["a"], ["a", "b"], [entry])).toBeUndefined();
+    });
+
+    it("asks for a line where a pattern or an earlier plan is refused", () => {
+      for (
+        const found of [
+          { refused: [{ plan: "root", reason: "no such rule" }] },
+          { failure: "main.ts:1:1 [LANG-1] refused" },
+          { relocked: "main.ts:1:1 [PLAN-11] another lock" },
+        ]
+      ) {
+        const refused = [{ ...compared("a/main.ts", []), ...found }];
+        for (const after of [["a"], ["a", "b"]]) {
+          expect(versionFault(["a"], after, refused)).toContain(
+            "- refused: a/main.ts",
+          );
+        }
+        expect(versionFault(["a"], ["a", "b [refused]"], refused))
+          .toBeUndefined();
+      }
+    });
+
+    it("does not ask where only the base compiler refuses a pattern", () => {
+      const entry = { ...compared("a/main.ts", []), uncompared: "refused" };
+      expect(versionFault(["a"], ["a"], [entry])).toBeUndefined();
+    });
+
+    it("names a line that is gone, changed or moved", () => {
+      for (const after of [[], ["b"], ["b", "a"], ["b", "a", "c"]]) {
+        expect(versionFault(["a"], after, same)).toContain('The line "a"');
+      }
     });
   });
 });

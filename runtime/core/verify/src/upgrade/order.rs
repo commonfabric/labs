@@ -152,7 +152,7 @@ impl Positions {
                 {
                     self.names
                         .extend(arms.keys().map(|tag| cases.get(tag).cloned()));
-                    let bodies = std::mem::take(arms).into_iter().map(|(_, arm)| arm);
+                    let bodies = std::mem::take(arms).into_values();
                     *arms = (0..).zip(bodies).collect();
                 }
                 let arms = arms.values_mut().chain(default.as_deref_mut());
@@ -480,11 +480,11 @@ fn same_type(
 
 /// The names of the columns that the window of a query orders, if it is the
 /// last node and so exports them.
-pub(super) fn exported<'a>(
-    plan: &'a ExecutablePlan,
+pub(super) fn exported(
+    plan: &ExecutablePlan,
     query: QueryId,
     last: bool,
-) -> Option<BTreeMap<FieldId, &'a ExportName>> {
+) -> Option<BTreeMap<FieldId, &ExportName>> {
     let outputs = plan.interface.outputs.iter();
     let names = outputs
         .filter(|(view, _)| plan.views.get(view).is_some_and(|view| view.query == query))

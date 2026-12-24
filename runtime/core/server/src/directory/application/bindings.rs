@@ -27,14 +27,15 @@ use std::{
 pub(in crate::directory) struct Ui {
     pub(super) inputs: Option<Vec<[u32; 3]>>,
     pub(super) edits: std::cell::RefCell<Controls>,
+    /// What the last run leaves in the tab of its event, if the browser
+    /// cannot compute it (CLIENT-54).
+    pub(super) returned: std::cell::RefCell<Option<Vec<(FieldUse, views::Field)>>>,
 }
 
 impl Ui {
     pub(super) fn load(store: &Store, plan: &ExecutablePlan, instance: [u8; 32]) -> Option<Self> {
         let lineage = plan.header.lineage;
-        let configured = install::configured(store, lineage)
-            .ok()?
-            .is_some_and(|root| root.id.as_bytes() == &instance);
+        let configured = install::is_configured(store, lineage, instance).ok()?;
         let inputs = if configured {
             Some(if plan.inputs.is_empty() {
                 Vec::new()
@@ -47,6 +48,7 @@ impl Ui {
         Some(Self {
             inputs,
             edits: Default::default(),
+            returned: Default::default(),
         })
     }
 
@@ -218,7 +220,24 @@ pub(super) fn local_rows(
 
 type Key = ([u8; 32], u64, [u8; 32], PlanHash);
 pub(crate) type Controls = BTreeMap<FieldUse, views::Field>;
-type State = Arc<Mutex<Controls>>;
+type State = Arc<Mutex<Mounted>>;
+
+/// The session values that a mount shows, and those that its next delivery
+/// returns to the browser.
+#[derive(Default)]
+pub(super) struct Mounted {
+    pub(super) controls: Controls,
+    pub(super) returned: Vec<client::SessionResult>,
+}
+
+impl From<Controls> for Mounted {
+    fn from(controls: Controls) -> Self {
+        Self {
+            controls,
+            returned: vec![],
+        }
+    }
+}
 
 pub(super) fn is_directory(installed: &InstancePlan) -> bool {
     installed.branch.is_none() && !installed.ui.as_ref().is_some_and(Ui::configured)
@@ -476,7 +495,7 @@ pub(super) fn collection<'a>(
                             }
                             use commonfabric_core_store::binding::Error;
                             let unavailable = || Error::Format("Unavailable member export");
-                            let asset = assets.installed_plan(PlanHash(row.plan));
+                            let asset = assets.entries.get(&PlanHash(row.plan));
                             let mut child = live
                                 .instance_with_asset(
                                     peer,
@@ -546,7 +565,7 @@ pub(super) fn collection<'a>(
             },
             &mut |member, interface, field, labels| {
                 let id = *member.instance.as_bytes();
-                let asset = assets.installed_plan(member.plan)?;
+                let asset = assets.entries.get(&member.plan)?;
                 let ui = Ui::load(store, asset.installed.verified().executable(), id)?;
                 let mut child = if render_positions.is_some() && ui.configured() {
                     live.historical_member(peer, member, asset)?
@@ -611,7 +630,7 @@ pub(super) fn apply_controls(
     labels: &mut LabelDictionary,
 ) -> Option<Defaults> {
     let mut saved = BTreeMap::new();
-    for (field, packed) in controls.lock().ok()?.iter() {
+    for (field, packed) in &controls.lock().ok()?.controls {
         let key = client::session_key(policy.instance, field.relation, policy.partition);
         let ty = &plan.relations[&field.relation].fields[&field.field].ty;
         let value = packed.restore(plan, ty, labels).ok()?;
@@ -642,7 +661,7 @@ pub(super) fn restore_controls(
 
 /// A live subscription owns the only strong reference to its controls.
 #[derive(Default)]
-pub(super) struct Mounts(BTreeMap<Key, Weak<Mutex<Controls>>>);
+pub(super) struct Mounts(BTreeMap<Key, Weak<Mutex<Mounted>>>);
 
 impl Live {
     /// Returns the controls for an active mount in this exact signing session.
@@ -658,7 +677,7 @@ impl Live {
             && let Some(engine) = &self.engine
             && let Some(values) = engine.mounted_controls(peer, instance, hash, view)
         {
-            return Some(Arc::new(Mutex::new(values)));
+            return Some(Arc::new(Mutex::new(values.into())));
         }
         if !self
             .subscribers
@@ -1037,7 +1056,7 @@ impl Subscription {
         let Some(browser) = self.browser.as_mut() else {
             return controls.is_empty().then_some(());
         };
-        browser.controls = Arc::new(Mutex::new(controls));
+        browser.controls = Arc::new(Mutex::new(controls.into()));
         browser.detached = true;
         Some(())
     }
@@ -1495,11 +1514,19 @@ impl Browser {
                 }
             }
             let changed = self.window.as_ref() != Some(&window);
+            // Each result settles one event of this connection. A browser
+            // without a result replays the handler.
+            let mut session = vec![];
+            for mount in std::iter::once(&self.controls).chain(self.providers.values()) {
+                session.append(&mut mount.lock().ok()?.returned);
+            }
+            session.retain(|result| matches!(release.may_hold(result), Ok(true)));
             let frame = client::Frame {
                 sequence: 1,
                 plans: extra,
                 settlements: vec![],
                 deltas: vec![client::ConfirmedDelta {
+                    session,
                     subscription: sub,
                     request_id: changed.then_some(request_id),
                     window: changed.then(|| window.clone()),
@@ -1513,6 +1540,7 @@ impl Browser {
             self.unchanged = !changed
                 && frame.plans.is_empty()
                 && frame.deltas[0].edits.is_empty()
+                && frame.deltas[0].session.is_empty()
                 && changes.values().all(Vec::is_empty)
                 && self.policy.as_mut().is_some_and(|old| {
                     old.time = policy.time;
@@ -1969,7 +1997,7 @@ export const Note=pattern((_s:PatternState<{}>)=>{
             panic!("the response is stored")
         }
 
-        fn unsettled(&self, _: commonfabric_core_exec::requests::Asked) {}
+        fn unsettled(&self, _: commonfabric_core_exec::requests::Asked, _: bool) {}
     }
 
     #[test]
@@ -2235,7 +2263,8 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Per
                 labels: vec![Label::default()],
                 references: Default::default(),
             };
-            let controls = Arc::new(Mutex::new([(selected.clone(), control)].into()));
+            let controls = Controls::from([(selected.clone(), control)]);
+            let controls = Arc::new(Mutex::new(controls.into()));
             let prefix = cursor::prefix(&plan, window, &policy, &inputs, &viewer);
             let page = prefix.as_ref().and_then(|prefix| {
                 store
@@ -2650,6 +2679,22 @@ export const Page = pattern((s:PatternState<State>)=>({
             false,
             LinkOutcome::Direct,
         );
+    }
+
+    #[test]
+    fn t_label_42_a_view_can_choose_between_typed_links() {
+        for (write, destination) in [
+            (
+                "s.bookmark=e.value;",
+                r#"<a href={s.flag ? "" : s.bookmark}>Bookmark</a>"#,
+            ),
+            (
+                r#"s.bookmarks.push({url:e.value,label:"Saved"});"#,
+                r#"<a href={s.bookmarks.at(0)?.url ?? ""}>First</a>"#,
+            ),
+        ] {
+            check_link_copy(write, destination, false, LinkOutcome::Direct);
+        }
     }
 
     #[test]
@@ -3191,21 +3236,35 @@ export const Links=pattern((s:PatternState<State>)=>({
             })
             .unwrap();
         let public = labels.public();
+        let nested = |label| {
+            let item = Datum::new(Value::Int(1), label);
+            Datum::new(Value::Array(vec![item]), public.clone())
+        };
         let failure = ReadFailure {
             cause: commonfabric_core_exec::Refusal::Limit,
             bound: Some((crate::protocol::call::Limit::Elements, 4096)),
         };
         for (existence, field, visible) in [
-            (public.clone(), public.clone(), true),
-            (public.clone(), hidden.clone(), false),
-            (hidden, public, false),
+            (
+                public.clone(),
+                Datum::new(Value::Int(1), public.clone()),
+                true,
+            ),
+            (
+                public.clone(),
+                Datum::new(Value::Int(1), hidden.clone()),
+                false,
+            ),
+            (public.clone(), nested(public.clone()), true),
+            (public.clone(), nested(hidden.clone()), false),
+            (hidden, Datum::new(Value::Int(1), public.clone()), false),
         ] {
             let mut world = World::default();
             world.rows.insert(
                 client::session_key([2; 32], RelationId(7), 3),
                 Row {
                     existence,
-                    fields: [(FieldId(0), Datum::new(Value::Int(1), field))].into(),
+                    fields: [(FieldId(0), field)].into(),
                 },
             );
             assert_eq!(failure.visible(&world, &display, &mut labels), visible);

@@ -13,12 +13,12 @@ use harness_records::{
     Attribution, CallInFlight, CallerRecord, CancelRequested, Check, Class, Decision,
     DecisionBasis, DescribedTool, Digest, EnforcementMode, Event, EventBody, EventLabels, Failure,
     IdempotencyKey, Label, LabelRole, LoopClass, LoopTool, MessageSource, ModelSnapshot,
-    NetworkPosture, ParentRef, Profile, ProfileChoice, ProfileName, ProfileOwed, PromptEvidence,
-    PromptPart, ProviderName, ProviderSnapshot, ProviderState, RecordedPart, RecordedPartRaw,
-    ReducedAssurance, RunId, RunStatus, SecretDigest, SecretValue, SessionClosed, SessionId,
-    SessionOpened, SessionStatus, Snapshot, SnapshotProfile, Stamp, Subject, TerminalReport,
-    ToolDescriptor, ToolEffect, TrustKind, TurnId, TurnMessage, TurnStarted, Verdict,
-    run::ComparedLabel,
+    NetworkPosture, NotOffered, Owed, ParentRef, Profile, ProfileChoice, ProfileName, ProfileOwed,
+    PromptEvidence, PromptPart, ProviderName, ProviderSnapshot, ProviderState, RecordedPart,
+    RecordedPartRaw, ReducedAssurance, ResultSchema, RunId, RunStatus, SchemaPlace, SecretDigest,
+    SecretValue, SessionClosed, SessionId, SessionOpened, SessionStatus, Snapshot, SnapshotProfile,
+    Stamp, Subject, TerminalReport, ToolDescriptor, ToolEffect, TrustKind, TurnId, TurnMessage,
+    TurnStarted, Verdict, run::ComparedLabel,
 };
 use harness_store::{Created, NewEvent, NewSession, StoreError, StoredSession, digest};
 
@@ -584,16 +584,27 @@ impl Harness {
                 .providers
                 .iter()
                 .zip(&assembled.states)
-                .map(|(entry, (state, described, authority))| ProviderSnapshot {
-                    name: entry.name.clone(),
-                    state: state.clone(),
-                    sinks: sinks(described),
-                    tools: described
-                        .iter()
-                        .map(|described| described.descriptor.clone())
-                        .collect(),
-                    authority: authority.clone(),
-                })
+                .enumerate()
+                .map(
+                    |(place, (entry, (state, described, authority)))| ProviderSnapshot {
+                        name: entry.name.clone(),
+                        state: state.clone(),
+                        sinks: sinks(described),
+                        tools: described
+                            .iter()
+                            .map(|described| described.descriptor.clone())
+                            .collect(),
+                        not_offered: described
+                            .iter()
+                            .filter(|described| entry.tools.contains(&described.descriptor.name))
+                            .filter_map(|described| {
+                                let (reason, _) = offering(&digests, place, described);
+                                Some((described.descriptor.name.as_str().to_owned(), reason?))
+                            })
+                            .collect(),
+                        authority: authority.clone(),
+                    },
+                )
                 .collect(),
             tools: tools
                 .iter()
@@ -1155,8 +1166,8 @@ impl Harness {
                     label: stated,
                 };
                 let entry = assembled.providers[place].entry;
-                let (offered, _) = offering(&snapshot.profile, entry, &described);
-                tool.offered = tool.offered && offered;
+                let (reason, _) = offering(&snapshot.profile, entry, &described);
+                tool.offered = tool.offered && reason.is_none();
                 tool.descriptor = described.descriptor;
             }
         }
@@ -1205,7 +1216,7 @@ impl Harness {
             .child_profiles
             .iter()
             .filter_map(|(name, held)| {
-                let given = given.get(name).filter(|given| digests(given) == *held);
+                let given = given.get(name).filter(|given| made_from(held, given));
                 Some((
                     name.clone(),
                     given.cloned().or_else(|| without_secrets(held))?,
@@ -1238,7 +1249,7 @@ impl Harness {
         }
         let configured = self.setup().profiles.profile(name)?;
         match live.snapshot.child_profiles.get(name) {
-            Some(held) => (digests(&configured) == *held).then_some((configured, true)),
+            Some(held) => made_from(held, &configured).then_some((configured, true)),
             None => Some((configured, false)),
         }
     }
@@ -1866,12 +1877,43 @@ fn without_secrets(held: &SnapshotProfile) -> Option<Profile> {
     (!secret).then_some(profile)
 }
 
-/// A profile with the digest of each secret in the secret's place, as a
-/// snapshot holds it (AGENT-7).
-pub(crate) fn digests(profile: &Profile) -> SnapshotProfile {
+/// A profile with the digest of each secret in the secret's place (AGENT-7).
+fn without_place(profile: &Profile) -> SnapshotProfile {
     profile.clone().map_secrets(|secret| SecretDigest {
         digest: digest(secret.value.as_bytes()),
     })
+}
+
+/// A profile as the snapshot of a session opened with it holds it: with the
+/// digest of each secret in the secret's place, and with the place where the
+/// schema of an owed result is shown (AGENT-15).
+pub(crate) fn digests(profile: &Profile) -> SnapshotProfile {
+    let mut stated = without_place(profile);
+    for owed in &mut stated.owes {
+        if let ProfileOwed::Result { shown, .. } = owed {
+            shown.get_or_insert(SchemaPlace::Instructions);
+        }
+    }
+    stated
+}
+
+/// Whether `held`, which a snapshot holds, was made from `profile`. A
+/// snapshot written before a schema had a place states none, and it holds the
+/// schema as its value is encoded and not as its author wrote it.
+pub fn made_from(held: &SnapshotProfile, profile: &Profile) -> bool {
+    let states_no_place = owed_result(held).is_some_and(|(_, shown)| shown.is_none());
+    *held == digests(profile)
+        || (states_no_place && encoded(held.clone()) == encoded(without_place(profile)))
+}
+
+/// `profile` with the schema of an owed result as its value is encoded.
+fn encoded(mut profile: SnapshotProfile) -> SnapshotProfile {
+    for owed in &mut profile.owes {
+        if let ProfileOwed::Result { schema, .. } = owed {
+            *schema = schema.value().clone().into();
+        }
+    }
+    profile
 }
 
 /// The place of the first provider that opened when the session was accepted
@@ -1997,33 +2039,27 @@ impl Gateway for NoGateway {
     }
 }
 
-fn result_schema(profile: &SnapshotProfile) -> Option<&serde_json::Value> {
+/// The schema of the result that a run of `profile` owes, and where the
+/// model reads it, which a snapshot written before a schema had a place does
+/// not say.
+pub(crate) fn owed_result(
+    profile: &SnapshotProfile,
+) -> Option<(&ResultSchema, Option<SchemaPlace>)> {
     profile.owes.iter().find_map(|owed| match owed {
-        ProfileOwed::Result { schema } => Some(schema),
+        ProfileOwed::Result { schema, shown } => Some((schema, *shown)),
         ProfileOwed::Receipt { .. } => None,
     })
 }
 
-/// The loop's tools that a profile offers (AGENT-16). The input of
-/// `submit_result` takes the schema of the result the profile owes, so the
-/// model is shown the schema and the check of the call's input is the check
-/// of the result.
+/// The loop's tools that a profile offers (AGENT-16).
 fn loop_tools(profile: &SnapshotProfile) -> impl Iterator<Item = Tool> {
     LoopTool::ALL
         .into_iter()
         .filter(|tool| profile.loop_tools.contains(tool))
-        .map(move |tool| {
-            let mut descriptor = tool.descriptor();
-            if tool == LoopTool::SubmitResult
-                && let Some(schema) = result_schema(profile)
-            {
-                schema_check::embed_result(&mut descriptor.input_schema, schema);
-            }
-            Tool {
-                descriptor,
-                source: Source::Loop(tool),
-                offered: true,
-            }
+        .map(|tool| Tool {
+            descriptor: tool.descriptor(&profile.loop_tools),
+            source: Source::Loop(tool),
+            offered: true,
         })
 }
 
@@ -2094,16 +2130,14 @@ fn description_label(
     }
 }
 
-/// Whether a session's model is offered a tool as the provider at `entry`
-/// of the profile describes it, and the label of the description. A tool is
-/// not offered where its description is above the ceiling or has no label,
-/// where it changes something and nothing bounds the change, and where its
-/// schema holds a keyword the loop cannot check (AGENT-28, AGENT-29).
+/// Why a session's model is not offered a tool as the provider at `entry` of
+/// the profile describes it, or nothing where it is, and the label of the
+/// description (AGENT-28, AGENT-29).
 pub(crate) fn offering(
     profile: &SnapshotProfile,
     entry: usize,
     described: &DescribedTool,
-) -> (bool, Option<Label>) {
+) -> (Option<NotOffered>, Option<Label>) {
     let mode = profile.enforcement;
     let entry = &profile.providers[entry];
     let descriptor = &described.descriptor;
@@ -2119,10 +2153,23 @@ pub(crate) fn offering(
         Some(label) => !enforcing(mode) || labels::within(label, &profile.ceiling),
         None => !enforcing(mode),
     };
-    let offered = shown
-        && (!enforcing(mode) || !changes || bounded)
-        && schema_check::unsupported(&descriptor.input_schema).is_none();
-    (offered, label)
+    let unsupported = |schema: &serde_json::Value| schema_check::unsupported(schema).is_some();
+    let reason = if !shown {
+        Some(NotOffered::DescriptionLabel)
+    } else if enforcing(mode) && changes && !bounded {
+        Some(NotOffered::UnboundedChange)
+    } else if unsupported(&descriptor.input_schema) {
+        Some(NotOffered::InputSchema)
+    } else if descriptor
+        .owes
+        .iter()
+        .any(|owed| matches!(owed, Owed::Result { schema } if unsupported(schema)))
+    {
+        Some(NotOffered::ResultSchema)
+    } else {
+        None
+    };
+    (reason, label)
 }
 
 /// The tools of a session, with which of them its model is offered, and the
@@ -2161,7 +2208,8 @@ fn tools(profile: &SnapshotProfile, assembled: &Assembled) -> Result<(Vec<Tool>,
                     "Two providers of the profile describe a tool of one name.",
                 ));
             }
-            let (offered, label) = offering(profile, opened.entry, described);
+            let (reason, label) = offering(profile, opened.entry, described);
+            let offered = reason.is_none();
             if offered && let Some(label) = &label {
                 conversation = labels::join(&conversation, label);
             }
@@ -2172,6 +2220,15 @@ fn tools(profile: &SnapshotProfile, assembled: &Assembled) -> Result<(Vec<Tool>,
             });
         }
     }
+    // Without a schema the loop can apply, no submission could be accepted.
+    if let Some((schema, _)) = owed_result(profile)
+        && schema_check::unsupported(schema.value()).is_some()
+    {
+        return Err(configuration_at(
+            "owes",
+            "The loop cannot check the schema of the result the profile owes.",
+        ));
+    }
     for tool in loop_tools(profile) {
         if tools
             .iter()
@@ -2179,19 +2236,6 @@ fn tools(profile: &SnapshotProfile, assembled: &Assembled) -> Result<(Vec<Tool>,
         {
             return Err(configuration(
                 "A provider of the profile describes a tool with the name of one of the loop's.",
-            ));
-        }
-        // A dangling reference in the result could name a field of the
-        // wrapper. Check it in its own document as well as the offered tool.
-        let unsupported_result = matches!(tool.source, Source::Loop(LoopTool::SubmitResult))
-            && result_schema(profile)
-                .and_then(schema_check::unsupported)
-                .is_some();
-        if unsupported_result || schema_check::unsupported(&tool.descriptor.input_schema).is_some()
-        {
-            return Err(configuration_at(
-                "owes",
-                "The loop cannot check the schema of the result the profile owes.",
             ));
         }
         tools.push(tool);
@@ -2230,6 +2274,38 @@ mod tests {
         PromptRole, ProviderEntry, RunOutcome, Timestamp, WireFormat,
     };
     use harness_store::{Store, StoreOptions};
+
+    #[test]
+    fn agent_29_the_example_snapshots_give_the_reasons_the_loop_gives() {
+        for text in [
+            include_str!("../../records/examples/Snapshot.child.json"),
+            include_str!("../../records/examples/Snapshot.session.json"),
+        ] {
+            let snapshot: Snapshot = serde_json::from_str(text).unwrap();
+            for provider in &snapshot.providers {
+                let entries = &snapshot.profile.providers;
+                let place = entries
+                    .iter()
+                    .position(|entry| entry.name == provider.name)
+                    .unwrap();
+                for descriptor in &provider.tools {
+                    let described = DescribedTool {
+                        sink: None,
+                        descriptor: descriptor.clone(),
+                        label: Some(Label::default()),
+                    };
+                    let (reason, _) = offering(&snapshot.profile, place, &described);
+                    let name = descriptor.name.as_str();
+                    assert_eq!(
+                        reason,
+                        provider.not_offered.get(name).copied(),
+                        "{}: {name}",
+                        provider.name
+                    );
+                }
+            }
+        }
+    }
 
     struct FixedClock;
 

@@ -128,43 +128,5 @@ fn transform(
     for (&id, row) in &mut sources {
         classes.project_for_migration(input.current, id, row)?;
     }
-    let mut row = sources
-        .get(&dest)
-        .or_else(|| sources.values().next())
-        .ok_or(Error::InvalidGeneration)?
-        .clone();
-    if !sources.contains_key(&dest) {
-        row.fields.clear();
-        row.field_labels.clear();
-        row.reference_labels.clear();
-        row.visibility.clear();
-        row.labels.derived = classes.restrict(0, row.labels.derived)?;
-        row.labels.existence = classes.restrict(0, row.labels.existence)?;
-        row.labels.link = classes.restrict(0, row.labels.link)?;
-    }
-    for other in sources.values() {
-        if (row.owner, row.partition, row.issuer, &row.occurrence)
-            != (
-                other.owner,
-                other.partition,
-                other.issuer,
-                &other.occurrence,
-            )
-        {
-            return Err(Error::IncompatibleRows(row.id));
-        }
-        row.expiry = row.expiry.into_iter().chain(other.expiry).min();
-        row.labels.existence = classes.restrict(row.labels.existence, other.labels.existence)?;
-        row.labels.declared = classes.restrict(row.labels.declared, other.labels.declared)?;
-    }
-    for field in input
-        .migrations
-        .keys()
-        .filter(|field| field.relation == dest)
-    {
-        row.labels.integrity = classes.restrict(0, row.labels.integrity)?;
-        runner.transform(input, field, &sources, &mut row, classes)?;
-    }
-    classes.apply(input.candidate, dest, &mut row, indexes)?;
-    Ok(row)
+    runner.migrate(input, dest, &sources, classes, indexes)
 }

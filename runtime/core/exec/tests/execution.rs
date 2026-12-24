@@ -354,6 +354,7 @@ fn browser_predicts_commits_and_rolls_back_refused_events() {
             allocations: vec![],
         }],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             window: None,
             policy: None,
             request_id: None,
@@ -1065,6 +1066,7 @@ fn a_late_row_error_rolls_back_earlier_subscriptions_and_preserves_pending_event
     assert_eq!(event.subscription, 1);
 
     let delta = |subscription, row| ConfirmedDelta {
+        session: vec![],
         subscription,
         request_id: None,
         policy: None,
@@ -1730,6 +1732,7 @@ fn declared_writer_policy_controls_atomic_admission_and_replay() {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             window: None,
             policy: Some(denied),
             request_id: None,
@@ -1785,6 +1788,7 @@ fn release_checks_both_images_and_expiry_against_authenticated_access() {
             plans: vec![],
             settlements: vec![],
             deltas: vec![ConfirmedDelta {
+                session: vec![],
                 window: None,
                 subscription: 1,
                 space_position: 2,
@@ -3269,6 +3273,7 @@ fn delta(sequence: u64, edits: Vec<RowEdit>) -> Frame {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             window: None,
             subscription: 1,
             space_position: sequence,
@@ -3513,6 +3518,7 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             window: None,
             policy: Some(BrowserPolicy {
                 mounts: Some(vec![]),
@@ -4822,6 +4828,7 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringLess, LibraryOp::String("less")),
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
+        (StringSlice, LibraryOp::String("slice")),
         (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
     ]
     .into_iter()
@@ -6256,6 +6263,7 @@ fn confirmed_window_repositions_a_live_scan_without_replacing_rows() {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             subscription: 1,
             request_id: Some(2),
             policy: None,
@@ -6486,6 +6494,10 @@ mod json;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/bytes.rs"]
 mod bytes;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/loops.rs"]
+mod loops;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookup.rs"]
@@ -7174,6 +7186,34 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
             },
         },
     });
+    // The caller decides by a private value whether the operation runs.
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    let mut body = PureBody::new(vec![boolean, INT]);
+    let arm = |instructions, value| {
+        Box::new(Arm {
+            arguments: vec![ValueId(1)],
+            body: Block {
+                parameters: vec![INT],
+                result: Some(INT),
+                instructions,
+                exit: Exit::Yield { value: Some(value) },
+            },
+        })
+    };
+    let call = Operation::Call {
+        function: id,
+        arguments: vec![ValueId(0)],
+    };
+    let value = body.add(
+        INT,
+        Operation::If {
+            condition: ValueId(0),
+            yes: arm(vec![instruction(Some(INT), call)], ValueId(1)),
+            no: arm(vec![], ValueId(0)),
+        },
+    );
+    let caller = body.finish(&mut plan, INT, value);
+    plan.functions[caller.0 as usize].calls.insert(id);
     let module = [6; 32];
     let symbol = Text::from("tally");
     let policy = ModulePolicy {
@@ -7230,21 +7270,32 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
     let identity = SpaceIdentity::new(&[42; 32]);
     let mut check = |installed: &InstalledPlan, allowed| {
         let verified = installed.verified();
-        let run = Evaluator::new(
-            &verified,
-            &world,
-            &viewer,
-            &identity,
-            &Default::default(),
-            &Default::default(),
-        )
-        .function(
-            id,
-            vec![Datum::new(Value::Int(3), private.clone())],
-            &mut labels,
-            1000,
-        )
-        .unwrap();
+        let bindings = Default::default();
+        let authority = Default::default();
+        let evaluator =
+            Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+        let arguments = vec![
+            Datum::new(Value::Bool(true), private.clone()),
+            Datum::new(Value::Int(3), labels.public()),
+        ];
+        let run = evaluator
+            .function(caller, arguments, &mut labels, 1000)
+            .unwrap();
+        let result = run.result.unwrap();
+        assert_eq!(*result.value, Value::Int(3));
+        // The endorsement covers the operation and not the caller's choice.
+        assert_eq!(
+            labels.can_write_ids(&result.label, &labels.public()),
+            Ok(false)
+        );
+        let run = evaluator
+            .function(
+                id,
+                vec![Datum::new(Value::Int(3), private.clone())],
+                &mut labels,
+                1000,
+            )
+            .unwrap();
         let result = run.result.unwrap();
         assert_eq!(*result.value, Value::Int(3));
         assert_eq!(

@@ -97,6 +97,57 @@ const URL_ATTRIBUTES = new Set([
   "usemap",
   "xlink:href",
 ]);
+/**
+ * Attributes a template can set on an HTML element, beyond the common ones.
+ * `*` stands for every HTML element. The plan verifier holds an equal list in
+ * `element-attributes.txt`.
+ */
+export const elementAttributes: ReadonlyMap<string, readonly string[]> =
+  new Map([
+    ["*", "dir lang".split(" ")],
+    ["a", "href".split(" ")],
+    ["audio", ["controls"]],
+    ["button", "disabled name placeholder type value".split(" ")],
+    ["img", ["alt"]],
+    [
+      "input",
+      "checked disabled name placeholder readonly required type value".split(
+        " ",
+      ),
+    ],
+    ["option", "disabled name placeholder selected type value".split(" ")],
+    ["progress", "max value".split(" ")],
+    [
+      "select",
+      "disabled multiple name placeholder required type value".split(" "),
+    ],
+    [
+      "textarea",
+      "disabled name placeholder readonly required rows type value".split(" "),
+    ],
+    ["time", "datetime".split(" ")],
+    ["video", ["controls"]],
+  ]);
+
+/** Listed attributes that are on whenever they are present. */
+const BOOLEAN_ATTRIBUTES = new Set([
+  "checked",
+  "controls",
+  "disabled",
+  "multiple",
+  "readonly",
+  "required",
+  "selected",
+]);
+const COMMON_ATTRIBUTES = new Set([
+  "class",
+  "id",
+  "role",
+  "slot",
+  "style",
+  "title",
+]);
+
 // The ARIA attributes here change how a screen reader presents elements
 // outside the one that carries them.
 const BLOCKED_ATTRIBUTES = new Set([
@@ -362,13 +413,9 @@ export function writeAttribute(
   sink?: "Attribute" | "Url",
 ): boolean {
   const lower = name.toLowerCase();
-  if (blockedAttribute(lower) || isFormDestination(element.localName, lower)) {
-    return false;
-  }
-  if (
-    element.localName === "a" &&
-    ["href", "target", "download", "ping", "rel"].includes(lower)
-  ) return false;
+  if (!acceptsAttribute(element.localName, lower)) return false;
+  // The link sinks bind the only destination an anchor has.
+  if (element.localName === "a" && lower === "href") return false;
   if (element.localName === "cf-markdown" && lower === "content") {
     if (typeof value !== "string") {
       element.removeAttribute("content");
@@ -381,7 +428,9 @@ export function writeAttribute(
     return sink !== "Url" && writeStyle(element, lower, value);
   }
   const url = URL_ATTRIBUTES.has(lower) || sink === "Url";
-  if (value === undefined) {
+  if (
+    value === undefined || (value === false && BOOLEAN_ATTRIBUTES.has(lower))
+  ) {
     element.removeAttribute(name);
     return true;
   }
@@ -394,6 +443,20 @@ export function writeAttribute(
   }
   element.setAttribute(name, text);
   return true;
+}
+
+/** Whether a template can set this lowercase attribute on an element. */
+function acceptsAttribute(tag: string, name: string): boolean {
+  if (blockedAttribute(name)) return false;
+  if (
+    COMMON_ATTRIBUTES.has(name) || name.startsWith("aria-") ||
+    name.startsWith("data-")
+  ) return true;
+  // Every other component value reaches a declared property.
+  if (tag.includes("-")) {
+    return tag === "cf-markdown" && name === "content";
+  }
+  return ["*", tag].some((key) => elementAttributes.get(key)?.includes(name));
 }
 
 function blockedAttribute(name: string): boolean {

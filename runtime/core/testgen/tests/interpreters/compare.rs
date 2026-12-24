@@ -26,8 +26,6 @@ pub enum Known {
     /// The executor pays for storing the event's own bytes outside the budget,
     /// so it can use more fuel than the budget holds.
     EventBytes,
-    /// A thrown message keeps its authorship in the executor's fault label.
-    FaultAuthorship,
     /// The executor charges a text write for the instructions it searches for
     /// the source of the text.
     WriteFuel,
@@ -267,19 +265,11 @@ fn known(case: &Case, reference: &Trace, executor: &Trace) -> Option<Known> {
         return (refused && filters && uses(&["RowCreate", "RowSet", "FieldSet"]))
             .then_some(Known::CreatedOptional);
     }
-    if let (Err((fault, a)), Err((_, b))) = (&reference.result, &executor.result)
+    if let (Err((_, a)), Err((_, b))) = (&reference.result, &executor.result)
         && a != b
     {
-        let label = |id| {
-            let dictionary = &case.pair.catalog.dictionary;
-            dictionary.resolve(id).expect("a label of the run")
-        };
-        return if refused {
-            (uses(&["RowSeek", "RowProbe"]) || exchange && queries).then_some(Known::RefusalLabel)
-        } else {
-            (fault.starts_with("FailedAssertion") && label(a).confidentiality_equivalent(label(b)))
-                .then_some(Known::FaultAuthorship)
-        };
+        let order = uses(&["RowSeek", "RowProbe"]) || exchange && queries;
+        return (refused && order).then_some(Known::RefusalLabel);
     }
     let same = reference.result == executor.result
         && reference.changes == executor.changes

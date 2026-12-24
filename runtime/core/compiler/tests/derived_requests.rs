@@ -552,6 +552,27 @@ fn issue_rejects_local_fields_and_handler_calls() {
 }
 
 #[test]
+fn once_asks_for_the_export_of_its_verb() {
+    let source = TASKS.replace("return {send, tasks", "return {tasks");
+    let CompileResponse::Rejected(errors) = compile(&source) else {
+        panic!("accepted a call of a verb that is not exported")
+    };
+    let [error] = errors.as_slice() else {
+        panic!("{errors:?}")
+    };
+    assert_eq!(error.rule, "LANG-136");
+    assert_eq!(
+        error.message,
+        "Return the verb that `once` calls from the pattern"
+    );
+    let line = source
+        .lines()
+        .position(|l| l.contains("once(send"))
+        .unwrap();
+    assert_eq!(error.line, line + 1);
+}
+
+#[test]
 fn issue_in_ui_has_an_independent_trigger() {
     let src = r#"import {pattern, handler, once, UI, type PatternState, type PerSession, type Default} from "@commonfabric/pattern-language";
 interface State { title:Default<string,"a">; draft:PerSession<Default<string,"">> }
@@ -676,6 +697,34 @@ fn request_projection_rejects_retained_session_inputs() {
         diagnostic.message.contains("confidentiality"),
         "{diagnostic:?}"
     );
+}
+
+#[test]
+fn a_request_and_an_event_can_depend_on_the_start_of_a_period() {
+    let source = r#"import {pattern,handler,once,generateText,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={due:number;sent:Default<string,"">};
+const remind=handler<{text:string},State>(({text},s)=>{s.sent=text;});
+export const App=pattern((s:PatternState<State>,{time})=>{
+    const send=remind(s);
+    const greeting=generateText({prompt:`Greet a visitor. The time is ${time({hours:1})}.`});
+    return {
+        send, waiting:greeting.pending,
+        reminded:once(send,s.due<=time({minutes:1})?{text:"It is due."}:undefined).pending,
+    };
+});"#;
+    let compiled = accepted(source);
+    let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
+    let mut periods: Vec<_> = plan
+        .rules
+        .values()
+        .flat_map(|rule| &plan.queries[&rule.query].inputs)
+        .filter_map(|input| match input {
+            ViewInput::TimeBucket { seconds } => Some(*seconds),
+            _ => None,
+        })
+        .collect();
+    periods.sort();
+    assert_eq!(periods, [60, 3600]);
 }
 
 const REVIEWS: &str = r#"import {pattern,handler,once,generateObject,type PatternState} from "@commonfabric/pattern-language";
@@ -974,9 +1023,10 @@ export default pattern((s: PatternState<{{ path: string }}>) => {{
         r#"const chat = llmDialog({ system: "help" });"#,
         "pending: chat.pending",
     );
-    let name = "response:entry#default/request/0";
-    // The number that a compiler gives this name when it is free.
-    let number = accepted(&dialog).updated_lock.exports.active[name];
+    let name = "response:entry#default/const:page/fetchText";
+    let transcript = "response:entry#default/const:chat/llmDialog";
+    // The number that a compiler gives the input of the dialog when it is free.
+    let number = accepted(&dialog).updated_lock.exports.active[transcript];
     let recompile = |lock: &PlanLock, source: &str, lock_mode| {
         compile_in_process(&CompileRequest {
             lock: Some(lock.clone()),
@@ -1022,13 +1072,8 @@ export default pattern((s: PatternState<{{ path: string }}>) => {{
     );
     let first = accepted(&both);
     let mut stored = first.updated_lock.clone();
-    assert!(
-        stored
-            .exports
-            .active
-            .contains_key("response:entry#default/request/1")
-    );
-    stored.exports.active.insert(name.into(), number);
+    assert!(stored.exports.active.contains_key(transcript));
+    stored.exports.active.insert(name.into(), 7);
     let checked = compiled(&stored, &both, LockMode::Check);
     assert_eq!(checked.plan_hash, first.plan_hash);
     assert_eq!(checked.updated_lock, stored);
@@ -1039,5 +1084,11 @@ export default pattern((s: PatternState<{{ path: string }}>) => {{
     assert!(!removed.exports.active.contains_key(name));
     assert!(removed.exports.retired.contains(&number));
     let with_dialog = compiled(&removed, &dialog, LockMode::Update).updated_lock;
-    assert_ne!(with_dialog.exports.active[name], number);
+    assert_ne!(with_dialog.exports.active[transcript], number);
+
+    // A dialog does have the input, so dropping one is a change to the lock.
+    assert!(matches!(
+        recompile(&with_dialog, &without, LockMode::Check),
+        CompileResponse::Rejected(errors) if errors[0].rule == "PLAN-11"
+    ));
 }
