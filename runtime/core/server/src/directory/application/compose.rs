@@ -3209,9 +3209,20 @@ export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.na
 
 // The browser uses the values that a press left in the tab only in the frame
 // with the outcome, so they do not wait with the title.
-#[tokio::test]
-async fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() -> HostResult<()> {
-    foreign_windows(RENAMED, Check::Press { rule: false }).await
+#[test]
+fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() {
+    // The test runs the presses itself, which needs the stack of a server thread.
+    const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_all().thread_stack_size(STACK).build();
+    let test = || {
+        let test = foreign_windows(RENAMED, Check::Press { rule: false });
+        runtime.unwrap().block_on(test).unwrap();
+    };
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(STACK);
+        thread.spawn_scoped(scope, test).unwrap().join().unwrap();
+    });
 }
 
 // The event of the rule reaches the page before the outcome of the press.
