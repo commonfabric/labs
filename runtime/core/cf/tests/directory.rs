@@ -2064,7 +2064,7 @@ export const Letter = pattern((s: PatternState<State>) => ({{send: send(s), sent
     let credential = json!({"origin":origin, "bearer":"token"}).to_string();
     write(&s, "http.json", &credential);
     let mut store = Store::open(s.database(&space)).unwrap();
-    LabelStore::open(&mut store)
+    LabelStore::open(&store)
         .unwrap()
         .write(&mut store, |tx| {
             tx.intern_class(Label::default())?;
