@@ -6797,7 +6797,8 @@ async fn a_save_does_not_loosen_what_an_owner_keeps_from_runtime_updates() {
 
     let mut reader = notes.server.connect(3).await;
     let reply = invoke(&mut reader, state.clone()).await;
-    assert!(refused(&reply.outcomes[0].kind).is_some(), "{reply:?}");
+    let refusal = cross_space_verbs::refused(&reply.replies[0].kind);
+    assert_eq!(refusal, Some(ReasonClass::NotFound), "{reply:?}");
 
     assert_eq!(result(&invoke(&mut notes.owner, state).await), &Value::Unit);
     let message = notes.update(&edited).await.unwrap_err();
