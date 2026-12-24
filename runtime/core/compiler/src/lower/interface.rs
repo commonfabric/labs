@@ -53,12 +53,7 @@ fn contract_shape(t: &Ty) -> String {
     }
 }
 
-/// An input keeps its identity when earlier inputs are bound.
-pub(super) fn contract_input(name: &str) -> ExportFieldId {
-    use sha2::{Digest, Sha256};
-    let hash = Sha256::digest(name.as_bytes());
-    ExportFieldId(u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]))
-}
+pub(super) use crate::lock::contract_input;
 
 fn contract_path(input: Option<&Ty>, output: &Ty) -> String {
     use sha2::{Digest, Sha256};

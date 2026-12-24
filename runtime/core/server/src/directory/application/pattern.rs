@@ -1,8 +1,8 @@
-//! Configured references retain the supplying plan and immutable input
-//! addresses. A caller cannot supply an intern slot or a subplan number.
+//! Configured references retain the pattern and immutable input addresses. A
+//! caller cannot supply an intern slot or a number of a reference.
 
 use super::*;
-use crate::{plans::verified::SpacePlans, protocol::ReasonClass};
+use crate::protocol::ReasonClass;
 use commonfabric_core_exec::{Datum, Reference, RowKey, Value};
 use commonfabric_core_ir::identity::SiteId;
 use commonfabric_core_store::{
@@ -10,6 +10,8 @@ use commonfabric_core_store::{
     instances::{InstanceSource, Labeled, PatternReference, StateKey},
     schema::Value as Stored,
 };
+use compose::Program;
+use std::sync::Arc;
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Configuration {
@@ -29,19 +31,20 @@ fn key(lineage: LineageId) -> StateKey<'static> {
 }
 
 impl Configuration {
+    /// Describes the reference that `origin` bound at `site` of its plan `source`.
     pub(super) fn new(
         live: &Live,
         peer: &Peer,
         source: &InstancePlan,
-        origin: [u8; 32],
+        (origin, site): ([u8; 32], SubPlanUseId),
         value: &Datum,
         labels: &LabelDictionary,
         classes: &LabelStore,
     ) -> Option<Self> {
-        let Value::Reference(Reference::Pattern { use_id, bindings }) = &*value.value else {
+        let Value::Reference(Reference::Pattern { bindings, .. }) = &*value.value else {
             return None;
         };
-        let SubPlanTarget::Plan { hash } = source.plan.sub_plans.get(use_id)?.target else {
+        let SubPlanTarget::Plan { hash } = source.plan.sub_plans.get(&site)?.target else {
             return None;
         };
         let mut inputs = BTreeMap::new();
@@ -79,7 +82,7 @@ impl Configuration {
         }
         Some(Self {
             origin: Id::from_bytes(origin),
-            site: *use_id,
+            site,
             reference: PatternReference {
                 home: live.core.space_id(),
                 hash: hash.0,
@@ -117,25 +120,121 @@ impl Configuration {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// A pattern reference that another instance has bound. It names a pattern of its
+/// author's source, and needs nothing from the instance that supplied it
+/// (DATA-72).
 pub(super) struct Origin {
-    pub id: Id,
-    pub digest: [u8; 32],
+    pub lineage: LineageId,
+    /// The pattern that the reference was made from.
+    pub hash: PlanHash,
+    pub bindings: BTreeMap<InputId, Datum>,
+    /// The place in the supplier's plan that names the pattern.
+    pub site: SubPlanUseId,
+    pub supplier: Id,
+    /// The pattern in the version that the space runs (DATA-78). Absent if the
+    /// reference cannot be used now. Its value stays readable and comparable
+    /// then.
+    pub program: Option<Arc<Program>>,
+    /// The stored form. Absent if an event has just brought the reference.
+    pub digest: Option<[u8; 32]>,
+}
+
+impl Origin {
+    /// References with the same content are equal. Who bound an input is part of
+    /// the content, and the place is not (DATA-72).
+    fn same(&self, other: &Self) -> bool {
+        (self.lineage, self.hash) == (other.lineage, other.hash) && self.bindings == other.bindings
+    }
+
+    /// Derives a number from the content, so that a page gets the same one each
+    /// time that it is read.
+    fn number(&self, attempt: u32, labels: &LabelDictionary) -> SubPlanUseId {
+        let mut content = b"CF/directory/reference/1".to_vec();
+        content.extend(self.lineage.0);
+        content.extend(self.hash.0);
+        content.extend(attempt.to_le_bytes());
+        for (input, bound) in &self.bindings {
+            content.extend(input.0.to_le_bytes());
+            if let Value::Reference(Reference::Handle(id)) = &*bound.value {
+                content.extend(id.as_bytes());
+            }
+            // `Origins::add` compares the labels, so one without this form costs
+            // another attempt at most.
+            if let Ok(label) = labels.resolve(&bound.label)
+                && let Ok(label) = serde_json::to_vec(&bindings::portable(label))
+            {
+                content.extend(label);
+            }
+        }
+        let [a, b, c, d, ..] = commonfabric_core_ir::bundle::content_hash(&content);
+        SubPlanUseId(u32::from_le_bytes([a, b, c, d]))
+    }
+
+    /// The instances that a page depends on when it applies the reference.
+    pub(super) fn instances(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
+        let bound = self.bindings.values().filter_map(|v| match &*v.value {
+            Value::Reference(Reference::Handle(id)) => Some(*id.as_bytes()),
+            _ => None,
+        });
+        bound.chain([*self.supplier.as_bytes()])
+    }
+}
+
+/// The pattern references that a world has from other instances, by the number
+/// that it knows each of them by. The number that a reference has in the plan of
+/// its author is not enough: one place there can give several references with
+/// other inputs, and two authors can use one number.
+#[derive(Default)]
+pub(super) struct Origins(BTreeMap<SubPlanUseId, Origin>);
+
+impl Origins {
+    /// Adds a reference and returns its number, which is none of the numbers `own`
+    /// that the world's plan gives to its own patterns.
+    pub(super) fn add<T>(
+        &mut self,
+        own: &BTreeMap<SubPlanUseId, T>,
+        origin: Origin,
+        labels: &LabelDictionary,
+    ) -> SubPlanUseId {
+        let mut attempt = 0;
+        loop {
+            let number = origin.number(attempt, labels);
+            attempt += 1;
+            match self.0.get(&number) {
+                Some(known) if known.same(&origin) => return number,
+                None if !own.contains_key(&number) => {
+                    self.0.insert(number, origin);
+                    return number;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Finds a reference. The patterns of the world's own plan have none.
+    pub(super) fn get(&self, number: SubPlanUseId) -> Option<&Origin> {
+        self.0.get(&number)
+    }
+
+    fn stored(&self, digest: &[u8; 32]) -> Option<SubPlanUseId> {
+        let mut stored = self.0.iter();
+        let (&number, _) = stored.find(|(_, origin)| origin.digest.as_ref() == Some(digest))?;
+        Some(number)
+    }
 }
 
 pub(super) struct Loaded {
     digest: [u8; 32],
+    reference: PatternReference,
     row: RowKey,
     field: FieldId,
     interface: InterfaceId,
     site: SubPlanUseId,
-    inputs: BTreeMap<u32, Binding>,
-    origin: Id,
+    supplier: Id,
 }
 
 pub(super) fn extract(
     store: &Store,
-    plans: &SpacePlans,
     plan: &ExecutablePlan,
     rows: &mut [ConfirmedRow],
 ) -> Option<Vec<Loaded>> {
@@ -161,30 +260,19 @@ pub(super) fn extract(
             let Stored::Record(m) = &values.get(&id)?.value else {
                 return None;
             };
-            let (Stored::Int(slot), Stored::Ref(origin), Stored::Int(site)) =
+            let (Stored::Int(slot), Stored::Ref(supplier), Stored::Int(site)) =
                 (m.get(&0)?, m.get(&1)?, m.get(&2)?)
             else {
                 return None;
             };
             let site = SubPlanUseId((*site).try_into().ok()?);
-            let origin = Id::from_bytes(*origin);
             let reference = store.read(|s| s.pattern_reference(*slot)).ok()??;
             if reference.digest().ok()? != digest {
                 return None;
             }
-            let source = store.read(|s| s.instance(origin)).ok()??;
-            let bytes = store.read(|s| s.plan_bytes(source.plan)).ok()??;
-            let source_plan = plans.declared(store, source.plan, &bytes)?;
-            if source.lineage.0 != reference.lineage
-                || source_plan.sub_plans.get(&site)?.target
-                    != (SubPlanTarget::Plan {
-                        hash: PlanHash(reference.hash),
-                    })
-            {
-                return None;
-            }
             result.push(Loaded {
                 digest,
+                reference,
                 row: RowKey {
                     relation: r.relation,
                     id: Id::from_bytes(r.row.id),
@@ -192,70 +280,159 @@ pub(super) fn extract(
                 field,
                 interface,
                 site,
-                inputs: reference.inputs,
-                origin,
+                supplier: Id::from_bytes(*supplier),
             });
         }
     }
     Some(result)
 }
 
+/// Finds the pattern of a reference in the version of the author's source that the
+/// space runs. Finds none if the reference cannot be used now: the source no longer
+/// has the pattern, or a bound instance does not give what it needs. Both can have
+/// changed since (DATA-78, XSPACE-37).
+fn program(live: &Live, reference: &PatternReference) -> Option<Program> {
+    let store = live.core.store();
+    let assets = |hash| live.application.assets(store, hash).ok();
+    let (lineage, bound) = (LineageId(reference.lineage), PlanHash(reference.hash));
+    let lock = live.core.lineage_lock(lineage).ok()??;
+    let running = live.core.running(lineage)?.plan_hash;
+    let source = assets(running)?;
+    let program = if source.entries.contains_key(&bound) {
+        Program::installed(source, bound, &lock)?
+    } else {
+        Program::installed(assets(bound)?, bound, &lock)?.version(source, running)?
+    };
+    let pattern = program.declaration();
+    for (&input, binding) in &reference.inputs {
+        let Source::Instance(edge) = &binding.source else {
+            return None;
+        };
+        let input = pattern.contract_input(ExportFieldId(input)).ok()?;
+        let TypeDef::Reference {
+            kind: RefKind::Instance { interface },
+        } = pattern.plan.types[pattern.plan.inputs[&input].ty.0 as usize]
+        else {
+            return None;
+        };
+        let id = Id::from_bytes(edge.instance);
+        let provider = store.read(|s| s.instance(id)).ok()??.plan;
+        let assets = assets(provider)?;
+        let provider = assets.entries.get(&provider)?.installed.verified();
+        if !live.core.live_instance(id) || !pattern.plan.accepts_mount(interface, &provider) {
+            return None;
+        }
+    }
+    Some(program)
+}
+
 impl Loaded {
+    /// Puts the reference into its row, whether or not it can be used.
     pub(super) fn restore(
         self,
         live: &Live,
+        plan: &ExecutablePlan,
         world: &mut World,
-        origins: &mut BTreeMap<SubPlanUseId, Origin>,
+        origins: &mut Origins,
         classes: &LabelStore,
         labels: &mut LabelDictionary,
     ) -> Option<()> {
-        if !live.core.live_instance(self.origin) {
-            return None;
-        }
-        let origin = Origin {
-            id: self.origin,
-            digest: self.digest,
+        // The world has no row that has expired.
+        let Some(row) = world.rows.get_mut(&self.row) else {
+            return Some(());
         };
-        if origins
-            .insert(self.site, origin)
-            .is_some_and(|prior| prior != origin)
-        {
-            return None;
-        }
-        let mut bindings = BTreeMap::new();
-        for (i, b) in self.inputs {
-            let Source::Instance(edge) = b.source else {
-                return None;
-            };
-            let id = Id::from_bytes(edge.instance);
-            if !live.core.live_instance(id)
-                || live.core.store().read(|s| s.instance(id)).ok()??.plan.0 != edge.provider
-            {
-                return None;
+        let use_id = match origins.stored(&self.digest) {
+            Some(number) => number,
+            None => {
+                let mut bindings = BTreeMap::new();
+                for (&input, binding) in &self.reference.inputs {
+                    let Source::Instance(edge) = &binding.source else {
+                        return None;
+                    };
+                    let label = labels
+                        .intern(bindings::portable(classes.class_shape(edge.label)?)?)
+                        .ok()?;
+                    let id = Id::from_bytes(edge.instance);
+                    let value = Value::Reference(Reference::Handle(id));
+                    bindings.insert(InputId(input), Datum::new(value, label));
+                }
+                let origin = Origin {
+                    lineage: LineageId(self.reference.lineage),
+                    hash: PlanHash(self.reference.hash),
+                    bindings,
+                    site: self.site,
+                    supplier: self.supplier,
+                    program: program(live, &self.reference).map(Arc::new),
+                    digest: Some(self.digest),
+                };
+                origins.add(&plan.sub_plans, origin, labels)
             }
-            let label = labels
-                .intern(bindings::portable(classes.class_shape(edge.label)?)?)
-                .ok()?;
-            bindings.insert(
-                InputId(i),
-                Datum::new(Value::Reference(Reference::Handle(id)), label),
-            );
-        }
-        let v = world.rows.get_mut(&self.row)?.fields.get_mut(&self.field)?;
+        };
+        let v = row.fields.get_mut(&self.field)?;
+        let bindings = origins.get(use_id)?.bindings.clone();
         *v = Datum::new(
-            Value::Reference(Reference::Pattern {
-                use_id: self.site,
-                bindings,
-            }),
+            Value::Reference(Reference::Pattern { use_id, bindings }),
             v.label.clone(),
         );
-        if let Some(old) = world
-            .configured
-            .insert((self.interface, self.site), v.clone())
-            && old != *v
-        {
-            return None;
-        }
+        // Many rows can hold one reference.
+        let admitted = world.configured.entry((self.interface, use_id));
+        admitted.or_insert_with(|| v.clone());
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_kernel::{IntegrityAtom, Label, TimedLabel};
+
+    #[test]
+    fn a_reference_has_a_number_for_its_content() {
+        let mut labels = LabelDictionary::default();
+        let by = |labels: &mut LabelDictionary, person: &str| {
+            let author = IntegrityAtom::AuthoredBy {
+                sender: person.into(),
+                message_id: None,
+            };
+            let label = Label {
+                integrity: vec![author],
+                ..Default::default()
+            };
+            labels.intern(label).unwrap()
+        };
+        let (ada, ben) = (
+            by(&mut labels, "did:key:ada"),
+            by(&mut labels, "did:key:ben"),
+        );
+        let origin = |lineage: u8, bound: u8, label: &TimedLabel| {
+            let handle = Value::Reference(Reference::Handle(Id::from_bytes([bound; 32])));
+            Origin {
+                lineage: LineageId([lineage; 32]),
+                site: SubPlanUseId(lineage.into()),
+                hash: PlanHash([7; 32]),
+                bindings: [(InputId(0), Datum::new(handle, label.clone()))].into(),
+                supplier: Id::from_bytes([1; 32]),
+                program: None,
+                digest: None,
+            }
+        };
+        let none = BTreeMap::<SubPlanUseId, ()>::new();
+        let mut origins = Origins::default();
+        let first = origins.add(&none, origin(9, 1, &ada), &labels);
+        // Another bound instance, the same pattern of another source, and another
+        // person who bound the same instance.
+        for other in [origin(9, 2, &ada), origin(8, 1, &ada), origin(9, 1, &ben)] {
+            let number = origins.add(&none, other, &labels);
+            assert_ne!(number, first);
+        }
+        assert_eq!(origins.0.len(), 4);
+        assert_eq!(origins.add(&none, origin(9, 1, &ada), &labels), first);
+
+        // A world that uses the number for a pattern of its own chooses another.
+        let own = [(first, ())].into();
+        let mut origins = Origins::default();
+        let moved = origins.add(&own, origin(9, 1, &ada), &labels);
+        assert_ne!(moved, first);
+        assert!(origins.get(first).is_none() && origins.get(moved).is_some());
     }
 }
