@@ -1399,7 +1399,7 @@ impl<'a> Lower<'a, '_> {
                 trace.clone(),
                 &RelationPolicies::default(),
                 None,
-            )
+            )?
             .dynamic = true;
             return Ok(f.push(
                 ty,
@@ -1501,7 +1501,7 @@ impl<'a> Lower<'a, '_> {
                 trace.clone(),
                 &RelationPolicies::default(),
                 None,
-            )
+            )?
             .dynamic = true;
             Ok(f.push(ty, Operation::InstanceCreate { sub_plan, bindings }, trace))
         }
