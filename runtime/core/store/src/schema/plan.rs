@@ -5,7 +5,7 @@ use std::fmt::Write;
 
 use commonfabric_core_ir::plan::{
     Direction, ExecutablePlan, FieldId, FunctionId, IndexDef, NestedMember, Operator, OrderColumn,
-    OrderKey, RelationId, RelationSource, TypeId,
+    OrderKey, RelationDef, RelationId, RelationSource, TypeId,
 };
 use serde::{Deserialize, Serialize};
 
