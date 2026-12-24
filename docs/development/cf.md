@@ -512,7 +512,8 @@ links. Only the current publisher can append another statement.
   replacement publisher DID and release number. Each pair of `verbs` maps an
   old verb ID to a new one, for delegations that name the verb. For example, use
   `{"publisher":"DID","number":2,"verbs":[[5,7]]}` with the replacement's
-  DID. A service needs no pair, because a pattern finds it by its name.
+  DID. A service needs no pair, because a pattern finds it by its name. A map
+  can still hold pairs of `sinks`, and they have no effect.
 - `hand-over SPACE LINEAGE SUCCESSOR_DID` names the next publisher.
   Existing follows suspend on a publisher change.
 - `publications SPACE` lists publication heads for owners.
