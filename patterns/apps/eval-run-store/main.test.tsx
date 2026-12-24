@@ -127,6 +127,56 @@ export const upsertAndReaderAcl = test(
         costUsd: -0.5,
         summary: "Should fail.",
       }).refused("handler"),
+      // Unpadded ISO dates normalize to YYYY-MM-DD so February never outranks December.
+      writer.sends(store.recordRun, {
+        suite: "s2",
+        runId: "run-feb",
+        runLabel: "Story 2 Feb",
+        date: "2026-2-01",
+        commit: "1111111",
+        passed: 3,
+        failed: 1,
+        summary: "Older failing run.",
+      }),
+      writer.sends(store.recordRun, {
+        suite: "s2",
+        runId: "run-dec",
+        runLabel: "Story 2 Dec",
+        date: "2026-12-22",
+        commit: "2222222",
+        passed: 12,
+        failed: 0,
+        summary: "Latest passing run.",
+      }),
+      reader.sees(store.bySuite, [
+        { key: "s2:run-dec", date: "2026-12-22", passed: 12, failed: 0 },
+        { key: "s2:run-feb", date: "2026-02-01", passed: 3, failed: 1 },
+      ]).given({ suite: "s2" }),
+      reader.sees(
+        store.latestSummaryMarkdown,
+        "- **S2** · Story 2 Dec (2026-12-22) — **12 pass / 0 fail** (+1 earlier) · `2222222` — Latest passing run.\n- **S1** · Story 1 Run 6  verified  (2026-12-22) — **15 pass / 0 fail** · `b388c2e0ad` — Verified clean on Watershed.",
+      ),
+      // Reject non-ISO or impossible calendar dates at the write boundary.
+      writer.sends(store.recordRun, {
+        suite: "s2",
+        runId: "bad-date-1",
+        runLabel: "Free form",
+        date: "Feb 1, 2026",
+        commit: "abc1234",
+        passed: 1,
+        failed: 0,
+        summary: "Should fail.",
+      }).refused("handler"),
+      writer.sends(store.recordRun, {
+        suite: "s2",
+        runId: "bad-date-2",
+        runLabel: "Impossible date",
+        date: "2026-02-30",
+        commit: "abc1234",
+        passed: 1,
+        failed: 0,
+        summary: "Should fail.",
+      }).refused("handler"),
     ];
   },
 );

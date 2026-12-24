@@ -106,6 +106,52 @@ function assertNonNegativeFinite(value: number): void {
   }
 }
 
+function isDigits(s: string): boolean {
+  return /^\d+$/.test(s);
+}
+
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) {
+    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    return leap ? 29 : 28;
+  }
+  if (month === 4 || month === 6 || month === 9 || month === 11) return 30;
+  return 31;
+}
+
+function normalizeIsoDate(raw: string, fallbackTime: number): string {
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    return new Date(fallbackTime).toISOString().slice(0, 10);
+  }
+  const tIdx = trimmed.indexOf("T");
+  const datePart = tIdx >= 0 ? trimmed.slice(0, tIdx) : trimmed;
+  const parts = datePart.split("-");
+  if (parts.length !== 3) {
+    throw new Error("date must be a valid YYYY-MM-DD calendar date.");
+  }
+  const yStr = parts.at(0) ?? "";
+  const mStr = parts.at(1) ?? "";
+  const dStr = parts.at(2) ?? "";
+  if (
+    yStr.length !== 4 ||
+    mStr.length < 1 || mStr.length > 2 ||
+    dStr.length < 1 || dStr.length > 2 ||
+    !isDigits(yStr) || !isDigits(mStr) || !isDigits(dStr)
+  ) {
+    throw new Error("date must be a valid YYYY-MM-DD calendar date.");
+  }
+  const year = Number(yStr);
+  const month = Number(mStr);
+  const day = Number(dStr);
+  if (month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month)) {
+    throw new Error("date must be a valid YYYY-MM-DD calendar date.");
+  }
+  const mm = month < 10 ? `0${month}` : `${month}`;
+  const dd = day < 10 ? `0${day}` : `${day}`;
+  return `${yStr}-${mm}-${dd}`;
+}
+
 function escapeMarkdownText(raw: string): string {
   return raw.replace(/[\\`*_\[\]\(\)<>\r\n|]/g, " ");
 }
@@ -160,7 +206,7 @@ const recordRunHandler = handler<RecordRunEvent, EvalRunStoreState>(
     assertNonNegativeFinite(safeDurationMin);
     assertNonNegativeFinite(safeCostUsd);
     const key = normalizeKey(suite, runId);
-    const date = rawDate.trim() || new Date(time).toISOString().slice(0, 10);
+    const date = normalizeIsoDate(rawDate, time);
     const commit = rawCommit.trim() || "unknown";
     const summary = rawSummary.trim();
     const label = runLabel || runId;
