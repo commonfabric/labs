@@ -283,24 +283,6 @@ impl OutboxDispatcher {
         })
     }
 
-    /// Resumes internal allocation beyond the browser's new durable block.
-    pub(crate) fn reserve_browser_block(
-        self,
-    ) -> HostResult<(Self, commonfabric_core_store::events::IngressBlock)> {
-        let Self {
-            outbox,
-            sinks,
-            active,
-            publications,
-        } = self;
-        let mut store = outbox.into_store();
-        let block = crate::runtime::browser::ingress(&mut store)?;
-        let mut dispatcher = Self::reopen(store, sinks)?;
-        dispatcher.active = active;
-        dispatcher.publications = publications;
-        Ok((dispatcher, block))
-    }
-
     /// Removes the requests from the restore journal that had ended and expired
     /// by `before` (SERVER-48). Returns whether more are left.
     pub fn sweep_journal(&self, before: i64) -> HostResult<bool> {
