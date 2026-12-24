@@ -903,6 +903,9 @@ import {{pattern,decode,type PatternState,type Default}} from '@commonfabric/pat
 type Item = {{title:string; kind:string; at:number; status:'done'|'open'}};
 const first = (t:string)=>{{const r=decode<{{v:1}}>(JSON.parse(t)); return r.status==='fulfilled'?0:1;}};
 const second = (t:string)=>{{const r=decode<{{v:2}}>(JSON.parse(t)); return r.status==='fulfilled'?0:1;}};
+const some = (t:string)=>{{const r=decode<{{v?:1}}>(JSON.parse(t)); return r.status==='fulfilled'?0:1;}};
+const either = (t:string)=>{{const r=decode<{{v:'a'|'b'}}>(JSON.parse(t)); return r.status==='fulfilled'?0:1;}};
+const other = (t:string)=>{{const r=decode<{{v:'a'|'c'}}>(JSON.parse(t)); return r.status==='fulfilled'?0:1;}};
 export const List = pattern((s:PatternState<{{items:Default<Item[],[]>}}>)=>({{
     {before} list:{list}
 }}));
@@ -916,6 +919,8 @@ export const List = pattern((s:PatternState<{{items:Default<Item[],[]>}}>)=>({{
     let status =
         "s.items.toSorted((a,b)=>(a.status==='open'?0:1)-(b.status==='open'?0:1)).map(i=>i.title)";
     let json = "s.items.toSorted((a,b)=>first(a.title)-first(b.title)).map(i=>i.title)";
+    let shorter = format!("{window}.map(i=>i.title)");
+    let either = json.replace("first", "either");
     let distinct = "[...new Set(s.items.map(i=>i.title))].toSorted((a,b)=>a<b?-1:1)";
     let mut wrong = vec![];
     for (old, before, new, expected) in [
@@ -949,11 +954,29 @@ export const List = pattern((s:PatternState<{{items:Default<Item[],[]>}}>)=>({{
                 .replace(".at-a.at", ".age-a.age"),
             false,
         ),
+        (shorter.as_str(), shown, shorter.clone(), true),
+        (
+            shorter.as_str(),
+            "",
+            shorter.replace("({at:", "({added:1,at:"),
+            true,
+        ),
+        (
+            shorter.as_str(),
+            "",
+            shorter
+                .replace("({at:r.at", "({age:r.at")
+                .replace(".at-a.at", ".age-a.age"),
+            false,
+        ),
         (last, "", last.replace("when:r", "used:2,when:r"), true),
         (last, "", last.replace("b.when-a.when", "b.n-a.n"), false),
         (status, "", status.replace("open", "done"), false),
         (json, shown, json.to_owned(), true),
         (json, "", json.replace("first", "second"), false),
+        (json, "", json.replace("first", "some"), false),
+        (either.as_str(), shown, either.clone(), true),
+        (either.as_str(), "", json.replace("first", "other"), false),
         (distinct, shown, distinct.to_owned(), true),
         (distinct, "", distinct.replace("i.title", "i.kind"), false),
     ] {

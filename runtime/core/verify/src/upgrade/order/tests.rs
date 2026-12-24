@@ -450,6 +450,21 @@ fn a_policy_and_the_type_of_a_member_count_where_only_an_operation_names_them() 
     }));
 }
 
+// XSPACE-38. A plan that states no names matches one that does by places.
+#[test]
+fn fields_are_compared_by_their_places_if_one_plan_states_no_names() {
+    let unnamed = |others| {
+        let mut plan = plan(others);
+        plan.interface.record_names.clear();
+        plan
+    };
+    assert!(check(&plan(0), &unnamed(0)));
+    assert!(check(&unnamed(0), &plan(0)));
+    let (old, new) = (plan(0), unnamed(2));
+    let (old, new) = (PlanSchema::unchecked(&old), PlanSchema::unchecked(&new));
+    assert!(!same_function(&old, FunctionId(0), &new, FunctionId(2)));
+}
+
 #[test]
 fn a_function_that_reads_an_index_is_not_compared() {
     let mut plan = plan(0);
@@ -525,21 +540,66 @@ fn a_record_without_names_and_a_composed_constant_need_the_same_type() {
     };
     assert!(check(&unnamed(1), &unnamed(1)));
     assert!(!check(&unnamed(1), &unnamed(2)));
-    let composed = |value: f64| {
+    let composed = |value: f64, name: &str| {
         let mut plan = plan(0);
+        let ty = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Record {
+            fields: [(0, field(TypeId(0)))].into(),
+        });
+        plan.interface.record_names.insert(ty, vec![name.into()]);
         let value = Literal::Number {
             value: Number::new(value),
         };
         plan.constants[0] = Constant::Value {
-            ty: TypeId(8),
-            value: Literal::Some {
-                value: Box::new(value),
+            ty,
+            value: Literal::Record {
+                fields: [(0, value)].into(),
             },
         };
         plan
     };
-    assert!(check(&composed(1.), &composed(1.)));
-    assert!(!check(&composed(1.), &composed(2.)));
+    let old = composed(1., "x");
+    assert!(check(&old, &composed(1., "x")));
+    assert!(!check(&old, &composed(2., "x")));
+    assert!(!check(&old, &composed(1., "y")));
+}
+
+/// The shape of an enum and of a record with an optional field is the same as
+/// the one of other cases and of a required field.
+#[test]
+fn json_is_compared_by_its_whole_type() {
+    let json = |ty: TypeDef| {
+        let mut plan = plan(0);
+        let id = TypeId(plan.types.len() as u32);
+        if matches!(ty, TypeDef::Record { .. }) {
+            plan.interface.record_names.insert(id, vec!["v".into()]);
+        }
+        plan.types.push(ty);
+        let Constant::Json { ty, .. } = &mut plan.constants[5] else {
+            panic!("no scalar shape");
+        };
+        *ty = id;
+        plan
+    };
+    let cases = |names: [&str; 2]| {
+        let names = names.map(Text::from);
+        json(TypeDef::Enum {
+            cases: (0..).zip(names).collect(),
+        })
+    };
+    assert!(check(&cases(["a", "b"]), &cases(["a", "b"])));
+    assert!(!check(&cases(["a", "b"]), &cases(["a", "c"])));
+    let record = |optional| {
+        let field = FieldType {
+            optional,
+            ..field(TypeId(0))
+        };
+        json(TypeDef::Record {
+            fields: [(0, field)].into(),
+        })
+    };
+    assert!(check(&record(true), &record(true)));
+    assert!(!check(&record(false), &record(true)));
 }
 
 #[test]
@@ -556,12 +616,16 @@ fn the_keys_of_a_window_are_compared_by_the_names_that_the_query_exports() {
         direction,
     };
     let up = |field| [key(field, Direction::Ascending)];
-    let old = || Some(BTreeMap::from([(FieldId(0), &at), (FieldId(1), &title)]));
-    let new = || Some(BTreeMap::from([(FieldId(1), &at), (FieldId(2), &title)]));
+    let columns = |names: [(u32, &ExportName); 2]| {
+        let names = names.map(|(field, name)| (FieldId(field), name.clone()));
+        Some(BTreeMap::from(names))
+    };
+    let old = || columns([(0, &at), (1, &title)]);
+    let new = || columns([(1, &at), (2, &title)]);
     assert!(same_keys((&up(0), old()), (&up(1), new())));
     assert!(!same_keys((&up(1), old()), (&up(1), new())));
     // The new name states the former one.
-    let renamed = Some(BTreeMap::from([(FieldId(0), &moved)]));
+    let renamed = Some(BTreeMap::from([(FieldId(0), moved)]));
     assert!(same_keys((&up(0), old()), (&up(0), renamed)));
     // A window before the last one orders stored rows by permanent numbers.
     assert!(same_keys((&up(4), None), (&up(4), None)));

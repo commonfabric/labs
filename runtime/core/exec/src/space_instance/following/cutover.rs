@@ -443,7 +443,7 @@ impl SpaceInstance {
             (Some(saved), Some(previous))
                 if saved.plan_hash == previous.hash()
                     // FOLLOW-46 installs an accepted release again without
-                    // asking the readers of an older backup.
+                    // checking it against the other instances of a backup.
                     && (offer.restored_position.is_some()
                         || crate::upgrade::broken_binding(&self.store, previous, offer.plan)?
                             .is_none()) =>

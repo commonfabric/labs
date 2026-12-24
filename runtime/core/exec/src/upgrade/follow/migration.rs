@@ -13,8 +13,9 @@ pub struct Migration<'a> {
 }
 
 impl<'a> Migration<'a> {
-    /// A `restored` release was accepted before the restore. Its readers are
-    /// those of an older backup and are not checked again (FOLLOW-46).
+    /// A `restored` release was accepted before the restore. The instances that
+    /// it reads and that read it are those of an older backup, and they are not
+    /// checked again (FOLLOW-46).
     pub fn begin(
         store: &mut Store,
         input: &'a UpgradeCheckInput<'a>,

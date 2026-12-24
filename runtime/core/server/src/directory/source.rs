@@ -1056,10 +1056,13 @@ impl Live {
             refusal: None,
         };
         let refuse = |reply: &mut Reply<'_>, reason| match reason {
-            SaveRefusal::Upgrade(UpgradeRejection::ConsumerContractBroken(_)) => {
+            SaveRefusal::Upgrade(UpgradeRejection::ConsumerContractBroken(reader)) => {
+                if prepared.lineage() == Some(reader) {
+                    return reply.diagnostic("upgrade", UNFIT_PROVIDER);
+                }
                 let running = o.branch.is_none().then_some(&self.core);
                 let lists = running.and_then(|core| prepared.reordered_lists(core).ok());
-                reply.diagnostic("upgrade", unfit_reader(&lists.unwrap_or_default()))
+                reply.diagnostic("upgrade", unfit_reader(reader, &lists.unwrap_or_default()))
             }
             reason => reply.refusal(reason),
         };
@@ -1144,20 +1147,28 @@ type Declaration = (
     [u8; 32],
 );
 type Imports = std::collections::BTreeMap<PlanHash, InstalledPlan>;
-/// Tells an author why an instance that reads the pattern does not fit.
-fn unfit_reader(lists: &[String]) -> String {
-    let reader =
-        "Another instance in this space reads this pattern and does not fit the new version.";
-    if lists.is_empty() {
-        return format!(
-            "{reader} Keep the exports that it reads, with their types, or bind it to another instance."
+
+/// Tells an author that the pattern does not fit an instance that it reads.
+const UNFIT_PROVIDER: &str = "An instance of this pattern is bound to another instance, which does \
+     not fit the new version. Keep the input and what it requires, or bind it to another instance.";
+
+/// Tells an author why an instance that reads the pattern does not fit. The
+/// owner finds the reader by its lineage in `~space/lineages`.
+fn unfit_reader(reader: LineageId, lists: &[String]) -> String {
+    let mut message = format!(
+        "An instance in this space reads this pattern and does not fit the new version. Its \
+         lineage is {}. Keep the exports that it reads, with their types and the order of their \
+         rows, or bind it to another instance.",
+        crate::auth::hex(&reader.0)
+    );
+    if !lists.is_empty() {
+        message += &format!(
+            " The order or the identity of the rows may change in: {}. If the instance reads such \
+             a list, leave it as it is, and export the new one under another name.",
+            lists.join(", ")
         );
     }
-    format!(
-        "{reader} The order or the identity of the rows changes in: {}. Leave such a list as it is, \
-         and export the new one under another name.",
-        lists.join(", ")
-    )
+    message
 }
 
 struct Prepared {
@@ -1234,6 +1245,10 @@ impl Prepared {
             hash: compiled.plan_hash,
             lock: compiled.updated_lock,
         })
+    }
+
+    fn lineage(&self) -> Option<LineageId> {
+        Some(self.declarations.last()?.1.header.lineage)
     }
 
     /// The exported lists of the running plan that this one orders or

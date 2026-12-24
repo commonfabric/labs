@@ -553,10 +553,13 @@ statement.
   later one ([SERVER-48](11-server-host.md)). The server then installs
   again, in order, each release up to the installed number, whatever the
   mode: the record of the owner's `apply` was kept as well. It does not
-  check again whether the instances that read the pattern accept a release
-  (XSPACE-37). The backup can hold a reader that was changed or bound to
-  another instance before the release was installed, and the check can
-  have become stricter.
+  check again whether a release fits the instances that read the pattern
+  or that the pattern reads (XSPACE-37). The backup holds an earlier state
+  of them: a reader can have been changed or bound to another instance
+  before the release was installed, a provider can have got an export after
+  the backup, and the check can have become stricter. Each read still
+  checks what it takes from another instance (XSPACE-38), and the next
+  release or save of the pattern is checked against all of them.
 - **FOLLOW-47.** An owner who finds a release harmful has these, in order
   of reach. A hold delays every release. The mode `review` installs none
   without an owner. `unfollow` stops every later one. To run earlier
