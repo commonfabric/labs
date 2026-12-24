@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     directory::{
         restore::{self, DeferredScan, Holder},
-        routing::{HeldBy, RuleWriter},
+        routing::{HeldBy, RuleWriter, press_id},
     },
     exec_core::reads_call,
 };
@@ -54,6 +54,8 @@ fn comparable(
 
 struct LocalScan {
     batch: u64,
+    /// The presses that began the chain of the batch.
+    presses: Vec<String>,
     retained: Option<DeferredScan>,
     deferred: BTreeSet<Vec<u8>>,
     unseen: BTreeSet<Vec<u8>>,
@@ -263,8 +265,11 @@ impl Live {
                 let own = |key: &Vec<u8>| key.starts_with(&target.instance);
                 scan.targets.extend(pinned.into_iter().filter(own));
             }
+            let presses = self.core.store().chain_presses(batch)?.into_iter();
+            let presses = presses.map(|ingress| press_id(self.core.space_id(), ingress));
             let mut scan = LocalScan {
                 batch,
+                presses: presses.collect(),
                 unseen: retained
                     .as_ref()
                     .map(|s| s.targets.clone())
@@ -289,7 +294,10 @@ impl Live {
             // The events of a person need that person's access. The other
             // events of the instance run as its creator.
             let admitted = readable
-                && scan.retained.as_ref().is_none_or(|s| s.writer == writer)
+                && scan
+                    .retained
+                    .as_ref()
+                    .is_none_or(|s| s.writer.same_session(&writer))
                 && (target.handler == ISSUE_SCAN
                     || peer.is_some_and(|p| {
                         p.access(&self).is_some_and(Role::can_write)
@@ -381,6 +389,8 @@ struct Remote<'a> {
     cause: i64,
     /// The space that has changed.
     source: SpaceId,
+    /// The presses that began the chain of the change.
+    presses: &'a [String],
     /// The spaces whose turns this evaluation has.
     held: &'a BTreeSet<SpaceId>,
     /// The other spaces that the rules have to read and that had no turn to
@@ -443,6 +453,7 @@ impl Live {
                     Some(Remote {
                         cause: cause.id,
                         source: cause.cut.source,
+                        presses: &writer.presses,
                         held,
                         busy: &mut busy,
                     }),
@@ -684,6 +695,12 @@ impl Live {
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
         let source = local.as_ref().map(|scan| scan.batch);
+        // A run that starts because a page is read has no press.
+        let presses = match (&local, &remote) {
+            (Some(scan), _) => scan.presses.clone(),
+            (_, Some(remote)) => remote.presses.to_vec(),
+            _ => vec![],
+        };
         let mut retry = None;
         let plan = &installed.plan;
         let verified = plan.verified();
@@ -1004,7 +1021,7 @@ impl Live {
                         } else {
                             let execution = self.execution();
                             let prepared = execution.run(
-                                Input::Issue(peer, id, marker, &arg, &projected.labels),
+                                Input::Issue(peer, id, marker, &arg, &projected.labels, &presses),
                                 installed,
                                 instance,
                                 rule.handler,
@@ -1134,6 +1151,7 @@ impl Live {
                         let applied = report.outcomes.iter().any(|(_, o)| o.applied());
                         if applied {
                             crate::directory::restore::materialized_issue(store.path(), target)?;
+                            self.application.pressed(&presses);
                         }
                         self.application.pending |= !report.outbox.is_empty();
                         // A refusal counts, because the event of another call

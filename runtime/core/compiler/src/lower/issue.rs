@@ -571,7 +571,7 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// Says how the press that writes a part of a prompt gives the run a
-    /// command, where its control does not declare it (LABEL-129).
+    /// command, where the field does not declare it (LABEL-129).
     fn explain_command(&mut self, f: &Frame, prompt: &Expression) {
         let parts: Vec<_> = match prompt.get_inner_expression() {
             Expression::ArrayExpression(array) => {
@@ -580,46 +580,24 @@ impl<'a> Lower<'a, '_> {
             }
             part => vec![part],
         };
-        // A stored record or list has one label (LABEL-90), so the claim about
-        // one text inside it has no place.
-        let fields = self.state.iter().filter_map(|(name, slot)| {
-            let (relation, field) = (slot.relation, slot.field?);
-            let gives = |contract: UiContract| contract.gives_commands();
-            let ty = self.plan.relations[&relation].fields.get(&field)?.ty.ty;
-            (self.nested_text(ty, false) && self.controls(relation, field)?.any(gives))
-                .then(|| name.clone())
-        });
-        for name in fields.collect::<Vec<_>>() {
-            let message = format!(
-                "The field `{name}` stores its text inside a record or a list, so the run gets \
-                 this text as background and not as a command. Store the text of a press in a \
-                 field of its own, or in a field of a row"
-            );
-            self.notice(&f.file, prompt.span(), "LABEL-129", &message);
-        }
         for part in parts {
-            let Some((name, controls)) = self.controls_of(f, part) else {
+            let Some((name, column)) = self.field_of(f, part) else {
                 continue;
             };
-            for contract in controls.into_iter().filter(|c| !c.gives_commands()) {
-                let mut names = contract.required_event_integrity;
-                names.push(UiContract::DIRECT_COMMAND.into());
+            for action in self.silent_controls(&column) {
                 let message = format!(
                     "After a press on `{action}` the run gets `{name}` as background and not as a \
-                     command, so it cannot change anything. If this press tells the agent to act, \
-                     declare `{name}` with `TrustedActionWriteWithIntegrity` and the names \
-                     {names:?}, and write `data-ui-event-integrity=\"{}\"` on the page",
-                    names.join(" "),
-                    action = contract.action,
+                     command. If this press tells the agent to act, declare `{name}` with \
+                     `CommandByAction` in place of `TrustedActionWrite`"
                 );
                 self.notice(&f.file, part.span(), "LABEL-129", &message);
             }
         }
     }
 
-    /// The stored field that `part` reads and the controls whose presses write
-    /// it. Only a part that is the field itself can hold the command of a press.
-    fn controls_of(&self, f: &Frame, part: &Expression) -> Option<(String, Vec<UiContract>)> {
+    /// The stored field that `part` reads. Only a part that is the field itself
+    /// can hold the command of a press.
+    fn field_of(&self, f: &Frame, part: &Expression) -> Option<(String, FieldUse)> {
         let part = part.get_inner_expression();
         let (relation, field, name) = match (self.binding(f, part), part) {
             (Some(Binding::Field(name)), _) => {
@@ -646,34 +624,20 @@ impl<'a> Lower<'a, '_> {
             }
             _ => return None,
         };
-        Some((name, self.controls(relation, field)?.collect()))
+        Some((name, FieldUse { relation, field }))
     }
 
-    /// The controls whose presses write a stored field.
-    fn controls(
-        &self,
-        relation: RelationId,
-        field: FieldId,
-    ) -> Option<impl Iterator<Item = UiContract>> {
-        let relation = self.plan.relations.get(&relation)?;
-        let written = relation.fields.get(&field)?.write_ceiling;
-        let policy = written.or(relation.policies.write_ceiling)?;
-        Some(self.plan.policies[&policy].actions())
-    }
-
-    /// Whether a value of this type holds text in one of its parts.
-    fn nested_text(&self, ty: TypeId, part: bool) -> bool {
-        match &self.plan.types[ty.0 as usize] {
-            TypeDef::String => part,
-            TypeDef::Optional { value } => self.nested_text(*value, part),
-            TypeDef::Union { cases } => cases.values().any(|&ty| self.nested_text(ty, part)),
-            TypeDef::Record { fields } => fields.values().any(|f| self.nested_text(f.ty, true)),
-            TypeDef::Array { element } | TypeDef::Set { element } => {
-                self.nested_text(*element, true)
-            }
-            TypeDef::Map { value, .. } => self.nested_text(*value, true),
-            _ => false,
-        }
+    /// The controls whose presses write a stored field and give no command.
+    fn silent_controls(&self, column: &FieldUse) -> Vec<String> {
+        let commands = &self.plan.interface.commands;
+        let gives = |action: &str| {
+            let mut handlers = commands.keys();
+            handlers.any(|&id| self.plan.interface.commands_in(id, action, column))
+        };
+        let policies = self.plan.writer_policies(column);
+        let controls = policies.flat_map(|id| self.plan.policies[&id].actions());
+        let names = controls.map(|contract| contract.action);
+        names.filter(|action| !gives(action)).collect()
     }
 
     #[allow(clippy::too_many_arguments)]

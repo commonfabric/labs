@@ -1426,6 +1426,16 @@ fn every_kind_of_change_is_listed_at_its_number() {
         changed(|plan| handler(plan).effects.effects = [REQUEST].into()),
         [(Sends, "handler", Some(5))]
     );
+    // A press on "Order" now tells an agent to act.
+    assert_eq!(
+        changed(|plan| {
+            let (relation, field) = (RELATION, FIELD);
+            let columns = PlanKeys::from([FieldUse { relation, field }]);
+            let actions = [("Order".into(), columns)].into_iter().collect();
+            plan.interface.commands.insert(HANDLER, actions);
+        }),
+        [(Sends, "command", Some(5))]
+    );
     assert_eq!(
         changed(|plan| {
             template(plan).holes.get_mut(&HoleId(0)).unwrap().sink = SinkClass::Url;

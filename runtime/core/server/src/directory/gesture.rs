@@ -1,7 +1,7 @@
 //! Trusted shell actions for installed templates and deployment surfaces.
 //! Reviews are session-local and die with the signing connection.
 
-use super::{Peer, create::Live};
+use super::{Peer, SpaceId, create::Live};
 use crate::{
     auth::{did, hex},
     lifecycle::now,
@@ -661,6 +661,7 @@ pub(super) fn verify_gesture(
         HandlerId,
         u64,
     )>,
+    space: SpaceId,
 ) -> Result<Option<ApprovalEvidence>, Refusal> {
     if m.evidence.is_none() && surface.is_none() && target.is_none() {
         return Ok(None);
@@ -761,7 +762,7 @@ pub(super) fn verify_gesture(
     // Only a confirmation has a slice: it proves that this session received the
     // page with the texts. A review that the server's challenge starts proves
     // no such thing, so it gives no command (LABEL-129).
-    if let (Some(_), Some((state, action, plan, ..))) = (&slice, template) {
+    if let (Some(_), Some((state, action, plan, _, ingress))) = (&slice, template) {
         let evidence: trusted::Evidence =
             serde_json::from_str(&signed.payload).map_err(|_| Refusal::Missing)?;
         // What the person typed, what the control disclosed, and its own words.
@@ -781,7 +782,7 @@ pub(super) fn verify_gesture(
                 action.action_node,
             ])
             .to_string(),
-            event_id: hex(&id),
+            event_id: super::routing::press_id(space, ingress),
             value_digest: [0; 32],
         };
         session.give_command(GivenCommand::new(&press, texts));

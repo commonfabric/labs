@@ -48,6 +48,7 @@ fn wrapper(name: &str) -> Option<Wrapper> {
         | "Cfc"
         | "uiContract"
         | "ownerPrincipal"
+        | "CommandByAction"
         | "TrustedActionWrite"
         | "TrustedActionWriteWithIntegrity"
         | "TrustedActionUiContract"
@@ -100,7 +101,7 @@ impl Ty {
         };
         let get = |name: &str| fields.get(name).map(|f| &f.ty);
         let literal = |t: &Ty| matches!(t, T::Literal(name) if !name.index_key().is_empty());
-        fields.len() == 4
+        fields.len() == 4 + usize::from(self.gives_command())
             && matches!(get("helper"), Some(T::Literal(helper)) if helper.index_key() == b"UiAction")
             && get("action").is_some_and(literal)
             && get("trustedPattern").is_some_and(literal)
@@ -108,6 +109,17 @@ impl Ty {
                 get("requiredEventIntegrity"),
                 Some(T::Tuple(items)) if !items.is_empty() && items.iter().all(literal)
             )
+    }
+}
+
+/// The part of a UI contract that says that the press gives a command.
+const COMMAND: &str = "command";
+
+impl Ty {
+    /// Whether this is the UI contract of a `CommandByAction`.
+    pub(crate) fn gives_command(&self) -> bool {
+        self.policy_fields()
+            .is_some_and(|fields| fields.contains_key(COMMAND))
     }
 }
 
@@ -807,6 +819,20 @@ impl<'a> Checker<'a, '_> {
         ])
     }
 
+    /// The contract of a writer wrapper. The evidence is the name of the surface
+    /// if the wrapper names none.
+    fn action_requirement(wrapper: &str, action: &Ty, surface: &Ty, evidence: Option<&Ty>) -> Ty {
+        let own = || T::Tuple(Rc::new(vec![surface.clone()]));
+        let evidence = evidence.cloned().unwrap_or_else(own);
+        let mut contract = Self::ui_requirement(action, surface, evidence);
+        if wrapper == "CommandByAction"
+            && let T::Record(fields) = &mut contract
+        {
+            Rc::make_mut(fields).insert(COMMAND.into(), Field::new(T::Literal(COMMAND.into())));
+        }
+        contract
+    }
+
     fn trusted_contract(
         &mut self,
         action: &Ty,
@@ -973,16 +999,16 @@ impl<'a> Checker<'a, '_> {
                     [t @ T::Array(element, _), T::Writer(key), action, surface],
                 )
                 | (
-                    "TrustedActionWriteWithIntegrity",
+                    "TrustedActionWriteWithIntegrity" | "CommandByAction",
                     [t @ T::Array(element, _), T::Writer(key), action, surface, _],
+                )
+                | (
+                    "CommandByAction",
+                    [t @ T::Array(element, _), T::Writer(key), action, surface],
                 ) if !matches!(element.as_ref(), T::Instance(_)) && element.fields().is_some() => {
                     // Collection membership is checked at each write. It has no
                     // singleton column on which to install a field condition.
-                    let evidence = args
-                        .get(4)
-                        .cloned()
-                        .unwrap_or_else(|| T::Tuple(Rc::new(vec![surface.clone()])));
-                    let contract = Self::ui_requirement(action, surface, evidence);
+                    let contract = Self::action_requirement(&n, action, surface, args.get(4));
                     if !contract.ui_contract() {
                         return Err(self.error(s, "expected literal action and surface names"));
                     }
@@ -1009,7 +1035,16 @@ impl<'a> Checker<'a, '_> {
                     ],
                 )
                 | (
-                    "TrustedActionWriteWithIntegrity",
+                    "CommandByAction",
+                    [
+                        t,
+                        writer @ (T::Writer(_) | T::Parameter(..)),
+                        action,
+                        surface,
+                    ],
+                )
+                | (
+                    "TrustedActionWriteWithIntegrity" | "CommandByAction",
                     [
                         t,
                         writer @ (T::Writer(_) | T::Parameter(..)),
@@ -1018,11 +1053,7 @@ impl<'a> Checker<'a, '_> {
                         _,
                     ],
                 ) => {
-                    let evidence = args
-                        .get(4)
-                        .cloned()
-                        .unwrap_or_else(|| T::Tuple(Rc::new(vec![surface.clone()])));
-                    let contract = Self::ui_requirement(action, surface, evidence);
+                    let contract = Self::action_requirement(&n, action, surface, args.get(4));
                     if !contract.ui_contract() {
                         return Err(self.error(s, "expected literal action and surface names"));
                     }

@@ -252,10 +252,12 @@ and this section is built on its proposal.
      names of the control and its surface, quoted and cut to 80 characters
      each. It says that the requester did not give the other texts, because
      the pattern that asks for the run can be another one than the pattern
-     with the control. The capture authorizes one turn, so a second request
-     with the text of the same press holds no command. A harness knows only
-     the captures in its own store, so two harnesses that serve one person can
-     each start a turn with one press. A part whose label names another person
+     with the control. The server leaves out the evidence of a press that did
+     not start this request (LABEL-129). The capture authorizes one turn, so
+     only one of two requests that the same press started holds a command. A
+     harness knows only the captures in its own store, so where one press
+     starts two requests, two harnesses that serve one person can each start a
+     turn with it. A part whose label names another person
      or an outside source, or holds another person's evidence, is quoted
      material, and every other part is context. The schema of the result is
      the pattern's text. It is a part of the prompt with the request's
@@ -593,13 +595,12 @@ Each test runs through
   changing call, also where the text goes through a list and a condition or
   where the handler of a rule copies it. A second press of the same control
   starts a second such run. The same pattern with an edited text, with a
-  control that does not declare `DirectCommand`, with a second request for the
-  same press, and with a run for another person makes no changing call. A
-  command that one instance stores and that a rule of another instance takes,
-  in the same space and in another space, lets one run make a changing call,
-  and the model reads which control gave it. The evidence arrives unchanged at
-  another server that reads the text. A deployment that requires endorsement
-  refuses the press of a plan it does not list.
+  field that does not declare a command, with a request that a later event
+  starts, with a second request that the same press starts, and with a run for
+  another person makes no changing call. A command that one instance stores
+  and that a rule of another instance reads after a later event, in the same
+  space and in another space, is background for its run. The evidence arrives
+  unchanged at another server that reads the text.
 
 ## Interfaces to other modules
 

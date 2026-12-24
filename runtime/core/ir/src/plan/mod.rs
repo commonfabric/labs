@@ -877,6 +877,19 @@ pub struct InterfaceDef {
     pub collection_reads: PlanMap<HandlerId, PlanMap<InputId, CollectionRead>>,
     pub collection_read_sites: PlanMap<SiteId, CollectionRead>,
     pub relation_work_sites: PlanMap<SiteId, WorkCounts>,
+    /// The text fields in which a press gives a command (LABEL-129), by the
+    /// handler of the control and the name of its action.
+    pub commands: PlanMap<HandlerId, PlanMap<Text, PlanKeys<FieldUse>>>,
+}
+
+impl InterfaceDef {
+    /// Whether a press on `action` gives a command in this field.
+    pub fn commands_in(&self, handler: HandlerId, action: &str, column: &FieldUse) -> bool {
+        self.commands
+            .get(&handler)
+            .and_then(|actions| actions.get(&Text::from(action)))
+            .is_some_and(|columns| columns.contains(column))
+    }
 }
 
 impl MinimumInterface {
@@ -923,6 +936,34 @@ pub fn is_plain_scalar(types: &[TypeDef], ty: TypeId) -> bool {
 }
 
 impl ExecutablePlan {
+    /// The policies that say who may write a field: its own, and the one of the
+    /// list that has it.
+    pub fn writer_policies(&self, column: &FieldUse) -> impl Iterator<Item = PolicyId> + use<> {
+        let relation = self.relations.get(&column.relation);
+        let field = relation.and_then(|relation| relation.fields.get(&column.field));
+        let own = field.and_then(|field| field.write_ceiling);
+        let rows = relation.and_then(|relation| relation.policies.authorized_writers);
+        own.into_iter().chain(rows)
+    }
+
+    /// Whether a value of the type can itself be a text.
+    pub fn is_text(&self, ty: TypeId) -> bool {
+        let mut seen = PlanKeys::new();
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
+            match self.types.get(ty.0 as usize) {
+                Some(TypeDef::String) => return true,
+                Some(TypeDef::Optional { value }) => pending.push(*value),
+                Some(TypeDef::Union { cases }) => pending.extend(cases.values().copied()),
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Whether every value of the type is self-contained data, with no
     /// reference, file, vector or function inside it.
     pub fn is_data(&self, ty: TypeId) -> bool {
@@ -1127,6 +1168,10 @@ impl Wire for InterfaceDef {
             writer.tag(0xf1)?;
             self.member_inputs.write(writer)?;
         }
+        if !self.commands.is_empty() {
+            writer.tag(0xf0)?;
+            self.commands.write(writer)?;
+        }
         Ok(())
     }
 
@@ -1272,6 +1317,13 @@ impl Wire for InterfaceDef {
             reader.tag()?;
             interface.member_inputs = Wire::read(reader)?;
             if interface.member_inputs.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xf0) {
+            reader.tag()?;
+            interface.commands = Wire::read(reader)?;
+            if interface.commands.is_empty() {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }

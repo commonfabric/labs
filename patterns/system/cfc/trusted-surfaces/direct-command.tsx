@@ -4,6 +4,7 @@
 /** Trusted Direct Command Surface with a signed action for each protected write. */
 
 import {
+  type CommandByAction,
   type Default,
   handler,
   pattern,
@@ -34,15 +35,14 @@ export type TrustedDirectCommandSurfaceInput = {
   commandInput: Default<string, "">;
 
   /**
-   * Snapshot committed by `captureCommand`. An agent run that gets this text
-   * unchanged takes it as the command of the person who pressed the button.
+   * Snapshot committed by `captureCommand`. An agent run that this press starts
+   * takes the text as the command of the person who pressed the button.
    */
-  capturedCommand: TrustedActionWriteWithIntegrity<
+  capturedCommand: CommandByAction<
     Default<string, "">,
     typeof captureTrustedDirectCommand,
     typeof CAPTURE_COMMAND_ACTION,
-    typeof TRUSTED_DIRECT_COMMAND_SURFACE,
-    [typeof TRUSTED_DIRECT_COMMAND_SURFACE, "DirectCommand"]
+    typeof TRUSTED_DIRECT_COMMAND_SURFACE
   >;
 
   /** Snapshot committed by `prepareBrief`. */
@@ -145,7 +145,7 @@ export const TrustedDirectCommandSurface = pattern((
           <cf-hstack gap="2" wrap>
             <cf-button
               data-ui-pattern="TrustedDirectCommandSurface"
-              data-ui-event-integrity="TrustedDirectCommandSurface DirectCommand"
+              data-ui-event-integrity="TrustedDirectCommandSurface"
               data-ui-action="TrustedCaptureDirectCommand"
               discloses={[s.commandInput]}
               onClick={captureTrustedDirectCommand(s)}

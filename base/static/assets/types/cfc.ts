@@ -526,6 +526,7 @@ export declare const CFC_CANONICAL_ALIAS_NAMES: readonly [
   "WritePolicyAnyOf",
   "TrustedActionWriteWithIntegrity",
   "TrustedActionWrite",
+  "CommandByAction",
   "TrustedActionUiContract",
   "ExactCopy",
   "ProjectionPath",
@@ -656,6 +657,18 @@ export type TrustedActionWrite<
 > = TrustedActionWriteWithIntegrity<T, Binding, Action, Pattern, [
   Pattern,
 ]>;
+export type CommandByAction<
+  T,
+  Binding,
+  Action extends string,
+  Pattern extends string,
+  Integrity extends readonly [
+    string,
+    ...string[],
+  ] = [
+    Pattern,
+  ],
+> = TrustedActionWriteWithIntegrity<T, Binding, Action, Pattern, Integrity>;
 export type WritePolicyAnyOf<
   T,
   Policies extends readonly [

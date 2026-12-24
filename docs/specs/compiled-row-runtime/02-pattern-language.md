@@ -450,6 +450,14 @@ states that the verb admits a principal whose role is `sender`, and
   a fifth argument, the ordered tuple of required certifications.
   `TrustedActionUiContract<T, "AddNote", "TastingRoom">` places the
   gesture condition on a field independently of its handler restrictions.
+  `CommandByAction<T, typeof h, "Ask", "Bakery">` is a `TrustedActionWrite`
+  whose press also gives a command: a text that the handler stores in this
+  field can start an agent run that may change something (LABEL-129). It takes
+  the same optional fifth argument. `T` is a text, or a list of rows with at
+  least one text field. Every other `T` is a compile error, because a stored
+  value has one label for everything in it (LABEL-90). Where a part of a prompt
+  is a field that a reviewed control writes without this declaration, the
+  compiler gives a notice.
   A named review needs a single target. Use `TrustedActionWrite` to
   pair a collection row's field with a handler and its control.
   Under `WritePolicyAnyOf` each writer and its contract form one
@@ -462,9 +470,7 @@ states that the verb admits a principal whose role is `sender`, and
 - **LANG-122.** The view independently declares the surface with
   `data-ui-pattern` and `data-ui-event-integrity` on the same element.
   The latter lists the required certification names in order, separated
-  by spaces. The name `DirectCommand` among them says that the controls of
-  this surface give commands to agents (LABEL-129). The control declares
-  `data-ui-action` and binds one
+  by spaces. The control declares `data-ui-action` and binds one
   reviewed event. Its nearest surface in the same template includes
   the control itself. These attributes take quoted literals. The
   compiler checks all three names against the writer's contract. Each
@@ -1410,7 +1416,8 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   own write or their first read. The request is evaluated then, and a later
   change of it under the same key starts no second run. A part of the prompt
   is a direct command where the person the run is for gave exactly this text by
-  a press on a control that declares it (LABEL-129). The run may then change
+  the press that started the run, in a field that declares it (LABEL-129). The
+  run may then change
   something ([AGENT-30](26-agent-harness.md)). No other text is a command,
   whoever wrote its words and whatever they say, and the request then gives the
   run no authority to change anything. The command is a part of its own: a text

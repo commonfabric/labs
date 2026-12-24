@@ -77,11 +77,14 @@ impl AgentPayload {
     }
 }
 
-/// Only a host constructs this envelope, from the admitted typed event.
+/// Only a host constructs this envelope, from the admitted typed event. A text
+/// is a command only for a chain that one of its own `presses` began. For a
+/// later chain it is background (LABEL-129).
 pub fn agent_bytes(
     payload: &commonfabric_core_exec::Datum,
     labels: &LabelDictionary,
     space: [u8; 32],
+    presses: &[String],
     unbounded: bool,
 ) -> Option<Vec<u8>> {
     use commonfabric_core_exec::{Datum, Reference, Value as V};
@@ -120,7 +123,14 @@ pub fn agent_bytes(
                     // VIEW-68 applies to the firing. Authorship belongs to
                     // the bytes of this part alone (AGENT-50).
                     confidentiality: label.join(trigger).confidentiality().to_vec(),
-                    integrity: label.integrity().to_vec(),
+                    integrity: {
+                        let mut claims = label.integrity().to_vec();
+                        claims.retain(|claim| match claim {
+                            IntegrityAtom::PromptSlotBound(c) => presses.contains(&c.event_id),
+                            _ => true,
+                        });
+                        claims
+                    },
                 },
             ))
         })
@@ -761,7 +771,7 @@ mod tests {
             payload(vec![], labels.public()),
             payload(vec![text("Summarize")], trigger),
         ] {
-            assert!(agent_bytes(&request, &labels, [1; 32], true).is_none());
+            assert!(agent_bytes(&request, &labels, [1; 32], &[], true).is_none());
         }
     }
 
@@ -787,7 +797,7 @@ mod tests {
             .into(),
         ));
         let space = [1; 32];
-        let bytes = agent_bytes(&payload, &labels, space, true).unwrap();
+        let bytes = agent_bytes(&payload, &labels, space, &[], true).unwrap();
         let task = AgentPayload::decode(&bytes).unwrap();
         assert_eq!(
             task.inputs["task"],

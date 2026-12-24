@@ -1653,29 +1653,23 @@ an unsigned call and what a reader outside the roster can see after each.
 
 `agent(...)` asks the person's own agent for a run. The run can read and answer.
 It can change something only if the person told it to. A press tells it so where
-the control declares that it gives commands. The handler stores the text of the
-control, and the request passes this text on:
+the field that the press writes is declared with `CommandByAction`. The handler
+stores the text of the control there, and the request passes this text on:
 
 ```tsx
 // Shown as a compiled pattern.
 import {
   agent,
+  type CommandByAction,
   type Default,
   handler,
   pattern,
   type PatternState,
-  type TrustedActionWriteWithIntegrity,
   UI,
 } from "@commonfabric/pattern-language";
 
 interface State {
-  order: TrustedActionWriteWithIntegrity<
-    Default<string, "">,
-    typeof place,
-    "Order",
-    "Bakery",
-    ["Bakery", "DirectCommand"]
-  >;
+  order: CommandByAction<Default<string, "">, typeof place, "Order", "Bakery">;
   presses: Default<number, 0>;
   baked: Default<string, "">;
 }
@@ -1700,10 +1694,7 @@ export default pattern((state: PatternState<State>) => {
     bake: bake(state),
     baked: state.baked,
     [UI]: (
-      <main
-        data-ui-pattern="Bakery"
-        data-ui-event-integrity="Bakery DirectCommand"
-      >
+      <main data-ui-pattern="Bakery" data-ui-event-integrity="Bakery">
         <button data-ui-action="Order" onClick={place(state)}>
           Order bread
         </button>
@@ -1714,8 +1705,11 @@ export default pattern((state: PatternState<State>) => {
 });
 ```
 
-`DirectCommand` stands in two places: in `data-ui-event-integrity` on the page
-and in the type of the field. Without it the run starts and has no command.
+`CommandByAction` takes the same arguments as
+[`TrustedActionWrite`](#review-a-saved-copy) and protects the field in the same
+way. With `TrustedActionWrite` the run also starts, and it has no command. On a
+list, `CommandByAction` holds for each text field of the rows that the handler
+adds.
 
 The command is one of these texts:
 
@@ -1729,24 +1723,24 @@ The command is one of these texts:
 The handler of the press may `trim()` the text. After that it can go through
 lists, conditions and handlers that `once` calls, and stays a command as long as
 nothing changes it. A handler that the person starts with another button writes
-a copy that is no command. Store the text in a field of its own or in a field of
-a row in a list. A record or a list of texts that one field stores has one label
-for everything in it, so its texts are no commands. Pass the text as a part of
-its own: `` `Please: ${state.order}` `` is a new text and no command. The other
-parts of the prompt are background for the run.
+a copy that is no command. The field has to be a text or a list whose rows have
+a text field. A record or a list of texts that one field stores has one label
+for everything in it, so the compiler refuses `CommandByAction` there. Pass the
+text as a part of its own: `` `Please: ${state.order}` `` is a new text and no
+command. The other parts of the prompt are background for the run.
 
-A press counts for one run, and only for a run of the person who pressed. In
-another person's run the text is quoted. A person's harness counts its own runs:
-if two harnesses serve the same person, each of them can use the press once. The
-counter in `key` starts a new run for each press, also if the text is the same.
+A command does not last. It holds for the run that the press starts, also where
+the press first starts a `once` call and that call starts the run. A run that
+something else starts later gets the same text as background: the next day's run,
+a run after another button, after a `send` to another instance, after the answer
+of an agent, or because somebody opens the page. Such a run can still read and
+answer. A press counts for one run, and only for a run of the person who
+pressed. In another person's run the text is quoted. The counter in `key` starts
+a new run for each press, also if the text is the same.
 
-Another pattern can take the command, also in another space. A person can
-approve a wish in one pattern, and a second pattern that works on wishes starts
-the agent with it. The press itself does not start that run: the server
-evaluates the rules of the second pattern at the next event of its own. The
-agent is told which control gave the command, but the second pattern chooses the
-words beside it. So let the control say the whole command: "Order two loaves"
-and not "Yes".
+Another pattern can read the text, also in another space. The server evaluates
+the calls of that pattern at the next event of its own and not at the press, so
+its run gets the text as background.
 
 If a control shows another person's words, the press turns them into the command
 of the person who pressed. Show the whole text beside the button.

@@ -778,6 +778,28 @@ impl Schema<'_> {
                 )?;
             }
         }
+        // A press gives a command only in a text field that this handler may
+        // write after a press on this control.
+        for (&handler, actions) in &interface.commands {
+            require(
+                interface.reviewed_writers.contains(&handler) && !actions.is_empty(),
+                InvalidPolicy,
+            )?;
+            for (action, columns) in actions {
+                require(!columns.is_empty(), InvalidPolicy)?;
+                for column in columns {
+                    let ty = self.field_use(column)?.ty;
+                    let mut admits = false;
+                    for id in self.plan.writer_policies(column) {
+                        let policy = self.plan.policies.get(&id).ok_or(UnknownPolicy(id))?;
+                        let texts = policy.actions();
+                        self.charge_scan(texts.map(|c| c.action.len()).sum())?;
+                        admits |= policy.admits_press(handler, action);
+                    }
+                    require(admits && self.plan.is_text(ty), InvalidPolicy)?;
+                }
+            }
+        }
         for (&id, &policy) in &interface.trusted_actions {
             let policy = self.policy(policy)?;
             require(

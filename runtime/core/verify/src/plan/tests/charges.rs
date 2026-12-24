@@ -511,6 +511,59 @@ fn reviewed_fixture() -> (ExecutablePlan, TemplateNode) {
     (plan, button)
 }
 
+/// A press gives a command in a text that this handler may write after it.
+#[test]
+fn a_command_names_a_text_that_its_press_writes() {
+    let (mut plan, _) = reviewed_fixture();
+    let row = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Row {
+        fields: [(FIELD, field(STRING))].into(),
+    });
+    let (texts, numbers) = (RelationId(5), RelationId(6));
+    let mut relation = plan.relations[&RELATION].clone();
+    relation.fields.get_mut(&FIELD).unwrap().write_ceiling = Some(PolicyId(1));
+    plan.relations.insert(numbers, relation.clone());
+    relation.row_type = row;
+    let text = relation.fields.get_mut(&FIELD).unwrap();
+    (text.ty, text.default) = (field(STRING), None);
+    plan.relations.insert(texts, relation);
+    let give = |plan: &mut ExecutablePlan, handler, action: &str, relations: &[RelationId]| {
+        let column = |&relation: &RelationId| FieldUse {
+            relation,
+            field: FIELD,
+        };
+        let columns = relations.iter().map(column).collect();
+        let actions = [(action.into(), columns)].into_iter().collect();
+        plan.interface.commands = [(handler, actions)].into_iter().collect();
+    };
+    give(&mut plan, RECEIVE, "Save", &[texts]);
+    mutation(&plan, InvalidPolicy, |plan| {
+        give(plan, HANDLE, "Save", &[texts])
+    });
+    mutation(&plan, InvalidPolicy, |plan| {
+        give(plan, RECEIVE, "Delete", &[texts])
+    });
+    mutation(&plan, InvalidPolicy, |plan| {
+        give(plan, RECEIVE, "Save", &[numbers])
+    });
+    mutation(&plan, InvalidPolicy, |plan| {
+        give(plan, RECEIVE, "Save", &[])
+    });
+    mutation(&plan, InvalidPolicy, |plan| {
+        plan.interface.commands.insert(RECEIVE, Default::default());
+    });
+    let unguarded = |plan: &mut ExecutablePlan| {
+        let relation = plan.relations.get_mut(&texts).unwrap();
+        relation.fields.get_mut(&FIELD).unwrap().write_ceiling = None;
+    };
+    mutation(&plan, InvalidPolicy, unguarded);
+    // The writers of a list are those of its fields.
+    unguarded(&mut plan);
+    let list = plan.relations.get_mut(&texts).unwrap();
+    list.policies.authorized_writers = Some(PolicyId(1));
+    assert_eq!(verify_plan(&plan).map(|_| ()), Ok(()));
+}
+
 /// Numbers the reviewed action of a button, and gives the button that text.
 fn numbered(button: &TemplateNode, id: u32) -> TemplateNode {
     let mut button = button.clone();

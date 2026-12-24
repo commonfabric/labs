@@ -359,19 +359,22 @@ Checks run in four places:
   hash is called a keyed hash, and the holders of its key are named as
   trusted.
 - **LABEL-129.** A text that a person gave by a press can keep the evidence of
-  it. Where a control's surface lists `DirectCommand` (LANG-122), the server
-  binds the texts of the press when it has verified the gesture: the texts
+  it, in a field that declares this with `CommandByAction` (LANG-121). When the
+  server has verified the gesture, it binds the texts of the press: the texts
   that the person entered, those that the control disclosed, and the words
   that the template fixes inside the control. Where the template does not fix
   every word that a control shows, as with a computed text or a component with
   words of its own, or where it shows no words, the name of its action stands
-  in place of them. A nonempty text that the handler of this event writes, and
-  that equals one of these or one of these after `trim()`, carries
-  `PromptSlotBound` in its integrity, with the role `direct-command`. A text
-  inside a record or an array that is stored as one value has no label of its
-  own (LABEL-90), so it carries none. The evidence has the server's name as
+  in place of them. A nonempty text that the handler of this event writes into
+  a field that names this handler and this action, and that equals one of these
+  or one of these after `trim()`, carries `PromptSlotBound` in its integrity,
+  with the role `direct-command`. The plan lists these fields by handler and
+  action (`commands` in its interface section), and the verifier requires that
+  each is a text and that its write policy admits this handler after this
+  action. The evidence has the server's name as
   the kernel, the person as the subject, the control as the surface, the
-  event, and the digest of the text. The surface names the control by the
+  event of the press as its space and its event number, and the digest of the
+  text. The surface names the control by the
   names of its surface and its action, and by its plan, its template and its
   node. The evidence has no digest of what the control disclosed, because a
   reader of the text need not be a reader of every value there. A pattern
@@ -381,9 +384,17 @@ Checks run in four places:
   and any other value, a join, and a copy that a person's own later event
   writes do not. It adds no reader of the text. Who reads the text can also
   read who pressed which control. The evidence goes where the text goes, also
-  to another space or server, as the rest of its label does. So a rule of any
-  instance that can read the text can ask for a run with the command. Each
-  press makes a label of its own. A harness decides what it accepts, and tells
+  to another space or server, as the rest of its label does. Each
+  press makes a label of its own.
+  A command holds only for the chain of events that the press began. Where the
+  server builds the request of an `agent` call, it leaves out the evidence of
+  every press that did not begin the chain of this request. The run then has
+  the text as background. The store names the events that began a chain in the
+  space (VIEW-90), also after a restart. A rule that a change of another space
+  starts gets the presses with the queued change. A run that a read of a page
+  starts, and one that follows the answer to a request or a call of another
+  instance, has no press.
+  A harness decides what it accepts, and tells
   the model which control gave the command (RUN-15). The rule is proposed in
   [specs#169](https://github.com/commonfabric/specs/pull/169).
 - **LABEL-110.** When evaluating exchange rules and policy clauses that
@@ -1477,7 +1488,7 @@ proposed.
 | When a revoked delegation stops | IDENT-20 and IDENT-21 stop it at the next use on the server that holds the revocation and within the lease on another. This joins the parked row on a mirror held under a lease. |
 | An invitation addressed to a principal | [SHARE-3](23-sharing-and-invitations.md#an-invitation) and [SHARE-9](23-sharing-and-invitations.md#redemption) make it a grant of membership to a named principal, consumed once in the redeeming transaction, with the redemption taken as the invitee's consent. §4.3.5 defines single-use grants and no grant of membership. |
 | An invitation redeemed by a secret | [SHARE-4](23-sharing-and-invitations.md#an-invitation) binds the first principals that present a secret. §4.3.5 requires a principal as a grant's audience, and §8.2 says that knowing a string is not evidence. Behind `invitation_by_secret`. |
-| A direct command that is stored before a run takes it | LABEL-129 keeps `PromptSlotBound` with a text that a person gave by a press on a control that declares it, also where another person wrote the text that the control disclosed. §18.3.1 does not say whether stored text may keep this evidence. [specs#169](https://github.com/commonfabric/specs/pull/169) proposes it. |
+| A direct command that is stored before a run takes it | LABEL-129 keeps `PromptSlotBound` with a text that a person gave by a press, in a field that declares it, also where another person wrote the text that the control disclosed. §18.3.1 does not say whether stored text may keep this evidence. [specs#169](https://github.com/commonfabric/specs/pull/169) proposes it. |
 | What a preview of an invitation shows | SHARE-11 shows the issuer's note and optional name claims, the role, the expiry, the issuer, and the root lineage to a principal with no role. Not stated. |
 | An owner reads the bundle of a lineage with no instance | [LIFE-72](13-lifecycle-and-migration.md#administration) adds the owner to those LABEL-96 admits. |
 | An owner reads the times of a space's positions | The `history` view of LIFE-68 shows when a space changed, which says when others acted. §14.3.7 leaves counters and cursors open. |

@@ -188,7 +188,7 @@ type Extend = fn(&mut InterfaceDef);
 
 /// Each optional part of the interface in wire order, with its bytes and the
 /// number of empty tables that spell it out without any entry.
-fn interface_extensions() -> [(Vec<u8>, Extend, usize); 14] {
+fn interface_extensions() -> [(Vec<u8>, Extend, usize); 15] {
     let site = [5; 32];
     [
         (
@@ -317,6 +317,18 @@ fn interface_extensions() -> [(Vec<u8>, Extend, usize); 14] {
                         export: ExportFieldId(5),
                     },
                 );
+            },
+            1,
+        ),
+        (
+            vec![0xf0, 1, 0, 1, 1, b'x', 1, 1, 1],
+            |interface| {
+                let column = FieldUse {
+                    relation: RELATION,
+                    field: FIELD,
+                };
+                let actions = PlanMap::from([("x".into(), PlanKeys::from([column]))]);
+                interface.commands.insert(HANDLER, actions);
             },
             1,
         ),

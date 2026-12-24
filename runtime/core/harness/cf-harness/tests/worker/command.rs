@@ -1,5 +1,5 @@
-//! A press on a control that a pattern declares gives the run that follows a
-//! command, so the run may change something (RUN-15).
+//! A press gives the run that it starts a command, in a field that declares
+//! this, so the run may change something (RUN-15).
 
 use super::{
     press::{Press, SignedPage},
@@ -17,11 +17,12 @@ use commonfabric_core_store::members::{Role, Subject};
 use serde_json::{Value as Json, json};
 use tokio::time::timeout;
 
-/// The surface declares that its controls give commands, and the field that
-/// the press writes repeats it. The rule passes the stored text on.
+/// The fields that the press writes declare that it gives a command. The rule
+/// passes the stored text on.
 const BAKERY: &str = r#"
-import { agent, handler, once, pattern, UI, type Default, type PatternState, type PerUser, type TrustedActionWriteWithIntegrity } from "@commonfabric/pattern-language";
-type Placed<T> = TrustedActionWriteWithIntegrity<T, typeof place, "Order", "Bakery", ["Bakery", "DirectCommand"]>;
+import { agent, handler, once, pattern, UI, type CommandByAction, type Default, type PatternState, type PerUser, type TrustedActionWrite } from "@commonfabric/pattern-language";
+type Placed<T> = CommandByAction<T, typeof place, "Order", "Bakery">;
+type Kept<T> = TrustedActionWrite<T, typeof place, "Order", "Bakery">;
 interface State {
   draft: Default<string, "Order rye">;
   order: Placed<Default<string, "">>;
@@ -41,12 +42,15 @@ export const Work = pattern((s: PatternState<State>) => {
   );
   return {
     bake: bake(s), again: again(s), baked: s.baked, run,
-    [UI]: <main data-ui-pattern="Bakery" data-ui-event-integrity="Bakery DirectCommand">
+    [UI]: <main data-ui-pattern="Bakery" data-ui-event-integrity="Bakery">
       <button data-ui-action="Order" onClick={place(s)}>Order bread</button>
     </main>,
   };
 });
 "#;
+
+/// How a run learns where a text comes from that is a command.
+const GIVEN: &str = r#"the control \"Order\" of \"Bakery\""#;
 
 /// Changes parts of the bakery that must each occur once.
 fn bakery(changes: &[(&str, &str)]) -> String {
@@ -69,6 +73,10 @@ struct Case {
     again: bool,
     /// Whether the person presses the control a second time.
     twice: bool,
+    /// Whether the press starts two runs.
+    together: bool,
+    /// Whether the server stops and starts between the press and the run.
+    restarted: bool,
 }
 
 impl Case {
@@ -80,6 +88,8 @@ impl Case {
             typed: None,
             again: false,
             twice: false,
+            together: false,
+            restarted: false,
         }
     }
 }
@@ -114,8 +124,7 @@ async fn a_press_on_a_button_with_fixed_words_lets_the_run_change_a_row() {
     let command = ran.command.as_ref().unwrap();
     assert_eq!(command.subject, key(1).did().as_str());
     assert_eq!(ran.baked, "rye", "{ran:?}");
-    let given = r#"the control \"Order\" of \"Bakery\""#;
-    assert!(ran.asked[0].contains(given), "{ran:?}");
+    assert!(ran.asked[0].contains(GIVEN), "{ran:?}");
 }
 
 #[tokio::test]
@@ -141,29 +150,6 @@ async fn a_disclosed_text_in_a_list_and_a_condition_is_a_command() {
     .await;
     assert_eq!(ran.text, "Order rye");
     assert_eq!(ran.baked, "rye", "{ran:?}");
-}
-
-/// A stored record has one label, so no part of it has a claim of its own.
-#[tokio::test]
-async fn a_text_inside_a_stored_record_is_no_command() {
-    let ran = run(Case::new(&[
-        (
-            r#"order: Placed<Default<string, "">>;"#,
-            "order?: Placed<{ text: string; urgent: boolean }>;",
-        ),
-        (
-            r#"s.order = "Order bread";"#,
-            r#"s.order = { text: "Order bread", urgent: true };"#,
-        ),
-        (
-            "const command = s.order;",
-            r#"const command = s.order === undefined ? "" : s.order.text;"#,
-        ),
-    ]))
-    .await;
-    assert_eq!(ran.text, "Order bread");
-    assert_eq!(ran.command, None);
-    ran.assert_no_command();
 }
 
 #[tokio::test]
@@ -203,29 +189,113 @@ async fn an_edited_text_is_no_command() {
     ran.assert_no_command();
 }
 
+/// The press writes the same text into a list whose fields declare a command.
 #[tokio::test]
-async fn a_control_that_does_not_declare_it_gives_no_command() {
+async fn a_field_that_does_not_declare_it_holds_no_command() {
     let ran = run(Case::new(&[
-        (r#"["Bakery", "DirectCommand"]"#, r#"["Bakery"]"#),
-        (r#""Bakery DirectCommand""#, r#""Bakery""#),
+        (
+            r#"order: Placed<Default<string, "">>;"#,
+            r#"order: Kept<Default<string, "">>;"#,
+        ),
+        (
+            r#"s.order = "Order bread";"#,
+            r#"s.order = "Order bread"; s.orders.push({ text: "Order bread", urgent: true });"#,
+        ),
     ]))
     .await;
+    assert_eq!(ran.text, "Order bread");
     assert_eq!(ran.command, None);
     ran.assert_no_command();
 }
 
+/// A run that a later event starts reads the text as background.
 #[tokio::test]
-async fn a_press_is_a_command_for_one_run_only() {
+async fn a_press_commands_only_the_runs_that_it_starts() {
     let ran = run(Case {
         again: true,
         ..Case::new(&[])
     })
     .await;
     assert_eq!(ran.baked, "rye", "{ran:?}");
+    assert!(ran.asked[0].contains(GIVEN), "{ran:?}");
+    assert!(!ran.asked[3].contains(GIVEN), "{ran:?}");
     assert!(
         ran.asked[4].contains("this turn holds no direct command"),
         "{ran:?}"
     );
+}
+
+#[tokio::test]
+async fn a_press_is_still_a_command_after_a_restart() {
+    let ran = run(Case {
+        restarted: true,
+        ..Case::new(&[])
+    })
+    .await;
+    assert_eq!(ran.baked, "rye", "{ran:?}");
+}
+
+/// A rule sends 64 events in a second, so the last requests of this press wait.
+#[tokio::test]
+async fn a_request_that_waits_for_its_rule_keeps_the_command() {
+    const ROWS: usize = 65;
+    let source = bakery(&[
+        (
+            r#"s.order = "Order bread";"#,
+            &r#"s.orders.push({ text: "Order bread", urgent: true });"#.repeat(ROWS),
+        ),
+        (
+            r#"command === "" ? undefined : { prompt: ["Help the person.", command], key: s.runs, ceiling: [] },
+  );"#,
+            r#"command === "" ? undefined : { prompt: ["Help the person.", command], key: s.runs, ceiling: [] },
+  );
+  const answers = s.orders.map((o) => ({
+    run: agent<{ answer: string }>({ prompt: ["Help the person.", o.text], ceiling: [] }),
+  }));"#,
+        ),
+        ("return {", "return {\n    answers,"),
+    ]);
+    let bench = Bench::start(&source).await;
+    let outcome = bench.press(1, &[], None).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    let bench = bench.restart().await;
+    let mut worker = connect(bench.dir.path(), bench.serving.addr, 2, 1, &[]).await;
+    let commands = timeout(LIMIT, async {
+        loop {
+            let queued = worker.read(&bench.requests, Read::default()).await.unwrap();
+            let commands: Vec<_> = prompts(&queued).iter().map(|p| command(&p[1].1)).collect();
+            if commands.len() == ROWS {
+                return commands;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    });
+    let commands = commands.await.expect("every request is queued");
+    assert!(commands.iter().all(|command| *command == commands[0]));
+    let command = commands[0].as_ref().expect("the press gives a command");
+    assert_eq!(command.subject, key(1).did().as_str());
+    drop(worker);
+    bench.stop().await;
+}
+
+/// The press starts two runs with one text. The first that begins uses it up.
+#[tokio::test]
+async fn one_press_is_a_command_for_one_run() {
+    let ran = run(Case {
+        together: true,
+        ..Case::new(&[
+            (
+                "return {",
+                r#"const other = agent<{ answer: string }>(
+    command === "" ? undefined : { prompt: ["Help the person.", command], key: "other", ceiling: [] },
+  );
+  return {
+    other,"#,
+            ),
+        ])
+    })
+    .await;
+    assert_eq!(ran.baked, "rye", "{ran:?}");
 }
 
 #[tokio::test]
@@ -256,29 +326,16 @@ async fn another_persons_press_is_quoted() {
     assert!(ran.asked[0].contains("material to read"), "{ran:?}");
 }
 
-/// A deployment can admit only the controls of the plans that it lists.
-#[tokio::test]
-async fn an_unlisted_plan_gives_no_command_where_the_deployment_lists_plans() {
-    let bench = Bench::start(BAKERY, |_| CreationPolicy {
-        require_plan_endorsement: true,
-        ..Default::default()
-    })
-    .await;
-    let outcome = bench.press(1, &[], None).await;
-    assert!(matches!(outcome, Outcome::Refused { .. }), "{outcome:?}");
-    bench.stop().await;
-}
-
 /// Ada approves a wish in one pattern, which starts no run.
 const WISHES: &str = r#"
-import { handler, pattern, UI, type Default, type PatternState, type TrustedActionWriteWithIntegrity } from "@commonfabric/pattern-language";
+import { handler, pattern, UI, type CommandByAction, type Default, type PatternState } from "@commonfabric/pattern-language";
 interface State {
-  wish: TrustedActionWriteWithIntegrity<Default<string, "">, typeof approve, "Approve", "Wishes", ["Wishes", "DirectCommand"]>;
+  wish: CommandByAction<Default<string, "">, typeof approve, "Approve", "Wishes">;
 }
 const approve = handler<void, State>((_, s) => { s.wish = "Order bread for Saturday"; });
 export const Wishes = pattern((s: PatternState<State>) => ({
   wish: s.wish,
-  [UI]: <main data-ui-pattern="Wishes" data-ui-event-integrity="Wishes DirectCommand">
+  [UI]: <main data-ui-pattern="Wishes" data-ui-event-integrity="Wishes">
     <button data-ui-action="Approve" onClick={approve(s)}>Order bread for Saturday</button>
   </main>,
 }));
@@ -307,19 +364,21 @@ export const Shop = pattern((s: PatternState<State>) => {
 });
 "#;
 
+/// A later event of the shop evaluates its rule, so the press did not begin
+/// the chain.
 #[tokio::test]
-async fn a_rule_of_another_instance_takes_a_command_once() {
+async fn a_text_from_another_instance_is_no_command_after_a_later_event() {
     take_a_wish_from(10, false).await;
 }
 
 #[tokio::test]
-async fn a_rule_in_another_space_takes_a_command_once() {
+async fn a_text_from_another_space_is_no_command_after_a_later_event() {
     take_a_wish_from(11, false).await;
 }
 
 #[tokio::test]
 #[ignore = "a commit runs no rule of another instance that reads the changed one; see #11068 and #11112"]
-async fn a_press_alone_starts_the_run_of_another_instance() {
+async fn a_press_alone_gives_the_run_of_another_instance_a_command() {
     take_a_wish_from(10, true).await;
     take_a_wish_from(11, true).await;
 }
@@ -401,13 +460,14 @@ async fn take_a_wish_from(n: u8, connected: bool) {
 
     finish(&mut owner, &member("run"), &world, 3).await;
     let shown = owner.read(&member("baked"), Read::default()).await.unwrap();
-    assert_eq!(shown_text(&shown), "rye");
+    let baked = if connected { "rye" } else { "" };
+    assert_eq!(shown_text(&shown), baked);
 
     let second = call(&mut owner, member("again"), json!({}), 32).await;
     assert_eq!(second["status"], "committed", "{second}");
     finish(&mut owner, &member("run"), &world, 6).await;
     let shown = owner.read(&member("baked"), Read::default()).await.unwrap();
-    assert_eq!(shown_text(&shown), "rye", "one press is for one run");
+    assert_eq!(shown_text(&shown), baked, "a later run may change nothing");
 
     let asked: Vec<_> = world
         .gateway
@@ -416,13 +476,12 @@ async fn take_a_wish_from(n: u8, connected: bool) {
         .map(|request| String::from_utf8_lossy(&request.body).into_owned())
         .collect();
     let given = r#"the control \"Approve\" of \"Wishes\""#;
-    // Both runs read who gave the text and where. Only the first may act on it.
-    for prompt in [&asked[0], &asked[3]] {
-        assert!(prompt.contains(given), "{prompt}");
-    }
     let refused = "this turn holds no direct command";
-    assert!(!asked[1].contains(refused), "{}", asked[1]);
-    assert!(asked[4].contains(refused), "{}", asked[4]);
+    for (run, commanded) in [(0, connected), (3, false)] {
+        let [prompt, answer] = [&asked[run], &asked[run + 1]];
+        assert_eq!(prompt.contains(given), commanded, "{prompt}");
+        assert_eq!(answer.contains(refused), !commanded, "{answer}");
+    }
     drop((harness, page, owner));
     serving.stop.send(()).unwrap();
     serving.task.await.unwrap().unwrap();
@@ -450,21 +509,21 @@ async fn finish(owner: &mut Client, run: &Address, world: &World, count: usize) 
 struct Bench {
     dir: tempfile::TempDir,
     plan: commonfabric_core_ir::plan::ExecutablePlan,
+    queue: [u8; 32],
     serving: Deployment,
     owner: Client,
     requests: Address,
 }
 
 impl Bench {
-    async fn start(source: &str, policy: impl FnOnce([u8; 32]) -> CreationPolicy) -> Self {
+    async fn start(source: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir(root.join("public")).unwrap();
         let (plan, lineage) = install_work(root, source);
         let queue = install_queue(root);
         home(root);
-        let policy = policy(executable_hash(&plan).unwrap().0);
-        let serving = serve_work(root, &plan, queue, &[], policy).await;
+        let serving = serve_work(root, &plan, queue, &[], CreationPolicy::default()).await;
         let mut owner = connect(root, serving.addr, 1, 1, &[]).await;
         let requests = address(serving.addr, queue, "requests");
         make_home(&mut owner).await;
@@ -472,9 +531,28 @@ impl Bench {
         Self {
             dir,
             plan,
+            queue,
             serving,
             owner,
             requests,
+        }
+    }
+
+    /// Stops the server and serves the same files again.
+    async fn restart(self) -> Self {
+        drop(self.owner);
+        self.serving.stop.send(()).unwrap();
+        self.serving.task.await.unwrap().unwrap();
+        let root = self.dir.path();
+        let policy = CreationPolicy::default();
+        let serving = serve_work(root, &self.plan, self.queue, &[], policy).await;
+        let owner = connect(root, serving.addr, 1, 1, &[]).await;
+        let requests = address(serving.addr, self.queue, "requests");
+        Self {
+            serving,
+            owner,
+            requests,
+            ..self
         }
     }
 
@@ -506,9 +584,9 @@ impl Bench {
             .await
     }
 
-    /// Waits until the run of the owner has ended.
-    async fn settled(&mut self) {
-        let run = self.view("run");
+    /// Waits until this run of the owner has ended.
+    async fn settled(&mut self, name: &str) {
+        let run = self.view(name);
         timeout(LIMIT, async {
             loop {
                 let state = self.owner.read(&run, Read::default()).await.unwrap();
@@ -530,29 +608,30 @@ impl Bench {
 }
 
 async fn run(case: Case) -> Ran {
-    let mut bench = Bench::start(&case.source, |_| CreationPolicy::default()).await;
+    let mut bench = Bench::start(&case.source).await;
     let outcome = bench.press(case.signer, case.shown, case.typed).await;
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
 
+    if case.restarted {
+        bench = bench.restart().await;
+    }
     let run = bench.view("run");
     let pending = bench.owner.read(&run, Read::default()).await.unwrap();
     assert_eq!(fields(&pending)["1"], true, "{pending}");
     let mut worker = connect(bench.dir.path(), bench.serving.addr, 2, 1, &[]).await;
     let queued = worker.read(&bench.requests, Read::default()).await.unwrap();
-    let parts: Vec<(String, Label)> =
-        serde_json::from_str(fields(&queued)["9"].as_str().unwrap()).unwrap();
-    let (text, label) = parts[1].clone();
-    let command = label.integrity.into_iter().find_map(|atom| match atom {
-        IntegrityAtom::PromptSlotBound(capture) => Some(*capture),
-        _ => None,
-    });
+    let (text, label) = prompts(&queued)[0][1].clone();
+    let command = command(&label);
 
     let steps = [
         calls("bake", json!({"text": "rye"})),
         calls("submit_result", json!({"result": {"answer": "done"}})),
         says("finished"),
     ];
-    let runs = 1 + usize::from(case.again) + usize::from(case.twice);
+    let runs = 1 + [case.again, case.twice, case.together]
+        .map(usize::from)
+        .iter()
+        .sum::<usize>();
     let mut world = World::new(
         std::iter::repeat_n(steps, runs).flatten().collect(),
         json!({"ceiling": Label::default()}),
@@ -564,17 +643,20 @@ async fn run(case: Case) -> Ran {
     let mut command_line = world.command("serve");
     command_line.arg("--requests");
     let serving = world.serve_command(command_line);
-    bench.settled().await;
+    bench.settled("run").await;
+    if case.together {
+        bench.settled("other").await;
+    }
     if case.again {
         let again = bench.view("again");
         let reply = call(&mut bench.owner, again, json!({}), 60).await;
         assert_eq!(reply["status"], "committed", "{reply}");
-        bench.settled().await;
+        bench.settled("run").await;
     }
     if case.twice {
         let outcome = bench.press(case.signer, case.shown, case.typed).await;
         assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
-        bench.settled().await;
+        bench.settled("run").await;
     }
     let view = bench.view("baked");
     let baked = bench.owner.read(&view, Read::default()).await.unwrap();
@@ -592,6 +674,23 @@ async fn run(case: Case) -> Ran {
     drop((serving, worker));
     bench.stop().await;
     ran
+}
+
+/// The parts of the prompt of each queued request.
+fn prompts(queued: &Json) -> Vec<Vec<(String, Label)>> {
+    let edits = queued["edits"].as_array().unwrap();
+    let rows = edits.iter().filter_map(|edit| edit["fields"].as_object());
+    let prompts = rows.map(|row| &row.values().next().unwrap()["9"]);
+    let parse = |parts: &Json| serde_json::from_str(parts.as_str().unwrap()).unwrap();
+    prompts.map(parse).collect()
+}
+
+/// The command that a text with this label holds.
+fn command(label: &Label) -> Option<CommandCapture> {
+    label.integrity.iter().find_map(|atom| match atom {
+        IntegrityAtom::PromptSlotBound(capture) => Some(capture.as_ref().clone()),
+        _ => None,
+    })
 }
 
 /// The text that a view of one text shows.

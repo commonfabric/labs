@@ -1376,22 +1376,41 @@ export default pattern((s: PatternState<{{ path: string }}>) => {{
     ));
 }
 
-#[test]
-fn a_prompt_says_how_its_control_gives_a_command() {
-    let source = |names: &str, surface: &str, prompt: &str| {
-        format!(
-            r#"import {{UI,agent,handler,pattern,type Default,type PatternState,type TrustedActionWriteWithIntegrity}} from "@commonfabric/pattern-language";
-interface State {{
-  order: TrustedActionWriteWithIntegrity<Default<string,"">,typeof place,"Order","Bakery",[{names}]>;
-}}
-const place=handler<void,State>((_,s)=>{{s.order="Order bread";}});
-export default pattern((s: PatternState<State>)=>{{
-  const run=agent<{{answer:string}}>(s.order===""?undefined:{{prompt:{prompt}}});
-  return {{pending:run.pending,[UI]:<main data-ui-pattern="Bakery" data-ui-event-integrity="{surface}">
-    <button data-ui-action="Order" onClick={{place(s)}}>Order bread</button></main>}};
-}});"#
+/// A bakery whose button stores a text of the `declared` type.
+fn bakery(declared: &str, prompt: &str) -> String {
+    r#"import {UI,agent,handler,pattern,type CommandByAction,type Default,type PatternState,type TrustedActionWrite} from "@commonfabric/pattern-language";
+interface State {
+  order: DECLARED<Default<string,"">,typeof place,"Order","Bakery">;
+}
+const place=handler<void,State>((_,s)=>{s.order="Order bread";});
+export default pattern((s: PatternState<State>)=>{
+  const run=agent<{answer:string}>(s.order===""?undefined:{prompt:PROMPT});
+  return {pending:run.pending,[UI]:<main data-ui-pattern="Bakery" data-ui-event-integrity="Bakery">
+    <button data-ui-action="Order" onClick={place(s)}>Order bread</button></main>};
+});"#
+        .replace("DECLARED", declared)
+        .replace("PROMPT", prompt)
+}
+
+/// The same with the text in a row of a list.
+fn bakery_with_rows(declared: &str) -> String {
+    bakery(declared, "row.text")
+        .replace("order: ", "orders: ")
+        .replace(r#"Default<string,"">"#, "Default<Order[],[]>")
+        .replace(
+            "const place",
+            "interface Order { text: string; urgent: boolean }\nconst place",
         )
-    };
+        .replace(
+            r#"s.order="Order bread""#,
+            r#"s.orders.push({text:"Order bread",urgent:true})"#,
+        )
+        .replace(r#"s.order===""?undefined"#, "row===undefined?undefined")
+        .replace("  const run", "  const row=s.orders.at(0);\n  const run")
+}
+
+#[test]
+fn a_prompt_says_how_its_field_declares_a_command() {
     let notices = |source: String| {
         let response = compile(&source);
         let CompileResponse::Analyzed {
@@ -1405,81 +1424,78 @@ export default pattern((s: PatternState<State>)=>{{
         let ours = diagnostics.into_iter().filter(|d| d.rule == "LABEL-129");
         ours.map(|d| d.message).collect::<Vec<_>>()
     };
-    let quiet = r#""Bakery""#;
-    for prompt in ["s.order", r#"["Use the tools.", s.order]"#] {
-        let [message] = &notices(source(quiet, "Bakery", prompt))[..] else {
-            panic!("one notice for {prompt}")
-        };
-        assert!(
-            message.contains(r#"["Bakery", "DirectCommand"]"#),
-            "{message}"
-        );
-        assert!(
-            message.contains(r#"data-ui-event-integrity="Bakery DirectCommand""#),
-            "{message}"
-        );
-        let declared = source(
-            r#""Bakery","DirectCommand""#,
-            "Bakery DirectCommand",
-            prompt,
-        );
-        assert_eq!(notices(declared), [""; 0]);
-    }
-    // The same for the field of a row.
-    let rows = source(quiet, "Bakery", "ROW")
-        .replace(
-            "  order: T",
-            "  orders: Default<Order[],[]>;\n}\ninterface Order {\n  text: T",
-        )
-        .replace(r#"Default<string,"">"#, "string")
-        .replace(
-            r#"s.order="Order bread""#,
-            r#"s.orders.push({text:"Order bread"})"#,
-        )
-        .replace(r#"s.order===""?undefined"#, "row===undefined?undefined")
-        .replace("  const run", "  const row=s.orders.at(0);\n  const run")
-        .replace("ROW", "row.text");
-    assert_eq!(notices(rows).len(), 1);
-    // The same for a constant that is another name for the field.
-    let named = source(quiet, "Bakery", "command")
+    let named = bakery("TrustedActionWrite", "command")
         .replace("  const run", "  const command=s.order;\n  const run");
-    assert_eq!(notices(named).len(), 1);
-    // A stored record or list has one label, so its text cannot be a command.
-    let declared = source(
-        r#""Bakery","DirectCommand""#,
-        "Bakery DirectCommand",
-        "s.order[0]",
-    )
-    .replace(r#"Default<string,"">"#, "TYPE")
-    .replace(r#"s.order="Order bread""#, "s.order=VALUE")
-    .replace(r#"s.order===""?"#, "EMPTY?");
-    for (ty, value, empty, text) in [
-        (
-            "Default<string[],[]>",
-            r#"["Order bread"]"#,
-            "s.order.length===0",
-            r#"s.order.at(0) ?? """#,
-        ),
-        (
-            "{text:string}|undefined",
-            r#"{text:"Order bread"}"#,
-            "s.order===undefined",
-            "s.order.text",
-        ),
+    let listed = bakery("TrustedActionWrite", r#"["Use the tools.", s.order]"#);
+    for (source, field) in [
+        (bakery("TrustedActionWrite", "s.order"), "order"),
+        (listed, "order"),
+        // A constant that is another name for the field.
+        (named, "order"),
+        (bakery_with_rows("TrustedActionWrite"), "text"),
     ] {
-        let nested = declared
-            .replace("TYPE", ty)
-            .replace("VALUE", value)
-            .replace("EMPTY", empty)
-            .replace("s.order[0]", text);
-        let [message] = &notices(nested)[..] else {
-            panic!("one notice for {ty}")
+        let declared = source.replace("TrustedActionWrite<", "CommandByAction<");
+        assert_eq!(notices(declared), [""; 0]);
+        let [message] = &notices(source)[..] else {
+            panic!("one notice for {field}")
         };
-        assert!(message.contains("The field `order`"), "{message}");
+        let hint = format!("declare `{field}` with `CommandByAction`");
+        assert!(message.contains(&hint), "{message}");
     }
     // A text that the pattern puts together is no command in either case.
-    let composed = source(quiet, "Bakery", "`Please: ${s.order}`");
+    let composed = bakery("TrustedActionWrite", "`Please: ${s.order}`");
     assert_eq!(notices(composed), [""; 0]);
+}
+
+#[test]
+fn a_plan_names_the_text_fields_in_which_a_press_gives_a_command() {
+    let commands = |source: &str| {
+        let compiled = accepted(source);
+        let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
+        let name = |column: &FieldUse| {
+            let fields = &compiled.updated_lock.fields[&column.relation.0].active;
+            let mut names = fields.iter().filter(|(_, id)| **id == column.field.0);
+            names.next().unwrap().0.clone()
+        };
+        let mut found = Vec::new();
+        for actions in plan.interface.commands.values() {
+            for (action, columns) in actions {
+                assert_eq!(*action, "Order".into());
+                found.extend(columns.iter().map(name));
+            }
+        }
+        found
+    };
+    assert_eq!(commands(&bakery("CommandByAction", "s.order")), ["order"]);
+    assert_eq!(commands(&bakery_with_rows("CommandByAction")), ["text"]);
+    let none = commands(&bakery("TrustedActionWrite", "s.order"));
+    assert_eq!(none, [""; 0]);
+    // The author can require more evidence of the page.
+    let more = bakery("CommandByAction", "s.order")
+        .replace(r#""Bakery">;"#, r#""Bakery",["Bakery","Reviewed"]>;"#)
+        .replace(r#"integrity="Bakery""#, r#"integrity="Bakery Reviewed""#);
+    assert_eq!(commands(&more), ["order"]);
+}
+
+/// A stored value has one label, so a text inside it has no claim of its own.
+#[test]
+fn a_command_needs_a_field_that_is_a_text() {
+    for (ty, value) in [
+        ("Default<string[],[]>", r#"["Order bread"]"#),
+        ("{text:string}|undefined", r#"{text:"Order bread"}"#),
+        ("Default<{urgent:boolean}[],[]>", "ROWS"),
+    ] {
+        let source = bakery("CommandByAction", r#""Bake.""#)
+            .replace(r#"Default<string,"">"#, ty)
+            .replace(r#"s.order="Order bread""#, &format!("s.order={value}"))
+            .replace("s.order=ROWS", "s.order.push({urgent:true})")
+            .replace(r#"s.order===""?undefined:"#, "");
+        let CompileResponse::Rejected(errors) = compile(&source) else {
+            panic!("{ty} is no text")
+        };
+        let message = &errors[0].message;
+        assert!(message.contains("`CommandByAction` on"), "{message}");
+    }
 }
 
 /// The words of a control can be a command only where its template fixes all of
@@ -1495,14 +1511,14 @@ fn a_control_has_the_words_that_its_template_fixes() {
         ("Order <cf-chip label=\"rye\" />", "Order"),
         ("", "Order"),
     ] {
-        let source = r#"import {UI,handler,pattern,type Default,type PatternState,type TrustedActionWriteWithIntegrity} from "@commonfabric/pattern-language";
+        let source = r#"import {UI,handler,pattern,type CommandByAction,type Default,type PatternState} from "@commonfabric/pattern-language";
 interface State {
-  order: TrustedActionWriteWithIntegrity<Default<string,"">,typeof place,"Order","Bakery",["Bakery","DirectCommand"]>;
+  order: CommandByAction<Default<string,"">,typeof place,"Order","Bakery">;
   kind: Default<string,"rye">;
 }
 const place=handler<void,State>((_,s)=>{s.order="Order bread";});
 export default pattern((s: PatternState<State>)=>({
-  [UI]:<main data-ui-pattern="Bakery" data-ui-event-integrity="Bakery DirectCommand">
+  [UI]:<main data-ui-pattern="Bakery" data-ui-event-integrity="Bakery">
     <button data-ui-action="Order" onClick={place(s)}>CONTROL</button></main>
 }));"#;
         let compiled = accepted(&source.replace("CONTROL", control));

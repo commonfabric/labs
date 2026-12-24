@@ -1140,8 +1140,7 @@ collaboration were compared against the real-time targets:
   default), the plan may declare its own reviewed bindings. This exception
   applies only to the verified template and grants no trust in the plan
   for other purposes. An explicitly configured binding constrains the
-  inputs in both modes. Where the deployment admits a control, a press on it
-  can also give an agent a command (LABEL-129).
+  inputs in both modes.
 - **CLIENT-71.** A policy that requires a further proof of presence refuses
   the action when no verifier for that proof is configured.
 - **CLIENT-72.** Authorization, grants, and labels are evaluated at commit

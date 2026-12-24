@@ -188,6 +188,20 @@ impl Worker {
         self.pages.get_mut().page.lock().expect("index page").take();
         self.changed = None;
     }
+
+    /// Notes the presses that began a change of this space, for the rules of
+    /// other spaces that read it. After a restart those rules see none, and
+    /// their runs get the text as background.
+    fn pressed(&self, presses: &[String]) {
+        if !presses.is_empty()
+            && let Some(directory) = self.directory.upgrade()
+        {
+            let mut pressed = directory.pressed.lock().expect("presses");
+            let known = pressed.entry(self.space_id).or_default();
+            known.extend(presses.iter().cloned());
+        }
+    }
+
     pub(super) fn directory_mount(
         &self,
         peer: &super::Peer,

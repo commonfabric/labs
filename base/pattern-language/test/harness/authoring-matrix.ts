@@ -359,7 +359,7 @@ export const excludedAuthoringExports = new Map<string, string>([
     "CFC schema projection helpers for the cell-based authoring API",
   ),
   ...excluded(
-    "TrustedActionUiContract TrustedActionWrite TrustedActionWriteWithIntegrity WritePolicyAnyOf",
+    "CommandByAction TrustedActionUiContract TrustedActionWrite TrustedActionWriteWithIntegrity WritePolicyAnyOf",
     "CFC writer contracts checked by authoring-types.tsx and the native compiler",
   ),
 ]);

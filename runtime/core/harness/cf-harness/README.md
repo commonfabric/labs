@@ -152,9 +152,10 @@ these fields.
 | `progress_ms` | The minimum interval between progress writes in milliseconds. The default is 1000.                                                                                                                                                              |
 
 A prompt part is a direct command where the requester gave exactly this text by
-a press on a control that declares it (`LABEL-129`). The run can then make
-changing calls. A press counts for one run: the harness records it in its store.
-Two harnesses with separate stores can each accept the same press.
+the press that started the run, in a field that declares it (`LABEL-129`). The
+run can then make changing calls. A press counts for one run: the harness
+records it in its store. If one press starts two runs, two harnesses with
+separate stores can each accept it once.
 
 No other part is a command, whoever wrote its text. A part whose label names
 another person or an outside source is quoted material, and every other part is

@@ -8,6 +8,7 @@ use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::trusted::{self, Refusal, Request, SessionCrypto, Transaction};
 use commonfabric_core_kernel::{CommandCapture, IntegrityAtom};
 use commonfabric_core_oplib::text::is_whitespace;
+use commonfabric_core_verify::VerifiedPlan;
 
 /// Host snapshot for the reviewed action. The template commits to the
 /// handler and the ordered tuple, independently of the plan hash.
@@ -330,33 +331,31 @@ impl Session {
     }
 
     /// Records the commands of the press that `verify_template` just admitted.
-    /// A surface that does not declare `DirectCommand` gives none.
     pub fn give_command(&mut self, command: GivenCommand) {
-        // SPEC-PENDING https://github.com/commonfabric/specs/pull/169
-        let review = self.template_review.as_ref();
-        let declared = review.is_some_and(|(.., contract)| contract.gives_commands());
-        self.command = declared.then(|| command.into());
+        self.command = Some(command.into());
     }
 
-    /// Whether the press of this event gave a command.
-    pub(crate) fn gives_command(&self) -> bool {
+    /// Whether the press that `handler` answers in this event gives a command in
+    /// `column`. The field has to declare this control with `CommandByAction`.
+    pub(crate) fn commands_in(
+        &self,
+        plan: &VerifiedPlan<'_>,
+        handler: ir::HandlerId,
+        ingress: u64,
+        column: &ir::FieldUse,
+    ) -> bool {
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/169
         self.command.is_some()
+            && self.template_review.as_ref().is_some_and(|(p, h, i, c)| {
+                (*p, *h, *i) == (plan.hash(), handler, ingress)
+                    && plan.interface.commands_in(handler, &c.action, column)
+            })
     }
 
     /// The claim that the sender gave exactly this text as a command, with the
-    /// press that `handler` answers in this event.
-    pub(crate) fn command(
-        &self,
-        plan: ir::PlanHash,
-        handler: ir::HandlerId,
-        ingress: u64,
-        text: &ir::Text,
-    ) -> Option<IntegrityAtom> {
+    /// press of this event.
+    pub(crate) fn command(&self, text: &ir::Text) -> Option<IntegrityAtom> {
         let command = self.command.as_ref()?;
-        let (p, h, i, _) = self.template_review.as_ref()?;
-        if (*p, *h, *i) != (plan, handler, ingress) {
-            return None;
-        }
         let text = String::from_utf16(&text.to_utf16()).ok()?;
         let capture = command.captures.get(&sha256(text.as_bytes()))?;
         Some(IntegrityAtom::PromptSlotBound(Box::new(capture.clone())))

@@ -101,6 +101,18 @@ impl PolicyDef {
         atoms.filter_map(|atom| atom.ui_contract().or_else(|| atom.writer()?.1))
     }
 
+    /// Whether this policy lets `handler` write after a press on `action`.
+    pub fn admits_press(&self, handler: HandlerId, action: &Text) -> bool {
+        let is = |contract: &UiContract| Text::from(contract.action.as_str()) == *action;
+        let clauses = self.authorized_writers.iter().flat_map(|c| &c.clauses);
+        let mut atoms = clauses.flat_map(|clause| &clause.alternatives);
+        atoms.any(|atom| match atom.writer() {
+            Some((id, Some(contract))) => id == handler && is(&contract),
+            Some((id, None)) => id == handler && self.actions().any(|c| is(&c)),
+            None => false,
+        })
+    }
+
     /// Returns a mandatory write condition independently of handler alternatives.
     pub fn condition(&self, kind: u32) -> Option<&PolicyAtom> {
         self.authorized_writers
@@ -174,16 +186,6 @@ impl PolicyAtom {
 }
 
 impl UiContract {
-    /// The certification by which a surface declares that its controls give
-    /// commands to agents (LABEL-129).
-    pub const DIRECT_COMMAND: &str = "DirectCommand";
-
-    /// Whether a press on a control of this surface gives a command.
-    pub fn gives_commands(&self) -> bool {
-        let mut names = self.required_event_integrity.iter();
-        names.any(|name| name == Self::DIRECT_COMMAND)
-    }
-
     fn decode(parameters: &[AtomParameter]) -> Option<Self> {
         let [action, pattern, integrity] = parameters else {
             return None;

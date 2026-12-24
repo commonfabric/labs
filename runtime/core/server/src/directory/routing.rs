@@ -1093,11 +1093,20 @@ impl Live {
 
 // Only a live verified session can supply narrowed authority. Persist
 // its identity and attribution, never a reusable credential.
-#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct RuleWriter {
     pub actor: PrincipalId,
     pub session: Option<SpaceId>,
     pub proof: Option<commonfabric_core_store::space::Provenance>,
+    /// The presses that began the chain of the change, by their `press_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presses: Vec<String>,
+}
+
+/// Names the event of a press. A space never uses an event number twice, also
+/// not after a restore.
+pub(super) fn press_id(space: SpaceId, ingress: u64) -> String {
+    format!("{}/{ingress}", crate::auth::hex(&space))
 }
 
 impl RuleWriter {
@@ -1112,7 +1121,13 @@ impl RuleWriter {
                 })
                 .map(|p| p.id),
             proof: peer.and_then(Peer::provenance),
+            presses: vec![],
         }
+    }
+
+    /// Whether the other change came from the same person and session.
+    pub(super) fn same_session(&self, other: &Self) -> bool {
+        (self.actor, self.session, &self.proof) == (other.actor, other.session, &other.proof)
     }
 }
 
@@ -2771,8 +2786,12 @@ impl Shared {
     pub(super) fn invalidate_from(
         self: &Arc<Self>,
         home: SpaceId,
-        writer: Option<RuleCause>,
+        mut writer: Option<RuleCause>,
     ) -> HostResult<()> {
+        let presses = self.pressed.lock().unwrap().remove(&home);
+        if let (Some(cause), Some(presses)) = (&mut writer, presses) {
+            cause.writer.presses = presses.into_iter().collect();
+        }
         let cut = self.unpublished_cut(home);
         let (ranks, rule_targets) = self.delivery_graph(home, cut.is_some())?;
         let targets = if writer.is_some() && cut.is_some() {
@@ -3335,7 +3354,7 @@ impl Shared {
         let peer = turn
             .peer
             .as_deref()
-            .filter(|p| RuleWriter::new(p.session.principal, Some(p)) == *writer);
+            .filter(|p| RuleWriter::new(p.session.principal, Some(p)).same_session(writer));
         // The source can change while the rules wait for a turn.
         let current = turn.current && !self.catalog.superseded(&turn.cause)?;
         let _use = self.authority.read().expect("authority turn");
@@ -13522,6 +13541,7 @@ export default pattern((s: PatternState<State>) => {{
                 &mut session,
                 None,
                 None,
+                [1; 32],
             );
             assert_eq!(refused.err(), Some(expected));
         }
@@ -17627,7 +17647,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let dir = tempfile::tempdir()?;
         let source = [1; 32];
         let target = [2; 32];
-        let first = RuleWriter::new(PrincipalId([3; 32]), None);
+        let mut first = RuleWriter::new(PrincipalId([3; 32]), None);
+        first.presses = vec![press_id(source, 7)];
         let next = RuleWriter::new(PrincipalId([4; 32]), None);
         let catalog = Catalog::open(dir.path(), false)?;
         for (cut, writer) in [(1, &first), (1, &next), (2, &next)] {
@@ -17637,8 +17658,10 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let catalog = Catalog::open(dir.path(), false)?;
         let causes = catalog.pending_rules(None)?;
         assert_eq!(causes.len(), 2);
-        assert_eq!(causes[0].writer.actor, first.actor);
-        assert_eq!(causes[1].writer.actor, next.actor);
+        for (cause, writer) in causes.iter().zip([&first, &next]) {
+            assert!(cause.writer.same_session(writer));
+            assert_eq!(cause.writer.presses, writer.presses);
+        }
         Ok(())
     }
 

@@ -115,6 +115,26 @@ impl Store {
         )
     }
 
+    /// The presses among the events that began the chain of `batch`, whose
+    /// change the rules of this space follow.
+    pub fn chain_presses(&self, batch: u64) -> Result<Vec<u64>> {
+        // The table exists from the first press on.
+        let exists: Vec<bool> = self.db.query(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='reviewed_origins')",
+            [],
+            |r| r.get(0),
+        )?;
+        if exists != [true] {
+            return Ok(vec![]);
+        }
+        self.db.query(
+            "SELECT ingress FROM rule_origins JOIN reviewed_origins USING(ingress)
+             WHERE source=? ORDER BY ingress",
+            [batch as i64],
+            |r| r.get(0),
+        )
+    }
+
     /// Whether an event that `batch` caused has not been sent.
     pub fn holds_issues(&self, batch: u64) -> Result<bool> {
         let held: Vec<bool> = self.db.query(
@@ -318,6 +338,48 @@ mod tests {
             .unwrap();
         assert_eq!(store.request_causes(&[7; 32]).unwrap(), people);
         assert_eq!(store.request_causes(&[8; 32]).unwrap(), []);
+    }
+
+    /// Batch 10 has a press and another event. Its rules commit batch 11, whose
+    /// rules follow the same press. Batch 12 comes from a later event.
+    #[test]
+    fn a_chain_keeps_its_press_after_a_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("space");
+        let mut store = Store::open(&file).unwrap();
+        store.install_origins().unwrap();
+        assert_eq!(store.chain_presses(10).unwrap(), [0u64; 0]);
+        let sent = |db: &Database, ingress: u8, batch: u64| {
+            let row = params![ingress, [1u8; 32], [ingress; 68], [ingress; 32], batch];
+            db.execute("INSERT INTO events VALUES(?,?,?,?,?,x'00')", row)
+        };
+        let scan = |db: &Database, ingress: u8, batch: u64| {
+            let row = params![ingress, [1u8; 32], [ingress; 68], batch];
+            db.execute("INSERT INTO events VALUES(?,?,?,NULL,?,NULL)", row)
+        };
+        store
+            .transact(|db, _| {
+                sent(db, 1, 10)?;
+                sent(db, 2, 10)?;
+                scan(db, 3, 10)
+            })
+            .unwrap();
+        store.write(|w| w.record_reviewed_origin(1)).unwrap();
+        store
+            .transact(|db, _| {
+                db.execute(
+                    "UPDATE events SET batch=11,outcome=x'00' WHERE ingress=3",
+                    [],
+                )?;
+                scan(db, 4, 11)?;
+                sent(db, 5, 12)?;
+                scan(db, 6, 12)
+            })
+            .unwrap();
+        store.park().unwrap();
+        let store = Store::open(file).unwrap();
+        let presses = [10, 11, 12].map(|batch| store.chain_presses(batch).unwrap());
+        assert_eq!(presses, [vec![1], vec![1], vec![]]);
     }
 
     #[test]

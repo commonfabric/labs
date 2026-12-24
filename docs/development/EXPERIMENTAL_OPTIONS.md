@@ -15,8 +15,7 @@ The compiled-row server owns `require_plan_endorsement` in `creation.json`.
 The temporary default is `false`. A pattern can declare a trusted action on
 its own verified template. Set it to `true` to require deployment approval
 of the plan hash or the specific binding. Both modes require a signed
-gesture. The flag also decides which controls can give an agent a command.
-See [reviewed pattern actions](cf.md#reviewed-pattern-actions).
+gesture. See [reviewed pattern actions](cf.md#reviewed-pattern-actions).
 Remove the flag when the server can enforce the agreed trust policy for
 installed plans and their successors without a deployment allowlist.
 

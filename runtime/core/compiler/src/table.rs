@@ -141,6 +141,7 @@ pub fn language() -> Table {
         ("CfcUserSurfaceInputAtom", "type", &[0][..]),
         ("CfcVouchedChannelExternalIngestAtom", "type", &[0][..]),
         ("Collection", "type", &[1][..]),
+        ("CommandByAction", "type", &[5][..]),
         ("Confidential", "type", &[2][..]),
         ("CurrentPrincipal", "type", &[0][..]),
         ("Default", "type", &[2][..]),

@@ -246,6 +246,7 @@ test("CFC API surface preserves the authored runtime value shape", () => {
     "WritePolicyAnyOf",
     "TrustedActionWriteWithIntegrity",
     "TrustedActionWrite",
+    "CommandByAction",
     "TrustedActionUiContract",
     "ExactCopy",
     "ProjectionPath",
