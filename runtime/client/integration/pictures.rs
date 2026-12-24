@@ -2,7 +2,7 @@
 //! host's name resolves to a public address, so every check on the address runs
 //! as it does on a deployment, and no request leaves the machine (T-CLIENT-26).
 
-use commonfabric_core_fetch::{Error, Network, Reply};
+use commonfabric_core_fetch::{Error, Hold, Network, Reply};
 use commonfabric_core_server::{
     HostResult,
     compile::CompileMode,
@@ -25,7 +25,7 @@ const PICTURE: &[u8] =
 struct Outside(SocketAddr);
 
 impl Network for Outside {
-    fn resolve<'a>(&'a self, host: &'a str, port: u16) -> Reply<'a, Vec<SocketAddr>> {
+    fn resolve<'a>(&'a self, host: &'a str, port: u16, _: Hold) -> Reply<'a, Vec<SocketAddr>> {
         Box::pin(async move {
             match host {
                 "pictures.example" => Ok(vec![SocketAddr::from(([93, 184, 216, 34], port))]),
