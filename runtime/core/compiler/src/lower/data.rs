@@ -1767,12 +1767,21 @@ impl<'a> Lower<'a, '_> {
         evaluate.branch.extend(left.trace.iter().cloned());
         let mut trace = left.trace.clone();
         let null = self.admits_null(left.ty);
+        // Such a literal can leave out fields that the other record has.
+        let record = !truth
+            && !and
+            && matches!(
+                right.get_inner_expression(),
+                Expression::ObjectExpression(_)
+            )
+            && !self.is_row(&left)
+            && matches!(self.graph.checked(&f.file, span)?, Ty::Record(_));
         let other = if truth {
             self.condition(&mut evaluate, right)?
         } else if self.undefined(f, right) {
             let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
             evaluate.push(ty, Operation::OptionalNone, Trace::new())
-        } else if null && op == "??" {
+        } else if null && op == "??" || record {
             let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
             self.expected(&mut evaluate, right, ty)?
         } else {
@@ -1816,7 +1825,16 @@ impl<'a> Lower<'a, '_> {
                 } else {
                     left
                 };
-                self.cast_value(&mut keep, value, ty, expression.left.span())?
+                let place = expression.left.span();
+                if record {
+                    let value = self.present(&mut keep, value)?;
+                    let left = expression.left.get_inner_expression().span();
+                    let checked = self.graph.checked(&f.file, left)?.present().clone();
+                    self.convert_checked_value(&mut keep, value, ty, Some(&checked))
+                        .map_err(|error| self.locate(&f.file, place, error))?
+                } else {
+                    self.cast_value(&mut keep, value, ty, place)?
+                }
             };
             (Box::new(keep.arm(ty, Some(first.id))), first.allocations)
         };
