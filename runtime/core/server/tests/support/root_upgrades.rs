@@ -766,7 +766,7 @@ async fn a_limited_session_gets_no_private_value_before_a_homes_first_shared_row
     let modules = [("main.tsx", OWN_TITLE)];
     let bindings = |lock: &PlanLock| [(input(lock, "title"), text("first title"))].into();
     let (frame, lock, space) =
-        install_instance(&server, 1, "main.tsx", &modules, bindings, true).await;
+        install_with(&server, 1, "main.tsx", &modules, bindings, true, Some("[]")).await;
     let Value::Bytes(root) = result(&frame) else {
         panic!("{frame:?}")
     };

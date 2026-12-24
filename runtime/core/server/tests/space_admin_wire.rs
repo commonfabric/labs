@@ -1349,6 +1349,22 @@ async fn install_instance(
     ) -> std::collections::BTreeMap<u32, Value>,
     rooted: bool,
 ) -> (FrameMessage, commonfabric_core_compiler::PlanLock, Space) {
+    install_with(server, number, entry, modules, bindings, rooted, None).await
+}
+
+/// Installs an instance as `install_instance` does. The setup of a home also
+/// names the texts of its first rows in `texts`, as JSON.
+async fn install_with(
+    server: &Server,
+    number: u8,
+    entry: &str,
+    modules: &[(&str, &str)],
+    bindings: impl FnOnce(
+        &commonfabric_core_compiler::PlanLock,
+    ) -> std::collections::BTreeMap<u32, Value>,
+    rooted: bool,
+    texts: Option<&str>,
+) -> (FrameMessage, commonfabric_core_compiler::PlanLock, Space) {
     use commonfabric_core_compiler::PlanLock;
     use commonfabric_core_ir::plan::LineageId;
 
@@ -1393,9 +1409,8 @@ async fn install_instance(
         (3, Value::Bool(rooted)),
     ]
     .into();
-    if rooted && number == 1 {
-        // The setup of a home also names the texts of its first rows.
-        args.insert(4, Value::Bytes(b"[]".to_vec()));
+    if let Some(texts) = texts {
+        args.insert(4, Value::Bytes(texts.into()));
     }
     let args = arguments(&args).unwrap();
     let frame = invoke(
