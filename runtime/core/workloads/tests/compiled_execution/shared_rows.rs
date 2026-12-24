@@ -595,11 +595,11 @@ fn cells(row: &Datum) -> Vec<String> {
     let Value::Record(fields) = &*row.value else {
         panic!("{row:?}")
     };
-    let text = |(_, field): (_, &Datum)| match unwrap_present((*field.value).clone()) {
+    let text = |field: &Datum| match unwrap_present((*field.value).clone()) {
         Value::Number(value) => f64::from_bits(value.bits()).to_string(),
         value => panic!("{value:?}"),
     };
-    fields.iter().map(text).collect()
+    fields.values().map(text).collect()
 }
 
 /// Shows `body` once for each number `k` below `count`, through a fixed list.
@@ -723,7 +723,7 @@ fn a_private_value_stays_private_beside_many_others() {
         };
         // The rows receive the last two values in one record, which has the
         // label of everything that was read for it.
-        let labels = fields.iter().map(|(_, field)| &field.label);
+        let labels = fields.values().map(|field| &field.label);
         let expected = (0..63).map(|k| if k < 61 { &public } else { &private });
         assert!(labels.eq(expected), "{fields:?}");
     }
