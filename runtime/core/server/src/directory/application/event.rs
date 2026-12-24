@@ -2782,6 +2782,8 @@ impl Execution<'_> {
                             (id, interface, &mut mark),
                             target,
                             (&mut labels, &mut Default::default()),
+                            // An event can name the instance that it is sent to.
+                            &Trail::outside(),
                         )
                         .ok_or(ReasonClass::NotFound)
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
