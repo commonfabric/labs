@@ -16490,11 +16490,18 @@ export const Relay=pattern((s:PatternState<State>)=>{
 
     /// A directory whose spaces have rules that read other spaces.
     fn open_watched(dir: &std::path::Path) -> HostResult<super::super::Directory> {
+        open_with_services(dir, Default::default())
+    }
+
+    fn open_with_services(
+        dir: &std::path::Path,
+        services: Arc<crate::connectors::Registry>,
+    ) -> HostResult<super::super::Directory> {
         let policy = super::super::CreationPolicy {
             default: Some(3),
             ..Default::default()
         };
-        super::super::Directory::open(dir, policy)
+        super::super::Directory::with_effects(dir, policy, services)
     }
 
     impl RuleSpace {
@@ -16591,6 +16598,9 @@ export const Relay=pattern((s:PatternState<State>)=>{
                     demand_installer: model.then_some(creator.session.principal),
                 }];
                 if name == "harness" {
+                    // What a delegated session causes is private to its person.
+                    let person = crate::auth::did(&creator.session.principal.0);
+                    spec.ceiling = vec![vec![commonfabric_core_kernel::Atom::User(person)]];
                     spec.integrity =
                         vec![commonfabric_core_kernel::IntegrityAtom::PolicyCertified {
                             policy_id: name.into(),
@@ -16613,10 +16623,7 @@ export const Relay=pattern((s:PatternState<State>)=>{
             }
             turn.slot.live.as_mut().unwrap().application.effects = Arc::new(registry);
             self.edit(shared, turn, |store| {
-                let mut labels = LabelStore::open(store)?;
-                // The space keeps its grants over a restart, but not its services.
-                grants.retain(|grant| labels.grant(&grant.id).is_none());
-                labels.write(store, |tx| {
+                LabelStore::open(store)?.write(store, |tx| {
                     grants
                         .into_iter()
                         .try_for_each(|grant| tx.record_grant(grant))
@@ -17321,6 +17328,7 @@ export const Reader=pattern((s:PatternState<State>)=>{
             turn.slot.wake(&directory.shared, space.id)?;
             space.connect_services(&directory.shared, &mut turn, &creator, &services, &asked)?;
             space.submit(&directory.shared, &mut turn, 1, &peer, "add")?;
+            assert!(asked.lock().unwrap().is_empty(), "{case}");
             match meanwhile {
                 BeforeAnswer::Nothing => {}
                 BeforeAnswer::Ended => drop(lease.take()),
@@ -17339,17 +17347,16 @@ export const Reader=pattern((s:PatternState<State>)=>{
                     assert_eq!(changed, 1);
                 }
                 BeforeAnswer::Restart => {
+                    let live = turn.slot.live.as_ref().unwrap();
+                    let services = live.application.effects.clone();
                     drop(turn);
                     directory.shutdown().await;
                     drop(directory);
-                    directory = open_watched(dir.path())?;
-                    let shared = &directory.shared;
-                    turn = shared.turn(space.id).await.unwrap();
-                    turn.slot.wake(shared, space.id)?;
-                    space.connect_services(shared, &mut turn, &creator, &services, &asked)?;
+                    directory = open_with_services(dir.path(), services)?;
+                    turn = directory.shared.turn(space.id).await.unwrap();
+                    turn.slot.wake(&directory.shared, space.id)?;
                 }
             }
-            assert!(asked.lock().unwrap().is_empty(), "{case}");
             // The answer arrives in a task of its own.
             directory.shared.deliver(turn);
             rules_have_run(&directory.shared).await?;
