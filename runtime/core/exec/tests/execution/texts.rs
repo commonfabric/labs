@@ -74,7 +74,9 @@ fn ends(n: usize) -> usize {
 #[test]
 fn a_loop_over_a_text_costs_its_length() {
     for (body, sum) in LOOPS {
-        let mut app = app(&format!("let sum = 0; {body} s.written = `${{sum}}`;"));
+        let mut app = app(&format!(
+            "let sum = 0; {body} s.written = JSON.stringify(sum);"
+        ));
         let mut fuel = |n: usize| {
             let run = app.load_as_reference(&"añ\u{1f600}\n".repeat(n), 10_000_000);
             assert_eq!(
@@ -102,7 +104,7 @@ fn a_text_that_grows_beyond_the_limit_ends_the_event() {
     ] {
         let mut app = app(&format!(
             "let t = \"x\"; for (let i = 0; i < {doublings}; i++) {{ {grow} }}
-             s.written = `${{t.length}}`;"
+             s.written = JSON.stringify(t.length);"
         ));
         let run = app.load_as_reference("", 1_000_000);
         let fault = run.result.err().map(|refused| refused.fault);
@@ -113,14 +115,9 @@ fn a_text_that_grows_beyond_the_limit_ends_the_event() {
 
 #[test]
 fn a_handler_reads_every_character_of_ten_thousand() {
-    let mut app = app(r#"let words = 0;
-        let inside = false;
-        for (let i = 0; i < text.length; i++) {
-          const letter = text[i] !== " ";
-          if (letter && !inside) words++;
-          inside = letter;
-        }
-        s.written = `${words}`;"#);
+    let mut app = app(r#"let spaces = 0;
+        for (let i = 0; i < text.length; i++) if (text[i] === " ") spaces++;
+        s.written = JSON.stringify(spaces);"#);
     let run = app.load(&"word é ".repeat(1_430));
     assert_eq!(app.written(&run, "written"), json::text("2860"));
 }
