@@ -1496,6 +1496,10 @@ impl<'a> Lower<'a, '_> {
                     }
                     _ => return Err(f.fail("expected a record or array")),
                 }
+                let ty = match e.get_inner_expression() {
+                    Expression::ObjectExpression(literal) => self.row_fields(f, literal, ty),
+                    _ => ty,
+                };
                 self.expected(f, e, ty)
             }
             Expression::ChainExpression(c) => {
