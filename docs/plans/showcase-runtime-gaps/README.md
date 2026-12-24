@@ -200,8 +200,9 @@ the whole page is refused with "Pattern subscription refused", for people with a
 - [x] A page whose list filters by the wished profile keeps its page, list included, for a person without a profile. For a
   profile of another shape the whole page is still lost; that is item 29.
 
-**Result at `59cb79d9d3`** (own server, Chrome, three people; the item's own code is the same at `eeb85089c1`). One point is
-open, the rest passes.
+**Result at `59cb79d9d3`** (own server, Chrome, three people). One point is open, the rest passes. At `eeb85089c1` the
+item's code for views and handlers is the same. Its check in `exec_core/outbox.rs` is gone, because `main` deleted that unused
+file (#11171). Effects were not checked here.
 - **Open: a home wish that does not fit is not logged.** `take_misfits` is called only in `server/src/exec_core/projection.rs`. A
   page that wishes from the home is composed in `server/src/directory/application`, which never reports the misfits. The
   unchanged `profile-wish` page shows its text to all three people and leaves no line in the log. This is the case that SHOW-41
