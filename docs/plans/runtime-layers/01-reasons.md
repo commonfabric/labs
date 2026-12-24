@@ -230,6 +230,40 @@ place, and its fixed text goes. *Removed:* the option `onUnavailable` in
 removing the private row changes the mark and nothing else; a member's `PerUser`
 row leaves the list of another member whole. +600 −300. Depends on 5.
 
+**7. An undo looks up the version that each row uses.** `Policy::load` in
+`store/src/history/policy.rs` collects the declarations of every pattern in the
+space, by lineage, for each undo, merge, event on a branch and restore. A part
+from the same source as an installed pattern shares its lineage, and `load` uses
+the installed version. A lineage without an installation of its own, for example
+of a card that a list creates from another pattern, has no current version, so
+`load` reads every version that the space keeps. If two of them declare a
+relation differently, it fails with `AmbiguousPlan` for the whole space. After
+labs#11040, a row of such a lineage is also refused as `unavailable` if one
+version can no longer be read. Instead, a row uses the declarations of the plan
+that its own instance runs, and `load` reads only the plans of the instances
+that the undo touches. This comes from reading the code, and the first test says
+how often it happens. *Tests,* first through the server: a list creates cards,
+once from its own source and once from a pattern of another lineage, an update
+adds a field to the card, and then somebody undoes something unrelated. In
+`store/tests/`: an undo of a card and one of an unrelated row, with an old
+version that cannot be read; two cards on two versions in one undo; a change
+that a declaration of the row's own version forbids is still refused. *A person
+notices:* after an update of the cards, "Undo" still works. +200 −60. Depends on
+labs#11040.
+
+**8. Later: a version that cannot be read takes only its own pattern from a
+branch.** Opening a branch replays its events in order. If one of them saved a
+version that the server can no longer read (`decode_branch_installation` in
+`exec/src/space_instance/admin.rs`), the whole branch is unavailable. The branch
+marks that pattern instead. It leaves out the events that ran on that version,
+and each later event that read a row which one of these wrote, and lists what it
+left out. A merge of the branch waits until a build of the server reads the
+version. *Tests:* another pattern on the branch opens and takes an event; an
+event that read a left-out row is on the list; with a build that reads the
+version, all events are back in their order. *A person notices:* on a branch
+where they tried a change, the other pages still open. +350. Depends on
+labs#11040.
+
 Plan 2 needs 5 before it stores a private field in a shared row.
 
 ## Stored data and running clients
