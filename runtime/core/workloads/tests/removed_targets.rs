@@ -337,24 +337,20 @@ type State = {
   drafts: PerUser<Default<Draft[], []>>;
   secrets: Confidential<Default<Secret[], []>, Own>;
   draft?: PerSession<Draft>;
-  secret?: PerSession<Secret>;
+  secret?: PerSession<Confidential<Secret, Own>>;
   kept?: PerUser<Draft>;
 };
 const write = handler<{ title: string }, State>(({ title }, s) => { s.drafts.push({ title }); });
 const hide = handler<{ title: string }, State>(({ title }, s) => { s.secrets.push({ title }); });
-const choose = handler<{ draft: Draft; secret: Secret }, State>(({ draft, secret }, s) => {
-  s.draft = draft;
-  s.kept = draft;
-  s.secret = secret;
-});
-const clear = handler<{ draft: Draft; secret: Secret }, State>(({ draft, secret }, s) => {
-  s.drafts.remove(draft);
-  s.secrets.remove(secret);
-});
+const choose = handler<{ draft: Draft }, State>(({ draft }, s) => { s.draft = draft; s.kept = draft; });
+const pick = handler<{ secret: Secret }, State>(({ secret }, s) => { s.secret = secret; });
+const clear = handler<{ draft: Draft }, State>(({ draft }, s) => { s.drafts.remove(draft); });
+const forget = handler<{ secret: Secret }, State>(({ secret }, s) => { s.secrets.remove(secret); });
 const next = handler<void, State>((_, s) => { s.drafts.push({ title: s.draft === undefined ? "new" : s.draft.title }); });
 export const Links = pattern((s: PatternState<State>) => ({
   drafts: s.drafts, secrets: s.secrets,
-  write: write(s), hide: hide(s), choose: choose(s), clear: clear(s), next: next(s),
+  write: write(s), hide: hide(s), choose: choose(s), pick: pick(s),
+  clear: clear(s), forget: forget(s), next: next(s),
   draft: s.draft?.title ?? "none", kept: s.kept?.title ?? "none", secret: s.secret?.title ?? "none",
 }));"#;
 
@@ -365,11 +361,13 @@ fn a_choice_of_a_row_that_only_one_person_has_becomes_empty() {
         r#"
   ada.sends(page.write, { title: "D" }),
   ada.sends(page.hide, { title: "S" }),
-  ada.sends(page.choose, ({ read }) => ({ draft: read(page.drafts)[0], secret: read(page.secrets)[0] })),
+  ada.sends(page.choose, ({ read }) => ({ draft: read(page.drafts)[0] })),
+  ada.sends(page.pick, ({ read }) => ({ secret: read(page.secrets)[0] })),
   ada.sees(page.draft, "D"),
   ada.sees(page.kept, "D"),
   ada.sees(page.secret, "S"),
-  ada.sends(page.clear, ({ read }) => ({ draft: read(page.drafts)[0], secret: read(page.secrets)[0] })),
+  ada.sends(page.clear, ({ read }) => ({ draft: read(page.drafts)[0] })),
+  ada.sends(page.forget, ({ read }) => ({ secret: read(page.secrets)[0] })),
   ada.sees(page.draft, "none"),
   ada.sees(page.kept, "none"),
   ada.sees(page.secret, "none"),
