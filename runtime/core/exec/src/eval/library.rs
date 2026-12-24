@@ -17,7 +17,7 @@ use commonfabric_core_kernel::TimedLabel;
 use commonfabric_core_oplib::{
     Fuel,
     collections::{self, Data, Error},
-    profile::{Answer, Operand, RegExp, Shape, operation},
+    profile::{Answer, BootstrapLibraryOp, Operand, RegExp, Shape, operation},
     value::ScalarValue,
 };
 
@@ -114,6 +114,14 @@ fn typed(
     })
 }
 
+/// Runs an operation that only chooses and orders elements, see
+/// [`BootstrapLibraryOp::choose`].
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub(crate) fn choose(id: LibraryOpId, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data, RunFault> {
+    fuel.charge(1).map_err(fault)?;
+    BootstrapLibraryOp::choose(id.0, args, fuel).map_err(library_fault)
+}
+
 /// Runs a JSON operation whose constant operand is the shape of its type.
 pub(crate) fn json(
     plan: &ExecutablePlan,
@@ -175,7 +183,7 @@ fn library_fault(error: Error) -> RunFault {
     }
 }
 
-fn to_data(datum: &Datum) -> Result<Data, RunFault> {
+pub(crate) fn to_data(datum: &Datum) -> Result<Data, RunFault> {
     Ok(match &*datum.value {
         Value::Undefined => collections::UNDEFINED,
         Value::Null => Data::Null,
@@ -227,7 +235,6 @@ fn from_data(data: Data, label: &TimedLabel) -> Result<Value, RunFault> {
 mod tests {
     use super::*;
     use commonfabric_core_kernel::LabelDictionary;
-    use commonfabric_core_oplib::profile::BootstrapLibraryOp;
 
     #[test]
     fn entries_produce_typed_pairs_under_the_operation_label() {
