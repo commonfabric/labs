@@ -627,7 +627,7 @@ const REPORTED_SOURCES: usize = 1000;
 /// A source that the model of a run was shown, with the calls that read it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ReportedSource {
-    /// The source, and whether the model was shown all of it.
+    /// The source, and whether one of the calls showed the model all of it.
     #[serde(flatten)]
     pub read: SourceRead,
     /// The label of the outcome that showed it. Absent where the outcome had
@@ -683,8 +683,9 @@ impl ReportedSources {
             let known = self
                 .listed
                 .iter_mut()
-                .find(|listed| listed.read == read && listed.label == raw.label);
+                .find(|listed| listed.read.source == read.source && listed.label == raw.label);
             if let Some(known) = known {
+                known.read.whole |= read.whole;
                 if known.calls.last() != Some(&outcome.record.call) {
                     known.calls.push(outcome.record.call.clone());
                 }

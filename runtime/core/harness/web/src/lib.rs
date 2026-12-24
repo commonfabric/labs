@@ -122,9 +122,7 @@ async fn fetch(
                         correctable: (400..500).contains(&status),
                     }
                 });
-                if outcome.disposition == Disposition::Ok {
-                    outcome.sources = vec![page];
-                }
+                outcome.sources = vec![page];
                 outcome.origin = Some(origin);
                 outcome.raw = Some(Content::Inline(
                     json!({"status":status,"media":media,"text":text}),

@@ -225,6 +225,19 @@ async fn t_tool_8_rechecks_each_redirect_and_bounds_the_chain() {
 }
 
 #[tokio::test]
+async fn tool_6_a_page_that_answers_with_an_error_is_a_source_too() {
+    let stub = Stub::new(vec![vec![PUBLIC]]).await;
+    let reply = "404 Not Found\r\nContent-Type: text/plain\r\n\r\nNo rye today";
+    let out = stub.serve(&[reply], 100).await.unwrap();
+    assert!(matches!(out.disposition, Disposition::Failed { .. }));
+    assert_eq!(out.view.unwrap().text, [Span::Text("No rye today".into())]);
+    assert_eq!(
+        out.sources,
+        [SourceRead::page(URL.into(), Digest::of(b"No rye today"))]
+    );
+}
+
+#[tokio::test]
 async fn t_tool_8_rejects_the_whole_response_outside_the_bounds() {
     for reply in [
         "200 OK\r\nContent-Type: application/foo/bar+json\r\n\r\nabc",

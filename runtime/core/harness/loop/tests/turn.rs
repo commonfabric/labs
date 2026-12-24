@@ -3170,7 +3170,15 @@ async fn tool_6_the_report_lists_what_the_run_showed_its_model() {
     let returned = [
         ("rye, oat", secret("alice"), page(0, 2, true)),
         ("spelt", secret("alice"), page(2, 1, false)),
-        ("07:00", Label::default(), hours.clone()),
+        // The first call shows a part of this page, and a later one all of it.
+        (
+            "07",
+            Label::default(),
+            SourceRead {
+                whole: false,
+                ..hours.clone()
+            },
+        ),
         // The model is shown the first 16 bytes.
         (
             "Twelve loaves of rye for Saturday.",

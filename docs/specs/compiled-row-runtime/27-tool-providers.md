@@ -103,11 +103,14 @@ trait Provider {
   The terminal report lists every resource a run's outcomes named. It also
   lists the sources that the run's model was shown, each once for a
   revision, with the label of the outcome and the calls that read it. A
-  source is partial there where the loop cut the view. A withheld outcome
-  adds none. A report lists at most 1,000 sources and counts the reads it
-  left out. A child's sources are in the child's own report. A tool that
-  cannot tell what it read, as a shell command cannot, names no source. So
-  a list that lacks a source does not show that the run did not read it.
+  source is partial there unless one of the calls showed all of it, and a
+  view that the loop cut shows a part. A failed outcome with a view, such
+  as a page that answers with an error, names its source too. A withheld
+  outcome adds none. A report lists at most 1,000 sources and counts the
+  reads it left out. A child's sources are in the child's own report. A
+  tool that cannot tell what it read, as a shell command cannot, names no
+  source. So a list that lacks a source does not show that the run did not
+  read it.
 - **TOOL-7.** A model view names a referent by its position in the list of
   referents and holds no address and no identifier. The loop puts a handle
   at each position (AGENT-35). The raw output holds the addresses.
