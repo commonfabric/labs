@@ -740,13 +740,12 @@ impl Frame {
             })
             .ok_or("Unknown export")?;
         let mut datum = checked(row.field(column.field))?.clone();
+        // The reader gets the value whole, so it keeps its integrity (LABEL-116).
         for shape in [&row.record.label, &output.existence] {
-            if shape != &labels.public() {
-                datum.label = labels.join_ids(&datum.label, shape)?;
-            }
+            datum.label = labels.observe(&datum.label, shape)?;
         }
         if let Some(floor) = floor {
-            datum.label = labels.join_ids(&datum.label, floor)?;
+            datum.label = labels.declare(&datum.label, floor)?;
         }
         // A direct singleton copy carries the original field's evidence. Comparing
         // the resulting words alone cannot distinguish a copy from a computation.
