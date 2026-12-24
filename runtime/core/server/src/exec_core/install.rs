@@ -149,11 +149,20 @@ impl DirectoryInputs {
         &self,
         snapshot: &binding::Snapshot<'_>,
         labels: &mut LabelStore,
+        assets: &PlanAssets,
         live: impl Fn(Id) -> bool,
     ) -> binding::Result<Option<inputs::References>> {
+        let plan = |hash| {
+            Ok(match assets.installed_plan(hash) {
+                Some(asset) => Some(Declared::Verified(asset.clone())),
+                None => snapshot
+                    .plan_bytes(hash)?
+                    .and_then(|bytes| declared(hash, &bytes)),
+            })
+        };
         let mut references = inputs::References::new();
         for (&input, binding) in self.external() {
-            let Some(reference) = inputs::reference(snapshot, labels, binding, &live)? else {
+            let Some(reference) = inputs::reference(snapshot, labels, binding, plan, &live)? else {
                 return Ok(None);
             };
             references.insert(input, reference);
@@ -162,13 +171,17 @@ impl DirectoryInputs {
     }
 
     /// Validates a complete snapshot before exposing its roles and input addresses.
-    fn configure(&mut self, plan: &ExecutablePlan) -> BTreeMap<InputId, FieldUse> {
+    fn configure(
+        &mut self,
+        plan: &ExecutablePlan,
+        labels: Option<&LabelStore>,
+    ) -> BTreeMap<InputId, FieldUse> {
         let mut policy = BrowserPolicy {
             instance: self.instance,
             ..Default::default()
         };
         if let (Some(bindings), Some(references)) = (&self.bindings, &self.references)
-            && let Some(roles) = inputs::roles_with_references(plan, bindings, references)
+            && let Some(roles) = inputs::roles_with_references(plan, bindings, references, labels)
             && crate::directory::application::bind_resolved_inputs(
                 plan,
                 self.lock.as_deref(),
@@ -615,15 +628,21 @@ impl BrowserBindings {
                 return Err("Directory plan lineage mismatch".into());
             }
             let owner = *instance.id.as_bytes();
+            if labels.is_none() && inputs::uses_roles(&plan) {
+                labels = Some(LabelStore::open(store)?);
+            }
             let resolved = store.read(|snapshot| {
                 let mut bindings = snapshot.authenticated_bindings(instance)?;
                 let mut borrowed = BTreeMap::new();
                 for &relation in plan.relations.keys() {
-                    if let Some(id) =
-                        inputs::collection_owner(snapshot, &plan, relation, &mut bindings, |id| {
-                            space.live_instance(id)
-                        })?
-                    {
+                    if let Some(id) = inputs::collection_owner(
+                        snapshot,
+                        &plan,
+                        relation,
+                        &mut bindings,
+                        labels.as_ref(),
+                        |id| space.live_instance(id),
+                    )? {
                         borrowed.insert(relation, id);
                     }
                 }
@@ -657,8 +676,9 @@ impl BrowserBindings {
                     Some(labels) => labels,
                     None => labels.insert(LabelStore::open(store)?),
                 };
-                directory.references =
-                    store.read(|s| directory.resolve(s, labels, |id| space.live_instance(id)))?;
+                directory.references = store.read(|s| {
+                    directory.resolve(s, labels, &self.assets, |id| space.live_instance(id))
+                })?;
                 for (_, binding) in directory.external() {
                     if let Source::Reference(edge) = &binding.source {
                         self.reference_consumers
@@ -668,7 +688,7 @@ impl BrowserBindings {
                     }
                 }
             }
-            let inputs = directory.configure(&plan);
+            let inputs = directory.configure(&plan, labels.as_ref());
             self.installations.insert(
                 owner,
                 State {
@@ -739,7 +759,7 @@ impl BrowserBindings {
                 .as_mut()
                 .ok_or("Missing directory inputs")?;
             directory.references = store.read(|s| {
-                directory.resolve(s, labels, |id| {
+                directory.resolve(s, labels, &self.assets, |id| {
                     self.directory_instances
                         .as_ref()
                         .is_some_and(|live| live.contains(&id))
@@ -751,7 +771,7 @@ impl BrowserBindings {
                 .ok_or("Missing directory asset")?
                 .installed
                 .verified();
-            let inputs = directory.configure(&plan);
+            let inputs = directory.configure(&plan, Some(labels));
             for (input, _) in directory.external() {
                 if let Some(field) = inputs.get(input).or_else(|| state.inputs.get(input)) {
                     self.revisions.insert(

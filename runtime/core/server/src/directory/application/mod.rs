@@ -3,7 +3,8 @@
 
 mod compose;
 pub use compose::Child;
-pub(crate) use compose::{Program, unavailable_instance};
+pub(in crate::directory) use compose::{Attempt, Blocked};
+pub(crate) use compose::{Program, Trail, unavailable_instance};
 pub use inputs::attach;
 mod context;
 mod demand;
@@ -102,6 +103,7 @@ pub(super) struct Worker {
     /// Who caused the changes of a commit that no connected session makes, for
     /// the spaces that read this one.
     pub(super) response_writer: Option<super::routing::RuleWriter>,
+    response_turns: crate::connectors::Turns,
     pub(super) supplied: Arc<super::system::Supplied>,
     /// The exported verbs that need a reviewed press in this deployment.
     pub(super) reviewed: std::collections::BTreeSet<(PlanHash, VerbId)>,
@@ -119,6 +121,8 @@ pub(super) struct Worker {
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// The providers that a space behind them blocked in the current turn.
+    pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
     /// The spaces whose turns the callers of the current read hold,
     /// outermost first. Empty while this space reads for itself.
     pub held: RefCell<Vec<super::SpaceId>>,
@@ -399,6 +403,7 @@ impl Worker {
             pages: RefCell::new(core.pages()),
             space: RefCell::new(Some(core)),
             response_writer: None,
+            response_turns: Default::default(),
             supplied: policy.supplied.clone(),
             reviewed: policy.reviewed_verbs(),
             writer: Default::default(),
@@ -422,6 +427,7 @@ impl Worker {
             watching: Default::default(),
             remote_dependencies: Default::default(),
             busy_sources: Default::default(),
+            blocked: Default::default(),
             held: Default::default(),
             remote: Default::default(),
             cuts: Default::default(),
@@ -660,10 +666,10 @@ impl Live {
             .reader
             .borrow_mut()
             .read(|s| s.bindings(Id::from_bytes(instance)))?;
-        let Some(roles) = inputs::roles(&plan.plan, &bindings) else {
+        let mut labels = LabelStore::open(self.core.store())?;
+        let Some(roles) = inputs::roles(&plan.plan, &bindings, Some(&labels)) else {
             return Ok(self);
         };
-        let mut labels = LabelStore::open(self.core.store())?;
         let mut missing = Vec::new();
         for def in plan.plan.policies.values() {
             let Ok(label) = crate::exec_core::audience(def, &name, &roles) else {
@@ -728,8 +734,13 @@ impl Live {
         installed: &InstancePlan,
         skip: bool,
     ) -> Option<Projection> {
-        self.execution()
-            .composed(peer, instance, installed, skip, LabelDictionary::new(), 0)
+        self.execution().composed(
+            peer,
+            installed,
+            skip,
+            &mut LabelDictionary::new(),
+            &Trail::new(instance),
+        )
     }
 
     /// Limits the consumer before resolving the handles selected by its view.
@@ -753,10 +764,10 @@ impl Live {
             instance,
             installed,
             skip,
-            LabelDictionary::new(),
+            &mut LabelDictionary::new(),
             named,
         )?;
-        self.compose_projection(peer, installed, skip, current, 0)
+        self.compose_projection(peer, installed, skip, current, &Trail::new(instance))
     }
 }
 
@@ -853,11 +864,13 @@ impl Execution<'_> {
             instance,
             installed,
             skip,
-            LabelDictionary::new(),
+            &mut LabelDictionary::new(),
             None,
         )
     }
 
+    /// The projection takes `labels`. They stay with the caller if it fails.
+    ///
     /// `named` is the relations the request reads, or `None` to load every
     /// relation. A branch read loads every relation.
     #[allow(clippy::too_many_arguments)]
@@ -868,7 +881,7 @@ impl Execution<'_> {
         instance: [u8; 32],
         installed: &InstancePlan,
         skip: bool,
-        mut labels: LabelDictionary,
+        labels: &mut LabelDictionary,
         named: Option<cursor::Named>,
     ) -> Option<Projection> {
         let plan = &installed.plan;
@@ -1239,6 +1252,7 @@ impl Execution<'_> {
                             plan,
                             relation,
                             &mut bindings,
+                            Some(&store),
                             |source| self.core.is_some_and(|c| c.live_instance(source)),
                         )?;
                         if let Some(id) = collection {
@@ -1444,7 +1458,12 @@ impl Execution<'_> {
                 }
                 let reference = reader
                     .read(|snapshot| {
-                        inputs::reference(snapshot, &mut store, binding, |id| {
+                        let plan = |hash| {
+                            let bytes = snapshot.plan_bytes(hash)?;
+                            let plans = &self.application.plans;
+                            Ok(bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)))
+                        };
+                        inputs::reference(snapshot, &mut store, binding, plan, |id| {
                             live.core.live_instance(id)
                         })
                     })
@@ -1460,7 +1479,7 @@ impl Execution<'_> {
         }
         let uses_roles = !configured && inputs::uses_roles(plan);
         let roles = if uses_roles {
-            inputs::roles_with_references(plan, &bindings, &references)?
+            inputs::roles_with_references(plan, &bindings, &references, Some(&store))?
         } else {
             BTreeMap::new()
         };
@@ -1650,18 +1669,22 @@ impl Execution<'_> {
                     .map(|row| ConfirmedRow { relation, row }),
             );
         }
-        if !configured && installed.branch.is_none() && !plan.interface.field_scopes.is_empty() {
+        if configured || installed.branch.is_some() {
+            crate::exec_core::columns::defaults(plan, &mut rows).ok()?;
+        } else if !plan.interface.field_scopes.is_empty() {
             reader
                 .read(|s| crate::exec_core::columns::flags(s, plan, &principal, &mut rows))
                 .ok()?;
-            if let Some(peer) = peer {
+            // The merge of a branch has no live space. It reads the defaults of
+            // the fields that belong to a session.
+            if let (Some(peer), Some(core)) = (peer, self.core) {
                 let flags = peer.columns.lock().ok()?;
                 for row in &mut rows {
                     for (field, scope) in &plan.interface.field_scopes {
                         if *scope == Scope::PerSession
                             && row.relation == field.relation
                             && let Some(value) = flags.get(&(
-                                self.core?.space_id(),
+                                core.space_id(),
                                 instance,
                                 installed.hash,
                                 row.row.id,
@@ -1922,8 +1945,8 @@ impl Execution<'_> {
                 BTreeMap::new(),
             )
         } else {
-            let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
-            inputs::apply_references(plan, &references, &mut world, &mut labels)?;
+            let mut world = client::materialize(&policy, plan, rows, labels, &classes).ok()?;
+            inputs::apply_references(plan, &references, &mut world, labels)?;
             world.issue_instance = Some(Id::from_bytes(instance));
             for (relation, id) in grouped_labels {
                 let value = labels
@@ -1944,7 +1967,7 @@ impl Execution<'_> {
             world.append_positions = append_positions.into_iter().collect();
             let mut origins = BTreeMap::new();
             for item in patterns {
-                item.restore(self.live?, &mut world, &mut origins, &store, &mut labels)?;
+                item.restore(self.live?, &mut world, &mut origins, &store, labels)?;
             }
             inputs::attach(plan, &policy, &mut world)?;
             if installed.branch.is_none() {
@@ -1968,12 +1991,12 @@ impl Execution<'_> {
                         .collect();
                 }
             }
-            crate::exec_core::composition::Frame::prepare(plan, &mut world, &mut labels).ok()?;
+            crate::exec_core::composition::Frame::prepare(plan, &mut world, labels).ok()?;
             if let Some(id) = self.core.map(|c| c.space_id()) {
                 world.wishes.reset(id);
             }
             if plan.rules.keys().any(|&id| plan.reply(id).is_some()) {
-                let (caller, _) = policy.session(&session, 0, &labels).ok()?;
+                let (caller, _) = policy.session(&session, 0, labels).ok()?;
                 let host = std::rc::Rc::new(self.verified(installed, |verified| {
                     Some(Requests::new(
                         verified,
@@ -2022,7 +2045,7 @@ impl Execution<'_> {
                 }
             }
             let home_inputs = if fallback.needs_binding() {
-                let (caller, _) = policy.session(&session, 0, &labels).ok()?;
+                let (caller, _) = policy.session(&session, 0, labels).ok()?;
                 self.verified(installed, |verified| {
                     fallback
                         .bind(
@@ -2030,7 +2053,7 @@ impl Execution<'_> {
                             &mut world,
                             &caller,
                             &self.application.identity,
-                            &mut labels,
+                            labels,
                         )
                         .ok()
                 })?
@@ -2138,7 +2161,7 @@ impl Execution<'_> {
             local,
             policy,
             world,
-            labels,
+            labels: std::mem::take(labels),
             classes: store,
             session,
             home_inputs,

@@ -87,6 +87,12 @@ const EVENT_DATA = new Map<string, Map<string, readonly string[]>>([
   ],
   ["cf-markdown", new Map([["cf-checkbox-change", ["checked", "index"]]])],
   ["cf-message-input", new Map([["cf-send", ["message"]]])],
+  [
+    "cf-person-input",
+    new Map([["cf-pick-address", ["address"]], ["cf-pick-principal", [
+      "value",
+    ]]]),
+  ],
   ["cf-principal-input", new Map([["cf-change", ["value"]]])],
   ["cf-select", new Map([["cf-change", ["value"]], ["change", ["value"]]])],
   ["cf-submit-input", new Map([["submit", ["text", "value"]]])],
@@ -115,11 +121,17 @@ const EDITING_EVENTS = new Set([
 interface TemplateEntry {
   readonly definition: TemplateDef;
   readonly constants: ReadonlyMap<number, unknown>;
-  blueprint?: Blueprint | string;
+
+  /** The blueprint, or why there is none, outside and inside a drawing. */
+  readonly blueprints: Map<boolean, Blueprint | string>;
 }
 
 interface MountSlot {
   readonly anchor: DomNode;
+
+  /** Whether the content is part of a drawing. */
+  readonly drawing: boolean;
+
   child?: Mounted;
 }
 
@@ -138,6 +150,10 @@ interface Region extends MountSlot {
 interface List {
   readonly windowId: number;
   readonly anchor: DomNode;
+
+  /** Whether the items are parts of a drawing. */
+  readonly drawing: boolean;
+
   readonly items: Map<ListKey, Mounted>;
 }
 
@@ -339,11 +355,8 @@ export interface RendererOptions {
   ) => (() => void) | undefined;
 }
 
-/** Local refusal before a component consumes the gesture or its draft. */
-export const changedReview = {
-  class: "guard",
-  detail: "The action changed. Review it and try again.",
-} as const;
+/** The page no longer shows what the person saw when they made a gesture. */
+export const changedReview = { class: "evidence" } as const;
 
 /** Applies decoded changes to reusable templates under a single DOM root. */
 export class Renderer {
@@ -427,7 +440,11 @@ export class Renderer {
     let plan = this.#templates.get(key.planHash);
     if (!plan) this.#templates.set(key.planHash, plan = new Map());
     if (!plan.has(key.templateId)) {
-      plan.set(key.templateId, { definition, constants });
+      plan.set(key.templateId, {
+        definition,
+        constants,
+        blueprints: new Map(),
+      });
     }
   }
 
@@ -524,6 +541,8 @@ export class Renderer {
       case "Refused":
         this.#options.onRefused?.(change);
         return;
+      case "Baseline":
+        return;
       case "Unmount":
       case "SetHole":
       case "SetRegion": {
@@ -610,20 +629,23 @@ export class Renderer {
       templateKey.templateId,
     );
     if (!entry) return "unknown-target";
-    if (entry.blueprint === undefined) {
+    const { drawing = false } = destination.slot ?? destination.list ?? {};
+    let blueprint = entry.blueprints.get(drawing);
+    if (blueprint === undefined) {
       try {
-        entry.blueprint = compileTemplate(
+        blueprint = compileTemplate(
           this.#document,
           entry.definition,
           entry.constants,
+          drawing,
         );
       } catch (error) {
-        entry.blueprint = error instanceof TemplateCompileError
+        blueprint = error instanceof TemplateCompileError
           ? error.message
           : "Could not compile template";
       }
+      entry.blueprints.set(drawing, blueprint);
     }
-    const blueprint = entry.blueprint;
     if (typeof blueprint === "string") {
       report({ kind: "invalid-template", templateKey, message: blueprint });
       return;
@@ -843,21 +865,24 @@ export class Renderer {
       }
     }
     const regions = blueprint.regions.map((
-      { path, arms, fallback },
+      { path, arms, fallback, drawing },
     ): Region => ({
       kind: "region",
       anchor: atPath(fragment, path),
+      drawing,
       arms,
       fallback,
     }));
-    const lists = blueprint.lists.map(({ path, windowId }) => ({
+    const lists = blueprint.lists.map(({ path, windowId, drawing }) => ({
       windowId,
       anchor: atPath(fragment, path),
+      drawing,
       items: new Map<ListKey, Mounted>(),
     }));
     const slots = blueprint.slots.map((path): Slot => ({
       kind: "slot",
       anchor: atPath(fragment, path),
+      drawing: false,
     }));
     for (
       const [bindingIndex, { path, eventType, handles, payload, review, guest }]
@@ -1422,6 +1447,23 @@ export class Renderer {
       (event.type !== "cf-change" || !Object.is(event.target, element) ||
         typeof payload.value !== "string" || !parseDid(payload.value))
     ) return;
+    // A finder's pick is one reference and nothing else: a principal, or
+    // the address the viewer matched or typed.
+    // It is read from the event, not from what the handler takes of it: a
+    // handler that takes nothing is still called for a pick, and only one.
+    if (element.localName === "cf-person-input") {
+      const principal = event.type === "cf-pick-principal";
+      const picked = payloadValue(
+        this.#options.components,
+        element,
+        event,
+        principal ? "value" : "address",
+      );
+      if (
+        typeof picked !== "string" ||
+        !(principal ? parseDid(picked) : picked)
+      ) return;
+    }
     const gesture: RenderEvent = {
       instance,
       bindingIndex,

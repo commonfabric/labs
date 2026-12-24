@@ -120,6 +120,7 @@ impl World {
         &self,
         session: &Session,
         reference: Option<&Value>,
+        labels: &mut LabelDictionary,
     ) -> Result<MemberSnapshot, UnavailableReason> {
         use UnavailableReason::Refused;
         match reference {
@@ -145,15 +146,17 @@ impl World {
                         .then(|| members.clone())
                         .ok_or(Refused);
                 }
-                if !self
-                    .instance_roles
-                    .get(id)
-                    .is_some_and(|(reader, role, _)| {
-                        session.is_reader(reader) && *role >= Role::Reader
-                    })
-                {
+                let Some((reader, role, audience)) = self.instance_roles.get(id) else {
+                    return Err(Refused);
+                };
+                if !session.is_reader(reader) || *role < Role::Reader {
                     return Err(Refused);
                 }
+                let mut members = session.members.clone().ok_or(Refused)?;
+                members.label = labels
+                    .join_ids(&members.label, audience)
+                    .map_err(|_| Refused)?;
+                return Ok(members);
             }
             None | Some(Value::Record(_)) => {}
             Some(Value::Reason(reason)) => return Err(*reason),
