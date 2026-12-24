@@ -2,6 +2,7 @@
 //! a commit in one of them evaluates the rule while nobody has a page open.
 use super::*;
 use crate::directory::{catalog::RuleSources, create::Shared};
+use crate::exec_core::PublishedSpaceHead;
 use crate::interconnect::GateRefusal;
 use commonfabric_core_ir::plan::{RuleDef, ViewInput};
 
@@ -138,26 +139,39 @@ impl Live {
         let space = self.core.space_id();
         for &source in added.union(occupied).filter(|&&source| source != space) {
             let head = directory.heads.get(source);
-            let current = {
-                let observed = self.application.observed.borrow();
-                let read = observed.get(&source);
-                read.map(|read| head.filter(|head| read.cut.is_head(head)))
+            let position = |head: Arc<PublishedSpaceHead>| {
+                let p = head.root.positions();
+                (p.generation, p.space_position)
             };
-            if !occupied.contains(&source) && !matches!(current, Some(None)) {
-                if let Some(Some(head)) = current {
-                    let p = head.root.positions();
-                    let cut = (p.generation, p.space_position);
+            let read = self.application.observed.borrow().get(&source).cloned();
+            let changed = read.as_ref().is_some_and(|read| {
+                let same = head.as_ref().map(|head| read.cut.is_head(head));
+                same != Some(true)
+            });
+            if !occupied.contains(&source) && !changed {
+                if let Some(head) = head.filter(|_| read.is_some()) {
+                    let cut = position(head);
                     directory.catalog.first_rule_cut(space, source, cut)?;
                 }
                 continue;
             }
-            // Where the space is sealed, the rules run once it is open again. One
-            // that has left the server has no changes for them (VIEW-95).
-            let permit = directory.admit_local(source);
-            if let Err(GateRefusal::GateClosed { current: None }) = permit {
-                continue;
-            }
-            let (generation, position) = match directory.last_cut(source) {
+            let last = match directory.admit_local(source) {
+                Ok(_permit) => directory.last_cut(source),
+                // The rules run once the sealed space is open again. Nothing here
+                // opens its files until then, so without a head they run for the
+                // cut that was read.
+                Err(GateRefusal::GateClosed { current: Some(_) }) if changed => {
+                    let read = read.map(|read| (read.basis.generation, read.basis.position));
+                    let Some(cut) = head.map(position).or(read) else {
+                        continue;
+                    };
+                    Ok(cut)
+                }
+                // A space that has left the server has no changes for them, and
+                // they run without one that was sealed before (VIEW-95).
+                Err(_) => continue,
+            };
+            let (generation, position) = match last {
                 Ok(cut) => cut,
                 // The rules here do not depend on a damaged space.
                 Err(error) => {
