@@ -102,6 +102,8 @@ pub(super) struct Worker {
     /// the spaces that read this one.
     pub(super) response_writer: Option<super::routing::RuleWriter>,
     pub(super) supplied: Arc<super::system::Supplied>,
+    /// The exported verbs that need a reviewed press in this deployment.
+    pub(super) reviewed: std::collections::BTreeSet<(PlanHash, VerbId)>,
     // Only a contiguous row batch can carry a destination check forward.
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
     pub(super) plans: SpacePlans,
@@ -199,6 +201,7 @@ impl Worker {
             &installed.plan,
             request,
             installed.plan.windows(),
+            installed.plan.parts.composed(),
         )
     }
 
@@ -360,6 +363,7 @@ impl Worker {
                 *ceiling,
             );
         }
+        core.require_reviews(policy.reviewed_verbs());
         Ok(core)
     }
 
@@ -384,6 +388,7 @@ impl Worker {
             space: RefCell::new(Some(core)),
             response_writer: None,
             supplied: policy.supplied.clone(),
+            reviewed: policy.reviewed_verbs(),
             writer: Default::default(),
             issue_deadlines: Default::default(),
             creators: Default::default(),
@@ -740,6 +745,68 @@ impl Live {
             named,
         )?;
         self.compose_projection(peer, installed, skip, current, 0)
+    }
+}
+
+/// What the root of a space declares about one of its exports.
+#[derive(Clone, Copy)]
+enum Offer {
+    /// The space has no root.
+    NoRoot,
+    /// The root exports nothing by that name.
+    Missing(Id),
+    /// The declaration does not settle it.
+    Other,
+}
+
+impl Offer {
+    /// A private branch has its own version of the root's pattern. It can still
+    /// hold a root that is gone from the main line.
+    fn read(
+        reader: &mut commonfabric_core_store::binding::Reader,
+        live: &Live,
+        branch: Option<&(
+            commonfabric_core_exec::space_instance::BranchView,
+            super::branch::Image,
+        )>,
+        name: &Text,
+    ) -> Option<Self> {
+        let core = &live.core;
+        let gone = |id| branch.is_some_and(|(view, image)| !image.holds(live, view, id));
+        let Some(root) = reader.read(|s| s.root_instance()).ok()? else {
+            let absent =
+                branch.is_none() || !core.root_made() || core.made_root().is_some_and(gone);
+            return Some(if absent { Self::NoRoot } else { Self::Other });
+        };
+        if gone(root.id) {
+            return Some(Self::NoRoot);
+        }
+        let label = reader.read(|s| s.instance_label(root.id)).ok()?;
+        if !core.live_instance(root.id) || label.unwrap_or(0) != 0 {
+            return Some(Self::Other);
+        }
+        let (hash, bytes) = match branch {
+            None => (root.plan, reader.read(|s| s.plan_bytes(root.plan)).ok()?),
+            Some((_, image)) => {
+                let Some(version) = image.version(root.lineage) else {
+                    return Some(Self::Other);
+                };
+                let hash = PlanHash(version.hash);
+                let stored = || core.executable_bytes(hash).ok().flatten();
+                (hash, version.executable.clone().or_else(stored))
+            }
+        };
+        let plans = &live.application.plans;
+        let plan = bytes.and_then(|bytes| plans.declared(core.store(), hash, &bytes));
+        let missing = plan.is_some_and(|plan| {
+            let mut outputs = plan.interface.outputs.values();
+            outputs.all(|output| output.name.current != *name)
+        });
+        Some(if missing {
+            Self::Missing(root.id)
+        } else {
+            Self::Other
+        })
     }
 }
 
@@ -1899,8 +1966,16 @@ impl Execution<'_> {
                 }
             }
             let homes = &self.application.homes;
-            let fallback = homes.attach(actor, peer.map(|p| &p.verified), plan, &mut world);
-            provider_expiry.include(fallback.expiry(plan, &policy));
+            let fallback = homes.attach(
+                actor,
+                peer.map(|p| &p.verified),
+                plan,
+                &installed.plan.parts.lookups,
+                &mut world,
+            );
+            // A bound input does not read its wish.
+            let unbound = |id: &InputId| !policy.inputs.contains_key(id);
+            provider_expiry.include(fallback.expiry(plan, unbound, policy.time));
             if plan.inputs.iter().any(|(input, slot)| {
                 !policy.inputs.contains_key(input)
                     && slot
@@ -1945,53 +2020,19 @@ impl Execution<'_> {
                     {
                         continue;
                     }
-                    let Some(root) = reader.read(|s| s.root_instance()).ok()? else {
-                        // A branch can still hold a root that is gone from the main line.
-                        let absent = installed.branch.as_ref().is_none_or(|(view, image)| {
-                            let root = live.core.made_root();
-                            !live.core.root_made()
-                                || root.is_some_and(|id| !image.holds(live, view, id))
-                        });
-                        if absent {
+                    let root = match Offer::read(
+                        &mut reader,
+                        live,
+                        installed.branch.as_ref(),
+                        &wish.name,
+                    )? {
+                        Offer::NoRoot => {
                             world.wishes.no_root(live.core.space_id());
+                            continue;
                         }
-                        continue;
+                        Offer::Missing(root) => root,
+                        Offer::Other => continue,
                     };
-                    let (hash, bytes) = match &installed.branch {
-                        None => (root.plan, reader.read(|s| s.plan_bytes(root.plan)).ok()?),
-                        // The branch has its own version of the root's pattern.
-                        Some((view, image)) => {
-                            if !image.holds(live, view, root.id) {
-                                world.wishes.no_root(live.core.space_id());
-                                continue;
-                            }
-                            let Some(version) = image.version(root.lineage) else {
-                                continue;
-                            };
-                            let hash = PlanHash(version.hash);
-                            let stored = || live.core.executable_bytes(hash).ok().flatten();
-                            (hash, version.executable.clone().or_else(stored))
-                        }
-                    };
-                    let Some(bytes) = bytes else { continue };
-                    let root_plan =
-                        live.application
-                            .plans
-                            .declared(live.core.store(), hash, &bytes)?;
-                    if !live.core.live_instance(root.id)
-                        || reader
-                            .read(|s| s.instance_label(root.id))
-                            .ok()?
-                            .unwrap_or(0)
-                            != 0
-                        || root_plan
-                            .interface
-                            .outputs
-                            .values()
-                            .any(|o| o.name.current == wish.name)
-                    {
-                        continue;
-                    }
                     if readable {
                         world.wishes.no_export(installed.hash, input);
                     }
@@ -2010,7 +2051,7 @@ impl Execution<'_> {
                             }
                         }
                     }
-                    dependencies.insert(*root.id.as_bytes());
+                    dependencies.insert(*root.as_bytes());
                 }
             }
             if let Some(person) = delegated.or(fallback.person) {

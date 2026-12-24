@@ -1349,16 +1349,34 @@ async fn install_instance(
     ) -> std::collections::BTreeMap<u32, Value>,
     rooted: bool,
 ) -> (FrameMessage, commonfabric_core_compiler::PlanLock, Space) {
+    install_instance_of(server, 1, number, entry, modules, bindings, rooted).await
+}
+
+/// Creates the space `number` for the person `owner` and installs an instance
+/// in it. The space with the owner's own number is that person's home. In the
+/// other spaces of the first person, the second one can write.
+async fn install_instance_of(
+    server: &Server,
+    owner: u8,
+    number: u8,
+    entry: &str,
+    modules: &[(&str, &str)],
+    bindings: impl FnOnce(
+        &commonfabric_core_compiler::PlanLock,
+    ) -> std::collections::BTreeMap<u32, Value>,
+    rooted: bool,
+) -> (FrameMessage, commonfabric_core_compiler::PlanLock, Space) {
     use commonfabric_core_compiler::PlanLock;
     use commonfabric_core_ir::plan::LineageId;
 
-    let mut owner = server.connect(1).await;
+    let shared = owner == 1 && number != 1;
     let lineage = LineageId([42; 32]);
-    let mut space = genesis(number, 1, 7);
+    let mut space = genesis(number, owner, 7);
+    let mut owner = server.connect(owner).await;
     space.genesis.root = rooted.then_some(lineage);
     space.genesis.sign(&key(number)).unwrap();
     let target = (id(number), create(&mut owner, &space).await);
-    if number != 1 {
+    if shared {
         commit(
             &mut owner,
             target,
@@ -6070,6 +6088,8 @@ mod cross_space_verbs;
 
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/part_lookups.rs"]
+mod part_lookups;
 #[path = "support/plan_loads.rs"]
 mod plan_loads;
 #[path = "support/removed_instances.rs"]
