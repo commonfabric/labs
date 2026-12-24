@@ -254,6 +254,10 @@ A relation is in one of three scopes, as
 - **DATA-23.** A space-scope relation has one partition. A user-scope
   relation has one partition per user. A session-scope relation has one
   partition per session.
+  A person's fields in the user scope read as their declared defaults until
+  a handler of that person writes one of them (LANG-14). That holds for
+  everyone who may read the instance, also for a person who is let in while
+  the server holds the space open. Reading them stores nothing.
 - **DATA-24.** Session-scope rows are held by the client and are not written
   to the server's durable store.
 - **DATA-96.** A presence-scope relation has one partition per session, as a
@@ -815,6 +819,9 @@ they typed.
 - **T-DATA-13. Scopes.** Two tabs of one user and a second user: a draft
   stays in its session, a preference follows its user across a reopen, and a
   shared change reaches both users.
+  Several people who have written nothing open the page one after another,
+  before and after a restart. Each sees the defaults, and no row is stored
+  for them.
 - **T-DATA-14. Presence and nullability.** Round-trip the three records
   in [Values and absence](#values-and-absence) through a plan, the
   wire, SQLite and replay. Check their keys, lookup results and lazy
