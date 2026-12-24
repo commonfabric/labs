@@ -907,7 +907,7 @@ fn an_owner_removes_a_collection_of_instances_that_setup_made() {
 }
 
 /// Sets up a home whose space shares a collection of instances and other
-/// state. One relation holds both, and the collection has no column in it.
+/// state, which one relation declares.
 fn a_home_starts_with_a_collection_beside(source: &str) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

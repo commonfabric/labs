@@ -802,7 +802,7 @@ async fn a_limited_session_gets_no_private_value_before_a_homes_first_shared_row
         .await;
 }
 
-/// A title and a collection of instances, which one relation holds.
+/// A title and a collection of instances, which one relation declares.
 const ALBUM: &str = r#"
 import {pattern,handler,type PatternState,type Default,type Members,UI} from "@commonfabric/pattern-language";
 interface Photo { name:string }
@@ -863,8 +863,8 @@ fn add_photo(dir: &Path, home: Space) {
 }
 
 /// The title that setup binds and the collection beside it have separate
-/// state. A session that may not read the collection reads the title, and its
-/// answers are the same with and without an instance in the collection.
+/// state. A session that may not read the collection reads the title. The page
+/// is refused to it with the same bytes, whether the collection is empty or not.
 #[tokio::test]
 async fn a_home_keeps_its_bound_title_apart_from_a_private_collection() {
     let dir = tempfile::tempdir().unwrap();
