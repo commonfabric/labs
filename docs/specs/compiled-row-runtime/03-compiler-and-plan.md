@@ -171,18 +171,20 @@ with it.
   moving another site in the same declaration changes no site's identifier
   (DATA-64). Where two sites of one declaration cannot be told apart, the
   compiler reports them, and the author says which entry each continues.
-  A request, and a child that is applied through a reference, are named by
-  the pattern, by every constant, property and attribute whose value contains
-  them, by the lists whose `map` contains them, and by what they call. These
-  are the names that the source uses, such as `room.editor`, without the
-  parameter that holds the state. A constant that binds a handler, as in
+  A request, a search, a call of `requireIntegrity`, and a child or an
+  instance that is made through a reference are named by the pattern or the
+  handler, by every constant, property and attribute whose value contains
+  them, by the lists whose `map` contains them, and by what they call. In a
+  handler, the name also has the field that is set to the value and the list
+  whose `push` takes it. These are the names that the source uses, such as
+  `room.editor`, without the parameter that holds the state. A constant that binds a handler, as in
   `const speak = say(s)`, is named by the handler. Any other constant is named
   by its own name and not by what it stands for, so another value for it
   changes no name. A constant that takes several fields out of a value is named
   by all of them. A property name can hold a character that separates the parts
   of a name, such as `/`, and the lock then has the code of that character. Two
   sites with the same name are refused, and a constant for each one gives them
-  names.
+  names. A slice of a list allocates nothing and has no entry.
 
   A lock can also number these sites by their order. Such a lock says
   which entry a site continues only together with the source that it was made

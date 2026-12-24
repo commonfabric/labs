@@ -1,10 +1,24 @@
-//! Names the sites of a pattern that keep stored state: its requests, and the
-//! children that it applies through a reference (PLAN-12).
+//! Names the sites of a pattern and its handlers that have an identifier: its
+//! requests and searches, the integrity that it requires, and the instances
+//! that it makes through a reference (PLAN-12).
 
 use super::*;
 use crate::{LockMode, ast_lib::AstKind, types::SymbolId};
 
-/// A call or an element that owns stored state.
+/// The pattern or the handler that contains sites.
+pub(super) struct Owner<'a> {
+    /// The path of the pattern or the handler, which starts every name.
+    pub root: &'a str,
+
+    pub file: &'a str,
+    pub body: Span,
+
+    /// The parameter that holds the state. A name leaves it out, so that its
+    /// spelling does not matter.
+    pub state: Option<SymbolId>,
+}
+
+/// A call or an element that has an identifier in the lock.
 pub(super) struct Site {
     /// The start of the call or the element.
     pub start: u32,
@@ -19,10 +33,9 @@ pub(super) struct Site {
     pub target: String,
 }
 
-/// The parameter that holds the state in a pattern body. A name leaves it out,
-/// so that its spelling does not matter.
-pub(super) fn state(params: &FormalParameters) -> Option<SymbolId> {
-    let id = params.items.first()?.pattern.get_binding_identifier()?;
+/// The parameter with this index, if it has a name of its own.
+pub(super) fn parameter(params: &FormalParameters, index: usize) -> Option<SymbolId> {
+    let id = params.items.get(index)?.pattern.get_binding_identifier()?;
     id.symbol_id.get()
 }
 
@@ -41,6 +54,24 @@ fn escaped(name: &str) -> String {
     text
 }
 
+/// The name of a member, such as `room.editor`. An index has the name of its list.
+fn member_name<'a>(
+    graph: &Graph<'a, '_>,
+    file: &str,
+    state: Option<SymbolId>,
+    member: &'a MemberExpression<'a>,
+) -> Option<String> {
+    let object = last_name(graph, file, state, member.object());
+    let Some(property) = member.static_property_name() else {
+        return object;
+    };
+    let property = escaped(property);
+    Some(match object {
+        Some(object) => format!("{object}.{property}"),
+        None => property,
+    })
+}
+
 /// The name that an expression is about, such as `tasks` for `s.tasks` and for
 /// `s.tasks.filter(open)`. An expression that chooses or joins has the names of
 /// all its sources. The state itself has no name.
@@ -56,15 +87,7 @@ fn last_name<'a>(
     let symbol = |id| graph.symbol(file, id).map(|(_, symbol)| symbol);
     let expr = expr.get_inner_expression();
     if let Some(member) = expr.get_member_expr() {
-        let object = name(member.object());
-        let Some(property) = member.static_property_name() else {
-            return object;
-        };
-        let property = escaped(property);
-        return Some(match object {
-            Some(object) => format!("{object}.{property}"),
-            None => property,
-        });
+        return member_name(graph, file, state, member);
     }
     let call = match expr {
         Expression::Identifier(id) => {
@@ -95,6 +118,33 @@ fn last_name<'a>(
     })
 }
 
+/// What a call of a library function is about, such as `searchText:items`.
+pub(super) fn call_target<'a>(
+    graph: &Graph<'a, '_>,
+    owner: &Owner,
+    call: &'a CallExpression<'a>,
+    operation: &str,
+) -> String {
+    let first = call.arguments.first().and_then(Argument::as_expression);
+    match first.and_then(|first| last_name(graph, owner.file, owner.state, first)) {
+        Some(name) => format!("{operation}:{name}"),
+        None => operation.into(),
+    }
+}
+
+/// The reference that a handler makes an instance through. A conditional has
+/// the names of all its references.
+pub(super) fn instance_target<'a>(
+    graph: &Graph<'a, '_>,
+    owner: &Owner,
+    call: &'a CallExpression<'a>,
+) -> String {
+    match last_name(graph, owner.file, owner.state, &call.callee) {
+        Some(name) => format!("call:{name}"),
+        None => "call".into(),
+    }
+}
+
 /// The name of the handler that a verb runs, such as `save` for a constant that
 /// binds `save(s)`.
 fn handler_name<'a>(
@@ -120,15 +170,14 @@ fn handler_name<'a>(
 /// What a request calls. Only `once` names a handler.
 pub(super) fn request_target<'a>(
     graph: &Graph<'a, '_>,
-    file: &str,
-    state: Option<SymbolId>,
+    owner: &Owner,
     call: &'a CallExpression<'a>,
     operation: &str,
 ) -> String {
     let handler = (operation == "once")
         .then(|| call.arguments.first()?.as_expression())
         .flatten()
-        .and_then(|verb| handler_name(graph, file, state, verb));
+        .and_then(|verb| handler_name(graph, owner.file, owner.state, verb));
     match handler {
         Some(handler) => format!("{operation}:{handler}"),
         None => operation.into(),
@@ -137,12 +186,8 @@ pub(super) fn request_target<'a>(
 
 /// The name of the reference that a call or an element applies. Reports an
 /// expression that names no single reference, such as a conditional.
-pub(super) fn reference_target(
-    graph: &Graph,
-    file: &str,
-    state: Option<SymbolId>,
-    start: u32,
-) -> Result<String> {
+pub(super) fn reference_target(graph: &Graph, owner: &Owner, start: u32) -> Result<String> {
+    let Owner { file, state, .. } = *owner;
     let calls = &graph.facts.calls;
     let mut calls = calls.range((file.into(), start, 0)..=(file.into(), start, u32::MAX));
     let slot = graph.facts.slots.get(&(file.into(), start));
@@ -181,9 +226,27 @@ pub(super) fn reference_target(
     }
 }
 
-/// The constant, the property or the attribute whose value contains `start`.
-fn holder(node: &AstKind, start: u32) -> Option<String> {
+/// The constant, the property, the attribute or the field of the state whose
+/// value contains `start`.
+fn holder<'a>(
+    graph: &Graph<'a, '_>,
+    owner: &Owner,
+    node: &AstKind<'a>,
+    start: u32,
+) -> Option<String> {
     match node {
+        AstKind::AssignmentExpression(a) if a.right.span().start <= start => {
+            let name = match &a.left {
+                AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.to_string()),
+                target => member_name(
+                    graph,
+                    owner.file,
+                    owner.state,
+                    target.as_member_expression()?,
+                ),
+            };
+            Some(format!("/set:{}", name?))
+        }
         AstKind::VariableDeclarator(v) => {
             v.init.as_ref().filter(|init| init.span().start <= start)?;
             let mut names: Vec<_> =
@@ -214,16 +277,14 @@ fn holder(node: &AstKind, start: u32) -> Option<String> {
     }
 }
 
-/// Where a site is in the pattern body: every constant, property and attribute
-/// that holds it, and every list whose `map` callback contains it, from the
-/// outside to the inside. A list without a name leaves the name out.
-fn place(
-    graph: &mut Graph,
-    file: &str,
-    state: Option<SymbolId>,
-    body: Span,
-    start: u32,
-) -> Result<String> {
+/// Where a site is in its pattern or handler: every constant, property,
+/// attribute and field that holds it, every list whose `map` callback contains
+/// it, and every list that a `push` adds it to, from the outside to the inside.
+/// A list without a name leaves the name out.
+fn place(graph: &mut Graph, owner: &Owner, start: u32) -> Result<String> {
+    let Owner {
+        file, body, state, ..
+    } = *owner;
     let mut parts = Vec::new();
     let mut work = 0;
     for ((_, from, end), (call, operation, _)) in graph
@@ -233,19 +294,20 @@ fn place(
     {
         work += 1;
         if *end > start
-            && matches!(operation, Ty::Method(_, name) if name == "map")
+            && let Ty::Method(_, method) = operation
+            && matches!(method.as_str(), "map" | "push")
             && let Some(member) = call.callee.as_member_expression()
             && start >= member.span().end
         {
             let name = last_name(graph, file, state, member.object());
-            parts.push((*from, format!("/map:{}", name.unwrap_or_default())));
+            parts.push((*from, format!("/{method}:{}", name.unwrap_or_default())));
         }
     }
     let holders = &graph.sources[file].holders;
     for (&from, node) in holders.range(body.start..=start) {
         work += 1;
         if node.span().end > start
-            && let Some(name) = holder(node, start)
+            && let Some(name) = holder(graph, owner, node, start)
         {
             parts.push((from, name));
         }
@@ -263,16 +325,14 @@ fn place(
 /// decides about each entry.
 pub(super) fn paths(
     graph: &mut Graph,
-    root: &str,
-    file: &str,
-    state: Option<SymbolId>,
-    body: Span,
+    owner: &Owner,
     sites: &[Site],
     decl: &mut Declarations,
 ) -> Result<Vec<String>> {
+    let root = owner.root;
     let mut names = Vec::new();
     for site in sites {
-        let place = place(graph, file, state, body, site.start)?;
+        let place = place(graph, owner, site.start)?;
         names.push(format!("{root}{place}/{}", site.target));
     }
     let mut uses = Map::<&String, usize>::new();
@@ -282,7 +342,7 @@ pub(super) fn paths(
     let mode = graph.request.lock_mode;
     let locked = |path: &String| {
         let lock = graph.request.lock.as_ref();
-        lock.is_some_and(|lock| lock.derived_sites.active.contains_key(path))
+        lock.is_some_and(|lock| lock.has_site(path))
     };
     let mut paths = Vec::new();
     for (site, name) in sites.iter().zip(&names) {
@@ -299,13 +359,17 @@ pub(super) fn paths(
             } else {
                 ""
             };
+            let kind = match site.prefix {
+                REQUEST | CALL | SLOT => "request or child",
+                _ => "call",
+            };
             return Err(graph.error(
-                file,
+                owner.file,
                 Span::new(site.start, site.start),
                 "PLAN-12",
                 format!(
-                    "The compiler cannot tell this request or child from another one here. Give \
-                     each one a constant with its own name.{example}"
+                    "The compiler cannot tell this {kind} from another one here. Give each one a \
+                     constant with its own name.{example}"
                 ),
             ));
         }
@@ -323,3 +387,7 @@ pub(super) fn paths(
 pub(super) const REQUEST: &str = "/request/";
 pub(super) const CALL: &str = "/call:";
 pub(super) const SLOT: &str = "/slot:";
+pub(super) const SEARCH: &str = "/searchText/";
+pub(super) const NEAREST: &str = "/nearest/";
+pub(super) const INTEGRITY: &str = "/integrity/";
+pub(super) const DYNAMIC: &str = "/dynamic:";

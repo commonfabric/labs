@@ -48,6 +48,13 @@ pub struct Namespace {
     pub retired: Vec<u32>,
 }
 
+impl Namespace {
+    fn retire(&mut self, id: u32) {
+        self.retired.push(id);
+        self.retired.sort_unstable();
+    }
+}
+
 /// Field scopes survive retirement of the owning relation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -419,14 +426,32 @@ fn renamed(name: &str, from: &str, to: &str) -> Option<String> {
 /// Returns true if a path gives a site a number for its order, such as
 /// `entry#List/request/0` and the names of what that site declares.
 pub(crate) fn is_numbered(name: &str) -> bool {
+    let kinds = [
+        "/request/",
+        "/call:",
+        "/slot:",
+        "/searchText/",
+        "/nearest/",
+        "/integrity/",
+        "/dynamic:",
+    ];
+    kinds.iter().any(|kind| has_number(name, kind))
+}
+
+fn has_number(name: &str, kind: &str) -> bool {
     // The part before `#` is the path of a module.
     let path = name.split_once('#').map_or(name, |(_, path)| path);
-    ["/request/", "/call:", "/slot:"].iter().any(|kind| {
-        path.match_indices(kind).any(|(start, _)| {
-            let number = path[start + kind.len()..].split(['/', ':']).next();
-            number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        })
+    path.match_indices(kind).any(|(start, _)| {
+        let number = path[start + kind.len()..].split(['/', ':']).next();
+        number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     })
+}
+
+/// Returns true for the entry of a slice that counts from the end of a list.
+/// Only a lock from an earlier compiler has one, and nothing uses it. It leaves
+/// the lock with the next change, and the author has nothing to decide.
+fn is_unused(section: &str, name: &str) -> bool {
+    section == "derivedSites" && has_number(name, "/slice/")
 }
 
 impl PlanLock {
@@ -445,10 +470,17 @@ impl PlanLock {
     /// Returns true if the lock numbers a site by its order (PLAN-12). Only the
     /// source that the lock was made from shows which site has which number.
     pub fn numbers_sites(&self) -> bool {
-        self.derived_sites
-            .active
-            .keys()
-            .any(|name| is_numbered(name))
+        let policies = self.policies.active.keys();
+        let mut names = self.derived_sites.active.keys().chain(policies);
+        names.any(|name| is_numbered(name))
+    }
+
+    /// Returns true if the lock has an entry for the site. Required integrity
+    /// has only a policy.
+    pub(crate) fn has_site(&self, path: &str) -> bool {
+        let policies = &self.policies.active;
+        self.derived_sites.active.contains_key(path)
+            || policies.contains_key(&format!("{path}:requirement"))
     }
 
     /// Takes the names of `named` for the sites that this lock numbers by their
@@ -472,7 +504,14 @@ impl PlanLock {
                 let old = numbers.get(id)?;
                 (!scope.active.contains_key(name)).then(|| (old.clone(), name.clone(), *id))
             });
-            for (old, name, id) in own.collect::<Vec<_>>() {
+            let own: Vec<_> = own.collect();
+            // Two numbers of one site have one name.
+            let left = numbers.iter().filter(|(id, _)| names.retired.contains(id));
+            for (id, old) in left {
+                scope.active.remove(old);
+                scope.retire(*id);
+            }
+            for (old, name, id) in own {
                 scope.active.remove(&old);
                 scope.active.insert(name, id);
             }
@@ -480,7 +519,8 @@ impl PlanLock {
     }
 
     /// Gives sites other names. The identifiers of everything that a site
-    /// declares stay the same.
+    /// declares stay the same. If two sites get one name, as one call in a
+    /// handler of two patterns does, the name keeps the later identifier.
     pub(crate) fn rename_sites(&mut self, renames: &[(String, String)]) {
         for (_, scope) in self.sections() {
             for (from, to) in renames {
@@ -491,7 +531,9 @@ impl PlanLock {
                     .collect();
                 for (name, new, id) in names {
                     scope.active.remove(&name);
-                    scope.active.insert(new, id);
+                    if let Some(other) = scope.active.insert(new, id) {
+                        scope.retire(other);
+                    }
                 }
             }
         }
@@ -711,7 +753,12 @@ impl Reconcile<'_> {
             let missing: Vec<_> = scope
                 .active
                 .keys()
-                .filter(|n| !label(n) && !declared.contains(*n) && !confirmed.contains(*n))
+                .filter(|n| {
+                    !label(n)
+                        && !is_unused(key, n)
+                        && !declared.contains(*n)
+                        && !confirmed.contains(*n)
+                })
                 .cloned()
                 .collect();
             if !missing.is_empty() {
@@ -730,7 +777,8 @@ impl Reconcile<'_> {
             }
         }
         for (name, id) in std::mem::take(&mut scope.active) {
-            if declared.remove(&name) {
+            let kept = self.mode.keeps_numbers() && is_unused(key, &name);
+            if declared.remove(&name) || kept {
                 scope.active.insert(name, id);
             } else {
                 scope.retired.push(id);
