@@ -1077,7 +1077,7 @@ fn validate_target(
             {
                 continue;
             }
-            let (_, owner, _) = live
+            let (_, owner) = live
                 .member_owner(peer, instance, &field.name)?
                 .owner
                 .ok_or_else(invalid)?;
@@ -1095,7 +1095,7 @@ fn validate_target(
             if matches!(reader.types[query.row_type.0 as usize], TypeDef::Row { .. }) {
                 continue;
             }
-            let (_, owner, _) = live
+            let (_, owner) = live
                 .member_owner(peer, instance, &query.name)?
                 .owner
                 .ok_or_else(invalid)?;
@@ -1105,7 +1105,7 @@ fn validate_target(
             crate::exec_core::diagnostics::query_cost(&provider, binding.result.view);
         }
         for verb in expected.verbs.values() {
-            let (_, owner, _) = live
+            let (_, owner) = live
                 .member_owner(peer, instance, &verb.name)?
                 .owner
                 .ok_or_else(invalid)?;
