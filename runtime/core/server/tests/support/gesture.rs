@@ -230,6 +230,8 @@ struct Viewer {
     request: u32,
     subscription: u32,
     positions: Positions,
+    /// The plans that the core returned for the last baseline.
+    held: Vec<[u8; 32]>,
     // The core numbers its deliveries across sessions.
     delivered: u64,
 }
@@ -266,6 +268,7 @@ impl Viewer {
             request: first.request_id,
             subscription: first.sub_id,
             positions: first.positions,
+            held: vec![],
             delivered: 0,
         };
         viewer.deliver(&ServerMessage::First(first), 0);
@@ -291,7 +294,16 @@ impl Viewer {
         let mut bytes = message.encode().unwrap();
         bytes[5] |= mode << 4;
         bytes[10..18].copy_from_slice(&self.delivered.to_le_bytes());
-        success(&self.core.deliver(&bytes));
+        let reply = self.core.deliver(&bytes);
+        // The delivery number, a count, and the hashes.
+        let (count, hashes) = success(&reply)[8..].split_first_chunk().unwrap();
+        if matches!(message, ServerMessage::First(_)) {
+            self.held = hashes
+                .chunks_exact(32)
+                .take(u32::from_le_bytes(*count) as usize)
+                .map(|hash| hash.try_into().unwrap())
+                .collect();
+        }
         let batch = self.core.tick(&timed(b"CRAB\x01".to_vec()));
         assert!(self.paint(b'T', batch).is_none());
     }
@@ -871,7 +883,8 @@ impl Harness {
     /// Continues the same page on a new session of its person.
     #[allow(dead_code)]
     pub async fn reconnect(&mut self, index: usize) {
-        self.reconnect_holding(index, vec![self.hash.0]).await;
+        let held = self.viewers[index].held.clone();
+        self.reconnect_holding(index, held).await;
     }
 
     /// Continues the same page and names the plans that it holds.

@@ -2401,6 +2401,7 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
         actor,
         1,
         positions,
+        &[executable_hash(&plan).unwrap().0],
     )?;
     resumed.seq = 3;
     assert!(resumed.deltas[0].positions.space > positions.space);

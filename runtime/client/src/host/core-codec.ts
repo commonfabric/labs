@@ -77,7 +77,10 @@ export interface HostCoreCodec {
     mode: "live" | "mountReuse" | "replacement" | "replay" | "windowRefusal",
   ): Bytes;
 
-  /** Verifies the applied ordinal before returning the installed plans. */
+  /**
+   * Verifies the applied ordinal before returning the plans that the core
+   * holds. After a first, these are the plans that its view can name.
+   */
   decodeDelivery(
     payload: Bytes,
     ordinal: bigint,
