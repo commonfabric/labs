@@ -163,7 +163,8 @@ struct Packed<'a> {
 - **STORE-81.** SQL `NULL` in a field column and a cleared presence bit
   in a packed record mean absence. A present `null` uses a non-NULL
   encoding with a distinct value tag and a set presence bit in a packed
-  record. Apply this rule at every nesting depth. Key columns preserve
+  record. A value of type `T | null` is stored as a union whose first case
+  is `null`. Apply this rule at every nesting depth. Key columns preserve
   the distinction even for a missing field (CORE-91). A reader uses
   the row's layout version when interpreting presence. An upgrade
   preserves missing fields as absent and never reinterprets their
@@ -432,9 +433,14 @@ keeps.
   rehearsal branch, reviewed-render reconstruction (CLIENT-72), and recovery
   read prior values from here.
 - **STORE-32.** Running the logged events again from a retained position,
-  with their recorded times and seeds, reproduces the rows and labels of the
+  with their recorded times and seeds, on a core with the data versions they
+  ran with (CORE-113), reproduces the rows and labels of the
   head. Only inputs are logged: a value that can be recomputed from earlier
-  records is not in a record.
+  records is not in a record. The log does not record data versions, and a
+  core with later ones may compute other rows from the same events. So
+  nothing that restores stored state depends on replay: undo, a rehearsal
+  branch, and recovery read `Prior values` (STORE-31). A tool that compares a
+  replay with the stored rows does so with the build that ran the events.
 - **STORE-71.** Each event's entry names the hash of the plan it ran under,
   so a replay runs each event under the plan it had, across a plan upgrade
   ([Lifecycle and migration](13-lifecycle-and-migration.md), LIFE-13).
@@ -843,14 +849,20 @@ Every table that only grows has a rule that shortens it.
   (never by batch count alone, and never past any batch $B > B_{\text{render}}$
   needed under STORE-31 by an open session's still-valid `render_seq`
   delivery within `render_validity_ms`, CLIENT-68, so another principal's
-  private writes cannot shorten a confirmed render's lifetime) and removes,
+  private writes cannot shorten a confirmed render's lifetime, and never past
+  the oldest batch that sent a request which has not expired and whose answer
+  is not applied, since the answer runs in the plan that this batch records)
+  and removes,
   in bounded transactions off the commit path, the `batch_log` records,
   `change_index` entries, and `events` rows older than the history window,
   the `blobs` rows nothing holds any longer, and any `signers` rows
   referenced by no retained `batch_log` record and no active session (never
   reusing a trimmed `signer_id`). The database uses incremental vacuuming,
   and a trim returns the pages it freed, so the file shrinks when its
-  content does.
+  content does. The expiry of a request bounds how long it holds the floor,
+  also in a space that no connector serves. An answer whose batch is gone does
+  not run and settles alone. A row that waits for it takes the error of an
+  expired request, so its view can ask again.
 - **STORE-65.** Both the retry window and the reviewed-render validity
   window `render_validity_ms` ([CLIENT-68](09-client-and-rendering.md)) are
   no longer than the history window, so an outcome is kept for as long as

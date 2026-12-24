@@ -26,6 +26,8 @@ pub enum Unreadable {
     /// The label of the reason (VIEW-83). It is public when the reader may
     /// not learn the reason.
     Refused(TimedLabel),
+    /// The label of the reason. The value can still arrive.
+    Syncing(TimedLabel),
     /// The space whose values an evaluation that can decide a commit may not
     /// read. This says nothing about the member itself.
     Withheld(WithheldSource),
@@ -39,6 +41,10 @@ pub(crate) fn transfer_export(
     audience: &TimedLabel,
 ) -> HostResult<MemberOutcome<Datum>> {
     use commonfabric_core_exec::across::transfer_observing;
+    let mut transfer = |reason| {
+        let reason = Datum::new(Value::Undefined, reason);
+        checked(transfer_observing(&reason, source, labels, audience)).map(|datum| datum.label)
+    };
     Ok(match export {
         Ok(export) => Ok(checked(transfer_observing(
             &export.datum,
@@ -46,12 +52,9 @@ pub(crate) fn transfer_export(
             labels,
             audience,
         ))?),
-        Err(Unreadable::Refused(reason)) => {
-            let reason = Datum::new(Value::Undefined, reason);
-            let reason = checked(transfer_observing(&reason, source, labels, audience))?;
-            Err(Unreadable::Refused(reason.label))
-        }
-        Err(withheld) => Err(withheld),
+        Err(Unreadable::Refused(reason)) => Err(Unreadable::Refused(transfer(reason)?)),
+        Err(Unreadable::Syncing(reason)) => Err(Unreadable::Syncing(transfer(reason)?)),
+        Err(Unreadable::Withheld(source)) => Err(Unreadable::Withheld(source)),
     })
 }
 
@@ -235,8 +238,8 @@ pub(crate) fn projected_member(
     let slot = (handle, interface, Some(export));
     world.member_values.get(&slot).cloned().or_else(|| {
         let mark = world.member_unavailable.get(&slot)?;
-        let reason = Value::Reason(UnavailableReason::Refused);
-        Some(Datum::new(reason, mark.label.clone()))
+        let reason = mark.reason().unwrap_or(UnavailableReason::Refused);
+        Some(Datum::new(Value::Reason(reason), mark.label.clone()))
     })
 }
 
@@ -423,7 +426,7 @@ impl Frame {
                         || optional_inner
                             .is_some_and(|inner| reader.accepts_export(inner, provider, c.ty.ty))
                 });
-                if let Some(shape) = reader.array_result(required, provider) {
+                if let Some(shape) = reader.field_result(required, provider) {
                     let name = String::from_utf16(&output.name.current.to_utf16())?;
                     lookup(&name, &required.ty, Some(&shape), labels)?
                 } else if let Some(column) = matched
@@ -475,6 +478,9 @@ impl Frame {
                 Err(Unreadable::Refused(reason)) => {
                     Err(Unreadable::Refused(labels.join_ids(&label, &reason)?))
                 }
+                Err(Unreadable::Syncing(reason)) => {
+                    Err(Unreadable::Syncing(labels.join_ids(&label, &reason)?))
+                }
                 value => value,
             };
             projected.push((slot, value));
@@ -506,6 +512,11 @@ impl Frame {
                 }
                 Err(Unreadable::Refused(reason)) => {
                     let missing = Datum::new(Value::Bool(true), reason);
+                    world.member_unavailable.insert(slot, missing);
+                    world.member_values.remove(&slot);
+                }
+                Err(Unreadable::Syncing(reason)) => {
+                    let missing = Datum::new(Value::Reason(UnavailableReason::Syncing), reason);
                     world.member_unavailable.insert(slot, missing);
                     world.member_values.remove(&slot);
                 }
@@ -577,7 +588,34 @@ impl Frame {
         }
     }
 
-    /// Resolve both representations of an array in the provider's dictionary.
+    /// Returns the reason that stands for an export with too many values. Its
+    /// size decided that, so the reason has the label of everything that was
+    /// counted: the rows, and also their `contents` if the count reached them.
+    fn over_limit(
+        &self,
+        output: &QueryOutput,
+        floor: Option<&TimedLabel>,
+        contents: bool,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<Datum> {
+        let mut label = output.existence.clone();
+        if let Some(floor) = floor {
+            label = labels.join_ids(&label, floor)?;
+        }
+        let mut counted: Vec<_> = output.rows.iter().map(|row| &row.record).collect();
+        // Places that share a value share the labels inside it.
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(datum) = counted.pop() {
+            label = labels.join_ids(&label, &datum.label)?;
+            if contents && seen.insert(std::rc::Rc::as_ptr(&datum.value)) {
+                counted.extend(datum.children());
+            }
+        }
+        Ok(Datum::new(Value::Reason(UnavailableReason::Error), label))
+    }
+
+    /// Resolve both representations of an array in the provider's dictionary,
+    /// and select the fields of a record that the reader names.
     /// A provider that cannot compute the member withholds only that member.
     /// A failed translation must abort the read before anything can be cached.
     fn compute_member(
@@ -630,18 +668,18 @@ impl Frame {
                 return self.projection(view, datum, labels);
             }
         };
+        let floor = match decl.plan.views[&view].label {
+            LabelExpr::Declared { policy } => Some(
+                self.world
+                    .policies
+                    .get(&policy)
+                    .ok_or("Missing export policy")?,
+            ),
+            _ => None,
+        };
         if let Some(shape) = shape
             && (shape.sequence || shape.wrap || !shape.value.direct())
         {
-            let floor = match decl.plan.views[&view].label {
-                LabelExpr::Declared { policy } => Some(
-                    self.world
-                        .policies
-                        .get(&policy)
-                        .ok_or("Missing export policy")?,
-                ),
-                _ => None,
-            };
             let datum = match commonfabric_core_exec::eval::member::result(
                 shape,
                 &output,
@@ -649,25 +687,12 @@ impl Frame {
                 labels,
                 &mut 16_777_216,
             ) {
-                // The size of the list decided this, so the reason has the
-                // label of everything that was counted. Too many rows end the
-                // count before it reaches their contents.
+                // Too many rows end the count before it reaches their contents.
                 Err(commonfabric_core_exec::Refusal::Limit) => {
                     report_export(decl, view, true);
-                    let mut label = output.existence.clone();
-                    if let Some(floor) = floor {
-                        label = labels.join_ids(&label, floor)?;
-                    }
                     let contents =
                         output.rows.len() <= commonfabric_core_exec::eval::member::MAX_ROWS;
-                    let mut counted: Vec<_> = output.rows.iter().map(|row| &row.record).collect();
-                    while let Some(datum) = counted.pop() {
-                        label = labels.join_ids(&label, &datum.label)?;
-                        if contents {
-                            counted.extend(datum.children());
-                        }
-                    }
-                    Datum::new(Value::Reason(UnavailableReason::Error), label)
+                    self.over_limit(&output, floor, contents, labels)?
                 }
                 value => checked(value)?,
             };
@@ -692,12 +717,7 @@ impl Frame {
                 datum.label = labels.join_ids(&datum.label, shape)?;
             }
         }
-        if let LabelExpr::Declared { policy } = decl.plan.views[&view].label {
-            let floor = self
-                .world
-                .policies
-                .get(&policy)
-                .ok_or("Missing export policy")?;
+        if let Some(floor) = floor {
             datum.label = labels.join_ids(&datum.label, floor)?;
         }
         // A direct singleton copy carries the original field's evidence. Comparing
@@ -707,25 +727,29 @@ impl Frame {
                 commonfabric_core_exec::eval::composition::direct(&decl.plan, view, column.field)
             && let Some((row, field)) = self.world.inputs.get(&input)
         {
-            let source = self
-                .world
-                .rows
-                .get(row)
-                .and_then(|r| r.fields.get(field))
-                .ok_or("Missing direct export")?;
-            if source.value != datum.value {
-                return Err("Changed direct export".into());
+            let row = self.world.rows.get(row).ok_or("Missing direct export")?;
+            // The evaluator wraps the value of an optional input, and gives
+            // `undefined` for one that its row does not hold.
+            let copy = match &*datum.value {
+                Value::Some(inner) => &inner.value,
+                _ => &datum.value,
+            };
+            match row.fields.get(field) {
+                Some(source) if source.value == datum.value || source.value == *copy => {
+                    let observed = labels.join_ids(&datum.label, &source.label)?;
+                    let shape = labels.resolve(&observed)?;
+                    let certified = commonfabric_core_kernel::FactoredLabel::new(
+                        Label {
+                            confidentiality: shape.confidentiality().to_vec(),
+                            integrity: labels.resolve(&source.label)?.integrity().to_vec(),
+                        },
+                        shape.exchange_units().to_vec(),
+                    )?;
+                    datum.label = labels.intern(certified)?;
+                }
+                None if *datum.value == Value::Undefined => {}
+                _ => return Err("Changed direct export".into()),
             }
-            let observed = labels.join_ids(&datum.label, &source.label)?;
-            let shape = labels.resolve(&observed)?;
-            let certified = commonfabric_core_kernel::FactoredLabel::new(
-                Label {
-                    confidentiality: shape.confidentiality().to_vec(),
-                    integrity: labels.resolve(&source.label)?.integrity().to_vec(),
-                },
-                shape.exchange_units().to_vec(),
-            )?;
-            datum.label = labels.intern(certified)?;
         }
         self.projection(view, datum, labels)
     }
@@ -1014,7 +1038,7 @@ fn contract(
         .ok_or("Missing member contract")?;
     if reader
         .plan
-        .array_result(expected, &provider.plan)
+        .field_result(expected, &provider.plan)
         .is_some_and(|shape| shape.view == view)
     {
         return Ok((interface, field));

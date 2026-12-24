@@ -24,12 +24,21 @@ mod bodies;
 mod calls;
 pub(crate) mod exchange;
 mod expressions;
+mod temporal;
 pub(crate) use expressions::{is_const, negative_number_literal};
 pub(crate) mod jsx;
+pub(crate) use temporal::{DateUse, Temporal};
 type Result<T> = std::result::Result<T, Diagnostic>;
 pub(crate) type Key = (String, SymbolId);
 pub(crate) type Fields = Map<String, Field>;
 type Attributes = Vec<(String, Option<Ty>)>;
+/// What to write instead of an operation that does not take `unknown`.
+pub(crate) const UNKNOWN: &str =
+    "Check a value of type `unknown` with `decode<Order>(item)`, and use its `value`.";
+
+/// What to write instead of the `time` of a pattern's context as a value.
+pub(crate) const TIME: &str = "Call `time` with its period where you need the time, as in `time({ minutes: 15 })`. It is not a value that a pattern can keep or pass on.";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Field {
     pub ty: Ty,
@@ -95,6 +104,8 @@ pub(crate) enum Ty {
     View,
     Regex,
     Record(Rc<Fields>),
+    /// The requested headers of a response, under the names of the request.
+    Headers(Rc<Fields>),
     Row(Key, Rc<Fields>),
     Ref(Key),
     Tuple(Rc<Vec<Ty>>),
@@ -126,8 +137,11 @@ pub(crate) enum Ty {
     Namespace(String),
     Builtin(String),
     Method(Rc<Ty>, String),
+    /// A value of the standard `Temporal` object, and the constructor of one.
+    Temporal(Temporal),
+    Constructor(Temporal),
 }
-/// What a function changes that its caller can see, as a set.
+/// What a call of a function does besides giving a result, as a set.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Effect(u8);
 impl Effect {
@@ -135,6 +149,8 @@ impl Effect {
     /// A variable or an array of an enclosing function. Lowering follows an
     /// array through its aliases and refuses a change to a stored one.
     pub const LOCAL: Self = Self(1);
+    /// Uses an operation that only the server has.
+    pub const SERVER: Self = Self(2);
     pub const STATE: Self = Self(4);
 
     pub fn has(self, other: Self) -> bool {
@@ -167,6 +183,11 @@ pub(crate) fn literal_shape(text: &commonfabric_core_ir::plan::Text) -> String {
 }
 
 impl Ty {
+    /// Whether this is the `time` of a pattern's context.
+    pub(crate) fn is_time(&self) -> bool {
+        matches!(self, Self::Author(name) if name == "time")
+    }
+
     /// Finds the case selected by a literal on a discriminating field.
     pub(crate) fn tagged_case(
         cases: &[Ty],
@@ -219,11 +240,26 @@ impl Ty {
             Self::Optional(self.into())
         }
     }
-    fn present(&self) -> Self {
+    pub(crate) fn present(&self) -> Self {
         match self {
             Self::Optional(x) | Self::Nullable(x) => x.present(),
             _ => self.clone(),
         }
+    }
+    /// Reports whether the type says that a value is there. A type parameter
+    /// can stand for a type whose values can be absent.
+    pub(crate) fn excludes_absence(&self) -> bool {
+        !matches!(
+            self,
+            Self::Optional(_)
+                | Self::Undefined
+                | Self::Void
+                | Self::Opaque
+                | Self::View
+                | Self::Available(_)
+                | Self::Generic(_)
+                | Self::Parameter(..)
+        )
     }
     /// Reports whether `null` is one of the type's values.
     pub(crate) fn admits_null(&self) -> bool {
@@ -267,11 +303,12 @@ impl Ty {
         let (Self::Map(key, _) | Self::Set(key)) = self else {
             return Ok(());
         };
-        let key = match key.as_ref() {
-            Self::Optional(inner) => inner.as_ref(),
-            key => key,
-        };
+        let mut key = key.as_ref();
+        while let Self::Optional(inner) | Self::Nullable(inner) = key {
+            key = inner;
+        }
         match key {
+            Self::Null => true,
             Self::Row(id, _) | Self::Ref(id) => linked(id),
             Self::Principal | Self::Blob | Self::Instance(_) => true,
             _ => key.printable(),
@@ -336,7 +373,7 @@ impl Ty {
     fn shape_in_union(&self, tagged: bool) -> String {
         let kind = self.plan();
         match self {
-            T::Record(fs) | T::Row(_, fs) => {
+            T::Record(fs) | T::Headers(fs) | T::Row(_, fs) => {
                 let fields = fs
                     .iter()
                     .map(|(name, field)| {
@@ -389,7 +426,7 @@ impl Ty {
             Self::Text => "Text",
             Self::Union(_) if self.string_enum() => "Enum",
             Self::Union(_) => "Union",
-            Self::Record(_) | Self::Tuple(_) => "Record",
+            Self::Record(_) | Self::Headers(_) | Self::Tuple(_) => "Record",
             Self::Row(..) | Self::Ref(_) => "Row",
             Self::Array(_, Mode::Collection) => "Collection",
             Self::Array(..) => "Array",
@@ -419,6 +456,8 @@ impl Ty {
             Self::Function(..) | Self::Generic(_) => "Function",
             Self::Parameter(..) => "Type parameter",
             Self::Author(_) | Self::Namespace(_) | Self::Builtin(_) | Self::Method(..) => "Binding",
+            Self::Temporal(kind) => kind.name(),
+            Self::Constructor(_) => "Binding",
         }
     }
 }
@@ -612,7 +651,8 @@ pub(crate) struct Facts<'a> {
     pub expressions: Map<(String, u32, u32), Ty>,
     pub bindings: Map<Key, Ty>,
     pub calls: Map<(String, u32, u32), CheckedCall<'a>>,
-    pub utc: Map<(String, u32, u32), &'a Expression<'a>>,
+    /// Calls and properties that `dates.ts` answers, by their place.
+    pub dates: Map<(String, u32, u32), DateUse<'a>>,
     pub public_boundary: bool,
     pub regions: Map<(String, u32), usize>,
     pub applications: Map<(String, u32), Key>,
@@ -871,7 +911,7 @@ impl<'a> Checker<'a, '_> {
     fn charge_type(&mut self, t: &Ty) -> Result<()> {
         self.step(|c| {
             match t {
-                T::Record(fs) | T::Row(_, fs) => {
+                T::Record(fs) | T::Headers(fs) | T::Row(_, fs) => {
                     for (k, f) in fs.iter() {
                         c.budget.charge(&c.file, k.len())?;
                         c.charge_type(&f.ty)?;
@@ -943,6 +983,18 @@ impl<'a> Checker<'a, '_> {
                         y.plan()
                     )
                 };
+            } else if a.present() == T::Opaque {
+                message = if b.present() == T::Opaque {
+                    "This value of type `unknown` can be absent. Compare it with `undefined` first."
+                } else {
+                    UNKNOWN
+                }
+                .into();
+            } else if b.present() == T::Opaque {
+                message = "Only a value from parsed JSON can have the type `unknown`, as in \
+                           `const page: { items: unknown[] } = JSON.parse(text)`. Write the type \
+                           of this value."
+                    .into();
             } else if a.admits_null() && !b.admits_null() {
                 message = match (a, b) {
                     (T::Null, T::Optional(_)) => {
@@ -964,8 +1016,7 @@ impl<'a> Checker<'a, '_> {
     fn assignable(&mut self, a: &Ty, b: &Ty) -> Result<bool> {
         self.step(|c| {
             Ok(match (a, b) {
-                (_, T::Opaque)
-                | (T::Undefined, T::Void | T::Optional(_))
+                (T::Undefined, T::Void | T::Optional(_))
                 | (T::Null, T::Nullable(_))
                 | (T::Literal(_) | T::Text, T::String)
                 | (T::Numeric(_), T::Number)

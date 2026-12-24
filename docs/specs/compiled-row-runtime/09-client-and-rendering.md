@@ -356,6 +356,17 @@ states what a committed outcome and a refusal carry:
   server had already admitted returns its recorded outcome. The server
   answers `busy`, and not a refusal, to an event that depends on one it
   answered `busy`.
+- **CLIENT-136.** The shell sends a gesture's events at most 16 ahead of what
+  the server has read. The server reads the messages of a session in the
+  order they were sent, so a reply to an event shows that it has read every
+  event sent before it on that connection. Later events wait and are sent as
+  replies arrive. The bound also covers the events that are sent again after
+  a `busy` or a reconnection (CONN-15). A person who types or holds a key
+  faster than the space answers therefore falls behind and catches up. The
+  server holds 32 unread messages for a session, and ends the session with
+  `restart` when another arrives. A page that closes first sends as many of
+  its waiting events as fit into these 32 beside the messages that close its
+  views. Events beyond that are lost with the page.
 - **CLIENT-25.** A `subscribe` or a `window` can also be answered `busy`
   when a space is over its memory budget. The client keeps what it shows,
   marks the view as loading, and asks again after the stated time.
@@ -1026,11 +1037,12 @@ collaboration were compared against the real-time targets:
 - **CLIENT-70.** The deployment decides whether a verified template
   binding needs independent endorsement. With `require_plan_endorsement`
   set, it requires an explicit binding or endorsement of the plan by hash
-  (or a valid succession chain under LABEL-97). Empty lists admit none.
-  With the flag off (the temporary default), the plan may declare its own
-  reviewed bindings. This exception applies only to the verified template
-  and grants no trust in the plan for other purposes. An explicitly
-  configured binding constrains the inputs in both modes.
+  (or a recompilation under LABEL-126, or a valid succession chain under
+  LABEL-97). Empty lists admit none. With the flag off (the temporary
+  default), the plan may declare its own reviewed bindings. This exception
+  applies only to the verified template and grants no trust in the plan
+  for other purposes. An explicitly configured binding constrains the
+  inputs in both modes.
 - **CLIENT-71.** A policy that requires a further proof of presence refuses
   the action when no verifier for that proof is configured.
 - **CLIENT-72.** Authorization, grants, and labels are evaluated at commit
@@ -1641,6 +1653,7 @@ presence.
 | A subscription's clearance is checked when it starts and never again | CLIENT-21 | T-CLIENT-11 | C-166 |
 | A guest frame's policy is a string that is applied to no frame | CLIENT-74 | T-CLIENT-16 | C-166 |
 | The shell's page runs a script that neither the server nor the page's own HTML supplies | CLIENT-133 | T-CLIENT-37 | |
+| A person types or holds a key faster than a space answers, the server's queue for the session fills, and the page sends the whole backlog again after each reconnection and never recovers | CLIENT-136 | T-CLIENT-38 | |
 | A guest keys what it keeps about a person by a display name, so two people with one name share a color, a score, or an ownership | CLIENT-103 | T-CLIENT-30 | |
 | A guest reads its inputs one at a time and acts on a state that never existed, and two writes that belong together commit apart | CLIENT-99, CLIENT-101 | T-CLIENT-29 | |
 | A page shipped with the runtime names the caller in the request body | CLIENT-13, LABEL-24 | T-CLIENT-14 | C-167 |
@@ -1786,6 +1799,12 @@ run in a native application in place of a browser.
   signs in, a pattern with a guest frame is drawn and commits, and Members,
   History, Inspector, an update of the build, and the embedded form of the
   page work with no violation reported.
+- **T-CLIENT-38. A long burst.** A page produces 45 events at once against a
+  server that answers one at a time. The server never holds more than 16 of
+  them unread, also after it answers some with `busy` and after the
+  connection is lost in the middle. Each event is applied once, and in the
+  order they were made where none was `busy`. The page then has no pending
+  event. A busy space does not delay the events of another one.
 - **T-CLIENT-17. Entries.** Applying a frame with 50 row deltas, and one with
   one, each enter the core once.
 - **T-CLIENT-18. Local feedback.** The author's screen shows a vote within

@@ -57,8 +57,16 @@ pub(crate) trait DirectoryLinks: Send + Sync {
         // Whether the result only reaches viewers. A handler gets a remote
         // reference without its values.
         _display: bool,
-    ) -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>> {
-        Ok(None)
+    ) -> HostResult<
+        Result<
+            (
+                commonfabric_core_store::instances::ExternalInstance,
+                ProviderExpiry,
+            ),
+            UnavailableReason,
+        >,
+    > {
+        Ok(Err(UnavailableReason::Refused))
     }
 }
 pub use links::{LinkResolver, LinkWindow};
@@ -77,6 +85,7 @@ pub use world::Worlds;
 use crate::{
     HostResult,
     auth::did,
+    directory::application::ProviderExpiry,
     http::PlanAssets,
     protocol::{
         Disposition, EventMessage, FirstMessage, Outcome, Reason, ReasonClass, Refusal,
@@ -192,8 +201,8 @@ pub struct BrowserBindings {
     worker: Option<Arc<crate::directory::EngineWorlds>>,
     directory_image: Option<MemoryImage>,
     opening_actor: Option<PrincipalId>,
-    directory_lineages: BTreeSet<LineageId>,
     directory_instances: Option<BTreeSet<Id>>,
+    removed_instances: BTreeSet<Id>,
     programs: BTreeMap<PlanHash, crate::directory::application::Program>,
     reference_consumers: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
     links: Option<Arc<dyn LinkResolver>>,
@@ -318,6 +327,7 @@ pub(crate) fn integrity_floor(
                 sender: Some(who),
                 message_id: None,
             },
+            atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor { principal: who },
             _ => return Err("Unbound integrity atom".into()),
         };
         floors.push(floor);
@@ -377,6 +387,24 @@ pub(crate) fn principal_labels(principal: PrincipalId) -> [Label; 7] {
         Label {
             confidentiality: owner.confidentiality,
             ..represented
+        },
+    ]
+}
+
+/// The classes a delegate's writes need beside the
+/// ones of the principal it acts for.
+pub(crate) fn delegate_labels(principal: PrincipalId, delegate: PrincipalId) -> [Label; 2] {
+    let principal = subject(principal);
+    let owner = private(&principal);
+    let written = claim(IntegrityAtom::AuthoredFor {
+        principal,
+        delegate: subject(delegate),
+    });
+    [
+        written.clone(),
+        Label {
+            confidentiality: owner.confidentiality,
+            ..written
         },
     ]
 }
@@ -487,8 +515,8 @@ impl BrowserBindings {
             worker: None,
             directory_image: None,
             opening_actor: None,
-            directory_lineages: Default::default(),
             directory_instances: None,
+            removed_instances: Default::default(),
             programs: Default::default(),
             reference_consumers: Default::default(),
             links: None,
@@ -1471,6 +1499,11 @@ impl BrowserBindings {
         }) {
             return decline(ReasonClass::Invalid);
         }
+        if let Some(disposition) =
+            run.refuse_foreign_files(&self.roots.space, plan, &viewer, dictionary)
+        {
+            return finish(disposition);
+        }
         // Stage only the session portion of a mixed handler. A declined
         // transaction must leave every subscription on its prior controls.
         if let Some(demands) = self.event_demands(actor) {
@@ -1565,18 +1598,22 @@ impl BrowserBindings {
             Ok(()) => {
                 let persisted = edits.persist(&tx, plan, projection, &mut result);
                 drop(guard);
-                persisted
+                persisted.map(|()| None)
             }
         };
-        if let Err(error) = staged {
-            if error.is::<binding::Error>() {
-                return Err(error);
+        let refusal = match staged {
+            Ok(refusal) => refusal,
+            Err(error) if error.is::<binding::Error>() => return Err(error),
+            Err(error) => {
+                self.report_event(verified.hash(), request, &*error);
+                Some(refused(ReasonClass::Policy))
             }
+        };
+        if let Some(disposition) = refusal {
             // The other events of the batch must neither fail with this one
             // nor read the changes it had already applied to the projection.
             worlds.invalidate_instance(request.target.instance);
-            self.report_event(verified.hash(), request, &*error);
-            return decline(ReasonClass::Policy);
+            return finish(disposition);
         }
         if !self.columns.fits(actor.id, overlay, &self.directory_links) {
             return decline(ReasonClass::Budget);
@@ -2088,7 +2125,6 @@ impl BrowserBindings {
                 let mut policy = match policy {
                     Some(policy) => policy,
                     None if demand.projected_only && request.is_none() => {
-                        demand.targets_read.clear();
                         // Even an empty image must resolve every declared policy.
                         // Reuse only the declarations already admitted for this
                         // subscription. Access facts and inputs stay empty.
@@ -2098,6 +2134,7 @@ impl BrowserBindings {
                             .ok_or("Missing previous policy")?;
                         let mut empty =
                             self.base_policy(instance, labels, peer.actor, delivery_time);
+                        demand.begin(empty.time);
                         empty.bindings.clone_from(&prior.bindings);
                         empty.floors.clone_from(&prior.floors);
                         empty.policy_space = prior.policy_space;
@@ -2642,6 +2679,7 @@ impl Bindings for BrowserBindings {
                 demand.links = Default::default();
             }
         }
+        let delivery_time = policy_time(read.sequencer)?;
         if !self.peers.get(&id).is_some_and(|peer| {
             peer.demand.values().any(|d| {
                 self.assets.root(d.subscription.plan).is_some_and(|asset| {
@@ -2658,11 +2696,11 @@ impl Bindings for BrowserBindings {
                 }) || !d.targets_read.is_empty()
                     || !d.children.is_empty()
                     || !d.applied.is_empty()
+                    || d.expiry.passed(delivery_time.div_euclid(1000))
             })
         }) {
             return Ok(delivery);
         }
-        let delivery_time = policy_time(read.sequencer)?;
         match self.refresh(
             id,
             read.sequencer,
@@ -2959,7 +2997,10 @@ impl Bindings for BrowserBindings {
             if external(&event)
                 || crate::directory::files::admit(
                     &mut event,
-                    actor,
+                    (
+                        actor,
+                        client::supplied_label(subject(actor)).integrity.first(),
+                    ),
                     Some(read.store()),
                     &mut labels,
                 )
@@ -3270,13 +3311,14 @@ struct PeerProjection {
 }
 
 /// All active spaces share the same bounded set of auxiliary workers.
-fn projection_pool() -> Option<&'static rayon_core::ThreadPool> {
+pub(crate) fn projection_pool() -> Option<&'static rayon_core::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon_core::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let count = std::thread::available_parallelism().ok()?.get().min(8);
         rayon_core::ThreadPoolBuilder::new()
             .num_threads(count)
             .thread_name(|_| "row-projection".into())
+            .stack_size(crate::launch::EVALUATION_STACK_BYTES)
             .build()
             .ok()
     })
@@ -3674,7 +3716,10 @@ impl ExecSpaceCore {
         &self,
         id: SessionId,
         sub: u32,
-    ) -> Option<(&BrowserSubscription, &[RuleId])> {
+    ) -> Option<(
+        &BrowserSubscription,
+        &[crate::directory::application::Missing],
+    )> {
         self.bindings
             .peers
             .get(&id)?
@@ -4027,13 +4072,9 @@ impl ExecSpaceCore {
         &mut self,
         space: &commonfabric_core_exec::space_instance::SpaceInstance,
     ) -> HostResult<()> {
-        self.bindings.directory_lineages = space
-            .rule_instances()
-            .filter(|i| !i.is_root)
-            .map(|i| i.lineage)
-            .collect();
         self.bindings.directory_instances =
             Some(space.rule_instances().map(|i| i.instance_id).collect());
+        self.bindings.removed_instances = space.removed_instances().collect();
         self.bindings.directory_states(space)?;
         for peer in self.bindings.peers.values_mut() {
             for demand in peer.demand.values_mut() {

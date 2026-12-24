@@ -272,7 +272,7 @@ async fn concurrent_calls_reads_and_two_follows_share_one_lease() {
     fs::remove_file(pending).unwrap();
     assert!(matches!(
         journal.clear([6; 32]),
-        Err(ClientError::Journal(_))
+        Err(ClientError::JournalPending(_))
     ));
     journal.clear([5; 32]).unwrap();
     assert!(matches!(
@@ -535,8 +535,62 @@ fn delegated_writer() -> (Arc<Credentials>, commonfabric_core_store::space::Prov
 }
 
 #[tokio::test]
+async fn a_branch_refuses_a_delegates_write_to_a_field_that_declares_authorship() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::recording(dir.path(), None, 99, true).await;
+    let mut owner = server.connect(Journal(dir.path().join("owner")), 1).await;
+    let source = r#"
+import { Default, PerSpace, handler, pattern, PatternState, type AuthoredForCurrentUser,
+    type WriteAuthorizedBy } from "@commonfabric/pattern-language";
+interface Item { title: AuthoredForCurrentUser<WriteAuthorizedBy<string, typeof append>> }
+type State = { items: PerSpace<Default<Item[],[]>> };
+const append = handler<{title:string},State>(({title},s)=>{s.items.push({title});});
+export const List = pattern((s:PatternState<State>)=>({
+    add:append(s), items:s.items.map(i=>i.title)
+}));
+"#;
+    let (app, _) = setup_source(&mut owner, source).await;
+    let admin = |name: &str| at(&app, Entity::SpaceInstance, vec![name.into()]).unwrap();
+    let fork = owner
+        .call(
+            &admin("branch"),
+            json!({"position":hex::encode(2u64.to_le_bytes())}),
+            [4; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    let id = fork["branch"].as_u64().unwrap_or_else(|| panic!("{fork}"));
+    create_home(&server, dir.path(), 1).await;
+    create_home(&server, dir.path(), 2).await;
+    let mut writer = Client::connect(
+        &format!("ws://{}", server.addr),
+        delegated_writer().0,
+        Journal(dir.path().join("branch")),
+        Some(id),
+    )
+    .await
+    .unwrap();
+    for request in [5, 6] {
+        let reply = writer
+            .call(
+                &export(&app, "add"),
+                json!({"title":"delegated"}),
+                [request; 32],
+                &mut |_| Ok(false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["class"], "policy", "{reply}");
+    }
+    drop((writer, owner));
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn branch_merge_records_the_original_delegate_and_chain_after_reopen() {
-    use commonfabric_core_store::{binding::Store, log::read_batch};
+    use commonfabric_core_kernel::{IntegrityAtom, Label};
+    use commonfabric_core_store::{binding::Store, labels::LabelStore, log::read_batch};
 
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), None, 99).await;
@@ -578,7 +632,8 @@ async fn branch_merge_records_the_original_delegate_and_chain_after_reopen() {
     drop((writer, owner));
     server.stop().await;
 
-    let server = Server::start(dir.path(), Some(addr), 99).await;
+    // The merge runs under a deployment that now records who wrote for whom.
+    let server = Server::recording(dir.path(), Some(addr), 99, true).await;
     let mut owner = server.connect(Journal(dir.path().join("merge")), 1).await;
     let merge = owner
         .call(
@@ -597,6 +652,15 @@ async fn branch_merge_records_the_original_delegate_and_chain_after_reopen() {
     )
     .join("space.sqlite");
     let store = Store::open(&path).unwrap();
+    let written = Label {
+        integrity: vec![IntegrityAtom::AuthoredFor {
+            principal: key(1).did().to_string(),
+            delegate: key(2).did().to_string(),
+        }],
+        ..Label::default()
+    };
+    let labels = LabelStore::open(&store).unwrap();
+    assert!(labels.find_class(&written.try_into().unwrap()).is_some());
     let ingress = store
         .read(|s| {
             let head = s.image_positions()?;
@@ -1005,4 +1069,77 @@ async fn merge_save_and_removal(delegated: bool) {
     for ingress in ingresses {
         assert_eq!(store.event_provenance(ingress).unwrap(), expected);
     }
+}
+
+/// Four outputs with the same items, each delivered in another form.
+const LISTS: &str = r#"
+import { Default, PerSpace, handler, pattern, PatternState } from "@commonfabric/pattern-language";
+interface Item { title: string; at: number }
+type State = { items: PerSpace<Default<Item[],[]>> };
+const add = handler<Item,State>(({title,at},s)=>{s.items.push({title,at});});
+export const Lists = pattern((s:PatternState<State>)=>({
+    add:add(s),
+    array:s.items.length ? s.items.map(i=>({title:i.title,at:i.at})) : [],
+    items:s.items.map(i=>({title:i.title,at:i.at})),
+    columns:s.items.filter(i=>i.at > 0),
+    titles:s.items.map(i=>i.title),
+}));
+"#;
+
+#[tokio::test]
+async fn a_list_reads_the_same_in_each_form_of_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut client = server.connect(Journal(dir.path().join("journal")), 1).await;
+    let (app, _) = setup_source(&mut client, LISTS).await;
+    let lists = ["array", "items", "columns"].map(|name| export(&app, name));
+    let record = |at: f64, title: &str| {
+        let fields = [
+            (0, TypedValue::Number(at)),
+            (1, TypedValue::Text(title.into())),
+        ];
+        Some(TypedValue::Record(fields.into()))
+    };
+    let mut follows = Vec::new();
+    for list in &lists {
+        assert_eq!(client.read_list(list).await.unwrap(), [], "{list}");
+        let mut follow = client.follow_list(list).await.unwrap();
+        assert_eq!(follow.next().await.unwrap(), [], "{list}");
+        follows.push(follow);
+    }
+    let mut expected = Vec::new();
+    for (at, title) in [(1u8, "one"), (2, "two")] {
+        let reply = client
+            .call(
+                &export(&app, "add"),
+                json!({"title":title,"at":at}),
+                [at + 10; 32],
+                &mut |_| Ok(false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["status"], "committed", "{reply}");
+        expected.push(record(at.into(), title));
+        for (list, follow) in lists.iter().zip(&mut follows) {
+            let next = timeout(Duration::from_secs(30), follow.next()).await;
+            assert_eq!(next.unwrap().unwrap(), expected, "{list}");
+        }
+    }
+    for list in &lists {
+        assert_eq!(client.read_list(list).await.unwrap(), expected, "{list}");
+    }
+    let titles = client.read_list(&export(&app, "titles")).await.unwrap();
+    assert_eq!(
+        titles,
+        ["one", "two"].map(|title| Some(TypedValue::Text(title.into())))
+    );
+    // The outputs have to differ in their form for this test to mean anything.
+    let mut rows = Vec::new();
+    for list in &lists {
+        let delivery = client.read_typed(list, Read::default()).await.unwrap();
+        let updates = delivery.changes.values().flatten();
+        let updates = updates.filter(|edit| matches!(edit, TypedEdit::Update(_)));
+        rows.push((updates.count(), update(&delivery).fields.len()));
+    }
+    assert_eq!(rows, [(1, 1), (2, 1), (2, 2)]);
 }

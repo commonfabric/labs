@@ -82,6 +82,7 @@ macro_rules! adapter {
                 };
                 let data = match &cell.data {
                     Data::Undefined => Value::Undefined,
+                    Data::Null => Value::Null,
                     Data::Some(cell) => Value::Some(inner(cell)),
                     Data::Bool(value) => Value::Bool(*value),
                     Data::Int(value) => Value::Int(*value),
@@ -381,6 +382,8 @@ fn interpret(
         })
         .collect();
     let environment = oracle::Environment {
+        // No generated event has a delegate.
+        delegate: None,
         origin: catalog.origin,
         world: &world,
         clearance: &catalog.actor,

@@ -6,7 +6,7 @@ impl<'a> Checker<'a, '_> {
         self.require(&t, want, e.span())?;
         Ok(t)
     }
-    fn path(&self, e: &Expression) -> Option<Path> {
+    pub(super) fn path(&self, e: &Expression) -> Option<Path> {
         crate::resolve::path(e, |id| self.symbol(id))
     }
     pub(super) fn write(&mut self, span: Span) {
@@ -31,10 +31,10 @@ impl<'a> Checker<'a, '_> {
     /// the call can change every field. A function that changes a variable of
     /// an enclosing function can change every captured one.
     pub(super) fn called(&mut self, effect: Effect, span: Span) {
-        if effect == Effect::PURE {
+        self.change(effect, span);
+        if !effect.has(Effect::LOCAL) && !effect.has(Effect::STATE) {
             return;
         }
-        self.change(effect, span);
         self.forget_fields(span);
         if effect.has(Effect::LOCAL) {
             self.changes.insert((self.file.clone(), span.start), true);
@@ -488,6 +488,34 @@ impl<'a> Checker<'a, '_> {
                 T::Blob if name == "type" => return Ok(T::String),
                 T::Blob if name == "size" => return Ok(T::Number),
                 T::Text if name=="version"=>return Ok(T::Number),
+                T::Builtin(owner) if owner == "Temporal" => {
+                    return Temporal::named(name)
+                        .map(T::Constructor)
+                        .ok_or_else(|| c.error(s, &temporal::missing(name)));
+                }
+                T::Constructor(kind) => {
+                    return match kind.member(&format!(".{name}")) {
+                        Some(_) if name != "new" => Ok(T::Method(obj.into(), name.into())),
+                        _ => Err(c.error(s, &kind.unknown(name))),
+                    };
+                }
+                T::Temporal(kind) => {
+                    let member = kind
+                        .member(name)
+                        .ok_or_else(|| c.error(s, &kind.unknown(name)))?;
+                    if member.parameters.is_some() {
+                        return Ok(T::Method(obj.into(), name.into()));
+                    }
+                    let result = member.result.clone();
+                    c.facts.dates.insert(
+                        (c.file.clone(), s.start, s.end),
+                        DateUse::property(obj, member),
+                    );
+                    return Ok(result);
+                }
+                T::Headers(_) if name == "get" => {
+                    return Ok(T::Method(obj.into(), name.into()));
+                }
                 T::Text if c.table.members["Text"].contains_key(name)=>"Text",
                 T::Writable(_) => "Writable",
                 T::Pattern(..) => "PatternRef",
@@ -550,7 +578,7 @@ impl<'a> Checker<'a, '_> {
         self.read_member(m, obj, write)
     }
 
-    fn chain(&mut self, m: &'a MemberExpression<'a>) -> Result<Ty> {
+    pub(super) fn chain(&mut self, m: &'a MemberExpression<'a>) -> Result<Ty> {
         let links = crate::frontend::chain_links(m);
         let mut obj = self.expr(links[0].object(), None)?;
         // Only the completed chain includes the short-circuit result.
@@ -806,7 +834,9 @@ impl<'a> Checker<'a, '_> {
                             {
                                 Some(T::Principal.array())
                             }
-                            ("tools", Expression::ArrayExpression(a)) if a.elements.is_empty() => {
+                            ("tools" | "responseHeaders", Expression::ArrayExpression(a))
+                                if a.elements.is_empty() =>
+                            {
                                 Some(T::String.array())
                             }
                             _ => None,
@@ -913,12 +943,27 @@ impl<'a> Checker<'a, '_> {
                 t.wide()
             }
         };
+        if l.is_time() || r.is_time() {
+            return Err(self.error(s, TIME));
+        }
         let (a, b) = (operand(&l), operand(&r));
         let invalid = |c: &Self| {
             let operands = format!("{} and {}", a.plan(), b.plan());
             c.error(s, &format!("invalid operands for {op}: {operands}"))
         };
+        if let (T::Temporal(kind), T::Temporal(_)) = (&a.present(), &b.present()) {
+            return Err(self.error(s, &kind.operator(op)));
+        }
         match op {
+            "===" | "!=="
+                if [&l, &r].iter().any(|t| t.present() == T::Opaque)
+                    && !matches!(
+                        (&l, &r),
+                        (T::Optional(_), T::Undefined) | (T::Undefined, T::Optional(_))
+                    ) =>
+            {
+                Err(self.error(s, UNKNOWN))
+            }
             "===" | "!==" if self.equality_overlap(&l, &r)? => Ok(T::Bool),
             "===" | "!==" => {
                 let error = if a == b {
@@ -942,6 +987,14 @@ impl<'a> Checker<'a, '_> {
             "<<" | ">>" | "&" | "|" | "^" if a == T::Int && b == T::Int => Ok(a),
             _ => Err(invalid(self)),
         }
+    }
+    /// Checks an expression of which only the truth matters.
+    pub(super) fn condition(&mut self, e: &'a Expression<'a>) -> Result<Ty> {
+        let ty = self.expr(e, None)?;
+        if let T::Temporal(kind) = ty.present() {
+            return Err(self.error(e.span(), &kind.always_true()));
+        }
+        Ok(ty)
     }
     pub(super) fn expr(&mut self, e: &'a Expression<'a>, expected: Option<&Ty>) -> Result<Ty> {
         let ty = self.step(|c| c.expression(e, expected))?;
@@ -1012,11 +1065,17 @@ impl<'a> Checker<'a, '_> {
             Identifier(id) => c.identifier(id)?,
             TemplateLiteral(l) => {
                 for x in &l.expressions {
-                    if !c.expr(x, None)?.printable() {
-                        return Err(c.error(
-                            x.span(),
-                            "expected printable scalar. Use cf-principal to display a principal",
-                        ));
+                    let ty = c.expr(x, None)?;
+                    if !ty.printable() {
+                        let message = match ty.present() {
+                            T::Opaque => UNKNOWN,
+                            T::Temporal(kind) => &kind.text(),
+                            _ if ty.is_time() => TIME,
+                            _ => {
+                                "expected printable scalar. Use cf-principal to display a principal"
+                            }
+                        };
+                        return Err(c.error(x.span(), message));
                     }
                 }
                 T::String
@@ -1079,7 +1138,11 @@ impl<'a> Checker<'a, '_> {
                 T::IntLiteral(i64::MIN)
             }
             UnaryExpression(u) => {
-                let argument = c.expr(&u.argument, None)?;
+                let argument = if u.operator.as_str() == "!" {
+                    c.condition(&u.argument)?
+                } else {
+                    c.expr(&u.argument, None)?
+                };
                 let t = argument.upper_bound().wide();
                 match u.operator.as_str() {
                     "!" => T::Bool,
@@ -1097,7 +1160,11 @@ impl<'a> Checker<'a, '_> {
             LogicalExpression(l) => {
                 let reads = c.session_reads;
                 let op = l.operator.as_str();
-                let a = c.expr(&l.left, None)?;
+                let a = if op == "??" {
+                    c.expr(&l.left, None)?
+                } else {
+                    c.condition(&l.left)?
+                };
                 let guard = c.session_guard;
                 c.session_guard |= reads != c.session_reads;
                 let saved = c.flow.facts.clone();
@@ -1142,7 +1209,7 @@ impl<'a> Checker<'a, '_> {
             }
             ConditionalExpression(x) => {
                 let reads = c.session_reads;
-                c.expr(&x.test, None)?;
+                c.condition(&x.test)?;
                 let guard = c.session_guard;
                 c.session_guard |= reads != c.session_reads;
                 let saved = c.flow.facts.clone();
@@ -1309,6 +1376,7 @@ impl Ty {
             T::Regex => "RegExp",
             T::Set(_) => "Set",
             T::Map(..) => "Map",
+            T::Bytes => "Bytes",
             T::Builtin(n) if n == "Array" => "ArrayConstructor",
             T::Builtin(n) if n == "Number" => "NumberConstructor",
             T::Builtin(n) => n,

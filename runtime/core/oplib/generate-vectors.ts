@@ -4,6 +4,7 @@ import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { nearest, searchText, toVector } from "@commonfabric/pattern-language";
 import { tokenizeForTestingOnly } from "@commonfabric/pattern-language/for-testing-only";
 import { utf8Compare } from "@commonfabric/text/utf8";
+import * as uses from "../workloads/tests/dates/uses.ts";
 
 const directory = new URL("./vectors/", import.meta.url);
 
@@ -939,9 +940,344 @@ for (const input of [[NaN], [Infinity], [1e39], [-0, 1 + 2 ** -27]]) {
   });
 }
 
+/** Runs a conversion that throws for text or bytes that it cannot convert. */
+function converted(evaluate: () => unknown): unknown {
+  try {
+    return evaluate();
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof TypeError) {
+      return { fault: error.name };
+    }
+    throw error;
+  }
+}
+
+let seed = 1;
+/** Picks up to twelve entries of a list, the same ones in every run. */
+function pick<T>(from: readonly T[]): T[] {
+  const next = () => (seed = seed * 48271 % 2147483647);
+  return Array.from({ length: next() % 13 }, () => from[next() % from.length]);
+}
+
+const base64Samples = [
+  "Zm9vYmFy",
+  "-_8=",
+  "+/8=",
+  "\u00a0AA=",
+  "\u0141A==",
+  "AAAA\r\n\fAA",
+  "AA= =",
+  "AA\t==",
+  "AA==\u000b",
+];
+const hexSamples = ["", "00fF", "0", "0g", "00 ff", "\uff100"];
+const utf8Samples = [
+  [0xef, 0xbb, 0xbf],
+  [0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf],
+  // The first and the last character of each length, and those beside the
+  // surrogates.
+  ...[
+    "\x7f",
+    "\x80\u07ff",
+    "\u0800\uffff",
+    "\ud7ff\ue000",
+    "\u{10000}\u{10ffff}",
+  ]
+    .map((text) => [...new TextEncoder().encode(text)]),
+];
+for (let index = 0; index < 32; index++) {
+  base64Samples.push(pick([..."AB9/+-_===== \t\n!"]).join(""));
+  base64Samples.push(pick([..."Aaz09"]).join("") + "=".repeat(index % 4));
+  hexSamples.push(pick([..."09afAF09afAFg "]).join(""));
+  // Lead bytes, continuations and bytes that never occur in UTF-8.
+  utf8Samples.push(pick([
+    ...[0x41, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xbf, 0xbb, 0xc0],
+    ...[0xc2, 0xdf, 0xe0, 0xe2, 0xed, 0xef, 0xf0, 0xf1, 0xf4, 0xf5, 0xff],
+  ]));
+}
+for (const text of base64Samples) {
+  for (const url of [false, true]) {
+    const alphabet = url ? "base64url" : "base64";
+    add(
+      "bytes",
+      "fromBase64",
+      [text, url],
+      () => converted(() => Uint8Array.fromBase64(text, { alphabet })),
+    );
+  }
+}
+for (const text of hexSamples) {
+  add(
+    "bytes",
+    "fromHex",
+    [text],
+    () => converted(() => Uint8Array.fromHex(text)),
+  );
+}
+// The hash pads its last block of 64 bytes, which also holds the length.
+const hashSamples = [0, 55, 56, 63, 64, 65, 1_000].map((length) =>
+  new Uint8Array(length).fill(length)
+);
+for (
+  const bytes of [
+    ...utf8Samples.map((sample) => Uint8Array.from(sample)),
+    ...hashSamples,
+  ]
+) {
+  // The vectors check the hash against an implementation of its own.
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  add("bytes", "sha256", [bytes], () => hash);
+}
+for (const sample of utf8Samples) {
+  const bytes = Uint8Array.from(sample);
+  add("bytes", "toHex", [bytes], () => bytes.toHex());
+  for (const url of [false, true]) {
+    const alphabet = url ? "base64url" : "base64";
+    for (const omitPadding of [false, true]) {
+      add(
+        "bytes",
+        "toBase64",
+        [bytes, url, omitPadding],
+        () => bytes.toBase64({ alphabet, omitPadding }),
+      );
+    }
+  }
+  for (const fatal of [false, true]) {
+    for (const ignoreBOM of [false, true]) {
+      add(
+        "bytes",
+        "decode",
+        [bytes, fatal, ignoreBOM],
+        () =>
+          converted(() =>
+            new TextDecoder("utf-8", { fatal, ignoreBOM }).decode(bytes)
+          ),
+      );
+    }
+  }
+}
+for (const text of [...stringSamples, "\udc00\ud83d", "\ufeffA"]) {
+  add("bytes", "encode", [text], () => new TextEncoder().encode(text));
+}
+
+// These names and instants give the same result in every release of the time
+// zone database since 2023, so the vectors do not depend on the release that
+// the JavaScript engine carries.
+const zoneNames = [
+  "UTC",
+  "Europe/Zurich",
+  "america/new_york",
+  "US/Eastern",
+  "Asia/Calcutta",
+  "Etc/GMT+5",
+  "+05:30",
+  "-0800",
+  "-00",
+  "+24",
+  "+1",
+  "+01:3",
+  "",
+  "Zürich",
+  "\ud800",
+  "Europe",
+  "W. Europe Standard Time",
+];
+for (const name of zoneNames) {
+  add(
+    "time-zone",
+    "name",
+    [name],
+    () => orNothing(() => zoned(0, name).timeZoneId),
+  );
+}
+const zoneInstants: [string, number[]][] = [
+  ["Europe/Zurich", [
+    ...around("2026-03-29T01:00Z"),
+    ...around("2026-10-25T01:00Z"),
+    ...around("1894-05-31T23:30:14Z"),
+    Date.UTC(2400, 6),
+    -8.64e15,
+    8.64e15,
+    8.64e15 + 1,
+    NaN,
+    -Infinity,
+  ]],
+  ["America/New_York", [Date.UTC(1955, 6), ...around("1883-11-18T17:00Z")]],
+  // Winter time is the exception to the rule here.
+  ["Europe/Dublin", [...around("2040-03-25T01:00Z"), Date.UTC(2040, 6)]],
+  ["Australia/Lord_Howe", [Date.UTC(2040, 0), Date.UTC(2040, 6)]],
+  ["America/Ojinaga", [Date.UTC(2022, 9, 31), Date.UTC(2022, 11, 1)]],
+  ["Europe/Lisbon", [Date.UTC(1995, 11, 1)]],
+  ["-08:00", [0]],
+  ["Nowhere", [0]],
+];
+for (const [name, instants] of zoneInstants) {
+  for (const ms of instants) {
+    add(
+      "time-zone",
+      "offset",
+      [name, ms],
+      () => orNothing(() => zoned(ms, name).offsetNanoseconds / 1e9),
+    );
+  }
+}
+const localTimes: [string, string[]][] = [
+  ["Europe/Zurich", [
+    "2026-03-29T01:59:59.999",
+    "2026-03-29T02:00",
+    "2026-03-29T02:30",
+    "2026-03-29T03:00",
+    "2026-10-25T01:59",
+    "2026-10-25T02:00",
+    "2026-10-25T02:59:59.999",
+    "2026-10-25T03:00",
+  ]],
+  // Midnight does not occur on these days.
+  ["America/Sao_Paulo", ["2018-11-04T00:00"]],
+  ["America/Toronto", ["1919-03-31T00:00"]],
+  // The clocks skipped a whole day.
+  ["Pacific/Apia", [
+    "2011-12-30T00:00",
+    "2011-12-30T12:00",
+    "2011-12-31T00:00",
+  ]],
+  ["+05:30", ["1970-01-01T00:00"]],
+  ["UTC", [
+    "-271821-04-20T00:00",
+    "+275760-09-13T00:00",
+    "+275760-09-13T00:01",
+  ]],
+  ["Nowhere", ["1970-01-01T00:00"]],
+];
+for (const [name, times] of localTimes) {
+  for (const time of times) {
+    const plain = Temporal.PlainDateTime.from(time);
+    const local = Temporal.PlainDateTime.from("1970-01-01").until(plain);
+    const ms = local.total("milliseconds");
+    for (const start of [false, true]) {
+      if (start && !time.endsWith("T00:00")) continue;
+      add(
+        "time-zone",
+        "instant",
+        [name, ms, start],
+        () =>
+          orNothing(() =>
+            (start
+              ? plain.toPlainDate().toZonedDateTime(name)
+              : plain.toZonedDateTime(name)).epochMilliseconds
+          ),
+      );
+    }
+  }
+}
+
+/** The local time at an instant in a named zone. */
+function zoned(ms: number, name: string): Temporal.ZonedDateTime {
+  return Temporal.Instant.fromEpochMilliseconds(ms).toZonedDateTimeISO(name);
+}
+
+/** The last millisecond before a change of the clocks, and the first after. */
+function around(change: string): number[] {
+  const ms = Temporal.Instant.from(change).epochMilliseconds;
+  return [ms - 1, ms];
+}
+
+/** The result, or nothing where the engine refuses the input. */
+function orNothing<T>(evaluate: () => T): T | undefined {
+  try {
+    return evaluate();
+  } catch (error) {
+    if (error instanceof RangeError) return undefined;
+    throw error;
+  }
+}
+
+// The same source runs in a pattern, on top of the library's three lookups.
+const usedInstants: [string, string, number][] = [
+  ["2026-12-23T09:00:00.120Z", "Europe/Zurich", 1],
+  ["2026-03-28T01:30Z", "Europe/Zurich", 1],
+  ["2026-10-24T00:30Z", "Europe/Zurich", 1],
+  ["2024-02-29T12:00Z", "America/New_York", 1],
+  ["2025-01-31T23:59:59.999Z", "Pacific/Auckland", 13],
+  ["2026-05-31T04:00Z", "Asia/Kathmandu", 3],
+  ["2011-12-30T09:59:59Z", "Pacific/Apia", 1],
+  ["2018-11-04T02:59Z", "America/Sao_Paulo", 0],
+  ["1970-01-01T00:00Z", "UTC", 0],
+  ["1969-12-31T23:59:59.999Z", "+05:30", 2],
+  ["1900-02-28T23:00Z", "Europe/Amsterdam", 1],
+  ["1890-06-15T12:00Z", "America/Los_Angeles", 5],
+  ["0000-02-29T00:00Z", "UTC", 1],
+  ["-000044-03-15T12:00Z", "Europe/Rome", 1],
+  ["+012026-07-01T00:00Z", "Europe/London", 100],
+];
+for (const [text, zone, count] of usedInstants) {
+  const ms = Temporal.Instant.from(text).epochMilliseconds;
+  for (const [name, use] of Object.entries(uses)) {
+    add("temporal", name, [ms, zone, count], () => use(ms, zone, count));
+  }
+}
+const written = [
+  "2026-12-23",
+  "20261223",
+  "2026-02-29",
+  "2026-13-01",
+  "2026-1-1",
+  "-000000-01-01",
+  "+002026-12-23",
+  "2026-12-23T10:00",
+  "2026-12-23 10:00:30,5",
+  "2026-12-23T10",
+  "2026-12-23T1000",
+  "2026-12-23T10:60",
+  "2026-12-23T24:00Z",
+  "2026-12-23T23:59:60Z",
+  "2026-12-23T10:00Z",
+  "2026-12-23t10:00z",
+  "2026-12-23T10:00+01:00",
+  "20261223T100000.1234+0100",
+  "2026-12-23T10:00-00:44:30",
+  "2026-12-23T10:00+24:00",
+  "2026-12-23T10:00[Europe/Zurich]",
+  "2026-12-23[europe/zurich]",
+  "2026-12-23T10:00+01:00[Europe/Zurich]",
+  "2026-12-23T10:00+02:00[Europe/Zurich]",
+  "2026-12-23T10:00Z[Europe/Zurich]",
+  "2026-10-25T02:30+01:00[Europe/Zurich]",
+  "2026-10-25T02:30+02:00[!Europe/Zurich]",
+  "2026-03-29T02:30[Europe/Zurich]",
+  "1890-01-01T00:00+00:30[Europe/Zurich]",
+  "2026-12-23T10:00[Europe/Nowhere]",
+  "2026-12-23T10:00[+05:30]",
+  "2026-12-23T10:00+01:00[Europe/Zurich][u-ca=iso8601]",
+  "2026-12-23T10:00+01:00[Europe/Zurich][!x=1]",
+  "2026-12-23T10:00Z ",
+  "+275760-09-13T00:00Z",
+  "+275760-09-13T00:00:00.001Z",
+  "",
+  "tomorrow",
+];
+for (const text of written) {
+  const read = {
+    Instant: () => Temporal.Instant.from(text),
+    PlainDate: () => Temporal.PlainDate.from(text),
+    PlainDateTime: () => Temporal.PlainDateTime.from(text),
+    ZonedDateTime: () => Temporal.ZonedDateTime.from(text),
+  };
+  for (const [name, from] of Object.entries(read)) {
+    // A pattern keeps milliseconds.
+    add(
+      "temporal",
+      name,
+      [text],
+      () => orNothing(() => from().toString().replace(/(\.\d{3})\d+/, "$1")),
+    );
+  }
+}
+
 /** Preserve JS values JSON cannot represent on its own. */
 function jsonValue(value: unknown): unknown {
   if (value === undefined) return { kind: "undefined" };
+  if (value instanceof Uint8Array) return { bytes: value.toHex() };
   if (typeof value === "bigint") return { bigint: value.toString() };
   if (typeof value === "number") {
     const bytes = new DataView(new ArrayBuffer(8));

@@ -221,6 +221,70 @@ impl Read<'_> {
         Ok(())
     }
 
+    /// Whether a row that this reader may read was valid at `since` and has
+    /// expired by now. If `since` is not known, a row that expired at any time
+    /// counts. The reader can see the answer, so a row that is withheld from them
+    /// does not count.
+    fn lost_row(
+        &self,
+        plan: &ExecutablePlan,
+        relations: &BTreeSet<RelationId>,
+        since: impl FnOnce() -> HostResult<Option<u64>>,
+    ) -> HostResult<bool> {
+        let scope = self.host.reader(self.actor.principal, self.policy.instance);
+        let mut expired = Vec::new();
+        for &relation in relations {
+            let source = self.root.relation(key(plan, relation));
+            let source = source.ok_or("Unloaded relation")?;
+            for row in source.slots().filter_map(|slot| source.row_header(slot)) {
+                if let Some(end) = row.expiry.and_then(|end| u64::try_from(end).ok())
+                    && end < self.policy.time
+                    && scope.visible(plan, relation, &row)
+                {
+                    expired.push((end, relation, row.labels.existence));
+                }
+            }
+        }
+        if !expired.is_empty()
+            && let Some(time) = since()?
+        {
+            expired.retain(|&(end, ..)| end >= time);
+        }
+        if expired.is_empty() {
+            return Ok(false);
+        }
+        let mut labels = LabelDictionary::new();
+        labels.advance_positions(self.policy.position)?;
+        let mut classes = BTreeMap::new();
+        for (id, label) in table(self.labels, self.policy, &[])? {
+            classes.insert(id, labels.intern(label)?);
+        }
+        let mut world = commonfabric_core_exec::World::default();
+        checked(cfc::resolve(
+            plan,
+            self.policy,
+            &classes,
+            &mut labels,
+            &mut world,
+        ))?;
+        let (session, display) = checked(self.policy.session(self.session, 0, &labels))?;
+        for (_, relation, class) in expired {
+            let existence = labels.intern(portable_class(self.labels, class)?)?;
+            let membership = commonfabric_core_exec::runtime::Destination::Membership(relation);
+            let membership = &world.destinations[&membership].ceiling;
+            let mut readable = true;
+            for bound in [&world.existence[&relation], membership, &existence] {
+                for clearance in [session.clearance(), &display] {
+                    readable &= labels.can_access_id(clearance, bound)?;
+                }
+            }
+            if readable {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn positions(&self, plan: &ExecutablePlan, demand: &Demand, view: ViewId) -> Positions {
         let pos = self.root.positions();
         let revision = |r| self.revisions.get(&key(plan, r)).copied().unwrap_or(0);
@@ -325,7 +389,7 @@ impl Read<'_> {
             self.root,
             None,
         )?;
-        demand.targets_read.clear();
+        demand.begin(self.policy.time);
         if self.host.has_instances(self.policy.instance) {
             demand.cache.park();
             self.host.compose_inputs(
@@ -376,7 +440,7 @@ impl Read<'_> {
         worlds: &mut Worlds,
     ) -> HostResult<world::Output> {
         self.check_existence()?;
-        demand.targets_read.clear();
+        demand.begin(self.policy.time);
         self.evaluate_at(
             verified,
             demand,
@@ -403,6 +467,15 @@ impl Read<'_> {
             demand.position = self.policy.position;
         }
         let plan = verified.executable();
+        let expiry = demand.period_end(plan, self.policy.time);
+        demand.expiry.include(expiry);
+        // The browser removes a row that expires from the views that it
+        // evaluates itself.
+        if !demand.remote.is_empty() {
+            demand
+                .expiry
+                .include(projection.next_expiry(self.policy.time));
+        }
         if !plan.interface.field_scopes.is_empty() {
             // Session column edits leave the durable relation revision unchanged.
             demand.cache.park();
@@ -424,9 +497,7 @@ impl Read<'_> {
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
         let dictionary = &mut projection.dictionary;
-        // A viewer's derived response must never enter a reusable projection.
-        let mut joined = demand.join_responses.then(|| projection.world.clone());
-        let world = joined.as_mut().unwrap_or(&mut projection.world);
+        let world = &mut projection.world;
         let homes = self.roots.attach(self.actor, plan, world);
         homes.track(self.roots, self.actor, plan, self.policy, demand, false);
         if !plan.interface.text_contracts.is_empty() {
@@ -459,32 +530,25 @@ impl Read<'_> {
                 dictionary,
                 Some(&demand.wishes),
             )?;
-            let mut missing = Vec::new();
-            if demand.join_responses {
-                // ProviderExpiry bounds reuse in the directory provider cache.
-                // After a Budget error the next publication or window read
-                // checks the current interval, even with unchanged rows.
+            let requests = demand.join_responses.then(|| {
+                // The request keys depend on the time, and a rate limit ends
+                // with its interval, so unchanged rows can read differently.
                 demand.cache.park();
-                let (_, requests) = crate::directory::application::Responses {
-                    identity: self.identity,
-                    effects: &self.host.effects,
-                    can_write: &|installer| {
-                        role(installer, &self.roots.roles).is_some_and(Role::can_write)
-                    },
-                }
-                .join_responses(
+                std::rc::Rc::new(crate::directory::application::Requests::new(
                     verified,
                     self.policy,
                     self.labels,
                     &session,
-                    world,
-                    dictionary,
-                )
-                .ok_or("Cannot resolve demand response")?;
-                if !historical {
-                    missing = requests;
-                }
+                    &self.host.effects,
+                    &|installer| role(installer, &self.roots.roles).is_some_and(Role::can_write),
+                ))
+            });
+            if let Some(requests) = &requests {
+                demand.expiry.include(requests.expiry(world));
             }
+            world.requests = requests
+                .clone()
+                .map(|host| host as std::rc::Rc<dyn commonfabric_core_exec::requests::Host>);
             let before_handles = demand.targets_read.len();
             let externals = provider::resolve_external_handles(
                 verified,
@@ -498,7 +562,7 @@ impl Read<'_> {
                     .get(&self.actor.id)
                     .map(Arc::as_ref),
                 &|id| Ok(self.store.read(|s| s.external_instance(id))?),
-                Some(&mut demand.targets_read),
+                Some((&mut demand.targets_read, &mut demand.expiry)),
             )?;
             if !externals.is_empty() || demand.targets_read.len() > before_handles {
                 demand.cache.park();
@@ -612,9 +676,7 @@ impl Read<'_> {
                 let mut page_error = None;
                 let walk = views::walk(plan, request, |id, window| {
                     view_id = id;
-                    if !missing.is_empty() {
-                        visited.insert(id);
-                    }
+                    visited.insert(id);
                     step = "window";
                     let slot = window
                         .map(|w| views::window_id(plan, w))
@@ -852,7 +914,7 @@ impl Read<'_> {
                 && world
                     .member_unavailable
                     .values()
-                    .any(|v| matches!(*v.value, commonfabric_core_exec::Value::Bool(true)))
+                    .any(|v| !matches!(*v.value, commonfabric_core_exec::Value::Bool(false)))
             {
                 // Withdraw the view even if the failure has another cause. A
                 // failed update keeps the rows it sent before, and they can
@@ -987,11 +1049,14 @@ impl Read<'_> {
                 }
             }
             if !historical {
+                let mut missing = requests.map_or_else(Vec::new, |host| host.take_missing());
                 window::retain_requests(plan, visited.iter().copied(), &mut missing);
                 demand.missing_requests = missing;
             }
             Ok((result, applied, mounts))
         })();
+        // This viewer's requests must not enter a reusable projection.
+        world.requests = None;
         world.rows.extend(saved);
         result
     }
@@ -1047,18 +1112,8 @@ pub(super) fn indexed(
     })?)
 }
 
-/// Rebuilds the demanded relations at a confirmed pair of partition positions.
-/// A position can span several batches, including writes by other principals.
-fn retained_image(
-    read: &CoreRead,
-    requested: crate::protocol::Positions,
-    part: u32,
-    plan: &ExecutablePlan,
-    demand: &Demand,
-) -> HostResult<MemoryImage> {
-    use commonfabric_core_store::{log, sequencer::change_floor};
-
-    let store = read.store();
+/// The relations that the views of the page can read.
+fn retained_relations(plan: &ExecutablePlan, demand: &Demand) -> BTreeSet<RelationId> {
     let mut relations = demand.relations.clone();
     demand.include_responses(plan, &mut relations);
     if demand.project_children {
@@ -1071,10 +1126,22 @@ fn retained_image(
         ));
     }
     demand::include_targets(plan, &mut relations);
-    let keys = relations
-        .into_iter()
-        .map(|r| key(plan, r))
-        .collect::<Vec<_>>();
+    relations
+}
+
+/// Rebuilds the demanded relations at a confirmed pair of partition positions.
+/// A position can span several batches, including writes by other principals.
+fn retained_image(
+    read: &CoreRead,
+    requested: crate::protocol::Positions,
+    part: u32,
+    plan: &ExecutablePlan,
+    relations: &BTreeSet<RelationId>,
+) -> HostResult<MemoryImage> {
+    use commonfabric_core_store::{log, sequencer::change_floor};
+
+    let store = read.store();
+    let keys: Vec<_> = relations.iter().map(|&r| key(plan, r)).collect();
     let (base, state) = store.read(|snapshot| {
         let head = snapshot.image_positions()?;
         let invalid = binding::Error::Format("Unavailable subscription position");
@@ -1131,6 +1198,46 @@ fn retained_image(
     Ok(image)
 }
 
+/// The time in seconds of the first batch at the positions of `held`. A page can
+/// hold the positions since then, because a write to another user's partition
+/// does not change them. Returns nothing where the history does not reach back
+/// to that batch.
+fn held_since(
+    store: &binding::Store,
+    held: &image::Positions,
+    part: u32,
+) -> HostResult<Option<u64>> {
+    use commonfabric_core_store::log;
+
+    let user = held.partitions.get(&part).copied().unwrap_or(0);
+    Ok(store.read(|snapshot| {
+        let floor = log::history_floor(snapshot)?.max(1);
+        if held.batch < floor {
+            return Ok(None);
+        }
+        // Positions never decrease from one batch to the next.
+        let (mut first, mut last) = (floor, held.batch);
+        while first < last {
+            let middle = first + (last - first) / 2;
+            let header = log::batch_header(snapshot, middle)?;
+            // An older record omits a partition that it did not write. The page
+            // can have been open then.
+            let position = *header.partition_positions.get(&part).unwrap_or(&user);
+            if (header.space_position, position) == (held.space_position, user) {
+                last = middle;
+            } else {
+                first = middle + 1;
+            }
+        }
+        // A page at the initial positions can be older than the first batch.
+        if first == floor && (floor > 1 || (held.space_position, user) == (0, 0)) {
+            return Ok(None);
+        }
+        let time = log::batch_header(snapshot, first)?.coarse_time_ms;
+        Ok(u64::try_from(time).ok().map(|time| time / 1000))
+    })?)
+}
+
 impl ExecSpaceCore {
     /// Computes a catch-up frame against the newly admitted, checked window.
     /// The historical read has private demand and cannot advance the live peer.
@@ -1184,6 +1291,7 @@ impl ExecSpaceCore {
             || host.has_instances(policy.instance)
             || plan.reads_membership()
             || demand.project_children
+            || demand.join_responses
             || !host.installations[&policy.instance].members.is_empty()
             || plan.inputs.values().any(|i| i.wish.is_some())
             || !plan.interface.field_scopes.is_empty()
@@ -1191,8 +1299,20 @@ impl ExecSpaceCore {
         {
             return Err("Subscription requires a fresh baseline".into());
         }
-        let old = retained_image(&read, requested, policy.partition, plan, &demand)?;
-        let (views, applied, mounts) = Read {
+        let relations = retained_relations(plan, &demand);
+        let old = retained_image(&read, requested, policy.partition, plan, &relations)?;
+        // The old image is evaluated at the current time, which hides the end
+        // of a period since the page received its last update.
+        let now = i64::try_from(policy.time)?;
+        let since = || {
+            let held = old.sequenced().positions();
+            held_since(read.store(), held, policy.partition)
+        };
+        let end = |time| demand.period_end(plan, time);
+        if end(policy.time).0.is_some() && since()?.is_none_or(|time| end(time).passed(now)) {
+            return Err("A period ended since the retained position".into());
+        }
+        let read_old = Read {
             roots: &host.roots,
             sites: &host.sites,
             assets: &host.assets,
@@ -1205,8 +1325,13 @@ impl ExecSpaceCore {
             identity: host.identity.as_ref().ok_or("Missing identity")?,
             revisions: &host.revisions,
             store: read.store(),
+        };
+        // An evaluation at the current time also hides the rows that expired
+        // since then.
+        if !demand.remote.is_empty() && read_old.lost_row(plan, &relations, since)? {
+            return Err("A row expired since the retained position".into());
         }
-        .project_at(
+        let (views, applied, mounts) = read_old.project_at(
             &verified,
             &mut demand,
             &mut Worlds::default(),
