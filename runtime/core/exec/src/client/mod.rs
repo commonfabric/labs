@@ -837,8 +837,8 @@ impl BrowserCore {
                     }
                     let replay = replay.map(|run| run.changes);
                     let event = &self.pending[index];
-                    // A prediction keeps its own values, whose labels can say
-                    // more than those that the server returned.
+                    // A prediction keeps its own values. It has run again on the
+                    // rows of every frame that came before this one.
                     let predicted = event.confirmed_mixed.is_none() && !event.edits.is_empty();
                     if let Some(result) = returned
                         .get(&settlement.id)
