@@ -849,6 +849,8 @@ export class RowClientHost {
         }
         : undefined;
       let dispatched = false;
+      // During a recovery the reply still contains what is not painted.
+      const unpainted = this.#dirty;
       const displays = this.#renderer.pendingDisplays;
       const reply = this.#enter(
         "submit",
@@ -873,8 +875,7 @@ export class RowClientHost {
           }
           submitted?.(result);
           if (result.event) edits.sent(event, result.event.clientEventId);
-          // During a recovery the reply still contains what is not painted.
-          this.#apply(result, this.#dirty && edits.open ? undefined : event);
+          this.#apply(result, unpainted && edits.open ? undefined : event);
           edits.finish(event);
           if (!preview || !dispatched) this.#flushEvents();
         },
@@ -2388,7 +2389,12 @@ export class RowClientHost {
   #settleEdits(): void {
     const edits = this.#renderer.pendingEdits;
     if (this.#dirty || !edits.open) return;
-    edits.settle((id) => this.#pending.hasTransmission(id));
+    try {
+      edits.settle((id) => this.#pending.hasTransmission(id));
+    } catch (error) {
+      // The next job still has to run.
+      this.#fail(error);
+    }
   }
 
   /** Checks the same work queues on both sides of a quiet animation frame. */

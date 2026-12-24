@@ -296,6 +296,7 @@ function fixture(
   const submissions: string[] = [];
   const committedReply = Promise.withResolvers<void>();
   let nextBatch = 0;
+  let deadlineMs: number | undefined;
   let typing = false;
   let changes: Change[] = [];
   let templates = [...initialTemplates];
@@ -453,7 +454,8 @@ function fixture(
     tick(now) {
       times.push({ entry: "tick", now });
       onTick();
-      const bytes = reply({ templates, changes });
+      const bytes = reply({ templates, changes, deadlineMs });
+      deadlineMs = undefined;
       changes = [];
       templates = [];
       return bytes;
@@ -588,6 +590,10 @@ function fixture(
     onTick(handler: () => void) {
       onTick = handler;
     },
+    /** Lets the next tick name the time of the one after it. */
+    expire(at: number) {
+      deadlineMs = at;
+    },
     install(hash: string) {
       heldPlanHashes = [hash];
       templates.push({
@@ -661,8 +667,8 @@ describe("host", () => {
 
   describe("a text field with unanswered gestures", () => {
     /** Delivers outcomes with the value that the server's view shows. */
-    function answers() {
-      const f = fixture(undefined, { editor: true });
+    function answers(options: { readonly pendingDisplay?: boolean } = {}) {
+      const f = fixture(undefined, { editor: true, ...options });
       f.show();
       let seq = 1n;
       const deliver = (value: string, ...outcomes: EventOutcome[]) => {
@@ -744,6 +750,25 @@ describe("host", () => {
       expect(f.typed()).toBe("");
       f.answer("", committed("save"));
       expect(f.typed()).toBe("");
+    });
+
+    it("clears a field when a view's deadline passes before the reply", async () => {
+      // The worker answers each gesture in a later turn.
+      const f = answers({ pendingDisplay: true });
+      f.committedReply.resolve();
+      const settle = () => new Promise<void>((done) => setTimeout(done));
+      f.type("Milk", typed("Milk"));
+      await settle();
+      f.expire(f.scheduler.now() + 50);
+      f.answer("Milk");
+      f.submit({ event: event("save"), changes: [setHole(1, 0, "")] });
+      f.scheduler.advance(60);
+      await settle();
+      expect(f.typed()).toBe("");
+      f.scheduler.paint();
+      expect(f.typed()).toBe("");
+      expect(f.errors).toEqual([]);
+      await f.host.close();
     });
 
     it("keeps the text when the server refuses or changes earlier letters", () => {

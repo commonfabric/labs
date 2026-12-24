@@ -14,7 +14,7 @@ interface Gesture {
   /** Identifier of the event that the server answers. */
   id?: string;
 
-  /** Whether the gesture made no event, or has the answer to its event. */
+  /** Whether the gesture made no event. */
   finished?: boolean;
 }
 
@@ -126,15 +126,18 @@ export class PendingEdits {
 
   /** Ends the wait for each event that `unanswered` no longer reports. */
   settle(unanswered: (id: string) => boolean): void {
-    for (const { open } of this.#controls.values()) {
-      for (const gesture of open) {
-        if (gesture.id !== undefined && !unanswered(gesture.id)) {
-          gesture.finished = true;
+    const clear = () => {
+      for (const { open } of this.#controls.values()) {
+        for (const gesture of open) {
+          const answered = gesture.id !== undefined && !unanswered(gesture.id);
+          if (gesture.finished || answered) open.delete(gesture);
         }
-        if (gesture.finished) open.delete(gesture);
       }
-    }
+    };
+    clear();
     this.#release();
+    // A value that waited adds its gesture, which can have its answer already.
+    clear();
   }
 
   /**
@@ -160,8 +163,6 @@ export class PendingEdits {
     control.buffered = false;
     // The answer to this gesture can bring a text older than the next edit.
     const gesture = event && this.#gestures.get(event);
-    if (gesture?.id !== undefined && !gesture.finished) {
-      control.open.add(gesture);
-    }
+    if (gesture?.id !== undefined) control.open.add(gesture);
   }
 }

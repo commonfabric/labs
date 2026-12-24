@@ -226,9 +226,6 @@ interface DeferredWrite {
 
   /** Gesture whose immediate result supplied the value, if one did. */
   readonly gesture?: RenderEvent;
-
-  /** Whether the value came while an answer to an edit was outstanding. */
-  readonly older: boolean;
 }
 
 /** A bound instance whose nodes are still staged in a fragment. */
@@ -386,11 +383,10 @@ export class Renderer {
       if (this.#composing) this.#pendingEdits.compose(this.#composing);
     };
     this.#endComposition = (event) => {
-      if (event.target !== this.#composing) return;
-      this.#composing = null;
-      // The control reports the composed text after this listener.
-      this.#writeDeferred((write) => !write.older);
+      if (event.target === this.#composing) this.#composing = null;
     };
+    // The control reports the composed text between these two listeners, so
+    // the value that waited cannot replace it first.
     this.#afterComposition = () => this.#writeDeferred();
     root.addEventListener("compositionstart", this.#startComposition, true);
     root.addEventListener("compositionend", this.#endComposition, true);
@@ -1143,14 +1139,12 @@ export class Renderer {
     let declaration: string | undefined;
     for (const writer of writers) {
       const { node, editingValue, refused } = writer;
-      const older = this.#isOlder(writer, gesture);
       // Other destinations of this hole still show the value.
-      if (older || this.#isComposing(writer)) {
+      if (this.#isOlder(writer, gesture) || this.#isComposing(writer)) {
         this.#deferredWrites.set(writer, {
           value,
           issue: deferredIssue,
           gesture,
-          older,
         });
         continue;
       }
@@ -1188,10 +1182,9 @@ export class Renderer {
   }
 
   /** Applies the latest value of each destination that need not wait. */
-  #writeDeferred(ready: (write: DeferredWrite) => boolean = () => true): void {
+  #writeDeferred(): void {
     const writes = [...this.#deferredWrites].filter(([writer, write]) =>
-      ready(write) && !this.#isOlder(writer, write.gesture) &&
-      !this.#isComposing(writer)
+      !this.#isOlder(writer, write.gesture) && !this.#isComposing(writer)
     );
     if (!writes.length) return;
     for (const [writer] of writes) this.#deferredWrites.delete(writer);

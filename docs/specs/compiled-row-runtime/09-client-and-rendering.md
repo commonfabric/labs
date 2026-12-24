@@ -93,9 +93,10 @@ dedicated worker.
   for a gesture after it, does not wait (CLIENT-10). While an edit is
   unanswered, what the core received before a gesture is painted before that
   gesture is submitted, because the reply contains both. When a view waits
-  for a new baseline, nothing is painted, and the values in the reply wait
-  too. A composition counts as an edit when it starts and when it ends, so
-  no value for an earlier text replaces the composed text.
+  for a new baseline, that paint is not possible, and the text field values in
+  the reply wait too. A composition counts as an edit when it starts and when
+  it ends. A value that waited for it is applied after the field has reported
+  the composed text, so the value cannot replace that text first.
   The binding of a text field is required to do three things,
   and where a kept component does not, the component is changed. It
   neither submits nor replaces text while an input-method composition is in

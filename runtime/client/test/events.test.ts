@@ -409,13 +409,75 @@ describe("events", () => {
         edits.settle(() => false);
         expect(inner.value).toBe("日本語");
 
-        // A value that answers no edit replaces the composed text.
+        // A value also waits when no earlier edit is unanswered.
         compose("compositionstart");
         type("日本語版");
         show("");
+        host.addEventListener("compositionend", () => {
+          type(inner.value);
+          edits.start(events[2]);
+        });
         compose("compositionend");
+        expect(events[2].payload?.value).toBe("日本語版");
+        expect(inner.value).toBe("日本語版");
+      });
+
+      it("shows a waiting value after a composition that changed nothing", () => {
+        const { renderer, host, inner, events } = textField(tag, "cf-input");
+        inner.value = "日本";
+        host.dispatch(new Event("compositionstart", { bubbles: true }));
+        renderer.apply([setHole(1, 0, "theirs")]);
+        expect(inner.value).toBe("日本");
+        host.dispatch(new Event("compositionend", { bubbles: true }));
+        expect(inner.value).toBe("theirs");
+        expect(events).toEqual([]);
+      });
+
+      it("sends composed text when the reply to Enter comes meanwhile", () => {
+        const { renderer, host, inner, events, submit } = textField(
+          tag,
+          "cf-input",
+        );
+        const edits = renderer.pendingEdits;
+        inner.value = "Milk";
+        submit(host.value);
+        edits.start(events[0]);
+        host.dispatch(new Event("compositionstart", { bubbles: true }));
+        inner.value = "Milk日";
+        edits.sent(events[0], "enter");
+        renderer.apply([setHole(1, 0, "")], events[0]);
+        host.addEventListener("compositionend", () => {
+          const detail = { value: inner.value };
+          host.dispatch(new CustomEvent("cf-input", { detail }));
+          edits.start(events[1]);
+        });
+        host.dispatch(new Event("compositionend", { bubbles: true }));
+        expect(events.map(({ payload }) => payload?.value))
+          .toEqual(["Milk", "Milk日"]);
+        expect(inner.value).toBe("Milk日");
+      });
+
+      it("does not wait for a gesture whose answer was applied", () => {
+        const { renderer, host, inner, events, submit } = textField(
+          tag,
+          "cf-input",
+        );
+        const edits = renderer.pendingEdits;
+        const type = (value: string) => {
+          inner.value = value;
+          host.dispatch(new CustomEvent("cf-input", { detail: { value } }));
+          edits.start(events.at(-1)!);
+        };
+        submit(host.value);
+        edits.start(events[0]);
+        edits.sent(events[0], "enter");
+        type("Milk");
+        edits.sent(events[1], "typed");
+        renderer.apply([setHole(1, 0, "")], events[0]);
+        expect(inner.value).toBe("Milk");
+        edits.settle(() => false);
         expect(inner.value).toBe("");
-        expect(events).toHaveLength(2);
+        expect(edits.open).toBe(false);
       });
 
       for (const timing of ["immediate", "debounce"]) {
