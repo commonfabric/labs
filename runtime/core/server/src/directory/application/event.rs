@@ -773,12 +773,7 @@ impl Live {
         if peer.access(&self).is_none_or(|r| r < required)
             || !self.core.admits_verb(actor, Some(required))
         {
-            let class =
-                if required == Role::Owner && peer.access(&self).is_some_and(Role::can_write) {
-                    ReasonClass::Policy
-                } else {
-                    ReasonClass::NotFound
-                };
+            let class = missing_role(required, peer.access(&self));
             return Ok((self, Some(rejected(class)), None));
         }
         let mut staged_issues = false;
@@ -1897,10 +1892,10 @@ impl Live {
     /// The least role that may send an event from a page. A handler that the
     /// pattern exports admits whoever its verb admits, if that person can read
     /// the page. An exported handler captures nothing from a list row, so the
-    /// row that the event names does not matter here. Any other handler needs a
-    /// writer, whatever its type declares, because no verb offers it. A handler
-    /// that only calls other instances needs no writer here, because each of
-    /// them checks the person who presses.
+    /// row that the event names does not matter here. A handler that can only
+    /// call other instances needs no writer here, unless it requires the owner,
+    /// because each of them checks the person who presses. Any other handler
+    /// needs a writer, whatever its type declares, because no verb offers it.
     pub(in crate::directory) fn page_role(
         &self,
         peer: &Peer,
@@ -2195,8 +2190,18 @@ struct Acting<'a> {
     signer: &'a str,
 }
 
-/// Whether a handler calls other instances and changes nothing in its own space
-/// except the person's session state.
+/// Why a verb that needs the role `required` refuses a person who has `role`.
+/// Only a person who may write learns that the verb is there for owners.
+fn missing_role(required: Role, role: Option<Role>) -> ReasonClass {
+    if required == Role::Owner && role.is_some_and(Role::can_write) {
+        ReasonClass::Policy
+    } else {
+        ReasonClass::NotFound
+    }
+}
+
+/// Whether a handler calls other instances and can change nothing in its own
+/// space except the person's session state.
 fn only_calls(plan: &ExecutablePlan, handler: HandlerId) -> bool {
     let Some(definition) = plan.handlers.get(&handler) else {
         return false;
@@ -2208,14 +2213,14 @@ fn only_calls(plan: &ExecutablePlan, handler: HandlerId) -> bool {
     };
     // A reference names a row of one of the relations with its row type.
     let refers_to_session = |parameter: &ParameterId| {
-        let function = plan.functions.get(definition.function.0 as usize);
-        let ty = function.and_then(|function| function.body.parameters.get(parameter.0 as usize));
+        let input = definition.state.get(parameter);
+        let input = input.and_then(|input| plan.inputs.get(input));
         let Some(TypeDef::Reference {
             kind:
                 RefKind::Writable { row_type, .. }
                 | RefKind::FieldRef { row_type, .. }
                 | RefKind::RowRef { row_type },
-        }) = ty.and_then(|ty| plan.types.get(ty.0 as usize))
+        }) = input.and_then(|input| plan.types.get(input.ty.0 as usize))
         else {
             return false;
         };
@@ -3391,11 +3396,14 @@ impl Execution<'_> {
                 verb_access(peer, verb.0, &forwarded.plan, self.core).ok_or(ReasonClass::Policy)?;
             if peer.access(live).is_none_or(|r| r < role)
                 || !live.core.admits_verb(actor, Some(role))
-                || forwarded
-                    .plan
-                    .interface
-                    .trusted_actions
-                    .contains_key(&handler)
+            {
+                return Err(missing_role(role, peer.access(live)));
+            }
+            if forwarded
+                .plan
+                .interface
+                .trusted_actions
+                .contains_key(&handler)
                 || !forwarded.plan.effects.is_empty()
             {
                 return Err(ReasonClass::Policy);

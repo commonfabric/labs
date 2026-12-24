@@ -681,6 +681,20 @@ async fn a_call_needs_the_persons_own_access_to_the_board() {
     spaces.stop().await;
 }
 
+/// Handlers of a view that need more than the right to read its page.
+const NOT_FOR_READERS: &str = r#"
+const save = handler<void,State>((_,s)=>{s.saved=6;});
+const addAndLog = handler<void,State>((_,s)=>{
+    if (s.board===undefined) throw new Error("Not connected.");
+    s.board.add({by:1});
+    s.log.push({by:1});
+});
+const addAsOwner = handler<RequiresOwner<void>,State>((_,{board})=>{
+    if (board===undefined) throw new Error("Not connected.");
+    board.add({by:1});
+});
+"#;
+
 /// The view's space gives a person the right to read the page. Whether the
 /// person may write is a question for the board, since a press writes nothing
 /// beside the view.
@@ -696,13 +710,16 @@ async fn a_reader_of_a_view_calls_a_board_where_they_may_write() {
                     "<button onClick={{send(s)}}>Send</button>{button}
                      <button onClick={{save(s)}}>Save</button>
                      <button onClick={{addAndSave(s)}}>Both</button>
+                     <button onClick={{addAndLog(s)}}>Log</button>
+                     <button onClick={{addAsOwner(s)}}>Owner</button>
                      <button onClick={{reset(s)}}>Reset</button>"
                 ),
             )
-            .replacen(
-                saving,
-                &format!("const save = handler<void,State>((_,s)=>{{s.saved=6;}});\n{saving}"),
-                1,
+            .replacen(saving, &format!("{NOT_FOR_READERS}{saving}"), 1)
+            .replace("type Default,", "type Default,type RequiresOwner,")
+            .replace(
+                "type State = {",
+                "type State = {log:Default<{by:number}[],[]>;",
             );
         let mut spaces = Spaces::new(&source).await;
         spaces.role_in(spaces.view_home, Some(Role::Reader)).await;
@@ -720,8 +737,8 @@ async fn a_reader_of_a_view_calls_a_board_where_they_may_write() {
         assert!(shows(&frame, "Sent"), "{frame:?}");
         spaces.count(7.0).await;
 
-        // These change what is saved beside the view.
-        for name in ["save", "addAndSave"] {
+        // These can change what is saved beside the view, or are for its owner.
+        for name in ["save", "addAndSave", "addAndLog", "addAsOwner"] {
             let press = spaces.press(name);
             let called = reply(&mut page, press).await;
             assert_eq!(refused(&called), Some(ReasonClass::NotFound), "{name}");
@@ -734,7 +751,7 @@ async fn a_reader_of_a_view_calls_a_board_where_they_may_write() {
         spaces.role(Some(Role::Reader)).await;
         for press in [spaces.press("addOne"), spaces.button(1.0)] {
             let called = reply(&mut page, press).await;
-            assert!(refused(&called).is_some(), "{called:?}");
+            assert_eq!(refused(&called), Some(ReasonClass::NotFound), "{called:?}");
         }
         spaces.count(7.0).await;
         spaces.stop().await;

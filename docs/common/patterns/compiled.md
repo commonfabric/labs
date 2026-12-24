@@ -1042,20 +1042,21 @@ A reader can press a button in the browser in three cases:
   For example, a reader can sign a guest book or vote in a poll. Bind the same
   application to the button and to the export: `const vote = add(s)`, then
   `add: vote` and `onClick={vote}`. The button can also be in a row of a list.
-- The handler only calls verbs of other instances, writes at most `PerSession`
-  state, and does not require the owner. The called instance checks whether the
-  person may send its verb, in its own space. For example, a reader of your page
-  can add to a [board in another space](#call-an-instance-in-another-space)
-  where they are a writer.
+- The handler can only call verbs of other instances and change fields of the
+  pattern's own `PerSession` state, and does not require the owner. The called
+  instance checks whether the person may send its verb, in its own space. For
+  example, a reader of your page can add to a
+  [board in another space](#call-an-instance-in-another-space) where they are a
+  writer. A handler that writes anything else on some path needs a writer on
+  every path. `cf test` still requires a writer for these handlers.
 
 Reading a shared collection inside the handler can send the bound action
 to the server, even if the handler writes only a selection. The server
 requires at least `writer` for any other handler that the pattern does not
 return, also if its event type is wrapped in `AdmitsSender<Event>`. If an
-exported verb
-must reject unknown recipes, keep its validation and use a separate handler for
-the button. Test the button in a browser as a reader and check that a second
-tab keeps its own selection.
+exported verb must reject unknown recipes, keep its validation and use a
+separate handler for the button. Test the button in a browser as a reader and
+check that a second tab keeps its own selection.
 
 To choose which controls to show, get `viewer` from the pattern body's second
 argument with `(state: PatternState<State>, { viewer })`. Import `myRole` from
@@ -1501,11 +1502,11 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
-The person who presses needs their own access to the board, and needs only to
-read your view's space if the handler writes nothing there. The board's space
-checks the access as for a call made there. If it refuses, the person sees the kind of
-refusal. The text of an error thrown by the board stays in its space, so check
-what you can in your own view.
+The person who presses needs their own access to the board. They need only to
+read your view's space if the handler can write nothing there except
+`PerSession` state. The board's space checks the access as for a call made
+there. If it refuses, the person sees the kind of refusal. The text of an error
+thrown by the board stays in its space, so check what you can in your own view.
 
 Data keeps its label when a call takes it to the board. If the handler uses
 data saved beside your view, in the argument or in a condition, that data goes
