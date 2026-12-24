@@ -50,6 +50,20 @@ pub(crate) struct Named {
 }
 
 impl Named {
+    /// A request for the rows of `relations`. The rows that hold the plan's
+    /// inputs are loaded for every request.
+    pub(crate) fn rows(relations: BTreeSet<RelationId>) -> Self {
+        Self {
+            posting_query: None,
+            seeks: Default::default(),
+            relations,
+            windows: Default::default(),
+            search: None,
+            appends: Default::default(),
+            evaluates: false,
+        }
+    }
+
     pub(crate) fn window_relations(&self) -> impl Iterator<Item = RelationId> + '_ {
         self.windows.keys().copied()
     }
@@ -1120,7 +1134,8 @@ fn scanned(
 /// Whether a row of every label class in the space passes the checks a
 /// projection makes on the labels of each row it loads. Where one class
 /// fails, a row the request does not read can refuse the whole projection,
-/// so the projection has to load that row to decide.
+/// so the projection has to load that row to decide. An event that runs
+/// without its person's session has none of a session's restrictions.
 pub(crate) fn admits_every_class(store: &LabelStore, peer: Option<&Peer>) -> bool {
     (0..)
         .map_while(|id| store.class_shape(id).map(|_| id))
