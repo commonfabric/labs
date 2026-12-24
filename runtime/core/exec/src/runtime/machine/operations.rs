@@ -559,6 +559,7 @@ impl Machine<'_, '_, '_> {
                 match self.environment.world.space_members(
                     self.environment.session,
                     reference.as_ref().map(|d| d.value.as_ref()),
+                    self.labels,
                 ) {
                     Ok(list) => {
                         match reference.as_ref().and_then(Datum::instance) {
