@@ -1824,7 +1824,7 @@ impl Engine {
             limits,
         };
         let queue = config.queue(true)?;
-        let members = super::application::Members::new(space.store(), &assets)?;
+        let members = super::application::Members::new(&space, &assets)?;
         let mut core = if let Some(mut core) = existing {
             core.configure_directory(assets, principals, seed);
             core
