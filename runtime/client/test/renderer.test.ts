@@ -1132,7 +1132,7 @@ describe("Renderer", () => {
       expect(renderer.apply([mount(6, 2)])).toEqual([]);
       renderer.dispose();
       expect(root.childNodes).toEqual([]);
-      expect(root.listeners.get("compositionstart")?.size).toBe(0);
+      expect(root.captures.get("compositionstart")?.size).toBe(0);
     });
   });
 

@@ -348,8 +348,11 @@ over authenticated peer connections as follows:
   reference to the instance and an interface that names the verb. The same
   event can change the person's own session state. The runtime does not
   support a write, an effect, or a second call in it yet.
-  1. The event passes the checks of the calling space. Its record holds the
-     call and no outcome, so the client sees the event as admitted (CALL-18).
+  1. The event passes the checks of the calling space. A control needs only a
+     person who can read the page if its handler can change nothing there except
+     session state and does not require the owner (SHARE-22). The event's record
+     holds the call and no outcome, so the client sees the event as admitted
+     (CALL-18).
   2. The called space finds the verb through the caller's interface, as a
      reference in one space does, and checks the acting person's current role
      and access. The person who made the pattern gives the call no authority.

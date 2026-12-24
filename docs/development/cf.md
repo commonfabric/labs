@@ -822,7 +822,10 @@ addresses its handler directly. Its `action` is the text that the review
 shows as its title and that the gesture signs. An explicit template
 binding takes precedence in both modes. If its inputs differ from the
 mounted control's inputs, the directory refuses the action. Calling the
-exported verb with `cf call` cannot supply a mounted control's gesture.
+exported verb with `cf call` cannot supply a mounted control's gesture. When
+another instance calls a listed verb, in the same space or from another one, the
+directory refuses the call, because a call does not carry the evidence of a
+press yet.
 
 Each plan can have one entry per exported verb ID and one per distinct
 combination of handler ID, template hash, and action node. The directory
