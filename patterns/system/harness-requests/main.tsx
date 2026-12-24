@@ -23,6 +23,11 @@ interface Request {
   profile?: string;
   resultSchema?: string;
   progress?: boolean;
+  /**
+   * How many events of rules lead from an act of a person to this request. The
+   * worker states it when it opens the sessions of the run.
+   */
+  hops?: number;
   milestone?: { message: string; sequence: number; time: number };
   claimants: { claimant: Principal; at: number }[];
   status: string;
@@ -176,6 +181,14 @@ export const HarnessRequests = pattern((state: PatternState<Queue>) => ({
     claimedAt: r.claimedAt,
     result: r.result,
   })),
+  // Apart from the requests, because a worker accepts only a request that has
+  // the fields it knows.
+  hops: state.requests
+    .filter((r) =>
+      r.hops !== undefined &&
+      (r.status === "pending" || r.status === "claimed")
+    )
+    .map((r) => ({ requestId: r.requestId, hops: r.hops })),
   claim: claim(state),
   renew: renew(state),
   reportProgress: reportProgress(state),

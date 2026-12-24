@@ -67,6 +67,7 @@ pub fn snapshot(id: &str, key: Option<&str>) -> Snapshot {
         tools: Vec::new(),
         reduced_assurance: Vec::new(),
         attribution: Attribution::default(),
+        hops: 0,
         parent: None,
         caller: None,
         child_profiles: std::collections::BTreeMap::new(),

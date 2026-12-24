@@ -227,6 +227,10 @@ pub struct ParentRef {
     pub call: CallId,
 }
 
+fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
 /// The snapshot of a session's configuration, durable before the first model
 /// request (AGENT-7, AH-INV-1, AH-INV-2). A session is restored only when
 /// the configuration that bears authority still agrees with it (RUN-5).
@@ -271,6 +275,10 @@ pub struct Snapshot {
     pub reduced_assurance: Vec<ReducedAssurance>,
     /// The attribution of the session's model requests.
     pub attribution: Attribution,
+    /// How many firings of rules lead from an act of a person to the session's
+    /// request (VIEW-70). A child has the count of its parent.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub hops: u32,
     /// The run that started the session, for a child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<ParentRef>,

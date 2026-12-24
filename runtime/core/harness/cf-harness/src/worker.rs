@@ -903,6 +903,25 @@ impl Worker {
         Ok(inputs)
     }
 
+    /// How many firings of rules lead from an act of a person to the request
+    /// (VIEW-70). It is zero where the server does not say.
+    async fn hops(&self, row: &Request) -> Result<u32> {
+        let counts = match self.engine.client.read_list(&self.address("hops")?).await {
+            Err(client::ClientError::NotFound(_)) => return Ok(0),
+            counts => counts?,
+        };
+        let count = counts.into_iter().flatten().find_map(|count| {
+            let Value::Record(fields) = count else {
+                return None;
+            };
+            match (fields.get(&0)?, fields.get(&1)?) {
+                (Value::Number(hops), Value::Text(id)) if *id == row.id => Some(*hops as u32),
+                _ => None,
+            }
+        });
+        Ok(count.unwrap_or(0))
+    }
+
     async fn run(&self, row: &Request, lease: Arc<Lease>) -> Result<()> {
         let profile = match self.choice(row) {
             Ok(profile) => profile,
@@ -943,6 +962,7 @@ impl Worker {
                     attribution: None,
                     caller,
                 },
+                self.hops(row).await?,
             )
             .await
             .map_err(problem)?;

@@ -467,6 +467,7 @@ impl Run {
                     idempotency_key: None,
                     credential_owner: Some(self.live.snapshot.credential.owner.clone()),
                     attribution: self.live.snapshot.attribution.clone(),
+                    hops: self.live.snapshot.hops,
                     caller: None,
                     workspace: workspace(&child.mounts, &child.working_directory),
                     salt: Some(digest_bytes(&salt)),

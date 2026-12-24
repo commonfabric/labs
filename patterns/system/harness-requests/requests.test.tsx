@@ -62,6 +62,56 @@ export const race = test("serializes claims and completion", (t) => {
   ];
 });
 
+/** A worker reads the count of a request that it runs. */
+export const counts = test("shows the counts of open requests", (t) => {
+  const worker = t.owner("Worker");
+  const queue = HarnessRequests({
+    requests: [
+      {
+        requestId: "counted",
+        requester: worker,
+        prompt: "hello",
+        hops: 3,
+        claimants: [],
+        status: "pending",
+        leaseUntil: 0,
+        claimedAt: 0,
+        result: "",
+      },
+      {
+        requestId: "waiting",
+        requester: worker,
+        prompt: "hello",
+        hops: 4,
+        claimants: [],
+        status: "pending",
+        leaseUntil: 0,
+        claimedAt: 0,
+        result: "",
+      },
+      {
+        requestId: "uncounted",
+        requester: worker,
+        prompt: "hello",
+        claimants: [],
+        status: "pending",
+        leaseUntil: 0,
+        claimedAt: 0,
+        result: "",
+      },
+    ],
+  });
+  return [
+    worker.sends(queue.claim, { requestId: "counted" }),
+    worker.sees(queue.hops, [
+      { requestId: "counted", hops: 3 },
+      { requestId: "waiting", hops: 4 },
+    ]),
+    worker.sends(queue.recordResult, { requestId: "counted", result: "done" }),
+    worker.sees(queue.hops, [{ requestId: "waiting", hops: 4 }]),
+  ];
+});
+
 /** The requester alone ends a request, whether or not a worker holds it. */
 export const cancel = test("cancels queued and claimed requests", (t) => {
   const worker = t.owner("Worker");

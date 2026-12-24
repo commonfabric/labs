@@ -23,7 +23,9 @@ use std::{
 };
 
 use commonfabric_core_address::{Address, Entity, parse_lenient};
-use commonfabric_core_client::{self as client, Client, ClientError, Credentials, Id, Journal};
+use commonfabric_core_client::{
+    self as client, Client, ClientConfig, ClientError, Credentials, Id, Journal,
+};
 use commonfabric_core_identity::{Delegation, MlDsa65Did, Scope, SigningKey, verify_chain};
 use commonfabric_core_kernel::Atom;
 use commonfabric_core_protocol::describe::{Described, Export, ExportKind};
@@ -242,7 +244,7 @@ impl Settings {
     /// Opens a client with a separate journal for each consumer. The scope
     /// signed at session opening is bounded even for a public ceiling.
     pub async fn connect(&self, ceiling: &Label, journal_name: &str) -> Result<Delegated> {
-        self.open(reads(ceiling)?, journal_name).await
+        self.open(reads(ceiling)?, journal_name, 0).await
     }
 
     /// Reads the local configuration independently of the current validity
@@ -288,7 +290,14 @@ impl Settings {
         Ok((target, credentials, scope))
     }
 
-    async fn open(&self, bound: Vec<MlDsa65Did>, journal_name: &str) -> Result<Delegated> {
+    /// `hops` is the count of the request that the connection works on
+    /// (VIEW-70), or zero.
+    async fn open(
+        &self,
+        bound: Vec<MlDsa65Did>,
+        journal_name: &str,
+        hops: u32,
+    ) -> Result<Delegated> {
         let (target, credentials, scope) = self.credentials(bound)?;
         let actor = verify_chain(
             &credentials.chain,
@@ -309,11 +318,15 @@ impl Settings {
             "localhost" | "127.0.0.1" | "[::1]" => "ws",
             _ => "wss",
         };
-        let mut client = Client::connect(
+        let mut client = Client::connect_with_config(
             &format!("{scheme}://{}", target.authority()),
             Arc::new(credentials),
             journal,
             None,
+            ClientConfig {
+                hops,
+                ..ClientConfig::default()
+            },
         )
         .await?;
         client.manual_recovery();
@@ -342,7 +355,9 @@ impl Engine {
             issuer,
             delegate,
             signer,
-        } = settings.open(bound, opening.session.as_str()).await?;
+        } = settings
+            .open(bound, opening.session.as_str(), opening.hops)
+            .await?;
         let catalog = Catalog::open(&mut client, &target, &scope).await?;
         Ok(Self {
             client,

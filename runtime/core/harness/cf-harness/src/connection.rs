@@ -396,7 +396,7 @@ impl Connection {
                         "This key is reserved for requests.",
                     ))
                 } else {
-                    self.service.open_session(grant, params).await
+                    self.service.open_session(grant, params, 0).await
                 };
                 let opened = opened.and_then(|session| {
                     self.lock().insert(session.clone());

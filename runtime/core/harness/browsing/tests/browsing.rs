@@ -183,6 +183,7 @@ impl Reader {
                 entry: &profile.providers[0],
                 workspace: "/unused",
                 parent: None,
+                hops: 0,
             })
             .await
             .unwrap();

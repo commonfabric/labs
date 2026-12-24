@@ -1026,6 +1026,7 @@ impl Service {
             idempotency_key: params.idempotency_key,
             credential_owner: params.credential_owner,
             attribution,
+            hops: 0,
             caller: params.caller,
             workspace,
             salt: None,
@@ -1041,13 +1042,16 @@ impl Service {
     }
 
     /// Opens a session, or returns the one its idempotency key opened
-    /// before (RUN-4).
+    /// before (RUN-4). `hops` is the count of the request that the session is
+    /// for (VIEW-70), or zero.
     pub(crate) async fn open_session(
         self: &Arc<Self>,
         grant: &Grant,
         params: SessionOpenParams,
+        hops: u32,
     ) -> Refused<SessionId> {
-        let request = self.request(grant, Self::mint()?, params)?;
+        let mut request = self.request(grant, Self::mint()?, params)?;
+        request.hops = hops;
         let session = request.session.clone();
         let sent = Sent {
             profile: match &request.profile {
