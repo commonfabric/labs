@@ -8,7 +8,11 @@ use crate::{
     auth::did,
     connectors::{OutboxDispatcher, Registry},
     describe::verb_role,
-    directory::{CreationPolicy, SpaceId, routing::Publication, views::InstancePlan},
+    directory::{
+        CreationPolicy, SpaceId,
+        routing::{Publication, RuleWriter},
+        views::InstancePlan,
+    },
     exec_core::{ExecSpaceCore, Retry},
     lifecycle::now,
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, call},
@@ -284,7 +288,7 @@ impl Live {
                 .values()
                 .any(|r| (!configured && r.scope != Scope::PerSpace) || r.allow_skip)
             || self.application.effects.harness_target(instance).is_some()
-            || crate::directory::system::standalone(installed.hash)
+            || self.application.supplied.contains(installed.hash)
         {
             return Err(ReasonClass::Invalid);
         }
@@ -474,9 +478,7 @@ impl Live {
                 .field_scopes
                 .values()
                 .any(|scope| *scope != Scope::PerSpace)
-            || crate::directory::system::standalone(installed.hash)
-            || installed.hash == crate::directory::system::REQUESTS.hash()
-            || installed.hash == crate::directory::system::PROPOSALS.hash()
+            || self.application.supplied.contains(installed.hash)
             || self.application.effects.harness_target(instance).is_some()
             || self.application.needs_ingress(self.core.store())?
         {
@@ -745,14 +747,17 @@ impl Live {
         }
         let mut staged_issues = false;
         let opened = peer.engine && installed.plan.interface.opened_handlers.contains(&handler);
-        use crate::directory::system::{PROPOSALS, REQUESTS};
-        let proposals = installed.hash == PROPOSALS.hash();
+        use crate::directory::system::REQUESTS;
+        let proposals = settings.supplied.proposals(installed.hash);
+        let proposes = proposals.is_some_and(|r| r.propose == Some(message.handler));
         let queue = registry.harness_target(instance);
-        if proposals
-            && (branch.is_some()
-                || actor.0 != self.core.space_id()
-                || message.handler != PROPOSALS.verb("propose")
-                    && (!peer.access(&self).is_some_and(Role::is_owner) || peer.session.acts_for))
+        if proposals.is_some_and(|r| r.propose.is_none())
+            || proposals.is_some()
+                && (branch.is_some()
+                    || actor.0 != self.core.space_id()
+                    || !proposes
+                        && (!peer.access(&self).is_some_and(Role::is_owner)
+                            || peer.session.acts_for))
             || installed.hash == REQUESTS.hash() && queue.is_none()
             || queue.is_some_and(|q| {
                 branch.is_some()
@@ -1096,10 +1101,9 @@ impl Live {
                         return Ok((self, Some(outcome), None));
                     }
                 };
-                if proposals
-                    && message.handler == PROPOSALS.verb("propose")
+                if proposes
                     && commonfabric_core_abi::space::read_arguments(&message.arguments)
-                        .and_then(|mut fields| fields.remove(&1))
+                        .and_then(|mut fields| fields.remove(&proposals?.delegate?))
                         != Some(call::Value::text(
                             &did(&peer.session.session_signing_key).as_str().into(),
                         ))
@@ -1344,30 +1348,33 @@ impl Live {
                         {
                             destination = self.progress_marker(id, &overlay.0, &mut overlay.2)?;
                         }
-                        staged_issues = self.stage_issues(
-                            &queued,
-                            Some(peer),
-                            instance,
-                            &installed,
-                            &mut overlay.0,
-                        )?;
-                        if let Some((target, plan)) = &overlay.2.destination
-                            && *target != instance
-                        {
-                            staged_issues |= self.stage_issues(
+                        let person = (actor, Some(peer));
+                        if self.starts_issues(peer) {
+                            staged_issues = self.stage_issues(
                                 &queued,
-                                Some(peer),
-                                *target,
-                                plan,
+                                person,
+                                instance,
+                                &installed,
+                                &mut overlay.0,
+                            )?;
+                            if let Some((target, plan)) = &overlay.2.destination
+                                && *target != instance
+                            {
+                                staged_issues |= self.stage_issues(
+                                    &queued,
+                                    person,
+                                    *target,
+                                    plan,
+                                    &mut overlay.0,
+                                )?;
+                            }
+                            staged_issues |= self.stage_created_issues(
+                                &queued,
+                                person,
+                                &overlay.2,
                                 &mut overlay.0,
                             )?;
                         }
-                        staged_issues |= self.stage_created_issues(
-                            &queued,
-                            Some(peer),
-                            &overlay.2,
-                            &mut overlay.0,
-                        )?;
                         if let Some(id) = notice
                             && (message.handler == REQUESTS.verb("claim")
                                 || message.handler == REQUESTS.verb("recordResult")
@@ -1375,7 +1382,7 @@ impl Live {
                             && overlay.0.commit_decision.applied()
                         {
                             self.stage_internal(
-                                &queued,
+                                (&queued, actor),
                                 instance,
                                 id,
                                 crate::connectors::NOTICE,
@@ -2410,7 +2417,11 @@ impl Execution<'_> {
             caller.bind_owner(did(&creator.0).as_str().into());
         }
         if let Input::Issue(Some(peer), ..) = input {
-            caller.bind_session_key(did(&peer.session.session_signing_key).as_str().into());
+            if peer.detached {
+                caller.clear_session_key();
+            } else {
+                caller.bind_session_key(did(&peer.session.session_signing_key).as_str().into());
+            }
         }
         let mut claim = None;
         if let Input::Verb(peer, message, _, origin) = input {
@@ -3116,8 +3127,7 @@ impl Execution<'_> {
                 ))),
                 target.label.clone(),
             );
-            if forwarded.hash == crate::directory::system::PROPOSALS.hash()
-                || forwarded.hash == crate::directory::system::REQUESTS.hash()
+            if self.application.supplied.contains(forwarded.hash)
                 || registry.harness_target(id).is_some()
             {
                 return Err(ReasonClass::Policy);
@@ -3132,9 +3142,12 @@ impl Execution<'_> {
                 .composed(peer, id, forwarded, false, labels, 0)
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
-            frame
-                .session
-                .bind_session_key(peer.verified.signer().as_str().into());
+            if peer.detached {
+                frame.session.clear_session_key();
+            } else {
+                let signer = peer.verified.signer();
+                frame.session.bind_session_key(signer.as_str().into());
+            }
             frame.origin = EventOrigin::Engine;
             labels = recipient.labels;
             external_fields = recipient.external_fields;
@@ -3258,21 +3271,26 @@ impl Execution<'_> {
                 return Ok(id);
             }
             // A reviewed field can combine its new certificate with copied
-            // evidence or a role's confidentiality. Stage the executor's
-            // exact label with the row and the consumed gesture.
+            // evidence or a role's confidentiality. A firing can store another
+            // person's text, and an agent can be sent one, each under what led
+            // to it. Stage the executor's exact label with the row and the
+            // consumed gesture. A certificate needs the review also where the
+            // label has an author.
             let reviewed = claim.is_some()
                 && ceiling
                     .and_then(|id| plan.policies.get(&id))
                     .and_then(|policy| policy.condition(atom_kind::UI_ACTION))
                     .is_some();
-            if installed.branch.is_some()
-                || !matches!(input, Input::Demand(..))
-                    && !shape.integrity().iter().any(|atom| match atom {
-                        IntegrityAtom::ExternalIngest(_) => true,
-                        IntegrityAtom::PolicyCertified { enforcer: None, .. } => reviewed,
-                        _ => false,
-                    })
-            {
+            let has = |evidence: fn(&IntegrityAtom) -> bool| shape.integrity().iter().any(evidence);
+            let admitted = matches!(input, Input::Demand(..))
+                || has(|atom| matches!(atom, IntegrityAtom::ExternalIngest(_)))
+                || match has(|atom| {
+                    matches!(atom, IntegrityAtom::PolicyCertified { enforcer: None, .. })
+                }) {
+                    true => reviewed,
+                    false => has(IntegrityAtom::is_authorship),
+                };
+            if installed.branch.is_some() || !admitted {
                 return Err(ReasonClass::Policy);
             }
             let mut staged = staged_labels.borrow_mut();
@@ -3864,6 +3882,8 @@ impl Execution<'_> {
 
 struct Response {
     queued: QueuedEvent,
+    /// The people whose events began the chains that wait for the answer.
+    causes: Vec<PrincipalId>,
     target: EventTarget,
     result: ResponseEvent,
     request: commonfabric_core_store::outbox::Request,
@@ -3872,6 +3892,8 @@ struct Response {
 impl Response {
     // Only the durable internal event can reach a private receiver. Resolve
     // the plan through its causing batch, independent of any live socket.
+    // One transaction writes an answer with its event, and one writes a
+    // request with its batch, so every error here means a damaged store.
     fn pending(dispatcher: &OutboxDispatcher) -> HostResult<Vec<Self>> {
         let outbox = dispatcher.outbox();
         let mut reader = outbox.store().reader()?;
@@ -3893,24 +3915,34 @@ impl Response {
             {
                 return Err("Mismatched effect response".into());
             }
-            let origin = reader
-                .read(|s| {
-                    commonfabric_core_store::log::read_batch(
-                        s,
-                        s.image_positions()?.generation,
-                        request.batch,
-                    )
-                })?
-                .ok_or("Missing effect batch")?;
-            let [source] = origin.events.as_slice() else {
-                return Err("Ambiguous effect batch".into());
+            let (origin, floor) = reader.read(|s| {
+                use commonfabric_core_store::log::{history_floor, read_batch};
+                let generation = s.image_positions()?.generation;
+                let origin = read_batch(s, generation, request.batch)?;
+                Ok((origin, history_floor(s)?))
+            })?;
+            let mut causes = Vec::new();
+            let plan_hash = match origin {
+                Some(origin) => {
+                    // `prepare_setter` admits no edit in a plan with effects,
+                    // so a batch that sends a request holds a single event.
+                    let [source] = origin.events.as_slice() else {
+                        return Err("Ambiguous effect batch".into());
+                    };
+                    if !source.outcome.applied()
+                        || source.principal != request.principal.0
+                        || !source.target.starts_with(&target.instance)
+                    {
+                        return Err("Invalid effect origin".into());
+                    }
+                    causes = outbox.store().request_causes(&source.random_seed)?;
+                    source.plan_hash
+                }
+                // Without its origin the answer has no plan to run in. No plan
+                // has this hash, so the answer does not run and settles alone.
+                None if request.batch < floor => [0; 32],
+                None => return Err("Missing effect batch".into()),
             };
-            if !source.outcome.applied()
-                || source.principal != request.principal.0
-                || !source.target.starts_with(&target.instance)
-            {
-                return Err("Invalid effect origin".into());
-            }
             let mut random_seed = [0; 32];
             getrandom::fill(&mut random_seed)?;
             let queued = QueuedEvent {
@@ -3918,21 +3950,40 @@ impl Response {
                 principal: event.principal().0,
                 target: target.encode(),
                 retry_key: None,
-                plan_hash: source.plan_hash,
+                plan_hash,
                 arguments: vec![result.argument()?],
                 evidence: None,
                 // Set when the event runs, after those before it.
                 admitted_at_ms: 0,
                 random_seed,
             };
+            if let Some(row) = &target.owning_row {
+                causes.extend(outbox.store().request_causes(row)?);
+            }
             replies.push(Self {
                 queued,
+                causes,
                 target,
                 result,
                 request,
             });
         }
         Ok(replies)
+    }
+
+    /// Finds the plan that settles the row of an answer whose own plan is
+    /// gone. The row then shows an error, and its view can ask again.
+    fn lose(&mut self, live: &Live, registry: &Registry) -> HostResult<Option<InstancePlan>> {
+        let id = commonfabric_core_ir::identity::Id::from_bytes(self.target.instance);
+        let Some(instance) = live.reader.borrow_mut().read(|s| s.instance(id))? else {
+            return Ok(None);
+        };
+        let sent = std::mem::replace(&mut self.queued.plan_hash, instance.plan.0);
+        let installed = self.installation(live, registry)?;
+        if installed.is_none() {
+            self.queued.plan_hash = sent;
+        }
+        Ok(installed)
     }
 
     fn installation(&self, live: &Live, registry: &Registry) -> HostResult<Option<InstancePlan>> {
@@ -3967,19 +4018,36 @@ pub(super) fn installation(
     actor: PrincipalId,
     hash: PlanHash,
 ) -> HostResult<Option<InstancePlan>> {
+    match reads_instance(reader, id, actor)? {
+        true => installed_plan(reader, id, hash),
+        false => Ok(None),
+    }
+}
+
+/// Whether the label of the instance itself admits `actor`.
+fn reads_instance(
+    reader: &mut binding::Reader,
+    id: commonfabric_core_ir::identity::Id,
+    actor: PrincipalId,
+) -> HostResult<bool> {
+    let Some(class) = reader.read(|s| s.instance_label(id))? else {
+        return Ok(true);
+    };
+    let classes = reader.read(|s| Ok(commonfabric_core_store::labels::LabelStore::load(s)))??;
+    let shape = classes.class_shape(class).ok_or("Missing instance label")?;
+    Ok(shape.exchange_units().is_empty()
+        && crate::describe::clearance(actor, &classes).allows(shape))
+}
+
+/// The plan of an instance, where it still is the one that `hash` names.
+fn installed_plan(
+    reader: &mut binding::Reader,
+    id: commonfabric_core_ir::identity::Id,
+    hash: PlanHash,
+) -> HostResult<Option<InstancePlan>> {
     let Some(row) = reader.read(|s| s.instance(id))?.filter(|r| r.plan == hash) else {
         return Ok(None);
     };
-    if let Some(class) = reader.read(|s| s.instance_label(id))? {
-        let classes =
-            reader.read(|s| Ok(commonfabric_core_store::labels::LabelStore::load(s)))??;
-        let shape = classes.class_shape(class).ok_or("Missing instance label")?;
-        if !shape.exchange_units().is_empty()
-            || !crate::describe::clearance(actor, &classes).allows(shape)
-        {
-            return Ok(None);
-        }
-    }
     let bytes = reader
         .read(|s| s.plan_bytes(hash))?
         .ok_or("Missing application plan")?;
@@ -4223,8 +4291,18 @@ impl Live {
         for mut reply in replies {
             // A fetched value is read by the clock that decides its freshness.
             reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
-            self.application.response_writer = Some(PrincipalId(reply.queued.principal));
-            let installed = reply.installation(&self, registry)?;
+            // The answer starts what is due as a change of one person does: the
+            // first who may write of those who waited for it.
+            let writes =
+                |person: &&PrincipalId| self.core.role(**person).is_some_and(Role::can_write);
+            let person = reply.causes.iter().find(writes).or(reply.causes.first());
+            let person = person.copied().unwrap_or(reply.request.principal);
+            self.application.response_writer = Some(RuleWriter::new(person, None));
+            let mut installed = reply.installation(&self, registry)?;
+            let lost = installed.is_none() && reply.target.owning_row.is_some();
+            if lost {
+                installed = reply.lose(&self, registry)?;
+            }
             if let Some(row) = reply.target.owning_row
                 && let Some(installed) = &installed
                 && let Some((site, _, binding)) = installed.plan.rules.keys().find_map(|&id| {
@@ -4253,7 +4331,7 @@ impl Live {
                 let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
                 let staged = self.stage_issues(
                     &reply.queued,
-                    None,
+                    (person, None),
                     reply.target.instance,
                     installed,
                     &mut overlay,
@@ -4263,6 +4341,7 @@ impl Live {
                     &mut outbox,
                     reply.queued,
                     &overlay.rule_firings,
+                    lost,
                 )?;
                 let store = Self::install_batch(
                     &mut self.engine,
@@ -4284,7 +4363,7 @@ impl Live {
                 self.application.sequencing.event_time(self.core.store())?;
             let mut prepared = match &installed {
                 Some(installed) if reply.target.owning_row.is_some() => {
-                    reply.finish_agent(&self, installed)
+                    reply.finish_agent(&self, installed, lost)
                 }
                 Some(installed) => self.execution().run(
                     Input::Response(&reply.result),
@@ -4308,7 +4387,7 @@ impl Live {
             if let Some(plan) = &installed {
                 staged = self.stage_issues(
                     &reply.queued,
-                    None,
+                    (person, None),
                     reply.target.instance,
                     plan,
                     &mut prepared.0,
@@ -4317,7 +4396,13 @@ impl Live {
             if let Some((target, plan)) = &prepared.2.destination
                 && *target != reply.target.instance
             {
-                staged |= self.stage_issues(&reply.queued, None, *target, plan, &mut prepared.0)?;
+                staged |= self.stage_issues(
+                    &reply.queued,
+                    (person, None),
+                    *target,
+                    plan,
+                    &mut prepared.0,
+                )?;
             }
             if !matches!(reply.result.response, OutboxResponse::Ok(_))
                 && prepared.0.commit_decision.applied()
@@ -4330,7 +4415,7 @@ impl Live {
             {
                 self = self.with_ingress()?;
                 self.stage_internal(
-                    &reply.queued,
+                    (&reply.queued, reply.request.principal),
                     queue,
                     reply.request.request_id,
                     crate::connectors::CANCEL_NOTICE,

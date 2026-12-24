@@ -563,6 +563,25 @@ describe("EngineSession", () => {
     await next.home.close();
   });
 
+  it("names the limit that an opening view reached", async () => {
+    const { home, engine, sent, deliver } = directoryPair(true);
+    const opening = engine!.mount();
+    const ready = opening.open({ ...sub, subId: opening.subId });
+    const request = decodeClientMessage(sent[0]);
+    if (request.kind !== "subscribe") throw new Error("Expected subscribe");
+    deliver(encodeMessage({
+      kind: "refusal",
+      seq: 1n,
+      subId: opening.subId,
+      requestId: request.requestId,
+      reason: "refused",
+      code: "budget",
+      bound: { limit: "rows", value: 65_536n },
+    }));
+    await expect(ready).rejects.toThrow("reached the limit “rows” (65536)");
+    await home.close();
+  });
+
   it("isolates presence from opening and failed views", async () => {
     const { home, engine, sent, deliver } = directoryPair(true);
     const opening = engine!.mount();
@@ -1116,6 +1135,16 @@ describe("RowDriver", () => {
         expect(invalid.reason.class).toBe("invalid");
         if (denied.kind !== "refused") throw new Error(denied.kind);
         expect(denied.reason.class).toBe("evidence");
+        const reserved = await driver.spaceInstance();
+        const exports = (await driver.describe(reserved)).exports;
+        const history = exports.find((e) => e.kind !== "verb" && e.id === 10);
+        if (!history || history.kind === "verb") {
+          throw new Error("Expected the history of the space");
+        }
+        const ticks = await driver.history();
+        expect(ticks.length).toBeGreaterThan(0);
+        const items = await driver.list(history, { instance: reserved });
+        expect(items).toHaveLength(ticks.length);
         driver.unsubscribe(1);
         const pending = driver.receive();
         await Promise.all([

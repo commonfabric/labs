@@ -10,6 +10,7 @@ import {
 } from "../trusted/interaction.ts";
 import type { SubmitGuest } from "../guest/compiled.ts";
 import { PresenceBridge } from "../presence/bridge.ts";
+import type { Bound } from "../protocol/outcome.ts";
 import { encodeSpaceMessage, type SpaceReply } from "../protocol/space.ts";
 import {
   encodeSignedGestureEvidence,
@@ -75,6 +76,7 @@ import type {
 } from "../worker/mod.ts";
 import type { HostCoreCodec, RenderBatch } from "./core-codec.ts";
 import {
+  EVENT_WINDOW,
   PendingEvents,
   type RecoveryProblem,
   recoveryRejection,
@@ -119,11 +121,13 @@ export interface RowClientHostOptions {
   readonly onLoadingChange?: (subId: number, loading: boolean) => void;
   /**
    * The server refused a request of a subscription. After a refused
-   * `subscribe` it sends nothing more for it.
+   * `subscribe` it sends nothing more for it. `bound` is the limit that the
+   * read reached, where the server names one.
    */
   readonly onSubscriptionRefused?: (
     subId: number,
     request: "subscribe" | "window",
+    bound?: Bound,
   ) => void;
 
   /** Reports whether a signed relay can still query installation receipts. */
@@ -953,7 +957,7 @@ export class RowClientHost {
    */
   #journalUnsent(): void {
     if (!this.#options.recoverEvents) return;
-    for (const bytes of this.#pending.unsent) {
+    for (const bytes of this.#pending.neverSent) {
       this.#options.transport.send(bytes);
     }
   }
@@ -2151,7 +2155,11 @@ export class RowClientHost {
         this.#finishBaseline(sub);
       }
       this.#setLoading(sub, false);
-      this.#options.onSubscriptionRefused?.(message.subId, request.kind);
+      this.#options.onSubscriptionRefused?.(
+        message.subId,
+        request.kind,
+        message.code === "budget" ? message.bound : undefined,
+      );
       if (request.kind === "window" && request.window !== sub.window) {
         this.#syncWindow(sub);
       }
@@ -2235,9 +2243,14 @@ export class RowClientHost {
       this.#restoringConnection
     ) return;
     const now = this.#clock.now();
-    const retryAt = this.#pending.flush(now, this.#reloadingSpaces, (bytes) => {
-      return this.#options.transport.send(bytes);
-    });
+    // A journal holds the backlog itself and paces it on the wire.
+    const limit = this.#options.recoverEvents ? Infinity : EVENT_WINDOW;
+    const retryAt = this.#pending.flush(
+      now,
+      this.#reloadingSpaces,
+      (bytes) => this.#options.transport.send(bytes),
+      { limit },
+    );
     if (retryAt !== undefined) {
       this.#cancelEventRetry = this.#scheduler.delay(() => {
         this.#enqueue(() => this.#flushEvents());

@@ -2507,6 +2507,39 @@ async fn nested_generation_follows_only_the_visible_list_in_a_directory() {
     exercise_generation(&source).await;
 }
 
+/// Reads the page of a plan that has an input for a response. The tests of the
+/// engine say how the plan was made.
+#[tokio::test]
+async fn a_plan_that_reads_a_response_through_an_input_shows_its_page() {
+    use commonfabric_core_ir::plan::{PlanHash, executable_hash};
+    let source = include_str!("../../exec/tests/fixtures/response-input/main.tsx");
+    let lock = include_str!("../../exec/tests/fixtures/response-input/root.lock");
+    let digits = include_str!("../../exec/tests/fixtures/response-input/plan.hex");
+    let digits = digits.split_whitespace().collect::<String>();
+    let mut compiled = compile(source);
+    compiled.plan_bytes = (0..digits.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).unwrap())
+        .collect();
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let hash = PlanHash(executable_hash(&plan).unwrap().0);
+    assert_ne!(compiled.plan_hash, hash.0);
+    compiled.plan_hash = hash.0;
+    compiled.updated_lock = commonfabric_core_compiler::PlanLock::parse(lock).unwrap();
+    let page = compiled.updated_lock.views.active["entry#default.[UI]"];
+
+    let dir = tempfile::tempdir().unwrap();
+    let connector = json!({"http":{"methods":["GET"]}});
+    let served = serve_demand(dir.path(), source, &compiled, "http", connector).await;
+    let (_browser, first) =
+        socket::connect_view(served.ready.address, 7, hash, 1, false, page).await;
+    for text in ["/api/example", "waiting", "no error"] {
+        assert!(has_text(&first.rows, text), "{text}");
+    }
+    served.ready.stop.send(()).unwrap();
+    served.task.await.unwrap().unwrap();
+}
+
 async fn exercise_generation(source: &str) {
     use commonfabric_core_abi::Core;
     use commonfabric_core_ir::plan::{HandlerId, PlanHash};
@@ -3295,6 +3328,132 @@ async fn subscribed_answer(
         assert!(has_text(&remounted.rows, expected));
     }
     stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+// STORE-64. The row of an answer that left the history shows an error, and
+// the page can ask again.
+#[tokio::test]
+async fn a_lost_answer_ends_the_wait_of_its_row() {
+    use commonfabric_core_abi::Core;
+    use commonfabric_core_ir::plan::{HandlerId, PlanHash};
+    use commonfabric_core_server::{launch, protocol::ServerMessage};
+    use commonfabric_core_store::{binding::Store, log::trim_batch_log};
+    use futures_util::SinkExt;
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
+    use tokio_tungstenite::tungstenite::Message;
+
+    const LIMIT: Duration = Duration::from_secs(60);
+    async fn asked(service: &TcpListener) -> TcpStream {
+        let (mut stream, _) = timeout(LIMIT, service.accept()).await.unwrap().unwrap();
+        let mut request = vec![];
+        while !request.ends_with(b"}") {
+            assert!(stream.read_buf(&mut request).await.unwrap() > 0);
+        }
+        stream
+    }
+    async fn answer(mut stream: TcpStream) {
+        let reply = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\
+              Connection: close\r\n\r\n{\"text\":\"done\"}";
+        stream.write_all(reply).await.unwrap();
+    }
+    async fn shows(browser: &mut socket::Socket, text: &str) {
+        let update = async {
+            loop {
+                let ServerMessage::Frame(frame) = socket::receive(browser).await else {
+                    panic!("Expected an update")
+                };
+                if frame.deltas.iter().any(|d| has_text(&d.delta, text)) {
+                    break;
+                }
+            }
+        };
+        timeout(LIMIT, update).await.expect(text);
+    }
+
+    let source = GENERATION
+        .replace(
+            r#"question: Default<string, "">"#,
+            r#"question: Default<string, "">; notes: Default<string, "">"#,
+        )
+        .replace(
+            "export default",
+            "const note = handler<void, Chat>((_, s) => { s.notes = \"written\"; });\nexport default",
+        )
+        .replace(
+            "<p>",
+            "<button onClick={note(s)}>Notes: {s.notes}</button>\n      <p>",
+        );
+    let compiled = compile(&source);
+    let dir = tempfile::tempdir().unwrap();
+    let DemandServer {
+        ready,
+        task,
+        service,
+        ..
+    } = serve_demand(
+        dir.path(),
+        &source,
+        &compiled,
+        "model",
+        json!({"model":{"default":"small","allowed":["small"]}}),
+    )
+    .await;
+    let hash = PlanHash(compiled.plan_hash);
+    let lock = &compiled.updated_lock;
+    let ui = lock.views.active[&format!("{}.[UI]", compiled.root)];
+    let click = |browser: &socket::Socket, id, name| {
+        let mut event = socket::browser_event(browser, 7, hash, &[id; 32]);
+        event.handler = HandlerId(lock.handlers.active[name]);
+        event.arguments.clear();
+        Message::Binary(Core::encode_event(&event).unwrap().into())
+    };
+    let (mut browser, _) = socket::connect_view(ready.address, 7, hash, 1, false, ui).await;
+    let ask = click(&browser, 1, "entry#ask");
+    browser.send(ask).await.unwrap();
+    shows(&mut browser, "pending").await;
+    let held = asked(&service).await;
+    let note = click(&browser, 2, "entry#note");
+    browser.send(note).await.unwrap();
+    shows(&mut browser, "written").await;
+    drop(browser);
+    ready.stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    drop(held);
+
+    // The batch that sent the request leaves the history.
+    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let head = store.read(|s| s.image_positions()).unwrap().batch;
+    while trim_batch_log(&mut store, head).unwrap() < head {}
+    store.park().unwrap();
+
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let options = launch::Options {
+        base: dir.path().to_owned(),
+        ..Default::default()
+    };
+    let task = tokio::spawn(launch::serve(
+        dir.path().join("server.json"),
+        options,
+        Some(ready),
+    ));
+    let ready = started.await.unwrap();
+    let (mut browser, first) = socket::connect_view(ready.address, 7, hash, 1, false, ui).await;
+    assert!(has_text(&first.rows, "pending"));
+    answer(asked(&service).await).await;
+    shows(&mut browser, "Expired").await;
+    let ask = click(&browser, 3, "entry#ask");
+    browser.send(ask).await.unwrap();
+    shows(&mut browser, "pending").await;
+    answer(asked(&service).await).await;
+    shows(&mut browser, "done").await;
+    drop(browser);
+    ready.stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
 

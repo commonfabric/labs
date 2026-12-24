@@ -35,6 +35,7 @@ import {
   type UnsubscribeTarget,
 } from "../src/mod.ts";
 import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
+import { EVENT_WINDOW } from "../src/host/pending-events.ts";
 import { baselineMode, readEnvelope } from "../src/protocol/binary.ts";
 import { editorCodec } from "../src/boot/editors.ts";
 import {
@@ -251,8 +252,10 @@ function fixture(
       | "shutdownTimeoutMs"
       | "releaseCore"
       | "onLoadingChange"
+      | "onSubscriptionRefused"
       | "onTick"
       | "confirmReview"
+      | "recoverEvents"
     >
     & {
       callerOwnedCore?: boolean;
@@ -2301,6 +2304,30 @@ describe("host", () => {
       expect(f.loading).toEqual([[1, true], [1, false], [1, true], [1, false]]);
     });
 
+    it("gives the embedder the limit that a refused view reached", () => {
+      const refusals: unknown[][] = [];
+      const f = fixture(undefined, {
+        onSubscriptionRefused: (...refusal) => refusals.push(refusal),
+      });
+      f.open();
+      const request = f.transport.sent.at(-1)!;
+      if (request.kind !== "subscribe") {
+        throw new Error("Expected a subscribe request");
+      }
+      const refusal = {
+        kind: "refusal",
+        seq: 1n,
+        subId: 1,
+        requestId: request.requestId,
+        reason: "refused",
+        code: "budget",
+        bound: { limit: "fuel", value: 16_777_216n },
+      } as const;
+      f.transport.receive(refusal);
+      f.scheduler.paint();
+      expect(refusals).toEqual([[1, "subscribe", refusal.bound]]);
+    });
+
     it("keeps the loading deadline when a busy window is replaced by a reconnect subscribe", () => {
       const f = fixture();
       f.show();
@@ -2347,6 +2374,30 @@ describe("host", () => {
         space: 10n,
         user: 1n,
       });
+    });
+  });
+
+  describe("a burst of events", () => {
+    const names = Array.from({ length: 40 }, (_, i) => "step" + i);
+    const sent = (f: ReturnType<typeof fixture>) =>
+      f.transport.events().map((event) => event.clientEventId);
+
+    it("sends a window of them and one more for each reply", () => {
+      const f = fixture();
+      f.show();
+      for (const name of names) f.submit({ event: event(name), changes: [] });
+      expect(sent(f)).toEqual(names.slice(0, EVENT_WINDOW).map(id));
+      names.forEach((name, i) => {
+        f.transport.receive(frame(BigInt(2 + i), [committed(name)]));
+        expect(sent(f)).toEqual(names.slice(0, EVENT_WINDOW + i + 1).map(id));
+      });
+    });
+
+    it("hands all of them to a transport that keeps a journal", () => {
+      const f = fixture(undefined, { recoverEvents: () => Promise.resolve() });
+      f.show();
+      for (const name of names) f.submit({ event: event(name), changes: [] });
+      expect(sent(f)).toEqual(names.map(id));
     });
   });
 
@@ -2698,8 +2749,6 @@ describe("host", () => {
           "run",
           "--locked",
           "-q",
-          "-p",
-          "commonfabric-core-abi",
           "--example",
           "browser_vectors",
         ),

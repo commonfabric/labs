@@ -754,6 +754,17 @@ impl SpaceInstance {
         !self.fenced && !self.deleted() && self.admin.instances.contains_key(&id)
     }
 
+    /// Whether an event removed this top-level instance. An instance that is
+    /// neither live nor removed has a record that this space could not adopt.
+    pub fn removed_instance(&self, id: Id) -> bool {
+        self.admin.removed.contains_key(&id)
+    }
+
+    /// Enumerates the top-level instances that events have removed.
+    pub fn removed_instances(&self) -> impl Iterator<Item = Id> + '_ {
+        self.admin.removed.keys().copied()
+    }
+
     /// Checks top-level membership at a main-line batch. Callers still check
     /// current authority and any branch-local removals.
     pub fn instance_at(&self, id: Id, batch: u64) -> bool {
@@ -1324,11 +1335,16 @@ impl SpaceInstance {
             || compiled.plans.iter().any(|item| {
                 item.export.is_empty() || !compiled.files.modules.contains_key(item.entry)
             })
-            || imports.iter().any(|item| verify_plan(item.plan).is_err())
+            || imports.iter().any(|item| {
+                verify_plan(item.plan)
+                    .and_then(|plan| plan.admit_new())
+                    .is_err()
+            })
         {
             return Err(ReasonClass::Invalid.into());
         }
         let candidate = verify_plan(root.plan).map_err(|_| ReasonClass::Invalid)?;
+        candidate.admit_new().map_err(|_| ReasonClass::Invalid)?;
         let lineage = candidate.header.lineage;
         if !request.check && self.store.is_lineage_followed(lineage.0)? {
             return Err(ReasonClass::Guard.into());

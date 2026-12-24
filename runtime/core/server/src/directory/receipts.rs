@@ -915,13 +915,7 @@ impl Live {
                     {
                         return Err(ReasonClass::Policy.into());
                     }
-                    if self
-                        .core
-                        .store()
-                        .delegations(actor)?
-                        .iter()
-                        .any(|d| d.id == link.id)
-                    {
+                    if self.core.store().delegation_recorded(actor, link.id)? {
                         return Err(ReasonClass::Guard.into());
                     }
                     Ok(self.core.change_delegation(

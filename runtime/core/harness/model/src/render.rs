@@ -284,8 +284,11 @@ pub(crate) fn affinity_key_str(id: &str) -> String {
     format!("{}-{digest}", &id[..start])
 }
 
-/// The arguments of a call as the text a format carries them in. Arguments
-/// a model wrote that are not JSON are a string, and go back as they were.
+/// The arguments of a call as the text a format carries them in. `raw` is
+/// the model's own text, which a continuation keeps where `input` alone would
+/// give another one: a value holds neither the order of its members nor the
+/// white space. Arguments a model wrote that are not JSON are a string, and go
+/// back as they were.
 pub(crate) fn arguments(input: &Value, raw: Option<&str>) -> String {
     match (raw, input) {
         (Some(raw), _) => raw.to_owned(),

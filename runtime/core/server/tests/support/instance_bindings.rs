@@ -99,6 +99,21 @@ fn items(lock: &PlanLock, title: &str) -> Value {
     Value::Array(vec![Some(Value::Record([(field, text(title))].into()))])
 }
 
+/// Makes an instance the root of its space, whose genesis names its lineage.
+async fn designate(owner: &mut Socket, root: Space) {
+    let designate = ClientMessage::DesignateRoot {
+        space: root.0.to_vec(),
+        instance: Some(root.1.to_vec()),
+        client_event_id: vec![5; 32],
+    };
+    let reply = exchange(owner, designate.encode().unwrap()).await;
+    let outcome = FrameMessage::decode_batch(&reply).unwrap().0;
+    assert!(
+        matches!(outcome.outcomes[0].kind, Outcome::Committed { .. }),
+        "{outcome:?}"
+    );
+}
+
 /// Subscribes to a view. Another turn can hold a space that the view reads, and
 /// the server then says when to ask again.
 async fn open_view(tab: &mut Socket, request: Vec<u8>) -> ServerMessage {
@@ -230,13 +245,18 @@ fn alice() -> Label {
     }
 }
 
-async fn private_space(dir: &Path) -> (Server, Socket, Space, u32) {
-    let server = Server::start(dir, 99).await;
-    let mut owner = server.connect(1).await;
+/// Creates a space whose root is an instance of `CARD`.
+async fn space_for_root(owner: &mut Socket) -> Space {
     let mut space = genesis(10, 1, 7);
     space.genesis.root = Some(commonfabric_core_ir::plan::LineageId([42; 32]));
     space.genesis.sign(&key(10)).unwrap();
-    let target = (id(10), create(&mut owner, &space).await);
+    (id(10), create(owner, &space).await)
+}
+
+async fn private_space(dir: &Path) -> (Server, Socket, Space, u32) {
+    let server = Server::start(dir, 99).await;
+    let mut owner = server.connect(1).await;
+    let target = space_for_root(&mut owner).await;
     commit(
         &mut owner,
         target,
@@ -842,21 +862,46 @@ async fn a_private_root_publishes_only_to_its_reader() {
     let card = pattern(&mut owner, target, CARD, 1).await;
     let private = Value::Record([(1, text("Alice only")), (2, Value::Int(class.into()))].into());
     let root = instance(&mut owner, target, &card, 2, &[("title", private)]).await;
-    let designate = ClientMessage::DesignateRoot {
-        space: target.0.to_vec(),
-        instance: Some(root.1.to_vec()),
-        client_event_id: vec![5; 32],
-    };
-    let reply = exchange(&mut owner, designate.encode().unwrap()).await;
-    let outcome = FrameMessage::decode_batch(&reply).unwrap().0;
-    assert!(
-        matches!(outcome.outcomes[0].kind, Outcome::Committed { .. }),
-        "{outcome:?}"
-    );
+    designate(&mut owner, root).await;
     let page = pattern(&mut owner, target, SPACE_WISH, 3).await;
     let app = instance(&mut owner, target, &page, 4, &[]).await;
     shows(open(&server, 1, app, &page).await, "Alice only");
     shows(open(&server, 2, app, &page).await, "missing");
+    server.stop().await;
+}
+
+/// The handler gets the whole state, so its call carries the wish.
+#[tokio::test]
+async fn a_handler_reads_a_wish_that_the_root_lacks_as_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let target = space_for_root(&mut owner).await;
+    let card = pattern(&mut owner, target, CARD, 1).await;
+    let root = instance(&mut owner, target, &card, 2, &[("title", text("Root"))]).await;
+    designate(&mut owner, root).await;
+    let source = r#"
+import {handler,pattern,type AdmitsSender,type Default,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
+type State = {name?:Wish<string,"space","subtitle">, seen:Default<string,"nothing">};
+const note = handler<AdmitsSender<{}>,State>((_,s)=>{ s.seen = s.name ?? "missing"; });
+export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{s.seen}</p> }));
+"#;
+    let page = pattern(&mut owner, target, source, 3).await;
+    let app = instance(&mut owner, target, &page, 4, &[]).await;
+    invoke_unit(&mut owner, app, "note", 6).await;
+    shows(open(&server, 1, app, &page).await, "missing");
+
+    // Someone who may not read the space may not learn what its root offers.
+    let grant = SpaceVerb::Grant(person(2), Role::Sender);
+    commit(&mut owner, target, 7, grant).await;
+    let mut sender = server.connect(2).await;
+    let call = unit_event(&mut sender, app, "note", 8).await;
+    let reply = invoke(&mut sender, call).await;
+    assert!(
+        matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
+            if reason.class() == ReasonClass::Policy),
+        "{reply:?}"
+    );
     server.stop().await;
 }
 
@@ -4148,6 +4193,17 @@ async fn a_sender_resolves_only_the_verbs_that_admit_senders() {
 
 #[tokio::test]
 async fn a_rule_sends_its_event_after_an_instance_in_a_row_changes() {
+    check_rule_over_an_instance_in_a_row(1).await;
+}
+
+#[tokio::test]
+async fn a_rule_reads_an_instance_in_a_row_as_a_creator_who_is_not_connected() {
+    check_rule_over_an_instance_in_a_row(2).await;
+}
+
+/// Person 1 creates both instances. `member` makes the changes that cause the
+/// event, after the sessions of person 1 have ended.
+async fn check_rule_over_an_instance_in_a_row(member: u8) {
     use commonfabric_core_client::{Client, Credentials, Journal, Read, parse_lenient};
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
@@ -4177,10 +4233,15 @@ export const List = pattern((s:PatternState<State>)=>{
     let task = instance(&mut owner, space, &installed, 2, &[]).await;
     let installed = pattern(&mut owner, space, list, 3).await;
     let list = instance(&mut owner, space, &installed, 4, &[]).await;
+    if member != 1 {
+        let grant = SpaceVerb::Grant(person(member), Role::Writer);
+        commit(&mut owner, space, 5, grant).await;
+    }
+    drop(owner);
     let mut client = Client::connect(
         &format!("ws://{}", server.addr),
         Arc::new(Credentials {
-            signer: key(1),
+            signer: key(member),
             chain: vec![],
             scope: None,
             deployment: Some(key(99).did().clone()),
@@ -4729,6 +4790,75 @@ export const Page = pattern((s:PatternState<{board:InstanceRef<Board>}>)=>({
     bind_title(&mut owner, other, remote.1, &board, 7, text("second")).await;
     assert_value(&direct_delta(&mut reader).await, text("second"));
     shows(open(&server, 1, app, &page).await, "second");
+    server.stop().await;
+}
+
+// Handlers create notes from the page's own bundle. The page imports their plan
+// as a library, and each note also runs it as an instance.
+const NOTES: &str = r#"
+import {handler,pattern,type Default,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+interface Card { title:string }
+export const Note = pattern((s:PatternState<{title:string}>)=>({
+    title:s.title, [UI]:<b>{s.title}</b>
+}));
+const Frame = pattern((s:PatternState<{size:number}>)=>({[UI]:<i>{s.size}</i>}));
+interface State { notes:Default<{note:InstanceRef<Card>}[],[]> }
+const add = handler<void,State>((_,s)=>{
+    const note:InstanceRef<Card> = Note({title:"pinned"});
+    s.notes.push({note});
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s),
+    [UI]:<div>{s.notes.map(row=><p>{row.note}<Frame size={s.notes.length}/></p>)}</div>
+}));
+"#;
+
+/// Returns how many of the page's children hold `title`.
+fn children_with(reply: ServerMessage, title: &str) -> usize {
+    let ServerMessage::First(first) = reply else {
+        panic!("{reply:?}")
+    };
+    let table = &first.dictionaries.identifiers;
+    let mounts = commonfabric_core_abi::resolve::mount_delivery(table, false).unwrap();
+    mounts
+        .windows
+        .into_iter()
+        .filter(|window| contains_value(&table[window.clone()], text(title)))
+        .count()
+}
+
+/// Adds notes to `app` and checks that its page shows each of them.
+async fn check_own_notes(server: &Server, owner: &mut Socket, app: Space, lock: &PlanLock, n: u8) {
+    for count in 1..=3 {
+        invoke_unit(owner, app, "add", n + count).await;
+        let page = open(server, 1, app, lock).await;
+        assert_eq!(children_with(page, "pinned"), usize::from(count));
+    }
+}
+
+#[tokio::test]
+async fn a_page_shows_instances_of_its_own_pattern_beside_a_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = pattern(&mut owner, space, NOTES, 1).await;
+    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    check_own_notes(&server, &mut owner, app, &lock, 2).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_page_shows_instances_of_its_own_pattern_when_the_root_runs_it_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (_, lock, space) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", NOTES)], |_| {
+            Default::default()
+        })
+        .await;
+    let mut owner = server.connect(1).await;
+    let app = instance(&mut owner, space, &lock, 6, &[]).await;
+    check_own_notes(&server, &mut owner, app, &lock, 6).await;
     server.stop().await;
 }
 

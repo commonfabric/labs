@@ -28,6 +28,7 @@ import {
   type EventOutcome,
   interfaceExport,
   type ResolvedMessage,
+  viewRefusalMessage,
 } from "@commonfabric/client/protocol";
 
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
@@ -325,8 +326,8 @@ export async function mountPattern(
       onError: report,
       onRenderIssues: (issues) =>
         console.warn("Pattern rendering issues", issues),
-      onSubscriptionRefused(_, request) {
-        report(new Error("Pattern subscription refused"));
+      onSubscriptionRefused(_, request, bound) {
+        report(new Error(viewRefusalMessage(bound)));
         if (request === "subscribe" && !closed) withdraw();
       },
     });

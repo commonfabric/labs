@@ -47,10 +47,11 @@ fn build_server() -> PathBuf {
     build.args([
         "build",
         "--locked",
-        "-p",
-        "commonfabric-core-server",
-        "-p",
-        "commonfabric-core-compiler",
+        "--workspace",
+        "--bin",
+        "commonfabric-row-server",
+        "--bin",
+        "commonfabric-compiler",
     ]);
     if dir.ends_with("release") {
         build.arg("--release");
@@ -181,8 +182,10 @@ impl Server {
         let mut stderr = BufReader::new(process.0.stderr.take().unwrap());
         let mut line = String::new();
         stderr.read_line(&mut line).unwrap();
-        // Recovery logs each space that it cannot open before the server listens.
+        // Before the server listens, it logs each space that it cannot open
+        // and each release of its own patterns that it cannot read.
         while line.starts_with("Damaged space ")
+            || line.starts_with("Proposals release ")
             || line.starts_with("Space ") && line.contains(" fenced: ")
         {
             eprint!("{line}");
@@ -1196,8 +1199,12 @@ fn signed_directory_lifecycle() {
         ],
         11,
     );
+    let changes = format!("{space}/~space/changes");
+    assert_eq!(s.ok(&["read", &changes, "--count", "1"])["more"], true);
+    assert_eq!(s.ok(&["read", &changes])["more"], false);
     let revoked = || {
         let listed = s.ok(&["delegation", "list", home]);
+        assert_eq!(listed["more"], false);
         assert_eq!(listed["rows"].as_array().unwrap().len(), 1);
         listed["edits"]
             .as_array()
@@ -1674,7 +1681,10 @@ fn t_follow_3_8_11_12_mirror_and_owner_apply() {
         "--hold-ms",
         "0",
     ]);
-    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 1);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"staged":1})
+    );
     let view = s.ok(&["follows", space]);
     assert_eq!(field(&view, "17"), "staged");
     let staged_difference = field(&view, "19");
@@ -1741,7 +1751,10 @@ fn t_follow_3_8_11_12_mirror_and_owner_apply() {
     origin.ok(&["retract", &source, lineage, "2", "--reason", "withdrawn"]);
     assert!(field(&observe("current"), "22").is_null());
     drop(origin);
-    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"unavailable":1})
+    );
     assert_eq!(field(&s.ok(&["follows", space]), "17"), "unavailable");
     assert_eq!(
         field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "2"),
@@ -1774,7 +1787,10 @@ fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
         "--hold-ms",
         "3600000",
     ]);
-    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"waiting":1})
+    );
     assert_eq!(field(&s.ok(&["follows", space]), "17"), "waiting");
     s.ok(&["retract", &source, lineage, "1", "--reason", "revoked"]);
     s.ok(&["wake-followers", &source, lineage]);
@@ -1900,7 +1916,10 @@ fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
         &json!(1.0)
     );
     s.ok(&["hand-over", &source, lineage, &did(2)]);
-    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"suspended":1})
+    );
     assert!(
         s.ok(&["follows", space])["edits"]
             .as_array()
@@ -2119,7 +2138,10 @@ fn t_follow_13_restore_replays_reviewed_release_from_the_monotone_journal() {
     }
     let s = Server::launch(s.dir, 9);
     let space = local(&s, &space);
-    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 1);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"unavailable":1})
+    );
     assert_eq!(field(&s.ok(&["follows", &space]), "16"), upgrade);
     assert_eq!(
         field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "2"),
@@ -2215,7 +2237,10 @@ fn t_ident_15_delegated_owner_may_follow_apply_and_unfollow() {
         field(&s.ok(&["follows", space]), "14"),
         hex::encode(SigningKey::from_seed(&[2; 32]).did().digest())
     );
-    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"staged":1})
+    );
     scoped(&["apply", space, lineage, "1"], "apply", "owner", 0);
     assert_eq!(field(&s.ok(&["follows", space]), "17"), "current");
     scoped(&["unfollow", space, lineage], "unfollow", "owner", 0);
@@ -3281,9 +3306,9 @@ fn retire_deletes_an_undelivered_event_only_after_the_host_returns_its_challenge
     let created = s.ok(&["create"]);
     let space = relay.through(&s, created["address"].as_str().unwrap());
     let mut session = Session::start(&s, &relay.origin, &[]);
-    // The reply shows that the session is connected.
-    let reply = session.ask(json!({"id":1,"op":"lineage","space":space,"lineage":"06".repeat(32)}));
-    assert_eq!(reply["status"], "not-installed");
+    let connected = session.ask(json!({"id":1,"op":"connect"}));
+    assert_eq!(connected["principal"], did(1), "{connected}");
+    assert_eq!(connected["deployment"], did(9));
     relay.discard(true);
     let event = hex::encode([2; 32]);
     session.send(json!({
@@ -3298,6 +3323,8 @@ fn retire_deletes_an_undelivered_event_only_after_the_host_returns_its_challenge
     let lost = session.receive();
     assert_eq!(lost["failed"], true, "{lost}");
     assert_eq!(lost["reply"]["journaled"], true, "{lost}");
+    let connected = session.fail(json!({"id":3,"op":"connect"}));
+    assert_eq!(connected["status"], "unreachable", "{connected}");
     session.close();
 
     relay.discard(false);
@@ -4809,6 +4836,109 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
     );
 }
 
+/// T-EFFECT-18. A Home that no longer follows the deployment stays on the
+/// release it has. The rules of the proposals hold there as well.
+#[test]
+fn an_earlier_release_of_the_proposals_keeps_their_rules() {
+    use commonfabric_core_server::directory::system::{PROPOSALS, PROPOSALS_SOURCE};
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let home = s.ok(&["home", "create"]);
+    let base = home["address"].as_str().unwrap();
+    let catalog = base.replace(&did(1), &did(9));
+    let lock = &PROPOSALS.compiled.updated_lock;
+    let lineage = &lock.lineage;
+    let source = PROPOSALS_SOURCE.replace("Agent proposals", "Suggestions");
+    assert_ne!(source, PROPOSALS_SOURCE);
+    fs::write(s.dir.path().join("main.tsx"), source).unwrap();
+    fs::write(s.dir.path().join("main.lock"), lock.to_json().unwrap()).unwrap();
+    let save = ["save", &catalog, "main.tsx", "--lock", "main.lock"];
+    let earlier = s.run(9, &[&save[..], &["--revision", "1"]].concat(), 0);
+    s.run(9, &["publish", &catalog, lineage, "--offer-source"], 0);
+    s.ok(&["wake-followers", &catalog, lineage]);
+    s.ok(&["unfollow", base, lineage]);
+    assert_ne!(earlier["plan_hash"], hex::encode(PROPOSALS.hash().0));
+
+    let host = s.origin.replace("ws://", "cf://");
+    let deployment = s.database(&catalog);
+    drop(s._process);
+    let mut dir = s.dir;
+    // At startup the server publishes its own plan as the next release. The
+    // Home has its own copy of the earlier plan, so it still runs after the
+    // deployment has lost the lock, and then the plan. The server then refuses
+    // every verb.
+    for (n, damage) in [
+        "",
+        "UPDATE plans SET has_files=0 WHERE hash=?",
+        "DELETE FROM plans WHERE hash=?",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if !damage.is_empty() {
+            let db = rusqlite::Connection::open(&deployment).unwrap();
+            let plan = hex::decode(earlier["plan_hash"].as_str().unwrap()).unwrap();
+            assert_eq!(db.execute(damage, [plan]).unwrap(), 1);
+        }
+        let s = Server::launch(dir, 9);
+        let local = |a: &Value| {
+            a.as_str()
+                .unwrap()
+                .replace(&host, &s.origin.replace("ws://", "cf://"))
+        };
+        let (base, inbox) = (local(&home["address"]), local(&home["proposals"]));
+        let description = s.ok(&["describe", &inbox]);
+        assert_eq!(description["plan_hash"], earlier["plan_hash"]);
+        for export in description["exports"].as_array().unwrap() {
+            let decision = ["approve", "reject", "expire"].map(Value::from);
+            let decides = n == 0 && decision.contains(&export["name"]);
+            assert_eq!(export["needs_person"], decides, "{n}");
+        }
+
+        let (expires, link) = ((now() + 50_000).to_string(), format!("link-{n}"));
+        s.ok(&[
+            "delegation",
+            "issue",
+            &base,
+            &did(2),
+            "--acts-for",
+            "--expires",
+            &expires,
+            "--out",
+            &link,
+        ]);
+        let agent = |verb: &str, args: Value, code| {
+            let verb = format!("{inbox}/{verb}");
+            let args = args.to_string();
+            s.run(2, &["call", &verb, &args, "--delegation", &link], code)
+        };
+        let offer = |delegate: u8| {
+            json!({
+                "proposalId":"order-1", "target":"bakery", "verb":"order", "args":"{}",
+                "summary":"Order", "delegate":did(delegate)
+            })
+        };
+        assert_eq!(agent("propose", offer(3), 4)["class"], "policy");
+        if n == 0 {
+            assert_eq!(agent("propose", offer(2), 0)["status"], "committed");
+        } else {
+            assert_eq!(agent("propose", offer(2), 4)["class"], "policy", "{n}");
+        }
+        let decision = json!({"proposalId":"order-1","settlement":"receipt"});
+        assert_eq!(agent("approve", decision.clone(), 4)["class"], "policy");
+        // The owner's own call has no gesture.
+        let approve = [&format!("{inbox}/approve"), &decision.to_string()];
+        let (class, code) = if n == 0 {
+            ("evidence", 27)
+        } else {
+            ("policy", 4)
+        };
+        let refused = s.run(1, &["call", approve[0], approve[1]], code);
+        assert_eq!(refused["class"], class, "{n}");
+        drop(s._process);
+        dir = s.dir;
+    }
+}
+
 /// A server in this process, for tests that need what a separate one hides.
 struct Local {
     dir: TempDir,
@@ -5413,7 +5543,10 @@ export const Reader=pattern((s:PatternState<{list:InstanceRef<List>}>)=>({size:s
     let s = Server::launch(s.dir, 9);
     let local = |address: &str| address.replace(&origin, &s.origin.replace("ws://", "cf://"));
     let space = local(space);
-    s.ok(&["wake-followers", &local(source), lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &local(source), lineage], 15)["states"],
+        json!({"staged":1})
+    );
     let unbound = s.ok(&["branch", &space, &app["position"].to_string()]);
     s.ok(&[
         "apply",

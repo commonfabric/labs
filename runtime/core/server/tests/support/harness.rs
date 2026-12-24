@@ -286,7 +286,7 @@ async fn a_signed_confirmation_decides_a_home_proposal_once() {
         Some(start + 55000),
     )
     .unwrap();
-    let mut agent = delegated_socket(&server, 2, true, &[link.encode().unwrap()]).await;
+    let mut agent = delegated_socket(server.addr, 2, true, &[link.encode().unwrap()]).await;
     let refused = decide(&mut agent, 2, &app, 41, decision).await;
     assert_refused(&refused, ReasonClass::Policy);
 
@@ -306,8 +306,110 @@ async fn a_signed_confirmation_decides_a_home_proposal_once() {
     server.stop().await;
 }
 
+/// T-EFFECT-18. A Home on an earlier release takes the same signed decision,
+/// and refuses the same evidence.
+#[tokio::test]
+async fn a_signed_confirmation_decides_in_an_earlier_release() {
+    use commonfabric_core_address::{Entity, parse_lenient};
+    use release_cli::{Server, setup};
+    let files = tempfile::tempdir().unwrap();
+    let root = files.path();
+    let cli = setup(root);
+    let s = Server::start(root, &cli);
+    let home = s.call(1, &["home", "create"]);
+    let base = home["address"].as_str().unwrap();
+    let catalog = base.replace(did(&id(1)).as_str(), did(&id(9)).as_str());
+    let lock = &PROPOSALS.compiled.updated_lock;
+    let source = PROPOSALS_SOURCE.replace("Agent proposals", "Suggestions");
+    fs::write(root.join("main.tsx"), source).unwrap();
+    fs::write(root.join("main.lock"), lock.to_json().unwrap()).unwrap();
+    let save = ["save", &catalog, "main.tsx", "--lock", "main.lock"];
+    s.call(9, &[&save[..], &["--revision", "1"]].concat());
+    s.call(9, &["publish", &catalog, &lock.lineage, "--offer-source"]);
+    s.call(1, &["wake-followers", &catalog, &lock.lineage]);
+    s.call(1, &["unfollow", base, &lock.lineage]);
+    drop(s);
+
+    let s = Server::start(root, &cli);
+    let addr = s.origin["ws://".len()..].parse().unwrap();
+    let inbox = parse_lenient(home["proposals"].as_str().unwrap(), None).unwrap();
+    let Some(Entity::Row(instance)) = inbox.entity() else {
+        panic!("{home}")
+    };
+    let (mut owner, _) = open_at(addr, 1, vec![], None).await;
+    let describe = Describe {
+        space: id(1),
+        instance: *instance,
+        request_id: 1,
+    };
+    let reply = exchange(&mut owner, describe.encode().unwrap()).await;
+    let description = Described::decode(&reply).unwrap();
+    assert!(description.system);
+    assert_ne!(description.plan_hash, PROPOSALS.hash());
+    let app = Inbox {
+        app: (id(1), *instance),
+        input: 0,
+        description,
+    };
+    let proposal = "proposal-10";
+    let mut offer = app.call(10, "propose");
+    offer.arguments = texts(&["{}", &did(&id(1)), proposal, "Order", "bakery", "order"]);
+    assert_eq!(result(&invoke(&mut owner, offer).await), &Value::Unit);
+    let decision = Decision {
+        verb: "approve",
+        proposal,
+        confirmed: ("approve", proposal),
+        view: "proposals",
+        nonce: 19,
+    };
+    let mut shell = delegated_socket(addr, 1, true, &[]).await;
+    for (n, refusal) in [
+        Decision {
+            confirmed: ("approve", "other"),
+            ..decision
+        },
+        Decision {
+            view: "[UI]",
+            ..decision
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let refused = decide(&mut shell, 1, &app, 11 + n as u8, refusal).await;
+        assert_refused(&refused, ReasonClass::Evidence);
+    }
+    let decided = decide(&mut shell, 1, &app, 19, decision).await;
+    assert_eq!(result(&decided), &Value::Unit);
+    let stored = rows(&mut owner, app.app, app.export("proposals"), None).await;
+    assert_value(&stored, Value::text(&"approved".into()));
+
+    // Without the lock the server cannot tell what a decision has to name. A
+    // confirmation that names nothing is refused as well.
+    drop((owner, shell, s));
+    let db = rusqlite::Connection::open(release_cli::database(root, &catalog)).unwrap();
+    let lost = "UPDATE plans SET has_files=0 WHERE hash=?";
+    let changed = db.execute(lost, [app.description.plan_hash.0]).unwrap();
+    assert_eq!(changed, 1);
+    drop(db);
+    let s = Server::start(root, &cli);
+    let addr = s.origin["ws://".len()..].parse().unwrap();
+    let mut shell = delegated_socket(addr, 1, true, &[]).await;
+    for (n, proposal) in [(20, "other"), (21, "")] {
+        let decision = Decision {
+            proposal,
+            confirmed: ("approve", proposal),
+            nonce: n,
+            ..decision
+        };
+        let refused = decide(&mut shell, 1, &app, n, decision).await;
+        assert_refused(&refused, ReasonClass::Policy);
+    }
+}
+
 /// A call to decide `proposal` with `verb`, and what the person confirmed: the
-/// verb, the proposal and the view that showed it.
+/// verb, the proposal and the view that showed it. Where `proposal` is empty,
+/// neither the call nor the confirmation has an argument.
 #[derive(Clone, Copy)]
 struct Decision<'a> {
     verb: &'a str,
@@ -395,6 +497,17 @@ fn texts(fields: &[&str]) -> Vec<u8> {
     .unwrap()
 }
 
+/// The arguments of a decision, in the order of their numbers.
+fn decision_inputs<'a>(
+    proposal: &'a str,
+    settlement: &'a str,
+) -> std::collections::BTreeMap<&'static str, &'a str> {
+    if proposal.is_empty() {
+        return Default::default();
+    }
+    [("proposalId", proposal), ("settlement", settlement)].into()
+}
+
 /// The unsigned invocation of a decision on the delivery `first`.
 fn confirmation(app: &Inbox, first: &FirstMessage, n: u8, decision: Decision<'_>) -> wire::Signed {
     use commonfabric_core_kernel::trusted::interaction::{
@@ -405,6 +518,7 @@ fn confirmation(app: &Inbox, first: &FirstMessage, n: u8, decision: Decision<'_>
     let created = now();
     let settlement = hex::encode([n; 32]);
     let (verb, proposal) = decision.confirmed;
+    let confirmed = decision_inputs(proposal, &settlement);
     let action_node = app.export(verb);
     let mut positions = json!({"space":first.positions.space});
     let mut rendered_positions = first.positions.space.to_le_bytes().to_vec();
@@ -418,7 +532,7 @@ fn confirmation(app: &Inbox, first: &FirstMessage, n: u8, decision: Decision<'_>
         "instance":hex::encode(instance), "owning_row":hex::encode(instance),
         "positions":positions,
         "disclosed_digest":hex::encode(content_hash(b"[]")),
-        "user_inputs":{"proposalId":proposal,"settlement":settlement},
+        "user_inputs":confirmed,
         "nonce":hex::encode([decision.nonce; 32]),
         "gesture_time":created
     })
@@ -426,14 +540,16 @@ fn confirmation(app: &Inbox, first: &FirstMessage, n: u8, decision: Decision<'_>
     let mut path = first.sub_id.to_le_bytes().to_vec();
     path.extend(app.export(decision.view).to_le_bytes());
     path.extend(payload.as_bytes());
-    let inputs =
-        [("proposalId", proposal), ("settlement", &settlement)].map(|(name, value)| Binding {
+    let bindings: Vec<_> = confirmed
+        .iter()
+        .map(|(name, value)| Binding {
             name: name.as_bytes(),
             value: value.as_bytes(),
             label: &[],
             provenance: &[],
             threshold: &[],
-        });
+        })
+        .collect();
     let review = Review {
         template_hash: plan,
         action_node,
@@ -444,7 +560,7 @@ fn confirmation(app: &Inbox, first: &FirstMessage, n: u8, decision: Decision<'_>
         render_seq: first.seq,
         snapshot_digest: snapshot_digest(&[], sha256).unwrap(),
         discloses_digest: discloses_digest(&[], sha256).unwrap(),
-        inputs_digest: discloses_digest(&inputs, sha256).unwrap(),
+        inputs_digest: discloses_digest(&bindings, sha256).unwrap(),
     };
     wire::Signed {
         request_id: n.into(),
@@ -463,7 +579,11 @@ fn confirmation(app: &Inbox, first: &FirstMessage, n: u8, decision: Decision<'_>
                     owning_row: None,
                 },
                 plan_hash: plan,
-                arguments: texts(&[decision.proposal, &settlement]),
+                arguments: texts(
+                    &decision_inputs(decision.proposal, &settlement)
+                        .into_values()
+                        .collect::<Vec<_>>(),
+                ),
                 authority: wire::Authority::Reviewed(Box::new(review)),
                 dependencies: vec![],
                 session_scope_values: vec![0; 4],

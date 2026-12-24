@@ -958,7 +958,7 @@ fn automatic_home_upgrade_serves_the_next_projection_and_write() {
             "--keep-source",
         ],
     );
-    server.call(1, &["wake-followers", source, lineage]);
+    server.wake(source, lineage, &serde_json::json!({"current":1}));
     let instance = format!("{base}/~root");
     assert_eq!(
         server.call(1, &["resolve", &instance])["target"]["plan_hash"],

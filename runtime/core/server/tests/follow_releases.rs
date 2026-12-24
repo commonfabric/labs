@@ -28,6 +28,7 @@ use commonfabric_core_store::{
 use commonfabric_core_verify::{PlanRejection, PlanSchema, verify_plan};
 use futures_util::SinkExt;
 use release_cli::{Server, database, did, setup};
+use serde_json::json;
 use std::{fs, path::Path};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -632,7 +633,7 @@ fn merge_release(delegated: bool) {
         .execute("VACUUM INTO ?", [backup.to_str().unwrap()])
         .unwrap();
     let source = s.address(source);
-    s.call(1, &["wake-followers", &source, lineage]);
+    s.wake(&source, lineage, &json!({"staged":1}));
     let fields = |server: &Server<'_>, space: &str| {
         let view = server.call(1, &["follows", space]);
         view["edits"]
@@ -697,7 +698,7 @@ fn merge_release(delegated: bool) {
     );
     let s = Server::start(root, &cli);
     let space = s.address(&space);
-    s.call(1, &["wake-followers", &s.address(&source), lineage]);
+    s.wake(&s.address(&source), lineage, &json!({"current":1}));
     assert_eq!(fields(&s, &space)["16"], live["16"]);
     assert!(s.call(1, &["lineages", &space]).to_string().contains(plan));
     drop(s);
@@ -765,7 +766,15 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
                 "0",
             ],
         );
-        s.call(1, &["wake-followers", source, lineage]);
+        s.wake(
+            source,
+            lineage,
+            &if mode == "review" {
+                json!({"current":1,"staged":1})
+            } else {
+                json!({"current":1})
+            },
+        );
         if mode == "review" {
             s.call(2, &["apply", &space, lineage, "1"]);
         }
@@ -806,10 +815,13 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
     s.call(1, &["publish", &source, lineage, "--base", "1"]);
     let open = |app: &str| s.call(3, &["describe", &s.address(app)])["plan_hash"].clone();
     // Opening a space need not wait for the release. Drain the host work
-    // before asserting which plan it installed (FOLLOW-18).
-    open(&auto.1);
-    open(&review.1);
-    s.call(1, &["wake-followers", &source, lineage]);
+    // before asserting which plan it installed (FOLLOW-18). The release can
+    // replace the plan while the command describes it, which it then refuses.
+    for app in [&auto.1, &review.1] {
+        let describe = ["describe", &s.address(app)];
+        s.command(3, &describe).output().unwrap();
+    }
+    s.wake(&source, lineage, &json!({"current":1,"staged":1}));
     assert_eq!(open(&auto.1), next["plan_hash"]);
     assert_eq!(open(&review.1), first["plan_hash"]);
     let reviewed = s.address(&review.0);

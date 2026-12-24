@@ -260,8 +260,6 @@ describe("T-LANG-20", () => {
         "--locked",
         "--offline",
         "--quiet",
-        "--package",
-        "commonfabric-core-compiler",
         "--bin",
         "commonfabric-compiler",
         "--",
@@ -321,7 +319,6 @@ describe("T-LANG-20", () => {
           "alt": "?string",
           "name": "?string",
           "size": "?string",
-          "src": "?string",
         },
       },
       "cf-badge": {
