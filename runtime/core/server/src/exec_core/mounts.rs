@@ -1445,6 +1445,22 @@ mod tests {
     }
 
     impl Source for Host {
+        fn opens_parts(&self) -> bool {
+            false
+        }
+
+        fn choice(&self, _: u32) -> Choice {
+            Choice::Public
+        }
+
+        fn part(&mut self, _: Id) -> Option<String> {
+            None
+        }
+
+        fn watchers(&mut self, _: Id) -> Option<Label> {
+            None
+        }
+
         fn assets(&mut self, _: PlanHash) -> Option<Arc<PlanAssets>> {
             Some(self.assets.clone())
         }
