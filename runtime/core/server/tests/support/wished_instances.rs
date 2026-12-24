@@ -81,6 +81,8 @@ struct Cards {
     dir: tempfile::TempDir,
     server: Server,
     owner: Socket,
+    /// The home's space, which takes patterns and makes instances.
+    space: Space,
     home: Space,
     cards: Vec<(Space, PlanLock)>,
 }
@@ -138,6 +140,7 @@ impl Cards {
             dir,
             server,
             owner,
+            space,
             home,
             cards: made,
         };
@@ -405,8 +408,13 @@ async fn a_chain_through_four_spaces_has_as_many_levels_as_one_in_a_space() {
         near.1 < far.1,
         "The page reads its cards in the order of their identifiers"
     );
-    let both = pattern(&mut cards.owner, space, BOTH, 60).await;
-    let bindings = [("far", Value::Ref(far.1)), ("near", Value::Ref(near.1))];
+    let both = pattern(&mut cards.owner, space, &both(), 60).await;
+    let title = Value::text(&"near ".into());
+    let bindings = [
+        ("title", title),
+        ("far", Value::Ref(far.1)),
+        ("card", Value::Ref(near.1)),
+    ];
     let app = instance(&mut cards.owner, space, &both, 61, &bindings).await;
     let (_, page) = Tab::open(&cards.server, "two ways", app, &both).await;
     let level = |card: &Space| 1 + c.iter().position(|other| other == card).unwrap();
@@ -416,17 +424,18 @@ async fn a_chain_through_four_spaces_has_as_many_levels_as_one_in_a_space() {
     assert_eq!(times(&page, &format!("far {expected}")), 1);
 }
 
-/// A page that reads two cards.
-const BOTH: &str = r#"
-import {pattern,UI,isUnavailable,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
-type Card = {title:string;finds:string};
-export const Page = pattern((s:PatternState<{near:InstanceRef<Card>;far:InstanceRef<Card>}>)=>({
-    [UI]: <ol>
-        <li>{"near "+(isUnavailable(s.near.finds) ? "." : s.near.finds)}</li>
-        <li>{"far "+(isUnavailable(s.far.finds) ? "." : s.far.finds)}</li>
-    </ol>
-}));
-"#;
+/// A card that refers to two others and shows what each of them finds.
+fn both() -> String {
+    wide("")
+        .replace(
+            "card:InstanceRef<Card>",
+            "card:InstanceRef<Card>;far:InstanceRef<Card>",
+        )
+        .replace(
+            "{s.note}",
+            r#"{"far "+(isUnavailable(s.far.finds) ? "." : s.far.finds)}"#,
+        )
+}
 
 /// A card that also shows the next one.
 fn drawn(finds: &str) -> String {
@@ -572,13 +581,12 @@ export const Page = pattern((s:PatternState<State>)=>({
     };
     let mut cards = Cards::of(&[(1, "Ada", "c1")], page).await;
     let (app, lock) = cards.cards[0].clone();
-    let space = (cards.home.0, app.1);
-    let wrapper = pattern(&mut cards.owner, space, WRAPPER, 70).await;
+    let wrapper = pattern(&mut cards.owner, cards.space, WRAPPER, 70).await;
     let bindings = [
         ("page", Value::Ref(app.1)),
         ("title", Value::text(&"Grace".into())),
     ];
-    let wrapper = instance(&mut cards.owner, space, &wrapper, 71, &bindings).await;
+    let wrapper = instance(&mut cards.owner, cards.space, &wrapper, 71, &bindings).await;
     cards.offer(wrapper, 1).await;
     let card = vec![("card", Argument::Handle(wrapper.1))];
     call(&mut cards.owner, app, "add", 72, card).await;
