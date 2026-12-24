@@ -1258,6 +1258,12 @@ impl IssueWriter {
         }
     }
 
+    /// The bytes that are stored. They name the fields, because a release that
+    /// does not know one of them skips it then, and refuses a longer list.
+    fn encode(&self) -> HostResult<Vec<u8>> {
+        Ok(rmp_serde::to_vec_named(self)?)
+    }
+
     pub fn writer(&self) -> super::routing::RuleWriter {
         super::routing::RuleWriter {
             actor: self.actor,
@@ -1362,7 +1368,7 @@ pub(super) fn replace_issues(database: &Path, earlier: i64, later: i64) -> HostR
         }
         tx.execute(
             "UPDATE issue_writers SET writer=? WHERE target=?",
-            params![rmp_serde::to_vec(&pin)?, target],
+            params![pin.encode()?, target],
         )?;
     }
     tx.execute(
@@ -1502,7 +1508,7 @@ pub(super) fn issue_writers(
         let released = release_pin(&tx, &key, (writer, creator), &reads)?;
         let free = released.is_some();
         let pin = IssueWriter::new(writer, released.unwrap_or(depth), creator, call);
-        if set_pin.execute(params![key, rmp_serde::to_vec(&pin)?, free])? == 1 || free {
+        if set_pin.execute(params![key, pin.encode()?, free])? == 1 || free {
             if let Some(batch) = batch {
                 hold_batch.execute(params![key, batch])?;
             }
@@ -2379,6 +2385,46 @@ mod tests {
         let scan: DeferredScan = rmp_serde::from_slice(&bytes)?;
         assert_eq!((scan.deadline, scan.targets), (3, targets));
         assert!(scan.failed.is_empty());
+        Ok(())
+    }
+
+    /// A server of an earlier release can start again with the files of this one,
+    /// and reads the writer of an event when it sends the event.
+    #[test]
+    fn an_older_server_reads_the_writer_of_a_held_call() -> HostResult<()> {
+        use commonfabric_core_store::{events::PrincipalId, space::Provenance};
+        #[derive(Serialize, Deserialize)]
+        struct Older {
+            actor: PrincipalId,
+            session: Option<super::super::SpaceId>,
+            proof: Option<Provenance>,
+            #[serde(default)]
+            depth: u32,
+            #[serde(default)]
+            creator: bool,
+        }
+        let mut writer = super::super::routing::RuleWriter::new(PrincipalId([1; 32]), None);
+        writer.session = Some([2; 32]);
+        writer.proof = Some(Provenance {
+            delegate: PrincipalId([3; 32]),
+            delegation_ids: vec![[4; 16]],
+        });
+        let call = HeldCall {
+            rule: 5,
+            owner: [6; 32],
+            partition: 7,
+            label: vec![8],
+        };
+        let mut pin = IssueWriter::new(&writer, 9, true, Some(call));
+        pin.replaced = true;
+
+        let older: Older = rmp_serde::from_slice(&pin.encode()?)?;
+        assert!(older.actor == writer.actor && older.session == writer.session);
+        assert!(older.proof == writer.proof);
+        assert_eq!((older.depth, older.creator), (9, true));
+
+        let newer: IssueWriter = rmp_serde::from_slice(&rmp_serde::to_vec(&older)?)?;
+        assert!(newer.is(&writer) && newer.call.is_none() && !newer.replaced);
         Ok(())
     }
 
