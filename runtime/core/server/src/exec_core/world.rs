@@ -827,8 +827,8 @@ impl Drop for Projected<'_> {
 }
 
 impl Worlds {
-    /// Connector settlements can retire subscriptions on a temporary projection.
-    /// Restore only demand that survived the commit, with no retained rows.
+    /// Drops every projection after a source install or a failed batch, and
+    /// registers the subscriptions that remain.
     pub(crate) fn reset<B: Bindings>(&mut self, host: &ExecSpaceCore<B>) {
         *self = Self::default();
         host.bindings.restore_subscriptions(self);
