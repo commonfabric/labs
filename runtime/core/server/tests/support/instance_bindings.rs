@@ -1053,7 +1053,7 @@ async fn a_removed_root_leaves_an_optional_wish_absent_only_where_it_is_gone() {
     for remove_on_branch in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
-        let (mut owner, w) = wishing(&server, CARD).await;
+        let (mut owner, mut w) = wishing(&server, CARD).await;
         assert_eq!(w.on_main(&server).await, Shared);
         assert_eq!(w.on_branch(&server).await, Refused);
 
@@ -1070,6 +1070,14 @@ async fn a_removed_root_leaves_an_optional_wish_absent_only_where_it_is_gone() {
         };
         assert_eq!(w.on_main(&server).await, main);
         assert_eq!(w.on_branch(&server).await, forked);
+        // A new branch has what the main line has, also after a restart.
+        w.branch = fork_now(&mut owner, w.space, 16).await;
+        let latest = if remove_on_branch { Refused } else { Absent };
+        assert_eq!(w.on_branch(&server).await, latest);
+        server.stop().await;
+        let server = Server::start(dir.path(), 99).await;
+        assert_eq!(w.on_main(&server).await, main);
+        assert_eq!(w.on_branch(&server).await, latest);
         server.stop().await;
     }
 }

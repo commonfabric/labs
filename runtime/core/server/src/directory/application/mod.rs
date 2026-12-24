@@ -2028,7 +2028,12 @@ impl Execution<'_> {
                     }
                     let Some(root) = reader.read(|s| s.root_instance()).ok()? else {
                         // A branch can still hold a root that is gone from the main line.
-                        if installed.branch.is_none() || !live.core.root_made() {
+                        let absent = installed.branch.as_ref().is_none_or(|(view, image)| {
+                            let root = live.core.made_root();
+                            !live.core.root_made()
+                                || root.is_some_and(|id| !image.holds(live, view, id))
+                        });
+                        if absent {
                             world.wishes.no_root(live.core.space_id());
                         }
                         continue;
