@@ -507,7 +507,8 @@ impl OwnOffer {
         let lock = pattern(&mut room.owner, room.space, &source, n).await;
         let n = room.next();
         let team = ("team", Value::Ref(room.teams[0].1));
-        let app = instance(&mut room.owner, room.space, &lock, n, &[team.clone()]).await;
+        let given = std::slice::from_ref(&team);
+        let app = instance(&mut room.owner, room.space, &lock, n, given).await;
         room.chat = (app, lock.clone());
         let n = room.next();
         let given = [team, ("to", Value::Ref(app.1))];
