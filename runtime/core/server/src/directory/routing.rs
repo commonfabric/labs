@@ -15765,7 +15765,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
             vec![SinkBinding {
                 plan: verified.hash(),
                 effect,
-                name: name.as_str().into(),
+                name: name.into(),
                 site: site.call_site,
                 grant: [7; 32],
                 lifetime: std::time::Duration::from_secs(60),

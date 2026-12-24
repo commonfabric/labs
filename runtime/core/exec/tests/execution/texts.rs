@@ -101,7 +101,7 @@ fn a_handler_searches_a_long_text() {
         }
         const last = text.match(/(?<none>x)?(?<input>[^\n]+)$/);
         const same = last?.input === text ? "same" : "other";
-        s.written = `${JSON.stringify(sum)} ${same} ${last?.groups?.input} ${last?.groups?.none ?? "none"}`;"#);
+        s.written = `${JSON.stringify(sum)} ${same} ${last?.groups?.input ?? ""} ${last?.groups?.none ?? "none"}`;"#);
     let mail = "> quoted line\nA line of the answer.\n".repeat(1_000) + "The end";
     let run = app.load_as_reference(&mail, 10_000_000);
     let sum = 1_000 * (mail.len() + "quoted".len());
