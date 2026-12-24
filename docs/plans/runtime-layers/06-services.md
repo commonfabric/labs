@@ -102,13 +102,14 @@ page or press asked, also through a rule that their event started. For an event
 that nobody sent, such as one of a clock or an import, they are the creator of
 the instance, and for a run that carries out a standing instruction the person
 who gave it, as statement 8 of the guide says. The sponsor and `PayerConfig` go.
-So the role test in `authorized` (`exec/src/outbox/mod.rs`) stays for presses only: exactly those who may
-read a page's request read its answer. `sent` and `reserve` in `demand.rs` and
-`usage` in `exec/src/outbox/derived.rs` count by `payer`, not by label class,
-and `submit_using` counts presses the same way. A request above the limit is
-refused with `budget` and the detail `Limit`. A new key costs nothing, so
-visitors without an entry of their own in the member list count as one person
-for each space. The limit is for fairness and the operator's cost.
+So the role test in `authorized` (`exec/src/outbox/mod.rs`) stays for presses
+only: exactly those who may read a page's request read its answer. `sent` and
+`reserve` in `demand.rs` and `usage` in `exec/src/outbox/derived.rs` count by
+`payer`, not by label class, and `submit_using` counts presses the same way. A
+request above the limit is refused with `budget` and the detail `Limit`. A new
+key costs nothing, so visitors without an entry of their own in the member list
+count as one person for each space. The limit is for fairness and the operator's
+cost.
 
 _Tests,_ `stock_effects.rs`: a page of a viewer who is not the creator
 summarizes their private note, and only they read the answer; one person reaches

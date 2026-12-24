@@ -14790,14 +14790,34 @@ export const Form=pattern((s:PatternState<State>)=>({
         check_local_retry(LocalRetry::FailBesideWithdrawn, Call::Once).await
     }
 
+    /// A server that delivers the requests of agents to a queue in no space that
+    /// exists.
+    fn agent_queue(
+        recipient: commonfabric_core_exec::outbox::Recipient,
+    ) -> HostResult<crate::connectors::Registry> {
+        use crate::connectors::{AGENTS, Harness, Registry, answered_by, test_service};
+        use commonfabric_core_exec::outbox::SinkSpec;
+        let mut registry = Registry::default();
+        registry.register_harness(
+            AGENTS,
+            std::time::Duration::from_secs(60),
+            SinkSpec {
+                recipient,
+                integrity: vec![answered_by(AGENTS)],
+                ..test_service(7, false)
+            },
+            Harness::new([6; 32], [[5; 32]].into()),
+        )?;
+        Ok(registry)
+    }
+
     /// The commit asks whether the service takes requests from this space.
     #[tokio::test]
     async fn an_agent_request_refused_at_commit_reads_as_an_error() -> HostResult<()> {
-        use crate::connectors::{AGENTS, Harness, Registry, answered_by, test_service};
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
-        use commonfabric_core_exec::outbox::{Recipient, SinkSpec};
+        use commonfabric_core_exec::outbox::Recipient;
         use commonfabric_core_ir::plan::{self, RelationId};
         use commonfabric_core_store::{
             members::Subject,
@@ -14838,17 +14858,7 @@ export const Tasks=pattern((s:PatternState<State>)=>({
             lineage,
             relation: RelationId(plan.rules.keys().next().unwrap().0),
         };
-        let mut registry = Registry::default();
-        registry.register_harness(
-            AGENTS,
-            std::time::Duration::from_secs(60),
-            SinkSpec {
-                recipient: Recipient::Everyone,
-                integrity: vec![answered_by(AGENTS)],
-                ..test_service(7, false)
-            },
-            Harness::new([6; 32], [[5; 32]].into()),
-        )?;
+        let registry = agent_queue(Recipient::Everyone)?;
         let dir = tempfile::tempdir()?;
         let directory = super::super::Directory::with_effects(
             dir.path(),
@@ -16440,6 +16450,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// needs. Nothing runs before that turn is free. Returns what ran after.
     async fn rules_over_occupied_space(case: Meanwhile) -> HostResult<Runs> {
         use super::super::catalog::EdgeKind;
+        use commonfabric_core_exec::outbox::Recipient;
         use commonfabric_core_protocol::argument::Argument;
         use commonfabric_core_store::{binding::ParkedRead, members::Subject, schema::Value};
         let board = r#"
@@ -16481,7 +16492,14 @@ export const Watcher=pattern((s:PatternState<State>)=>{
             ..Default::default()
         };
         let watcher = compile_rules(watcher);
-        let directory = super::super::Directory::gated(dir.path(), policy, Some(gate.clone()))?;
+        // The queue is not in this space, so the server answers what the agent asks
+        // for with an error.
+        let directory = super::super::Directory::gated_with_effects(
+            dir.path(),
+            policy,
+            gate.clone(),
+            agent_queue(Recipient::Deployment)?,
+        )?;
         let shared = &directory.shared;
         let watcher = RuleSpace::install_compiled(&directory, &first, 3, watcher, |_| {}).await?;
         let other = RuleSpace::install_seeded(&directory, &first, 10, board, |_| {}).await?;
