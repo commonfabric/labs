@@ -35,7 +35,7 @@ use commonfabric_core_store::{
 };
 use commonfabric_core_verify::{
     InstalledPlan,
-    upgrade::{SchemaChange, UpgradeRejection, labels_differ},
+    upgrade::{LabelDifference, SchemaChange, UpgradeRejection, label_difference},
     with_plan_imports,
 };
 
@@ -522,17 +522,23 @@ pub(crate) enum Work {
 
 /// A version that a save replaces, with its stored source.
 pub(crate) struct Installed {
-    pub plan: commonfabric_core_ir::plan::ExecutablePlan,
+    pub lineage: LineageId,
+
+    /// Absent if this compiler made the plan, because its source then gives the
+    /// same plan again.
+    pub plan: Option<commonfabric_core_ir::plan::ExecutablePlan>,
+
     pub source: commonfabric_core_store::binding::StoredSourceBundle,
 }
 
 impl Installed {
-    /// Returns `Ok` if the comparison with the compiled candidate can depend on
-    /// what its compiler makes of the installed source (LIFE-96). That needs a
-    /// label that differs, and a compiler newer than the one that is known to
-    /// have made the installed plan from this source. An older one would undo
-    /// what the newer one tightened.
-    fn needs_basis(&self, candidate: &CompileResponse) -> Result<(), Unjudged> {
+    /// Returns how the labels differ if the comparison with the compiled
+    /// candidate can depend on what its compiler makes of the installed source
+    /// (LIFE-96). That needs a label that differs, and a compiler newer than
+    /// the one that is known to have made the installed plan from this source.
+    /// An older one would undo what the newer one tightened.
+    fn needs_basis(&self, candidate: &CompileResponse) -> Result<LabelDifference, Unjudged> {
+        let plan = self.plan.as_ref().ok_or(None)?;
         let CompileResponse::Analyzed {
             executable: Some(compiled),
             ..
@@ -544,10 +550,11 @@ impl Installed {
         let candidate = decode_plan(&bytes).map_err(|_| None)?;
         let version = candidate.debug.ok_or(None)?.compiler_version;
         let installed = &self.source.compiler_version;
-        if *installed == version || !labels_differ(&self.plan, &candidate.executable) {
+        let difference = label_difference(plan, &candidate.executable);
+        if *installed == version || difference == LabelDifference::None {
             Err(None)
         } else if is_older(installed, &version) {
-            Ok(())
+            Ok(difference)
         } else if is_older(&version, installed) {
             Err(Some(NEWER))
         } else {
@@ -778,8 +785,8 @@ impl Compilations {
     }
 
     /// Compiles the installed source again where the comparison with
-    /// `compiled` can depend on it. If the server has no capacity, the save
-    /// fails and the owner can send it again.
+    /// `compiled` can depend on it. If the server has no capacity for that and a
+    /// label is looser, the save fails and the owner can send it again.
     async fn judge(
         &mut self,
         (request, response): (CompileRequest, CompileResponse),
@@ -797,9 +804,11 @@ impl Compilations {
             .map_err(|_| CompileError::CompilerFailed)?;
         let recompiled = match (needed, crate::source::stored_request(&source)) {
             (Err(why), _) => Err(why),
-            (Ok(()), Err(_)) => Err(Some(FAILED)),
-            (Ok(()), Ok(again)) => match wait(submit(pool, peer, &again)).await {
+            (Ok(_), Err(_)) => Err(Some(FAILED)),
+            (Ok(difference), Ok(again)) => match wait(submit(pool, peer, &again)).await {
                 Err(error) if no_longer_compiles(&error) => Err(Some(FAILED)),
+                // Only the report would say more.
+                Err(_) if difference != LabelDifference::Looser => Err(None),
                 result => Ok(result?),
             },
         };

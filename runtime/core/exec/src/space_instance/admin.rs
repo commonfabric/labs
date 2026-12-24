@@ -1218,7 +1218,7 @@ impl SpaceInstance {
         Ok(ordered)
     }
 
-    pub(super) fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
+    pub fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
         let bytes = self.executable_bytes(hash)?.ok_or(INVALID)?;
         if content_hash(&bytes) != hash.0 {
             return Err(INVALID);
@@ -1248,13 +1248,13 @@ impl SpaceInstance {
             .map_err(AdminError::Save)
     }
 
-    /// The plan and source of the version of `lineage` that was current at
-    /// batch `base`, where the plan is known to come from the source.
+    /// The plan's hash and the source of the version of `lineage` that was
+    /// current at batch `base`, where the plan is known to come from the source.
     pub fn compiled_version(
         &self,
         lineage: LineageId,
         base: u64,
-    ) -> binding::Result<Option<(ExecutablePlan, StoredSourceBundle)>> {
+    ) -> binding::Result<Option<(PlanHash, StoredSourceBundle)>> {
         let Some(saved) = self.admin.version_at(lineage, base) else {
             return Ok(None);
         };
@@ -1264,10 +1264,8 @@ impl SpaceInstance {
         if !self.compiled_from_bundle(saved)? {
             return Ok(None);
         }
-        let Some(source) = self.saved_source(saved.plan_hash, bundle)? else {
-            return Ok(None);
-        };
-        Ok(Some((self.plan(saved.plan_hash)?, source)))
+        let source = self.saved_source(saved.plan_hash, bundle)?;
+        Ok(source.map(|source| (saved.plan_hash, source)))
     }
 
     /// Returns true if a server compiled this version's plan from its bundle.

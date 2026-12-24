@@ -751,20 +751,36 @@ fn judge_labels(
     Err(refusal)
 }
 
-/// Returns true if the two plans differ in how strict a label of stored rows
-/// is. A host uses it to prepare `LabelBasis::Recompiled` only where the
-/// comparison can depend on it.
-pub fn labels_differ(old: &ExecutablePlan, new: &ExecutablePlan) -> bool {
-    old.relations.iter().any(|(&r, relation)| {
+/// How the labels of stored rows differ between two plans.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum LabelDifference {
+    /// Every label is as strict as before.
+    None,
+
+    /// Some labels are stricter, and none is looser.
+    Stricter,
+
+    /// At least one label is looser.
+    Looser,
+}
+
+/// Compares how strict the labels of stored rows are. A host uses it to prepare
+/// `LabelBasis::Recompiled` only where the comparison can depend on it.
+pub fn label_difference(old: &ExecutablePlan, new: &ExecutablePlan) -> LabelDifference {
+    let targets = old.relations.iter().flat_map(|(&r, relation)| {
         [Target::Existence(r), Target::Relation(r)]
             .into_iter()
-            .chain(relation.fields.keys().map(|&field| Target::Field(r, field)))
-            .any(|target| {
-                label_changes(old, new, target)
-                    .iter()
-                    .any(|change| !matches!(change, Change::ReauthorizedWriters { .. }))
-            })
-    })
+            .chain(relation.fields.keys().map(move |&f| Target::Field(r, f)))
+    });
+    targets
+        .flat_map(|target| label_changes(old, new, target))
+        .map(|change| match change {
+            Change::LoosenedConfidentiality | Change::LoosenedIntegrity => LabelDifference::Looser,
+            Change::ReauthorizedWriters { .. } => LabelDifference::None,
+            _ => LabelDifference::Stricter,
+        })
+        .max()
+        .unwrap_or(LabelDifference::None)
 }
 
 /// Lists each kind of change to the labels of one target once. Empty where

@@ -1241,7 +1241,7 @@ fn a_save_accepts_a_label_that_only_the_compiler_loosened() {
     let versions = |s: &SpaceInstance| {
         for (base, plan, saved) in [(saved.position, &strict, saved), (u64::MAX, &loose, second)] {
             let (found, source) = s.compiled_version(LINEAGE, base).unwrap().unwrap();
-            assert_eq!(&found, plan);
+            assert_eq!(&s.plan(found).unwrap(), plan);
             assert_eq!(Some(source.bundle_hash), saved.bundle_id);
         }
         let unknown = s.compiled_version(LineageId([7; 32]), u64::MAX);
@@ -1286,7 +1286,7 @@ fn a_plan_is_a_basis_only_once_it_is_known_to_come_from_its_source() {
     s.record_compiler(running.plan_hash, bundle.bundle_hash, "7")
         .unwrap();
     let (plan, _) = s.compiled_version(LINEAGE, u64::MAX).unwrap().unwrap();
-    assert_eq!(plan, strict);
+    assert_eq!(plan, running.plan_hash);
     assert!(matches!(save(&mut s, &[3; 16]), Ok(SaveResult::Saved(_))));
 }
 

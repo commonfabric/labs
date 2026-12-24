@@ -1106,9 +1106,10 @@ fn a_label_that_only_the_compiler_loosens_is_accepted_and_named_in_the_report() 
             assert_eq!(report.changes, expected);
             assert_eq!(report.by_runtime, expected);
             assert_eq!(expected[0].row_work(), RowWork::NoRowRewrite);
-            assert!(labels_differ(&strict, &loose));
+            assert_eq!(label_difference(&strict, &loose), LabelDifference::Looser);
+            assert_eq!(label_difference(&loose, &strict), LabelDifference::Stricter);
         }
-        assert!(!labels_differ(&strict, &strict));
+        assert_eq!(label_difference(&strict, &strict), LabelDifference::None);
     }
 }
 

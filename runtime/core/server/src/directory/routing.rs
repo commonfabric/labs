@@ -2192,7 +2192,7 @@ impl Shared {
                     // the merge itself compiles, so it needs no other basis.
                     let installed = live
                         .replaced(bundle.lock.as_deref(), u64::MAX)?
-                        .filter(|version| replaced.insert(version.plan.header.lineage));
+                        .filter(|version| replaced.insert(version.lineage));
                     bundles.push((bundle, installed));
                 }
             }
@@ -2250,12 +2250,7 @@ impl Shared {
         if let (Some(version), Some(view)) = (&installed, branch)
             && super::branch::Image::load(live, view)
                 .ok()
-                .and_then(|image| {
-                    image
-                        .version(version.plan.header.lineage)?
-                        .executable
-                        .clone()
-                })
+                .and_then(|image| image.version(version.lineage)?.executable.clone())
                 .is_some()
         {
             installed = None;
@@ -5289,10 +5284,19 @@ impl Live {
         else {
             return Ok(None);
         };
-        Ok(self
-            .core
-            .compiled_version(lineage, base)?
-            .map(|(plan, source)| super::source::Installed { plan, source }))
+        let Some((plan, source)) = self.core.compiled_version(lineage, base)? else {
+            return Ok(None);
+        };
+        // Only a plan of another compiler is worth decoding here.
+        let current = commonfabric_core_compiler::VERSION.to_string();
+        let plan = (source.compiler_version != current)
+            .then(|| self.core.plan(plan))
+            .transpose()?;
+        Ok(Some(super::source::Installed {
+            lineage,
+            plan,
+            source,
+        }))
     }
 
     pub(super) fn branch(&self, peer: &Peer, id: u64) -> Option<BranchView> {
