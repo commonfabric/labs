@@ -86,7 +86,8 @@ named features.
   owner, no member, no space, no plan, and no root instance. It may bound
   who creates a space
   ([SPACE-5](21-spaces-and-membership.md#what-a-space-is)) and decides
-  nothing else about a principal: a principal that authenticates is refused
+  nothing else about a principal, apart from the clients an operator has
+  stopped (CONN-27): a principal that authenticates is refused
   a session for no reason outside CONN-11. A server that lacks what the
   handshake needs, such as the deployment's signing key, does not start. The
   operator's own routes report the state of the process and stop it. None of
@@ -125,7 +126,10 @@ named features.
   hold's kind, an extent, the flag `held`, and `released`. A deployment
   that does not offer it serves every subscription as
   [CLIENT-34](09-client-and-rendering.md#lists-and-windows) states, and a
-  client still keeps and catches up what CONN-22 lists.
+  client still keeps and catches up what CONN-22 lists. The optional
+  `stopped` feature covers the reason `stopped` in `refused` and in
+  `closing` (CONN-27). The optional
+  `limit-cause` feature covers the cause of a `busy` (CONN-31).
 - **CONN-6.** Every message is preceded by its kind and its length, and
   ends with a list of fields that each carry a tag and a length. A
   decoder skips a kind and a field it does not know. A sender does not
@@ -300,6 +304,7 @@ reads them only after it has sent `welcome`.
   | `update-required` | The client lacks a feature the server requires, or its core runs none of the server's plan formats and profiles | Loads a newer build (CONN-21) or reports that the tool has to be updated |
   | `authentication` | The signature, the chain, or the stated scope does not hold | Does not retry with the same credentials |
   | `unavailable` | The server cannot open a session now | Waits the stated time and connects again |
+  | `stopped` | An operator has stopped this client | As CONN-28 states |
 
   A principal the deployment's configuration does not admit gets
   `authentication`. Nothing in a `refused` depends on a space.
@@ -454,6 +459,7 @@ struct Welcome {
   | `authority` | A delegation in the chain no longer holds ([IDENT-20](22-identity-and-delegation.md#ending-a-delegation)) | Does not connect with the same chain |
   | `protocol` | The session sent a message the server could not read, or one that its state does not allow | Reports a fault of the client, and does not expect the same client to fare better on a new session |
   | `features` | The server now requires a feature the session did not list, or no longer offers one it requires | As for `refused` with the matching reason |
+  | `stopped` | An operator has stopped this client | As CONN-28 states |
 
   After `closing` the server admits no event from the session. An event
   the session sent that was not admitted gets no outcome: on its next
@@ -471,6 +477,119 @@ struct Welcome {
   for resynchronization
   ([SERVER-12](11-server-host.md#transport)), and the next message the
   session reads for each such subscription is a `first`.
+
+### A client that an operator stops
+
+An operator can stop one client that harms the service, such as a program
+that sends requests in a loop. The two rules below say what the client is
+told and what it does. They are not built.
+
+- **CONN-27.** An operator can stop a signing key, or a person with every
+  key that acts for them, until a time that the operator states. The server
+  ends each open session of a stopped client with `closing`, and answers its
+  `open` with `refused`. Both have the reason `stopped`, and neither states
+  a time to wait or names who was stopped. The server sends `stopped` only
+  for a client that proved its key, so nobody learns that another client is
+  stopped. A session that did not list the feature `stopped` in its `open`
+  receives `closing` with `authority`, or `refused` with `authentication`,
+  in its place. Stopping a client changes no member relation, delegation,
+  revocation or row.
+- **CONN-28.** A client that receives `stopped` does not connect again by
+  itself. It connects again only when the person asks it to, and each
+  request makes one attempt. Its library returns the unsettled events to the
+  program in two groups (CONN-32):
+
+  | The event | What is known |
+  | --- | --- |
+  | Never sent on any session | It was not saved |
+  | Sent on any session with no outcome received, whether sent, waiting or uncertain ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) | It may have been saved |
+
+  A client keeps both groups as it keeps any unsettled event (CONN-22). When
+  a later session opens, it treats them as after any other `closing`
+  (CONN-15, CONN-17). CONN-33 says what a program shows. The other
+  sessions of the connection (CONN-24) are not affected.
+
+### What a client is told at a limit
+
+A limit makes a client wait, with `busy` for a request and with `unavailable`
+for a session. The three rules below say what else the client is told, and
+what becomes of it. They are not built.
+
+- **CONN-31.** With the feature `limit-cause`, a `busy` and an `unavailable`
+  may carry a _cause_: whose limit was reached, and which resource it limits.
+  Either part may be absent, and so may the cause. An absent cause does not
+  say that no limit was reached.
+
+  | Whose | The limit is on |
+  | --- | --- |
+  | `own` | The principal that the session acts for, or its signing key |
+  | `network` | The network address, which others may share |
+  | `space` | The space that the request names |
+  | `service` | Everyone together |
+
+  | Resource | What is counted |
+  | --- | --- |
+  | `connections` | Connections |
+  | `requests` | Requests and events |
+  | `bytes` | Bytes in either direction |
+  | `spaces` | Different spaces opened |
+
+  A cause states no number and no name. `space` is sent only to a session
+  whose principal has a role in the space
+  ([SPACE-15](21-spaces-and-membership.md#members-and-roles)). Any other
+  session gets no cause, so that somebody who knows only the address does not
+  learn that the space is much used. In the response to an event, the field's
+  tag is 4 or higher, because clients in use reject a `busy` with a lower one.
+- **CONN-32.** A client library returns what the client was told to the
+  program as data, and not as text for people. It tells these apart from each
+  other and from a lost connection:
+
+  | What the program gets | With |
+  | --- | --- |
+  | Wait | The time to wait, and the cause if there is one |
+  | Refused | The reason |
+  | Stopped | The unsettled events in the two groups of CONN-28 |
+
+  In the web client and in the native client:
+
+  ```ts
+  // Shown for illustration only.
+  type Unserved =
+    | { kind: "wait"; retryAfterMs: number; cause?: Cause }
+    | { kind: "refused"; reason: Reason | "unknown" }
+    | { kind: "stopped"; notSaved: Pending[]; maybeSaved: Pending[] };
+  interface Cause {
+    whose?: "own" | "network" | "space" | "service" | "unknown";
+    resource?:
+      | "connections"
+      | "requests"
+      | "bytes"
+      | "spaces"
+      | "unknown";
+  }
+  ```
+
+  ```rust
+  // Shown for illustration only.
+  #[non_exhaustive]
+  pub enum Unserved {
+      Wait { retry_after_ms: u32, cause: Option<Cause> },
+      Refused { reason: Option<Reason> }, // None: not known to this version.
+      Stopped { not_saved: Vec<Pending>, maybe_saved: Vec<Pending> },
+  }
+  pub struct Cause { pub whose: Option<Whose>, pub resource: Option<Resource> }
+  ```
+
+  `Whose` and `Resource` hold the values of CONN-31 and `Unknown`. A program
+  handles these three. An answer that is added later reaches a program with an
+  older library as refused, with an unknown reason (CONN-30).
+- **CONN-33.** The shell shows what it shows without these rules. It shows no
+  cause and no notice for a long wait, and a person who opens a space that is
+  `busy` sees an error and has to open it again. When stopped, it makes no
+  further attempt, shows the text of an ended session and lists no changes.
+  The documentation of the web client says that the information is there to
+  show. The command line prints all of it: whose limit, which resource, the
+  time, and the two groups of changes when it is stopped.
 
 ### A reason the client does not know
 
@@ -564,6 +683,8 @@ CONN-29 and CONN-30 are not built.
 | A session that reads slowly is closed, and its pending events are resent as a storm | CONN-18 | T-CONN-11 | E-008 |
 | A client written in another language decodes rows with its own reading of the format | CONN-2 | T-CONN-1 | E-009 |
 | The description or a refusal tells a caller with no role which spaces a server holds | CONN-4, CONN-11 | T-CONN-12 | E-043 |
+| A client that an operator stopped connects again in a loop, or its program cannot tell which changes were not saved | CONN-27, CONN-28 | T-CONN-18 | |
+| A program cannot say whose limit made it wait, or a stranger learns that a space is much used | CONN-31, CONN-32 | T-CONN-19 | |
 | A server gives a reason that an older client does not know, and the client connects again for ever, or loses its whole session over one request | CONN-6, CONN-29, CONN-30 | T-CONN-17 | |
 | An event or batch signature signed in an earlier session is replayed on a new connection, or two sessions on one connection share a `session_anchor` or `micro` transport key | CONN-24, CONN-26 | T-CONN-16 | |
 
@@ -720,6 +841,25 @@ CONN-29 and CONN-30 are not built.
   as refused. The request is not sent again, and a second request on the same
   session is served. The browser shell, an embedded shell and the native
   client each pass.
+- **T-CONN-18. A stopped client.** A client holds one event that it never
+  sent and one that it sent with no outcome received. An operator stops its
+  signing key. Its session receives `closing` with `stopped`, and it makes
+  no new connection, counted at the server over a time longer than its
+  longest wait between attempts. Its library returns the first event as not
+  saved and the second as possibly saved. When the person asks, it connects once
+  and is refused with `stopped`. A client that did not list the feature
+  receives `authority` and then `authentication`, and also makes no
+  connection by itself. A client with another key for the same person is
+  not affected, until the operator stops the person. After the stated time
+  the client opens a session when the person asks, and each event settles
+  once.
+- **T-CONN-19. The cause of a limit.** For each message that can carry
+  `busy`, a session that listed `limit-cause` gets the cause, and one that
+  did not gets the same bytes as today. A member and a stranger ask for a
+  space at its limit: the member is told `space`, and the stranger gets no
+  cause. A value past the last of each table is returned as `unknown`, beside
+  the other part and the time. The shell shows what it shows without the
+  cause, and `cf` prints it.
 
 ## Interfaces to other modules
 
