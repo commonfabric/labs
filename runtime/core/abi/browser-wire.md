@@ -163,8 +163,9 @@ canonical envelopes.
   list, tag 1 with a 32-byte verb handle, or tag 2 with row target and u32
   field. The session input blob is empty or a list of row target, u32 field, and
   value triples. The value tag 18 with byte 2 names a field of a called instance
-  whose value the browser holds and may not send (CLIENT-53). An expected refusal
-  succeeds with a Refused, a Threw, or an Outdated command and no outbound event.
+  whose value the browser holds and may not send (CLIENT-53). An expected
+  refusal succeeds with a Refused, a Threw, or an Outdated command and no
+  outbound event.
 - `tick` accepts only the binary64 host time and replies with a render batch.
   When a future stored deadline exists, the earliest one follows the batch as
   u64 seconds. The host schedules another paint at that deadline, even if the
