@@ -30,6 +30,8 @@ reference in `patterns-legacy/`.
 `deno task compare-row-plans` runs where a change reaches the compiler. It
 compiles the patterns of the base commit with that commit's compiler and with
 the changed one, and writes how the plans differ into the job summary, by kind.
+Beside `patterns/` it reads the directories of `base/pattern-language/survey/`
+that tests install, such as `chat-extensions`.
 These also raise a warning: a label that became looser, other writers of a
 field, a lock number that is no longer used, a pattern that one of the
 compilers refuses, and an earlier plan that the verifier now refuses. `code`
