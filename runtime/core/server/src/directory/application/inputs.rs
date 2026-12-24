@@ -2,7 +2,11 @@
 //! its compiler lock. Collection occurrences are minted inside the writer turn.
 
 use super::*;
-use crate::{exec_core, plans::verified::Declared, protocol::ReasonClass};
+use crate::{
+    exec_core::{self, columns},
+    plans::verified::Declared,
+    protocol::ReasonClass,
+};
 use commonfabric_core_exec::space_instance::{
     AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
 };
@@ -748,32 +752,40 @@ pub(crate) fn reference(
     {
         return Ok(None);
     }
-    // Each person or session has its own value of such a field, and a link has
-    // one value for every reader.
     let column = FieldUse {
         relation: key.relation,
         field: FieldId(edge.field),
     };
-    let personal =
-        plan(src.plan)?.is_none_or(|plan| plan.interface.field_scopes.contains_key(&column));
-    if personal {
+    let Some(plan) = plan(src.plan)? else {
         return Ok(None);
-    }
+    };
     Ok((|| {
-        let value = stored.fields.get(&edge.field)?;
-        if has_reference(value) {
-            return None;
-        }
-        let mut label = labels.label(edge.label)?.clone();
-        for position in [
-            LabelPosition::RowExistence,
-            LabelPosition::RowLink,
-            if stored.field_labels.contains_key(&edge.field) {
+        let mut positions = vec![LabelPosition::RowExistence, LabelPosition::RowLink];
+        let value = if plan.interface.field_scopes.contains_key(&column) {
+            // Each person or session has its own value of such a field, and a
+            // link has one value for every reader. That is the default, whatever
+            // the row holds.
+            let relation = plan.relations.get(&key.relation)?;
+            let field = relation.fields.get(&column.field)?;
+            // The row has no label for the default that includes a policy of
+            // the field.
+            if field.floor.or(relation.policies.declared_floor).is_some() {
+                return None;
+            }
+            columns::default(&plan, field).ok()?
+        } else {
+            positions.push(if stored.field_labels.contains_key(&edge.field) {
                 LabelPosition::Field(edge.field)
             } else {
                 LabelPosition::RowDerived
-            },
-        ] {
+            });
+            stored.fields.get(&edge.field)?.clone()
+        };
+        if value == columns::ABSENT || has_reference(&value) {
+            return None;
+        }
+        let mut label = labels.label(edge.label)?.clone();
+        for position in positions {
             let next = labels.row_label(snapshot, key, &stored, position).ok()?;
             label = labels.join(&label, &next).ok()?;
         }
@@ -782,7 +794,7 @@ pub(crate) fn reference(
             return None;
         }
         Some(Reference {
-            value: value.clone(),
+            value,
             label,
             expiry: stored.expiry.map(|t| t.0),
         })
