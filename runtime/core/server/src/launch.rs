@@ -65,6 +65,9 @@ struct Config {
     creation: Option<CreationPolicy>,
     #[serde(default)]
     sinks: Vec<sinks::Sink>,
+    /// The services of a later release (docs/plans/runtime-layers/06-services.md,
+    /// change 1). This release has none and starts with the same file.
+    services: Option<serde_json::Value>,
     #[serde(default)]
     release_by_gesture: bool,
     #[serde(default)]
@@ -281,6 +284,9 @@ pub async fn serve(
         release_by_gesture: config.release_by_gesture,
         skip_for_integrity: config.skip_for_integrity,
     };
+    if config.services.is_some() {
+        eprintln!("This release does not read the field \"services\" of the configuration.");
+    }
     let sinks = sinks::registries(config.sinks, base, &public)?;
     let shutdown = shutdown_signal()?;
     let reload = reload_features(path, auth.sessions())?;
@@ -384,4 +390,13 @@ fn directory_workers_scale_with_available_cpus_and_accept_bounded_overrides() {
     for count in [0, 129, usize::MAX] {
         assert!(worker_count(Some(16), Some(count)).is_err());
     }
+}
+
+/// A server can go back to this release with the configuration of a later one.
+#[test]
+fn a_configuration_can_name_the_services_of_a_later_release() {
+    let read = |text| serde_json::from_str::<Config>(text);
+    let config = read(r#"{"services":{"model":{"kind":"model","address":"https://m.example"}}}"#);
+    assert!(config.unwrap().services.is_some());
+    assert!(read(r#"{"servicez":{}}"#).is_err());
 }

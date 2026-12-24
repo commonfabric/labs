@@ -575,6 +575,9 @@ enum Type {
   function creates is mutable inside that run. Returning it, writing it to a
   row, or passing it to a call that keeps it copies its contents, so nothing
   mutable outlives the run that created it or is shared between two runs.
+  Inside the run, every name, record and array that holds such an array refers
+  to the same one, and a helper gets the same one too, so each sees its changes
+  as in JavaScript (LANG-154).
 - **PLAN-35.** The representation has no function values. A closure in the
   source becomes a function with its captured values as leading parameters.
   A call names its target by index, and the plan's call graph is in the
@@ -603,7 +606,7 @@ The instructions, by group:
 | Records | `record.new`, `record.get`, `record.with` |
 | Optionals | `opt.none`, `opt.some`, `opt.is_some`, `opt.get`, which the verifier accepts only where `opt.is_some` was tested on the path |
 | Unions and enums | `union.new`, `union.tag`, `union.get` inside the matching arm of a `switch`, `enum.eq` |
-| Arrays, maps, sets | `array.new`, `array.len`, `array.get` with a fault or an absent result out of range as the source form requires, `array.push`, `array.set`, `array.slice`, `array.concat`, and the same for `Map` and `Set`. The array methods that take a callback are lowered to loops. |
+| Arrays, maps, sets | `array.new`, `array.len`, `array.get` with a fault or an absent result out of range as the source form requires, `array.push`, `array.pop`, `array.shift`, `array.set`, which appends at the length and faults at any other position without an element, `array.slice`, `array.concat`, and the same for `Map` and `Set`. The array methods that take a callback are lowered to loops. |
 | References | `ref.eq`. `row.get(row, field)` and `row.exists(row)` read through a row reference. `field.get(ref)` reads through a field reference. |
 | Queries | `query(id, args)`: runs a query of the plan with arguments and gives its rows as an array, or one row that may be absent |
 | Writes | `row.create(relation, record)`, `row.set(row, field, value)`, `row.remove(row)`, `field.set(ref, value)`, `coll.append`, `coll.insert`, `coll.move`, `coll.remove`, `instance.create(use, bindings)` |
@@ -1296,9 +1299,6 @@ the language and counts which ones compile to a plan that runs.
   structured control because a branch's extent is then explicit, which the
   verifier and a later compiler to WebAssembly both use. A flat form with
   basic blocks would be smaller to decode.
-- **Mutable local arrays.** PLAN-34 keeps JavaScript's meaning for an array
-  a function creates and mutates. Whether two names for one such array
-  inside a run are worth supporting is for the survey.
 - **Whether a notice has to be acknowledged.** A cost notice does not stop a
   build. A gate on the interface's counts may be enough.
 - **How much of the lowering table is needed.** Each row is one more thing
