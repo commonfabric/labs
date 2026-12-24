@@ -9,7 +9,7 @@ mod request_queue;
 
 use commonfabric_core_client::{Address, Client, Credentials, Entity, Journal, Read};
 use commonfabric_core_exec::outbox::SinkSpec;
-use commonfabric_core_identity::{Delegation, Kind, Scope};
+use commonfabric_core_identity::{Delegation, Kind, Role, Scope};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::IntegrityAtom;
 use commonfabric_core_kernel::{Atom, Label};
@@ -115,14 +115,6 @@ fn fields(j: &Json) -> &serde_json::Map<String, Json> {
         .unwrap()
         .as_object()
         .unwrap()
-}
-
-/// Whether a row of the answer has a field that is exactly `text`.
-fn shows(answer: &Json, text: &str) -> bool {
-    let rows = answer["edits"].as_array().unwrap();
-    rows.iter()
-        .filter_map(|row| row["fields"].as_object())
-        .any(|fields| fields.values().any(|value| value == text))
 }
 
 #[tokio::test]
@@ -336,6 +328,8 @@ export const Work=pattern((s:PatternState<State>)=>{
  return {pending:answer.pending};});"#.to_owned(),
         Scenario::AboveCeiling => r#"const task=s.notes.at(0);
  const run=agent<PerUser<{answer:string}>>(task!==undefined?{prompt:["Summarize",task.text,task.text+"!"],inputs:{list:s.tasks},progress:true,ceiling:[]}:undefined);"#.to_owned(),
+        // The agent stores the text, and the owner's later act starts the run.
+        Scenario::Recorded => r#"const run=agent<{answer:string}>(s.topic!==""?{prompt:["Summarize",s.command,s.command+"!"],inputs:{list:s.tasks},progress:true,ceiling:[]}:undefined);"#.to_owned(),
         _ => {
             let result = if per_user { "PerUser<{answer:string}>" } else { "{answer:string}" };
             let command = if scenario == Scenario::Composed { r#"s.command+":""# } else { "s.command" };
@@ -345,16 +339,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                 Scenario::PrivateKey => r#",key:s.notes.at(0)?.text??"""#,
                 _ => ",ceiling:[]",
             };
-            let request = format!(r#"{{prompt:["Summarize",{command},s.command+"!"],inputs:{{list:s.tasks}},progress:true{options}}}"#);
-            // The agent's own act would start a run too. Here the owner's later
-            // act on the topic starts it, with the text that the agent stored.
-            let request = match scenario {
-                Scenario::Delegated | Scenario::Recorded => {
-                    format!(r#"s.topic!==""?{request}:undefined"#)
-                }
-                _ => request,
-            };
-            format!("const run=agent<{result}>({request});")
+            format!(r#"const run=agent<{result}>({{prompt:["Summarize",{command},s.command+"!"],inputs:{{list:s.tasks}},progress:true{options}}});"#)
         }
     };
     let follow = !per_user && scenario != Scenario::Inputs;
@@ -1089,7 +1074,8 @@ export const Work=pattern((s:PatternState<State>)=>{
     installed::writer(dir, 10, 4);
     installed::writer(dir, 10, 5);
     installed::writer(dir, 10, 6);
-    for issuer in [5, 6] {
+    installed::writer(dir, 10, 7);
+    for issuer in [5, 6, 7] {
         installed::create(
             dir,
             issuer,
@@ -1164,23 +1150,41 @@ export const Work=pattern((s:PatternState<State>)=>{
         .read(&view("mine"), Read::default())
         .await
         .unwrap();
-    // The scope limits what the session calls itself, and not what the pattern
-    // sends because of its read.
+    // The list of verbs does not hold for what the pattern sends (IDENT-14).
     let mut reader = connect(dir, addr, 6, 6, &[]).await;
     for _ in 0..2 {
-        let own = reader.read(&view("mine"), Read::default()).await.unwrap();
-        assert_eq!(fields(&own)["2"], true, "{own}");
+        let done = reader.read(&view("mine"), Read::default()).await.unwrap();
+        assert_eq!(fields(&done)["2"], true, "{done}");
         let seen = reader.read(&view("seen"), Read::default()).await.unwrap();
-        assert!(shows(&seen, "x"), "{seen}");
+        assert!(seen.to_string().contains("\"x\""), "{seen}");
     }
     drop((reader, restricted));
+    // A person who may write reads through a session that may only read. The
+    // pattern sends nothing because of it (VIEW-90).
+    let limits = Scope {
+        role: Role::Reader,
+        ..Scope::ALL
+    };
+    let mut capped = scoped(dir, addr, 2, 7, &[], limits).await;
+    for _ in 0..2 {
+        let own = capped.read(&view("mine"), Read::default()).await.unwrap();
+        assert_ne!(fields(&own).get("2"), Some(&json!(true)), "{own}");
+        let seen = capped.read(&view("seen"), Read::default()).await.unwrap();
+        assert!(!seen.to_string().contains("\"x\""), "{seen}");
+    }
+    drop(capped);
     let first = ben.read(&view("mine"), Read::default()).await.unwrap();
     assert_eq!(fields(&first)["1"], true, "{first}");
     let again = ben.read(&view("mine"), Read::default()).await.unwrap();
     assert_eq!(fields(&again)["2"], true, "{again}");
     for (user, want) in [(&mut ana, "xx"), (&mut ben, "x")] {
         let seen = user.read(&view("seen"), Read::default()).await.unwrap();
-        assert!(shows(&seen, want), "{seen}");
+        assert!(
+            seen["edits"].as_array().unwrap().iter().any(|e| e["fields"]
+                .as_object()
+                .is_some_and(|f| f.values().any(|s| s == want))),
+            "{seen}"
+        );
     }
     let removed = call(&mut ana, view("remove"), json!({}), 32).await;
     assert_eq!(removed["status"], "committed", "{removed}");
@@ -1190,6 +1194,8 @@ export const Work=pattern((s:PatternState<State>)=>{
 
     let mut store = Store::open(installed::path(dir, 10)).unwrap();
     let events = logged(&store);
+    let person = installed::id(7);
+    assert!(events.iter().all(|event| event.principal != person));
     for (issuer, signer) in [(5, 3), (6, 2)] {
         let writes = events
             .iter()
