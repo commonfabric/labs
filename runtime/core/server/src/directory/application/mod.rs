@@ -761,7 +761,7 @@ impl Live {
             &mut LabelDictionary::new(),
             named,
         )?;
-        self.compose_projection(peer, installed, skip, current)
+        self.compose_projection(peer, installed, skip, current, &Trail::new(instance))
     }
 }
 

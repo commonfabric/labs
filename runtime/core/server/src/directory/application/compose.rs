@@ -677,6 +677,7 @@ impl Live {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn project_handle(
         &self,
         peer: &Peer,
@@ -685,6 +686,7 @@ impl Live {
         edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
         (labels, dependencies): (&mut LabelDictionary, &mut std::collections::BTreeSet<Space>),
+        trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
         if let Some(address) = external {
             let (handle, interface, label) = edge;
@@ -827,13 +829,15 @@ impl Live {
                 (handle, interface, label),
                 Some((live, address)),
                 (labels, dependencies),
+                trail,
             );
             // Loading a cold relation can republish the same batch. Record
             // the resulting head while we still own the provider turn.
             self.observe(address.space)?;
             result
         } else {
-            self.project_provider(peer, host, reader, edge, None, (labels, dependencies))
+            let context = (labels, dependencies);
+            self.project_provider(peer, host, reader, edge, None, context, trail)
         }
     }
 
@@ -1004,6 +1008,7 @@ impl Live {
         world: &mut commonfabric_core_exec::World,
         session: &commonfabric_core_exec::cfc::Session,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
         let contract = reader.interface.requires.get(&site.interface)?;
         world.member_queries.remove(&(site.handle, site.interface));
@@ -1062,7 +1067,11 @@ impl Live {
             let (frame, source) = if owner == instance {
                 (wrapper.0, &mut *wrapper.1)
             } else {
-                nested = self.projection(peer, owner, &installed, true)?;
+                let labels = &mut LabelDictionary::new();
+                let trail = trail.enter(owner)?;
+                nested = self
+                    .execution()
+                    .composed(peer, &installed, true, labels, &trail)?;
                 expiry.include(nested.provider_expiry);
                 wrapper.2.append(&mut nested.dependencies);
                 extra = nested.frame(installed.hash)?;
@@ -1150,7 +1159,8 @@ impl Live {
             &mut LabelDictionary::new(),
             None,
         )?;
-        let Some(mut nested) = self.compose_projection(peer, &target, true, current) else {
+        let trail = Trail::new(*address.instance.as_bytes());
+        let Some(mut nested) = self.compose_projection(peer, &target, true, current, &trail) else {
             return Some(Err("Provider composition failed".into()));
         };
         let frame = nested.frame(target.hash)?;
@@ -1173,6 +1183,7 @@ impl Live {
                 world,
                 session,
                 labels,
+                &trail,
             )? {
                 Ok(inherited) => expiry.include(inherited),
                 Err(error) => return Some(Err(error)),
@@ -1205,6 +1216,7 @@ impl Live {
         Some(Ok(expiry))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn project_provider(
         &self,
         peer: &Peer,
@@ -1213,6 +1225,7 @@ impl Live {
         edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         remote: Option<(&Live, commonfabric_core_store::instances::ExternalInstance)>,
         (labels, dependencies): (&mut LabelDictionary, &mut std::collections::BTreeSet<Space>),
+        trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
         let (handle, interface, label) = edge;
         let (live, id, external) = match remote {
@@ -1251,6 +1264,11 @@ impl Live {
         if target.plan.interface.delegate.is_none() && !reader.accepts_slot(interface, &pd.plan) {
             return None;
         }
+        let trail = if external.is_some() {
+            trail.leave(*id.as_bytes())?
+        } else {
+            trail.enter(*id.as_bytes())?
+        };
         let mut cacheable = true;
         let mut exports = PreparedExports::default();
         if external.is_some()
@@ -1290,12 +1308,14 @@ impl Live {
             let projection = {
                 let loan =
                     SourceLoan::new(&self.application, self.core.space_id(), &live.application);
-                let projection = live.compose_projection(peer, &target, true, current);
+                let projection = live.compose_projection(peer, &target, true, current, &trail);
                 exports.remote = loan.touched();
                 projection
             };
             let cuts = live.application.cuts.replace(cuts);
             cacheable &= !self.application.absorb_cuts(self.core.space_id(), cuts);
+            // Another path can read what this one had no count left for.
+            cacheable &= !trail.full();
             exports.height = live.application.height.replace(height);
             self.application.rise(exports.height);
             exports.sources = live.application.observed.replace(previous);
@@ -1312,7 +1332,9 @@ impl Live {
             };
             projection
         } else {
-            live.projection(peer, *id.as_bytes(), &target, true)?
+            let labels = &mut LabelDictionary::new();
+            live.execution()
+                .composed(peer, &target, true, labels, &trail)?
         };
         let frame = nested.frame(target.hash)?;
         let members = if external.is_some() && reader.reads_space_members() {
@@ -1354,6 +1376,7 @@ impl Live {
                 &mut host.world,
                 &host.session,
                 labels,
+                &trail,
             )?;
             match result {
                 Ok(expiry) => nested.provider_expiry.include(expiry),
@@ -1376,6 +1399,7 @@ impl Live {
                     &mut host.world,
                     &host.session,
                     labels,
+                    &trail,
                 );
                 exports.remote.append(&mut loan.touched());
                 inherited
@@ -1528,13 +1552,26 @@ const MAX_INDIRECT: usize = 16_384;
 #[derive(Clone)]
 pub(crate) struct Trail {
     levels: Vec<[u8; 32]>,
+    /// Whether it came here from another space.
+    crossed: bool,
     indirect: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 impl Trail {
+    /// Starts outside every instance. The first one entered is read as on its
+    /// own page.
+    pub fn outside() -> Self {
+        Self {
+            levels: vec![],
+            crossed: false,
+            indirect: Default::default(),
+        }
+    }
+
     pub fn new(root: [u8; 32]) -> Self {
         Self {
             levels: vec![root],
+            crossed: false,
             indirect: Default::default(),
         }
     }
@@ -1543,28 +1580,49 @@ impl Trail {
     pub fn restart(&self, instance: [u8; 32]) -> Self {
         Self {
             levels: vec![instance],
+            crossed: false,
             indirect: self.indirect.clone(),
         }
     }
 
     pub fn depth(&self) -> usize {
-        self.levels.len() - 1
+        self.levels.len().saturating_sub(1)
     }
 
-    /// Goes from an instance to one that it refers to. Returns `None` where that
-    /// closes a cycle, or goes too deep.
+    /// Goes from an instance to one that it refers to or looks up. Returns `None`
+    /// where that closes a cycle, or goes too deep.
     pub fn enter(&self, instance: [u8; 32]) -> Option<Self> {
         if self.levels.contains(&instance) {
             return None;
         }
-        if self.depth() > 0 {
+        self.count()?;
+        self.below(instance)
+    }
+
+    /// Goes to an instance of another space, where the levels start again.
+    /// [`Worker::follows`] ends a cycle of spaces.
+    fn leave(&self, instance: [u8; 32]) -> Option<Self> {
+        self.count()?;
+        Some(Self {
+            crossed: true,
+            ..self.restart(instance)
+        })
+    }
+
+    fn count(&self) -> Option<()> {
+        if self.crossed || self.depth() > 0 {
             let count = self.indirect.get();
             if count >= MAX_INDIRECT {
                 return None;
             }
             self.indirect.set(count + 1);
         }
-        self.below(instance)
+        Some(())
+    }
+
+    /// Whether the count can have left an instance out.
+    fn full(&self) -> bool {
+        self.indirect.get() >= MAX_INDIRECT
     }
 
     /// Goes to an application of the same instance.
@@ -1636,6 +1694,24 @@ fn a_trail_ends_at_a_cycle_at_twelve_levels_and_at_its_count() {
     assert!(trail.enter([2; 32]).is_some());
 }
 
+#[test]
+fn a_trail_starts_outside_and_counts_on_in_another_space() {
+    let page = Trail::outside().enter([0; 32]).unwrap();
+    assert_eq!(page.depth(), 0);
+    assert!(page.enter([0; 32]).is_none());
+
+    // The other space starts its own levels, and can use the same identifiers.
+    let away = page.enter([1; 32]).unwrap().leave([2; 32]).unwrap();
+    assert_eq!(away.depth(), 0);
+    assert!(away.enter([2; 32]).is_none());
+    away.indirect.set(MAX_INDIRECT - 1);
+    assert!(!away.full());
+    assert!(away.enter([1; 32]).is_some());
+    assert!(away.full());
+    assert!(away.enter([1; 32]).is_none());
+    assert!(away.leave([3; 32]).is_none());
+}
+
 pub(crate) fn unavailable_instance(
     world: &mut World,
     plan: &ExecutablePlan,
@@ -1685,6 +1761,7 @@ impl Live {
     }
 
     /// Projects the instances that wishes of `reader` return into its world.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn project_wished(
         &self,
         peer: &Peer,
@@ -1693,6 +1770,7 @@ impl Live {
         handles: Handles,
         labels: &mut LabelDictionary,
         dependencies: &mut std::collections::BTreeSet<Space>,
+        trail: &Trail,
     ) -> Option<ProviderExpiry> {
         let mut expires = ProviderExpiry::default();
         for (id, edges) in handles {
@@ -1720,6 +1798,7 @@ impl Live {
                     (id, interface, &mut mark),
                     external,
                     (&mut *labels, &mut *dependencies),
+                    trail,
                 );
                 if let Some(expiry) = self.available(external, projected) {
                     expires.include(expiry);
@@ -1752,9 +1831,9 @@ impl Live {
         installed: &InstancePlan,
         skip: bool,
         mut current: Projection,
+        trail: &Trail,
     ) -> Option<Projection> {
-        let trail = Trail::new(current.policy.instance);
-        self.compose_handles(peer, installed, skip, &mut current, &trail)?;
+        self.compose_handles(peer, installed, skip, &mut current, trail)?;
         Some(current)
     }
 
@@ -1841,6 +1920,7 @@ impl Live {
             wished,
             &mut current.labels,
             &mut current.dependencies,
+            trail,
         )?;
         current.provider_expiry.include(expiry);
         let mut counters = Default::default();
@@ -1863,6 +1943,7 @@ impl Live {
                         (id, interface, &mut mark),
                         external,
                         (&mut current.labels, &mut current.dependencies),
+                        trail,
                     );
                     if let Some(expiry) = self.available(external, projected) {
                         current.provider_expiry.include(expiry);
