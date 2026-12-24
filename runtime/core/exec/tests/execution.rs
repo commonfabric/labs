@@ -4241,6 +4241,10 @@ fn checked_frames_require_this_recipients_prior_rows_and_event() {
         session: &first.session,
     };
     assert!(CheckedFrame::check(&values, &[], &state, &[(1, release)].into()).is_err());
+    // Such a frame does not answer a request for a window.
+    values.deltas[0].request_id = Some(2);
+    assert!(CheckedFrame::check(&values, &[], &state, &releases).is_err());
+    values.deltas[0].request_id = None;
     values.deltas[0].edits = vec![RowEdit::Put(Box::new(linked(3, 1)))];
     assert!(CheckedFrame::check(&values, &[], &state, &releases).is_err());
 

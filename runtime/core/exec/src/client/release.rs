@@ -253,6 +253,7 @@ impl<'a> CheckedFrame<'a> {
                 // The recipient keeps its rows, and the policy that they were
                 // checked with. Only values of the session can come this way.
                 if delta.window.is_some()
+                    || delta.request_id.is_some()
                     || !delta.edits.is_empty()
                     || release.session != &next.session
                     || release.policy != &state.policy
