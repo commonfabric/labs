@@ -41,8 +41,7 @@ Fix sessions started before this plan keep these. Do not start them.
 | - | - | - | - | - |
 | SHOW-1 | Calls into another space | fix session "cross-space calls" | #10875 | Green; waits for specs#159 |
 | SHOW-2 | Added fields in exported records | fix session "added fields" | #10872 | Merged (727e72c2f6), and works |
-| SHOW-8, SIDE-16 | Views follow the clock; at least one minute | fix session "compiler" | #10932 | Merged (1e34dac803) |
-| SHOW-8 | A view cannot read the hour or a time zone | runtime review | #11014, #11031 | Merged (03a3f5f912, f74f29308b); to be run again by the confirmer |
+| SHOW-8, SIDE-16 | Views read the hour and a time zone, and follow the clock; at least one minute | fix session "compiler" for #10932 | #10932, #11014, #11031 | All merged (1e34dac803, 03a3f5f912, f74f29308b); to be run again by the confirmer |
 | SHOW-9 | A removed instance locks its space | fix session "removed instances" | #10888 | Waits for #10901 |
 | SHOW-10 | Plans loaded on each press | fix session "keep plans" | #10886 | Green |
 | SHOW-14 | Fast typing or a held key ends the session | fix session "pages" | #10977 | Merged (30ca87f7ef); to be run again by the confirmer. Not covered: a page that closes with more waiting events than fit loses the rest |
@@ -601,7 +600,7 @@ Not to be started yet. The confirmer writes a spec for each when batch 1 is unde
 | 15 | Sound: `cf-tones` plays notes when its own button is pressed. A cue on a shared change comes later | Bar 42 (removes its frame), Mika's Shop, Nine-Part | Berni: who can mute, and where |
 | 16 | Bring an element into view: `inView={condition}` | Bar 42, Oven 2 | |
 | 17 | A press that declares what it releases, and "may be read after this event" | Do You Know Anyone, Oven 2, Mika's Shop, Laundry, Snowed, Oat Milk Court, Nine-Part | specs#158 |
-| 18 | The hour and the time zone in a view, and an animation that starts at a given moment | Laundry, Shadow Line | #10932 |
+| 18 | The hour and the time zone in a view, and an animation that starts at a given moment | Laundry, Shadow Line | the hour and the zone: #10932, #11014, #11031, merged. The animation is open |
 | 19 | A notice in the person's home when an event names them | Do You Know Anyone, Oat Milk Court | A design |
 | 20 | A view can say that a value is withheld, and from whom | Nine Assumptions, Oven 2 | A design with CFC |
 
