@@ -177,6 +177,9 @@ class TestElement extends TestNode implements DomElement {
   readonly attributes = new Map<string, string>();
   readonly properties = new Map<string, string>();
   readonly listeners = new Map<string, Set<EventListener>>();
+
+  /** Listeners that run on the way to the target. */
+  readonly captures = new Map<string, Set<EventListener>>();
   readonly content?: TestNode | string;
   readonly lifecycle: string[] = [];
   #value = "";
@@ -270,13 +273,22 @@ class TestElement extends TestNode implements DomElement {
     this.attributes.delete(name);
   }
 
-  addEventListener(type: string, listener: EventListener): void {
-    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
-    this.listeners.get(type)!.add(listener);
+  addEventListener(
+    type: string,
+    listener: EventListener,
+    capture = false,
+  ): void {
+    const listeners = capture ? this.captures : this.listeners;
+    if (!listeners.has(type)) listeners.set(type, new Set());
+    listeners.get(type)!.add(listener);
   }
 
-  removeEventListener(type: string, listener: EventListener): void {
-    this.listeners.get(type)?.delete(listener);
+  removeEventListener(
+    type: string,
+    listener: EventListener,
+    capture = false,
+  ): void {
+    (capture ? this.captures : this.listeners).get(type)?.delete(listener);
   }
 
   focus(): void {
@@ -291,12 +303,12 @@ class TestElement extends TestNode implements DomElement {
         targets.push(node);
       }
     }
-    for (const node of targets) {
-      if (node instanceof TestElement) {
-        for (const listener of node.listeners.get(event.type) ?? []) {
-          listener(event);
-        }
-      }
+    const elements = targets.filter((node) => node instanceof TestElement);
+    for (const { captures } of elements.toReversed()) {
+      for (const listener of captures.get(event.type) ?? []) listener(event);
+    }
+    for (const { listeners } of elements) {
+      for (const listener of listeners.get(event.type) ?? []) listener(event);
     }
   }
 

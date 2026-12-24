@@ -115,6 +115,22 @@ membership command cannot provision an outbox grant.
 }
 ```
 
+A binding holds for one plan, so a saved change needs a binding of its own.
+The exception is a replacement map, as `cf deprecate --replacement-map` signs
+it, that pairs the request with one of the replacement. The binding then also
+holds for that request of the replacement and of its later releases. In a later
+release the publisher decides which request that is, and a pattern can compute
+an address while it runs. Treat such a binding as permission to send every
+request that the entry allows, with its credential. For `http` that is each path
+of its `url` with each of its methods.
+
+The lock names a `fetch` in a handler by its address as the source has it, and
+shows the start of that address. An operator can read a key there that stands in
+a constant path, as in the address of some webhooks. If the lock does not show
+the whole address, it has a digest of it, and a short key can be guessed from
+that. Keep the whole address in a field of the pattern instead, and send to that
+field, as in `url: s.hook`. The lock then shows only the field's name.
+
 `max_response_bytes` limits a response twice: the body as the destination
 sends it, and the bytes that are stored. For `http` and `post`, 28 bytes or
 more of these are the status and the kept headers, so the largest body is
@@ -823,7 +839,14 @@ addresses its handler directly. Its `action` is the text that the review
 shows as its title and that the gesture signs. An explicit template
 binding takes precedence in both modes. If its inputs differ from the
 mounted control's inputs, the directory refuses the action. Calling the
-exported verb with `cf call` cannot supply a mounted control's gesture.
+exported verb with `cf call` cannot supply a mounted control's gesture. When
+another instance calls a listed verb, in the same space or from another one, the
+directory refuses the call, because a call does not carry the evidence of a
+press yet. No press causes the run of a rule either, so a rule cannot run a
+listed verb or write a reviewed field. A `once` call returns the error. If the
+rule is for new members, the person joins, the space records the refused event,
+and the server logs it. A rule that has to run without a review needs a handler
+that is not a listed verb and writes no reviewed field.
 
 Each plan can have one entry per exported verb ID and one per distinct
 combination of handler ID, template hash, and action node. The directory

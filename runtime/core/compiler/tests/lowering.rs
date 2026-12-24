@@ -4,8 +4,8 @@ use commonfabric_core_compiler::*;
 use commonfabric_core_ir::plan::{
     Attribute, Block, Cardinality, Constant, ConstantId, ExecutablePlan, Exit, ExportName,
     ExportQuery, ExportQueryId, FunctionKind, Instruction, JsonShape, Literal, Operation, Operator,
-    Prediction, QueryId, Scope, TemplateNode, Text, TypeDef, TypeId, ValueId, ValueShape,
-    WorkCounts, decode_hashed_executable,
+    Prediction, QueryId, Scope, SubPlanUseId, TemplateNode, Text, TypeDef, TypeId, ValueId,
+    ValueShape, WorkCounts, decode_hashed_executable,
 };
 use commonfabric_core_verify::{PlanRejection, verify_plan};
 use std::time::Duration;
@@ -4046,6 +4046,179 @@ export const App=pattern((s:PatternState<Input>)=>({[UI]:<ul>{s.xs.map(x=>{
             .flatten()
             .any(|ins| matches!(ins.operation, Operation::LocalGet { .. }));
         assert_eq!(returned, passed, "{variable}");
+    }
+}
+
+/// The number of parameters of the function that makes the rows, if they share
+/// work. `rows` stands for the list in the page.
+fn row_parameters(rows: &str) -> Option<usize> {
+    let page = shared_page(&format!("<ul>{{{rows}}}</ul>"));
+    let (_, plan) = accepted(&page);
+    shared_parameters(&plan)
+}
+
+fn shared_page(ui: &str) -> CompileRequest {
+    let fields = numbered(62, "", |k| format!("f{k}:number;"));
+    request(&format!(
+        r#"
+import {{pattern,UI,type PatternState}} from "@commonfabric/pattern-language";
+interface Item {{ n:number }}
+interface Input {{ xs:Item[]; words:string[]; {fields} }}
+function count(items:readonly Item[],n:number):number {{let c=0;for(const item of items)if(item.n>n)c+=1;return c;}}
+export const App=pattern((s:PatternState<Input>)=>({{[UI]:<main>{ui}</main>}}));"#
+    ))
+}
+
+fn shared_parameters(plan: &ExecutablePlan) -> Option<usize> {
+    use commonfabric_core_ir::plan::{Operator, QueryArgument};
+    let nodes = plan.queries.values().flat_map(|query| &query.nodes);
+    let mut counts = nodes.filter_map(|node| match &node.operator {
+        Operator::Project {
+            arguments,
+            function,
+            ..
+        } if QueryArgument::shared_function(arguments).is_some() => {
+            Some(plan.functions[function.0 as usize].body.parameters.len())
+        }
+        _ => None,
+    });
+    counts.next()
+}
+
+fn numbered(count: usize, separator: &str, text: impl Fn(usize) -> String) -> String {
+    (0..count).map(text).collect::<Vec<_>>().join(separator)
+}
+
+#[test]
+fn rows_share_more_values_than_a_function_has_parameters() {
+    // The parameters are the words, the shared values and the row.
+    for (count, parameters) in [(61, 63), (62, 64), (63, 64), (200, 64)] {
+        let numbers = numbered(count, ",", |k| k.to_string());
+        let rows = format!(
+            "s.xs.map(x=><li>{{[{numbers}].map(k=><i>{{s.words.indexOf(`${{k}}`)+x.n}}</i>)}}</li>)"
+        );
+        assert_eq!(row_parameters(&rows), Some(parameters), "{count}");
+    }
+    let values = numbered(70, "", |k| format!("const v{k}=s.words.indexOf('{k}');"));
+    // One expression can hold only so many operators.
+    let groups = numbered(7, "", |group| {
+        let compared = numbered(10, "&&", |k| format!("x.n!==v{}", 10 * group + k));
+        format!("const g{group}={compared};")
+    });
+    let filter = format!(
+        "s.xs.filter(x=>{{{} {groups} return {};}}).map(x=><li>{{x.n}}</li>)",
+        values,
+        numbered(7, "&&", |group| format!("g{group}"))
+    );
+    assert_eq!(row_parameters(&filter), Some(64));
+}
+
+#[test]
+fn rows_share_values_beside_many_direct_inputs() {
+    // The parameters are the inputs, the words, the shared values and the row.
+    for (inputs, parameters) in [(60, Some(64)), (61, Some(64)), (62, None)] {
+        let direct = numbered(inputs, "", |k| format!("<i>{{s.f{k}+x.n}}</i>"));
+        let shared = "{s.words.indexOf('a')+x.n}{s.words.indexOf('b')+x.n}";
+        let rows = format!("s.xs.map(x=><li>{direct}{shared}</li>)");
+        assert_eq!(row_parameters(&rows), parameters, "{inputs}");
+    }
+}
+
+#[test]
+fn rows_share_many_values_on_either_side_of_a_step_that_can_throw() {
+    let values = numbered(70, "", |k| format!("const v{k}=s.words.indexOf('{k}');"));
+    let cells = numbered(70, "", |k| format!("<i>{{v{k}+x.n}}</i>"));
+    for (before, after) in [
+        ("if (s.words.length>9) throw new Error('long');", ""),
+        ("", "if (v0>3) throw new Error('late');"),
+    ] {
+        let rows = format!("s.xs.map(x=>{{{before}{values}{after} return <li>{cells}</li>;}})");
+        assert_eq!(row_parameters(&rows), Some(64), "{before}{after}");
+    }
+}
+
+#[test]
+fn rows_repeat_their_work_if_no_record_can_hold_it() {
+    // A list of rows can be longer than any list in a record.
+    for (count, parameters) in [(4, Some(6)), (63, None)] {
+        let lists = numbered(count, "", |k| {
+            format!("const l{k}=s.xs.filter(y=>y.n>{k});")
+        });
+        let cells = numbered(count, "", |k| format!("<i>{{count(l{k},x.n)}}</i>"));
+        let page = shared_page(&format!(
+            "{{s.xs.map(x=>{{{lists} return <li>{cells}</li>;}})}}"
+        ));
+        let (build, plan) = accepted(&page);
+        assert_eq!(shared_parameters(&plan), parameters, "{count}");
+        // The author learns that the work is repeated.
+        let notices = build
+            .diagnostics
+            .iter()
+            .map(|d| (&d.severity, d.rule.as_str()));
+        let expected = parameters
+            .is_none()
+            .then_some((&Severity::Notice, "PLAN-106"));
+        assert_eq!(notices.collect::<Vec<_>>(), Vec::from_iter(expected));
+    }
+}
+
+#[test]
+fn code_that_uses_too_many_values_is_refused_at_its_line() {
+    let compile = |count: usize, case: usize| {
+        let fields = numbered(count, "", |k| format!("f{k}:number;"));
+        let cells =
+            |of: &str, plus: &str| numbered(count, "", |k| format!("<i>{{{of}f{k}{plus}}}</i>"));
+        let parameters = numbered(count, ",", |k| format!("f{k}:number"));
+        let sum = numbered(count, "", |k| format!("t+=f{k};"));
+        let handled = numbered(count, "", |k| format!("s.sum+=s.f{k};"));
+        let arguments = numbered(count, ",", |k| k.to_string());
+        let (function, handler, page) = match case {
+            0 => (String::new(), String::new(), cells("s.", "")),
+            1 => (
+                String::new(),
+                String::new(),
+                format!("{{s.xs.map(x=><li>{}</li>)}}", cells("s.", "+x.n")),
+            ),
+            2 => (
+                format!(
+                    "function add({parameters}):number {{let t=0;for(const n of [1,2])t+=n;{sum}return t;}}"
+                ),
+                String::new(),
+                format!("{{add({arguments})}}"),
+            ),
+            3 => (
+                String::new(),
+                String::new(),
+                format!(
+                    "{{s.xs.filter(x=>[{}].includes(1)).map(x=><li>{{x.n}}</li>)}}",
+                    numbered(count, ",", |k| format!("s.f{k}+x.n"))
+                ),
+            ),
+            _ => (
+                String::new(),
+                format!("const save=handler<void,Input>((_,s)=>{{{handled}}});"),
+                "<button onClick={save(s)}>Save</button>".into(),
+            ),
+        };
+        request(&format!(
+            r#"import {{handler,pattern,UI,type PatternState}} from "@commonfabric/pattern-language";
+interface Item {{ n:number }}
+interface Input {{ xs:Item[]; sum:number; {fields} }}
+{function}
+{handler}
+export const App=pattern((s:PatternState<Input>)=>({{[UI]:<ul>
+{page}
+</ul>}}));"#
+        ))
+    };
+    // The page, a row in it, a function, a filter and a handler. A row is one
+    // value for its callback, and an event and `sum` are two for the handler.
+    let cases = [(6, 64), (7, 63), (4, 64), (7, 63), (5, 62)];
+    for (case, (line, most)) in cases.into_iter().enumerate() {
+        accepted(&compile(most, case));
+        let error = refused(&compile(most + 1, case), "PLAN-61");
+        assert_eq!(error.line, line, "{error:?}");
+        assert!(error.message.contains("at most 64"), "{error:?}");
     }
 }
 
@@ -9008,25 +9181,265 @@ fn guest_row_collections_must_be_unambiguous() {
 }
 
 #[test]
-fn guest_private_input_cannot_drive_a_public_row_write() {
-    let mut req = guest_row_request();
-    let source = req.modules[&req.entry]
-        .replace("type Default", "type Confidential, type CurrentPrincipal, type Default")
-        .replace("interface State {", r#"interface State { note: Confidential<Default<number,0>,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;"#)
-        .replace("<Pad ", "<Pad note={s.note} ");
-    req.modules.insert(req.entry.clone(), source);
-    let contract =
-        req.modules["contract.ts"].replace("items: Item[]", "items: Item[]; note: number");
-    req.modules.insert("contract.ts".into(), contract);
-    let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
-        panic!("accepted a private input on the row editor")
+fn every_drawn_property_belongs_to_its_component() {
+    let table = commonfabric_core_compiler::table::language();
+    for (tag, name) in commonfabric_core_verify::drawn_properties() {
+        if tag != "*" {
+            let component = &table.components[tag];
+            assert!(component.attributes.contains_key(name), "{tag} {name}");
+        }
+    }
+}
+
+#[test]
+fn private_values_reach_only_the_component_properties_that_stay_with_the_viewer() {
+    let page = |readers: &str, value: &str, jsx: &str| {
+        let library = value.starts_with("Label(");
+        let import = if library {
+            "import { Label } from \"./label\";"
+        } else {
+            ""
+        };
+        let mut page = request(&format!(
+            r#"
+import {{ type Confidential, type CurrentPrincipal, type Default, type InstanceRef, pattern, type PatternState, type Principal, UI, type UserRole }} from "@commonfabric/pattern-language";{import}
+type Me = {{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }};
+type Alice = {{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }};
+type State = {{
+  editors: Default<Principal[], []>;
+  open: Default<string, "open">;
+  note: Confidential<Default<string, "">, {readers}>;
+  notes: Confidential<Default<{{ text: string }}[], []>, {readers}>;
+  done: Confidential<Default<boolean, false>, {readers}>;
+  marks: Confidential<Default<{{ active: boolean; range: {{ from: number; to: number }} }}[], []>, {readers}>;
+  people: Confidential<Default<{{ displayName: string; principal: Principal }}[], []>, {readers}>;
+  rows: Default<{{ text: string; mine: Confidential<string, {readers}> }}[], []>;
+  links: Confidential<Default<{{ source: InstanceRef<Titled> }}[], []>, {readers}>;
+}};
+type Titled = {{ title: string; body: string }};
+const Copy = pattern((s: PatternState<{{ text: string }}>) => ({{ [UI]: <cf-copy-button text={{s.text}} /> }}));
+export default pattern((s: PatternState<State>) => {{
+  const value = {value};
+  return {{ [UI]: <div>{jsx}</div> }};
+}});
+type Two = {{ open: string; note: string }};
+const Pair = pattern((s: PatternState<Two>) => {{
+  const both = {{ open: s.open, note: s.note }};
+  return {{ [UI]: <p>{{both.note}}<cf-copy-button text={{both.open}} /><Copy text={{both.open}} /></p> }};
+}});
+const Source = pattern((s: PatternState<Two>) => ({{ title: s.open, body: s.note, [UI]: <p>{{s.note}}</p> }}));
+const Reader = pattern((s: PatternState<{{ source: InstanceRef<Titled> }}>) => ({{
+  [UI]: <p>{{s.source.body}}<cf-copy-button text={{s.source.title}} /></p>,
+}}));
+const Maybe = pattern((s: PatternState<{{ source?: InstanceRef<Titled> }}>) => ({{
+  [UI]: <cf-copy-button text={{s.source?.title ?? ""}} />,
+}}));
+function trimmed(text: string): string {{
+  let start = 0;
+  while (start < text.length && text.slice(start, start + 1) === " ") start++;
+  return text.slice(start);
+}}
+"#
+        ));
+        if library {
+            page.modules.insert(
+                "label.ts".into(),
+                r#"
+import { pattern, type PatternState } from "@commonfabric/pattern-language";
+export const Label = pattern((s: PatternState<{ open: string; note: string }>) => ({ short: s.open + "!", long: s.note }));
+"#
+                .into(),
+            );
+        }
+        page
     };
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.message.contains("note") && e.message.contains("count")),
-        "{errors:?}"
-    );
+    let mine = "readonly [Me]";
+    for readers in [mine, "readonly [Alice]", "readonly [UserRole<\"editors\">]"] {
+        let error = refused(
+            &page(readers, "s.note", "<cf-copy-button text={value} />"),
+            "D18",
+        );
+        for part in ["cf-copy-button text", "public data only", "note"] {
+            assert!(error.message.contains(part), "{error:?}");
+        }
+        assert_eq!(error.line, 20);
+    }
+    for (value, jsx) in [
+        ("`${s.open}: ${s.note}`", "<cf-copy-button text={value} />"),
+        (
+            "s.note === \"\" ? \"\" : s.open",
+            "<cf-copy-button text={value} />",
+        ),
+        ("trimmed(s.note)", "<cf-copy-button text={value} />"),
+        ("s.note", "<Copy text={value} />"),
+        ("s.note", "<cf-link-preview url={value} />"),
+        ("s.note", "<cf-button aria-label={value}>Go</cf-button>"),
+        ("s.done", "<cf-checkbox checked={value} />"),
+        ("s.note", "<cf-message-input value={value} />"),
+        ("s.note", "<cf-tabs value={value} />"),
+        (
+            "s.done",
+            "{value ? <cf-copy-button text={`${s.open}!`} /> : null}",
+        ),
+        (
+            "s.notes",
+            "{value.map((n) => <cf-copy-button text={n.text} />)}",
+        ),
+        (
+            "s.rows",
+            "{value.map((r) => <cf-copy-button text={r.mine} />)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <cf-copy-button text={r.text} />)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map(({ text }) => <cf-copy-button text={text} />)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <Copy text={r.text} />)}",
+        ),
+        (
+            "s.rows.toSorted((a, b) => a.mine < b.mine ? -1 : 1)",
+            "{value.map((r) => <cf-copy-button text={r.text} />)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <p>{s.rows.map((q) => <i>{q.text}</i>)}<cf-copy-button text={r.text} /></p>)}",
+        ),
+        (
+            "s.rows.at(0)?.mine",
+            "<cf-button aria-label={value}>Go</cf-button>",
+        ),
+        ("s.rows.map((r) => r.mine)", "<cf-tags tags={value} />"),
+        (
+            "s.open",
+            "<p><Copy text={value} />{s.rows.map((r) => <Copy text={r.mine} />)}</p>",
+        ),
+    ] {
+        refused(&page(mine, value, jsx), "D18");
+    }
+    for (value, jsx) in [
+        ("s.open", "<cf-copy-button text={value} />"),
+        (
+            "trimmed(s.note)",
+            "<p>{value}<cf-copy-button text={trimmed(s.open)} /></p>",
+        ),
+        ("s.note", "<cf-avatar name={value} />"),
+        ("s.note", "<cf-input value={value} />"),
+        ("s.note", "<cf-textarea value={value} />"),
+        (
+            "s.note.length",
+            "<cf-copy-button text={s.open} feedbackDuration={value} />",
+        ),
+        ("s.marks", "<cf-code-editor highlights={value} />"),
+        ("s.people", "<cf-code-editor profiles={value} />"),
+        ("s.note", "<cf-pattern-install patternTitle={value} />"),
+        (
+            "{ open: s.open, note: s.note }",
+            "<cf-copy-button text={value.open} />",
+        ),
+        (
+            "{ open: s.open, note: s.note }",
+            "<Copy text={value.open} />",
+        ),
+        ("s.open", "<Pair open={value} note={s.note} />"),
+        (
+            "s.open; const pair: [string, string] = [value, s.note]",
+            "<cf-copy-button text={pair[0]} />",
+        ),
+        (
+            "s.open; const pairs: [string, string][] = [[\"Note\", s.note]]",
+            "{pairs.map(([name, text]) => <p>{text}<cf-copy-button text={name} /></p>)}",
+        ),
+        ("[s.note]", "<cf-copy-button text={`${value.length}`} />"),
+        (
+            "Label({ open: s.open, note: s.note })",
+            "<p>{value.long}<cf-copy-button text={value.short} /></p>",
+        ),
+        (
+            "Source({ open: s.open, note: s.note })",
+            "<Reader source={value} />",
+        ),
+        (
+            "s.links",
+            "{value.map((r) => <Reader source={r.source} />)}",
+        ),
+        ("s.links.at(0)?.source", "<Maybe source={value} />"),
+        (
+            "s.rows",
+            "{value.map((r) => <cf-copy-button text={r.text} />)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <p>{r.text}<cf-copy-button text={s.open} /></p>)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <p>{r.text}<Copy text={s.open} /></p>)}",
+        ),
+        ("s.done", "{value ? <Copy text={s.open} /> : null}"),
+        (
+            "s.done",
+            "{value ? <cf-copy-button text={s.open} /> : null}",
+        ),
+        ("s.note", "<p title={value}>{value}</p>"),
+    ] {
+        let response = parity(&page(mine, value, jsx));
+        let CompileResponse::Analyzed { executable, .. } = &response else {
+            panic!("{value} in {jsx}: {response:?}")
+        };
+        assert!(executable.is_some(), "{value} in {jsx}");
+    }
+}
+
+/// The text of `$value` comes in the editor's own stream, whose readers the
+/// server checks. The server sends an empty text for a private `value`.
+#[test]
+fn an_editor_can_be_bound_to_a_private_text() {
+    let page = |jsx: &str| {
+        request(&format!(
+            r#"
+import {{ type Confidential, type CurrentPrincipal, type Default, pattern, type PatternState, type Text, UI }} from "@commonfabric/pattern-language";
+type Mine<T> = Confidential<T, readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }}]>;
+type State = {{ body: Mine<Default<Text, "">>; note: Mine<Default<string, "">> }};
+export default pattern((s: PatternState<State>) => ({{ [UI]: <div>{jsx}</div> }}));
+"#
+        ))
+    };
+    let (_, plan) = accepted(&page("<cf-code-editor $value={s.body} />"));
+    assert_eq!(plan.interface.text_editors.len(), 1);
+    let error = refused(&page("<cf-code-editor value={s.note} />"), "D18");
+    assert!(error.message.contains("cf-code-editor value"), "{error:?}");
+}
+
+#[test]
+fn guest_private_input_cannot_drive_a_public_row_write() {
+    for reader in [
+        r#"{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}"#,
+        r#"UserRole<"editors">"#,
+    ] {
+        let mut req = guest_row_request();
+        let source = req.modules[&req.entry]
+            .replace("type Default", "type Confidential, type CurrentPrincipal, type Principal, type UserRole, type Default")
+            .replace("interface State {", &format!("interface State {{ editors: Default<Principal[],[]>; note: Confidential<Default<number,0>,readonly [{reader}]>;"))
+            .replace("<Pad ", "<Pad note={s.note} ");
+        req.modules.insert(req.entry.clone(), source);
+        let contract =
+            req.modules["contract.ts"].replace("items: Item[]", "items: Item[]; note: number");
+        req.modules.insert("contract.ts".into(), contract);
+        let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+            panic!("accepted a private input of {reader} on the row editor")
+        };
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("note") && e.message.contains("count")),
+            "{errors:?}"
+        );
+    }
 }
 
 #[test]
@@ -9874,11 +10287,12 @@ fn t_lang_31_links_opened_and_title() {
             .values()
             .any(|o| o.kind() == OutputKind::Title)
     );
-    assert!(
-        plan.interface
-            .opened_handlers
-            .contains(&plan.interface.verbs.values().next().unwrap().handler)
-    );
+    let block = LINKS.replace("return open(room);", "{ return open(room); }");
+    assert_ne!(block, LINKS);
+    for plan in [&plan, &accepted(&request(&block)).1] {
+        let verb = plan.interface.verbs.values().next().unwrap();
+        assert!(plan.interface.opened_handlers.contains(&verb.handler));
+    }
     let mut changed = plan.clone();
     let inside = changed
         .templates
@@ -11766,6 +12180,9 @@ mod nested;
 
 #[path = "lowering/dates.rs"]
 mod dates;
+
+#[path = "lowering/search.rs"]
+mod search;
 
 #[test]
 fn nested_join_drops_conditional_influences_already_in_the_guard() {
@@ -14139,5 +14556,11 @@ export const Page = pattern((s:PatternState<{{card:InstanceRef<{{room:{ty}}}>}}>
     }
 }
 
+#[path = "lowering/instances.rs"]
+mod instances;
+
 #[path = "lowering/loops.rs"]
 mod loops;
+
+#[path = "lowering/statements.rs"]
+mod statements;

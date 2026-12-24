@@ -43,7 +43,7 @@ impl Members {
             if instance.plan != hash {
                 continue;
             }
-            let seed = install::local_bindings(store, &plan)?;
+            let seed = install::local_bindings(store, &plan, hash)?;
             for (input, binding) in seed.members {
                 collections.insert((hash, InputId(input)), binding);
             }
@@ -167,6 +167,7 @@ impl ProviderRead<'_> {
         let ui = Ui {
             inputs: Some(inputs.clone()),
             edits: Default::default(),
+            returned: Default::default(),
         };
         let provider = catalog.assets.entries[&hash].installed.verified();
         let view = request

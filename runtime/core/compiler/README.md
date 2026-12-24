@@ -53,10 +53,11 @@ Choose one flag for a durable lock. Its path may be the output directory's
 - `--lock FILE` reconciles an existing lock and saves changes.
 - `--check-lock FILE` rejects declaration changes and leaves the lock untouched.
 - `--stored-lock FILE` compiles the source that the lock was made from. It also
-  leaves the lock untouched, and it accepts a lock that numbers requests and
-  child patterns by their order. The compiler cannot check that the lock belongs
-  to the source. With the lock of another source, a request can take the stored
-  state of a different one, so use the two only as they were stored together.
+  leaves the lock untouched, and it accepts a lock that numbers requests, child
+  patterns and other calls by their order. The compiler cannot check that the
+  lock belongs to the source. With the lock of another source, a request can
+  take the stored state of a different one, so use the two only as they were
+  stored together.
 
 For independent saves, pass `LockMode::InitWithLineage([u8; 32])` with a fresh
 identity from the caller. Reusing that input reproduces the same plan. Use
@@ -82,7 +83,8 @@ fixed list in [`compare.rs`](../verify/src/upgrade/compare.rs). `urgent` marks
 the kinds that a reviewer looks at first. The later compile has to start from
 the lock that the earlier one wrote. `refused` lists the earlier plans that this
 build's verifier no longer accepts. `deno task compare-row-plans` runs it over
-every pattern of the base commit.
+every pattern of the base commit, and over those of the language survey that
+tests install.
 
 ## Module exchange declarations
 
@@ -138,11 +140,12 @@ depend on the row into one function. The query calls it when it reaches the
 first row and passes its results to each row, so an empty list calculates
 nothing. Work written directly in the callback counts too.
 
-Each value reaches the row as if the row had calculated it. It keeps its label,
-and an array of references can hold more rows than an array value may. Every row
-joins the labels of everything the shared function read. A fault in the function
-fails the list even when no row uses the value. If a row would also have failed,
-the shared fault is the one reported.
+Each value reaches the row as if the row had calculated it. It keeps its label
+unless it travels in a record, as described below, and an array of references
+can hold more rows than an array value may. Every row joins the labels of
+everything the shared function read. A fault in the function fails the list even
+when no row uses the value. If a row would also have failed, the shared fault is
+the one reported.
 
 A step that can fail, such as a check that throws, takes no authorship from the
 values after it, whether or not the rows share it (LABEL-116).
@@ -155,6 +158,23 @@ These stay with the row:
   the row.
 - A new array that the callback passes to a function that changes it.
 - All work, when the pattern's body asks for an embedding or files an issue.
+- All work, when more of its results are lists of rows than there are parameters
+  left for them, as described below.
+- All work of a list that needs more than is left of the compiler's allowance
+  for sharing, which is 262,144 instructions looked at in a build. The allowance
+  is separate from the work budget, so sharing does not use up that budget.
+
+The compiler reports the last two with a notice at the list.
+
+A function has at most 64 parameters, because the verifier keeps the parameters
+that a value comes from as the bits of one number. When the rows use more shared
+values, the last parameter before the row is a record that holds the others, and
+each row takes them out again. Single values and texts go into the record before
+lists, maps and objects do, and values that are calculated late before early
+ones. A value in the record can also take the label of what the shared work read
+for the others, so it can be more confidential than in a parameter of its own,
+and never less. A list of rows never goes into the record, because such a list
+can be longer than a list in a record.
 
 Each `filter`, `map` and rendered list shares its own values. A value that two
 of them use is calculated once for each.
@@ -233,10 +253,25 @@ group's `cf-resize` carries an array of sizes, which an event cannot, so no
 handler binds it.
 
 The component table accepts `cf-empty-state`, `cf-link-preview`,
-`cf-message-input` and `cf-image-input`. Their property bindings require public
-values. A preview URL must also pass the HTTP or HTTPS destination check.
-Component registration does not add a browser control implementation or extend
-the event payload types the verifier accepts.
+`cf-message-input` and `cf-image-input`. Each takes its values as properties. A
+property takes public data only, unless `viewer_property` in the
+[verifier](../verify/src/plan/viewer.rs) lists it as one that stays in the
+viewer's page. The compiler refuses a `Confidential` value for any other
+property, even where the page shows it only under a condition or for some rows.
+A `cf-code-editor` can still be bound to a private `Text` with `$value`, because
+that text comes in the editor's own stream, whose readers the server checks. The
+compiler leaves a case to the server when it cannot be sure, such as:
+
+- a reference to a row or an instance, whose label is known only at run time;
+- a private `value` of a text control, which follows CLIENT-62;
+- a private list of an editor's decorations, for which the server sends an empty
+  one;
+- a part of a record or list that the pattern makes from public and private
+  values, and a result of a pattern called with both.
+
+A preview URL must also pass the HTTP or HTTPS destination check. Component
+registration does not add a browser control implementation or extend the event
+payload types the verifier accepts.
 
 The CFC components accept public bindings. `cf-cfc-label` observes `$value`.
 `cf-cfc-authorship` takes `$value`, one of `author` or `$author` and an optional

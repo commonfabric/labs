@@ -109,7 +109,8 @@ impl<'a> Checker<'a, '_> {
             match p {
                 BindingPattern::BindingIdentifier(id) => {
                     c.save(id.span, &ty)?;
-                    c.facts.bindings.insert(c.key(id)?, ty.clone());
+                    let place = (c.file.clone(), id.span.start);
+                    c.facts.bindings.insert(place, ty.clone());
                     c.values.insert(c.key(id)?, ty);
                 }
                 BindingPattern::ObjectPattern(o) => {
@@ -317,7 +318,7 @@ impl<'a> Checker<'a, '_> {
             {
                 // Check the body before any call supplies concrete arguments.
                 // A particular call could make an invalid return type fit.
-                if !self.instantiations.contains_key(k) {
+                if !self.facts.generic.contains_key(k) {
                     let types = self.open_parameters(Some(params))?;
                     self.instantiate(k, f, params, types, f.span)?;
                 }
@@ -425,6 +426,15 @@ impl<'a> Checker<'a, '_> {
         // A callback can assign the variables of the code around it.
         self.forget_assigned(body.span);
         if !ends {
+            if let Some(t) = &expected
+                && !self.assignable(&T::Undefined, t)?
+            {
+                return Err(self.error(
+                    body.span,
+                    "The function can end without a `return`, but its declared result \
+                     cannot be `undefined`. Return a value on every path.",
+                ));
+            }
             results.push(T::Undefined)
         }
         let result = if let Some(t) = expected {
@@ -470,9 +480,25 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(ends)
     }
-    /// Checks the condition that decides whether a loop goes on.
+    /// Checks an expression whose value is not used. A comma separates several,
+    /// as in the update of a `for` loop.
+    fn effects(&mut self, e: &'a Expression<'a>) -> Result<()> {
+        if let Expression::SequenceExpression(steps) = e.without_parentheses() {
+            for step in &steps.expressions {
+                self.effects(step)?;
+            }
+        } else {
+            self.expr(e, None)?;
+        }
+        Ok(())
+    }
+    /// Checks the condition that decides whether a loop goes on. Only a `break`
+    /// ends a loop whose condition is `true`.
     fn test_round(&mut self, test: &'a Expression<'a>) -> Result<()> {
         self.condition(test)?;
+        if matches!(test.without_parentheses(), Expression::BooleanLiteral(b) if b.value) {
+            return Ok(());
+        }
         let facts = self.flow.facts.clone();
         self.narrow(test, false)?;
         arrive(&mut self.breaks, &self.flow.facts);
@@ -537,6 +563,104 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(())
     }
+    /// Checks a `switch` and reports whether every path through it leaves the
+    /// code around it. Cases without statements share those of the next case.
+    fn switch(
+        &mut self,
+        sw: &'a SwitchStatement<'a>,
+        expected: Option<&Ty>,
+        results: &mut Vec<Ty>,
+    ) -> Result<bool> {
+        let ty = self.expr(&sw.discriminant, None)?;
+        let mut left = alternatives(&ty);
+        let finite = finite(&ty);
+        // What holds in each case, and where no case matched so far.
+        let mut known = vec![];
+        // Whether the discriminant still has the value that the cases test.
+        let mut unchanged = true;
+        let mut seen = vec![];
+        for case in &sw.cases {
+            let Some(test) = &case.test else {
+                known.push(None);
+                continue;
+            };
+            let value = self.expr(test, None)?;
+            if seen.contains(&value) {
+                return Err(self.error(test.span(), "duplicate case"));
+            }
+            self.comparable(&ty, &value, "===", test.span())?;
+            left.retain(|t| *t != value);
+            unchanged &= !self.changes_any(test.span());
+            let before = self.flow.facts.clone();
+            if unchanged {
+                self.refine(&sw.discriminant, &value, true)?;
+            }
+            known.push(Some(std::mem::replace(&mut self.flow.facts, before)));
+            if single(&value) {
+                if unchanged {
+                    self.refine(&sw.discriminant, &value, false)?;
+                }
+                seen.push(value);
+            }
+        }
+        let default = sw.cases.iter().any(|case| case.test.is_none());
+        if finite && !default && !left.is_empty() {
+            return Err(self.error(
+                sw.span,
+                "non-exhaustive switch, add the missing cases or `default`",
+            ));
+        }
+        let otherwise = std::mem::take(&mut self.flow.facts);
+        let around = self.breaks.take();
+        let mut shared: Option<Known> = None;
+        for (index, (case, known)) in sw.cases.iter().zip(known).enumerate() {
+            let known = known.unwrap_or_else(|| otherwise.clone());
+            self.flow.facts = match shared.take() {
+                Some(other) => self.either(known, &other, case.span)?,
+                None => known,
+            };
+            if !self.block(&case.consequent, expected, results)? {
+                if !case.consequent.is_empty() && index + 1 < sw.cases.len() {
+                    let message = "end each case with `break`, `continue`, `return` or `throw`";
+                    return Err(self.error(case.span, message));
+                }
+                shared = Some(std::mem::take(&mut self.flow.facts));
+            }
+        }
+        let mut after = std::mem::replace(&mut self.breaks, around);
+        if let Some(facts) = &shared {
+            arrive(&mut after, facts);
+        }
+        if !default && !finite {
+            arrive(&mut after, &otherwise);
+        }
+        let ends = after.is_none();
+        self.flow.facts = after.unwrap_or_default();
+        Ok(ends)
+    }
+
+    /// What holds where one of two cases matched. A value that each of them
+    /// narrows has one of the two types.
+    fn either(&mut self, mut known: Known, other: &Known, span: Span) -> Result<Known> {
+        if known.unreachable {
+            return Ok(other.clone());
+        }
+        if other.unreachable {
+            return Ok(known);
+        }
+        for (path, ty) in std::mem::take(&mut known.facts) {
+            if let Some(also) = other.get(&path) {
+                let ty = if *also == ty {
+                    ty
+                } else {
+                    self.union(vec![also.clone(), ty], span)?
+                };
+                known.insert(path, ty);
+            }
+        }
+        Ok(known)
+    }
+
     pub(super) fn statement(
         &mut self,
         st: &'a Statement<'a>,
@@ -567,9 +691,7 @@ impl<'a> Checker<'a, '_> {
                         return Err(c.bad(e.span, "write a value export"));
                     }
                 }
-                ExpressionStatement(e) => {
-                    c.expr(&e.expression, None)?;
-                }
+                ExpressionStatement(e) => c.effects(&e.expression)?,
                 BlockStatement(b) => return c.block(&b.body, expected, results),
                 ReturnStatement(r) => {
                     let t = if let Some(e) = &r.argument {
@@ -620,37 +742,7 @@ impl<'a> Checker<'a, '_> {
                     c.session_guard = guard;
                     return Ok(a && b);
                 }
-                SwitchStatement(sw) => {
-                    let t = c.expr(&sw.discriminant, None)?;
-                    let mut left = match &t {
-                        T::Union(xs) => (**xs).clone(),
-                        _ => vec![t],
-                    };
-                    let orig = c.flow.facts.clone();
-                    let breaks = c.breaks.take();
-                    let mut ended = true;
-                    for case in &sw.cases {
-                        c.flow.facts = orig.clone();
-                        if let Some(test) = &case.test {
-                            let value = c.expr(test, None)?;
-                            left.retain(|t| t != &value);
-                            c.refine(&sw.discriminant, &value, true)?
-                        } else {
-                            left.clear()
-                        }
-                        ended = c.block(&case.consequent, expected, results)?;
-                    }
-                    if !left.is_empty() {
-                        return Err(c.error(sw.span, "non-exhaustive switch"));
-                    }
-                    let mut after = std::mem::replace(&mut c.breaks, breaks);
-                    if !ended {
-                        arrive(&mut after, &c.flow.facts);
-                    }
-                    let ends = after.is_none();
-                    c.flow.facts = after.unwrap_or_default();
-                    return Ok(ends);
-                }
+                SwitchStatement(sw) => return c.switch(sw, expected, results),
                 ForOfStatement(f) => {
                     let t = c
                         .expr(&f.right, None)?
@@ -660,7 +752,7 @@ impl<'a> Checker<'a, '_> {
                         return Err(c.bad(f.span, "declare a loop variable"));
                     };
                     let known = results.len();
-                    c.repeat(
+                    return c.repeat(
                         f.span,
                         |c| {
                             results.truncate(known);
@@ -671,7 +763,7 @@ impl<'a> Checker<'a, '_> {
                             c.statement(&f.body, expected, results)
                         },
                         |_| Ok(()),
-                    )?;
+                    );
                 }
                 ForStatement(f) => {
                     if let Some(init) = &f.init {
@@ -680,11 +772,11 @@ impl<'a> Checker<'a, '_> {
                                 c.variable(d)?;
                             }
                         } else if let Some(x) = init.as_expression() {
-                            c.expr(x, None)?;
+                            c.effects(x)?;
                         }
                     }
                     let known = results.len();
-                    c.repeat(
+                    return c.repeat(
                         f.span,
                         |c| {
                             results.truncate(known);
@@ -695,15 +787,15 @@ impl<'a> Checker<'a, '_> {
                         },
                         |c| {
                             if let Some(e) = &f.update {
-                                c.expr(e, None)?;
+                                c.effects(e)?;
                             }
                             Ok(())
                         },
-                    )?;
+                    );
                 }
                 WhileStatement(w) => {
                     let known = results.len();
-                    c.repeat(
+                    return c.repeat(
                         w.span,
                         |c| {
                             results.truncate(known);
@@ -711,18 +803,18 @@ impl<'a> Checker<'a, '_> {
                             c.statement(&w.body, expected, results)
                         },
                         |_| Ok(()),
-                    )?;
+                    );
                 }
                 DoWhileStatement(w) => {
                     let known = results.len();
-                    c.repeat(
+                    return c.repeat(
                         w.span,
                         |c| {
                             results.truncate(known);
                             c.statement(&w.body, expected, results)
                         },
                         |c| c.test_round(&w.test),
-                    )?;
+                    );
                 }
                 DebuggerStatement(_)
                 | ForInStatement(_)
@@ -745,5 +837,31 @@ impl<'a> Checker<'a, '_> {
             }
             Ok(false)
         })
+    }
+}
+
+/// Whether the type has one value.
+fn single(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        T::Literal(_) | T::Numeric(_) | T::IntLiteral(_) | T::Boolean(_) | T::Undefined | T::Null
+    )
+}
+
+/// Whether the cases of a `switch` can name every value of the type. A string
+/// or a number can always have another value.
+pub(crate) fn finite(ty: &Ty) -> bool {
+    alternatives(ty).iter().all(single)
+}
+
+/// The types that a test for equality tells apart.
+fn alternatives(ty: &Ty) -> Vec<Ty> {
+    match ty {
+        T::Union(cases) => cases.to_vec(),
+        T::Bool => vec![T::Boolean(false), T::Boolean(true)],
+        T::Optional(value) => [alternatives(value), vec![T::Undefined]].concat(),
+        T::Nullable(value) => [alternatives(value), vec![T::Null]].concat(),
+        T::Parameter(_, Some(bound)) => alternatives(bound),
+        _ => vec![ty.clone()],
     }
 }
