@@ -18,6 +18,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A private field can be exported under its own name.",
     "`isSyncing` accepts a member of a referenced instance.",
     "Dates are read and written by a module that also holds `Temporal`.",
+    "A child cannot take a list whose rows have no fields and no `interface`.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.

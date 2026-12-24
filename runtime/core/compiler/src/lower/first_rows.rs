@@ -105,7 +105,7 @@ impl<'a> Lower<'a, '_> {
                         };
                         format!("its rows are {own} and the rows of `{source}` are {other}")
                     }
-                    _ => "the type of its rows is not an `interface`".into(),
+                    _ => "the rows of the two lists do not have the same `interface`".into(),
                 }
             }
             None => "it can be absent or `null`".into(),

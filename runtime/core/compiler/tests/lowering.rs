@@ -13205,7 +13205,7 @@ export const Page = pattern((s: PatternState<{{ {own} }}>) => ({{
     let links = "saved: Default<Link[], []>";
     linked(&page("links: Link[]", links));
     linked(&page("links?: Link[]", "saved?: Link[]"));
-    let types = "the type of its rows is not an `interface`";
+    let types = "the rows of the two lists do not have the same `interface`";
     let interfaces = "its rows are `Link` and the rows of `saved` are `Item`";
     for (child, own, reason) in [
         (
@@ -13214,6 +13214,8 @@ export const Page = pattern((s: PatternState<{{ {own} }}>) => ({{
             types,
         ),
         ("links: Alias[]", "saved: Default<Alias[], []>", types),
+        // The rows have no fields that could differ.
+        ("links: {}[]", "saved: Default<{}[], []>", types),
         ("links: Link[]", "saved: Default<Item[], []>", interfaces),
         // The child takes the rows of `other`, which has a default.
         (
