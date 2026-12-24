@@ -81,11 +81,15 @@ impl Attempt {
         Self { key, taken }
     }
 
-    /// An attempt that has evaluated the rules for `causes`.
+    /// An attempt that has evaluated the rules for `causes`. An event of the one
+    /// with the ID `deferred` is over a rule's allowance.
     #[cfg(test)]
-    pub(super) fn after(key: Key, causes: Vec<PendingRule>) -> Self {
+    pub(super) fn after(key: Key, causes: Vec<PendingRule>, deferred: Option<i64>) -> Self {
         let attempt = Self::new(key);
-        attempt.taken.lock().unwrap().causes = causes;
+        let mut taken = attempt.taken.lock().unwrap();
+        taken.causes = causes;
+        taken.deferred = deferred.map(|id| (id, 0, 0));
+        drop(taken);
         attempt
     }
 
@@ -183,9 +187,8 @@ impl Shared {
         })
     }
 
-    /// Leaves the rules of `consumer` in the queue, which keeps them until a
-    /// restart. The effects of the space wait until it is opened again, as after
-    /// a wave that failed.
+    /// Leaves the rules of `consumer` in the queue, which keeps them. The effects
+    /// of the space wait until it is opened again, as after a wave that failed.
     fn keep_queued(&self, consumer: SpaceId) {
         self.failed_effects.lock().unwrap().insert(consumer);
     }
@@ -208,14 +211,16 @@ impl Shared {
         stay
     }
 
-    /// Lets the rules of `consumer` run for the queued change `cut`.
+    /// Lets the rules of `consumer` run for the change `cut`, which was queued
+    /// with this ID. They run once more if they failed for it before.
     pub(in crate::directory) fn watch_run(
         self: &Arc<Self>,
         consumer: SpaceId,
-        cut: RuleCut,
+        (id, cut): (i64, RuleCut),
         peer: Option<Arc<Peer>>,
     ) {
         let mut waves = self.waves.lock().unwrap();
+        waves.owned.remove(&id);
         self.start_run(&mut waves, consumer, cut, peer);
     }
 
@@ -429,18 +434,12 @@ impl Shared {
         let taken = std::mem::take(&mut *attempt.taken.lock().unwrap());
         let (causes, deferred) = (taken.causes, taken.deferred);
         let mut waves = self.waves.lock().unwrap();
-        let queued = match self.unowned_rules(&waves, key) {
-            Ok(queued) => queued,
+        let (queued, unread) = match self.unowned_rules(&waves, key) {
+            Ok(queued) => (queued, false),
+            // The changes of the attempt are still known.
             Err(error) => {
                 crate::auth::log_error("Cannot settle rules", error);
-                // Their events can be sent already. After a fence they run when the
-                // spaces open again.
-                if !self.fenced(consumer) && !self.fenced(source) {
-                    waves.owned.extend(causes.iter().map(|cause| cause.id));
-                }
-                self.keep_queued(consumer);
-                waves.runs.waiting.remove(&key);
-                return Settled::Ended;
+                (causes.clone(), true)
             }
         };
         if self.fenced(consumer) || self.fenced(source) {
@@ -462,8 +461,13 @@ impl Shared {
         let mut failed = matches!(refreshed, Refreshed::Failed);
         if !failed {
             done.retain(|&id| deferred.is_none_or(|(deferred, ..)| id != deferred));
-            let kept = deferred.map_or(Ok(()), |(id, depth, _)| self.catalog.keep_depth(id, depth));
-            if let Err(error) = kept.and_then(|()| self.catalog.finish_rules(&done)) {
+            let keep = |(id, depth, _)| self.catalog.keep_depth(id, depth);
+            if unread {
+                failed = true;
+            } else if let Err(error) = deferred
+                .map_or(Ok(()), keep)
+                .and_then(|()| self.catalog.finish_rules(&done))
+            {
                 crate::auth::log_error("Cannot settle rules", error);
                 failed = true;
             }

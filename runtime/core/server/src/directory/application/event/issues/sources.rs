@@ -134,9 +134,11 @@ impl Live {
     /// Queues another evaluation of the rules here for each space that a trigger
     /// query has to read again, as if that space had changed now. These are the
     /// `occupied` spaces, and those of the spaces `added` to the record that
-    /// changed after the query read them: that commit found no rule to run. For
-    /// the others that were `added`, the catalog gets the cut that was read. Each
-    /// has the writer and the depth of the evaluation here.
+    /// changed after the query read them: that commit found no rule to run. The
+    /// same holds for a commit in a space that the query could not read, if the
+    /// record did not have that space. For the others that were `added`, the
+    /// catalog gets the cut that was read. Each has the writer and the depth of
+    /// the evaluation here.
     pub(super) fn evaluate_later(
         &self,
         added: &BTreeSet<SpaceId>,
@@ -170,9 +172,14 @@ impl Live {
                 Ok(_permit) => directory.last_cut(source),
                 // The rules run once the sealed space is open again. Nothing here
                 // opens its files until then, so without a head they run for the
-                // cut that was read.
-                Err(GateRefusal::GateClosed { current: Some(_) }) if changed => {
-                    let read = read.and_then(|read| {
+                // cut that was read, or for the first one of all.
+                Err(GateRefusal::GateClosed { current: Some(_) })
+                    if changed
+                        || read.is_none()
+                            && (added.contains(&source)
+                                || !directory.catalog.watching_rules(source)?.contains(&space)) =>
+                {
+                    let read = read.map_or(Some((0, 0)), |read| {
                         let position = read.cut.space_position()?;
                         Some((read.basis.generation, position))
                     });
@@ -198,8 +205,8 @@ impl Live {
                 generation,
                 position,
             };
-            directory.catalog.queue_later(space, cut, chain)?;
-            directory.watch_run(space, cut, self.application.writer.upgrade());
+            let id = directory.catalog.queue_later(space, cut, chain)?;
+            directory.watch_run(space, (id, cut), self.application.writer.upgrade());
         }
         Ok(())
     }
