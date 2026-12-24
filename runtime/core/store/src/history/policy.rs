@@ -124,6 +124,7 @@ pub(super) struct Policy {
     staged: Vec<FactoredLabel>,
     ids: HashMap<FactoredLabel, LabelClassId>,
     pub failures: Vec<FloorFailure>,
+    retained: std::sync::Arc<binding::RetainedDeclarations>,
 }
 
 impl Policy {
@@ -131,12 +132,16 @@ impl Policy {
         let labels = LabelStore::open(store)?;
         let mut relations = BTreeMap::new();
         let mut declarations = PolicySet::new();
-        for plan in store.retained_declarations()?.iter() {
+        // A lineage whose running plan does not decode has no declarations
+        // here, so no undo, merge or event on a branch can write its rows.
+        let retained = store.retained_declarations()?;
+        for plan in &retained.plans {
             let lineage = plan.lineage;
-            if let Some(head) = store.active_plan(lineage)?
-                && head != plan.hash
-            {
-                continue;
+            match store.active_plan(lineage)? {
+                Some(head) if head != plan.hash => continue,
+                // Another plan can declare the relation differently.
+                None if !retained.complete(lineage) => continue,
+                _ => {}
             }
             for (&relation, def) in &plan.relations {
                 let key = RelationKey { lineage, relation };
@@ -164,6 +169,7 @@ impl Policy {
             staged: vec![],
             ids: HashMap::new(),
             failures: vec![],
+            retained,
         };
         for (&key, def) in changes {
             policy.propose(key, def.clone())?;
@@ -284,10 +290,15 @@ impl Policy {
         writing: bool,
     ) -> Result<Label> {
         let relation = location.relation;
-        let def = self
-            .relations
-            .get(&relation)
-            .ok_or(Error::AmbiguousPlan(relation))?;
+        let def = self.relations.get(&relation).ok_or_else(|| {
+            let lineage = relation.lineage;
+            let declared = self.relations.keys().any(|key| key.lineage == lineage);
+            if declared || self.retained.complete(lineage) {
+                Error::AmbiguousPlan(relation)
+            } else {
+                Error::Undecoded(lineage)
+            }
+        })?;
         let p = &def.policies;
         if writing
             && (p.authorized_writers.is_some()
