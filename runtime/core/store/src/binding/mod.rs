@@ -2463,6 +2463,23 @@ impl Snapshot<'_> {
         self.db.record_build();
     }
 
+    /// The fields of the table, if they are not the ones that `def` declares.
+    /// A later plan of the lineage can have added or removed some.
+    pub fn other_fields(
+        &self,
+        key: RelationKey,
+        def: &commonfabric_core_ir::plan::RelationDef,
+    ) -> Option<BTreeSet<u32>> {
+        let fields = &self.catalog.schemas.get(&key)?.fields;
+        (!fields.keys().eq(def.fields.keys().map(|id| &id.0)))
+            .then(|| fields.keys().copied().collect())
+    }
+
+    /// The executable of this lineage's latest committed installation.
+    pub fn active_plan(&self, lineage: LineageId) -> Result<Option<PlanHash>> {
+        active_plan(self.db, lineage)
+    }
+
     /// The physical indexes whose classes an event must supply.
     pub fn indexes(&self, key: RelationKey) -> Result<Vec<Index>> {
         Ok(self

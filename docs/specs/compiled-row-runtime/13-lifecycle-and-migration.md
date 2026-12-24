@@ -348,6 +348,14 @@ that space's queue.
   plan. An upgrade is one event and moves them together. No instance names
   a plan of its own, and none is upgraded or held back alone, so a space
   holds one layout of the pattern's relations and one set of its handlers.
+  Where an instance that a handler created does run an earlier plan, its
+  tables have the fields of the installed one. It does not see a field that
+  only the installed plan has. A row that it changes keeps the value and the
+  label of such a field. A row that it adds has the default, with the label
+  that the save gave to the rows it converted. An event that would add a row
+  without a value for a required field is refused with `unavailable`. A field
+  that the save removed has the default of the earlier plan. Without one, only
+  what reads that field is unavailable.
 - **LIFE-16.** An upgrade of a space that holds real data is first run on a
   branch or on a writable copy, following
   [the rehearsal procedure](../../development/space-clone-rehearsal.md).
@@ -938,6 +946,8 @@ an outcome, a retry key, and a place in the batch log
   holds, each handler input, an empty value, and each text-matching rule of
   the original.
 - **T-LIFE-10. Migration cases.** Each case in the migration table passes.
+  After each save that adds or removes a field, an instance that still runs the
+  earlier plan shows its rows, and its handlers change and add some (LIFE-15).
 - **T-LIFE-11. Tools.** A tool's session reads only what its principal may
   read. A write by a tool has an ingress identifier and an outcome. The
   inspector's output for a space equals what the server reads for an

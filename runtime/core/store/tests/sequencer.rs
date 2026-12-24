@@ -807,6 +807,53 @@ fn a_file_of_another_space_refuses_only_the_event_that_stores_it() -> Result<()>
     Ok(())
 }
 
+/// The writer can run a plan with other fields or indexes than the table has.
+#[test]
+fn a_row_that_its_table_cannot_hold_refuses_only_its_event() -> Result<()> {
+    let mut plan = plan();
+    let relation = plan.relations.get_mut(&RELATION.relation).unwrap();
+    relation.fields.get_mut(&FieldId(1)).unwrap().ty.optional = false;
+    let TypeDef::Row { fields } = &mut plan.types[4] else {
+        unreachable!()
+    };
+    fields.get_mut(&FieldId(1)).unwrap().optional = false;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("rows");
+    let mut store = Store::open(&path)?;
+    store.install_plan(&plan)?;
+    let changed = |number, change: &dyn Fn(&mut Row)| {
+        let mut row = row(number, 0, 1);
+        change(&mut row);
+        put(row)
+    };
+    let mut overlays = [
+        put(row(1, 0, 1)),
+        changed(2, &|row| drop(row.fields.remove(&1))),
+        changed(3, &|row| drop(row.fields.insert(1, Value::Bytes(vec![1])))),
+        changed(4, &|row| drop(row.fields.insert(99, Value::Int(1)))),
+        changed(5, &|row| drop(row.field_labels.insert(99, 0))),
+        changed(6, &|row| drop(row.visibility.remove(&ORDERED))),
+        put(row(7, 0, 1)),
+    ]
+    .into_iter();
+    let report = Sequencer::open(&mut store, BatchLimits::default())?.submit(
+        (1..=7).map(event).collect(),
+        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlays.next().unwrap()),
+        BatchOptions::default(),
+    )?;
+    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Unavailable));
+    let outcomes = (1..=7).map(|n| match n {
+        1 | 7 => (n, EventOutcome::Accepted(vec![1])),
+        _ => (n, refused.clone()),
+    });
+    assert_eq!(report.outcomes, outcomes.collect::<Vec<_>>());
+    drop(store);
+    let current = rows(&Store::open(&path)?);
+    let stored: Vec<_> = current[&RELATION].keys().copied().collect();
+    assert_eq!(stored, [id(1), id(7)]);
+    Ok(())
+}
+
 #[test]
 fn version_guard_refuses_a_version_ahead_of_its_partition() {
     let dir = tempfile::tempdir().unwrap();

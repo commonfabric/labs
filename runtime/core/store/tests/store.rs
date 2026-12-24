@@ -897,7 +897,7 @@ fn adding_a_field_keeps_projection_admission_covered() {
     reader.take_work();
     assert!(
         reader
-            .read(|s| s.projection_admitted(RELATION, &id(99), |class| class != WITHHELD))
+            .read(|s| s.projection_admitted(RELATION, &id(99), |_| true, |class| class != WITHHELD))
             .unwrap()
     );
     let work = reader.take_work();
@@ -906,11 +906,14 @@ fn adding_a_field_keeps_projection_admission_covered() {
     private.fields.insert(43, Value::Bytes(vec![1]));
     private.field_labels.insert(43, WITHHELD);
     store.write(|w| w.upsert(RELATION, &private)).unwrap();
-    assert!(
-        !reader
-            .read(|s| s.projection_admitted(RELATION, &id(99), |class| class != WITHHELD))
-            .unwrap()
-    );
+    // An instance on the earlier plan does not have the field.
+    for (reads, admitted) in [(43, false), (0, true)] {
+        let found = reader.read(|s| {
+            let reads = |field| field != 43 || reads == 43;
+            s.projection_admitted(RELATION, &id(99), reads, |class| class != WITHHELD)
+        });
+        assert_eq!(found.unwrap(), admitted);
+    }
 }
 
 /// Default keys need no dictionary entries. An unknown key class refuses
@@ -2290,7 +2293,7 @@ fn projection_seeks_skip_sibling_classes_after_a_store_upgrade() {
     reader.take_work();
     let classes = reader
         .read(|s| {
-            assert!(s.projection_admitted(RELATION, &id(99), |class| class != WITHHELD)?);
+            assert!(s.projection_admitted(RELATION, &id(99), |_| true, |class| class != WITHHELD)?);
             s.projection_classes(RELATION, ORDERED, 0, &id(99))
         })
         .unwrap();

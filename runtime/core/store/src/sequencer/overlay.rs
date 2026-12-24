@@ -245,7 +245,30 @@ pub(super) struct BatchRows {
 }
 
 impl BatchRows {
-    /// Merges one accepted event or final derive pass in upsert-then-delete order.
+    /// Brings the rows into the form of their tables, or says why a table
+    /// cannot hold one of them.
+    pub(super) fn fit(
+        &mut self,
+        snapshot: &Snapshot<'_>,
+        upserts: &mut [(RelationKey, Row)],
+    ) -> Result<std::result::Result<(), &'static str>> {
+        for (relation, row) in upserts {
+            let schema = match self.schemas.entry(*relation) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(load_schema(snapshot.db(), *relation)?),
+            };
+            let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
+            let fits = schema.normalize_values(&mut fields);
+            row.fields = fields.into_owned();
+            if let Err(reason) = fits.and_then(|()| schema.accepts_columns(row)) {
+                return Ok(Err(reason));
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    /// Merges one accepted event or final derive pass in upsert-then-delete
+    /// order. `fit` has prepared the rows.
     pub(super) fn merge(
         &mut self,
         snapshot: &Snapshot<'_>,
@@ -254,15 +277,6 @@ impl BatchRows {
         writes: RowWrites,
     ) -> Result<()> {
         for (relation, mut row) in writes.upserts {
-            let schema = match self.schemas.entry(relation) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(load_schema(snapshot.db(), relation)?),
-            };
-            let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
-            schema
-                .normalize_values(&mut fields)
-                .map_err(Error::Format)?;
-            row.fields = fields.into_owned();
             row.version = next_version(base, row.partition)?;
             let (change, prior) = change_entry(&mut self.changes, snapshot, (relation, row.id))?;
             if let Some(partition) = prior {

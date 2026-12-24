@@ -845,8 +845,10 @@ impl Viewer<'_> {
         snapshot: &Snapshot<'_>,
         key: RelationKey,
         owner: &[u8; 32],
+        def: &RelationDef,
     ) -> commonfabric_core_store::binding::Result<bool> {
-        snapshot.projection_admitted(key, owner, |id| self.admits_projection_class(id))
+        let reads = |id| def.fields.contains_key(&FieldId(id));
+        snapshot.projection_admitted(key, owner, reads, |id| self.admits_projection_class(id))
     }
 
     pub(crate) fn withheld_membership(

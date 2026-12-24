@@ -1169,6 +1169,19 @@ impl<'a> Sequencer<'a> {
             if let Some(reason) = verdict {
                 overlay.commit_decision.refuse(reason);
             }
+            // A row that its table cannot hold costs the event. Later the
+            // commit would fail, and with it the space. A replay repeats a
+            // commit that succeeded.
+            if overlay.commit_decision.applied()
+                && let Err(reason) = pending.rows.fit(snapshot, &mut overlay.upserts)?
+            {
+                if !matches!(mode, BatchMode::Live) {
+                    return Err(Error::Format(reason));
+                }
+                overlay
+                    .commit_decision
+                    .refuse(RefusalReason::class(ReasonClass::Unavailable));
+            }
             // The last event is always discarded on overflow. A singleton
             // bulk event therefore never copies its rows for recovery.
             if pending.events.len() + 1 < count {
@@ -1233,11 +1246,15 @@ impl<'a> Sequencer<'a> {
         }
 
         if let Some(derive) = options.derive.as_deref_mut() {
-            let derived = derive.finish(&BatchView {
+            let mut derived = derive.finish(&BatchView {
                 snapshot,
                 changes: &pending.rows.changes,
             })?;
             let handler_rows: BTreeSet<_> = pending.rows.changes.keys().copied().collect();
+            pending
+                .rows
+                .fit(snapshot, &mut derived.rows.upserts)?
+                .map_err(Error::Format)?;
             pending
                 .rows
                 .merge(snapshot, &self.state.durable, None, derived.rows)?;

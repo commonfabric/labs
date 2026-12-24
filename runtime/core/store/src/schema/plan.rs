@@ -419,6 +419,26 @@ impl Schema {
             .collect()
     }
 
+    /// Whether the table can hold the row, apart from the values themselves.
+    pub(crate) fn accepts_columns(&self, row: &crate::binding::Row) -> Result<(), &'static str> {
+        if row
+            .fields
+            .keys()
+            .chain(row.field_labels.keys())
+            .any(|id| !self.fields.contains_key(id))
+            || row.reference_labels.keys().any(|id| {
+                !self.fields.get(id).is_some_and(|field| field.reference)
+                    || !row.fields.contains_key(id)
+            })
+        {
+            return Err("Row contains a value or label outside its relation schema");
+        }
+        if row.visibility.len() != self.indexes.len() {
+            return Err("A row must carry exactly one visibility class per index");
+        }
+        Ok(())
+    }
+
     /// Validates the logical values and moves named paths into their own slots.
     pub(crate) fn normalize_values(
         &self,
@@ -547,13 +567,16 @@ impl Schema {
 
     /// Each projection class must be checked even when only one field of
     /// one row carries it. Keep field indexes sparse for inherited labels.
-    pub(crate) fn projection_labels(&self) -> impl Iterator<Item = (String, String)> + '_ {
+    pub(crate) fn projection_labels(
+        &self,
+        reads: impl Fn(u32) -> bool,
+    ) -> impl Iterator<Item = (String, String)> {
         [
             ("exist".to_owned(), "part=0".to_owned()),
             ("deriv".to_owned(), "part=0 AND deriv<>exist".to_owned()),
         ]
         .into_iter()
-        .chain(self.fields.keys().map(|id| {
+        .chain(self.fields.keys().filter(move |id| reads(**id)).map(|id| {
             (
                 format!("l_{id}"),
                 format!("part=0 AND l_{id}<>exist AND l_{id}<>deriv"),

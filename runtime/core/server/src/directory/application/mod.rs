@@ -10,6 +10,7 @@ mod context;
 mod demand;
 pub(crate) use demand::{Missing, Requests};
 pub(crate) mod inputs;
+mod layout;
 mod pattern;
 pub(super) use context::Edit;
 mod event;
@@ -1581,7 +1582,7 @@ impl Execution<'_> {
                     relation,
                 };
                 if !reader
-                    .read(|s| viewer.projection_admitted(s, key, &instance))
+                    .read(|s| viewer.projection_admitted(s, key, &instance, &plan.relations[&relation]))
                     .ok()?
                 {
                     return None;
@@ -1618,7 +1619,12 @@ impl Execution<'_> {
                         }
                         return relation_rows(snapshot, key).map(Some);
                     }
-                    if !viewer.projection_admitted(snapshot, key, &instance)? {
+                    if !viewer.projection_admitted(
+                        snapshot,
+                        key,
+                        &instance,
+                        &plan.relations[&relation],
+                    )? {
                         // A grant outside this space requires actor clearance only
                         // if Home supplies a fallback. Let the full load decide.
                         if viewer.has_read_grant && viewer.grant.is_none() {
@@ -1669,6 +1675,9 @@ impl Execution<'_> {
                     .map(|row| ConfirmedRow { relation, row }),
             );
         }
+        reader
+            .read(|s| layout::fit_earlier_plan(plan, s, &store, &mut rows))
+            .ok()?;
         if configured || installed.branch.is_some() {
             crate::exec_core::columns::defaults(plan, &mut rows).ok()?;
         } else if !plan.interface.field_scopes.is_empty() {

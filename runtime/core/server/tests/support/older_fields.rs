@@ -1,0 +1,262 @@
+//! Instances whose plan is older than the installed one, after a save that
+//! changed the fields of a list. All instances keep that list in one table,
+//! and the table has the fields of the installed plan.
+
+use super::instance_bindings::{instance, pattern, until};
+use super::*;
+use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_ir::{identity::Id, plan::RelationId};
+use commonfabric_core_store::{
+    binding::{Row, Store},
+    schema::RelationKey,
+};
+use std::collections::BTreeMap;
+
+/// A page that makes a card. The card has a list of its own, in the table of
+/// the page's list, because the page can also hand its list to a card.
+const PAGE: &str = r#"
+import {handler,pattern,type Confidential,type Default,type InstanceRef,type JSX,type PatternState,type PerSession,type PerUser,type Verb,UI} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+interface Bare {}
+interface Line {text:string; rank:number FIELD}
+interface Shown { add:Verb<void>; change:Verb<void>; turns:number; lines:{text:string}[]; [UI]:JSX.Element }
+type CardInput = {lines:Line[]; turns:Default<number,0> OWN};
+const add = handler<void,CardInput>((_,s)=>{ s.lines.push({text:"added", rank:5 VALUE}); });
+const change = handler<void,CardInput>((_,s)=>{
+    s.turns = s.turns + 1;
+    for (const line of s.lines) if (line.text === "first") line.rank = line.rank + 1;
+});
+export const Card = pattern<CardInput,Shown>((s:PatternState<CardInput>)=>({
+    add:add(s), change:change(s), turns:s.turns, lines:s.lines.map(line=>({text:line.text})), [UI]: <p>card</p>
+}));
+type State = {lines:Line[]; cards:Default<{piece:InstanceRef<Bare>}[],[]>};
+const keep = handler<void,State>((_,s)=>{
+    const piece:InstanceRef<Bare> = Card({lines:FIRST});
+    s.cards.push({piece});
+});
+const lend = handler<void,State>((_,s)=>{
+    const piece:InstanceRef<Bare> = Card({lines:s.lines});
+    s.cards.push({piece});
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    keep:keep(s), lend:lend(s), found:s.lines.map(line=>({text:line.text})), [UI]: <main>page</main>
+}));
+"#;
+
+/// The page with another field in each line, and `value` for it in new lines.
+fn page(field: &str, value: &str) -> String {
+    page_with(field, value, "", r#"[{text:"first", rank:7 VALUE}]"#)
+}
+
+/// `own` is a field of the card, and `first` the lines that a new card has.
+fn page_with(field: &str, value: &str, own: &str, first: &str) -> String {
+    PAGE.replace("FIRST", first)
+        .replace("FIELD", field)
+        .replace("VALUE", value)
+        .replace("OWN}", &format!("{own}}}"))
+        .replace("OWNER", &did(&id(1)))
+}
+
+/// A card that a page made, and the page that a save changes under it.
+struct Older {
+    dir: tempfile::TempDir,
+    server: Server,
+    owner: Socket,
+    target: Space,
+    lock: PlanLock,
+    revision: u64,
+    card: Space,
+}
+
+impl Older {
+    async fn new(source: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (mut owner, target) = setup(&server).await;
+        let lock = pattern(&mut owner, target, source, 30).await;
+        let app = instance(&mut owner, target, &lock, 41, &[]).await;
+        let before = ids(&super::rows(&mut owner, target, 9, None).await);
+        invoke_unit(&mut owner, app, "keep", 60).await;
+        let after = ids(&super::rows(&mut owner, target, 9, None).await);
+        let mut made = after.into_iter().filter(|id| !before.contains(id));
+        let card = (target.0, made.next().unwrap());
+        assert_eq!(made.next(), None);
+        Self {
+            dir,
+            server,
+            owner,
+            target,
+            lock,
+            revision: 1,
+            card,
+        }
+    }
+
+    async fn save(&mut self, source: String) {
+        let (saved, _) = save_message(
+            &mut self.owner,
+            SourceMessage::SavePattern {
+                request_id: 5,
+                space: self.target.0.to_vec(),
+                expected_plan_hash: None,
+                lock_mode: LockMode::Update,
+                bundle: SourceBundle {
+                    entry: "main.tsx".into(),
+                    modules: [("main.tsx".into(), source)].into(),
+                    lock: Some(self.lock.to_json().unwrap().into_bytes()),
+                },
+            },
+            options(
+                30 + self.revision as u8,
+                Condition::ExpectedRevision(self.revision),
+            ),
+        )
+        .await;
+        let SaveResult::Accepted { lock, .. } = saved else {
+            panic!("{saved:?}")
+        };
+        self.lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+        self.revision += 1;
+    }
+
+    /// Fails if the space was closed, because the call then has no outcome.
+    async fn call(&mut self, verb: &str, nonce: u8) {
+        invoke_unit(&mut self.owner, self.card, verb, nonce).await;
+    }
+
+    async fn shows(&mut self, view: &str, value: Value) {
+        let view = self.lock.views.active[&format!("entry#Card.{view}")];
+        let rows = super::rows(&mut self.owner, self.card, view, None).await;
+        let shown = contains_value(&rows, value.clone());
+        assert!(shown, "no {value:?} in {}", String::from_utf8_lossy(&rows));
+    }
+
+    async fn restart(self) -> Self {
+        self.server.stop().await;
+        let server = Server::start(self.dir.path(), 99).await;
+        let owner = server.connect(1).await;
+        Self {
+            server,
+            owner,
+            ..self
+        }
+    }
+
+    /// The stored rows that the card has in `relation`, in their order, and
+    /// the fields that the installed plan gives them.
+    async fn stored(&mut self, relation: &str) -> (Vec<Row>, BTreeMap<String, u32>) {
+        let relation = self.lock.relations.active[relation];
+        let space = sharded_path(&self.dir.path().join("directory/data"), self.target.0);
+        let store = Store::open(&space.join("space.sqlite")).unwrap();
+        let card = Id::from_bytes(self.card.1);
+        let head = store.read(|s| s.instance(card)).unwrap().unwrap();
+        let key = RelationKey {
+            lineage: head.lineage,
+            relation: RelationId(relation),
+        };
+        let mut rows = store.read(|s| s.scan_relation(key)).unwrap();
+        rows.retain(|row| row.owner == self.card.1);
+        rows.sort_by(|a, b| a.occurrence.cmp(&b.occurrence));
+        (rows, self.lock.fields[&relation].active.clone())
+    }
+}
+
+fn text(value: &str) -> Value {
+    Value::text(&value.into())
+}
+
+#[tokio::test]
+async fn an_older_instance_writes_rows_that_have_a_field_from_a_later_save() {
+    let mut older = Older::new(&page("", "")).await;
+    let mut tab = older.server.connect(1).await;
+    let view = older.lock.views.active["entry#Card.lines"];
+    subscribe(&mut tab, older.card, view).await;
+    let red = page(r#"; color:Default<string,"red">"#, "");
+    older.save(red).await;
+    older.shows("lines", text("first")).await;
+    older.call("add", 70).await;
+    older.shows("lines", text("added")).await;
+    // A tab that was open during the save shows the line too.
+    until(&mut tab, |frame, _| {
+        let mut deltas = frame.deltas.iter();
+        deltas.any(|d| contains_value(&d.delta, text("added")))
+    })
+    .await;
+    // Another default does not change the lines that exist, and neither does
+    // a card that writes to them.
+    let blue = page(r#"; color:Default<string,"blue">"#, "");
+    older.save(blue).await;
+    older = older.restart().await;
+    older.call("change", 71).await;
+    older.call("add", 72).await;
+    older.shows("turns", Value::number(1.0)).await;
+    let (rows, fields) = older.stored("entry#Page.lines").await;
+    let color = fields["color"];
+    let colors: Vec<_> = rows.iter().map(|row| row.fields[&color].clone()).collect();
+    assert_eq!(colors, ["red", "red", "blue"].map(|name| text(name)));
+    let labels = rows.iter().map(|row| row.field_labels[&color]);
+    assert_eq!(labels.collect::<std::collections::BTreeSet<_>>().len(), 1);
+    assert_eq!(rows[0].fields[&fields["rank"]], Value::number(8.0));
+}
+
+/// Each new line has the values and labels that the save gave to the first.
+#[tokio::test]
+async fn an_older_instance_writes_rows_as_a_save_converts_them() {
+    let mut older = Older::new(&page("", "")).await;
+    let mut lines = String::new();
+    for (n, field) in [
+        "; note?:string",
+        "; mine:PerUser<Default<number,3>>",
+        r#"; open:PerSession<Default<string,"no">>"#,
+        r#"; secret:Confidential<Default<string,"none">,Owner>"#,
+        "; piece?:InstanceRef<Bare>",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        lines += field;
+        let own = r#"; mood:Default<string,"calm">"#;
+        older.save(page_with(&lines, "", own, "s.lines")).await;
+        older.shows("lines", text("first")).await;
+        older.call("change", 70 + n as u8).await;
+        older.call("add", 80 + n as u8).await;
+    }
+    older = older.restart().await;
+    older.shows("turns", Value::number(5.0)).await;
+    older.shows("lines", text("added")).await;
+    older.call("add", 90).await;
+    let (rows, fields) = older.stored("entry#Page.lines").await;
+    assert_eq!(rows.len(), 7);
+    for (name, field) in &fields {
+        if ["text", "rank"].contains(&name.as_str()) {
+            continue;
+        }
+        for row in &rows[1..] {
+            assert_eq!(row.fields.get(field), rows[0].fields.get(field), "{name}");
+            assert_eq!(
+                row.field_labels.get(field),
+                rows[0].field_labels.get(field),
+                "{name}"
+            );
+        }
+    }
+    let label = |name: &str| rows[6].field_labels[&fields[name]];
+    assert_ne!(label("secret"), label("text"));
+    let (own, fields) = older.stored("entry#Card/PerSpace").await;
+    assert_eq!(own[0].fields[&fields["mood"]], text("calm"));
+}
+
+#[tokio::test]
+async fn an_older_instance_writes_rows_without_a_field_that_a_save_removed() {
+    let mut older = Older::new(&page("; note:string", r#", note:"n""#)).await;
+    older.save(page("", "")).await;
+    older.shows("lines", text("first")).await;
+    older.call("add", 70).await;
+    older.call("change", 71).await;
+    older = older.restart().await;
+    older.shows("lines", text("added")).await;
+    let (rows, fields) = older.stored("entry#Page.lines").await;
+    assert_eq!(rows.len(), 2);
+    assert!(!fields.contains_key("note"));
+    assert_eq!(rows[0].fields[&fields["rank"]], Value::number(8.0));
+}

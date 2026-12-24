@@ -45,7 +45,10 @@ use commonfabric_core_store::{
 };
 use std::collections::BTreeMap;
 
-use super::compose::{Effects, Trail};
+use super::{
+    compose::{Effects, Trail},
+    layout,
+};
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
@@ -2483,10 +2486,21 @@ impl Execution<'_> {
             {
                 return Err(ReasonClass::Invalid);
             }
+            let mut written: Vec<_> = rows
+                .iter()
+                .map(|((key, _), row)| client::ConfirmedRow {
+                    relation: key.relation,
+                    row: row.clone().into(),
+                })
+                .collect();
+            self.reader
+                .borrow_mut()
+                .read(|s| layout::fit_earlier_plan(plan, s, &projection.classes, &mut written))
+                .map_err(|_| ReasonClass::Unavailable)?;
             // The setter is public. Carry forward any certificates on the
             // unchanged fields before recomputing the displayed disclosures.
             let mut mapped = BTreeMap::new();
-            for &id in rows.values().flat_map(|row| row.field_labels.values()) {
+            for &id in written.iter().flat_map(|r| r.row.field_labels.values()) {
                 if id != self.application.public
                     && let std::collections::btree_map::Entry::Vacant(slot) = mapped.entry(id)
                 {
@@ -2505,12 +2519,7 @@ impl Execution<'_> {
                 &mut projection.world,
                 &projection.policy,
                 plan,
-                rows.iter()
-                    .map(|((key, _), row)| client::ConfirmedRow {
-                        relation: key.relation,
-                        row: row.clone().into(),
-                    })
-                    .collect(),
+                written,
                 &mapped,
                 &projection.labels.public(),
                 &Default::default(),
@@ -2903,24 +2912,29 @@ impl Execution<'_> {
                     if row.visibility.get(&index) != Some(&class) {
                         return Err(Refusal::Refused);
                     }
-                    for &id in row
-                        .field_labels
-                        .values()
-                        .chain([&row.labels.existence, &row.labels.derived])
-                    {
-                        if let std::collections::btree_map::Entry::Vacant(slot) = mapped.entry(id) {
-                            let label = super::bindings::portable(
-                                super::cursor::resolved_class(&classes, id)
-                                    .ok_or(Refusal::Refused)?,
-                            )
-                            .ok_or(Refusal::Refused)?;
-                            slot.insert(dictionary.intern(label).map_err(|_| Refusal::Refused)?);
-                        }
-                    }
                     selected.push(client::ConfirmedRow {
                         relation,
                         row: row.into(),
                     });
+                }
+            }
+            self.reader
+                .borrow_mut()
+                .read(|s| layout::fit_earlier_plan(plan, s, &classes, &mut selected))
+                .map_err(|_| Refusal::InvalidInput)?;
+            for client::ConfirmedRow { row, .. } in &selected {
+                for &id in row
+                    .field_labels
+                    .values()
+                    .chain([&row.labels.existence, &row.labels.derived])
+                {
+                    if let std::collections::btree_map::Entry::Vacant(slot) = mapped.entry(id) {
+                        let label = super::bindings::portable(
+                            super::cursor::resolved_class(&classes, id).ok_or(Refusal::Refused)?,
+                        )
+                        .ok_or(Refusal::Refused)?;
+                        slot.insert(dictionary.intern(label).map_err(|_| Refusal::Refused)?);
+                    }
                 }
             }
             let mut page = commonfabric_core_exec::World::default();
@@ -3857,7 +3871,7 @@ impl Execution<'_> {
                     && plan.interface.field_scopes.get(&FieldUse {relation:key.relation, field:*field}) == Some(&Scope::PerSession)));
         let singletons: std::collections::BTreeSet<_> =
             policy.inputs.values().map(|f| f.relation).collect();
-        let mut indexes = BTreeMap::new();
+        let mut tables = BTreeMap::new();
         for k in changed {
             if borrowed.contains(&k.relation) {
                 return Err(ReasonClass::Policy);
@@ -3939,8 +3953,11 @@ impl Execution<'_> {
                 .row_order
                 .get(&k)
                 .map(|(i, _)| i.to_be_bytes().to_vec());
-            stored.fields.clear();
-            stored.field_labels.clear();
+            // An instance on an earlier plan leaves the fields as they are
+            // that only a later plan has.
+            let unknown = |id: &u32| !def.fields.contains_key(&FieldId(*id));
+            stored.fields.retain(|id, _| unknown(id));
+            stored.field_labels.retain(|id, _| unknown(id));
             stored.labels.existence = class(&row.existence)?;
             for (&field, v) in &row.fields {
                 let column = FieldUse {
@@ -4072,18 +4089,21 @@ impl Execution<'_> {
             if session_only {
                 continue;
             }
-            let keys = match indexes.entry(relation) {
+            let layout = match tables.entry(relation) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::btree_map::Entry::Vacant(e) => e.insert(
-                    self.reader
-                        .borrow_mut()
-                        .read(|s| s.indexes(relation))
-                        .map_err(|_| ReasonClass::Invalid)?,
-                ),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    let plans = installed
+                        .branch
+                        .is_none()
+                        .then_some(&self.application.plans);
+                    let mut reader = self.reader.borrow_mut();
+                    e.insert(layout::Layout::load(&mut reader, plans, relation, def)?)
+                }
             };
+            let def = layout.fit(def, &mut stored, &classes)?;
             let mut staged = staged_labels.borrow_mut();
             let first = classes.next_class(0).map_err(|_| ReasonClass::Policy)?;
-            for &index in keys.iter() {
+            for &index in &layout.indexes {
                 let shape = stored
                     .index_label(def, index, |id| {
                         classes
