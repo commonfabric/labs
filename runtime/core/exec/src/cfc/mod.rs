@@ -308,6 +308,20 @@ pub(crate) fn observe(
         .map_err(|_| Refusal::Refused)
 }
 
+/// Adds the label that the plan declares for the place of a value.
+pub(crate) fn declare(
+    labels: &mut LabelDictionary,
+    value: &TimedLabel,
+    declared: &TimedLabel,
+) -> Result<TimedLabel, Refusal> {
+    if declared == &labels.public() {
+        return Ok(value.clone());
+    }
+    labels
+        .declare(value, declared)
+        .map_err(|_| Refusal::Refused)
+}
+
 /// The label of a read of a whole collection. The read is refused if the host
 /// left out one of the rows (LABEL-39).
 pub(crate) fn membership(
@@ -385,7 +399,7 @@ pub(crate) fn project_label(
     {
         return Err(Cause::Integrity.refused());
     }
-    observe(labels, stored, declared)
+    declare(labels, stored, declared)
 }
 
 /// Compares trusted worlds for a conservative viewer class at the current position.

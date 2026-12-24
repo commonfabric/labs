@@ -185,11 +185,14 @@ request with progress enabled, the worker sends the latest `report_progress`
 message in each interval. A refused progress write leaves the run in flight. The
 worker intersects the profile's read bound with the request's `readCeiling`
 before opening the run and writing to the queue. In a space that not everyone
-can read, the worker reads the queue as the requester, and the prompt and inputs
-carry the space's readers. A profile with a public ceiling then fails a
-structured request before the first model request, and leaves a request of the
-direct protocol pending with a message in the log. A structured request supplies
-the schema that `submit_result` must satisfy.
+can read, the worker reads the queue as the requester, and every part of the
+prompt and the inputs carry the space's readers. A profile with a public ceiling
+then fails a structured request before the first model request, and leaves a
+request of the direct protocol pending with a message in the log. A structured
+request supplies the schema that `submit_result` must satisfy. The schema is the
+pattern's text, so the model reads it in a part of the prompt. That part has the
+response label of the request, or none where the response label is public and
+everyone can read the space.
 
 The requester can stop a request with the pattern's `cancel` verb or
 [`cf agent cancel`](../../../../docs/development/cf.md#agent-requests). The
@@ -421,15 +424,15 @@ cargo test --locked -p harness-binary
 
 # A harness with each defect (T-HTEST-2) and the interruption sweep
 # (T-HTEST-8).
-cargo test --locked -p harness-binary --features faults --test faults
+cargo test --locked --workspace --features harness-binary/faults --test faults
 
 # Harness time (T-HTEST-1). It needs a machine with little other work: the
 # figures of a busy one spread by more than the 5 ms a step it looks for, and
 # the test fails. Continuous integration does not run it.
-cargo test --locked -p harness-binary --features faults --test clock
+cargo test --locked --workspace --features harness-binary/faults --test clock
 
 # A release has no defect. It builds one.
-cargo test --locked -p harness-binary --test release -- --ignored
+cargo test --locked --workspace --test release -- --ignored
 ```
 
 The feature `faults` adds the option `--fault` to `serve` and `run`. A build
@@ -438,7 +441,7 @@ without debug assertions refuses to compile with it, so no release has it.
 To look at one scenario by hand:
 
 ```sh
-cargo build -p harness-binary -p harness-kit
+cargo build --locked --workspace --bin cf-harness --bin harness-kit
 HARNESS_KIT_DUMP=dump target/debug/harness-kit run \
   --binary target/debug/cf-harness finish-ends-the-turn-with-its-message
 ```

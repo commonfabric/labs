@@ -206,11 +206,15 @@ impl<'a> Graph<'a, '_> {
         }
     }
 
+    /// Whether a name comes from the pattern language. The compiler's own
+    /// module imports nothing, so it has no analysis.
     pub fn author(&self, file: &str, span: Span, name: &str) -> bool {
-        self.analysis[file]
-            .references
-            .iter()
-            .any(|r| r.start == span.start && r.end == span.end && r.export == name)
+        self.analysis.get(file).is_some_and(|analysis| {
+            analysis
+                .references
+                .iter()
+                .any(|r| r.start == span.start && r.end == span.end && r.export == name)
+        })
     }
 
     pub fn initializer(&self, key: &Key) -> Option<&'a Expression<'a>> {

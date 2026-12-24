@@ -95,6 +95,77 @@ remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
 
+## Write a loop
+
+A handler or a function at module scope can use `for (const item of items)`,
+`for (let i = 0; i < items.length; i++)`, `while` and `do ... while`. `break`
+leaves the innermost loop, and `continue` starts its next pass. In a `switch`,
+`break` leaves the `switch` and `continue` goes on with the loop around it.
+
+In the body of a pattern, the only loop is `for (const x of list)`, which may
+fill a `Map` or `Set` made in the body with `set`, `add` and `delete`. Its list
+and conditions count as read by every export. Put a loop over private data in a
+function at module scope if other exports must stay public. The body cannot
+assign a variable, so a view that needs another loop, such as a counted `for`,
+calls a function that has it.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+type State = { words: Default<number, 0> };
+
+function countWords(text: string): number {
+  let words = 0;
+  let inWord = false;
+  for (let i = 0; i < text.length; i++) {
+    if (text.slice(i, i + 1) === " ") {
+      inWord = false;
+      continue;
+    }
+    if (!inWord) words++;
+    inWord = true;
+  }
+  return words;
+}
+
+const read = handler<{ lines: string[] }, State>(({ lines }, state) => {
+  for (const line of lines) {
+    if (line === "END") break;
+    state.words += countWords(line);
+  }
+});
+
+export default pattern((state: PatternState<State>) => ({
+  words: state.words,
+  read: read(state),
+}));
+```
+
+A loop that does not end uses up the budget of its event. The event is refused
+and changes nothing. In a function whose result a view uses, such a loop refuses
+the query of that view with `Limit`.
+
+Labels are not supported. To leave two loops at once, move the inner loops to a
+function and leave them with `return`. In place of `for ... in`, write
+`for (const key of Object.keys(record))`. The keys come in the order of their
+names, as in `JSON.stringify`, and not in the order in which the record was
+written. Declare variables with `const` or `let`, not `var`.
+
+End a function that returns a value with `return`, also after a loop that only
+`return` leaves. Inside a `switch`, set a variable and return it afterwards.
+
+A `break`, `continue` or `return` that depends on a private value makes the
+rest of the loop, its later passes and the statements after the loop depend on
+that value too. A write there to a field with more readers is refused. A write
+before the jump is refused as well, because all writes of an event are checked
+together after its last statement.
+
 ## Create an instance in a handler
 
 Call a pattern in a handler to create an instance of it, and keep the reference
@@ -166,6 +237,13 @@ collection can change them. The server refuses a change from the new instance
 with `policy`. Neither pattern may give that collection a default, and both
 declare it as a list of the same `interface`. The creating pattern can have only
 one list of that `interface`.
+
+A view can also pass a collection to a child, as in
+`<Reviews reviews={s.reviews} />`. Both then declare a list of the same
+`interface`, and the child gives it no default. To share the rows, neither list
+may be optional or allow `null`, and the list of the parent may not be a `Wish`.
+If the patterns are in two files, export the `interface` from one and import it
+in the other.
 
 A new instance starts with public data only:
 
@@ -245,6 +323,12 @@ when the reader has no access to it or the provider fails. For example,
 `isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the
 rest of the page. Without the test, the whole page is unavailable to a reader
 who has no access. If the provider failed, only what shows the title is empty.
+
+The provider can be in a space on another server, whose value takes a moment to
+arrive. `isSyncing(state.board.title)` is true while the value is loading and
+while its server cannot be reached. `isUnavailable` is true then too, so test
+`isSyncing` first, and show "Loading…" for a value that is on its way. Every
+other reason, such as a reader without access, leaves `isSyncing` false.
 
 A provider can itself read an instance in another space. Such a chain can
 pass through 16 spaces. An instance beyond that, or one that lies in a space
@@ -373,6 +457,101 @@ Parse text in the handler that receives it, and store the result. The sender
 then learns at once that the text does not match, and a view reads the stored
 value instead of parsing the text again.
 
+## Read and compute with dates
+
+Use the standard `Temporal` types. `Temporal.Instant` is a point in time,
+`Temporal.PlainDate` a day without a time or a zone, `Temporal.PlainDateTime` a
+day and a time without a zone, and `Temporal.ZonedDateTime` an instant with the
+time zone in which to read it.
+Declare a field with one of them, and compute with `add`, `until` and the other
+methods. `decode` reads a text that may not be a date, such as the `Date` header
+of a mail:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  decode,
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Mail {
+  subject: string;
+  sent: Temporal.Instant;
+}
+
+type State = {
+  zone: Default<string, "Europe/Zurich">;
+  mails: Default<Mail[], []>;
+  problem: Default<string, "">;
+};
+
+const receive = handler<{ subject: string; date: string }, State>(
+  ({ subject, date }, s) => {
+    const sent = decode<Temporal.Instant>(date);
+    if (sent.status === "fulfilled") {
+      s.mails.push({ subject, sent: sent.value });
+    } else {
+      s.problem = sent.reason;
+    }
+  },
+);
+
+export default pattern((s: PatternState<State>) => ({
+  receive: receive(s),
+  problem: s.problem,
+  mails: s.mails
+    .toSorted((a, b) => Temporal.Instant.compare(b.sent, a.sent))
+    .slice(0, 50)
+    .map((mail) => {
+      const local = mail.sent.toZonedDateTimeISO(s.zone);
+      return {
+        subject: mail.subject,
+        day: local.toPlainDate().toString(),
+        answerBy: local.toPlainDate().add({ days: 3 }).toString(),
+      };
+    }),
+}));
+```
+
+`decode<Temporal.Instant>` reads ISO 8601 with an offset, such as
+`2026-12-23T10:00:00+01:00`, and the dates of mail, such as
+`Wed, 23 Dec 2026 10:00:00 +0100 (CET)`. It reads no other form. A mail that
+names its zone by letters other than `GMT`, `UT` and the North American ones is
+read as UTC, as RFC 5322 suggests, because such letters are ambiguous. An
+unreadable text gives a `reason` that does not repeat it. `from`, for example
+`Temporal.PlainDate.from("2026-12-23")`, refuses the event instead, so use it for
+texts that you wrote yourself.
+
+- There is no `Temporal.Now`. A handler gets the time of its event in seconds:
+  `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)`. A view gets the
+  start of the current period: [Show what depends on the time of
+  day](#show-what-depends-on-the-time-of-day).
+- `pattern((s, { utcDay }) => ...)` gives a view the present day in UTC, in days
+  since 1970. `new Temporal.PlainDate(1970, 1, 1).add({ days: utcDay })` is its
+  date.
+- Compare with `equals` or `Temporal.Instant.compare(a, b)`. `===`, `<` and
+  `if (date)` are compile errors. Test a date that can be absent with
+  `date !== undefined`.
+- Write `date.toString()`, or a text of its parts, to show a date in a view.
+- Instants keep milliseconds.
+- One event can read the dates of about 100 mails, and has little budget left
+  after that. Send a longer page in several events.
+- A time zone that the runtime does not know fails: the view above would be
+  unavailable. A handler that stores the name of a zone from outside can call
+  `toZonedDateTimeISO` with it first, which refuses the event.
+- A caller outside a pattern, such as the command line, sends and gets an instant
+  as its milliseconds since 1970, a plain date as its days since 1970, and a
+  zoned date and time as `{ instant, zone }`.
+- Instants, plain dates, and plain dates with a time are stored as numbers that
+  count different things. When a new version of a pattern changes a field from
+  one of these types to another, the stored numbers stay and mean another date,
+  and nothing reports it. Add a new field instead.
+
+LANG-165 lists the members that a pattern has.
+
 ## Convert bytes and text
 
 Services often send bytes as base64 text. Convert it to a `Uint8Array`, and
@@ -469,6 +648,64 @@ server has run the handler. Such a handler cannot change `PerSession` state,
 which only the browser has: clear a draft in another handler. One handler run
 can store about 450,000 bytes of Markdown, which is far more than an ordinary
 page has. LANG-144 lists what is kept.
+
+## Take a text apart
+
+`match` gives the first match of a regular expression without the flag `g`, or
+`null`. Read its groups by number or by name:
+
+```tsx
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  year: Default<string, "">;
+  zone: Default<string, "">;
+  tags: Default<string[], []>;
+}
+
+const read = handler<{ text: string }, State>(({ text }, state) => {
+  const date = text.match(/^(\d{4})-\d\d-\d\d(?<zone>Z|[+-]\d+)?/);
+  if (date) {
+    state.year = date[1];
+    state.zone = date.groups?.zone ?? "unknown";
+  }
+  state.tags = [...text.matchAll(/#(\w+)/g)].map((tag) => tag[1]);
+});
+
+export default pattern((state: PatternState<State>) => ({
+  year: state.year,
+  zone: state.zone,
+  tags: state.tags,
+  read: read(state),
+}));
+```
+
+`date[1]` is a `string`, because every match has that group. A match can leave
+out the group `zone`, so its type is `string | undefined`. Write the number of
+a group as a constant.
+
+A regular expression reads a text of at most 4,096 UTF-16 code units, and a
+longer one ends the event. Split it first, for example by lines with
+`text.split("\n")`.
+
+`??` keeps `null`. For the array of all matched texts write
+`text.match(/a/g) || []`. After `?.` use `??`, as in
+`text.match(/a(b)/)?.[1] ?? ""`.
+
+`text[i]` is `undefined` if the text ends before, so its type is
+`string | undefined`. `text.charAt(i)` gives `""` there.
+
+`Math.exp`, `Math.log`, `Math.pow` and `Math.hypot` give the same digits on every
+device. The last digit can differ from the one that a browser gives.
+
+The [standard library table](../../specs/compiled-row-runtime/02-pattern-language.md#the-standard-library)
+lists the methods of texts, numbers, arrays and records, and which of them the
+compiler still refuses.
 
 ## Read a response and its headers
 
@@ -802,6 +1039,49 @@ with `const role = myRole()`. Show ordinary editing controls when
 `role === "owner" || role === "writer"`. Use `role === "owner"` only for
 controls bound to `RequiresOwner` handlers.
 
+## Show what depends on the time of day
+
+A page gets the time from the second argument of the pattern body. This page
+lists the slots that start after the current quarter of an hour began:
+
+```tsx
+// Shown as a compiled pattern.
+import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+
+type Slot = { label: string; start: number };
+
+export default pattern((s: PatternState<{ slots: Slot[] }>, { time }) => {
+  const now = time({ minutes: 15 });
+  return {
+    [UI]: (
+      <ul>
+        {s.slots.filter((slot) => slot.start > now).map((slot) => (
+          <li>{slot.label}</li>
+        ))}
+      </ul>
+    ),
+  };
+});
+```
+
+`time` returns the start of the current period in seconds since 1970. That is
+the unit of `time` in a handler, so a handler can store a time that the page
+compares. State the period as `{ minutes: n }` or `{ hours: n }`, with a literal
+that divides a day evenly. One minute is the shortest. For the date alone, use
+`utcDay`. For the hour that a clock shows in a time zone, use
+`Temporal.Instant.fromEpochMilliseconds(now * 1000).toZonedDateTimeISO(zone).hour`.
+
+The result can be almost one period old. The page above shows a slot at 10:05
+until 10:15, and a time that a handler has just stored can be later than `now`.
+Periods are counted from midnight UTC.
+
+At the end of each period, every open page that reads it is evaluated again,
+even if nobody writes. A request to a model whose prompt contains the time is
+then sent again. Choose the longest period that is good enough. The end of a
+period does not send an event of `once`: an event that depends on the time goes
+out with the next change in the space. In `cf test`, `wait(900000)` moves the
+clock on by 15 minutes.
+
 ## Show each reader the rows they may read
 
 Members of a space can share one list in which some rows are for some of
@@ -948,20 +1228,35 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
-The call runs as the person whose change caused it. Members can share a list in
-which one of them may not read every row, or not every result of a call. Write
-the callback so that this does not stop the other rows:
+The call runs as the creator of the instance, whoever changed the row. Where the
+person who changed it may only send events to the space, the call waits, at the
+latest until the next change of somebody who may write. It reads what the
+creator may read, and its result has the readers of what it read. It is not a
+gesture of the creator, so it cannot call a verb that needs one. To run a call
+as each person instead, write `once<PerUser<Result>>(send, event)`. A person's
+own change or first look then sends that person's event, and the event may read
+fields in `PerUser`.
+
+A creator who can no longer write to the space, or read the instance, stops
+these calls for everyone. An event that becomes due then is not sent. Its call
+has the `error` `creator-lost-access` and keeps it, because an event that was
+refused is not tried again. Other events are sent once the creator has access. A
+creator who can no longer write to the space also stops the `agent` calls of the
+instance and the calls in the scope of a person, with the error `policy`. To go
+on without the creator, another person makes a new instance.
+
+An order can be private to some members, so that the creator may not read it.
+Write the callback so that this does not stop the other rows:
 
 - **Read only the row and single values.** The callback above reads its order,
   and `s.greeting`, which is one stored value. Each row is then evaluated on
-  its own. An order that the person may not read, or whose text cannot be
+  its own. An order that the creator may not read, or whose text cannot be
   computed, sends no event, and every other order does. Once the order can be
-  read and its text computed, the next change in the space sends the event, as
-  the person who made that change.
+  read and its text computed, the next change in the space sends the event.
 - **Keep other lists out of the callback.** A row that the order refers to, such
   as `order.customer.name`, is fine. `s.orders.length`, the row's index, or a
   list such as `s.cakes` inside the callback joins all rows. One row that the
-  person may not read then stops every event, and each event has the readers of
+  creator may not read then stops every event, and each event has the readers of
   the whole list. Where each row needs a text made from another list, let the
   handler that changes that list also store the text in a single field, and read
   the field.

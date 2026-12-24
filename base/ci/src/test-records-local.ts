@@ -29,6 +29,7 @@ import {
   type Environment,
   gzipText,
   type HeldSpool,
+  KeyRefusedError,
   listSpools,
   listStagingSpools,
   localObjectName,
@@ -419,7 +420,13 @@ export async function shipSpool(
     await deleteSpool(dir);
     return true;
   } catch (error) {
-    warn(`shipping ${dir} failed; it stays for a later sweep: ${error}`);
+    warn(
+      error instanceof KeyRefusedError
+        ? `Google no longer accepts the reporting key (${error.message}), ` +
+          "so test runs here are not reported; their records stay spooled, " +
+          "and the key tool's setup command makes a new key"
+        : `shipping ${dir} failed; it stays for a later sweep: ${error}`,
+    );
     return false;
   }
 }

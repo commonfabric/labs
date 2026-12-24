@@ -339,6 +339,20 @@ pub fn language() -> Table {
             },
         )]),
     );
+    members.insert(
+        "PatternContext",
+        Names::from([(
+            "time",
+            Member {
+                signature: concat!(
+                    "readonly time: ( period: ",
+                    "| { readonly minutes: number; readonly hours?: never } ",
+                    "| { readonly hours: number; readonly minutes?: never }, ) => number;"
+                ),
+                writes: false,
+            },
+        )]),
+    );
     let bind = concat!(
         "bind<const Bound extends object>( inputs: Bound & BoundInputs<Input, Bound>, ",
         "): PatternRef<Omit<Input, keyof Bound>, Output>;"
@@ -887,12 +901,7 @@ pub fn language() -> Table {
         (
             "cf-avatar",
             "CFAvatar",
-            vec![
-                ("src", "?string"),
-                ("name", "?string"),
-                ("alt", "?string"),
-                ("size", "?string"),
-            ],
+            vec![("name", "?string"), ("alt", "?string"), ("size", "?string")],
         ),
         (
             "cf-profile-badge",
@@ -1142,7 +1151,7 @@ pub fn language() -> Table {
         );
     }
     let mut standard: Names<Names<Operation>> = Names::new();
-    // Positional signatures use n (number), i (bigint), s (string),
+    // Positional signatures use n (number), i (bigint), s (string), q (boolean),
     // r (string or regex), k (key), t (element), c (concat input),
     // f (callback), N (number or undefined), v (inferred value), b (bytes),
     // o (constant options). A suffix ? or * controls arity.
@@ -1379,6 +1388,27 @@ pub fn language() -> Table {
             Some(Op::NumberParseInt),
         ),
         ("BigInt", "asIntN", "ni:bigint", false, Some(Op::IntAsInt64)),
+        (
+            "TimeZone",
+            "name",
+            "s:string?",
+            false,
+            Some(Op::TimeZoneName),
+        ),
+        (
+            "TimeZone",
+            "offset",
+            "sn:number?",
+            false,
+            Some(Op::TimeZoneOffset),
+        ),
+        (
+            "TimeZone",
+            "instant",
+            "snq:number?",
+            false,
+            Some(Op::TimeZoneInstant),
+        ),
         ("Math", "abs", "n:number", false, Some(Op::MathAbs)),
         ("Math", "ceil", "n:number", false, Some(Op::MathCeil)),
         ("Math", "floor", "n:number", false, Some(Op::MathFloor)),

@@ -18,8 +18,8 @@ use harness_fabric::{Delegated, Settings, floor};
 use harness_loop::{Canceled, Clock};
 use harness_records::{
     Digest, EventBody, IdempotencyKey, Label, NoticeBody, ProfileChoice, ProfileName, PromptPart,
-    PromptRole, ProtocolError, ProviderSource, RunOutcome, RunStatus, SessionId, SessionOpenParams,
-    SessionStatus, Timestamp, TurnStartParams,
+    PromptRole, ProtocolError, ProviderSource, RESULT_SCHEMA_HEADING, ResultSchema, RunOutcome,
+    RunStatus, SessionId, SessionOpenParams, SessionStatus, Timestamp, TurnStartParams,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -102,7 +102,7 @@ struct Task {
     parts: Vec<(String, Label)>,
     tools: Vec<String>,
     profile: String,
-    schema: serde_json::Value,
+    schema: ResultSchema,
     ceiling: Option<Label>,
     inputs: serde_json::Value,
 }
@@ -547,16 +547,22 @@ impl Worker {
     fn parts(&self, row: &Request) -> Vec<PromptPart> {
         let subject = self.engine.issuer.to_string();
         let mut parts = vec![];
-        if row.claims > 1 {
-            let mut context = self.held(&row.response);
-            context.0.integrity.clear();
+        let mut context = |content: String| {
+            let mut label = self.held(&row.response);
+            label.0.integrity.clear();
             parts.push(PromptPart {
                 role: PromptRole::Context,
-                content: "An earlier run may have acted on this request.".into(),
-                label: (!context.is_public()).then_some(context),
+                content: content.into(),
+                label: (!label.is_public()).then_some(label),
                 evidence: None,
                 data: None,
             });
+        };
+        if row.claims > 1 {
+            context("An earlier run may have acted on this request.".into());
+        }
+        if let Some(task) = &row.task {
+            context(format!("{RESULT_SCHEMA_HEADING}\n{}", task.schema.text()));
         }
         let direct = [(row.prompt.clone(), row.label.clone())];
         for (prompt, label) in row
@@ -858,7 +864,7 @@ impl Worker {
     }
 
     fn choice(&self, row: &Request) -> Result<ProfileChoice> {
-        use harness_records::{LoopTool, ProfileOwed};
+        use harness_records::{LoopTool, ProfileOwed, SchemaPlace};
         let Some(task) = &row.task else {
             return Ok(ProfileChoice::Name(self.queue.profile.clone()));
         };
@@ -915,8 +921,11 @@ impl Worker {
         profile
             .owes
             .retain(|o| !matches!(o, ProfileOwed::Result { .. }));
+        // The pattern wrote the words of the schema, so they reach the model
+        // in a part of the prompt and not with the profile's instructions.
         profile.owes.push(ProfileOwed::Result {
             schema: task.schema.clone(),
+            shown: Some(SchemaPlace::Prompt),
         });
         if !task.inputs.is_object() {
             return Err("Invalid request inputs".into());
@@ -1243,68 +1252,47 @@ impl Worker {
             client::Entity::Root,
             vec!["agentNotices".into()],
         )?;
-        let mut stream = client
-            .follow_handle(
-                &address,
-                Read {
-                    count: Some(client.limits.window),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        // Home projects a single array. Reconcile by request, keeping
-        // existing followers alive when another notice arrives or settles.
+        let mut list = client.follow_list(&address).await?;
+        // Reconcile by request, keeping existing followers alive when
+        // another notice arrives or settles.
         let mut watching = HashMap::new();
         let mut active = FuturesUnordered::new();
         loop {
-            let delivery = tokio::select! {
+            let notices = tokio::select! {
                 Some(_) = active.next(), if !active.is_empty() => continue,
-                delivery = stream.next() => delivery?,
+                // An unavailable list says nothing about its notices.
+                notices = list.next() => match notices {
+                    Err(client::ClientError::Unavailable(_)) => continue,
+                    notices => notices?,
+                },
             };
-            for edit in delivery.changes.into_values().flatten() {
-                let rows = match edit {
-                    TypedEdit::Remove(_) => vec![],
-                    TypedEdit::Update(update) if update.support.is_none() => {
-                        let Some(Value::Array(rows)) = update
-                            .fields
-                            .into_iter()
-                            .find(|field| field.field_name.as_deref() == Some("agentNotices"))
-                            .and_then(|field| field.value)
-                        else {
-                            continue;
-                        };
-                        rows
-                    }
-                    _ => continue,
+            let mut seen = HashSet::new();
+            for value in notices.into_iter().flatten() {
+                let Value::Record(record) = value else {
+                    continue;
                 };
-                let mut seen = HashSet::new();
-                for value in rows.into_iter().flatten() {
-                    let Value::Record(record) = value else {
-                        continue;
-                    };
-                    let (Some(Value::Text(queue)), Some(Value::Text(id)), Some(Value::Text(space))) =
-                        (record.get(&0), record.get(&1), record.get(&2))
-                    else {
-                        continue;
-                    };
-                    let (Ok(queue), Ok(id)) = (client::fixed(queue), client::fixed(id)) else {
-                        continue;
-                    };
-                    let key = (space.clone(), queue, id);
-                    seen.insert(key.clone());
-                    watching.entry(key).or_insert_with(|| {
-                        let space = space.clone();
-                        let (listing, listed) = watch::channel(());
-                        active.push(notice_loop(listed.clone(), move || {
-                            self.announced(space.clone(), queue, id, listed.clone())
-                        }));
-                        listing
-                    });
-                }
-                // Home can report the end of a request before the queue
-                // does. Its follower still has to stop a canceled run.
-                watching.retain(|key, _| seen.contains(key));
+                let (Some(Value::Text(queue)), Some(Value::Text(id)), Some(Value::Text(space))) =
+                    (record.get(&0), record.get(&1), record.get(&2))
+                else {
+                    continue;
+                };
+                let (Ok(queue), Ok(id)) = (client::fixed(queue), client::fixed(id)) else {
+                    continue;
+                };
+                let key = (space.clone(), queue, id);
+                seen.insert(key.clone());
+                watching.entry(key).or_insert_with(|| {
+                    let space = space.clone();
+                    let (listing, listed) = watch::channel(());
+                    active.push(notice_loop(listed.clone(), move || {
+                        self.announced(space.clone(), queue, id, listed.clone())
+                    }));
+                    listing
+                });
             }
+            // Home can report the end of a request before the queue
+            // does. Its follower still has to stop a canceled run.
+            watching.retain(|key, _| seen.contains(key));
         }
     }
 

@@ -14,7 +14,7 @@ use commonfabric_core_server::{
         system::{REQUESTS, REQUESTS_SOURCE},
     },
     http::serve,
-    session::lifecycle::SessionConfig,
+    lifecycle::SessionConfig,
 };
 use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
 use serde_json::Value as Json;

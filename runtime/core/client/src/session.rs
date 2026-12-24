@@ -22,8 +22,9 @@ use commonfabric_core_protocol::{
 };
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::{Request, Uri, body::Bytes, client::conn::http1};
+use hyper::{Request, StatusCode, Uri, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
+use socket2::{SockRef, TcpKeepalive};
 use tokio::{
     net::TcpStream,
     sync::{mpsc, oneshot},
@@ -168,15 +169,39 @@ async fn connect_socket(url: &str, tls: Arc<TlsConfig>) -> Result<Socket> {
     {
         return Err("Row protocol missing".into());
     }
+    // A subscriber may send nothing for hours. If its peer vanishes without
+    // closing the connection, as when the computer sleeps or changes networks,
+    // only unanswered probes end it. They take about a minute to do so.
+    SockRef::from(socket.get_ref().get_ref()).set_tcp_keepalive(
+        &TcpKeepalive::new()
+            .with_time(Duration::from_secs(30))
+            .with_interval(Duration::from_secs(10))
+            .with_retries(3),
+    )?;
     Ok(socket)
 }
+
+type Response = hyper::Response<hyper::body::Incoming>;
 
 pub(crate) async fn http<B>(
     authority: &str,
     tls: bool,
     config: &ClientConfig,
     request: Request<B>,
-) -> Result<hyper::Response<hyper::body::Incoming>>
+) -> Result<Response>
+where
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    accepted(exchange(authority, tls, config, request).await?)
+}
+
+async fn exchange<B>(
+    authority: &str,
+    tls: bool,
+    config: &ClientConfig,
+    request: Request<B>,
+) -> Result<Response>
 where
     B: hyper::body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -196,25 +221,25 @@ where
     };
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
     tokio::spawn(connection);
-    let response = sender.send_request(request).await?;
+    Ok(sender.send_request(request).await?)
+}
+
+fn accepted(response: Response) -> Result<Response> {
     if !response.status().is_success() {
         let message = format!("Server returned {}", response.status());
-        return Err(if response.status() == hyper::StatusCode::NOT_FOUND {
-            ClientError::NotFound(message)
-        } else {
-            ClientError::Refused {
-                class: Some(response.status().to_string()),
+        return Err(match response.status() {
+            StatusCode::NOT_FOUND => ClientError::NotFound(message),
+            status => ClientError::Refused {
+                class: Some(status.to_string()),
                 message,
-            }
+            },
         }
         .into());
     }
     Ok(response)
 }
 
-pub(crate) async fn response_json(
-    response: hyper::Response<hyper::body::Incoming>,
-) -> Result<Json> {
+pub(crate) async fn response_json(response: Response) -> Result<Json> {
     let bytes = Limited::new(response.into_body(), 1024 * 1024)
         .collect()
         .await?
@@ -226,7 +251,18 @@ async fn discover(authority: &str, tls: bool, config: &ClientConfig) -> Result<J
     let request = Request::get("/.well-known/cf-server")
         .header("host", authority)
         .body(Full::default())?;
-    let mut body = response_json(http(authority, tls, config, request).await?).await?;
+    let response = exchange(authority, tls, config, request).await?;
+    // A proxy answers with these for a deployment it cannot reach, and a
+    // deployment that is not ready to describe itself answers with the second.
+    if matches!(
+        response.status(),
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+    ) {
+        return Err(
+            ClientError::Unreachable(format!("Server returned {}", response.status())).into(),
+        );
+    }
+    let mut body = response_json(accepted(response)?).await?;
     // A deployment that requires a feature this client lacks may sign its
     // description in a form the client cannot read, so the requirement is
     // checked first, as the deployment would check the client's `open`

@@ -79,10 +79,6 @@ impl Bakery {
             "--listen",
             "127.0.0.1:0",
         ]));
-        let config = path.join("deployment/server.json");
-        let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-        settings["acts_for_ms"] = json!(86400000);
-        fs::write(config, settings.to_string()).unwrap();
         let mut server = Server(
             cli()
                 .args(["serve", "deployment", "--compile-mode", "in-process"])

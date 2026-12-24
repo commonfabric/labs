@@ -3,10 +3,13 @@
 import { isPlainObject } from "@commonfabric/js-values/types";
 import {
   createRoom,
+  describeSettled,
   type DeviceConnection,
   type DeviceIdentity,
   didFromDigest,
+  invokeSettled,
   newSpace,
+  resolveSettled,
   spaceDigest,
   spaceRun,
   stagedFollowRelease,
@@ -147,7 +150,7 @@ async function admin(
 async function resolve(connect: Connect, address: string) {
   const did = localSpace(address);
   const { driver } = await connect(did);
-  const target = await driver.resolve(address);
+  const target = await resolveSettled(driver, address);
   if (
     target.kind !== "found" || target.space !== spaceDigest(did) ||
     target.target.kind !== "instance"
@@ -157,7 +160,7 @@ async function resolve(connect: Connect, address: string) {
   return {
     driver,
     instance: target.entity,
-    api: await driver.describe(target.entity),
+    api: await describeSettled(driver, target.entity),
   };
 }
 
@@ -216,7 +219,7 @@ async function callback(connect: Connect, proposal: Room | Change) {
           f.name === "target" && f.optional && f.type.kind === "instance"
         )
         : undefined;
-      const room = target && await driver.resolve(root);
+      const room = target && await resolveSettled(driver, root);
       if (
         room &&
         (room.kind !== "found" || room.target.kind !== "instance" ||
@@ -243,7 +246,8 @@ async function callback(connect: Connect, proposal: Room | Change) {
     } else if (change) member(change);
     else w.u32(0);
     committed(
-      await driver.invoke(
+      await invokeSettled(
+        driver,
         driver.event(verb.id, w.finish(), event, {
           instance,
           planHash: api.planHash,

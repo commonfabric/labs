@@ -939,6 +939,15 @@ async fn principal_arrays_require_a_canonical_did_for_every_element() -> Result<
 
 /// Resolves one instance with an empty verb and a query backed by a separate view.
 async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
+    describe_export(peer, space, items_query()).await
+}
+
+/// Describes a target with `query` and a verb.
+async fn describe_export(
+    peer: &mut Socket,
+    space: Id,
+    query: commonfabric_core_protocol::describe::Export,
+) -> Result<()> {
     use commonfabric_core_ir::plan::{LineageId, PlanHash};
     use commonfabric_core_protocol::{
         describe::{Callable, Describe, Described, Export, ExportKind, Type},
@@ -959,7 +968,6 @@ async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
     };
     send(peer, 0, resolved.encode().unwrap()).await?;
     let request = Describe::decode(&binary(peer).await?).unwrap();
-    let query = items_query();
     let verb = Export {
         id: 18,
         name: "reset".into(),
@@ -1215,6 +1223,22 @@ async fn discovery_and_websocket_streams_disable_nagle() -> Result<()> {
         accept_socket(&listener)
     )?;
     assert!(socket.get_ref().get_ref().nodelay()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_idle_websocket_probes_for_a_peer_that_vanished() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}/ws", listener.local_addr()?);
+    let (socket, _peer) = tokio::try_join!(
+        connect_socket(&url, ClientConfig::default().tls()?),
+        accept_socket(&listener)
+    )?;
+    let tcp = SockRef::from(socket.get_ref().get_ref());
+    assert!(tcp.keepalive()?);
+    let longest =
+        tcp.tcp_keepalive_time()? + tcp.tcp_keepalive_interval()? * tcp.tcp_keepalive_retries()?;
+    assert!(longest <= TIMEOUT, "{longest:?}");
     Ok(())
 }
 
@@ -1572,17 +1596,126 @@ async fn a_subscription_ended_as_busy_resumes_with_a_fresh_baseline() -> Result<
     Ok(())
 }
 
+/// A baseline of `ids`, whose rows have no value in their one column.
+fn listed(
+    seq: u64,
+    sub: &commonfabric_core_protocol::protocol::SubscribeMessage,
+    ids: &[u8],
+    more: bool,
+) -> Vec<u8> {
+    use commonfabric_core_protocol::{
+        protocol::{Dictionaries, FirstMessage},
+        wire::Writer,
+    };
+    let mut rows = Writer::payload();
+    for word in [0, 1, 17, 0, 2 * ids.len() as u32] {
+        rows.u32(word).unwrap();
+    }
+    for (id, at) in ids.iter().zip(0..) {
+        rows.byte(1).unwrap();
+        rows.bytes(&[*id; 32]).unwrap();
+        rows.u32(at).unwrap();
+        rows.byte(2).unwrap();
+        rows.bytes(&[*id; 32]).unwrap();
+        rows.byte(0).unwrap();
+        rows.u32(1).unwrap();
+        rows.u32(1).unwrap();
+        rows.bytes(&[1, 0, 0]).unwrap();
+        rows.u32(0).unwrap();
+        rows.u32(0).unwrap();
+    }
+    let mut dictionaries = Dictionaries::default();
+    dictionaries.identifiers.extend(sub.sub_id.to_le_bytes());
+    dictionaries.identifiers.extend([6; 32]);
+    dictionaries.identifiers.extend([5; 32]);
+    dictionaries.identifiers.extend(17u32.to_le_bytes());
+    dictionaries.identifiers.push(more.into());
+    let first = FirstMessage {
+        seq,
+        sub_id: sub.sub_id,
+        request_id: sub.request_id,
+        positions: Default::default(),
+        dictionaries,
+        rows: rows.finish(),
+        support_rows: vec![],
+        changes: None,
+    };
+    ServerMessage::First(first).encode().unwrap()
+}
+
+/// Reads, or follows, a list of `ids` that the simulated server describes as `export`.
+async fn listed_items(
+    export: commonfabric_core_protocol::describe::Export,
+    ids: &[u8],
+    more: bool,
+    follow: bool,
+) -> Result<crate::ClientResult<crate::Items>> {
+    let dir = tempfile::tempdir()?;
+    let (client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let list = crate::at(
+        &client.home_address()?,
+        crate::Entity::Row([6; 32]),
+        vec!["items".into()],
+    )?;
+    let respond = async {
+        describe_export(&mut peer, client.principal().digest(), export).await?;
+        let sub = subscription(&mut peer).await?;
+        assert_eq!(sub.window.count, client.limits.window);
+        send(&mut peer, 0, listed(3, &sub, ids, more)).await
+    };
+    let read = async {
+        Ok(match follow {
+            true => client.follow_list(&list).await?.next().await,
+            false => client.read_list(&list).await,
+        })
+    };
+    let ((), items) = timeout(TIMEOUT, async { tokio::try_join!(respond, read) }).await??;
+    Ok(items)
+}
+
+#[tokio::test]
+async fn a_list_is_read_whole_or_refused() -> Result<()> {
+    use commonfabric_core_protocol::describe::ExportKind;
+    let output = commonfabric_core_protocol::describe::Export {
+        kind: ExportKind::Output,
+        ..items_query()
+    };
+    for follow in [false, true] {
+        for ids in [&[][..], &[8, 9]] {
+            let items = listed_items(output.clone(), ids, false, follow).await??;
+            let item = Some(crate::TypedValue::Record(Default::default()));
+            assert_eq!(items, vec![item; ids.len()]);
+        }
+        let longer = listed_items(output.clone(), &[8, 9], true, follow).await?;
+        assert!(
+            matches!(longer, Err(crate::ClientError::Usage(_))),
+            "{longer:?}"
+        );
+        // The columns of a query have no names.
+        let query = listed_items(items_query(), &[8], false, follow).await?;
+        assert!(
+            matches!(query, Err(crate::ClientError::Protocol(_))),
+            "{query:?}"
+        );
+    }
+    Ok(())
+}
+
 /// Serves `description` to one request.
 async fn serve_description(listener: &TcpListener, description: &Json) -> Result<()> {
+    serve(listener, "200 OK", &description.to_string()).await
+}
+
+/// Answers one request with `status` and `text`.
+async fn serve(listener: &TcpListener, status: &str, text: &str) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (mut stream, _) = listener.accept().await?;
     let mut request = Vec::new();
     while !request.ends_with(b"\r\n\r\n") {
         request.push(stream.read_u8().await?);
     }
-    let text = description.to_string();
     let reply = format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
         text.len()
     );
     stream.write_all(reply.as_bytes()).await?;
@@ -1628,6 +1761,57 @@ async fn discovery_refuses_a_description_requiring_an_unknown_feature_before_its
             "retry_after_ms": null,
         })
     );
+    Ok(())
+}
+
+/// Only a proxy's report that it found no deployment is a lost connection.
+#[tokio::test]
+async fn discovery_through_a_proxy_reports_a_deployment_it_cannot_reach() -> Result<()> {
+    for (status, unreachable) in [
+        ("502 Bad Gateway", true),
+        ("503 Service Unavailable", true),
+        ("504 Gateway Timeout", true),
+        ("500 Internal Server Error", false),
+        ("403 Forbidden", false),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let authority = listener.local_addr()?.to_string();
+        let config = ClientConfig::default();
+        let (result, served) = tokio::join!(
+            discover(&authority, false, &config),
+            serve(&listener, status, "")
+        );
+        served?;
+        let error = result.unwrap_err();
+        assert_eq!(
+            ClientError::is_lost_connection(error.as_ref()),
+            unreachable,
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .ends_with(&format!("Server returned {status}"))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refusal_of_any_other_request_is_not_a_lost_connection() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let authority = listener.local_addr()?.to_string();
+    let config = ClientConfig::default();
+    let request = Request::post("/api/upload")
+        .header("host", &authority)
+        .body(Full::default())?;
+    let (result, served) = tokio::join!(
+        http(&authority, false, &config, request),
+        serve(&listener, "503 Service Unavailable", "")
+    );
+    served?;
+    let error = result.unwrap_err();
+    assert!(!ClientError::is_lost_connection(error.as_ref()), "{error}");
     Ok(())
 }
 

@@ -1,7 +1,8 @@
 /**
  * Home's reviewed decisions. The lineage says which pattern an instance runs.
  * The server says whether it supplies the plan, and the evidence names the
- * plan that the person was shown.
+ * plan that the person was shown. A release numbers its fields in the order of
+ * their names, so the numbers come from the instance's description.
  */
 
 import type {
@@ -11,9 +12,11 @@ import type {
 import { interaction } from "@commonfabric/client";
 import {
   decodeRows,
+  type InterfaceField,
   type Positions,
   type ResultValue,
   spaceArguments,
+  type StructuralType,
 } from "@commonfabric/client/protocol";
 
 import { RowUnavailable } from "../../../client/src/driver/mod.ts";
@@ -24,25 +27,31 @@ const lineage =
   "51e241fe1c433173f66345bc3cb36b86a3e9ae292d673ada08ac82734337d415";
 const subscription = 0x7fff_fff0;
 
-function pending(value?: ResultValue) {
-  if (value?.kind !== "array") throw new Error("Incomplete proposal list");
+/** Reads each pending proposal by the names of its fields. */
+function pending({ type }: InterfaceField, value?: ResultValue) {
+  if (
+    value?.kind !== "array" || type.kind !== "array" ||
+    type.element.kind !== "record"
+  ) throw new Error("Incomplete proposal list");
+  const numbers = new Map(type.element.fields.map((f) => [f.name, f.id]));
   return value.items.map((item) => {
-    if (item?.kind !== "record") throw new Error("Incomplete proposal");
-    function text(id: number) {
-      const field = item?.kind === "record" && item.fields.get(id);
+    function text(name: string) {
+      const id = numbers.get(name);
+      const field = item?.kind === "record" && id !== undefined &&
+        item.fields.get(id);
       if (!field || field.kind !== "text") {
         throw new Error("Missing proposal field");
       }
       return field.value;
     }
     return {
-      args: text(0),
-      delegate: text(1),
-      proposalId: text(2),
-      status: text(4),
-      summary: text(5),
-      target: text(6),
-      verb: text(7),
+      args: text("args"),
+      delegate: text("delegate"),
+      proposalId: text("proposalId"),
+      status: text("status"),
+      summary: text("summary"),
+      target: text("target"),
+      verb: text("verb"),
     };
   }).filter((row) => row.status === "pending");
 }
@@ -72,11 +81,33 @@ async function inbox({ driver }: DeviceConnection) {
   return found;
 }
 
+/**
+ * Pairs the number of each argument of a decision with its value, or returns
+ * nothing where a release takes other arguments than exactly these texts.
+ */
+function decisionArguments(
+  event: StructuralType,
+  known: { proposalId: string; settlement: string },
+) {
+  if (event.kind !== "record") return;
+  const values = new Map(Object.entries(known));
+  const args = new Map<number, ResultValue>();
+  for (const { id, name, type } of event.fields) {
+    const value = values.get(name);
+    if (
+      value === undefined || type.kind !== "scalar" || type.name !== "string"
+    ) return;
+    values.delete(name);
+    args.set(id, { kind: "text", value });
+  }
+  return values.size ? undefined : args;
+}
+
 /** Binds the Home decision to the verb and delivery the person reviewed. */
 export async function proposalEvent(
   device: DeviceIdentity,
   driver: DeviceConnection["driver"],
-  verb: { id: number; name: string },
+  verb: { id: number; name: string; event: StructuralType },
   { instance, planHash }: { instance: string; planHash: string },
   proposal: ReturnType<typeof pending>[number],
   settlement: string,
@@ -84,6 +115,8 @@ export async function proposalEvent(
   view: number,
 ) {
   const { proposalId } = proposal;
+  const numbered = decisionArguments(verb.event, { proposalId, settlement });
+  if (!numbered) throw new Error("Unknown decision");
   const proof = await device.reviewPattern(() =>
     Promise.resolve({
       plan_hash: planHash,
@@ -106,12 +139,7 @@ export async function proposalEvent(
       },
     })
   );
-  const args = spaceArguments(
-    new Map<number, ResultValue>([
-      [0, { kind: "text", value: proposalId }],
-      [1, { kind: "text", value: settlement }],
-    ]),
-  );
+  const args = spaceArguments(numbered);
   const evidence = interaction.templateEvidence(
     { seq: fresh.seq, bindings: [] },
     { subId: fresh.subId, view },
@@ -149,10 +177,10 @@ export async function proposalsPanel(
     ) {
       return unavailable();
     }
-    const column = view.rows.fields[0].id;
+    const column = view.rows.fields[0];
     const options = { instance, view: view.id };
     const render = (value?: ResultValue) => {
-      const rows = pending(value);
+      const rows = pending(column, value);
       panel.replaceChildren();
       if (rows.length) panel.append(element("h2", "Pending proposals"));
       for (const proposal of rows) {
@@ -166,7 +194,11 @@ export async function proposalsPanel(
           );
           if (
             verb?.kind !== "verb" || !verb.needsPerson ||
-            verb.callable === "doesNotMeet"
+            verb.callable === "doesNotMeet" ||
+            !decisionArguments(verb.event, {
+              proposalId: proposal.proposalId,
+              settlement: "",
+            })
           ) continue;
           action(item, name[0].toUpperCase() + name.slice(1), async () => {
             const settlement = crypto.getRandomValues(new Uint8Array(32))
@@ -184,7 +216,7 @@ export async function proposalsPanel(
             const edit = current.edits.find((e) => e.kind === "update");
             if (
               current.instance !== instance || current.view !== view.id ||
-              !pending(edit?.fields.get(column)?.value).some((row) =>
+              !pending(column, edit?.fields.get(column.id)?.value).some((row) =>
                 JSON.stringify(row) === JSON.stringify(proposal)
               )
             ) throw new Error("Proposal changed");
@@ -210,7 +242,7 @@ export async function proposalsPanel(
       }
       for (const edit of rows.edits) {
         if (edit.kind === "remove") panel.replaceChildren();
-        if (edit.kind === "update") render(edit.fields.get(column)?.value);
+        if (edit.kind === "update") render(edit.fields.get(column.id)?.value);
       }
     };
     const first = await driver.subscribe(subscription, undefined, options);
