@@ -17,7 +17,7 @@ struct Stub {
 }
 
 impl Network for Stub {
-    fn resolve<'a>(&'a self, _: &'a str, port: u16) -> Reply<'a, Vec<SocketAddr>> {
+    fn resolve<'a>(&'a self, _: &'a str, port: u16, _: Hold) -> Reply<'a, Vec<SocketAddr>> {
         let answers = self.answers.lock().unwrap().pop_front().unwrap();
         let addresses = answers
             .iter()
@@ -62,7 +62,7 @@ async fn read(
             stream.write_all(reply).await.unwrap();
         }
     };
-    let (result, ()) = tokio::join!(picture(&stub, URL, max), serve);
+    let (result, ()) = tokio::join!(picture(&stub, URL, max, Arc::new(())), serve);
     let connects = stub.connects.lock().unwrap().len();
     (result, connects)
 }
@@ -122,6 +122,10 @@ async fn a_picture_over_the_bound_or_with_an_error_status_is_refused() {
     let (result, _) = read(&[&[PUBLIC]], &[&whole], PNG.len() - 1).await;
     assert_eq!(result.unwrap_err(), Error::Size);
     let missing = [b"HTTP/1.1 404 No\r\nContent-Type: image/png\r\n\r\n", PNG].concat();
-    let (result, _) = read(&[&[PUBLIC]], &[&missing], 100).await;
-    assert_eq!(result.unwrap_err(), Error::Network);
+    let packed = b"HTTP/1.1 404 No\r\nContent-Encoding: gzip\r\n\r\n";
+    // The status decides before the size and the encoding do.
+    for (missing, max) in [(missing.as_slice(), 100), (&missing, 1), (packed, 100)] {
+        let (result, _) = read(&[&[PUBLIC]], &[missing], max).await;
+        assert_eq!(result.unwrap_err(), Error::Network);
+    }
 }

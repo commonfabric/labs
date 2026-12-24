@@ -18,7 +18,7 @@ use tokio_rustls::{
 };
 
 use crate::{
-    Error,
+    Error, Rules,
     network::{self, Network},
 };
 
@@ -47,18 +47,18 @@ fn single(headers: &HeaderMap, key: HeaderName) -> Result<&str, Error> {
 async fn exchange(
     io: impl AsyncRead + AsyncWrite + Unpin + 'static,
     uri: &Uri,
-    max: usize,
-    accepts: fn(&str) -> bool,
+    rules: &Rules,
 ) -> Result<Reply, Error> {
-    let request = Request::get(uri.path_and_query().map_or("/", |p| p.as_str()))
+    let mut request = Request::get(uri.path_and_query().map_or("/", |p| p.as_str()))
         .header(
             header::HOST,
             uri.authority().ok_or(Error::Blocked)?.as_str(),
         )
-        .header(header::ACCEPT_ENCODING, "identity")
-        // Some hosts refuse a request that names no agent. This one is equal
-        // for every person and server.
-        .header(header::USER_AGENT, "Common-Fabric")
+        .header(header::ACCEPT_ENCODING, "identity");
+    if let Some(agent) = rules.agent {
+        request = request.header(header::USER_AGENT, agent);
+    }
+    let request = request
         .body(Empty::<Bytes>::new())
         .map_err(|_| Error::Blocked)?;
     let (mut sender, connection) = http1::Builder::new()
@@ -85,9 +85,9 @@ async fn exchange(
         };
         let media = media.split(';').next().unwrap().trim();
         let media = media.to_ascii_lowercase();
-        if !accepts(&media)
-            || (headers.contains_key(header::CONTENT_ENCODING)
-                && !single(headers, header::CONTENT_ENCODING)?.eq_ignore_ascii_case("identity"))
+        (rules.accepts)(status, &media)?;
+        if headers.contains_key(header::CONTENT_ENCODING)
+            && !single(headers, header::CONTENT_ENCODING)?.eq_ignore_ascii_case("identity")
         {
             return Err(Error::Type);
         }
@@ -95,7 +95,7 @@ async fn exchange(
             && single(headers, header::CONTENT_LENGTH)?
                 .parse::<usize>()
                 .map_err(|_| Error::Size)?
-                > max
+                > rules.max
         {
             return Err(Error::Size);
         }
@@ -103,7 +103,7 @@ async fn exchange(
         let mut bytes = Vec::new();
         while let Some(frame) = body.frame().await {
             if let Ok(chunk) = frame.map_err(|_| Error::Network)?.into_data() {
-                if chunk.len() > max - bytes.len() {
+                if chunk.len() > rules.max - bytes.len() {
                     return Err(Error::Size);
                 }
                 bytes.extend_from_slice(&chunk);
@@ -143,12 +143,7 @@ fn tls_config() -> Result<Arc<ClientConfig>, Error> {
     Ok(config.clone())
 }
 
-pub(crate) async fn get(
-    network: &dyn Network,
-    url: &str,
-    max: usize,
-    accepts: fn(&str) -> bool,
-) -> Result<Reply, Error> {
+pub(crate) async fn get(network: &dyn Network, url: &str, rules: &Rules) -> Result<Reply, Error> {
     let uri: Uri = url.parse().map_err(|_| Error::Blocked)?;
     let tls = match uri.scheme_str() {
         Some("https") => true,
@@ -181,7 +176,7 @@ pub(crate) async fn get(
         return Err(Error::Blocked);
     }
     let port = authority.port_u16().unwrap_or(if tls { 443 } else { 80 });
-    let address = network::checked(network, &host, port).await?;
+    let address = network::checked(network, &host, port, rules.hold.clone()).await?;
     let stream = network.connect(address).await?;
     if tls {
         let server = ServerName::try_from(host).map_err(|_| Error::Blocked)?;
@@ -189,9 +184,9 @@ pub(crate) async fn get(
             .connect(server, stream)
             .await
             .map_err(|_| Error::Network)?;
-        exchange(io, &uri, max, accepts).await
+        exchange(io, &uri, rules).await
     } else {
-        exchange(stream, &uri, max, accepts).await
+        exchange(stream, &uri, rules).await
     }
 }
 

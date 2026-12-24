@@ -1966,7 +1966,7 @@ run in a native application in place of a browser.
   stored picture, and neither browser requests the address. With a private
   address the control shows a reason and sends no event. A plan that names a
   part of the address field is refused, and an element around the control
-  receives no event from the field.
+  receives no event that tells what the person types there.
 - **T-CLIENT-27. The space control.** A view proposes a `grant` of
   `writer` to one principal while its own elements name another. The
   shell's surface shows the principal and the role proposed, and the

@@ -2,10 +2,12 @@
 
 use nix::{ifaddrs::getifaddrs, sys::socket::SockaddrStorage};
 use std::{
-    net::{IpAddr, SocketAddr},
+    any::Any,
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     pin::Pin,
+    sync::Arc,
 };
-use tokio::net::{TcpStream, lookup_host};
+use tokio::{net::TcpStream, task::spawn_blocking};
 
 use crate::Error;
 
@@ -57,8 +59,9 @@ fn local(ip: IpAddr, addr: &SockaddrStorage, mask: Option<&SockaddrStorage>) -> 
 /// Resolves names and opens connections for [`crate::get`], which checks every
 /// address between the two calls.
 pub trait Network: Send + Sync {
-    /// Returns every address of an absolute DNS name.
-    fn resolve<'a>(&'a self, host: &'a str, port: u16) -> Reply<'a, Vec<SocketAddr>>;
+    /// Returns every address of an absolute DNS name. A lookup that goes on
+    /// after the future is dropped keeps `hold` until it ends.
+    fn resolve<'a>(&'a self, host: &'a str, port: u16, hold: Hold) -> Reply<'a, Vec<SocketAddr>>;
 
     /// Connects to one address that passed the check.
     fn connect(&self, address: SocketAddr) -> Reply<'_, TcpStream>;
@@ -67,18 +70,27 @@ pub trait Network: Send + Sync {
 /// The pending result of a [`Network`] call.
 pub type Reply<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
 
+/// What the caller releases when a request ends, such as a place among the
+/// requests it runs at once.
+pub type Hold = Arc<dyn Any + Send + Sync>;
+
 /// The network of this machine.
 pub struct Internet;
 
 impl Network for Internet {
-    fn resolve<'a>(&'a self, host: &'a str, port: u16) -> Reply<'a, Vec<SocketAddr>> {
+    fn resolve<'a>(&'a self, host: &'a str, port: u16, hold: Hold) -> Reply<'a, Vec<SocketAddr>> {
+        // An absolute DNS name avoids sending a search-suffix query.
+        let host = format!("{host}.");
         Box::pin(async move {
-            // An absolute DNS name avoids sending a search-suffix query.
-            let addresses = lookup_host((format!("{host}.").as_str(), port))
-                .await
-                .map_err(|_| Error::Network)?
-                .collect();
-            Ok(addresses)
+            // The system's lookup cannot be stopped, so its thread has `hold`.
+            spawn_blocking(move || {
+                let addresses = (host.as_str(), port).to_socket_addrs().map(Vec::from_iter);
+                drop(hold);
+                addresses
+            })
+            .await
+            .map_err(|_| Error::Network)?
+            .map_err(|_| Error::Network)
         })
     }
 
@@ -95,10 +107,11 @@ pub(crate) async fn checked(
     network: &dyn Network,
     host: &str,
     port: u16,
+    hold: Hold,
 ) -> Result<SocketAddr, Error> {
     let addresses = match host.parse::<IpAddr>() {
         Ok(ip) => vec![SocketAddr::new(ip, port)],
-        Err(_) => network.resolve(host, port).await?,
+        Err(_) => network.resolve(host, port, hold).await?,
     };
     if addresses.is_empty()
         || addresses

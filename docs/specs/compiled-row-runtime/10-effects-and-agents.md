@@ -678,7 +678,8 @@ to them.
     and follows at most five.
   - The server reads no more than one file's size allows, and stops after 30
     seconds or when the session closes. It makes one such request at a time
-    for a principal, and at most 16 at a time in all.
+    for a principal, and at most 16 at a time in all. A name lookup that the
+    operating system cannot stop counts until it ends.
   - The bytes decide whether the reply is a picture, and which media type the
     file has. PNG, JPEG, GIF and WebP are pictures here. SVG is not, because
     an SVG document can hold text and script. The type that the reply

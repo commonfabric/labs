@@ -1,5 +1,5 @@
 use super::*;
-use commonfabric_core_fetch::{REDIRECTS, Reply};
+use commonfabric_core_fetch::{Hold, REDIRECTS, Reply};
 use std::{collections::VecDeque, net::SocketAddr};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -60,7 +60,7 @@ impl Stub {
 }
 
 impl Network for Stub {
-    fn resolve<'a>(&'a self, _: &'a str, port: u16) -> Reply<'a, Vec<SocketAddr>> {
+    fn resolve<'a>(&'a self, _: &'a str, port: u16, _: Hold) -> Reply<'a, Vec<SocketAddr>> {
         let answers = self
             .answers
             .lock()

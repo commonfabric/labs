@@ -8,9 +8,11 @@
 mod http;
 mod network;
 
+use std::sync::Arc;
+
 use fluent_uri::{Uri, UriRef};
 
-pub use network::{Internet, Network, Reply};
+pub use network::{Hold, Internet, Network, Reply};
 
 /// The most redirects that one request follows.
 pub const REDIRECTS: usize = 5;
@@ -45,20 +47,29 @@ pub struct Body {
 /// Returns a socket address of `host` for a caller that connects to it.
 /// Refuses the entire set if any answer is private or on a local interface.
 pub async fn public_address(host: &str, port: u16) -> Option<std::net::SocketAddr> {
-    network::checked(&Internet, host, port).await.ok()
+    network::checked(&Internet, host, port, Arc::new(()))
+        .await
+        .ok()
 }
 
-/// Reads at most `max` bytes from `url`, or from where it redirects, if
-/// `accepts` holds for the declared media type.
-pub async fn get(
-    network: &dyn Network,
-    url: &str,
-    max: usize,
-    accepts: fn(&str) -> bool,
-) -> Result<Body, Error> {
+/// What a caller sends beside the address, and which replies it reads.
+pub struct Rules {
+    /// The `User-Agent` header. It must be equal for every person.
+    pub agent: Option<&'static str>,
+    /// The most bytes of a reply.
+    pub max: usize,
+    /// Decides from the status and the declared media type, before the body is
+    /// read, whether the caller reads a reply.
+    pub accepts: fn(u16, &str) -> Result<(), Error>,
+    /// Released when the request and its lookups have ended.
+    pub hold: Hold,
+}
+
+/// Reads the reply of `url`, or of the address it redirects to.
+pub async fn get(network: &dyn Network, url: &str, rules: &Rules) -> Result<Body, Error> {
     let mut current = url.to_owned();
     for _ in 0..=REDIRECTS {
-        match http::get(network, &current, max, accepts).await? {
+        match http::get(network, &current, rules).await? {
             http::Reply::Redirect(location) => {
                 let base = Uri::parse(current.as_str()).map_err(|_| Error::Blocked)?;
                 let next = UriRef::parse(location.as_str())
@@ -119,11 +130,26 @@ fn picture_media(bytes: &[u8]) -> Option<&'static str> {
 
 /// Reads a picture of at most `max` bytes. The bytes decide whether a reply is
 /// one, and the type that the reply declares does not (§18.3.4).
-pub async fn picture(network: &dyn Network, url: &str, max: usize) -> Result<Picture, Error> {
-    let body = get(network, url, max, |_| true).await?;
-    if !(200..300).contains(&body.status) {
-        return Err(Error::Network);
-    }
+pub async fn picture(
+    network: &dyn Network,
+    url: &str,
+    max: usize,
+    hold: Hold,
+) -> Result<Picture, Error> {
+    let rules = Rules {
+        // Some hosts refuse a request that names no agent.
+        agent: Some("Common-Fabric"),
+        max,
+        accepts: |status, _| {
+            if (200..300).contains(&status) {
+                Ok(())
+            } else {
+                Err(Error::Network)
+            }
+        },
+        hold,
+    };
+    let body = get(network, url, &rules).await?;
     Ok(Picture {
         media: picture_media(&body.bytes).ok_or(Error::Type)?,
         bytes: body.bytes,

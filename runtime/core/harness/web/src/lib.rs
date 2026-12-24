@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -95,12 +95,18 @@ fn text_media(media: &str) -> bool {
 }
 
 async fn fetch(network: &dyn Network, url: String, max: usize) -> Result<ToolOutcome, Error> {
+    let rules = web::Rules {
+        agent: None,
+        max,
+        accepts: |_, media| text_media(media).then_some(()).ok_or(web::Error::Type),
+        hold: Arc::new(()),
+    };
     let web::Body {
         url: final_url,
         status,
         media,
         bytes,
-    } = web::get(network, &url, max, text_media).await?;
+    } = web::get(network, &url, &rules).await?;
     let text = String::from_utf8(bytes).map_err(|_| Error::Type)?;
     if text.contains('\0') {
         return Err(Error::Type);

@@ -97,13 +97,13 @@ server uses no proxy.
 
 | Status | Meaning                                                                        |
 | ------ | ------------------------------------------------------------------------------ |
-| 400    | The space or the body is malformed.                                            |
+| 400    | The space or the body is malformed, or the body is over 10,000 bytes.          |
 | 401    | The session is not open.                                                       |
 | 403    | Uploads are off, the role is below `writer`, or the session acts for a person. |
 | 413    | The picture is larger than `max_file_bytes`.                                   |
 | 415    | The reply is not a picture of a listed type.                                   |
 | 422    | The address is not public or could not be loaded within 30 seconds.            |
-| 429    | The person's quota is used, or a download for them is running.                 |
+| 429    | The person's quota is used, a download for them is running, or 16 are in all.  |
 | 503    | The space is busy. Repeat the request.                                         |
 
 For `POST /api/fetch`, use the same authorization header and a JSON body with

@@ -18,7 +18,7 @@ mod installed;
 mod socket;
 
 use commonfabric_core_compiler::CompiledPlan;
-use commonfabric_core_fetch::{Error, Network, Reply};
+use commonfabric_core_fetch::{Error, Hold, Network, Reply};
 use commonfabric_core_ir::plan::{PlanHash, SinkClass, decode_executable};
 use commonfabric_core_protocol::argument::{Argument, BlobRef, encode_arguments};
 use commonfabric_core_server::{
@@ -1694,10 +1694,25 @@ const PICTURE: &[u8] = b"\x89PNG\r\n\x1a\nloaf";
 struct Outside {
     listener: SocketAddr,
     dialed: Mutex<Vec<SocketAddr>>,
+    /// Signals that a lookup of `stalled.example` began, and that it ended.
+    lookup: Arc<Notify>,
+    /// Ends the lookup of `stalled.example`.
+    answer: Arc<Notify>,
 }
 
 impl Network for Outside {
-    fn resolve<'a>(&'a self, host: &'a str, port: u16) -> Reply<'a, Vec<SocketAddr>> {
+    fn resolve<'a>(&'a self, host: &'a str, port: u16, hold: Hold) -> Reply<'a, Vec<SocketAddr>> {
+        if host == "stalled.example" {
+            // Like a system's lookup, this goes on when its caller stops.
+            let (lookup, answer) = (self.lookup.clone(), self.answer.clone());
+            tokio::spawn(async move {
+                lookup.notify_one();
+                answer.notified().await;
+                drop(hold);
+                lookup.notify_one();
+            });
+            return Box::pin(std::future::pending());
+        }
         let ip = match host {
             "pictures.example" => Ok([93, 184, 216, 34]),
             "pantry.example" => Ok([10, 0, 0, 7]),
@@ -1732,6 +1747,8 @@ impl PictureSite {
         let outside = Arc::new(Outside {
             listener: listener.local_addr().unwrap(),
             dialed: Default::default(),
+            lookup: Default::default(),
+            answer: Default::default(),
         });
         let (waiting, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         let (asked, answer) = (waiting.clone(), release.clone());
@@ -1919,5 +1936,60 @@ async fn t_effect_20_one_download_at_a_time_for_each_person() {
     let again = pictures.add(token, address).await;
     assert_eq!(again.0, 200);
     drop((writer, other));
+    pictures.stop().await;
+}
+
+#[tokio::test]
+async fn t_effect_20_a_download_ends_with_its_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let pictures = PictureSite::start(dir.path(), PICTURE.len()).await;
+    let address = "http://pictures.example/loaf";
+
+    let (writer, token, _) = pictures.site.connect(2).await;
+    let mut slow = Box::pin(pictures.add(token, "http://pictures.example/slow"));
+    tokio::select! {
+        early = &mut slow => panic!("{early:?}"),
+        () = pictures.waiting.notified() => {}
+    }
+    drop(writer);
+    assert_eq!(slow.await.0, 401);
+
+    // A lookup goes on after its session closed, and still counts.
+    let (writer, token, _) = pictures.site.connect(2).await;
+    let mut stalled = Box::pin(pictures.add(token, "http://stalled.example/loaf"));
+    tokio::select! {
+        early = &mut stalled => panic!("{early:?}"),
+        () = pictures.outside.lookup.notified() => {}
+    }
+    drop(writer);
+    assert_eq!(stalled.await.0, 401);
+    let (writer, token, _) = pictures.site.connect(2).await;
+    assert_eq!(pictures.add(token, address).await.0, 429);
+    pictures.outside.answer.notify_one();
+    pictures.outside.lookup.notified().await;
+    assert_eq!(pictures.add(token, address).await.0, 200);
+    drop(writer);
+    pictures.stop().await;
+}
+
+#[tokio::test]
+async fn t_effect_20_a_writer_who_leaves_during_a_download_stores_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let pictures = PictureSite::start(dir.path(), PICTURE.len()).await;
+    let (mut writer, token, _) = pictures.site.connect(2).await;
+    let mut slow = Box::pin(pictures.add(token, "http://pictures.example/slow"));
+    tokio::select! {
+        early = &mut slow => panic!("{early:?}"),
+        () = pictures.waiting.notified() => {}
+    }
+    pictures.site.leave(&mut writer).await;
+    pictures.release.notify_one();
+    assert_eq!(slow.await.0, 403);
+    assert!(
+        !installed::path(dir.path(), 7)
+            .with_file_name("files.sqlite")
+            .exists()
+    );
+    drop(writer);
     pictures.stop().await;
 }

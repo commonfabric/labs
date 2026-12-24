@@ -1157,7 +1157,7 @@ pub(crate) struct HttpState {
     pub(crate) routed_sessions: crate::resolve::RoutedSessions,
     lookups: Arc<LookupPool>,
     /// The principals for whom the server is downloading a picture.
-    downloads: Mutex<BTreeSet<PrincipalId>>,
+    downloads: Arc<Mutex<BTreeSet<PrincipalId>>>,
     pub(crate) directory: crate::directory::Directory,
     compiler: Arc<CompilePool>,
     compile_slots: Arc<Semaphore>,
@@ -1251,7 +1251,7 @@ pub async fn serve(
         compile_frame,
         compile_slots: Arc::new(Semaphore::new(slots)),
         lookups: Arc::new(lookup_pool()?),
-        downloads: Mutex::default(),
+        downloads: Arc::default(),
         address: listener.local_addr()?,
         static_dir,
         auth,
@@ -2133,28 +2133,40 @@ struct AddressRequest {
 }
 
 /// Holds the one download that a principal may have at a time.
-struct DownloadSlot<'a> {
-    downloads: &'a Mutex<BTreeSet<PrincipalId>>,
+struct DownloadSlot {
+    downloads: Arc<Mutex<BTreeSet<PrincipalId>>>,
     principal: PrincipalId,
 }
 
-impl<'a> DownloadSlot<'a> {
-    fn take(downloads: &'a Mutex<BTreeSet<PrincipalId>>, principal: PrincipalId) -> Option<Self> {
+impl DownloadSlot {
+    fn take(downloads: &Arc<Mutex<BTreeSet<PrincipalId>>>, principal: PrincipalId) -> Option<Self> {
         let mut running = downloads.lock().ok()?;
         // A slot that is dropped takes the lock, so make one only if it is free.
         (running.len() < MAX_DOWNLOADS && running.insert(principal)).then(|| Self {
-            downloads,
+            downloads: downloads.clone(),
             principal,
         })
     }
 }
 
-impl Drop for DownloadSlot<'_> {
+impl Drop for DownloadSlot {
     fn drop(&mut self) {
         if let Ok(mut running) = self.downloads.lock() {
             running.remove(&self.principal);
         }
     }
+}
+
+#[test]
+fn a_download_slot_is_free_again_when_it_is_dropped() {
+    let downloads = Arc::default();
+    let take = |id| DownloadSlot::take(&downloads, PrincipalId([id; 32]));
+    let mut slots: Vec<_> = (0..MAX_DOWNLOADS as u8).map(take).collect();
+    assert!(slots.iter().all(Option::is_some));
+    assert!(take(99).is_none());
+    slots.pop();
+    assert!(take(0).is_none());
+    assert!(take(99).is_some());
 }
 
 /// Downloads a picture from an address that a person pasted into the shell's
@@ -2174,7 +2186,7 @@ async fn upload_address(State(state): State<Arc<HttpState>>, request: Request) -
         return StatusCode::BAD_REQUEST.into_response();
     };
     let Ok(body) = axum::body::to_bytes(request.into_body(), MAX_ADDRESS_BYTES).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        return StatusCode::BAD_REQUEST.into_response();
     };
     let Ok(AddressRequest { address }) = serde_json::from_slice(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -2201,16 +2213,16 @@ async fn upload_address(State(state): State<Arc<HttpState>>, request: Request) -
     };
     let network = directory.policy.network.as_deref();
     let network = network.unwrap_or(&commonfabric_core_fetch::Internet);
-    let picture = commonfabric_core_fetch::picture(network, &address, limit);
+    let picture = commonfabric_core_fetch::picture(network, &address, limit, Arc::new(slot));
     let picture = tokio::select! {
         () = peer.closed.cancelled() => return StatusCode::UNAUTHORIZED.into_response(),
         () = state.stopping.cancelled() => return unavailable(),
         picture = timeout(DOWNLOAD_TIMEOUT, picture) => picture,
     };
-    drop(slot);
     use commonfabric_core_fetch::Error;
     match picture {
         Ok(Ok(picture)) => {
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/170
             let media = picture.media.to_owned();
             store_upload(&state, peer, space, media, picture.bytes.into()).await
         }
