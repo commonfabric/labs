@@ -1590,7 +1590,12 @@ async fn an_instance_that_needs_other_tables_is_refused() {
 "#,
     );
     let column = lines.replace("by?: string };", "by?: string; tone?: string };");
-    for (source, edited) in [(NOTES, &field), (&lines, &column)] {
+    let ranked = lines.replace("text: string;", "text: string; rank: Default<number, 0>;");
+    let sorted = ranked.replace(
+        "s.lines.map(",
+        "s.lines.toSorted((a, b) => b.rank - a.rank).map(",
+    );
+    for (source, edited) in [(NOTES, &field), (&lines, &column), (&ranked, &sorted)] {
         let (second, instances) = create_after_an_edit(source, edited).await;
         assert!(
             matches!(&second, Outcome::Refused { reason, .. } if reason.class == ReasonClass::Policy),
