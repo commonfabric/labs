@@ -1443,9 +1443,9 @@ mod tests {
 type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
 interface Task { title: string }
 interface Link { task?: Task }
-interface State { links: Link[]; tasks: Confidential<Default<Task[], []>, Own> }
+interface State { pairs: Link[]; tasks: Confidential<Default<Task[], []>, Own> }
 export const Links = pattern((s: PatternState<State>) => ({
-  titles: s.links.map((l) => l.task?.title ?? "none"),
+  titles: s.pairs.map((l) => l.task?.title ?? "none"),
 }));"#;
         let request = compiler::CompileRequest {
             entry: "main.ts".into(),
@@ -1465,7 +1465,7 @@ export const Links = pattern((s: PatternState<State>) => ({
         };
         let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?;
         let lock = compiled.updated_lock;
-        let [links, tasks] = ["links", "tasks"]
+        let [links, tasks] = ["pairs", "tasks"]
             .map(|name| RelationId(lock.relations.active[&format!("entry#Links.{name}")]));
         let field = |relation: RelationId, name: &str| lock.fields[&relation.0].active[name];
 
