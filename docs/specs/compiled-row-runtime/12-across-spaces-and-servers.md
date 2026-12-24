@@ -421,14 +421,16 @@ over authenticated peer connections as follows:
   grant covers, and whether the grant still holds. The runtime does not store
   the grant. If the session ends, the server restarts, or the calling space is
   opened again after a failure, before the call runs, the call is refused as
-  `unavailable`. A rule in another space that runs because of what the call
-  changed has the limits of the same session (VIEW-90). As after a direct call,
-  such a rule runs only while that session is open if the rule reads the
-  exports of another instance, or if the session has a delegation chain and was
-  still open when the call ran. The runtime does not support these rules
-  without the session yet. A session that has all of the person's access adds
-  no limit to a call. The call then depends on the person's access when it
-  runs, and not on that session or its key.
+  `unavailable`. What the call changed can make an event of a rule due, in the
+  called space or in another one. An event that runs as the creator of its
+  instance does not depend on that session (VIEW-90). An event that has the
+  principal of the person, as that of an `agent` call has, has the limits of the
+  same session. As after a direct call, it runs only while that session is open
+  if its rule reads the exports of another instance, or if the session has a
+  delegation chain and was still open when the call ran. The runtime does not
+  support such an event without the session yet. A session that has all of the
+  person's access adds no limit to a call. The call then depends on the person's
+  access when it runs, and not on that session or its key.
 
   The runtime does not support these calls yet, and refuses them with a class
   the person is shown: one from a rule, a response, a branch or a replayed

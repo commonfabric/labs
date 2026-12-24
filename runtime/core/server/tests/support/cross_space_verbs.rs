@@ -1173,14 +1173,15 @@ async fn a_call_by_an_agent_has_the_limits_of_its_grant() {
     spaces.stop().await;
 }
 
-/// A rule in a third space runs as the person whose call changed what the rule
-/// reads. The grant of an agent that made the call limits the rule too, and
-/// here it does not cover the third space.
+/// A call changes what an instance in a third space reads. The event of its
+/// `once` call runs as the creator of that instance, whoever made the change.
+/// That of its `agent` call runs for the person who made it, within the grant of
+/// the agent that acted for them.
 #[tokio::test]
-async fn a_rule_after_a_call_by_an_agent_has_the_limits_of_its_grant() {
+async fn the_grant_of_a_calling_agent_limits_only_what_a_rule_does_for_its_person() {
     use commonfabric_core_store::log::EventOutcome;
     let watcher = r#"
-import {pattern,handler,once,type PatternState,type InstanceRef,type Default,UI}
+import {pattern,handler,once,agent,type PatternState,type InstanceRef,type Default,UI}
     from "@commonfabric/pattern-language";
 type Board = InstanceRef<{n:number}>;
 type State = {board?:Board;seen:Default<number,0>};
@@ -1191,7 +1192,10 @@ export const Watcher = pattern((s:PatternState<State>)=>{
     const send = note(s);
     const event = board!==undefined && board.n>0 ? {n:board.n} : undefined;
     const sent = once(send, event, board!==undefined ? board.n : 0);
-    return {connect:connect(s),send,seen:s.seen,pending:sent.pending,[UI]:<p>{s.seen}</p>};
+    const asked = agent<string>(
+        board!==undefined && board.n>0 ? {prompt:"Look",key:board.n} : undefined);
+    return {connect:connect(s),send,seen:s.seen,pending:sent.pending||asked.pending,
+        [UI]:<p>{s.seen}</p>};
 });
 "#;
     let mut spaces = Spaces::new(VIEW).await;
@@ -1234,13 +1238,11 @@ export const Watcher = pattern((s:PatternState<State>)=>{
         let caller = agent.as_mut().unwrap_or(&mut spaces.tab);
         let called = reply(caller, event).await;
         assert_eq!(refused(&called), None, "{count} {called:?}");
-        // Only the number of runs shows that a call caused none.
-        while count != 2.0
-            && !contains_value(
-                &read_rows(&mut spaces.owner, watcher, seen).await,
-                Value::Number(count.to_bits()),
-            )
-        {
+        let count = Value::Number(count.to_bits());
+        while !contains_value(
+            &read_rows(&mut spaces.owner, watcher, seen).await,
+            count.clone(),
+        ) {
             receive(&mut reader).await;
         }
     }
@@ -1250,21 +1252,28 @@ export const Watcher = pattern((s:PatternState<State>)=>{
     // with the plan.
     let mut runs = database
         .prepare(
-            "SELECT outcome FROM events WHERE substr(target,1,32)=?1
+            "SELECT principal,outcome FROM events WHERE substr(target,1,32)=?1
              AND length(target)=68 AND substr(target,37)<>?2 AND outcome IS NOT NULL",
         )
         .unwrap();
     let targets = [&watcher.1[..], &shape.plan_hash.0[..]];
-    let runs = runs.query_map(targets, |row| row.get::<_, Vec<u8>>(0));
-    let applied = runs.unwrap().filter(|outcome| {
-        let outcome = EventOutcome::decode(outcome.as_ref().unwrap());
-        outcome.unwrap().applied()
+    let runs = runs.query_map(targets, |row| {
+        Ok((row.get::<_, [u8; 32]>(0)?, row.get::<_, Vec<u8>>(1)?))
     });
-    assert_eq!(applied.count(), 2, "one for each call except the second");
+    let mut people = [1, 2].map(|person| (key(person).did().digest(), 0));
+    for run in runs.unwrap() {
+        let (principal, outcome) = run.unwrap();
+        if EventOutcome::decode(&outcome).unwrap().applied() {
+            let person = people.iter_mut().find(|(id, _)| *id == principal);
+            person.unwrap().1 += 1;
+        }
+    }
+    let [creator, caller] = people.map(|(_, runs)| runs);
+    assert_eq!((creator, caller), (3, 2), "no agent after the second call");
 }
 
-/// A rule can send 64 events in a second. The others keep the session of the
-/// device that made the call.
+/// A rule can send 64 events in a second. The others follow after the call has
+/// been answered.
 #[tokio::test]
 async fn events_over_a_rules_rate_run_after_a_call_by_a_device() {
     let board = r#"

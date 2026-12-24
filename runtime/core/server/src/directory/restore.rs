@@ -1188,15 +1188,19 @@ pub(super) struct IssueWriter {
     proof: Option<commonfabric_core_store::space::Provenance>,
     #[serde(default)]
     pub depth: u32,
+    /// Whether the event runs as the creator of its instance, whoever caused it.
+    #[serde(default)]
+    creator: bool,
 }
 
 impl IssueWriter {
-    fn new(writer: &super::routing::RuleWriter, depth: u32) -> Self {
+    fn new(writer: &super::routing::RuleWriter, depth: u32, creator: bool) -> Self {
         Self {
             actor: writer.actor,
             session: writer.session,
             proof: writer.proof.clone(),
             depth,
+            creator,
         }
     }
 
@@ -1218,24 +1222,86 @@ pub(super) fn pinned_issues(database: &Path, batch: u64) -> HostResult<Vec<Vec<u
         .collect::<Result<_, _>>()?)
 }
 
+/// What holds an event until it is sent.
+pub(super) enum Holder {
+    /// The scan of a batch in one instance.
+    Batch(u64, [u8; 32]),
+    /// A change in another space.
+    Cause(i64),
+}
+
+/// Gives up the events that `holder` has not sent and that run as the creator.
+/// The next evaluation sends them, whoever causes it. An event that runs as a
+/// person stays with the act that caused it.
+pub(super) fn release_creator_issues(database: &Path, holder: Holder) -> HostResult<()> {
+    let mut db = space_writer(database)?;
+    let tx = db.transaction()?;
+    let (table, column, id) = match holder {
+        Holder::Batch(batch, _) => ("issue_sources", "source", batch.try_into()?),
+        Holder::Cause(cause) => ("queued_issues", "cause", cause),
+    };
+    let held = tx
+        .prepare(&format!(
+            "SELECT target,writer FROM {table} JOIN issue_writers USING(target) WHERE {column}=?"
+        ))?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<(Vec<u8>, Vec<u8>)>, _>>()?;
+    for (target, writer) in held {
+        if matches!(holder, Holder::Batch(_, instance) if !target.starts_with(&instance))
+            || !rmp_serde::from_slice::<IssueWriter>(&writer)?.creator
+        {
+            continue;
+        }
+        for table in [table, "issue_writers"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE target=?"), [&target])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Gives up the pin of an event that runs as the creator where a server stored
+/// it that ran such an event as the person who caused it. Only the scan of that
+/// person's act could send the event, and that scan can have ended. Returns the
+/// depth of the event.
+fn release_older_pin(tx: &rusqlite::Transaction<'_>, key: &[u8]) -> HostResult<Option<u32>> {
+    use rusqlite::OptionalExtension;
+    let pin = "SELECT writer FROM issue_writers WHERE target=?";
+    let pin: Option<Vec<u8>> = tx.query_row(pin, [key], |r| r.get(0)).optional()?;
+    let pin = pin.map(|bytes| rmp_serde::from_slice::<IssueWriter>(&bytes));
+    let Some(pin) = pin.transpose()?.filter(|pin| !pin.creator) else {
+        return Ok(None);
+    };
+    for table in ["issue_sources", "queued_issues", "issue_writers"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE target=?"), [key])?;
+    }
+    Ok(Some(pin.depth))
+}
+
 /// Pin a marker before checking the interval budget. Later scans may
-/// observe the same key but cannot substitute their own authority.
+/// observe the same key but cannot substitute their own authority. The one
+/// exception is an event of the creator that an older server pinned to the
+/// person who caused it: it becomes the creator's.
 pub(super) fn issue_writers(
     database: &Path,
     batch: Option<u64>,
     cause: Option<i64>,
-    (writer, depth): (&super::routing::RuleWriter, u32),
+    (writer, depth, creator): (&super::routing::RuleWriter, u32, bool),
     targets: impl Iterator<Item = EventTarget>,
 ) -> HostResult<Vec<(IssueWriter, bool)>> {
     let mut connection = space_writer(database)?;
     let tx = connection.transaction()?;
     let mut writers = Vec::new();
-    let bytes = rmp_serde::to_vec(&IssueWriter::new(writer, depth))?;
     for target in targets {
         let key = target.encode();
+        let older = match creator {
+            true => release_older_pin(&tx, &key)?,
+            false => None,
+        };
+        let pin = IssueWriter::new(writer, older.unwrap_or(depth), creator);
         if tx.execute(
             "INSERT OR IGNORE INTO issue_writers VALUES(?,?)",
-            params![key, bytes],
+            params![key, rmp_serde::to_vec(&pin)?],
         )? == 1
         {
             if let Some(batch) = batch {
@@ -1267,18 +1333,64 @@ pub(super) fn issue_writers(
     Ok(writers)
 }
 
-/// Gives up the pin of an event that has to wait, so that a later cause can
-/// send the event if this one never does.
-pub(super) fn unpin_issue(database: &Path, cause: i64, target: EventTarget) -> HostResult<()> {
-    let mut db = space_writer(database)?;
-    let tx = db.transaction()?;
-    let key = target.encode();
-    if tx.execute(
-        "DELETE FROM queued_issues WHERE target=? AND cause=?",
-        params![key, cause],
-    )? == 1
-    {
-        tx.execute("DELETE FROM issue_writers WHERE target=?", [key])?;
+/// Records that a chain that `person` began waits for the answers to `requests`.
+/// A request is named by its stored response, or by the random seed of the event
+/// that made it. The record is written before the commit that makes a request, so
+/// the answer always finds it. If that commit fails, the record has no request.
+pub(super) fn record_causes(
+    store: &binding::Store,
+    requests: &BTreeSet<[u8; 32]>,
+    person: PrincipalId,
+) -> HostResult<()> {
+    let mut new = Vec::new();
+    for request in requests {
+        if !store.request_causes(request)?.contains(&person) {
+            new.push(request);
+        }
+    }
+    write_causes(store, &new, Some(person), false)
+}
+
+/// As `record_causes`, for `requests` that have no stored response and so have
+/// not been made. What earlier attempts recorded under the same names is removed,
+/// because their commits failed. A person whose chain still wants the answer
+/// evaluates it again and is then recorded. `person` is None where only a view
+/// reads the request.
+pub(super) fn replace_causes(
+    store: &binding::Store,
+    requests: &BTreeSet<[u8; 32]>,
+    person: Option<PrincipalId>,
+) -> HostResult<()> {
+    let mut stale = Vec::new();
+    for request in requests {
+        if store.request_causes(request)? != person.as_slice() {
+            stale.push(request);
+        }
+    }
+    write_causes(store, &stale, person, true)
+}
+
+fn write_causes(
+    store: &binding::Store,
+    requests: &[&[u8; 32]],
+    person: Option<PrincipalId>,
+    replace: bool,
+) -> HostResult<()> {
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let mut connection = space_writer(store.path())?;
+    let tx = connection.transaction()?;
+    for request in requests {
+        if replace {
+            tx.execute("DELETE FROM request_causes WHERE request=?", [request])?;
+        }
+        if let Some(person) = person {
+            tx.execute(
+                "INSERT OR IGNORE INTO request_causes VALUES(?,?)",
+                params![request, person.0],
+            )?;
+        }
     }
     tx.commit()?;
     Ok(())
@@ -1959,6 +2071,26 @@ mod tests {
         Ok(())
     }
 
+    /// A request that was not made leaves its record behind. The next attempt to
+    /// make one with the same content starts it anew.
+    #[test]
+    fn a_new_request_replaces_who_waited_for_one_that_was_not_made() -> HostResult<()> {
+        let temp = tempfile::tempdir()?;
+        let mut store = binding::Store::open(temp.path().join("space.sqlite"))?;
+        store.install_origins()?;
+        let [first, second, third] = [3, 1, 2].map(|n| PrincipalId([n; 32]));
+        let request = [7; 32];
+        let requests = BTreeSet::from([request]);
+        replace_causes(&store, &requests, Some(first))?;
+        replace_causes(&store, &requests, Some(second))?;
+        record_causes(&store, &requests, third)?;
+        record_causes(&store, &requests, second)?;
+        assert_eq!(store.request_causes(&request)?, [second, third]);
+        replace_causes(&store, &requests, None)?;
+        assert!(store.request_causes(&request)?.is_empty());
+        Ok(())
+    }
+
     /// A host checks no delegation of a home before it has read the home's
     /// files, and it reads them once: at its start, if the catalog marks the
     /// home open, and otherwise at the first check that can read them.
@@ -2088,7 +2220,7 @@ mod tests {
                 &path,
                 Some(batch),
                 None,
-                (&writer, batch as u32),
+                (&writer, batch as u32, false),
                 markers.into_iter().map(target),
             )?;
             assert_eq!((writers[0].0.actor.0, writers[0].0.depth), ([10; 32], 10));

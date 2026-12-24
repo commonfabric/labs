@@ -426,9 +426,9 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   the delay. The server's log records each fencing, with its cause, and each
   reopening. It names the space by its redacted identifier, and attempts that
   fail with the same cause add no lines. Reopening a space resumes the queued
-  rules that its fence kept from running, under the writer's session while
-  that session lasts. It starts no rule that another wave already holds, such
-  as one that waits for its budget.
+  rules that its fence kept from running, with the session of the person whose
+  commit queued them while that session lasts. It starts no rule that another
+  wave already holds, such as one that waits for its budget.
 - **SERVER-65.** The server cannot tell whether a fenced space holds an event,
   because the turn that failed may have committed it. It answers `busy` with a
   delay to every event, saved pattern, subscription, review, and query, and
@@ -756,7 +756,7 @@ relies on are taken outside the code they measure:
   request is told to try again. A space whose recovery checks keep failing
   stays fenced, and one that SQLite reports as damaged is not tried again. A
   rule whose source failed after its commit fires once when the source has
-  reopened, and a rule that waits for its budget keeps its writer when an
+  reopened, and a rule that waits for its budget keeps its principal when an
   unrelated space reopens.
 
 ## Interfaces to other modules

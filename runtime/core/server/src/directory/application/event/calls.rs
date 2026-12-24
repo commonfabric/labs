@@ -1323,17 +1323,15 @@ impl Live {
             self.stage_notice(&queued, target, id, &mut overlay, &mut effects)?;
         }
         let marked = effects.destination.as_ref().map(|(id, _)| *id);
-        let mut issues = self.stage_issues(
-            &queued,
-            maker.as_deref(),
-            call.instance,
-            &installed,
-            &mut overlay,
-        )?;
-        if let Some((target, plan)) = &effects.destination {
-            issues |= self.stage_issues(&queued, maker.as_deref(), *target, plan, &mut overlay)?;
+        let person = (actor, maker.as_deref());
+        let mut issues = false;
+        if role.is_some_and(Role::can_write) {
+            issues = self.stage_issues(&queued, person, call.instance, &installed, &mut overlay)?;
+            if let Some((target, plan)) = &effects.destination {
+                issues |= self.stage_issues(&queued, person, *target, plan, &mut overlay)?;
+            }
+            issues |= self.stage_created_issues(&queued, person, &effects, &mut overlay)?;
         }
-        issues |= self.stage_created_issues(&queued, maker.as_deref(), &effects, &mut overlay)?;
         let report;
         (self, report) = self.commit_alone(
             Some(&installed.plan),

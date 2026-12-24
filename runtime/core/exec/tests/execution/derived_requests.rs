@@ -183,7 +183,7 @@ impl Host for Requests {
         Ok(())
     }
 
-    fn unsettled(&self, _: Asked) {}
+    fn unsettled(&self, _: Asked, _: bool) {}
 }
 
 const CLASSIFY: &str = r#"
