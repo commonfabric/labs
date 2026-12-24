@@ -454,12 +454,14 @@ impl OutboxDispatcher {
         Ok((entry, notice))
     }
 
+    /// Advances an agent request. Returns `false` if the request only waits for
+    /// its worker.
     pub(super) fn harness(
         &mut self,
         target: &Harness,
         mut request: Request,
         now: i64,
-    ) -> HostResult<()> {
+    ) -> HostResult<bool> {
         let check = OutboxCheck {
             sinks: &self.sinks,
             subject: did,
@@ -467,7 +469,7 @@ impl OutboxDispatcher {
         if let Err(reason) = check.verify(self.outbox.store(), &request, now) {
             self.outbox
                 .settle(&request, OutboxResponse::Error(reason))?;
-            return Ok(());
+            return Ok(true);
         }
         let id = request.request_id;
         let pattern = &*REQUESTS;
@@ -482,9 +484,10 @@ impl OutboxDispatcher {
         {
             self.outbox
                 .settle(&request, OutboxResponse::Error(Failure::Destination))?;
-            return Ok(());
+            return Ok(true);
         }
-        if request.state == State::Pending {
+        let reserving = request.state == State::Pending;
+        if reserving {
             self.outbox.reserve(&request, now)?;
             request.attempt += 1;
             request.state = State::Reserved;
@@ -500,16 +503,16 @@ impl OutboxDispatcher {
             if row.fields.get(&fields["requester"]) != Some(&requester(request.principal)) {
                 self.outbox
                     .settle(&request, OutboxResponse::Error(Failure::Destination))?;
-                return Ok(());
+                return Ok(true);
             }
             let status = row.fields.get(&fields["status"]);
             if status == Some(&text("canceled")) {
                 self.outbox
                     .settle(&request, OutboxResponse::Error(Failure::Canceled))?;
-                return Ok(());
+                return Ok(true);
             }
             if status != Some(&text("completed")) {
-                return Ok(());
+                return Ok(reserving);
             }
             let response = match row.fields.get(&fields["result"]) {
                 Some(Value::Text(bytes))
@@ -529,7 +532,7 @@ impl OutboxDispatcher {
             )?;
             crate::directory::restore::mirror(&self.outbox, id, request.attempt)?;
             recover(&mut self.outbox, id, &self.sinks)?;
-            return Ok(());
+            return Ok(true);
         }
 
         let mut labels = LabelStore::open(self.outbox.store())?;
@@ -689,7 +692,7 @@ impl OutboxDispatcher {
             return Err("Harness row refused".into());
         }
         self.publications.insert(target.instance);
-        Ok(())
+        Ok(true)
     }
 }
 
