@@ -777,6 +777,11 @@ can sort entries into groups, and the length of a group does not make the next
 entry slower. `[...list]` and `list.slice()` make a copy. An assignment to the
 state stores what the array holds at that moment.
 
+An array holds at most 4,096 elements, and so does a group. One more ends the
+event with the limit `elements`, and the event stores nothing. If a group can
+grow larger, as the mails of one sender can, insert each entry as a row and form
+the groups in the view, with `mails.filter((mail) => mail.sender === sender)`.
+
 `pop` and `shift` take one element without a copy of the rest, so a queue of
 4,096 entries, the most that an array holds, is no problem.
 

@@ -145,6 +145,26 @@ fn a_queue_and_a_stack_cost_about_the_same_for_each_element() {
     }
 }
 
+/// The limit is the one of an array. The refusal names it.
+#[test]
+fn a_group_with_too_many_entries_ends_the_event_and_stores_nothing() {
+    let mut app = app("s.written = \"started\";
+        const m = new Map<string, number[]>();
+        for (let i = 0; i < text.length; i++) {
+          const g = m.get(\"a\") ?? [];
+          g.push(i);
+          m.set(\"a\", g);
+        }
+        s.written = \"done\";");
+    let run = app.load_as_reference(&"x".repeat(4_096), 1_000_000);
+    assert_eq!(app.written(&run, "written"), json::text("done"));
+    let run = app.load_as_reference(&"x".repeat(4_097), 1_000_000);
+    assert_eq!(run.result.unwrap_err().fault, RunFault::ResourceLimit);
+    let elements = commonfabric_core_exec::runtime::Limit::Elements;
+    assert_eq!(run.bound, Some((elements, 4_096)));
+    assert!(run.changes.is_empty());
+}
+
 /// A `Map`, a record and an array hold a list by reference, so a change of the
 /// list after it was stored copies nothing.
 #[test]
