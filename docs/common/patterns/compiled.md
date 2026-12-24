@@ -153,8 +153,9 @@ the query of that view with `Limit`.
 
 Labels are not supported. To leave two loops at once, move the inner loops to a
 function and leave them with `return`. In place of `for ... in`, write
-`for (const key of Object.keys(record))`. Declare variables with `const` or
-`let`, not `var`.
+`for (const key of Object.keys(record))`. The keys come in the order of their
+names, as in `JSON.stringify`, and not in the order in which the record was
+written. Declare variables with `const` or `let`, not `var`.
 
 End a function that returns a value with `return`, also after a loop that only
 `return` leaves. Inside a `switch`, set a variable and return it afterwards.
