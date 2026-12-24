@@ -1527,7 +1527,7 @@ fn position_reads_reject_a_stale_generation_after_restore() {
 }
 
 #[test]
-fn an_intact_plan_that_no_longer_decodes_has_the_lineage_that_runs_it() -> Result<()> {
+fn an_intact_plan_that_no_longer_decodes_keeps_its_lineage() -> Result<()> {
     use commonfabric_core_ir::{
         bundle::content_hash,
         plan::{PlanHash, encode_executable},
@@ -1540,35 +1540,33 @@ fn an_intact_plan_that_no_longer_decodes_has_the_lineage_that_runs_it() -> Resul
     let lineage = original.header.lineage;
     let mut store = Store::open(&path)?;
     store.install_plan(&original)?;
-    store.record_installation(lineage, b"root")?;
     drop(store);
 
     // The bytes match their hash, and this build does not know their form.
     let mut bytes = encode_executable(&original)?;
-    bytes[0] ^= 1;
-    let old = PlanHash(content_hash(&bytes));
-    let change = |sql, values: [&[u8]; 2]| Connection::open(&path)?.execute(sql, values);
-    let retained = || -> Result<_> {
-        let mut plans = Store::open(&path)?.retained_lineages()?;
-        plans.sort();
-        Ok(plans)
-    };
-    let insert = "INSERT INTO plans (hash, executable) VALUES (?, ?)";
-    assert_eq!(change(insert, [&old.0, &bytes])?, 1);
-    assert_eq!(retained()?, [(hash, lineage)]);
-    let store = Store::open(&path)?;
-    let declared = store.retained_declarations()?;
-    assert!(!declared.complete);
-    assert_eq!(declared.plans.len(), 1);
-    assert_eq!(declared.plans[0].relations, original.relations);
-    assert!(matches!(store.retained_plans(), Err(Error::Plan(_))));
-    drop(store);
-
-    let run = "UPDATE meta SET v=? WHERE v=? AND k GLOB 'active/*'";
-    assert_eq!(change(run, [&old.0, &hash.0])?, 1);
-    let mut both = [(hash, lineage), (old, lineage)];
+    bytes.push(0);
+    let mut both = [(hash, lineage), (PlanHash(content_hash(&bytes)), lineage)];
     both.sort();
-    assert_eq!(retained()?, both);
+    let other = LineageId([9; 32]);
+    for names_its_lineage in [true, false] {
+        if !names_its_lineage {
+            bytes[0] ^= 1;
+        }
+        Connection::open(&path)?.execute(
+            "INSERT INTO plans (hash, executable) VALUES (?, ?)",
+            (content_hash(&bytes), &bytes),
+        )?;
+        let store = Store::open(&path)?;
+        let mut retained = store.retained_lineages()?;
+        retained.sort();
+        assert_eq!(retained, both);
+        let declared = store.retained_declarations()?;
+        assert!(!declared.complete(lineage));
+        assert_eq!(declared.complete(other), names_its_lineage);
+        assert_eq!(declared.plans.len(), 1);
+        assert_eq!(declared.plans[0].relations, original.relations);
+        assert!(matches!(store.retained_plans(), Err(Error::Plan(_))));
+    }
     Ok(())
 }
 

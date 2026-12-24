@@ -48,6 +48,19 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
+/// The same page, with a part that has rows of its own.
+const COUNTER: &str = r#"
+import {pattern,handler,UI,type PatternState,type Default,type PerSession} from "@commonfabric/pattern-language";
+type Clicks = {clicks:Default<number,0>};
+const click = handler<void,Clicks>((_,s)=>{s.clicks = s.clicks+1;});
+const Counter = pattern((s:PatternState<Clicks>)=>({[UI]:<button onClick={click(s)}>{s.clicks}</button>}));
+type State = {items:Default<{title:string}[],[]>; draft:PerSession<Default<string,"">>};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"added"});});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), count:s.items.length, [UI]:<p>NAME {s.items.length}<Counter/>{s.draft}</p>
+}));
+"#;
+
 /// An instance with its plan and the identifiers of its views.
 struct App {
     address: Space,
@@ -123,9 +136,24 @@ impl Desk {
         App::new(&mut self.owner, address, lock).await
     }
 
+    fn file(&self) -> std::path::PathBuf {
+        sharded_path(&self.dir.path().join("directory/data"), self.space.0).join("space.sqlite")
+    }
+
+    fn database(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.file()).unwrap()
+    }
+
     async fn restart(self) -> Self {
+        self.changed(|_| ()).await
+    }
+
+    /// Restarts the server after a change of the space's stored data.
+    async fn changed(self, change: impl FnOnce(&rusqlite::Connection)) -> Self {
+        let file = self.file();
         drop(self.owner);
         self.server.stop().await;
+        change(&rusqlite::Connection::open(file).unwrap());
         let server = Server::start(self.dir.path(), 99).await;
         let owner = server.connect(1).await;
         Self {
@@ -240,9 +268,7 @@ impl Desk {
 
     /// Makes a branch that starts at the last batch.
     async fn branch(&mut self) -> u64 {
-        let path = sharded_path(&self.dir.path().join("directory/data"), self.space.0);
-        let path = path.join("space.sqlite");
-        let read = commonfabric_core_store::binding::ParkedRead::open(path).unwrap();
+        let read = commonfabric_core_store::binding::ParkedRead::open(self.file()).unwrap();
         let at = one(read.head().batch.to_le_bytes());
         let n = self.next();
         let fork = event(self.space, n, SpaceVerbId::Branch, at, None);
@@ -338,9 +364,7 @@ async fn a_refused_root_leaves_the_rest_of_its_space_usable() {
 
 /// Returns the hash of the one plan that the plan of `app` links.
 fn linked(desk: &Desk, app: &App) -> PlanHash {
-    let path = sharded_path(&desk.dir.path().join("directory/data"), app.address.0);
-    let database = rusqlite::Connection::open(path.join("space.sqlite")).unwrap();
-    linked_by(&database, app.plan)
+    linked_by(&desk.database(), app.plan)
 }
 
 /// Returns the hash of the one plan that `plan` links.
@@ -622,7 +646,10 @@ async fn plans_that_no_longer_decode_leave_the_rest_of_their_space_usable() {
     let outcome = desk.undo(last).await;
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
     let outcome = desk.undo(before).await;
-    assert!(matches!(outcome, Outcome::Refused { .. }), "{outcome:?}");
+    assert!(
+        matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Unavailable),
+        "{outcome:?}"
+    );
     let branch = desk.branch().await;
     for app in [&fresh, &neighbor] {
         let page = desk.on_branch(app, branch).await;
@@ -641,6 +668,82 @@ async fn plans_that_no_longer_decode_leave_the_rest_of_their_space_usable() {
     desk = desk.restart().await;
     desk.works(&old, 1).await;
     desk.works(&root, 1).await;
+    desk.server.stop().await;
+}
+
+/// The part has no installed plan of its own, so its rows could follow the
+/// declarations of any version of it.
+#[tokio::test]
+async fn an_event_on_a_branch_needs_every_version_of_the_part_that_it_writes() {
+    use commonfabric_core_ir::{bundle::content_hash, plan::decode_executable};
+
+    let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root q")).await;
+    let app = desk.install(&COUNTER.replace("NAME", "neighbor q")).await;
+    desk.works(&app, 0).await;
+    let part = linked(&desk, &app);
+    let find = "SELECT id, executable FROM instances JOIN plans ON hash = plan WHERE plan = ?";
+    let row = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
+    let (counter, mut bytes): ([u8; 32], Vec<u8>) =
+        desk.database().query_row(find, [part.0], row).unwrap();
+    let handler = *decode_executable(&bytes)
+        .unwrap()
+        .handlers
+        .keys()
+        .next()
+        .unwrap();
+    let click = |n| {
+        let mut click = event(
+            (app.address.0, counter),
+            n,
+            SpaceVerbId::Leave,
+            vec![0; 4],
+            None,
+        );
+        click.handler = handler.0;
+        click.plan = Some(part.0);
+        click
+    };
+
+    bytes.push(0);
+    for undecodable in [false, true] {
+        if undecodable {
+            let insert = "INSERT INTO plans (hash, executable) VALUES (?, ?)";
+            let version = (content_hash(&bytes), &bytes);
+            let store =
+                |space: &rusqlite::Connection| assert_eq!(space.execute(insert, version), Ok(1));
+            desk = desk.changed(store).await;
+        }
+        let outcome = desk.outcome(&click(40 + u8::from(undecodable))).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+
+        let branch = desk.branch().await;
+        for app in [&root, &app] {
+            let page = desk.on_branch(app, branch).await;
+            assert!(
+                matches!(page, ServerMessage::First(_)),
+                "{undecodable} {page:?}"
+            );
+        }
+        let click = ClientMessage::Event(click(42 + u8::from(undecodable)));
+        let request = click.encode_scoped(Some(branch)).unwrap();
+        let reply = exchange(&mut desk.owner, request).await;
+        let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+        if undecodable {
+            assert!(
+                matches!(
+                    &reply.replies[0].kind,
+                    Outcome::Rejected { reason } if reason.class() == ReasonClass::Unavailable
+                ),
+                "{reply:?}"
+            );
+        } else {
+            assert!(
+                matches!(&reply.outcomes[0].kind, Outcome::Committed { .. }),
+                "{reply:?}"
+            );
+        }
+        desk.works(&root, u32::from(undecodable)).await;
+    }
     desk.server.stop().await;
 }
 

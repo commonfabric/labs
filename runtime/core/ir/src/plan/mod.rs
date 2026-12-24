@@ -9,7 +9,7 @@ pub use codec::{
     Bytes, CodecError, Component, DecodeError, FlowCheckLimits, Number, decode_executable,
     decode_executable_located, decode_flow_check, decode_flow_check_with_limits,
     decode_hashed_executable, decode_plan, encode_executable, encode_flow_check, encode_plan,
-    executable_hash, plan_hash, template_hash, transformation_binding,
+    executable_hash, executable_lineage, plan_hash, template_hash, transformation_binding,
 };
 #[cfg(feature = "measure")]
 pub use codec::{DECODES, UNREADABLE};

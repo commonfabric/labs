@@ -58,7 +58,7 @@ use std::{
 
 use commonfabric_core_ir::plan::{
     CodecError, ExecutablePlan, LineageId, PlanHash, PolicyDef, PolicyId, RelationDef, RelationId,
-    decode_hashed_executable, encode_executable, executable_hash,
+    decode_hashed_executable, encode_executable, executable_hash, executable_lineage,
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
@@ -526,7 +526,12 @@ pub(crate) fn decode_retained_plan(key: PlanHash, bytes: &[u8]) -> Result<Execut
 
 /// A retained plan, or why this build cannot decode it although its bytes
 /// match its hash.
-type Retained = std::result::Result<ExecutablePlan, CodecError>;
+type Retained = std::result::Result<ExecutablePlan, Undecoded>;
+
+struct Undecoded {
+    lineage: Option<LineageId>,
+    error: CodecError,
+}
 
 /// Reads the hash and executable at the start of a plan catalog row.
 fn retained_plan_row(row: &rusqlite::Row<'_>) -> Result<(PlanHash, Retained)> {
@@ -537,7 +542,10 @@ fn retained_plan_row(row: &rusqlite::Row<'_>) -> Result<(PlanHash, Retained)> {
         .map_err(|_| Error::Format("Invalid retained executable"))?;
     let intact = || commonfabric_core_ir::bundle::content_hash(bytes) == key.0;
     match decode_retained_plan(key, bytes) {
-        Err(Error::Plan(error)) if intact() => Ok((key, Err(error))),
+        Err(Error::Plan(error)) if intact() => {
+            let lineage = executable_lineage(bytes).ok();
+            Ok((key, Err(Undecoded { lineage, error })))
+        }
         plan => Ok((key, Ok(plan?))),
     }
 }
@@ -560,10 +568,21 @@ pub struct PlanDeclarations {
 }
 
 /// The declarations of the retained plans that this build can decode.
+#[derive(Default)]
 pub struct RetainedDeclarations {
     pub plans: Vec<PlanDeclarations>,
-    /// Whether every retained plan is among them.
-    pub complete: bool,
+    /// The lineages of the other plans, as far as those name one.
+    undecoded: Vec<Option<LineageId>>,
+}
+
+impl RetainedDeclarations {
+    /// Whether these are the declarations of all retained plans of a lineage.
+    pub fn complete(&self, lineage: LineageId) -> bool {
+        !self
+            .undecoded
+            .iter()
+            .any(|other| other.is_none_or(|other| other == lineage))
+    }
 }
 
 struct DeclarationCache {
@@ -1066,10 +1085,7 @@ impl Store {
         {
             return Ok(cache.retained.clone());
         }
-        let mut retained = RetainedDeclarations {
-            plans: Vec::new(),
-            complete: true,
-        };
+        let mut retained = RetainedDeclarations::default();
         visit_retained_plans(&self.db, |hash, plan| match plan {
             Ok(plan) => retained.plans.push(PlanDeclarations {
                 hash,
@@ -1077,7 +1093,7 @@ impl Store {
                 relations: plan.relations,
                 policies: plan.policies,
             }),
-            Err(_) => retained.complete = false,
+            Err(plan) => retained.undecoded.push(plan.lineage),
         })?;
         let retained = Arc::new(retained);
         if committed {
@@ -1097,7 +1113,7 @@ impl Store {
         plans
             .into_iter()
             .collect::<std::result::Result<_, _>>()
-            .map_err(Error::Plan)
+            .map_err(|plan| Error::Plan(plan.error))
     }
 
     /// Reads each installation descriptor in lineage order, marking the
@@ -1111,9 +1127,8 @@ impl Store {
     }
 
     /// Names each retained plan and its lineage. A plan is decoded, and its
-    /// hash checked, only the first time that this store names it. An intact
-    /// plan that this build cannot decode has the lineage that runs it, and is
-    /// left out if none does.
+    /// hash checked, only the first time that this store names it. A plan
+    /// whose header this build cannot decode is left out.
     pub fn retained_lineages(&self) -> Result<Vec<(PlanHash, LineageId)>> {
         let hashes = self
             .db
@@ -1133,7 +1148,7 @@ impl Store {
                     let (_, plan) = plan.ok_or(Error::Format("Missing retained plan"))??;
                     let lineage = match plan {
                         Ok(plan) => plan.header.lineage,
-                        Err(_) => match self.running(hash)? {
+                        Err(plan) => match plan.lineage {
                             Some(lineage) => lineage,
                             None => continue,
                         },
@@ -1145,16 +1160,6 @@ impl Store {
             retained.push((hash, lineage));
         }
         Ok(retained)
-    }
-
-    /// Finds the installed lineage whose current plan is `hash`.
-    fn running(&self, hash: PlanHash) -> Result<Option<LineageId>> {
-        for lineage in self.installed_lineages()? {
-            if self.active_plan(lineage)? == Some(hash) {
-                return Ok(Some(lineage));
-            }
-        }
-        Ok(None)
     }
 
     /// Names the lineages that have an installation descriptor.

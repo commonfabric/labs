@@ -169,7 +169,8 @@ fn check_replay(db: &Database) -> Result<()> {
         let mut found = false;
         db.scan(sql, [hash], |row| {
             if overflow {
-                check_profile(&super::retained_plan_row(row)?.1.map_err(Error::Plan)?)?;
+                let plan = super::retained_plan_row(row)?.1;
+                check_profile(&plan.map_err(|plan| Error::Plan(plan.error))?)?;
             } else if unsupported.binary_search(&hash).is_ok() {
                 return Err(UNSUPPORTED_PROFILE);
             }

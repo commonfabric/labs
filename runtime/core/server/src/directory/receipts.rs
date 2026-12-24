@@ -753,6 +753,7 @@ impl Live {
                     }
                     AdminError::Refused(c) => c,
                     AdminError::Save(r) => r.class(),
+                    AdminError::History(history::Error::Undecoded(_)) => ReasonClass::Unavailable,
                     _ => ReasonClass::Guard,
                 };
                 // Nothing is recorded for a busy provider, so the client can

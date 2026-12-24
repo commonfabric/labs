@@ -1375,6 +1375,12 @@ impl Live {
                             release(&mut self.application)?;
                             return Ok((self, Some(rejected(ReasonClass::Policy)), None));
                         }
+                        // LIFE-98. The event writes a part that has another
+                        // version, which this server cannot decode.
+                        if let Err(AdminError::History(HistoryError::Undecoded(_))) = committed {
+                            release(&mut self.application)?;
+                            return Ok((self, Some(rejected(ReasonClass::Unavailable)), None));
+                        }
                         committed.map_err(|_| "Branch commit failed")?;
                         // The store can refuse a proposed overlay under live floors.
                         let receipt = lookup(&self, id)?.ok_or("Missing branch receipt")?;
