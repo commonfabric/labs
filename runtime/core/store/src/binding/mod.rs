@@ -602,8 +602,9 @@ pub struct Store {
     readers: Arc<ReadGate>,
     idle_reader: RefCell<Option<Reader>>,
     idle_projections: RefCell<Vec<Store>>,
-    /// The lineage of each retained plan. The hash of a plan fixes it.
-    lineages: Arc<Mutex<BTreeMap<PlanHash, LineageId>>>,
+    /// The lineage of each retained plan, and whether this build decodes the
+    /// plan. The hash of a plan fixes both.
+    lineages: Arc<Mutex<BTreeMap<PlanHash, (LineageId, bool)>>>,
     pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
     text_merges: TextMerges,
     wal_budget_rollbacks: u64,
@@ -1127,8 +1128,9 @@ impl Store {
     }
 
     /// Names each retained plan and its lineage. A plan is decoded, and its
-    /// hash checked, only the first time that this store names it. A plan
-    /// whose header this build cannot decode is left out.
+    /// hash checked, only the first time that this store names it. The plans
+    /// that this build cannot decode come last, without those whose header it
+    /// cannot decode either.
     pub fn retained_lineages(&self) -> Result<Vec<(PlanHash, LineageId)>> {
         let hashes = self
             .db
@@ -1136,8 +1138,8 @@ impl Store {
         let mut lineages = self.lineages.lock().expect("plan lineages");
         let mut retained = Vec::with_capacity(hashes.len());
         for hash in hashes {
-            let lineage = match lineages.get(&hash) {
-                Some(&lineage) => lineage,
+            let (lineage, decodes) = match lineages.get(&hash) {
+                Some(&known) => known,
                 None => {
                     let plans = self.db.query(
                         "SELECT hash, executable FROM plans WHERE hash = ?",
@@ -1146,20 +1148,24 @@ impl Store {
                     )?;
                     let plan = plans.into_iter().next();
                     let (_, plan) = plan.ok_or(Error::Format("Missing retained plan"))??;
-                    let lineage = match plan {
-                        Ok(plan) => plan.header.lineage,
+                    let known = match plan {
+                        Ok(plan) => (plan.header.lineage, true),
                         Err(plan) => match plan.lineage {
-                            Some(lineage) => lineage,
+                            Some(lineage) => (lineage, false),
                             None => continue,
                         },
                     };
-                    lineages.insert(hash, lineage);
-                    lineage
+                    lineages.insert(hash, known);
+                    known
                 }
             };
-            retained.push((hash, lineage));
+            retained.push((!decodes, hash, lineage));
         }
-        Ok(retained)
+        retained.sort_by_key(|(undecoded, ..)| *undecoded);
+        Ok(retained
+            .into_iter()
+            .map(|(_, hash, lineage)| (hash, lineage))
+            .collect())
     }
 
     /// Names the lineages that have an installation descriptor.

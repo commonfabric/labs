@@ -291,10 +291,12 @@ impl Policy {
     ) -> Result<Label> {
         let relation = location.relation;
         let def = self.relations.get(&relation).ok_or_else(|| {
-            if self.retained.complete(relation.lineage) {
+            let lineage = relation.lineage;
+            let declared = self.relations.keys().any(|key| key.lineage == lineage);
+            if declared || self.retained.complete(lineage) {
                 Error::AmbiguousPlan(relation)
             } else {
-                Error::Undecoded(relation.lineage)
+                Error::Undecoded(lineage)
             }
         })?;
         let p = &def.policies;

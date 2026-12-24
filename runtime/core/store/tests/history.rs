@@ -1140,6 +1140,12 @@ fn a_request_is_ready_from_its_binding_until_its_answer_is_settled() {
     let request = queue.request(key).unwrap().unwrap();
     queue.settle(&request, answer.response).unwrap();
     assert!(queue.ready().unwrap().is_empty());
+
+    let ingress = queue.response(key).unwrap().unwrap().ingress;
+    let stored = queue.response_for_ingress(ingress).unwrap().unwrap();
+    assert_eq!(stored.request_id, key);
+    assert_eq!(stored.response, OutboxResponse::Ok(vec![22]));
+    assert!(queue.response_for_ingress(ingress + 1).unwrap().is_none());
 }
 
 #[test]

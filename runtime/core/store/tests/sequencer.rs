@@ -1545,8 +1545,7 @@ fn an_intact_plan_that_no_longer_decodes_keeps_its_lineage() -> Result<()> {
     // The bytes match their hash, and this build does not know their form.
     let mut bytes = encode_executable(&original)?;
     bytes.push(0);
-    let mut both = [(hash, lineage), (PlanHash(content_hash(&bytes)), lineage)];
-    both.sort();
+    let both = [(hash, lineage), (PlanHash(content_hash(&bytes)), lineage)];
     let other = LineageId([9; 32]);
     for names_its_lineage in [true, false] {
         if !names_its_lineage {
@@ -1557,9 +1556,7 @@ fn an_intact_plan_that_no_longer_decodes_keeps_its_lineage() -> Result<()> {
             (content_hash(&bytes), &bytes),
         )?;
         let store = Store::open(&path)?;
-        let mut retained = store.retained_lineages()?;
-        retained.sort();
-        assert_eq!(retained, both);
+        assert_eq!(store.retained_lineages()?, both);
         let declared = store.retained_declarations()?;
         assert!(!declared.complete(lineage));
         assert_eq!(declared.complete(other), names_its_lineage);

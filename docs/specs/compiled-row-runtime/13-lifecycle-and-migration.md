@@ -312,14 +312,14 @@ source with the plan.
   refusal of that release.
 
   An undo, a merge or an event on a branch that would write rows of a lineage
-  is refused as `unavailable` when the plan it runs does not decode. A pattern
-  that is not installed on its own, but whose instances another pattern
-  creates, has no such plan. For its rows, this holds when any retained plan
-  of its lineage does not decode. While rows with this limit exist, a recovery
-  of the space is refused as well. An undo is also refused when the rows are
-  in a text index (SEARCH-16) whose texts come from functions of a plan that
-  the core refuses. A branch is unavailable as a whole when a version that was
-  saved on it does not decode.
+  is refused as `unavailable` when the plan it runs does not decode. A lineage
+  that only plans of other lineages use can have retained plans and none that
+  is installed. For its rows, an undo and an event on a branch are refused
+  when any retained plan of it does not decode. While rows with this limit
+  exist, a recovery of the space is refused as well. An undo is also refused
+  when the rows are in a text index (SEARCH-16) whose texts come from
+  functions of a plan that the core refuses. A branch is unavailable as a
+  whole when a version that was saved on it does not decode.
 
   The server's log names the plan by its hash and gives the refusal, once
   for each time the space is opened. A session that opens, describes or
@@ -1083,10 +1083,9 @@ an outcome, a retry key, and a place in the batch log
   verifier that accepts the plan, every instance runs with the rows it had.
   Where the bytes of a plan do not decode, an undo and a branch of the other
   instances work. An undo that needs the plan's functions for a text index is
-  refused. So is an undo that writes rows of a pattern that is not installed
-  on its own, while the space keeps a version of it that does not decode. A
-  call from another space ends as LIFE-98 says, whether it waited or was made
-  later.
+  refused. So is an undo that writes rows of a lineage without an installed
+  plan, while the space keeps a plan of it that does not decode. A call from
+  another space ends as LIFE-98 says, whether it waited or was made later.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

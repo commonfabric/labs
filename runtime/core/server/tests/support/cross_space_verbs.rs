@@ -1889,6 +1889,14 @@ export const Board"
         let waited = reply(&mut spaces.tab, event).await;
         let later = spaces.verb("addOne", []).await;
         if of_board {
+            // Whoever may only send learns the reason too.
+            spaces.role(Some(Role::Sender)).await;
+            let sent = spaces.verb("addOne", []).await;
+            assert_eq!(
+                refused(&sent),
+                Some(ReasonClass::Unavailable),
+                "{case:?} {sent:?}"
+            );
             spaces.role(None).await;
             let hidden = spaces.verb("addOne", []).await;
             assert_eq!(

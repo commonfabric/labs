@@ -1150,7 +1150,7 @@ impl Live {
             return Ok(maker.is_some_and(|peer| self.readable_instance(&peer, id, None).is_some()));
         }
         let actor = delivery.principal();
-        Ok(self.core.role(actor).is_some_and(Role::can_read) && self.reads_instance(id, actor)?)
+        Ok(self.core.role(actor).is_some() && self.reads_instance(id, actor)?)
     }
 
     /// The outcome of a call that an earlier delivery settled here, whatever
