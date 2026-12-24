@@ -157,14 +157,17 @@ A loop that does not end uses up the budget of its event. The event is refused
 and changes nothing. In a function whose result a view uses, such a loop refuses
 the query of that view with `Limit`.
 
+A `for` loop can update two variables:
+`for (let i = 0, j = items.length - 1; i < j; i++, j--)`.
+
+An assignment is a statement and not a value. Write `i++` on a line of its own
+instead of inside `items.at(i++)`.
+
 Labels are not supported. To leave two loops at once, move the inner loops to a
 function and leave them with `return`. In place of `for ... in`, write
 `for (const key of Object.keys(record))`. The keys come in the order of their
 names, as in `JSON.stringify`, and not in the order in which the record was
 written. Declare variables with `const` or `let`, not `var`.
-
-End a function that returns a value with `return`, also after a loop that only
-`return` leaves. Inside a `switch`, set a variable and return it afterwards.
 
 A `break`, `continue` or `return` that depends on a private value makes the
 rest of the loop, its later passes and the statements after the loop depend on
@@ -344,6 +347,68 @@ pass through 16 spaces. An instance beyond that, or one that lies in a space
 the chain already passed through, is unavailable to its reader. For example,
 when two pages in different spaces read each other, each page shows the
 other's own fields, and what the other reads back from it is unavailable.
+
+## Choose with a switch
+
+A `switch` can test the tag of a tagged union, a literal union, a string, a
+number or a boolean. Cases without statements share those of the next case. A
+case with statements ends with `break`, `continue`, `return` or `throw`, unless
+it is the last.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+type Size = "small" | "medium" | "large";
+type State = { grams: Default<number, 0>; last: Default<string, ""> };
+
+function gramsOf(size: Size): number {
+  switch (size) {
+    case "small":
+      return 250;
+    case "medium":
+    case "large":
+      return 500;
+  }
+}
+
+const key = handler<{ key: string }, State>(({ key }, state) => {
+  switch (key) {
+    case "s":
+      state.grams += gramsOf("small");
+      break;
+    case "l":
+      state.grams += gramsOf("large");
+      break;
+    default:
+      return;
+  }
+  state.last = key;
+});
+
+export default pattern((state: PatternState<State>) => ({
+  grams: state.grams,
+  last: state.last,
+  key: key(state),
+}));
+```
+
+The compiler reports a `switch` that leaves out a value of a union or a
+boolean. Add the missing cases or a `default`. A `switch` on a string or a
+number needs no `default`.
+
+A function that declares a result needs a `return` only where its end can be
+reached. It needs none after `while (true)` without a `break`, or after a
+`switch` whose cases all return, if the `switch` has a `default` or names every
+value.
+
+What a case reads decides what runs after it. If a case returns early because of
+a private value, a later write to a field with more readers is refused.
 
 ## Read another instance's query
 
@@ -1387,20 +1452,26 @@ Write the callback so that this does not stop the other rows:
   work that the others leave. An order that needs more sends nothing, and the server's log names the call. Pass
   a long stored text unchanged instead of building a new one around it.
 
-## Name requests and pattern references
+## Name requests, searches and pattern references
 
 A pattern can have several requests, such as `once`, `agent` or `fetchJson`. An
 update recognizes each one by the constants, properties, attributes and mapped
 lists around it, and by the operation and the handler that it calls. It
 recognizes a pattern reference in the same way, by the name that you apply, such
-as `room.editor`. Adding, removing or moving one leaves the others with their
-stored state. After a new name for one of these, the save asks whether it is
-still the same one.
+as `room.editor`. The same holds for a call of `searchText`, `nearest` or
+`requireIntegrity`, and for an instance that a handler makes through a
+reference. The name of such an instance also has the field that the handler sets
+or the list that it adds to. Adding, removing or moving one of these leaves the
+others with their stored state. After a new name for one, the save asks whether
+it is still the same one.
+
+A `fetch` in a handler is the exception. An update recognizes it by its order
+among the `fetch` calls of that handler.
 
 Give each request a constant that holds nothing else, such as
-`const summary = agent(...)`. A constant that takes fields out of a request, such
-as `const { result, pending } = agent(...)`, is named by all of its fields, so
-the save also asks after you add one. Two requests with the same name cannot be
+`const summary = agent(...)`. A constant that takes fields out of a request,
+such as `const { result, pending } = agent(...)`, is named by all of its fields,
+so the save also asks after you add one. Two calls with the same name cannot be
 told apart, and the compiler asks for a constant for each. To show a pattern
 reference twice in one view, give the reference two constants, such as
 `const First = s.editor` and `const Second = s.editor`, and write
