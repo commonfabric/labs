@@ -914,6 +914,7 @@ async fn a_branch_shows_a_home_whose_added_field_was_written_later() {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         };
         let bytes = request.encode_scoped(&ReadOptions::default(), scope);
         let mut socket = socket::authenticate_url(format!("{}/ws", home.server.origin), 1).await;
