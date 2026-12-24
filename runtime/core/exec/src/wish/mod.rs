@@ -185,6 +185,7 @@ impl Evaluator<'_> {
     }
 
     /// Whether the wish `id` waits for a space that cannot be opened now.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn wish_waits(&self, id: InputId) -> bool {
         self.matched(id).is_err_and(|error| self.waits_for(error))
     }

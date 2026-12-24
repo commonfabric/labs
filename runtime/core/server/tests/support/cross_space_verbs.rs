@@ -456,14 +456,21 @@ async fn read_rows(socket: &mut Socket, instance: Space, view: u32) -> Vec<u8> {
 async fn answered(socket: &mut Socket, instance: Space, view: u32) -> ServerMessage {
     loop {
         let reply = read(socket, instance, view, vec![], None).await;
-        let ServerMessage::Refusal(RefusalMessage {
-            reason: Refusal::Busy { retry_after_ms },
-            ..
-        }) = reply
-        else {
+        let Some(wait) = busy_for(&reply) else {
             return reply;
         };
-        tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// How long to wait before a request that the server answered with `busy`.
+fn busy_for(reply: &ServerMessage) -> Option<std::time::Duration> {
+    match reply {
+        ServerMessage::Refusal(RefusalMessage {
+            reason: Refusal::Busy { retry_after_ms },
+            ..
+        }) => Some(std::time::Duration::from_millis((*retry_after_ms).into())),
+        _ => None,
     }
 }
 
@@ -2181,7 +2188,14 @@ async fn a_waiting_call_runs_when_a_request_opens_the_board() {
     // The board stays closed until the server tries to open it again. The call
     // can then run before this session sees the board.
     let mut watcher = server.connect(1).await;
-    let shown = read_rows(&mut watcher, spaces.board, count).await;
+    let shown = loop {
+        let request = subscription(space, instance, count);
+        let reply = exchange(&mut watcher, request).await;
+        match ServerMessage::decode(&reply).unwrap() {
+            ServerMessage::First(first) => break first.rows,
+            reply => tokio::time::sleep(busy_for(&reply).unwrap()).await,
+        }
+    };
     if !contains_value(&shown, Value::Number(1.0_f64.to_bits())) {
         receive(&mut watcher).await;
     }
