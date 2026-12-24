@@ -1587,7 +1587,10 @@ impl Schema<'_> {
                         InvalidTemplate,
                     )?;
                 }
-                if tag.index_key() == b"cf-principal-input" {
+                if matches!(
+                    tag.index_key(),
+                    b"cf-principal-input" | b"cf-person-input" | b"cf-people"
+                ) {
                     require(children.is_empty(), InvalidTemplate)?;
                 }
                 require(
@@ -1644,10 +1647,16 @@ impl Schema<'_> {
                         reviewed |= candidate;
                     }
                     let file_event = name.index_key() == b"cf-files";
-                    let principal_input = tag.index_key() == b"cf-principal-input";
+                    // A principal reaches a handler from the two controls
+                    // where the viewer chose it: the principal input, and
+                    // a finder's pick of a profile.
+                    let principal_input = tag.index_key() == b"cf-principal-input"
+                        || (tag.index_key() == b"cf-person-input"
+                            && name.index_key() == b"cf-pick-principal");
                     if principal_input {
                         require(
-                            name.index_key() == b"cf-change"
+                            (name.index_key() == b"cf-change"
+                                || tag.index_key() == b"cf-person-input")
                                 && event.arguments.len() == 1
                                 && self.row(event.argument_row_type)?.len() == 1,
                             InvalidEventBinding,
@@ -2821,8 +2830,8 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         cf-cfc-render-boundary cf-checkbox cf-chip cf-code-editor cf-collapsible cf-copy-button
         cf-custody-answer cf-drag-source cf-drop-zone cf-empty-state cf-fab cf-file cf-heading
         cf-hstack cf-image-input cf-input cf-keybind cf-link-preview cf-list-item
-        cf-map cf-markdown cf-message-input cf-pattern-install cf-principal cf-principal-input
-        cf-profile-badge cf-render cf-resizable-handle cf-resizable-panel
+        cf-map cf-markdown cf-message-input cf-pattern-install cf-people cf-person-input cf-principal
+        cf-principal-input cf-profile-badge cf-render cf-resizable-handle cf-resizable-panel
         cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-submit-input
         cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-url-param
         cf-vscroll cf-vstack

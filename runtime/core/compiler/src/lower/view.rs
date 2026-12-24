@@ -1910,6 +1910,74 @@ impl<'a> Lower<'a, '_> {
                         principal = Some(p.hole(self.present(f, value)?, SinkClass::Text));
                         continue;
                     }
+                    if tag == "cf-profile-badge" && key == "person" {
+                        // A reference's fields travel by position, so its
+                        // kind would be lost on the way to the face. The
+                        // checked type says which it is, and the property
+                        // the value is sent to carries that.
+                        let value = self.expr(f, e)?;
+                        let property = match self.names.get(&value.ty).map(Vec::as_slice) {
+                            Some([name]) if name == "principal" => "personPrincipal",
+                            Some([name]) if name == "address" => "personAddress",
+                            _ => {
+                                return Err(f.fail(
+                                    "name a person by { principal } or by { address }, one in each face",
+                                ));
+                            }
+                        };
+                        let hole = p.hole(
+                            value,
+                            SinkClass::ComponentProperty {
+                                property: property.into(),
+                            },
+                        );
+                        if attributes
+                            .insert(property.into(), Attribute::Hole { hole })
+                            .is_some()
+                        {
+                            return Err(f.fail("duplicate attribute"));
+                        }
+                        continue;
+                    }
+                    if matches!(
+                        (tag, key),
+                        ("cf-person-input", "excludeAddresses" | "excludePrincipals")
+                            | ("cf-people", "addresses" | "principals")
+                    ) {
+                        // As for a face: the kind of the references is in
+                        // the property they are sent to, which the checked
+                        // type of each property fixes.
+                        let value = self.expr(f, e)?;
+                        let named = match self.plan.types[value.ty.0 as usize] {
+                            TypeDef::Array { element } => {
+                                self.names.get(&element).map(Vec::as_slice)
+                            }
+                            _ => None,
+                        };
+                        let wanted = if key.to_ascii_lowercase().ends_with("principals") {
+                            "principal"
+                        } else {
+                            "address"
+                        };
+                        if !matches!(named, Some([name]) if name == wanted) {
+                            return Err(
+                                f.fail("give a list projected to { principal } or to { address }")
+                            );
+                        }
+                        let hole = p.hole(
+                            value,
+                            SinkClass::ComponentProperty {
+                                property: key.into(),
+                            },
+                        );
+                        if attributes
+                            .insert(key.into(), Attribute::Hole { hole })
+                            .is_some()
+                        {
+                            return Err(f.fail("duplicate attribute"));
+                        }
+                        continue;
+                    }
                     if key == "style" && !vector {
                         self.style(f, p, e)?
                     } else if vector {
