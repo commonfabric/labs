@@ -476,7 +476,7 @@ pub(super) fn collection<'a>(
                             }
                             use commonfabric_core_store::binding::Error;
                             let unavailable = || Error::Format("Unavailable member export");
-                            let asset = assets.installed_plan(PlanHash(row.plan));
+                            let asset = assets.entries.get(&PlanHash(row.plan));
                             let mut child = live
                                 .instance_with_asset(
                                     peer,
@@ -546,7 +546,7 @@ pub(super) fn collection<'a>(
             },
             &mut |member, interface, field, labels| {
                 let id = *member.instance.as_bytes();
-                let asset = assets.installed_plan(member.plan)?;
+                let asset = assets.entries.get(&member.plan)?;
                 let ui = Ui::load(store, asset.installed.verified().executable(), id)?;
                 let mut child = if render_positions.is_some() && ui.configured() {
                     live.historical_member(peer, member, asset)?
