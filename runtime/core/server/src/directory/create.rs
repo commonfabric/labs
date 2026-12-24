@@ -895,6 +895,8 @@ pub(crate) struct Shared {
     pub(super) cold: Mutex<super::catchup::Mounted>,
     #[cfg(test)]
     pub(super) awaiting_projection: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(super) awaited_sources: tokio::sync::watch::Sender<BTreeSet<SpaceId>>,
     /// Keeps the sweeper from reopening fenced spaces.
     #[cfg(test)]
     pub(super) hold_fences: std::sync::atomic::AtomicBool,
@@ -1107,6 +1109,21 @@ impl Directory {
         Self::open_with(path, policy, effects, gate, Arc::new(NoRemoteView))
     }
 
+    /// As `gated`, with connectors for the effects of every space.
+    #[cfg(test)]
+    pub(super) fn gated_with_effects(
+        path: &Path,
+        policy: CreationPolicy,
+        gate: Arc<dyn InterconnectGate>,
+        effects: Effects,
+    ) -> HostResult<Self> {
+        let effects = Registries {
+            shared: Arc::new(effects),
+            spaces: BTreeMap::new(),
+        };
+        Self::open_with(path, policy, effects, Some(gate), Arc::new(NoRemoteView))
+    }
+
     /// Opens a directory that reads the spaces `gate` has no view of from
     /// `remote`.
     pub fn with_remote_view(
@@ -1241,6 +1258,8 @@ impl Directory {
             cold,
             #[cfg(test)]
             awaiting_projection: Default::default(),
+            #[cfg(test)]
+            awaited_sources: Default::default(),
             #[cfg(test)]
             hold_fences: Default::default(),
             #[cfg(test)]
