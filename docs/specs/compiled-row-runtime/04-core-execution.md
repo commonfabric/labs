@@ -474,8 +474,8 @@ branch label, and what the callee adds stays after it returns.
   else (LABEL-76), so a gesture on one instance's surface can release a
   write that another instance's handler makes for it (LABEL-94). A sent
   event whose target is in another space
-  is a separate event there
-  ([Across spaces and servers](12-across-spaces-and-servers.md)). This
+  is a separate event there, and the event that sent it settles with its
+  outcome ([XSPACE-67](12-across-spaces-and-servers.md#writes-across-spaces)). This
   requirement is proposed, and is a row of
   [Rulings needed](08-labels-and-policy.md#rulings-needed).
 - **CORE-58.** A fault ends the run. It carries the branch label joined with
@@ -586,10 +586,11 @@ run's inputs and of nothing else.
   own limit on how deep its records and arrays nest. A value past the
   nesting limit refuses the run with the bound `value-depth`
   ([CALL-29](20-invocation-and-outcomes.md#what-an-outcome-holds)).
-- **CORE-73.** A run has a call depth limit. Calls use a stack the
-  interpreter allocates, so a function's recursion cannot exhaust the
-  thread's stack. A call past the limit refuses the run with the bound
-  `call-depth` (CALL-29).
+- **CORE-73.** A run has a call depth limit. A nested call uses the stack of
+  the thread that evaluates it, and the limit bounds how much. A server gives
+  each such thread the same stack
+  ([The process](11-server-host.md#the-process)). A call past the limit
+  refuses the run with the bound `call-depth` (CALL-29).
 - **CORE-74.** The limits are constants of the execution profile. They are
   set so that a run at the fuel limit takes at most a stated time on the
   reference hardware and at most the memory limit. A test runs adversarial

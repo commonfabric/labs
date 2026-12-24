@@ -220,7 +220,7 @@ python3 -B harness/records/read_examples.py
 From `runtime/core`:
 
 ```sh
-HARNESS_RECORDS_WRITE_SCHEMAS=1 cargo test -p harness-records --test schemas
+HARNESS_RECORDS_WRITE_SCHEMAS=1 cargo test --workspace --test schemas
 ```
 
 That writes both files under `schemas/`. Without the variable, the same test

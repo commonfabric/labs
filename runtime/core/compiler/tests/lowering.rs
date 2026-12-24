@@ -1865,6 +1865,167 @@ fn context_inputs_are_separate_for_each_output() {
 }
 
 #[test]
+fn each_output_reads_the_context_that_it_uses() {
+    use commonfabric_core_ir::plan::{QueryId, ViewInput};
+    use std::collections::{BTreeMap, BTreeSet};
+    let src = r#"
+    import {pattern,UI,type PatternState,type Principal} from '@commonfabric/pattern-language';
+    type State={count:number; owner:Principal; slots:{start:number; label:string}[]};
+    const late=(now:number)=>now%86400>=64800;
+    export const App=pattern((s:PatternState<State>,context)=>{
+        const now=context.time({minutes:15});
+        const mine=(person:Principal)=>person===context.viewer;
+        const later=(seconds:number)=>context.time({hours:1})+seconds;
+        const today=()=>context.utcDay;
+        const both=(seconds:number)=>later(seconds)-now;
+        return {
+            quarter:now, hour:context.time({hours:1}), same:context.time({minutes:60}),
+            difference:now-context.time({hours:1}), evening:late(now), count:s.count,
+            mine:mine(s.owner), later:later(60), today:today(), both:both(s.count),
+            next:s.slots.find((slot)=>slot.start>context.time({minutes:15}))?.label,
+            [UI]:<ul>{s.slots.filter((slot)=>slot.start>now).map((slot)=><li>{slot.label}</li>)}</ul>
+        };
+    });
+    "#;
+    let (_, p) = accepted(&request(src));
+    let context = |query: QueryId| {
+        let inputs = p.queries[&query].inputs.iter();
+        let context = inputs.filter(|input| {
+            matches!(
+                input,
+                ViewInput::Viewer | ViewInput::CurrentDate | ViewInput::TimeBucket { .. }
+            )
+        });
+        context.cloned().collect::<BTreeSet<_>>()
+    };
+    let bucket = |seconds| ViewInput::TimeBucket { seconds };
+    let mut expected = BTreeMap::from([
+        ("quarter", vec![bucket(900)]),
+        ("hour", vec![bucket(3600)]),
+        ("same", vec![bucket(3600)]),
+        ("difference", vec![bucket(900), bucket(3600)]),
+        ("evening", vec![bucket(900)]),
+        ("count", vec![]),
+        ("mine", vec![ViewInput::Viewer]),
+        ("later", vec![bucket(3600)]),
+        ("today", vec![ViewInput::CurrentDate]),
+        ("both", vec![bucket(900), bucket(3600)]),
+        ("next", vec![bucket(900)]),
+        // The list in the page is a view of its own.
+        ("[UI]", vec![]),
+    ]);
+    let outputs = p.interface.outputs.iter();
+    let outputs = outputs.map(|(id, output)| (p.views[id].query, &output.name));
+    let views = p.interface.queries.values();
+    let views = views.map(|view| (view.query, &view.name));
+    let mut exported = BTreeSet::new();
+    for (query, name) in outputs.chain(views) {
+        let name = std::str::from_utf8(name.current.index_key()).unwrap();
+        let inputs = expected.remove(name).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(context(query), inputs.into_iter().collect(), "{name}");
+        exported.insert(query);
+    }
+    assert!(expected.is_empty(), "{expected:?}");
+    let views = p.views.values().map(|view| view.query);
+    let lists: Vec<_> = views.filter(|query| !exported.contains(query)).collect();
+    let [list] = lists[..] else {
+        panic!("expected one list: {lists:?}")
+    };
+    assert_eq!(context(list), [bucket(900)].into());
+}
+
+#[test]
+fn a_period_is_a_literal_that_divides_a_day_evenly() {
+    let source = |period: &str| {
+        format!(
+            "import {{pattern,type PatternState}} from '@commonfabric/pattern-language';
+export const App=pattern((s:PatternState<{{count:number}}>,{{time}})=>({{
+    now:time({period})
+}}));"
+        )
+    };
+    for period in ["{minutes:1}", "{minutes:1440}", "{hours:8}", "({hours:24})"] {
+        accepted(&request(&source(period)));
+    }
+    for period in [
+        "{minutes:7}",
+        "{minutes:0}",
+        "{minutes:0.5}",
+        "{minutes:2880}",
+        "{hours:5}",
+        "{minutes:s.count}",
+        "{minutes:15,hours:1}",
+        "{days:1}",
+        "{}",
+        "s.count",
+    ] {
+        let CompileResponse::Rejected(errors) = compile_in_process(&request(&source(period)))
+        else {
+            panic!("admitted {period}")
+        };
+        assert_eq!(errors[0].rule, "LANG-47", "{period}: {errors:?}");
+        assert_eq!((errors[0].line, errors[0].column), (3, 9), "{period}");
+    }
+}
+
+#[test]
+fn time_is_called_where_a_pattern_needs_it() {
+    let source = |body: &str| {
+        request(&format!(
+            "import {{pattern,UI,type PatternContext,type PatternState}} from '@commonfabric/pattern-language';
+const soon=(clock:PatternContext['time'])=>clock({{minutes:15}});
+const Part=pattern((s:PatternState<{{now:number}}>)=>({{[UI]:<b>{{s.now}}</b>}}));
+export default pattern((s:PatternState<{{count:number}}>,{{time}})=>{body});"
+        ))
+    };
+    for body in [
+        "({now:time({minutes:15})})",
+        "{const later=(n:number)=>time({minutes:15})+n; return {now:later(60)};}",
+        "({now:time({minutes:15})>s.count?time({hours:1}):0})",
+        "{const later=(time:number)=>time+1; return {now:later(s.count)};}",
+    ] {
+        accepted(&source(body));
+    }
+    // A plan with a child pattern is verified together with the child's plan.
+    let response = parity(&source("({[UI]:<Part now={time({minutes:15})}/>})"));
+    let CompileResponse::Analyzed {
+        executable: Some(page),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    assert_eq!(page.links.len(), 1);
+    for body in [
+        "({now:time})",
+        "({now:time?1:2})",
+        "{const clock=time; return {now:clock({minutes:15})};}",
+        "({now:soon(time)})",
+    ] {
+        let error = refused(&source(body), "LANG-47");
+        assert!(
+            error.message.starts_with("Call `time`"),
+            "{body}: {error:?}"
+        );
+        assert_eq!(error.line, 4, "{body}");
+    }
+    for body in [
+        "({now:s.count>time})",
+        "({now:time-60})",
+        "({now:time===s.count})",
+        "({now:time===time})",
+        "({now:time!==time})",
+        "({now:`${time}`})",
+    ] {
+        refused_with(&source(body), "Call `time`", body);
+    }
+    accepted(&request(
+        "import {pattern,type PatternState} from '@commonfabric/pattern-language';
+export const App=pattern((s:PatternState<{count:number}>,{time:clock})=>({now:clock({hours:1})}));",
+    ));
+}
+
+#[test]
 fn a_reference_and_its_collection_share_one_row_type() {
     use commonfabric_core_ir::plan::{RefKind, TypeDef};
     let src = r#"
@@ -2209,7 +2370,7 @@ export const App=pattern((s:PatternState<Counter>)=>({[UI]:<Button count={s.coun
 }
 
 #[test]
-fn child_handler_keeps_the_parents_supplied_state() {
+fn child_handler_omits_a_field_it_does_not_use() {
     use commonfabric_core_ir::plan::{Binding, InputId, TemplateNode};
     let (app, plan) = linked(&request(
         r#"
@@ -2230,7 +2391,9 @@ fn child_handler_keeps_the_parents_supplied_state() {
     let handler = child.handlers.values().next().unwrap();
     let state =
         |name: &str| InputId(app.updated_lock.exports.active[&format!("state:entry#{name}.other")]);
-    assert!(handler.state.values().any(|&id| id == state("Button")));
+    assert!(!handler.state.values().any(|&id| id == state("Button")));
+    assert_eq!(handler.state.len(), 1);
+    // The parent's binding belongs to the child and not to the handler.
     assert_eq!(
         bindings[&state("Button")],
         Binding::Input {
@@ -6286,7 +6449,57 @@ fn captured_state_keeps_the_read_and_write_on_distinct_fields() {
 }
 
 #[test]
-fn session_handlers_keep_mandatory_bindings_and_evaluated_reads() {
+fn session_handlers_omit_every_kind_of_unused_input() {
+    use commonfabric_core_ir::plan::{InputId, Prediction, TemplateNode};
+    let src = r#"
+    import {handler,pattern,UI,type PatternState,type Default,type PerSession,type Wish,type Writable,
+        type Principal} from '@commonfabric/pattern-language';
+    interface Row {name:string}
+    type S={b:FIELD; rows:Row[]; draft:PerSession<Default<number,0>>};
+    const set=handler<void,S>((_,s)=>{BODY});
+    export const App=pattern((s:PatternState<S>)=>({[UI]:<button onClick={set(s)}>Set</button>}));
+    "#;
+    for field in [
+        "number",
+        "Principal",
+        "Default<Principal[],[]>",
+        "Row",
+        "Writable<Default<number,1>>",
+        "Wish<number,'home','x'>",
+    ] {
+        for body in [
+            "s.draft+=1;",
+            "if(s.draft!==1) s.draft=1;",
+            "s.draft=[1,2].reduce((sum,n)=>sum+n,0);",
+            "s.draft=[1,2].reduce((sum,n)=>sum+n,s.draft);",
+            "for(const n of [1,2,3]){if(n===2)continue;s.draft+=n;}",
+            "let n=0;while(true){n+=1;if(n>2)break;s.draft+=n;}",
+        ] {
+            let source = src.replace("FIELD", field).replace("BODY", body);
+            let (compiled, plan) = accepted(&request(&source));
+            let handler = plan.handlers.values().next().unwrap();
+            let draft = InputId(compiled.updated_lock.exports.active["state:entry#App.draft"]);
+            assert!(
+                handler.state.values().eq([&draft]),
+                "{field} {body} {:?}",
+                handler.state
+            );
+            let TemplateNode::Element { events, .. } =
+                &plan.templates.values().next().unwrap().root
+            else {
+                panic!()
+            };
+            assert_eq!(
+                events.values().next().unwrap().prediction,
+                Prediction::SessionLocal,
+                "{field} {body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn session_handlers_keep_evaluated_reads_and_required_integrity() {
     use commonfabric_core_ir::plan::{InputId, Prediction, TemplateNode};
     let src = r#"
     import {handler,pattern,UI,type PatternState,type Default,type PerSession,type Wish,type Writable,
@@ -6296,10 +6509,6 @@ fn session_handlers_keep_mandatory_bindings_and_evaluated_reads() {
     export const App=pattern((s:PatternState<S>)=>({set:set(s),[UI]:<button onClick={set(s)}>Set</button>}));
     "#;
     for (field, body) in [
-        ("number", ""),
-        ("Principal", ""),
-        ("Writable<Default<number,1>>", ""),
-        ("Wish<number,'home','x'>", ""),
         (
             "RequiresIntegrity<Default<number,1>,readonly [{kind:'authored-by';subject:CurrentPrincipal}]>",
             "",
@@ -6310,15 +6519,10 @@ fn session_handlers_keep_mandatory_bindings_and_evaluated_reads() {
         let (compiled, plan) =
             accepted(&request(&src.replace("FIELD", field).replace("BODY", body)));
         let handler = plan.handlers.values().next().unwrap();
-        let prefix = if field.starts_with("Wish") {
-            "input"
-        } else {
-            "state"
-        };
-        let other = InputId(compiled.updated_lock.exports.active[&format!("{prefix}:entry#App.b")]);
+        let other = InputId(compiled.updated_lock.exports.active["state:entry#App.b"]);
         assert_eq!(handler.state.len(), 2, "{field} {body}");
         assert!(handler.state.values().any(|&input| input == other));
-        if !body.is_empty() || prefix == "input" {
+        if !body.is_empty() {
             let TemplateNode::Element { events, .. } =
                 &plan.templates.values().next().unwrap().root
             else {
@@ -6329,6 +6533,24 @@ fn session_handlers_keep_mandatory_bindings_and_evaluated_reads() {
                 Prediction::SessionLocal
             );
         }
+    }
+}
+
+#[test]
+fn handlers_keep_a_member_that_requires_integrity() {
+    let src = r#"
+    import {handler,pattern,type PatternState,type Default,type InstanceRef,type PerSpace,
+        type RequiresIntegrity} from '@commonfabric/pattern-language';
+    type Certified=readonly [{type:'https://commonfabric.org/cfc/atom/PolicyCertified';policy:'first'}];
+    interface Board {title:TITLE; plain:string}
+    type S={board:InstanceRef<Board>; count:PerSpace<Default<number,0>>};
+    const add=handler<void,S>((_,s)=>{s.count+=1;});
+    export const App=pattern((s:PatternState<S>)=>({add:add(s)}));
+    "#;
+    for (title, inputs) in [("RequiresIntegrity<string,Certified>", 2), ("string", 1)] {
+        let (_, plan) = accepted(&request(&src.replace("TITLE", title)));
+        let handler = plan.handlers.values().next().unwrap();
+        assert_eq!(handler.state.len(), inputs, "{title} {:?}", handler.state);
     }
 }
 
@@ -6575,6 +6797,10 @@ export default pattern((s: PatternState<State>) => ({
     for replacement in [
         "<a href={s.file}>Download</a>",
         "<cf-file src=\"javascript:foo\"/>",
+        "<img src=\"https://a.example/x.png\" alt=\"\"/>",
+        "<img src={`https://a.example/${s.file.size}`} alt=\"\"/>",
+        "<cf-avatar src=\"https://a.example/x.png\"/>",
+        "<cf-file src={undefined}/>",
         "<cf-file oncf-files={store(s)} />",
     ] {
         assert!(
@@ -7484,7 +7710,7 @@ fn only_handlers_replacing_an_instance_need_its_writable_input() {
         const update=handler<{next:Board},State>(({next}, s)=>{
             const alias=s;
             change(alias, next);
-            s.count=s.board.revision;
+            if (s.board===next) s.count=s.board.revision;
         });
         export const App=pattern((s:PatternState<State>)=>({update:update(s)}));
     "#;
@@ -8782,25 +9008,265 @@ fn guest_row_collections_must_be_unambiguous() {
 }
 
 #[test]
-fn guest_private_input_cannot_drive_a_public_row_write() {
-    let mut req = guest_row_request();
-    let source = req.modules[&req.entry]
-        .replace("type Default", "type Confidential, type CurrentPrincipal, type Default")
-        .replace("interface State {", r#"interface State { note: Confidential<Default<number,0>,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;"#)
-        .replace("<Pad ", "<Pad note={s.note} ");
-    req.modules.insert(req.entry.clone(), source);
-    let contract =
-        req.modules["contract.ts"].replace("items: Item[]", "items: Item[]; note: number");
-    req.modules.insert("contract.ts".into(), contract);
-    let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
-        panic!("accepted a private input on the row editor")
+fn every_drawn_property_belongs_to_its_component() {
+    let table = commonfabric_core_compiler::table::language();
+    for (tag, name) in commonfabric_core_verify::drawn_properties() {
+        if tag != "*" {
+            let component = &table.components[tag];
+            assert!(component.attributes.contains_key(name), "{tag} {name}");
+        }
+    }
+}
+
+#[test]
+fn private_values_reach_only_the_component_properties_that_stay_with_the_viewer() {
+    let page = |readers: &str, value: &str, jsx: &str| {
+        let library = value.starts_with("Label(");
+        let import = if library {
+            "import { Label } from \"./label\";"
+        } else {
+            ""
+        };
+        let mut page = request(&format!(
+            r#"
+import {{ type Confidential, type CurrentPrincipal, type Default, type InstanceRef, pattern, type PatternState, type Principal, UI, type UserRole }} from "@commonfabric/pattern-language";{import}
+type Me = {{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }};
+type Alice = {{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }};
+type State = {{
+  editors: Default<Principal[], []>;
+  open: Default<string, "open">;
+  note: Confidential<Default<string, "">, {readers}>;
+  notes: Confidential<Default<{{ text: string }}[], []>, {readers}>;
+  done: Confidential<Default<boolean, false>, {readers}>;
+  marks: Confidential<Default<{{ active: boolean; range: {{ from: number; to: number }} }}[], []>, {readers}>;
+  people: Confidential<Default<{{ displayName: string; principal: Principal }}[], []>, {readers}>;
+  rows: Default<{{ text: string; mine: Confidential<string, {readers}> }}[], []>;
+  links: Confidential<Default<{{ source: InstanceRef<Titled> }}[], []>, {readers}>;
+}};
+type Titled = {{ title: string; body: string }};
+const Copy = pattern((s: PatternState<{{ text: string }}>) => ({{ [UI]: <cf-copy-button text={{s.text}} /> }}));
+export default pattern((s: PatternState<State>) => {{
+  const value = {value};
+  return {{ [UI]: <div>{jsx}</div> }};
+}});
+type Two = {{ open: string; note: string }};
+const Pair = pattern((s: PatternState<Two>) => {{
+  const both = {{ open: s.open, note: s.note }};
+  return {{ [UI]: <p>{{both.note}}<cf-copy-button text={{both.open}} /><Copy text={{both.open}} /></p> }};
+}});
+const Source = pattern((s: PatternState<Two>) => ({{ title: s.open, body: s.note, [UI]: <p>{{s.note}}</p> }}));
+const Reader = pattern((s: PatternState<{{ source: InstanceRef<Titled> }}>) => ({{
+  [UI]: <p>{{s.source.body}}<cf-copy-button text={{s.source.title}} /></p>,
+}}));
+const Maybe = pattern((s: PatternState<{{ source?: InstanceRef<Titled> }}>) => ({{
+  [UI]: <cf-copy-button text={{s.source?.title ?? ""}} />,
+}}));
+function trimmed(text: string): string {{
+  let start = 0;
+  while (start < text.length && text.slice(start, start + 1) === " ") start++;
+  return text.slice(start);
+}}
+"#
+        ));
+        if library {
+            page.modules.insert(
+                "label.ts".into(),
+                r#"
+import { pattern, type PatternState } from "@commonfabric/pattern-language";
+export const Label = pattern((s: PatternState<{ open: string; note: string }>) => ({ short: s.open + "!", long: s.note }));
+"#
+                .into(),
+            );
+        }
+        page
     };
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.message.contains("note") && e.message.contains("count")),
-        "{errors:?}"
-    );
+    let mine = "readonly [Me]";
+    for readers in [mine, "readonly [Alice]", "readonly [UserRole<\"editors\">]"] {
+        let error = refused(
+            &page(readers, "s.note", "<cf-copy-button text={value} />"),
+            "D18",
+        );
+        for part in ["cf-copy-button text", "public data only", "note"] {
+            assert!(error.message.contains(part), "{error:?}");
+        }
+        assert_eq!(error.line, 20);
+    }
+    for (value, jsx) in [
+        ("`${s.open}: ${s.note}`", "<cf-copy-button text={value} />"),
+        (
+            "s.note === \"\" ? \"\" : s.open",
+            "<cf-copy-button text={value} />",
+        ),
+        ("trimmed(s.note)", "<cf-copy-button text={value} />"),
+        ("s.note", "<Copy text={value} />"),
+        ("s.note", "<cf-link-preview url={value} />"),
+        ("s.note", "<cf-button aria-label={value}>Go</cf-button>"),
+        ("s.done", "<cf-checkbox checked={value} />"),
+        ("s.note", "<cf-message-input value={value} />"),
+        ("s.note", "<cf-tabs value={value} />"),
+        (
+            "s.done",
+            "{value ? <cf-copy-button text={`${s.open}!`} /> : null}",
+        ),
+        (
+            "s.notes",
+            "{value.map((n) => <cf-copy-button text={n.text} />)}",
+        ),
+        (
+            "s.rows",
+            "{value.map((r) => <cf-copy-button text={r.mine} />)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <cf-copy-button text={r.text} />)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map(({ text }) => <cf-copy-button text={text} />)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <Copy text={r.text} />)}",
+        ),
+        (
+            "s.rows.toSorted((a, b) => a.mine < b.mine ? -1 : 1)",
+            "{value.map((r) => <cf-copy-button text={r.text} />)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <p>{s.rows.map((q) => <i>{q.text}</i>)}<cf-copy-button text={r.text} /></p>)}",
+        ),
+        (
+            "s.rows.at(0)?.mine",
+            "<cf-button aria-label={value}>Go</cf-button>",
+        ),
+        ("s.rows.map((r) => r.mine)", "<cf-tags tags={value} />"),
+        (
+            "s.open",
+            "<p><Copy text={value} />{s.rows.map((r) => <Copy text={r.mine} />)}</p>",
+        ),
+    ] {
+        refused(&page(mine, value, jsx), "D18");
+    }
+    for (value, jsx) in [
+        ("s.open", "<cf-copy-button text={value} />"),
+        (
+            "trimmed(s.note)",
+            "<p>{value}<cf-copy-button text={trimmed(s.open)} /></p>",
+        ),
+        ("s.note", "<cf-avatar name={value} />"),
+        ("s.note", "<cf-input value={value} />"),
+        ("s.note", "<cf-textarea value={value} />"),
+        (
+            "s.note.length",
+            "<cf-copy-button text={s.open} feedbackDuration={value} />",
+        ),
+        ("s.marks", "<cf-code-editor highlights={value} />"),
+        ("s.people", "<cf-code-editor profiles={value} />"),
+        ("s.note", "<cf-pattern-install patternTitle={value} />"),
+        (
+            "{ open: s.open, note: s.note }",
+            "<cf-copy-button text={value.open} />",
+        ),
+        (
+            "{ open: s.open, note: s.note }",
+            "<Copy text={value.open} />",
+        ),
+        ("s.open", "<Pair open={value} note={s.note} />"),
+        (
+            "s.open; const pair: [string, string] = [value, s.note]",
+            "<cf-copy-button text={pair[0]} />",
+        ),
+        (
+            "s.open; const pairs: [string, string][] = [[\"Note\", s.note]]",
+            "{pairs.map(([name, text]) => <p>{text}<cf-copy-button text={name} /></p>)}",
+        ),
+        ("[s.note]", "<cf-copy-button text={`${value.length}`} />"),
+        (
+            "Label({ open: s.open, note: s.note })",
+            "<p>{value.long}<cf-copy-button text={value.short} /></p>",
+        ),
+        (
+            "Source({ open: s.open, note: s.note })",
+            "<Reader source={value} />",
+        ),
+        (
+            "s.links",
+            "{value.map((r) => <Reader source={r.source} />)}",
+        ),
+        ("s.links.at(0)?.source", "<Maybe source={value} />"),
+        (
+            "s.rows",
+            "{value.map((r) => <cf-copy-button text={r.text} />)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <p>{r.text}<cf-copy-button text={s.open} /></p>)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <p>{r.text}<Copy text={s.open} /></p>)}",
+        ),
+        ("s.done", "{value ? <Copy text={s.open} /> : null}"),
+        (
+            "s.done",
+            "{value ? <cf-copy-button text={s.open} /> : null}",
+        ),
+        ("s.note", "<p title={value}>{value}</p>"),
+    ] {
+        let response = parity(&page(mine, value, jsx));
+        let CompileResponse::Analyzed { executable, .. } = &response else {
+            panic!("{value} in {jsx}: {response:?}")
+        };
+        assert!(executable.is_some(), "{value} in {jsx}");
+    }
+}
+
+/// The text of `$value` comes in the editor's own stream, whose readers the
+/// server checks. The server sends an empty text for a private `value`.
+#[test]
+fn an_editor_can_be_bound_to_a_private_text() {
+    let page = |jsx: &str| {
+        request(&format!(
+            r#"
+import {{ type Confidential, type CurrentPrincipal, type Default, pattern, type PatternState, type Text, UI }} from "@commonfabric/pattern-language";
+type Mine<T> = Confidential<T, readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }}]>;
+type State = {{ body: Mine<Default<Text, "">>; note: Mine<Default<string, "">> }};
+export default pattern((s: PatternState<State>) => ({{ [UI]: <div>{jsx}</div> }}));
+"#
+        ))
+    };
+    let (_, plan) = accepted(&page("<cf-code-editor $value={s.body} />"));
+    assert_eq!(plan.interface.text_editors.len(), 1);
+    let error = refused(&page("<cf-code-editor value={s.note} />"), "D18");
+    assert!(error.message.contains("cf-code-editor value"), "{error:?}");
+}
+
+#[test]
+fn guest_private_input_cannot_drive_a_public_row_write() {
+    for reader in [
+        r#"{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}"#,
+        r#"UserRole<"editors">"#,
+    ] {
+        let mut req = guest_row_request();
+        let source = req.modules[&req.entry]
+            .replace("type Default", "type Confidential, type CurrentPrincipal, type Principal, type UserRole, type Default")
+            .replace("interface State {", &format!("interface State {{ editors: Default<Principal[],[]>; note: Confidential<Default<number,0>,readonly [{reader}]>;"))
+            .replace("<Pad ", "<Pad note={s.note} ");
+        req.modules.insert(req.entry.clone(), source);
+        let contract =
+            req.modules["contract.ts"].replace("items: Item[]", "items: Item[]; note: number");
+        req.modules.insert("contract.ts".into(), contract);
+        let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+            panic!("accepted a private input of {reader} on the row editor")
+        };
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("note") && e.message.contains("count")),
+            "{errors:?}"
+        );
+    }
 }
 
 #[test]
@@ -10663,25 +11129,41 @@ function run(xs: number[], secret: number): number {{ {body} }}"
 
 #[test]
 fn an_assignment_in_a_loop_keeps_the_labels_it_read() {
-    for body in [
-        "for (const n of [1, 2]) { s.open = s.secret + n; }",
-        "for (const row of s.items) { if (row.n > s.secret) s.open = 1; }",
-        "let last = 0; for (const row of s.items) { s.open = last; last = s.secret + row.n; }",
-        "for (const n of [1, 2]) { for (const m of [1, 2]) { if (s.secret > n) s.open = m; } }",
-    ] {
-        let source = format!(
+    let source = |body: &str| {
+        format!(
             r#"import {{handler, pattern, type Confidential, type PatternState}} from '@commonfabric/pattern-language';
 type Team = readonly [{{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}}];
 type State = {{ items: {{ n: number }}[]; open: number; secret: Confidential<number, Team> }};
 const go = handler<void, State>((_, s) => {{ {body} }});
 export default pattern((s: PatternState<State>) => ({{ open: s.open, go: go(s) }}));"#
-        );
+        )
+    };
+    for body in [
+        "for (const n of [1, 2]) { s.open = s.secret + n; }",
+        "for (const row of s.items) { if (row.n > s.secret) s.open = 1; }",
+        "for (const n of [1, 2]) { for (const m of [1, 2]) { if (s.secret > n) s.open = m; } }",
+    ] {
+        let source = source(body);
         let d = refused(&request(&source), "D18");
         assert!(d.message.contains("reads secret"), "{body} {d:?}");
         accepted(&request(
             &source.replace("Confidential<number, Team>", "number"),
         ));
     }
+    // The first pass writes before it reads the secret.
+    let body =
+        "let last = 0; for (const row of s.items) { s.open = last; last = s.secret + row.n; }";
+    let (compiled, _) = accepted(&request(&source(body)));
+    let write = &compiled.flows[0];
+    assert_eq!(write.decision, flow::Decision::DecidedAtRunTime);
+    assert!(write.value.iter().any(|read| read.read == "secret"));
+    let [notice] = compiled.diagnostics.as_slice() else {
+        panic!("{:?}", compiled.diagnostics)
+    };
+    assert_eq!(notice.rule, "D18");
+    assert_eq!(notice.severity, Severity::Notice);
+    let refused = "refused at commit after a later observation";
+    assert!(notice.message.contains(refused), "{notice:?}");
 }
 
 /// Exports evaluate independently, so none can observe another's change.
@@ -11516,8 +11998,17 @@ export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
     accepted(&req);
 }
 
+#[path = "lowering/matches.rs"]
+mod matches;
+
 #[path = "lowering/nested.rs"]
 mod nested;
+
+#[path = "lowering/dates.rs"]
+mod dates;
+
+#[path = "lowering/search.rs"]
+mod search;
 
 #[test]
 fn nested_join_drops_conditional_influences_already_in_the_guard() {
@@ -13089,8 +13580,21 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
             "Default<Review[], []>",
             create("s.mine"),
             "PLAN-61",
-            "`reviews` keeps rows of its own. To share `mine`, declare `reviews` without a default"
+            "the input `reviews` of `Bakery` cannot take the rows of `mine`, because it has a default"
                 .into(),
+        ),
+        (
+            "Review[] | null",
+            create("s.mine"),
+            "PLAN-61",
+            "the input `reviews` of `Bakery` cannot take the rows of `mine`, because it can be absent or `null`"
+                .into(),
+        ),
+        (
+            "Other[]",
+            create("s.mine"),
+            "PLAN-61",
+            "because its rows are `Other` and the rows of `mine` are `Review`".into(),
         ),
         (
             "Review[]",
@@ -13124,7 +13628,16 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
             "missing required row field `text`".into(),
         ),
     ] {
-        let diagnostic = refused(&bakery(list, &call), rule);
+        let mut shop = bakery(list, &call);
+        let source = shop.modules.values_mut().next().unwrap();
+        *source = source.replace(
+            "interface Review ",
+            "interface Other { text: string } interface Review ",
+        );
+        if list.ends_with("null") {
+            *source = source.replace("s.reviews.length", "(s.reviews?.length ?? 0)");
+        }
+        let diagnostic = refused(&shop, rule);
         assert!(diagnostic.message.contains(&message), "{diagnostic:?}");
         assert_eq!(diagnostic.line, 19, "{diagnostic:?}");
     }
@@ -13150,6 +13663,95 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
     let message = "a view passes a stored collection here";
     assert!(diagnostic.message.contains(message), "{diagnostic:?}");
     assert_eq!(diagnostic.line, 22, "{diagnostic:?}");
+}
+
+#[test]
+fn a_view_shares_a_stored_list_only_with_a_child_that_names_its_interface() {
+    let page = |child: &str, own: &str| {
+        request(&format!(
+            r#"
+import {{pattern, UI, type Default, type PatternState}} from '@commonfabric/pattern-language';
+interface Link {{ url: string }}
+interface Item {{ url: string }}
+type Alias = {{ url: string }};
+export const List = pattern((s: PatternState<{{ title: string; {child} }}>) => ({{ [UI]: <p>{{s.title}}</p> }}));
+export const Page = pattern((s: PatternState<{{ {own} }}>) => ({{
+  [UI]: <div>{{s.saved && <List title="Links"
+    links={{s.saved}}/>}}</div>
+}}));
+"#
+        ))
+    };
+    let assert_refused = |page: &CompileRequest, reason: &str, line: usize| {
+        let diagnostic = refused(page, "PLAN-61");
+        let message = format!(
+            "the input `links` of `List` cannot take the rows of `saved`, because {reason}. To share the list, declare both as lists of the same `interface`"
+        );
+        assert!(diagnostic.message.contains(&message), "{diagnostic:?}");
+        assert_eq!(diagnostic.line, line, "{diagnostic:?}");
+    };
+    let links = "saved: Default<Link[], []>";
+    linked(&page("links: Link[]", links));
+    linked(&page("links?: Link[]", "saved?: Link[]"));
+    let types = "the rows of the two lists do not have the same `interface`";
+    let interfaces = "its rows are `Link` and the rows of `saved` are `Item`";
+    for (child, own, reason) in [
+        (
+            "links: { url: string }[]",
+            "saved: Default<{ url: string }[], []>",
+            types,
+        ),
+        ("links: Alias[]", "saved: Default<Alias[], []>", types),
+        // The rows have no fields that could differ.
+        ("links: {}[]", "saved: Default<{}[], []>", types),
+        ("links: Link[]", "saved: Default<Item[], []>", interfaces),
+        // The child takes the rows of `other`, which has a default.
+        (
+            "links: Link[]",
+            "other: Default<Link[], []>; saved: Default<Item[], []>",
+            interfaces,
+        ),
+        ("links: Default<Link[], []>", links, "it has a default"),
+        ("links?: Link[]", links, "it can be absent or `null`"),
+        ("links: Link[] | null", links, "it can be absent or `null`"),
+        (
+            "links: Link[]",
+            "saved?: Link[]",
+            "`saved` can be absent or `null`",
+        ),
+    ] {
+        assert_refused(&page(child, own), reason, 9);
+    }
+
+    // A wish finds a list of another space.
+    let mut wished = page("links: Link[]", r#"saved: Wish<Link[], "home", "links">"#);
+    let source = wished.modules.values_mut().next().unwrap();
+    *source = source
+        .replace(
+            "type PatternState}",
+            "type PatternState, type Wish, isReady}",
+        )
+        .replace("s.saved &&", "isReady(s.saved) &&");
+    let diagnostic = refused(&wished, "PLAN-61");
+    let message = "because `saved` is a wish. Show its rows in this pattern";
+    assert!(diagnostic.message.contains(message), "{diagnostic:?}");
+    assert_eq!(diagnostic.line, 9, "{diagnostic:?}");
+
+    let list = r#"import {pattern, UI, type PatternState} from '@commonfabric/pattern-language';
+interface Link { url: string }
+const List = pattern((s: PatternState<{ links: Link[] }>) => ({ [UI]: <p>{s.links.length}</p> }));
+export default List;"#;
+    let main = r#"import {pattern, UI, type Default, type PatternState} from '@commonfabric/pattern-language';
+import List from './list.tsx';
+interface Link { url: string }
+export default pattern((s: PatternState<{ saved: Default<Link[], []> }>) => ({ [UI]: <div><List links={s.saved}/></div> }));"#;
+    let mut files = request(main);
+    files.modules.insert("list.tsx".into(), list.into());
+    assert_refused(
+        &files,
+        "its rows are `Link` of list.tsx and the rows of `saved` are `Link` of main.tsx",
+        4,
+    );
 }
 
 #[test]
@@ -13779,3 +14381,6 @@ export const Page = pattern((s:PatternState<{{card:InstanceRef<{{room:{ty}}}>}}>
         );
     }
 }
+
+#[path = "lowering/loops.rs"]
+mod loops;

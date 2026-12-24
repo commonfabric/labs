@@ -29,14 +29,15 @@ struct Catalog {
 
 impl Members {
     pub(in crate::directory) fn new(
-        store: &Store,
+        space: &commonfabric_core_exec::space_instance::SpaceInstance,
         assets: &Arc<PlanAssets>,
     ) -> HostResult<Option<Self>> {
+        let store = space.store();
         let mut providers = BTreeMap::new();
         let mut collections = BTreeMap::new();
         for (&hash, asset) in assets.installed_plans() {
             let plan = asset.installed.verified();
-            let Some(instance) = install::configured(store, plan.header.lineage)? else {
+            let Some(instance) = install::installed(space, plan.header.lineage)? else {
                 continue;
             };
             if instance.plan != hash {
@@ -166,6 +167,7 @@ impl ProviderRead<'_> {
         let ui = Ui {
             inputs: Some(inputs.clone()),
             edits: Default::default(),
+            returned: Default::default(),
         };
         let provider = catalog.assets.entries[&hash].installed.verified();
         let view = request

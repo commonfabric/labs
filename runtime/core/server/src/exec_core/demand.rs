@@ -32,6 +32,7 @@ pub(super) struct Demand {
     pub withdrawn: Option<Box<FirstMessage>>,
     pub remote: BTreeSet<ViewId>,
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
+    pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
     pub viewer_role: Option<Role>,
     pub role_revision: u64,
@@ -192,8 +193,15 @@ impl Demand {
             .collect()
     }
 
-    pub fn commit_controls(&mut self, batch: u64, edits: &crate::directory::application::Controls) {
+    /// Writes the values of `call`, or of an event or a refresh.
+    pub fn commit_controls(
+        &mut self,
+        batch: u64,
+        edits: &crate::directory::application::Controls,
+        call: Option<u64>,
+    ) {
         self.cache.park();
+        self.waiting.overwrite(edits, call);
         for (key, value) in edits {
             self.controls.insert(key.clone(), (batch, value.clone()));
         }
@@ -205,8 +213,9 @@ impl Demand {
         &self,
         plan: &ExecutablePlan,
         root: &image::Root,
-        reader: &Reader,
+        viewer: &columns::Viewer,
         policy: &BrowserPolicy,
+        labels: &LabelStore,
         image: &views::Image,
     ) -> HostResult<Vec<ConfirmedRow>> {
         if self.projected_editors.is_empty() || policy.inputs.is_empty() {
@@ -217,8 +226,12 @@ impl Demand {
             .values()
             .map(|editor| editor.field.relation)
             .collect::<BTreeSet<_>>();
-        let mut rows = world::rows(root, plan, reader.clone(), relations)?;
-        if let Some(directory) = &reader.selection.directory {
+        let mut rows = world::rows(root, plan, viewer.reader.clone(), relations.iter().copied())?;
+        let defaults = viewer.user_defaults(plan, policy, labels, |r| {
+            !relations.contains(&r) || rows.iter().any(|row| row.relation == r)
+        })?;
+        rows.extend(defaults);
+        if let Some(directory) = &viewer.reader.selection.directory {
             directory.bind(plan, policy, &mut rows)?;
         }
         rows.retain_mut(|entry| {
@@ -248,16 +261,16 @@ impl Demand {
         &self,
         release: Release,
         root: &image::Root,
-        reader: Reader,
+        viewer: &columns::Viewer,
         labels: &LabelStore,
         image: &views::Image,
     ) -> HostResult<Vec<ConfirmedRow>> {
         let plan = release.plan.executable();
-        let mut confirmed = self.editor_rows(plan, root, &reader, release.policy, image)?;
+        let mut confirmed = self.editor_rows(plan, root, viewer, release.policy, labels, image)?;
         if self.prediction.is_empty() {
             return Ok(confirmed);
         }
-        let (viewer, display) = checked(release.policy.session(
+        let (session, display) = checked(release.policy.session(
             release.session,
             0,
             labels.dictionary(),
@@ -275,14 +288,14 @@ impl Demand {
                     continue;
                 };
                 if row.partition == 0
-                    && reader.visible(plan, relation, &row)
+                    && viewer.reader.visible(plan, relation, &row)
                     && row.labels.declared == 0
                     && row.labels.integrity == 0
                     && row.labels.link == 0
                     && row.reference_labels.is_empty()
                     && row_classes(&row).all(|id| {
                         labels.class_shape(id).is_some_and(|shape| {
-                            viewer.clearance().allows(shape) && display.allows(shape)
+                            session.clearance().allows(shape) && display.allows(shape)
                         })
                     })
                     && !row.fields.is_empty()
@@ -628,6 +641,7 @@ impl Demand {
             },
             withdrawn: None,
             controls: Default::default(),
+            waiting: Default::default(),
             position: policy.position,
             viewer_role: policy.viewer_role,
             role_revision: 0,

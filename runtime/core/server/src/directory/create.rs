@@ -14,7 +14,7 @@ use std::{
 use commonfabric_core_abi::space::{CreateResult, Genesis};
 use commonfabric_core_exec::space_instance::{self, PrincipalId, SpaceInstance};
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_store::binding::{Error as StoreError, SenderLimits, Store};
+use commonfabric_core_store::binding::{Error as StoreError, SenderLimits, Store, is_unused};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
@@ -53,6 +53,8 @@ pub struct CreationPolicy {
     pub(crate) before_invoke: Option<crate::exec_core::BeforeInvoke>,
     #[serde(skip)]
     pub composition: CompositionPolicy,
+    #[serde(skip)]
+    pub supplied: Arc<super::system::Supplied>,
     #[serde(default)]
     pub max_file_bytes: usize,
     #[serde(default)]
@@ -135,7 +137,8 @@ pub(super) struct Live {
     pub compared: BTreeMap<LineageId, u64>,
     pub engine: Option<super::engine::Engine>,
     pub core: SpaceInstance,
-    pub application: super::application::Worker,
+    /// In a box, because each step of an evaluation moves this value.
+    pub application: Box<super::application::Worker>,
 
     pub reader: std::cell::RefCell<commonfabric_core_store::binding::Reader>,
     pub instance: SpaceId,
@@ -180,7 +183,7 @@ impl Live {
     ) -> Self {
         Self {
             core,
-            application,
+            application: Box::new(application),
 
             reader: std::cell::RefCell::new(reader),
             instance,
@@ -198,7 +201,7 @@ impl Live {
     fn park(self) -> HostResult<bool> {
         // A deployment can reopen a space with its connectors disabled.
         // Keep the recovery mark until an enabled dispatcher has settled it.
-        let dirty = self.application.pending
+        let dirty = self.application.undelivered()
             || !self.application.issue_deadlines.is_empty()
             || commonfabric_core_store::outbox::has_pending(self.core.store())?;
         // Both the projection reader and the receipt reader must close before parking.
@@ -338,6 +341,7 @@ impl SpaceSlot {
             && self.last_activity.elapsed() >= idle_after
             && self.delivering.is_none()
             && !live.application.pending
+            && !live.application.awaited()
             && live.active_subscriptions() == 0
         {
             if !live.consumers.is_empty() {
@@ -440,7 +444,9 @@ struct Resident {
 }
 
 /// Every queued caller owns a lease, including while waiting for the writer.
-/// The last lease drops after its guard, even on cancellation.
+/// The last lease drops after its guard, even on cancellation. The sweeper
+/// parks a space only if nobody else holds a lease on it, so work of several
+/// turns holds one between them.
 pub(super) struct Lease {
     maintenance: bool,
     id: SpaceId,
@@ -618,6 +624,8 @@ impl Sweeper {
         shared.adopt_runtime();
         let thread = thread::Builder::new()
             .name("directory-parking".into())
+            // Opening a space evaluates the calls that were due when it closed.
+            .stack_size(crate::launch::EVALUATION_STACK_BYTES)
             .spawn(move || {
                 let mut swept = Instant::now();
                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -889,6 +897,8 @@ pub(crate) struct Shared {
     pub(super) cold: Mutex<super::catchup::Mounted>,
     #[cfg(test)]
     pub(super) awaiting_projection: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(super) awaited_sources: tokio::sync::watch::Sender<BTreeSet<SpaceId>>,
     /// Keeps the sweeper from reopening fenced spaces.
     #[cfg(test)]
     pub(super) hold_fences: std::sync::atomic::AtomicBool,
@@ -920,6 +930,8 @@ pub(crate) struct Shared {
     pub(super) worlds: super::engine::WorldPool,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
+    /// The deliveries of calls between spaces that have not finished.
+    pub(super) calling: Mutex<BTreeMap<super::calls::Route, super::calls::Progress>>,
     pub(super) view_timers: Mutex<super::clock::Timers>,
     /// Limits the spaces that wait for `deliveries` at the end of a period.
     pub(super) view_refreshes: Arc<tokio::sync::Semaphore>,
@@ -1038,6 +1050,21 @@ fn reviewed_actions_are_unique_by_export_or_complete_template_binding() -> HostR
             "Invalid reviewed action"
         );
     }
+    // The server has a rule of its own for a decision on a Home proposal.
+    let proposals = &super::system::PROPOSALS;
+    let supplied = |kind, verb| super::Surface {
+        plan: hex(&proposals.hash().0),
+        verb: proposals.verb(verb),
+        ..surface(kind, 2, "0")
+    };
+    for verb in ["approve", "reject", "expire"] {
+        let refused = open(vec![supplied(Verb, verb)]).err().unwrap();
+        assert_eq!(refused.to_string(), "Invalid reviewed action");
+    }
+    open(vec![
+        supplied(Verb, "propose"),
+        supplied(Template, "approve"),
+    ])?;
     open(vec![
         surface(Verb, 2, "0"),
         surface(Template, 2, "0"),
@@ -1086,6 +1113,21 @@ impl Directory {
         Self::open_with(path, policy, effects, gate, Arc::new(NoRemoteView))
     }
 
+    /// As `gated`, with connectors for the effects of every space.
+    #[cfg(test)]
+    pub(super) fn gated_with_effects(
+        path: &Path,
+        policy: CreationPolicy,
+        gate: Arc<dyn InterconnectGate>,
+        effects: Effects,
+    ) -> HostResult<Self> {
+        let effects = Registries {
+            shared: Arc::new(effects),
+            spaces: BTreeMap::new(),
+        };
+        Self::open_with(path, policy, effects, Some(gate), Arc::new(NoRemoteView))
+    }
+
     /// Opens a directory that reads the spaces `gate` has no view of from
     /// `remote`.
     pub fn with_remote_view(
@@ -1129,8 +1171,6 @@ impl Directory {
         remote: Arc<dyn RemoteView>,
     ) -> HostResult<Self> {
         let workers = crate::launch::directory_workers()?;
-        let mut policy = policy;
-        policy.reviewed_actions.extend(super::system::decisions());
         let canonical_hash = |s: &str| decode_hex::<32>(s).is_some_and(|hash| hex(&hash) == s);
         if !policy
             .endorsed_plans
@@ -1150,6 +1190,7 @@ impl Directory {
                 || surface.action.is_empty()
                 || surface.purpose.is_empty()
                 || !actions.insert((&surface.plan, surface.verb, binding))
+                || super::system::decides(surface)
                 || surface.inputs.values().any(String::is_empty)
                 || surface
                     .inputs
@@ -1183,9 +1224,13 @@ impl Directory {
             .write(true)
             .open(root.join("writer.lock"))?;
         let lock = WriterLock::acquire(file)?;
-        let import = root.join("records").try_exists()?;
-        if root.join("data").try_exists()? && !root.join("records").try_exists()? {
-            return Err("Missing directory records".into());
+        let records = root.join("records").try_exists()?;
+        let data = root.join("data").try_exists()?;
+        if data
+            && !records
+            && let Some(message) = super::catalog::unregistered(&root)?
+        {
+            return Err(message.into());
         }
         for name in ["records", "data", "restore"] {
             let dir = root.join(name);
@@ -1194,7 +1239,7 @@ impl Directory {
                 return Err("Invalid directory layout".into());
             }
         }
-        let catalog = Catalog::open(&root, import)?;
+        let catalog = Catalog::open(&root, records || data)?;
         let worlds = super::engine::WorldPool::new(workers)?;
         let homes = crate::exec_core::roots::Homes::default();
         let cold = Mutex::new(super::catchup::Mounted::new()?);
@@ -1218,6 +1263,8 @@ impl Directory {
             #[cfg(test)]
             awaiting_projection: Default::default(),
             #[cfg(test)]
+            awaited_sources: Default::default(),
+            #[cfg(test)]
             hold_fences: Default::default(),
             #[cfg(test)]
             issue_busy: Default::default(),
@@ -1236,6 +1283,7 @@ impl Directory {
             worlds,
             deliveries: Arc::new(tokio::sync::Semaphore::new(workers)),
             worker_timers: Default::default(),
+            calling: Default::default(),
             view_timers: Default::default(),
             view_refreshes: Arc::new(tokio::sync::Semaphore::new(workers.div_ceil(2))),
             preview_bytes: Arc::new(tokio::sync::Semaphore::new(16 * 1024 * 1024)),
@@ -1416,7 +1464,7 @@ fn reconcile(
                         .iter()
                         .map(|(&ingress, &at)| (id, ingress, at)),
                 );
-                let pending = live.application.pending;
+                let pending = live.application.undelivered();
                 let dirty = live.park()?;
                 if !pending && !dirty {
                     catalog.parked(id)?;
@@ -1426,12 +1474,15 @@ fn reconcile(
             publish(root, id, &Registration::Deleted)?.sync_all()?;
         }
         Registration::Deleted => (),
-        Registration::Unknown if active.creating => {
+        Registration::Unknown if active.creating && unfinished(root, id)? => {
             abandon_creation(root, id)?;
             catalog.release(id)?;
             return Ok(false);
         }
-        _ => return Err("Missing or inconsistent active registration".into()),
+        Registration::Unknown => {
+            return Err(super::catalog::missing_registrations(root, &[id]).into());
+        }
+        _ => return Err("Inconsistent active registration".into()),
     }
     remove_deleted(root, id, |revoked| catalog.recover_revocations(id, revoked))?;
     catalog.release(id)?;
@@ -1471,24 +1522,97 @@ fn publish(root: &Path, id: SpaceId, record: &Registration) -> HostResult<File> 
     persist(&path, &serde_json::to_vec(record)?)
 }
 
-pub(super) fn remove_unpublished(root: &Path, id: SpaceId) -> HostResult<()> {
-    remove_data(root, id)?;
-    let path = layout::locate(&root.join("restore"), id)?;
-    if path.try_exists()? {
-        fs::remove_file(&path)?;
-        File::open(path.parent().unwrap())?.sync_all()?;
+/// The database that a creation writes, and the files that SQLite and the store
+/// keep beside it.
+const CREATION_FILES: [&str; 5] = [
+    "space.sqlite",
+    "space.sqlite-journal",
+    "space.sqlite-wal",
+    "space.sqlite-shm",
+    "space.sqlite-synced",
+];
+
+/// Whether an unregistered space has only the files that its creation writes
+/// before it registers the space. The genesis key is kept once the creation
+/// has finished, the journal's entries begin with the first event, and the
+/// first batch moves the store's positions. A store that cannot be read is
+/// taken for a space in use.
+pub(super) fn unfinished(root: &Path, id: SpaceId) -> HostResult<bool> {
+    let journal = layout::locate(&root.join("restore"), id)?;
+    for later in ["pub", "entries"] {
+        if journal.with_extension(later).try_exists()? {
+            return Ok(false);
+        }
     }
-    Ok(())
+    let path = layout::locate(&root.join("data"), id)?;
+    if !path.try_exists()? {
+        return Ok(true);
+    }
+    let mut files = 0;
+    for file in fs::read_dir(&path)? {
+        let file = file?;
+        let name = file.file_name();
+        if !CREATION_FILES.iter().any(|known| name == *known) || !file.file_type()?.is_file() {
+            return Ok(false);
+        }
+        files += 1;
+    }
+    let file = path.join("space.sqlite");
+    if !file.try_exists()? {
+        return Ok(files == 0);
+    }
+    Ok(is_unused(&file).unwrap_or(false))
 }
 
-/// Removes every file of a space whose creation did not finish. Only the
-/// catalog's mark or the creation itself can tell that. A missing registration
+/// Removes every file of a space whose creation did not finish. The creation
+/// itself can tell that, and so can [`unfinished`]. A missing registration
 /// alone can also be a loss.
-fn abandon_creation(root: &Path, id: SpaceId) -> HostResult<()> {
-    // Without the checkpoint, a flat journal can no longer be located.
+pub(super) fn abandon_creation(root: &Path, id: SpaceId) -> HostResult<()> {
+    eprintln!(
+        "Removing the files of a creation that did not finish: space={}",
+        crate::auth::redacted_space(&id)
+    );
+    // The database goes last. Until then, the next start can tell that these
+    // files belong to an unfinished creation, and finishes the removal.
     let journal = layout::locate(&root.join("restore"), id)?;
-    remove_unpublished(root, id)?;
-    super::restore::remove_entries(&journal)
+    super::restore::remove_entries(&journal)?;
+    if journal.try_exists()? {
+        fs::remove_file(&journal)?;
+        File::open(journal.parent().unwrap())?.sync_all()?;
+    }
+    let path = layout::locate(&root.join("data"), id)?;
+    if path.try_exists()? {
+        for file in creation_files(&path)? {
+            if file.ends_with("space.sqlite") {
+                File::open(&path)?.sync_all()?;
+            }
+            fs::remove_file(file)?;
+        }
+    }
+    remove_data(root, id)
+}
+
+/// The files in the directory of an unfinished creation, in the order of their
+/// removal. The log goes first, because without the `-synced` file nothing shows
+/// that a damaged commit at its end was never acknowledged.
+fn creation_files(path: &Path) -> HostResult<Vec<PathBuf>> {
+    let mut files = vec![];
+    for file in fs::read_dir(path)? {
+        let file = file?;
+        if file.file_type()?.is_file() {
+            files.push(file.path());
+        }
+    }
+    files.sort_by_key(|file| {
+        if file.ends_with("space.sqlite-wal") {
+            0
+        } else if file.ends_with("space.sqlite") {
+            2
+        } else {
+            1
+        }
+    });
+    Ok(files)
 }
 
 /// Removes the files of a space whose record says that it is deleted, after
@@ -1632,6 +1756,7 @@ impl SpaceSlot {
             application.sweep_journal(&dispatcher, policy);
             store = dispatcher.into_store();
         }
+        application.restore_calls(&mut reader)?;
         let mut core = SpaceInstance::open(store, policy.sender_role)?;
         policy.configure(&mut core);
         if core.space_id() != id {
@@ -1715,6 +1840,11 @@ impl SpaceSlot {
                 let mut live = live.drain_issues(None, &directory.policy)?.0;
                 directory.prepare_live(id, &mut live, self.home(id))?;
                 directory.following.watch(&mut live)?;
+                // The deliveries wait for the turn that opened the space.
+                if let Some(shared) = directory.weak.upgrade() {
+                    shared.deliver_calls(id, &live.application.calls.routes);
+                    shared.resume_calls(Some(id));
+                }
                 self.live = Some(Box::new(live));
                 self.last_activity = Instant::now();
             } else {
@@ -1889,10 +2019,14 @@ impl Shared {
         if self.runtime.get().is_none()
             && let Ok(host) = tokio::runtime::Handle::try_current()
             && self.runtime.set(host).is_ok()
-            && let Some(signal) = &self.registry.lock().unwrap().signal
         {
-            // Spaces that wait to reopen now can.
-            let _ = signal.try_send(());
+            if let Some(shared) = self.weak.upgrade() {
+                shared.resume_calls(None);
+            }
+            if let Some(signal) = &self.registry.lock().unwrap().signal {
+                // Spaces that wait to reopen now can.
+                let _ = signal.try_send(());
+            }
         }
     }
 
@@ -1920,6 +2054,64 @@ impl Shared {
         let lease = self.lease(id);
         let guard = lease.slot.clone().lock_owned().await;
         lease.turn(guard)
+    }
+
+    /// The turns of `spaces` for one read. Returns `None` if the gate refuses a
+    /// space, if one is fenced, or if the spaces are never free together.
+    pub(crate) async fn ordered_turns(
+        &self,
+        spaces: &BTreeSet<SpaceId>,
+    ) -> Option<BTreeMap<SpaceId, Turn>> {
+        const ATTEMPTS: usize = 8;
+        // The longest wait for one more space while this read holds others.
+        const LIMIT: Duration = Duration::from_millis(20);
+        self.adopt_runtime();
+        let mut awaited: Option<Turn> = None;
+        for _ in 0..ATTEMPTS {
+            let mut turns: BTreeMap<_, _> = awaited.take().map(|t| (t.id, t)).into_iter().collect();
+            let mut busy = None;
+            for &space in spaces {
+                let last = turns.last_key_value().map(|(&id, _)| id);
+                let turn = match last {
+                    _ if turns.contains_key(&space) => continue,
+                    None => self.projection_turn(space).await,
+                    // Reads wait for each other in ascending order alone, so
+                    // that no two of them wait in a circle.
+                    Some(last) if last < space => {
+                        let turn = self.projection_turn(space);
+                        let Ok(turn) = tokio::time::timeout(LIMIT, turn).await else {
+                            busy = Some(space);
+                            break;
+                        };
+                        turn
+                    }
+                    Some(_) => match self.available(space) {
+                        Ok(turn) => turn,
+                        Err(Unavailable::Busy) => {
+                            busy = Some(space);
+                            break;
+                        }
+                        Err(Unavailable::Refused(_)) => return None,
+                    },
+                };
+                turns.insert(space, turn);
+            }
+            if let Some(space) = busy {
+                // Keep the turn that this waits for, because the next one in a
+                // steady queue would take as long again.
+                drop(turns);
+                awaited = Some(self.projection_turn(space).await);
+                continue;
+            }
+            for (&space, turn) in &mut turns {
+                turn.permit = self.admit_local(space).ok()?;
+                if self.fenced(space) {
+                    return None;
+                }
+            }
+            return Some(turns);
+        }
+        None
     }
 
     // Queue behind earlier writers so a continuous stream cannot starve
@@ -2046,6 +2238,11 @@ impl Shared {
             if self.registry.lock().unwrap().slots[&id].callers != 1 {
                 continue;
             }
+            // A space can park with calls that have stalled. They continue at
+            // its next request, or when a failed space on their way reopens.
+            if self.delivers_calls(id) {
+                continue;
+            }
             match turn.slot.park_idle(idle, &self.catalog, &self.homes, id) {
                 Ok(false) => continue,
                 Ok(true) => parked += 1,
@@ -2102,7 +2299,7 @@ impl Shared {
             if self.heads.get(id).is_some() {
                 return Ok(());
             }
-            let mut turn = match self.available(id) {
+            let turn = match self.available(id) {
                 Ok(turn) => turn,
                 Err(Unavailable::Refused(refusal @ GateRefusal::GateClosed { current: None })) => {
                     let exists_in_cluster =
@@ -2115,14 +2312,21 @@ impl Shared {
                     return Ok(());
                 }
                 Err(Unavailable::Refused(refusal)) => return Err(refusal.into()),
-                Err(reason) => return Err(format!("Home writer: {reason}").into()),
+                Err(reason) => return Err(reason.into()),
             };
-            turn.slot.discover(self, id)?;
-            if turn.slot.home(id) {
-                turn.slot.wake(self, id)?;
-            } else if matches!(turn.slot.record, Registration::Unknown) {
-                self.homes.unregistered(id);
-            }
+            self.publish_loaded(turn)?;
+        }
+        Ok(())
+    }
+
+    /// Opens the space that has the turn if it is a Home, which publishes it.
+    pub(super) fn publish_loaded(&self, mut turn: Turn) -> HostResult<()> {
+        let id = turn.id;
+        turn.slot.discover(self, id)?;
+        if turn.slot.home(id) {
+            turn.slot.wake(self, id)?;
+        } else if matches!(turn.slot.record, Registration::Unknown) {
+            self.homes.unregistered(id);
         }
         Ok(())
     }
@@ -2288,7 +2492,7 @@ impl Shared {
             || journal.try_exists()?
             || journal.with_extension("entries").try_exists()?
         {
-            return Err("Unregistered space data".into());
+            return Err(super::catalog::missing_registrations(&root, &[id]).into());
         }
         if i64::try_from(g.created_at_ms).is_err() || !self.catalog.reserve(id, actor.0, limit)? {
             return Ok(Refused);
@@ -2443,7 +2647,7 @@ impl Shared {
         let Some(live) = &turn.slot.live else {
             return Ok(false);
         };
-        let pending = live.application.pending;
+        let pending = live.application.undelivered();
         // A failure between a commit and its publication left the space's
         // consumers on the earlier cut, which opening the space has replaced.
         if let Some(cut) = published {
@@ -2825,6 +3029,7 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
                         contribution: 0,
                         equality: &[],
                         fields: &["message".into()],
+                        tested: &[],
                     };
                     match store.write(|w| w.change_text_index(index, None, Some(&row))) {
                         Err(StoreError::CheckpointBusy) => break,
@@ -2894,5 +3099,44 @@ async fn settlement_keeps_an_earlier_sorting_subscriber_with_its_hub() -> HostRe
         shared.settlement_blocked(BTreeSet::new(), ancestors),
         [subscriber, hub].into()
     );
+    Ok(())
+}
+
+#[test]
+fn a_removal_of_an_unfinished_creation_can_stop_after_every_file() -> HostResult<()> {
+    let id = [7; 32];
+    for removed in 0..=4 {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir(dir.path().join("data"))?;
+        let data = layout::prepare(&dir.path().join("data"), id)?;
+        fs::create_dir(&data)?;
+        // A process that stops leaves the sidecars of an open store.
+        let store = Store::open(data.join("space.sqlite"))?;
+        let left = dir.path().join("left");
+        fs::create_dir(&left)?;
+        for file in creation_files(&data)? {
+            fs::copy(&file, left.join(file.file_name().unwrap()))?;
+        }
+        drop(store);
+        fs::remove_dir_all(&data)?;
+        fs::rename(&left, &data)?;
+        // It can also leave a commit that never reached the disk whole.
+        let log = data.join("space.sqlite-wal");
+        let mut frames = fs::read(&log)?;
+        let page = u32::from_be_bytes(frames[8..12].try_into()?) as usize;
+        let mut torn = frames[frames.len() - page - 24..].to_vec();
+        *torn.last_mut().unwrap() ^= 1;
+        frames.append(&mut torn);
+        fs::write(&log, frames)?;
+
+        let files = creation_files(&data)?;
+        assert_eq!(files.len(), 4, "{files:?}");
+        for file in &files[..removed] {
+            fs::remove_file(file)?;
+        }
+        assert!(unfinished(dir.path(), id)?, "{removed}");
+        abandon_creation(dir.path(), id)?;
+        assert!(!data.exists());
+    }
     Ok(())
 }

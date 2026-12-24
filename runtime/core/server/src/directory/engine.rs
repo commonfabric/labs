@@ -14,9 +14,10 @@ use crate::{
     queue::{EventBatch, FrameDelivery, Limits, Paused, Queue, Running, SpaceConfig},
     session::{Outbound, Session},
 };
-use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
+use commonfabric_core_exec::space_instance::{PrincipalId, Role, SpaceInstance, Subject};
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, HandlerId, PlanHash, RulePrincipal, UnavailableReason, VerbId,
+    EventTarget, ExecutablePlan, HandlerDef, HandlerId, PlanHash, RefKind, RulePrincipal, TypeDef,
+    UnavailableReason, VerbId,
 };
 use commonfabric_core_store::{
     binding::Store,
@@ -57,6 +58,7 @@ impl WorldPool {
             let (send, jobs) = std::sync::mpsc::channel::<Job>();
             let thread = std::thread::Builder::new()
                 .name("row-engine".into())
+                .stack_size(crate::launch::EVALUATION_STACK_BYTES)
                 .spawn(move || {
                     let mut spaces = BTreeMap::new();
                     for job in jobs {
@@ -334,6 +336,7 @@ impl Engine {
             .mounted_controls(session, instance, hash, requested)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn commit_controls(
         &mut self,
         peer: &Peer,
@@ -341,6 +344,8 @@ impl Engine {
         hash: commonfabric_core_ir::plan::PlanHash,
         batch: u64,
         edits: Option<&super::application::Controls>,
+        call: Option<u64>,
+        returned: Option<commonfabric_core_exec::client::SessionResult>,
         columns_changed: bool,
     ) {
         if let Some(client) = self.clients.get(&peer.id) {
@@ -350,9 +355,38 @@ impl Engine {
                 hash,
                 batch,
                 edits,
+                call,
+                returned,
                 columns_changed,
             );
         }
+    }
+
+    /// Leaves in the page of `peer` what `call` changes there when it commits.
+    /// Gives false if no page shows the instance on its own.
+    pub(super) fn await_call(
+        &mut self,
+        peer: &Peer,
+        page: (SpaceId, commonfabric_core_ir::plan::PlanHash),
+        call: u64,
+        values: &super::application::Controls,
+    ) -> bool {
+        self.clients.get(&peer.id).is_some_and(|client| {
+            let session = client.session.acting.id;
+            self.core.get_mut().await_call(session, page, call, values)
+        })
+    }
+
+    /// Takes what `call` still changes in the page of `peer`. Gives nothing if
+    /// the page has gone.
+    pub(super) fn awaited(
+        &mut self,
+        peer: &Peer,
+        page: (SpaceId, commonfabric_core_ir::plan::PlanHash),
+        call: u64,
+    ) -> Option<super::application::Controls> {
+        let session = self.clients.get(&peer.id)?.session.acting.id;
+        self.core.get_mut().awaited(session, page, call)
     }
 
     pub(super) fn delivered_file(
@@ -924,8 +958,9 @@ pub(super) enum Invocation {
     Export(VerbId),
 }
 
-/// Selects the authenticated engine writer for reviewed actions and row
-/// verbs. A mounted browser uses its handler namespace for ordinary input.
+/// Selects the authenticated engine writer for reviewed actions, row verbs
+/// and calls into another space. A mounted browser uses its handler namespace
+/// for ordinary input.
 pub(super) fn invocation(
     live: &Live,
     peer: &Peer,
@@ -951,7 +986,7 @@ pub(super) fn invocation(
     // Only system verbs bind the worker or delegate to its signing key.
     // A browser must pass the same checks as a directory client.
     if live.application.effects.harness_target(instance).is_some()
-        || super::system::standalone(installed.hash)
+        || live.application.supplied.contains(installed.hash)
     {
         return Some(export);
     }
@@ -999,11 +1034,13 @@ pub(super) fn invocation(
     }
     let handler = HandlerId(event.handler);
     // The queue writes rows. The directory writer also creates instances,
-    // stages requests and fires the rules that run as their writer.
+    // stages requests, calls the instances that stored references name and
+    // evaluates `once` and `agent` calls.
     let directory_only = installed.plan.handlers.get(&handler).is_some_and(|h| {
         h.bound
             && (!h.effects.creates_instances.is_empty()
                 || !h.effects.effects.is_empty()
+                || calls_references(&installed.plan, h)
                 || installed
                     .plan
                     .rules
@@ -1019,14 +1056,37 @@ pub(super) fn invocation(
             .upgrade()
             .is_some_and(|directory| directory.remote.connected())
         && live.has_presentation(peer, 0, instance, &installed);
+    // The queue commits only the events of writers.
+    let admits_reader = peer.access(live).is_some_and(|role| role < Role::Writer)
+        && live.page_role(peer, event, &installed.plan) < Role::Writer;
     (directory_only
+        || admits_reader
         || directory_mounted
         || references
         || event.evidence.is_some()
         || peer.verified.paired_bytes(event).is_some()
         || policy.requires_review(&installed, handler)
-        || installed.plan.interface.opened_handlers.contains(&handler))
+        || installed.plan.interface.opened_handlers.contains(&handler)
+        || live.calls_elsewhere(peer, event, instance, &installed))
     .then_some(Invocation::Action)
+}
+
+/// Whether a handler calls an instance through an interface that none of the
+/// plan's `Members` inputs lists. The queue finds a called instance only in the
+/// collection of such an input.
+fn calls_references(plan: &ExecutablePlan, handler: &HandlerDef) -> bool {
+    handler.effects.sends.iter().any(|target| {
+        let EventTarget::Member { interface, .. } = *target else {
+            return false;
+        };
+        let members = TypeDef::Reference {
+            kind: RefKind::Members { interface },
+        };
+        !plan
+            .inputs
+            .values()
+            .any(|input| plan.types[input.ty.0 as usize] == members)
+    })
 }
 
 /// CALL-8. Returns the installed plan where a browser event formed under an
@@ -1817,7 +1877,7 @@ impl Engine {
             limits,
         };
         let queue = config.queue(true)?;
-        let members = super::application::Members::new(space.store(), &assets)?;
+        let members = super::application::Members::new(&space, &assets)?;
         let mut core = if let Some(mut core) = existing {
             core.configure_directory(assets, principals, seed);
             core
@@ -2586,6 +2646,45 @@ fn directory_turn_reopens_after_an_engine_panic_at_the_last_commit() -> HostResu
     }
     assert_eq!(read(a).unwrap_err().to_string(), "Space needs recovery");
     Ok(())
+}
+
+/// Covers the threads that take work from others, and not the one that parks
+/// spaces. Runs again in a process of its own, because an overflow ends the
+/// process and with it every other test.
+#[test]
+fn every_pool_that_evaluates_patterns_has_the_stack() -> HostResult<()> {
+    use crate::launch::EVALUATION_STACK_BYTES;
+    const CHILD: &str = "CF_TEST_STACK_OF_THREADS";
+    if std::env::var_os(CHILD).is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .env_remove("RUST_MIN_STACK")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+    // More than a thread has by default.
+    #[inline(never)]
+    fn fill() -> bool {
+        let block = [1_u8; EVALUATION_STACK_BYTES / 2];
+        std::hint::black_box(&block)[0] == 1
+    }
+    let dir = tempfile::tempdir()?;
+    crate::launch::runtime()?.block_on(async {
+        let directory = super::Directory::open(dir.path(), Default::default())?;
+        assert!(crate::http::lookup_pool()?.lookup(fill).await?);
+        assert!(directory.shared.worlds.project(fill).unwrap().recv()?);
+        assert!(crate::exec_core::projection_pool().unwrap().install(fill));
+        assert!(tokio::task::spawn_blocking(fill).await?);
+        Ok(())
+    })
 }
 
 #[test]

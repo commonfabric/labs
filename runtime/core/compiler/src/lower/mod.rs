@@ -9,7 +9,7 @@ use crate::{
     lock::{self, Declarations},
     resolve::{Body, Graph, PatternHandlers, Result},
     spans::{GetSpan, Span},
-    types::{Field, Fields, Key, Ty, UNKNOWN},
+    types::{Field, Fields, Key, TIME, Ty, UNKNOWN},
 };
 use commonfabric_core_ir::plan::*;
 use std::{
@@ -29,11 +29,16 @@ mod issue;
 mod iteration;
 mod json;
 mod null;
+mod period;
 mod query;
 mod removal;
 mod schema;
+mod sites;
+mod temporal;
+mod text;
 mod view;
 use crate::LinkedPlan;
+use crate::types::matches::Group;
 use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
 use composition::{Application, Pattern, declarations, entry, order};
 use first_rows::{Columns, FirstRows};
@@ -54,6 +59,15 @@ struct PendingUse {
 /// of the outer walk. Only the IDs of assigned locals survive a replay.
 type LoopAssignments = Map<(FunctionId, Vec<u32>), Set<LocalId>>;
 
+/// The reads of a list item's row, and the reads that decide whether and where
+/// the list has the row. The row's columns carry the labels of the latter.
+struct ListItem {
+    function: FunctionId,
+    row: ValueId,
+    reads: Trace,
+    membership: Trace,
+}
+
 struct Lower<'a, 'b> {
     entry: bool,
     graph: Graph<'a, 'b>,
@@ -72,10 +86,16 @@ struct Lower<'a, 'b> {
     plan: ExecutablePlan,
     lock: PlanLock,
     operations: Map<FunctionId, (String, String)>,
+    /// The functions of `dates.ts` in use, by name and types of arguments.
+    dates: Map<(String, Vec<TypeId>), temporal::SharedDate>,
     policy_inputs: Map<String, InputId>,
     state: Map<String, Slot>,
     names: Map<TypeId, Vec<String>>,
     variants: Map<TypeId, Vec<Ty>>,
+    /// The types of matches, with the groups of their regular expressions.
+    matches: Map<TypeId, Rc<[Group]>>,
+    /// Whether each field of the `groups` of a match is always present.
+    named_groups: Map<TypeId, Vec<bool>>,
     row_types: Map<Key, (TypeId, Fields)>,
     handlers: Map<(String, u32), HandlerId>,
     events: Map<HandlerId, Map<String, FieldId>>,
@@ -85,10 +105,22 @@ struct Lower<'a, 'b> {
     member_handlers: Map<(InterfaceId, VerbId), HandlerId>,
     sinks: Vec<Sink>,
     guest_writes: Vec<Sink>,
+    public_properties: Vec<flow::PublicProperty>,
+    /// Reads that belong to some of the parts of a record or list, but not to all.
+    partial_reads: Set<flow::ReadPlace>,
+    /// The value of each child input, without the conditions around the child.
+    passed: Map<InputId, Trace>,
+    /// The list item that is being lowered.
+    item: Option<ListItem>,
     private_texts: Vec<(TemplateId, HoleId, PrivateText)>,
     notices: Vec<Error>,
     active: Set<Key>,
+    /// The call whose sign orders the elements of a sort.
+    ordering: Option<(String, Span)>,
     loop_assignments: Option<LoopAssignments>,
+    /// The function of each `return` lowered before the end of a pure function.
+    /// Its value depends on what the earlier passes of a loop around it read.
+    early_returns: Vec<FunctionId>,
     /// The names that hold a copy of a stored collection's rows.
     copies: Set<Key>,
     sites: Map<(String, u32), String>,
@@ -294,7 +326,7 @@ pub(crate) fn build(
     // Keep the version 1 lock shape and preserve unmarked locks on replay.
     // Each reservation pairs a declaration path with a source field. Both
     // strings may contain punctuation, including the path separators.
-    if req.lock_mode != crate::LockMode::Check
+    if !req.lock_mode.keeps_numbers()
         || req
             .lock
             .as_ref()
@@ -345,11 +377,20 @@ pub(crate) fn build(
         .reconcile(req.lock.as_ref(), &lineage, &decl, &req.edits)
         .map_err(|e| {
             let message = match e {
-                lock::LockError::Changes(diff) => format!(
-                    "lock differs by {} additions and {} retirements",
-                    diff.added.len(),
-                    diff.retired.len()
-                ),
+                lock::LockError::Changes(diff) => {
+                    let numbered = req.lock.as_ref().is_some_and(PlanLock::numbers_sites);
+                    format!(
+                        "lock differs by {} additions and {} retirements{}",
+                        diff.added.len(),
+                        diff.retired.len(),
+                        if numbered {
+                            ". It numbers requests or children by their order. Update it once, \
+                             so that it names them"
+                        } else {
+                            ""
+                        }
+                    )
+                }
                 lock::LockError::Ambiguous { section, missing, added } => format!(
                     "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>",
                     edit_names(&missing), edit_names(&added)
@@ -392,6 +433,7 @@ pub(crate) fn build(
     let collections = Rc::new(first_rows::collections(&patterns));
     let mut lowered = vec![];
     let mut inputs = Map::<InputId, Trace>::new();
+    let mut passed = Map::<InputId, Trace>::new();
     let mut policies = Map::new();
     let mut providers = schema::Providers::default();
     let mut style_work = view::STYLE_WORK;
@@ -427,10 +469,13 @@ pub(crate) fn build(
             plan: emit::new_plan(LineageId(bytes)),
             lock,
             operations: Map::new(),
+            dates: Map::new(),
             policy_inputs: Map::new(),
             state: Map::new(),
             names: Map::new(),
             variants: Map::new(),
+            matches: Map::new(),
+            named_groups: Map::new(),
             row_types: Map::new(),
             handlers: Map::new(),
             events: Map::new(),
@@ -440,10 +485,16 @@ pub(crate) fn build(
             member_handlers: Map::new(),
             sinks: vec![],
             guest_writes: vec![],
+            public_properties: vec![],
+            partial_reads: Set::new(),
+            passed: Map::new(),
+            item: None,
             private_texts: vec![],
             notices: vec![],
             active: Set::new(),
+            ordering: None,
             loop_assignments: None,
+            early_returns: vec![],
             copies: Set::new(),
             sites,
             regions,
@@ -621,6 +672,13 @@ pub(crate) fn build(
             &Map::new(),
             l.graph.budget,
         )?;
+        flow::check_public(
+            &policies,
+            l.public_properties,
+            &l.partial_reads,
+            &passed,
+            l.graph.budget,
+        )?;
         let flows = flow::check(&policies, l.sinks, false, &inputs, &sources, l.graph.budget)?;
         for (&ty, names) in &l.names {
             if let TypeDef::Record { fields } = &l.plan.types[ty.0 as usize]
@@ -639,6 +697,10 @@ pub(crate) fn build(
         for (id, mut trace) in l.arguments {
             flow::expand(&mut trace, &inputs, l.graph.budget)?;
             inputs.entry(id).or_default().extend(trace);
+        }
+        for (id, trace) in l.passed {
+            let trace = flow::whole(trace, &l.partial_reads, &passed, l.graph.budget)?;
+            passed.entry(id).or_default().extend(trace);
         }
         graph = l.graph;
         lock = l.lock;
@@ -739,6 +801,9 @@ pub(crate) fn build(
         }
     }
     let primary = primary.unwrap();
+    if req.lock_mode == crate::LockMode::NameSites {
+        lock.rename_sites(&decl.renames);
+    }
     Ok(Some(CompiledPlan {
         root: primary.root,
         plan_bytes: primary.plan_bytes,

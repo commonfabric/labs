@@ -50,6 +50,20 @@ pub(crate) struct Named {
 }
 
 impl Named {
+    /// A request for the rows of `relations`. The rows that hold the plan's
+    /// inputs are loaded for every request.
+    pub(crate) fn rows(relations: BTreeSet<RelationId>) -> Self {
+        Self {
+            posting_query: None,
+            seeks: Default::default(),
+            relations,
+            windows: Default::default(),
+            search: None,
+            appends: Default::default(),
+            evaluates: false,
+        }
+    }
+
     pub(crate) fn window_relations(&self) -> impl Iterator<Item = RelationId> + '_ {
         self.windows.keys().copied()
     }
@@ -206,6 +220,18 @@ pub(crate) fn mounted(
     resolve_relations: bool,
 ) -> Option<(BTreeSet<ViewId>, BTreeSet<RelationId>)> {
     inspect(plan, root, resolve_relations, &mut BrowserInputs::default())
+}
+
+/// Whether a page of `view` reads the call of `rule`: in its own query, or in
+/// that of a list that its template holds.
+pub fn reads_call(plan: &ExecutablePlan, view: ViewId, rule: RuleId) -> bool {
+    let lists = mounted(plan, view, false);
+    lists
+        .into_iter()
+        .flat_map(|(views, _)| views)
+        .chain([view])
+        .filter_map(|id| plan.views.get(&id))
+        .any(|view| plan.queries[&view.query].issues(plan, rule))
 }
 
 /// Browser state that a collection window alone cannot supply.
@@ -1026,7 +1052,7 @@ pub(crate) fn prefix(
 
 /// The relations a projection scans for a request that names `named`. A
 /// projection joins the responses of demand rules, so it needs what their
-/// queries read. A rule that runs as its writer has its own projection.
+/// queries read. The rule of a `once` or `agent` call has its own projection.
 fn scanned(
     plan: &ExecutablePlan,
     lock: Option<&[u8]>,
@@ -1108,7 +1134,8 @@ fn scanned(
 /// Whether a row of every label class in the space passes the checks a
 /// projection makes on the labels of each row it loads. Where one class
 /// fails, a row the request does not read can refuse the whole projection,
-/// so the projection has to load that row to decide.
+/// so the projection has to load that row to decide. An event that runs
+/// without its person's session has none of a session's restrictions.
 pub(crate) fn admits_every_class(store: &LabelStore, peer: Option<&Peer>) -> bool {
     (0..)
         .map_while(|id| store.class_shape(id).map(|_| id))

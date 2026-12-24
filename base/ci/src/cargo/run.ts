@@ -492,20 +492,22 @@ class Batch {
 
   /**
    * Runs the plan's preparations, then its `cargo build` steps, then builds
-   * every target of the plan in one `cargo test --no-run` that selects every
-   * package of the suite and turns on its features, so that each dependency
-   * is built with the features the whole suite asks of its tests, as every
-   * batch of the suite builds it: Cargo resolves features over the
-   * packages a command selects, and a command selecting one package at a
-   * time rebuilds dependencies for each. Stable Cargo chooses targets by kind
-   * and name over every package it selects, so a batch also builds, without
-   * running, the targets of other packages that share a chosen kind and
-   * name, such as every library's tests where it runs one. Cargo keeps going
-   * past a target that does not compile, so the others still run, and that
-   * target fails with the errors Cargo reported in it, or every error the
-   * build reported where it reported none in the target itself, which is how
-   * a target whose library does not compile fails. A preparation or build
-   * step that fails fails every target, since the tests need what it makes.
+   * every target of the plan in one `cargo test --no-run` that turns on the
+   * suite's features. Every one of these commands selects the whole
+   * workspace. Cargo resolves features over the packages a command selects,
+   * so a command selecting fewer packages builds dependencies again with
+   * other features. Selecting them all, the test build resolves features as
+   * `cargo test --workspace` does, plus the suite's own features, and the
+   * build steps as a plain `cargo build --workspace` does. Stable Cargo chooses
+   * targets by kind and name over every package it selects, so a batch also
+   * builds, without running, the targets of other packages that share a
+   * chosen kind and name, such as every library's tests where it runs one.
+   * Cargo keeps going past a target that does not compile, so the others
+   * still run, and that target fails with the errors Cargo reported in it, or
+   * every error the build reported where it reported none in the target
+   * itself, which is how a target whose library does not compile fails. A
+   * preparation or build step that fails fails every target, since the tests
+   * need what it makes.
    */
   async #build(
     wrapper: string | undefined,
@@ -537,7 +539,7 @@ class Batch {
     }
     const { features } = this.#plan;
     const selection = [
-      ...this.#plan.packages.flatMap((name) => ["-p", name]),
+      "--workspace",
       ...features.length === 0 ? [] : ["--features", features.join(",")],
       ...this.#plan.cargoArgs,
     ];
@@ -547,7 +549,12 @@ class Batch {
     const linked: string[] = [];
     for (const step of this.#plan.builds) {
       const { messages, exited } = await this.#cargo(
-        ["build", ...step.args, ...this.#plan.cargoArgs],
+        [
+          "build",
+          "--workspace",
+          ...step.bins.flatMap((bin) => ["--bin", bin]),
+          ...this.#plan.cargoArgs,
+        ],
         wrapper,
       );
       if (exited !== undefined) {

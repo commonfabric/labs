@@ -95,7 +95,7 @@ impl Homes {
     pub fn prepare_labels(
         &self,
         actor: PrincipalId,
-        auth: &Verified,
+        auth: Option<&Verified>,
         plan: &ExecutablePlan,
         store: &mut Store,
     ) -> HostResult<()> {
@@ -108,10 +108,12 @@ impl Homes {
         }
         let mut labels = LabelStore::open(store)?;
         let mut missing = Vec::new();
-        for principal in [Some(actor), auth.read_home()].into_iter().flatten() {
+        let person = auth.and_then(Verified::read_home);
+        for principal in [Some(actor), person].into_iter().flatten() {
             if let Some(home) = self.get(principal.0) {
                 for label in home.classes.values() {
-                    if (principal == actor || auth.admits_read_label(label))
+                    if (principal == actor
+                        || auth.is_some_and(|auth| auth.admits_read_label(label)))
                         && class(&labels, label.clone()).is_err()
                     {
                         missing.push(label.clone());
@@ -422,6 +424,8 @@ enum SnapshotRows {
         reader: Reader,
         relations: BTreeSet<RelationId>,
         classes: BTreeMap<u32, usize>,
+        /// The reader's user state where the image holds no row of it.
+        defaults: Arc<[ConfirmedRow]>,
     },
 }
 
@@ -878,6 +882,7 @@ impl wish::Root for Snapshot {
                 root,
                 reader,
                 relations,
+                defaults,
                 ..
             } => {
                 let mut rows = world::rows(
@@ -887,6 +892,12 @@ impl wish::Root for Snapshot {
                     relations.iter().copied(),
                 )
                 .map_err(|_| Refusal::Refused)?;
+                let absent = defaults
+                    .iter()
+                    .filter(|row| rows.iter().all(|r| r.relation != row.relation))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                rows.extend(absent);
                 if let Some(directory) = &reader.selection.directory {
                     directory
                         .bind(&self.plan(), &policy, &mut rows)
@@ -1281,6 +1292,7 @@ impl BrowserBindings {
         demand::include_targets(plan, &mut relations);
         let root = Arc::new(image.clone());
         let externals = snapshot_externals_from_image(store, plan, image)?;
+        let identity = store.space_identity()?;
         for &principal in &self.principals {
             if !role(principal, &self.roots.roles).is_some_and(Role::can_read) {
                 continue;
@@ -1313,15 +1325,22 @@ impl BrowserBindings {
             if let Some(directory) = &self.installations[&policy.instance].selection.directory {
                 directory.bind(plan, &policy, &mut seeds)?;
             }
+            let reader = self.reader(principal, policy.instance);
+            // The image can gain the row later, so `materialize` decides
+            // which of these the reader still needs.
+            let defaults =
+                self.user_defaults(&identity, plan, &policy, &reader, labels, |_| false)?;
             let mut classes = table(labels, &policy, &seeds)?;
+            classes.extend(table(labels, &policy, &defaults)?);
             for &id in counts.keys() {
                 classes.insert(id, portable_class(labels, id)?);
             }
             let rows = SnapshotRows::Resident {
                 root: root.clone(),
-                reader: self.reader(principal, policy.instance),
+                reader,
                 relations: relations.clone(),
                 classes: counts,
+                defaults: defaults.into(),
             };
             let snapshot = Arc::new(Snapshot {
                 generation: image.positions().generation,

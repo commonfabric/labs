@@ -1,6 +1,7 @@
 //! Lowers typed projections and constructors. A record keeps its field names
 //! until all accesses have been translated to positional slots.
 use super::*;
+use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 use function::{Allocations, Projection};
 
 impl<'a> Lower<'a, '_> {
@@ -383,12 +384,93 @@ impl<'a> Lower<'a, '_> {
         )))
     }
 
-    /// Whether `ty` is a stored file, which can be absent.
-    pub(super) fn stored_file(&self, ty: TypeId) -> bool {
+    /// Notes the reads that belong to some of the parts of a new record or list,
+    /// but not to all. A part that is read again has the trace of the whole, but
+    /// at run time it has only its own label.
+    pub(super) fn separate<'t>(
+        &mut self,
+        file: &str,
+        parts: impl IntoIterator<Item = &'t Trace>,
+    ) -> Result<()> {
+        let mut count = 0;
+        let mut uses = Map::<_, usize>::new();
+        for part in parts {
+            self.graph.budget.charge(file, part.len())?;
+            count += 1;
+            for read in part {
+                *uses.entry(read).or_default() += 1;
+            }
+        }
+        for (read, uses) in uses {
+            if uses < count && (read.policy.is_some() || read.input.is_some()) {
+                self.partial_reads.insert(read.place());
+            }
+        }
+        Ok(())
+    }
+
+    /// The reads whose labels a value has in the current list item, if any.
+    pub(super) fn carried(&mut self, file: &str, value: &Trace) -> Result<Trace> {
+        self.graph.budget.charge(file, value.len())?;
+        let mut trace = value.clone();
+        if let Some(item) = &self.item
+            && !value.is_disjoint(&item.reads)
+        {
+            self.graph.budget.charge(file, item.membership.len())?;
+            trace.extend(item.membership.iter().cloned());
+        }
+        Ok(trace)
+    }
+
+    /// Whether `ty` is a row or an instance, which can be absent. The label of
+    /// one is known only at run time.
+    fn referenced(&self, ty: TypeId) -> bool {
         match self.plan.types[ty.0 as usize] {
-            TypeDef::Blob => true,
-            TypeDef::Optional { value } => self.plan.types[value.0 as usize] == TypeDef::Blob,
+            TypeDef::Reference { .. } => true,
+            TypeDef::Optional { value } => self.referenced(value),
             _ => false,
+        }
+    }
+
+    /// Records the reads that reach a child's input.
+    pub(super) fn pass(&mut self, f: &Frame, input: InputId, value: &Value) -> Result<()> {
+        if !self.referenced(value.ty) {
+            let carried = self.carried(&f.file, &value.trace)?;
+            self.passed.entry(input).or_default().extend(carried);
+        }
+        self.arguments
+            .entry(input)
+            .or_default()
+            .extend(value.trace.iter().chain(&f.branch).cloned());
+        Ok(())
+    }
+
+    /// Whether this property of a component never shows a private value of type
+    /// `ty`.
+    pub(super) fn takes_public_data(
+        &self,
+        tag: &str,
+        name: &str,
+        sink: &SinkClass,
+        ty: TypeId,
+    ) -> bool {
+        use commonfabric_core_verify::{emptied_property, viewer_property};
+        if !matches!(sink, SinkClass::ComponentProperty { .. })
+            || viewer_property(tag, name)
+            || self.referenced(ty)
+        {
+            return false;
+        }
+        let ty = match self.plan.types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        match self.plan.types[ty.0 as usize] {
+            TypeDef::Array { .. } => !emptied_property(name.as_bytes()),
+            // A text control shows its own private field (CLIENT-62). The
+            // server sends any other component an empty text.
+            TypeDef::String => name != "value" || !matches!(tag, "cf-input" | "cf-textarea"),
+            _ => true,
         }
     }
 
@@ -403,6 +485,7 @@ impl<'a> Lower<'a, '_> {
         target: TypeId,
         checked: &Ty,
     ) -> Result<Option<Value>> {
+        let checked = &checked.undated();
         let ty = match self.plan.types[target.0 as usize] {
             TypeDef::Optional { value } => value,
             _ => target,
@@ -526,6 +609,29 @@ impl<'a> Lower<'a, '_> {
         span: Span,
     ) -> Result<Value> {
         let v = self.present(f, v)?;
+        if let Some(value) = self.date_property(f, &v, span)? {
+            return Ok(value);
+        }
+        self.held_member(f, v, name, span)
+    }
+
+    /// Reads a member that the value itself holds.
+    pub(super) fn held_member(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        name: &str,
+        span: Span,
+    ) -> Result<Value> {
+        if name == "length"
+            && let Some(groups) = self.matches.get(&v.ty)
+        {
+            let value = Number::new(groups.len() as f64 + 1.);
+            let mut length = self.literal(f, TypeDef::Number, Literal::Number { value });
+            // The literal is there only if the text matched.
+            length.trace = v.trace;
+            return Ok(length);
+        }
         match &self.plan.types[v.ty.0 as usize] {
             TypeDef::Blob => {
                 let (ty, operation) = match name {
@@ -559,15 +665,25 @@ impl<'a> Lower<'a, '_> {
                     trace.insert(self.influence(f, name, span, floor, true));
                 }
                 let ty = self.read_type(&fields[&field].clone());
-                Ok(f.push(
-                    ty,
-                    Operation::RecordGet {
-                        record: v.id,
-                        field,
-                    },
-                    trace,
-                )
-                .with_allocations(f.project(&v.allocations, Projection::Field(field))))
+                let certain = self
+                    .named_groups
+                    .get(&v.ty)
+                    .map(|groups| groups[field as usize]);
+                let read = f
+                    .push(
+                        ty,
+                        Operation::RecordGet {
+                            record: v.id,
+                            field,
+                        },
+                        trace,
+                    )
+                    .with_allocations(f.project(&v.allocations, Projection::Field(field)));
+                if certain == Some(true) {
+                    self.certain_text(f, read)
+                } else {
+                    Ok(read)
+                }
             }
             TypeDef::Reference {
                 kind: RefKind::Instance { interface },
@@ -618,6 +734,10 @@ impl<'a> Lower<'a, '_> {
                 Ok(value)
             }
             TypeDef::Row { .. } | TypeDef::Reference { .. } => {
+                let item = self
+                    .item
+                    .as_ref()
+                    .is_some_and(|item| item.function == f.id && item.row == v.id);
                 let (relation, row) =
                     if matches!(self.plan.types[v.ty.0 as usize], TypeDef::Row { .. }) {
                         let (&relation, _) = self
@@ -641,7 +761,11 @@ impl<'a> Lower<'a, '_> {
                 );
                 let def = self.plan.relations[&relation].fields[&field].clone();
                 let mut trace = row.trace;
-                trace.insert(self.influence(f, name, span, def.floor, def.write_ceiling.is_some()));
+                let read = self.influence(f, name, span, def.floor, def.write_ceiling.is_some());
+                if let Some(item) = self.item.as_mut().filter(|_| item) {
+                    item.reads.insert(read.clone());
+                }
+                trace.insert(read);
                 if !f.pure {
                     f.branch.extend(trace.iter().cloned())
                 }
@@ -747,15 +871,54 @@ impl<'a> Lower<'a, '_> {
             self.use_row(f, links[0].object(), links[0].span())?;
         }
         for link in links {
-            let (_, name) = link
-                .static_property_info()
+            let number = match link {
+                MemberExpression::ComputedMemberExpression(link) => {
+                    self.group_number(f, &link.expression)
+                }
+                _ => None,
+            }
+            .map(|number| number.to_string());
+            let name = last
+                .filter(|_| std::ptr::eq(link, m))
+                .or(number.as_deref())
+                .or(link.static_property_info().map(|(_, name)| name))
                 .ok_or_else(|| f.fail("use a named property in an optional chain"))?;
-            let name = last.filter(|_| std::ptr::eq(link, m)).unwrap_or(name);
             // `?.` on a null gives undefined, as in JavaScript.
             if link.optional() && self.admits_null(value.ty) {
                 value = self.absent_if_null(f, value)?;
             }
             value = self.map_optional(f, value, |lower, frame, row| {
+                if lower.matches.contains_key(&row.ty)
+                    && let Ok(index) = name.parse()
+                {
+                    return lower.match_text(frame, &row, index);
+                }
+                // The fields of a tuple have numbers and no names.
+                if let TypeDef::Record { fields } = &lower.plan.types[row.ty.0 as usize]
+                    && !lower.names.contains_key(&row.ty)
+                {
+                    if name == "length" {
+                        let value = Number::new(fields.len() as f64);
+                        let value = Literal::Number { value };
+                        let mut length = lower.literal(frame, TypeDef::Number, value);
+                        length.trace = row.trace;
+                        return Ok(length);
+                    }
+                    if let Ok(index) = name.parse() {
+                        return lower.tuple_field(frame, &row, index);
+                    }
+                }
+                if name == "length" {
+                    match lower.plan.types[row.ty.0 as usize] {
+                        TypeDef::Array { .. } => return Ok(lower.array_length(frame, row)),
+                        TypeDef::String | TypeDef::Enum { .. } => {
+                            let text = lower.widen_enum(frame, row)?;
+                            let length = Op::StringLength;
+                            return Ok(lower.library(frame, length, TypeDef::Number, vec![text]));
+                        }
+                        _ => {}
+                    }
+                }
                 lower.member(frame, row, name, link.span())
             })?;
         }
@@ -819,9 +982,12 @@ impl<'a> Lower<'a, '_> {
         {
             for (i, pat) in a.elements.iter().enumerate() {
                 if let Some(pat) = pat {
-                    let value = self
-                        .tuple_field(f, &v, i as u32)
-                        .map_err(|error| self.locate(&f.file, pat.span(), error))?;
+                    let value = if self.matches.contains_key(&v.ty) {
+                        self.match_text(f, &v, i)
+                    } else {
+                        self.tuple_field(f, &v, i as u32)
+                    }
+                    .map_err(|error| self.locate(&f.file, pat.span(), error))?;
                     self.bind_value(f, pat, value)?;
                 }
             }
@@ -844,6 +1010,66 @@ impl<'a> Lower<'a, '_> {
             Ok(())
         } else {
             f.bind(p, Binding::Local(v.into()))
+        }
+    }
+
+    /// The type of an object literal that no declaration gives a type. The
+    /// source names a row by the type of its fields, so a property that holds
+    /// a row keeps the reference, as a variable that holds it does.
+    pub(super) fn row_fields(
+        &mut self,
+        f: &Frame,
+        literal: &'a ObjectExpression<'a>,
+        ty: TypeId,
+    ) -> TypeId {
+        let TypeDef::Record { fields } = &self.plan.types[ty.0 as usize] else {
+            return ty;
+        };
+        let mut fields = fields.clone();
+        let mut changed = false;
+        for property in &literal.properties {
+            if let ObjectPropertyKind::ObjectProperty(p) = property
+                && let Some(name) = p.key.static_name().filter(|_| !p.computed)
+                && let Some(index) = self.names[&ty].iter().position(|n| *n == name)
+                && let Some(field) = fields.get_mut(&(index as u32))
+                && let Some(value) = self.local_type(f, &p.value)
+                && value != field.ty
+                && matches!(self.plan.types[field.ty.0 as usize], TypeDef::Record { .. })
+                && matches!(
+                    self.plan.types[value.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::RowRef { .. }
+                    }
+                )
+            {
+                field.ty = value;
+                changed = true;
+            }
+        }
+        if changed {
+            self.record_type(self.names[&ty].clone(), fields)
+        } else {
+            ty
+        }
+    }
+
+    /// The type of a local variable, or of a field of a record that one holds.
+    fn local_type(&self, f: &Frame, e: &'a Expression<'a>) -> Option<TypeId> {
+        match e.get_inner_expression() {
+            Expression::StaticMemberExpression(member) => {
+                let record = self.local_type(f, &member.object)?;
+                let TypeDef::Record { fields } = &self.plan.types[record.0 as usize] else {
+                    return None;
+                };
+                let name = member.property.name.as_str();
+                let index = self.names.get(&record)?.iter().position(|n| n == name)?;
+                fields.get(&(index as u32)).map(|field| field.ty)
+            }
+            e @ Expression::Identifier(_) => match self.binding(f, e)? {
+                Binding::Local(value) => Some(value.ty),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -935,7 +1161,7 @@ impl<'a> Lower<'a, '_> {
             if let TypeDef::Record { fields } = &self.plan.types[ty.0 as usize] {
                 let fields = fields.clone();
                 let mut entries = vec![];
-                let mut trace = Trace::new();
+                let mut traces = vec![];
                 let mut children = vec![];
                 for p in &o.properties {
                     let ObjectPropertyKind::ObjectProperty(p) = p else {
@@ -956,9 +1182,11 @@ impl<'a> Lower<'a, '_> {
                     let want = self.read_type(&fields[&field]);
                     let v = self.expected(f, &p.value, want)?;
                     children.push((field, v.allocations));
-                    trace.extend(v.trace);
+                    traces.push(v.trace);
                     entries.push(RecordEntry { field, value: v.id });
                 }
+                self.separate(&f.file, &traces)?;
+                let mut trace = traces.into_iter().flatten().collect::<Trace>();
                 for (_, child) in &children {
                     f.include_writes(&mut trace, child);
                 }
@@ -988,6 +1216,7 @@ impl<'a> Lower<'a, '_> {
             for value in &mut values {
                 f.refresh(value);
             }
+            self.separate(&f.file, values.iter().map(|value| &value.trace))?;
             return Ok(self.value_record(f, ty, &values));
         }
         if let Expression::ArrayExpression(a) = e
@@ -995,6 +1224,7 @@ impl<'a> Lower<'a, '_> {
         {
             let mut elements = vec![];
             let mut trace = Trace::new();
+            let mut traces = vec![];
             let mut arrays = vec![];
             let mut children = Allocations::empty();
             for (i, el) in a.elements.iter().enumerate() {
@@ -1032,6 +1262,7 @@ impl<'a> Lower<'a, '_> {
                         self.expected(f, &spread.argument, ty)?
                     } else {
                         let v = self.expr(f, &spread.argument)?;
+                        let v = self.iterated(f, v)?;
                         let item = self
                             .graph
                             .checked(&f.file, spread.argument.get_inner_expression().span())?
@@ -1062,7 +1293,8 @@ impl<'a> Lower<'a, '_> {
                     } else {
                         v
                     };
-                    trace.extend(v.trace);
+                    trace.extend(v.trace.iter().cloned());
+                    traces.push(v.trace);
                     arrays.push(v.id);
                     continue;
                 }
@@ -1074,8 +1306,11 @@ impl<'a> Lower<'a, '_> {
                 )?;
                 elements.push(v.id);
                 children.merge(&v.allocations);
-                trace.extend(v.trace);
+                trace.extend(v.trace.iter().cloned());
+                traces.push(v.trace);
             }
+            // The length of the list reads none of its elements.
+            self.separate(&f.file, traces.iter().chain([&Trace::new()]))?;
             f.include_writes(&mut trace, &children);
             let result = if !arrays.is_empty() {
                 arrays.push(
@@ -1198,9 +1433,38 @@ impl Frame {
 }
 
 impl<'a> Lower<'a, '_> {
+    /// Whether every value of the type is true in a condition.
+    pub(super) fn always_true(&self, ty: TypeId) -> bool {
+        match &self.plan.types[ty.0 as usize] {
+            TypeDef::Reference { .. }
+            | TypeDef::Record { .. }
+            | TypeDef::Array { .. }
+            | TypeDef::Set { .. }
+            | TypeDef::Map { .. }
+            | TypeDef::Bytes
+            | TypeDef::Vector { .. } => true,
+            TypeDef::Union { cases } => cases.values().all(|&case| self.always_true(case)),
+            _ => false,
+        }
+    }
+
+    /// Whether only the truth of the `&&` or `||` at `span` matters.
+    pub(super) fn is_condition(&self, f: &Frame, span: Span) -> bool {
+        let place = (f.file.clone(), span.start, span.end);
+        self.graph.facts.conditions.contains(&place)
+    }
+
+    /// Evaluates a condition to a boolean.
+    pub(super) fn condition(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {
+        if self.undefined(f, e) {
+            return Ok(self.literal(f, TypeDef::Bool, Literal::Bool { value: false }));
+        }
+        let value = self.expr(f, e)?;
+        self.truthy(f, value)
+    }
+
     /// Tests a value without replacing the operand returned by short circuiting.
     pub(super) fn truthy(&mut self, f: &mut Frame, v: Value) -> Result<Value> {
-        use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
         let v = self.widen_enum(f, v)?;
         let boolean = self.ty(TypeDef::Bool);
         if self.is_null(v.ty) {
@@ -1279,13 +1543,7 @@ impl<'a> Lower<'a, '_> {
                     v.trace,
                 ))
             }
-            TypeDef::Reference { .. }
-            | TypeDef::Record { .. }
-            | TypeDef::Array { .. }
-            | TypeDef::Set { .. }
-            | TypeDef::Map { .. }
-            | TypeDef::Bytes
-            | TypeDef::Vector { .. } => {
+            _ if self.always_true(v.ty) => {
                 let mut yes = self.literal(f, TypeDef::Bool, Literal::Bool { value: true });
                 yes.trace = v.trace;
                 Ok(yes)
@@ -1304,15 +1562,16 @@ impl<'a> Lower<'a, '_> {
         let op = expression.operator.as_str();
         let right = &expression.right;
         let span = expression.span;
+        let truth = self.is_condition(f, span);
+        let left = if truth { self.truthy(f, left)? } else { left };
+        if op == "&&" && self.always_true(left.ty) {
+            return self.expr(f, right);
+        }
         if matches!(
             self.plan.types[left.ty.0 as usize],
             TypeDef::Reference { .. }
         ) {
-            return if op == "&&" {
-                self.expr(f, right)
-            } else {
-                Ok(left)
-            };
+            return Ok(left);
         }
         if op == "||" && self.only_null(left.ty) {
             return self.expr(f, right);
@@ -1340,7 +1599,9 @@ impl<'a> Lower<'a, '_> {
         evaluate.branch.extend(left.trace.iter().cloned());
         let mut trace = left.trace.clone();
         let null = self.admits_null(left.ty);
-        let other = if self.undefined(f, right) {
+        let other = if truth {
+            self.condition(&mut evaluate, right)?
+        } else if self.undefined(f, right) {
             let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
             evaluate.push(ty, Operation::OptionalNone, Trace::new())
         } else if null && op == "??" {
@@ -1350,12 +1611,12 @@ impl<'a> Lower<'a, '_> {
             self.expr(&mut evaluate, right)?
         };
         trace.extend(other.trace.clone());
-        let absent_ref = and
-            && matches!(self.plan.types[left.ty.0 as usize],TypeDef::Optional{value}
-            if matches!(self.plan.types[value.0 as usize],TypeDef::Reference{..}));
+        let absent = and
+            && matches!(self.plan.types[left.ty.0 as usize], TypeDef::Optional { value }
+            if self.always_true(value));
         let ty = if (null && op != "||") || self.admits_null(other.ty) {
             self.scalar(&self.graph.checked(&f.file, span)?.clone())?
-        } else if absent_ref {
+        } else if absent {
             self.optional(other.ty)
         } else if and
             && matches!(
@@ -1367,7 +1628,7 @@ impl<'a> Lower<'a, '_> {
         } else {
             other.ty
         };
-        let (keep, mut allocations) = if op != "??" && !absent_ref && left.ty == ty {
+        let (keep, mut allocations) = if op != "??" && !absent && left.ty == ty {
             let exit = Exit::Yield {
                 value: Some(left.id),
             };
@@ -1376,7 +1637,7 @@ impl<'a> Lower<'a, '_> {
             let mut keep = self.branch_frame(f, u32::from(and))?;
             let first = if and && null {
                 self.falsy(&mut keep, left, ty)?
-            } else if absent_ref {
+            } else if absent {
                 keep.push(ty, Operation::OptionalNone, Trace::new())
             } else {
                 let value = if op == "??"
@@ -1469,6 +1730,69 @@ impl<'a> Lower<'a, '_> {
         ))
     }
 
+    /// Lowers `Object.keys`. The type of a record names its fields, and an
+    /// optional field contributes its name if it has a value. The order is that
+    /// of `JSON.stringify`. The names depend on the read of the record even if
+    /// it has no optional field, because the call evaluates its argument.
+    pub(super) fn record_keys(
+        &mut self,
+        f: &mut Frame,
+        argument: &'a Expression<'a>,
+    ) -> Result<Value> {
+        let Ty::Record(fields) = self.graph.checked(&f.file, argument.span())?.clone() else {
+            return Err(self.plan_error(
+                &f.file,
+                argument.span(),
+                "`Object.keys` lists the fields of a record. Copy the fields of a row into one",
+            ));
+        };
+        self.graph.budget.charge(&f.file, 64 * fields.len())?;
+        let record = self.expr(f, argument)?;
+        let index = |name: &str| {
+            let index = name.parse::<u32>().ok().filter(|i| i.to_string() == name);
+            index.unwrap_or(u32::MAX)
+        };
+        let mut names: Vec<_> = fields
+            .iter()
+            .filter(|(_, field)| !matches!(field.ty, Ty::Undefined))
+            .collect();
+        names.sort_by_key(|(name, _)| index(name));
+        let (int, string) = (self.ty(TypeDef::Int), self.ty(TypeDef::String));
+        let array = self.ty(TypeDef::Array { element: string });
+        let empty = Operation::ArrayNew { elements: vec![] };
+        let mut keys = f.push(array, empty, record.trace.clone());
+        for (name, field) in names {
+            let value = Literal::String {
+                value: name.as_str().into(),
+            };
+            let key = self.literal(f, TypeDef::String, value);
+            let append = Operation::ArrayPush {
+                array: keys.id,
+                value: key.id,
+            };
+            if !matches!(field.ty, Ty::Optional(_)) {
+                f.push(int, append, record.trace.clone());
+                continue;
+            }
+            let value = self.member(f, record.clone(), name, argument.span())?;
+            let present = Operation::OptionalIsSome { value: value.id };
+            let present = f.push(self.ty(TypeDef::Bool), present, value.trace);
+            let mut yes = self.branch_frame(f, 0)?;
+            yes.push(int, append, present.trace.clone());
+            let no = self.branch_frame(f, 1)?;
+            f.effect(Operation::If {
+                condition: present.id,
+                yes: Box::new(yes.into_arm()),
+                no: Box::new(no.into_arm()),
+            });
+            if !f.pure {
+                f.branch.extend(present.trace.iter().cloned());
+            }
+            keys.trace.extend(present.trace);
+        }
+        Ok(keys)
+    }
+
     pub(super) fn dispatch(
         &mut self,
         f: &mut Frame,
@@ -1505,12 +1829,13 @@ impl<'a> Lower<'a, '_> {
             arm.rows = rows.clone();
             arm.branch.extend(union.trace.clone());
             arm.returns = result;
+            arm.exits.on_break = result.is_none().then_some(arm.path.len());
             let terminated = self.case_body(&mut arm, &case.consequent)?;
             if !terminated && index + 1 < sw.cases.len() {
                 return Err(self.plan_error(
                     &f.file,
                     case.span,
-                    "end each case with break, return or throw",
+                    "end each case with `break`, `continue`, `return` or `throw`",
                 ));
             }
             if let Some(ty) = result {
@@ -1549,21 +1874,14 @@ impl<'a> Lower<'a, '_> {
         let mut terminated = false;
         for st in statements {
             if terminated {
-                return Err(self.plan_error(
-                    &f.file,
-                    st.span(),
-                    "unreachable statement after case exit",
-                ));
+                return Err(self.plan_error(&f.file, st.span(), function::UNREACHABLE));
             }
             terminated = match st {
                 Statement::BlockStatement(b) => self.case_body(f, &b.body)?,
                 Statement::BreakStatement(b) if b.label.is_none() => true,
                 _ => {
                     self.statement(f, st)?;
-                    matches!(
-                        f.block.exit,
-                        Exit::Return { .. } | Exit::Fault { .. } | Exit::InvalidValue
-                    )
+                    f.ended()
                 }
             };
         }

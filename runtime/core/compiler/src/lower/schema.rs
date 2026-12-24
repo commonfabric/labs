@@ -14,7 +14,7 @@ pub(super) struct Row {
     /// Whether the input declares a read floor itself, for the collection of
     /// another pattern.
     input_floor: bool,
-    key: Option<Key>,
+    pub(super) key: Option<Key>,
 }
 
 pub(super) fn attribute<'a>(field: &'a Field, name: &str) -> Option<&'a Ty> {
@@ -233,10 +233,6 @@ pub(super) struct Providers {
 }
 
 impl Providers {
-    pub fn is_forwarded(&self, input: InputId) -> bool {
-        self.fields.contains_key(&input)
-    }
-
     pub fn forward(&mut self, input: InputId, slot: &Slot) -> Result<()> {
         let field = slot
             .field
@@ -1153,6 +1149,7 @@ impl Lower<'_, '_> {
             Ty::Optional(inner) => TypeDef::Optional {
                 value: self.scalar(inner)?,
             },
+            Ty::Temporal(kind) => return self.scalar(&kind.plain()),
             Ty::Null => return Ok(self.null_type()),
             Ty::Nullable(inner) => {
                 let value = self.scalar(inner)?;
@@ -1199,14 +1196,16 @@ impl Lower<'_, '_> {
                     cases.insert(i as u32, self.scalar(item)?);
                 }
                 let definition = TypeDef::Union { cases };
+                // The functions of `dates.ts` use the plain types.
+                let items: Vec<_> = items.iter().map(Ty::undated).collect();
                 for (id, variants) in &self.variants {
-                    if variants == items.as_ref() {
+                    if *variants == items {
                         return Ok(*id);
                     }
                 }
                 let id = TypeId(self.plan.types.len() as u32);
                 self.plan.types.push(definition);
-                self.variants.insert(id, items.as_ref().clone());
+                self.variants.insert(id, items);
                 return Ok(id);
             }
             Ty::Row(key, fields) if !self.row_types.contains_key(key) => {
@@ -1271,6 +1270,7 @@ impl Lower<'_, '_> {
             Ty::Array(element, _) => TypeDef::Array {
                 element: self.scalar(element)?,
             },
+            Ty::Match(groups) => return self.match_type(groups),
             Ty::Record(fields) | Ty::Headers(fields) => {
                 let mut names = Vec::with_capacity(fields.len());
                 let mut slots = Map::new();

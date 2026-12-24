@@ -25,7 +25,7 @@ pub use probe::{ThreadIo, configure_sqlite, thread_io};
 pub fn initialize_sqlite() -> Result<()> {
     Ok(probe::register()?)
 }
-pub use parked::ParkedRead;
+pub use parked::{ParkedRead, is_unused};
 mod read_gate;
 mod release;
 pub(crate) use release::MigrationImage;
@@ -745,7 +745,7 @@ impl Store {
             db.keep_wal_on_close()?;
             let tx = Transaction::new_unchecked(&db.db, TransactionBehavior::Deferred)?;
             let mode = db.query("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))?;
-            let current = mode.as_slice() == ["wal"] && current_metadata(&db)?;
+            let current = mode.as_slice() == ["wal"] && writable_metadata(&db)?;
             let head = current.then(|| validate(&db)).transpose()?;
             tx.rollback()?;
             head.map(|head| (db, head))
@@ -854,7 +854,7 @@ impl Store {
     ) -> Result<SpacePositions> {
         // A current store with a complete head needs no migration budget.
         // The exclusive lock covers this check and the subsequent catalog load.
-        if managed && current_metadata(db)? {
+        if managed && writable_metadata(db)? {
             return validate(db);
         }
         if wal_bytes_read >= wal_high_water_bytes(page_size, BACKPRESSURE_PAGES) {
@@ -1930,6 +1930,17 @@ fn wal_high_water_bytes(page_size: u64, pages: u32) -> u64 {
     WAL_HEADER + u64::from(pages) * (page_size + WAL_FRAME_HEADER)
 }
 
+/// Whether a writer can use the store without a migration. A read lease can be
+/// promoted to a writer, so it has the same condition.
+fn writable_metadata(db: &Database) -> Result<bool> {
+    let indexed = db.query(
+        "SELECT 1 FROM sqlite_schema WHERE name='waiting_batch' AND type='index'",
+        [],
+        |_| Ok(()),
+    )?;
+    Ok(!indexed.is_empty() && current_metadata(db)?)
+}
+
 /// Legacy sparse heads can write a verified position during validation.
 fn current_metadata(db: &Database) -> Result<bool> {
     if db
@@ -2921,7 +2932,7 @@ impl Snapshot<'_> {
             .db
             .query(
                 "SELECT r.id,r.n FROM search_members m JOIN search_rows r ON m.n=r.n
-             JOIN search_parts p ON m.part=p.part WHERE m.idx=? AND p.vals=?",
+             JOIN search_parts p ON m.part=p.part WHERE m.idx=? AND substr(p.vals,1,32)=?",
                 params![index.id, owner],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?
@@ -2947,6 +2958,25 @@ impl Snapshot<'_> {
             |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)),
         )?;
         parts
+            .into_iter()
+            .map(|(n, v)| Ok((n, from_bytes(&v)?)))
+            .collect()
+    }
+
+    /// The classes that rows hold under a part's key or under one of their
+    /// [`tested`](crate::search::Document::tested) keys, with the components.
+    pub fn text_presence(
+        &self,
+        index: crate::search::Index,
+        vals: &[u8],
+    ) -> Result<Vec<(u32, Vec<u32>)>> {
+        let classes = self.db.query(
+            "SELECT DISTINCT c.n,c.components FROM search_presence p
+             JOIN text_classes c ON p.conf=c.n AND p.idx=c.idx WHERE p.idx=? AND p.vals=?",
+            params![index.id, vals],
+            |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )?;
+        classes
             .into_iter()
             .map(|(n, v)| Ok((n, from_bytes(&v)?)))
             .collect()
