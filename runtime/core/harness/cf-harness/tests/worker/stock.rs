@@ -103,6 +103,27 @@ async fn call(client: &mut Client, addr: Address, args: Json, n: u8) -> Json {
         .unwrap()
 }
 
+/// Reads the count that the queue states for a request.
+async fn hops(client: &Client, counts: &Address, request: &str) -> f64 {
+    use commonfabric_core_client::{TypedEdit, TypedValue};
+    use commonfabric_core_protocol::argument::{Argument, encode_parameters};
+    let read = Read {
+        parameters: encode_parameters(&[Argument::Text(request.into())]).unwrap(),
+        ..Read::default()
+    };
+    let count = client.read_typed(counts, read).await.unwrap();
+    let mut edits = count.changes.into_values().flatten();
+    edits
+        .find_map(|edit| match edit {
+            TypedEdit::Update(row) => row.fields.into_iter().find_map(|field| match field.value {
+                Some(TypedValue::Number(hops)) => Some(hops),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("the queue states a count")
+}
+
 fn fields(j: &Json) -> &serde_json::Map<String, Json> {
     j["edits"]
         .as_array()
@@ -473,6 +494,7 @@ export const Work=pattern((s:PatternState<State>)=>{
     let mut worker = connect(dir, addr, 2, 1, readers).await;
     use commonfabric_core_server::directory::system::HOME_ROOT;
     let requests = address(addr, instance, "requests");
+    let counts = address(addr, instance, "hops");
     let base = owner.home_address().unwrap();
     let slot = HOME_ROOT
         .compiled
@@ -697,12 +719,14 @@ export const Work=pattern((s:PatternState<State>)=>{
     }
     // The model service accepts private data, but a declared public
     // ceiling must still prevent a private read.
-    let mut world = World::new(
-        steps,
-        json!({"ceiling":Label {
-            confidentiality: vec![vec![Atom::User(key(1).did().to_string())]], ..Default::default()
-        }}),
-    );
+    let mut profile = json!({"ceiling":Label {
+        confidentiality: vec![vec![Atom::User(key(1).did().to_string())]], ..Default::default()
+    }});
+    if scenario == Scenario::Chained {
+        // Otherwise a run without a command of a person changes nothing.
+        profile["enforcement"] = json!("observe");
+    }
+    let mut world = World::new(steps, profile);
 
     let path = world.place.home();
     let now = commonfabric_core_client::now();
@@ -753,27 +777,31 @@ export const Work=pattern((s:PatternState<State>)=>{
     let serving = world.serve_command(command);
     use commonfabric_core_client::{TypedEdit, TypedValue as V};
     if scenario == Scenario::Chained {
-        let counts = address(addr, instance, "hops");
-        let mut counts = owner.follow_list(&counts).await.unwrap();
-        let counted = timeout(LIMIT, async {
-            loop {
-                let requests = counts.next().await.unwrap();
-                let mut hops: Vec<_> = requests
-                    .iter()
-                    .flatten()
-                    .map(|request| match request {
-                        V::Record(request) => request[&0].clone(),
-                        _ => panic!("{request:?}"),
-                    })
-                    .collect();
-                if hops.len() > 1 {
-                    hops.sort_by_key(|hops| *hops != V::Number(1.));
-                    return hops;
+        let mut listed = (owner.follow_handle(&requests, Read::default()).await).unwrap();
+        let ids = timeout(LIMIT, async {
+            let mut ids = std::collections::BTreeSet::new();
+            while ids.len() < 2 {
+                let delivery = listed.next().await.unwrap();
+                for edit in delivery.changes.into_values().flatten() {
+                    let TypedEdit::Update(row) = edit else {
+                        continue;
+                    };
+                    for field in row.fields {
+                        if let Some(V::Record(mut request)) = field.value
+                            && let Some(V::Text(id)) = request.remove(&11)
+                        {
+                            ids.insert(id);
+                        }
+                    }
                 }
             }
+            ids
         });
-        assert_eq!(counted.await.unwrap(), [V::Number(1.), V::Number(2.)]);
-        drop((counts, stream, serving, worker, owner));
+        for request in ids.await.expect("the run causes a second request") {
+            let expected = if request == id { 1. } else { 2. };
+            assert_eq!(hops(&owner, &counts, &request).await, expected);
+        }
+        drop((listed, stream, serving, worker, owner));
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
         return;
@@ -987,6 +1015,12 @@ export const Work=pattern((s:PatternState<State>)=>{
             })
             .collect();
         assert_eq!(holders, ["user"], "{:?}", view.items);
+    }
+    if scenario == Scenario::Private {
+        // A session with a public bound, which cannot read the result, still
+        // reads the count.
+        let public = connect(dir, addr, 2, 1, &[]).await;
+        assert_eq!(hops(&public, &counts, id).await, 1.);
     }
     if scenario != Scenario::Private {
         let mut other = outsider.read(&run, Read::default()).await.unwrap();

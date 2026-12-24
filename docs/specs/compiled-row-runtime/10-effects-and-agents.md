@@ -596,8 +596,8 @@ and the server treats its events as it treats any session's.
   The response confidentiality bounds writes to the request (IDENT-26).
   Completion supplies the durable response to the original effect.
   The row also holds the number of the firing that made the request (VIEW-70).
-  The export `hops` lists it for each pending or claimed row. A request that is
-  not listed there counts from zero.
+  The export `hops` takes the ID of a request and returns this number, or zero
+  if the row has none.
   The server opens no connection to the harness.
 
   The requester ends a request with the verb `cancel` and deletes an ended

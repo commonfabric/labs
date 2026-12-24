@@ -182,13 +182,10 @@ export const HarnessRequests = pattern((state: PatternState<Queue>) => ({
     result: r.result,
   })),
   // Apart from the requests, because a worker accepts only a request that has
-  // the fields it knows.
-  hops: state.requests
-    .filter((r) =>
-      r.hops !== undefined &&
-      (r.status === "pending" || r.status === "claimed")
-    )
-    .map((r) => ({ requestId: r.requestId, hops: r.hops })),
+  // the fields it knows. It reads one request and no field that a result labels,
+  // so a worker can read it wherever it can claim the request.
+  hops: (requestId: string) =>
+    state.requests.find((r) => r.requestId === requestId)?.hops ?? 0,
   claim: claim(state),
   renew: renew(state),
   reportProgress: reportProgress(state),

@@ -321,7 +321,7 @@ impl Live {
             // The events of a person need that person's access. The other
             // events of the instance run as its creator.
             let admitted = readable
-                && scan.retained.as_ref().is_none_or(|s| s.writer == writer)
+                && (scan.retained.as_ref()).is_none_or(|s| s.writer.same_authority(&writer))
                 && (target.handler == ISSUE_SCAN
                     || peer.is_some_and(|p| {
                         p.access(&self).is_some_and(Role::can_write)
@@ -933,8 +933,11 @@ impl Live {
                     // for the occupied ones below.
                     let none = BTreeSet::new();
                     let occupied = if remote.is_some() { &none } else { &busy };
-                    let chain = (causer, passes.depth().saturating_sub(1));
-                    self.evaluate_later(&added, occupied, chain)?;
+                    // The first pass of a retry has no number. What it leaves
+                    // follows from the act that the retry was kept for.
+                    let before = if checking_withdrawal { causer.hops } else { 0 };
+                    let before = passes.depth().saturating_sub(1).max(before);
+                    self.evaluate_later(&added, occupied, (causer, before))?;
                 }
                 if let Some(remote) = &mut remote {
                     let mut missing = busy.clone();

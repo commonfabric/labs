@@ -773,9 +773,9 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   principal of the person whose event began the chain that made it due, because
   a run works for one person. For this the chain goes on through the events and
   the answers that an event leads to, also through those of the creator, while
-  VIEW-70 counts from each answer anew, but not from each act of a run. Where a
-  rule or one of its events waits
-  for a request, the host records who began the chain, so the answer makes
+  VIEW-70 counts from each answer anew, but not from each act of a run. Where
+  a rule or one of its events waits for a request, the host records who began
+  the chain, so the answer makes
   `agent` calls due for that person and not for the creator. An evaluation
   starts every `agent` call that is due in the instance for one person, also a
   call that somebody else's event made due and that has not started. Where
@@ -900,12 +900,15 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   nearer to what the session causes. A session that states none counts from
   zero, as the session of a person does. So the limit stops a loop that nobody
   intended, and not an agent that wants one. A result that a run records is a
-  response and starts the count again. A change that wakes a
-  rule in another space passes its number on, so a chain through several
-  spaces has the same limit. An evaluation reads the last state of every space
+  response and starts the count again. A change that wakes a rule in another
+  space passes its number on, so a chain through several spaces has the same
+  limit. An evaluation reads the last state of every space
   that it watches. If changes of other spaces wait, it counts from the least
   number among the change it runs for, the earlier ones of the same space that
-  this change replaced, and those that arrived after it.
+  this change replaced, and those that arrived after it. An evaluation after
+  an act in the instance's own space counts from that act, also if a change of
+  another space still waits. An earlier change can wait for long, and a loop of
+  rules would otherwise not end until then.
 - **VIEW-71.** A rule with a schedule records the time it is next due. When
   its space parks, that time and the spaces its trigger watches are written
   to the directory of parked spaces (STORE-60), so the rule fires in a space

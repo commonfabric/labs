@@ -1198,6 +1198,12 @@ impl RuleWriter {
         }
     }
 
+    /// Whether the other act has the same authority. The numbers of the two in
+    /// their chains can differ.
+    pub(super) fn same_authority(&self, other: &Self) -> bool {
+        self.actor == other.actor && self.session == other.session && self.proof == other.proof
+    }
+
     /// The writer of an act whose limited session has ended. No session has
     /// this ID, so none can lend its authority to the act.
     pub(super) fn ended(actor: PrincipalId) -> Self {
@@ -15014,6 +15020,13 @@ export const Form=pattern((s:PatternState<State>)=>({
         check_local_retry(LocalRetry::Live, Call::Agent).await
     }
 
+    /// Every session of a person has the same authority, whatever count the
+    /// request has that it works on.
+    #[tokio::test]
+    async fn any_session_of_a_person_sends_their_held_event() -> HostResult<()> {
+        check_local_retry(LocalRetry::OtherCount, Call::Agent).await
+    }
+
     #[tokio::test]
     async fn reopening_restores_local_retry_deadlines_and_pins() -> HostResult<()> {
         check_local_retry(LocalRetry::Restart, Call::Once).await?;
@@ -15079,16 +15092,18 @@ export const Form=pattern((s:PatternState<State>)=>({
         check_local_retry(LocalRetry::FailBesideWithdrawn, Call::Once).await
     }
 
-    /// The deployment's connector to a harness, for the first effect of `plan`.
+    /// The deployment's connector to a harness that may read `ceiling`, for the
+    /// first effect of `plan`.
     fn harness_for(
         plan: &commonfabric_core_ir::plan::ExecutablePlan,
+        ceiling: Vec<Vec<commonfabric_core_kernel::Atom>>,
     ) -> HostResult<crate::connectors::Registry> {
         use crate::connectors::{Harness, Registry, SinkBinding};
         let mut registry = Registry::default();
         registry.register_harness(
             commonfabric_core_exec::outbox::SinkSpec {
                 sink_id: [7; 32],
-                ceiling: vec![],
+                ceiling,
                 integrity: vec![commonfabric_core_kernel::IntegrityAtom::PolicyCertified {
                     policy_id: "harness".into(),
                     enforcer: None,
@@ -15176,7 +15191,7 @@ export const Tasks=pattern((s:PatternState<State>)=>({
             lineage,
             relation: RelationId(plan.rules.keys().next().unwrap().0),
         };
-        let registry = harness_for(&plan)?;
+        let registry = harness_for(&plan, vec![])?;
         let dir = tempfile::tempdir()?;
         let directory = super::super::Directory::with_effects(
             dir.path(),
@@ -15310,7 +15325,10 @@ export const Tasks=pattern((s:PatternState<State>)=>({
                 default: Some(1),
                 ..Default::default()
             };
-            let registry = Arc::new(harness_for(&plan)?);
+            // What an agent adds has the read bound of its session.
+            let user = crate::auth::did(&person.session.principal.0);
+            let ceiling = vec![vec![commonfabric_core_kernel::Atom::User(user)]];
+            let registry = Arc::new(harness_for(&plan, ceiling)?);
             let directory = super::super::Directory::with_effects(files.path(), policy, registry)?;
             let space = RuleSpace::install_compiled(&directory, &person, 3, compiled, edit).await?;
             let mut turn = directory.shared.turn(space.id).await.unwrap();
@@ -16210,6 +16228,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         OlderHeld,
         OlderEnded,
         Live,
+        /// Another session of the same person caused the event, for a request
+        /// that is some firings away from an act of a person.
+        OtherCount,
         Restart,
         Busy,
         Legacy,
@@ -19983,7 +20004,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             }
             return Ok(());
         }
-        submit(&mut turn, 2, &first, "x")?;
+        let (_run, run, _out_run) = connect_run(&host, (AuthorityCase::Direct, 2), 5);
+        let other_count = matches!(case, LocalRetry::OtherCount);
+        submit(&mut turn, 2, if other_count { &run } else { &first }, "x")?;
         if matches!(case, LocalRetry::Revoke | LocalRetry::ExhaustFuel) {
             let live = turn.slot.live.as_ref().unwrap();
             let (&ingress, &at) = live.application.issue_deadlines.first_key_value().unwrap();
@@ -20127,6 +20150,22 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                     "A query that succeeds should clear the report"
                 );
             }
+            return Ok(());
+        }
+        if other_count {
+            let live = turn.slot.live.as_ref().unwrap();
+            let (&ingress, &at) = live.application.issue_deadlines.first_key_value().unwrap();
+            turn.slot.update(|mut live| {
+                live.application.issue_time = Some(at);
+                Ok(live
+                    .drain_issue_scan(Some(ingress), Some(&first), &shared.policy)?
+                    .0)
+            })?;
+            let live = turn.slot.live.as_ref().unwrap();
+            let rows = live.core.store().read(|s| s.scan_relation(markers))?;
+            let mut depths: Vec<_> = rows.iter().map(|row| row.fields[&4].clone()).collect();
+            depths.sort_by_key(|depth| *depth != Value::Int(1));
+            assert_eq!(depths, [Value::Int(1), Value::Int(6)]);
             return Ok(());
         }
         if matches!(case, LocalRetry::Ended) {
