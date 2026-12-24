@@ -65,7 +65,7 @@ import {
   type Runtime,
   startSession,
 } from "./update-controller.ts";
-import { findObstacle, showWaiting } from "./waiting.ts";
+import { askBeforeLeaving, findObstacle, showWaiting } from "./waiting.ts";
 
 // Embedding applications can serve the same verified inventory independently.
 export { embeddingBuild };
@@ -628,9 +628,11 @@ async function browserRuntime(
     return spaceNames.get(did) || here && title || "Space · " + did.slice(-6);
   }
 
+  const isConnected = () => primary?.socket.readyState === WebSocket.OPEN;
+
   /** What the changes to a space wait for, or nothing without a connection. */
   async function obstacle(space: string) {
-    if (primary?.socket.readyState !== WebSocket.OPEN) return;
+    if (!isConnected()) return;
     const { driver, socket } = primary;
     try {
       return await findObstacle(
@@ -678,9 +680,11 @@ async function browserRuntime(
         () => document.querySelector(".row-shell") ?? document.body,
         report,
       );
+      const stopAsking = askBeforeLeaving(session, isConnected);
       return () => {
         stopped = true;
         stopWaiting();
+        stopAsking();
         release();
         server.channels?.close();
       };

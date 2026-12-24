@@ -12,6 +12,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { resolveOpening } from "../src/row/panels.ts";
 import {
+  askBeforeLeaving,
   findObstacle,
   type Obstacle,
   showWaiting,
@@ -213,6 +214,67 @@ describe("showWaiting()", () => {
     expect(page.body.children).toHaveLength(1);
     page.stop();
     expect(page.body.children).toEqual([]);
+  });
+});
+
+describe("askBeforeLeaving()", () => {
+  /** A session with one change, which the test sends, answers or pauses. */
+  function leaving() {
+    const page = new EventTarget();
+    const state = { waiting: true, hasUnsent: true, paused: false, open: true };
+    const watchers = new Set<() => void>();
+    const stop = askBeforeLeaving(
+      {
+        get waiting() {
+          return state.waiting ? [{} as WaitingActions] : [];
+        },
+        get hasUnsent() {
+          return state.hasUnsent;
+        },
+        get paused() {
+          return state.paused;
+        },
+        watch(changed) {
+          watchers.add(changed);
+          return () => {
+            watchers.delete(changed);
+          };
+        },
+      },
+      () => state.open,
+      page,
+    );
+    return {
+      stop,
+      /** Changes the session. Returns whether the browser would ask now. */
+      asks(changes: Partial<typeof state> = {}) {
+        Object.assign(state, changes);
+        for (const changed of watchers) changed();
+        return !page.dispatchEvent(
+          new Event("beforeunload", { cancelable: true }),
+        );
+      },
+    };
+  }
+
+  it("asks while the server does not have a change", () => {
+    const { asks } = leaving();
+    expect(asks()).toBe(true);
+    // On its way over an open connection. The server runs it in any case.
+    expect(asks({ hasUnsent: false })).toBe(false);
+    expect(asks({ open: false })).toBe(true);
+    expect(asks({ waiting: false })).toBe(false);
+  });
+
+  it("does not ask when an update has stored the changes", () => {
+    const { asks } = leaving();
+    expect(asks({ paused: true })).toBe(false);
+  });
+
+  it("stops asking when the page's session ends", () => {
+    const { asks, stop } = leaving();
+    stop();
+    expect(asks()).toBe(false);
   });
 });
 

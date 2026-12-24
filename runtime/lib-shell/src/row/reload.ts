@@ -243,6 +243,11 @@ export class RowSession {
     return this.#store.waiting;
   }
 
+  /** Whether an action still has to be sent, for the first time or again. */
+  get hasUnsent() {
+    return this.#store.hasUnsent;
+  }
+
   /** Calls `changed` whenever `waiting` can have changed, until it is stopped. */
   watch(changed: () => void) {
     this.#watchers.add(changed);

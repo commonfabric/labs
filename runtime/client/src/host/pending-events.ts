@@ -246,6 +246,14 @@ export class PendingEvents {
     return [...spaces.values()];
   }
 
+  /** Whether an action still has to be sent, for the first time or again. */
+  get hasUnsent(): boolean {
+    for (const { action, transmission } of this.#events.values()) {
+      if (action && transmission && !transmission.sent) return true;
+    }
+    return false;
+  }
+
   /** Projects only unsettled wire images and their action labels. */
   snapshot() {
     const records = [];
@@ -644,6 +652,11 @@ export class PendingEventsStore {
   /** The actions without a final answer, grouped by space, oldest first. */
   get waiting(): WaitingActions[] {
     return this.#queue.waiting;
+  }
+
+  /** Whether an action still has to be sent, for the first time or again. */
+  get hasUnsent(): boolean {
+    return this.#queue.hasUnsent;
   }
 
   /** Records a gesture before transport, including events paused for a plan. */

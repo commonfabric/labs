@@ -418,7 +418,9 @@ states what a committed outcome and a refusal carry:
   server holds 32 unread messages for a session, and ends the session with
   `restart` when another arrives. A page that closes first sends as many of
   its waiting events as fit into these 32 beside the messages that close its
-  views. Events beyond that are lost with the page.
+  views. Events beyond that are lost with the page, and so are those that wait
+  after a `busy` and those without a connection. While the page holds such an
+  event of a person, the shell lets the browser ask them before they leave.
 - **CLIENT-25.** A `subscribe` or a `window` can also be answered `busy`
   when a space is over its memory budget, or when a space that the view
   reads, such as the viewer's home, is in use or cannot be read at the

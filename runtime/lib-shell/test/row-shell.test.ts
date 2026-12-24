@@ -903,6 +903,8 @@ describe("Compiled-row shell", () => {
       retryAfterMs: 30_000,
     });
     time.tick(500);
+    // The first one waits after its answer, and the third one behind it.
+    expect(original.hasUnsent).toBe(true);
     const [here, elsewhere] = original.waiting;
     expect([here.space, here.first.clientEventId, here.count, here.since])
       .toEqual(["aa", "e1", 3, 1000]);
@@ -920,6 +922,8 @@ describe("Compiled-row shell", () => {
       false,
     ]);
     expect(original.waiting.map(({ count }) => count)).toEqual([1, 1]);
+    // Both are on their way.
+    expect(original.hasUnsent).toBe(false);
     expect(changes).toBeGreaterThan(0);
 
     detach();

@@ -1,4 +1,4 @@
-/** Says which space unsaved changes wait for, and lets a person discard one. */
+/** Tells a person about changes that wait, and asks before they are lost. */
 
 import type { RowSession, WaitingActions } from "@commonfabric/lib-shell/row";
 
@@ -226,5 +226,36 @@ export function showWaiting(
     release();
     clearTimeout(timer);
     notice.remove();
+  };
+}
+
+/**
+ * Lets the browser ask a person who leaves the page while it holds a change
+ * that the server does not have. The change would be lost with the page. It
+ * listens only while changes wait. The returned function ends this.
+ */
+export function askBeforeLeaving(
+  session: Pick<RowSession, "waiting" | "watch" | "hasUnsent" | "paused">,
+  connected: () => boolean,
+  page: Pick<EventTarget, "addEventListener" | "removeEventListener"> =
+    globalThis,
+) {
+  function ask(event: Event) {
+    // An update of the page stores the changes before it loads the page again,
+    // and the session is paused then. The server runs what it has received.
+    if (session.paused) return;
+    if (session.hasUnsent || !connected()) event.preventDefault();
+  }
+
+  function update() {
+    if (session.waiting.length) page.addEventListener("beforeunload", ask);
+    else page.removeEventListener("beforeunload", ask);
+  }
+
+  const release = session.watch(update);
+  update();
+  return () => {
+    release();
+    page.removeEventListener("beforeunload", ask);
   };
 }
