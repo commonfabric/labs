@@ -56,6 +56,8 @@ fn comparable(
 
 struct LocalScan {
     batch: u64,
+    /// Whose commit asked for the scan.
+    writer: RuleWriter,
     retained: Option<DeferredScan>,
     deferred: BTreeSet<Vec<u8>>,
     unseen: BTreeSet<Vec<u8>>,
@@ -265,8 +267,18 @@ impl Live {
                 let own = |key: &Vec<u8>| key.starts_with(&target.instance);
                 scan.targets.extend(pinned.into_iter().filter(own));
             }
+            let peer = peer.filter(|p| p.session.principal == actor && p.active());
+            let writer = RuleWriter::new(actor, peer);
+            // A retry keeps the limits of the session that caused the scan, also
+            // after that session has ended.
+            let cause = retained.as_ref().map(|scan| scan.writer.clone());
+            let ended = target.handler == RESTRICTED_SCAN && writer.session.is_none();
             let mut scan = LocalScan {
                 batch,
+                writer: cause.clone().unwrap_or_else(|| match ended {
+                    true => RuleWriter::ended(actor),
+                    false => writer.clone(),
+                }),
                 unseen: retained
                     .as_ref()
                     .map(|s| s.targets.clone())
@@ -280,11 +292,6 @@ impl Live {
             };
             let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
-            let peer = peer.filter(|p| p.session.principal == actor && p.active());
-            let writer = RuleWriter::new(actor, peer);
-            // A retry keeps the limits of the session that caused the scan, also
-            // after that session has ended.
-            let cause = scan.retained.as_ref().map(|scan| scan.writer.clone());
             let (installed, readable) = {
                 let reader = &mut self.reader.borrow_mut();
                 (
@@ -386,6 +393,8 @@ impl Live {
 /// A change of another space, for which rules run here.
 struct Remote<'a> {
     cause: i64,
+    /// Whose commit changed it.
+    writer: &'a RuleWriter,
     /// The space that has changed.
     source: SpaceId,
     /// The spaces whose turns this evaluation has.
@@ -456,6 +465,7 @@ impl Live {
                     None,
                     Some(Remote {
                         cause: cause.id,
+                        writer,
                         source: cause.cut.source,
                         held,
                         busy: &mut busy,
@@ -699,6 +709,8 @@ impl Live {
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
         let source = local.as_ref().map(|scan| scan.batch);
+        let causer = local.as_ref().map(|scan| scan.writer.clone());
+        let causer = causer.or_else(|| remote.as_ref().map(|remote| remote.writer.clone()));
         let mut retry = None;
         let plan = &installed.plan;
         // A plan that links others is checked together with them.
@@ -789,36 +801,48 @@ impl Live {
                     count
                 });
                 let time = now() / 1000;
-                let key = (
-                    instance,
-                    id,
-                    firing::personal(&rule.principal).then_some(actor),
-                );
-                let (rows, busy) = loop {
-                    let before = self.application.busy_sources.take();
-                    let others = self.application.remote_dependencies.take();
-                    let rows = binding::Reader::with_snapshot(&self.reader, time, || {
-                        let place = (instance, installed);
-                        let evaluate =
-                            |whole| self.rule_events(&verified, peer, actor, place, id, whole);
-                        let rows = evaluate(false);
-                        if crate::exec_core::cursor::check_loads() {
-                            let [some, all] = [&rows, &evaluate(true)].map(|rows| {
-                                let (projected, sent) = rows.as_ref()?;
-                                Some(comparable(plan, id, sent, &projected.labels))
-                            });
-                            assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
-                        }
-                        rows
-                    })?;
-                    let busy = self.application.busy_sources.replace(before);
-                    let read = self.application.remote_dependencies.replace(others);
-                    self.application.remote_dependencies.get_mut().extend(&read);
-                    let whole = busy.is_empty() && matches!(rows, Some((_, Ok(_))));
-                    if !sources::watches(rule) || !self.watch_sources(key, read, whole)? {
-                        break (rows, busy);
+                let before = self.application.busy_sources.take();
+                let others = self.application.remote_dependencies.take();
+                let rows = binding::Reader::with_snapshot(&self.reader, time, || {
+                    let place = (instance, installed);
+                    let evaluate =
+                        |whole| self.rule_events(&verified, peer, actor, place, id, whole);
+                    let rows = evaluate(false);
+                    if crate::exec_core::cursor::check_loads() {
+                        let [some, all] = [&rows, &evaluate(true)].map(|rows| {
+                            let (projected, sent) = rows.as_ref()?;
+                            Some(comparable(plan, id, sent, &projected.labels))
+                        });
+                        assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
                     }
-                };
+                    rows
+                })?;
+                let busy = self.application.busy_sources.replace(before);
+                let read = self.application.remote_dependencies.replace(others);
+                self.application.remote_dependencies.get_mut().extend(&read);
+                #[cfg(test)]
+                if let Some(act) = self.application.after_rule_read.take() {
+                    act();
+                }
+                if sources::watches(rule)
+                    && let Some(causer) = &causer
+                {
+                    let mut added = BTreeSet::new();
+                    if let Some((projected, sent)) = &rows {
+                        let person = sources::by_person(plan, rule, &projected.policy);
+                        let whole = full
+                            && busy.is_empty()
+                            && sent.is_ok()
+                            && self.may_read_all(actor, &read);
+                        let key = (instance, id, person.then_some(actor));
+                        added = self.record_sources(key, read, whole)?;
+                    }
+                    // Where another space caused the evaluation, the rule waits
+                    // for the occupied ones below.
+                    let none = BTreeSet::new();
+                    let occupied = if remote.is_some() { &none } else { &busy };
+                    self.evaluate_later(&added, occupied, causer)?;
+                }
                 if let Some(remote) = &mut remote
                     && self.waits(remote, &busy)
                 {

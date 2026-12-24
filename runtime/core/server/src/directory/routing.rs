@@ -1114,6 +1114,16 @@ impl RuleWriter {
             proof: peer.and_then(Peer::provenance),
         }
     }
+
+    /// The writer of an act whose limited session has ended. No session has
+    /// this ID, so none can lend its authority to the act.
+    pub(super) fn ended(actor: PrincipalId) -> Self {
+        Self {
+            actor,
+            session: Some([0; 32]),
+            proof: None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -3263,38 +3273,48 @@ impl Shared {
         if self.fenced(cut.source) {
             return Ok(None);
         }
-        if let Some(head) = self.heads.get(cut.source) {
+        let last = self.last_cut(cut.source)?;
+        Ok(Some(last == (cut.generation, cut.position)))
+    }
+
+    /// The generation and the position of the last commit of `source`, which
+    /// this server has.
+    pub(super) fn last_cut(&self, source: SpaceId) -> HostResult<(u64, u64)> {
+        if let Some(head) = self.heads.get(source) {
             let p = head.root.positions();
-            return Ok(Some(
-                (p.generation, p.space_position) == (cut.generation, cut.position),
-            ));
+            return Ok((p.generation, p.space_position));
         }
-        let path = super::layout::locate(&self.space_root(cut.source).join("data"), cut.source)?;
+        let path = super::layout::locate(&self.space_root(source).join("data"), source)?;
         let read = commonfabric_core_store::binding::ParkedRead::open(path.join("space.sqlite"))?;
         let p = read.head();
-        Ok(Some(
-            (p.generation, p.space_position) == (cut.generation, cut.position),
-        ))
+        Ok((p.generation, p.space_position))
     }
 
     /// Runs the rules that wait for this cause, with the turns of `held`. The
     /// result names the other spaces whose turns the rules need to run.
     fn fire_queued(
         &self,
-        live: Live,
+        mut live: Live,
         turn: RuleTurn,
         held: &BTreeSet<SpaceId>,
     ) -> HostResult<(Live, BTreeSet<SpaceId>)> {
         let writer = &turn.cause.writer;
         let peer = turn
             .peer
-            .as_deref()
+            .as_ref()
             .filter(|p| RuleWriter::new(p.session.principal, Some(p)) == *writer);
         // The source can change while the rules wait for a turn.
         let current = turn.current && !self.catalog.superseded(&turn.cause)?;
         let _use = self.authority.read().expect("authority turn");
-        let (live, retry, busy) =
-            live.fire_space_issues(&turn.cause, peer, current, held, &self.policy)?;
+        live.application.writer = peer.map(Arc::downgrade).unwrap_or_default();
+        let (mut live, retry, busy) = live.fire_space_issues(
+            &turn.cause,
+            peer.map(|peer| &**peer),
+            current,
+            held,
+            &self.policy,
+        )?;
+        live.application.writer = Weak::new();
         if let Some(at) = retry
             && busy.is_empty()
         {
@@ -14464,6 +14484,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     const COPIES: u64 = 256;
 
     /// One instance of a compiled pattern whose rules fire in its commits.
+    #[derive(Clone)]
     struct RuleSpace {
         id: [u8; 32],
         instance: [u8; 32],
@@ -15329,18 +15350,13 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    /// Nobody opens a page of the space with the rule, and the server restarts
-    /// before the board changes. The rule stops when it reads the board no more.
-    #[tokio::test]
-    async fn a_rule_runs_when_a_space_changes_that_only_the_rule_reads() -> HostResult<()> {
-        use commonfabric_core_ir::plan::RuleId;
-        use commonfabric_core_protocol::argument::Argument;
-        let board = r#"
+    const BOARD: &str = r#"
 import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
 interface State {n:Default<number,0>}
 const add=handler<void,State>((_,s)=>{s.n+=1;});
 export const Board=pattern((s:PatternState<State>)=>({n:s.n,add:add(s)}));"#;
-        let watcher = r#"
+
+    const WATCHER: &str = r#"
 import {pattern,handler,once,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
 type Board=InstanceRef<{n:number}>;
 interface State {board?:Board; saved:Default<{n:number}[],[]>}
@@ -15354,40 +15370,78 @@ export const Watcher=pattern((s:PatternState<State>)=>{
  return {connect:connect(s),leave:leave(s),send,
  saved:once(send,n>0?{n}:undefined,`${n}`).pending};
 });"#;
+
+    /// A directory whose spaces have rules that read other spaces.
+    fn open_watched(dir: &std::path::Path) -> HostResult<super::super::Directory> {
+        let policy = super::super::CreationPolicy {
+            default: Some(3),
+            ..Default::default()
+        };
+        super::super::Directory::open(dir, policy)
+    }
+
+    impl RuleSpace {
+        /// Calls the verb `name` as event `n` and tells the other spaces, as a
+        /// request of `peer` does. The argument is a reference to `to`.
+        fn act(
+            &self,
+            shared: &Arc<Shared>,
+            turn: &mut Turn,
+            (n, peer): (u8, &Arc<Peer>),
+            name: &str,
+            to: Option<&RuleSpace>,
+        ) -> HostResult<()> {
+            turn.slot.wake(shared, self.id)?;
+            let argument = to.map(|to| {
+                // A session can pass on only what the server has shown to it.
+                peer.ids.lock().unwrap().sent(to.id, to.instance);
+                commonfabric_core_protocol::argument::Argument::ExternalInstance {
+                    space: to.id,
+                    instance: to.instance,
+                }
+            });
+            self.submit_with(shared, turn, (n, peer), name, argument)?;
+            shared.finish_sources(turn.slot.live.as_mut().unwrap())?;
+            shared.invalidate_from(self.id, Some(RuleCause::session(peer)))
+        }
+
+        /// How many events the first rule here has sent.
+        fn sent(&self, dir: &std::path::Path) -> HostResult<usize> {
+            let key = self.key(self.plan.rules.keys().next().unwrap().0);
+            let file = super::super::sharded_path(&dir.join("data"), self.id);
+            let rows =
+                commonfabric_core_store::binding::ParkedRead::open(file.join("space.sqlite"))?;
+            Ok(rows.snapshot().scan_relation(key)?.len())
+        }
+    }
+
+    /// Waits until all queued rules have run.
+    async fn rules_have_run(shared: &Arc<Shared>) -> HostResult<()> {
+        shared.tasks.close();
+        shared.tasks.wait().await;
+        assert!(shared.catalog.pending_rules(None)?.is_empty());
+        Ok(())
+    }
+
+    /// Nobody opens a page of the space with the rule, and the server restarts
+    /// before the board changes. The rule stops when it reads the board no more.
+    #[tokio::test]
+    async fn a_rule_runs_when_a_space_changes_that_only_the_rule_reads() -> HostResult<()> {
+        use commonfabric_core_ir::plan::RuleId;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, _output) = connect(&host);
         let dir = tempfile::tempdir()?;
-        let open = || {
-            let policy = super::super::CreationPolicy {
-                default: Some(2),
-                ..Default::default()
-            };
-            super::super::Directory::open(dir.path(), policy)
-        };
-        let directory = open()?;
-        let watcher = RuleSpace::install(&directory, &peer, watcher, |_| {}).await?;
-        let board = RuleSpace::install_seeded(&directory, &peer, 9, board, |_| {}).await?;
-        let key = watcher.key(watcher.plan.rules.keys().next().unwrap().0);
-        let sent = |directory: &super::super::Directory| -> HostResult<usize> {
-            let file = super::super::sharded_path(&dir.path().join("data"), watcher.id);
-            let rows =
-                commonfabric_core_store::binding::ParkedRead::open(file.join("space.sqlite"))?;
-            assert_eq!(directory.shared.catalog.pending_rules(None)?.len(), 0);
-            Ok(rows.snapshot().scan_relation(key)?.len())
-        };
+        let directory = open_watched(dir.path())?;
+        let watcher = RuleSpace::install(&directory, &peer, WATCHER, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
 
         let shared = &directory.shared;
-        assert_eq!(shared.catalog.rule_wakes(board.id, true)?.len(), 0);
+        assert!(shared.catalog.rule_wakes(board.id, true)?.is_empty());
         let mut turn = shared.turn(watcher.id).await.unwrap();
-        turn.slot.wake(shared, watcher.id)?;
-        peer.ids.lock().unwrap().sent(board.id, board.instance);
-        let reference = Argument::ExternalInstance {
-            space: board.id,
-            instance: board.instance,
-        };
-        watcher.submit_with(shared, &mut turn, (1, &peer), "connect", Some(reference))?;
+        watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
         drop(turn);
         assert_eq!(shared.catalog.rule_wakes(board.id, true)?, [watcher.id]);
+        assert!(shared.catalog.pending_rules(None)?.is_empty());
         // The rule of an instance that is gone.
         let gone = ([7; 32], RuleId(0), None);
         let stale = BTreeMap::from([(gone, BTreeSet::from([board.id]))]);
@@ -15395,26 +15449,188 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         directory.park_idle(std::time::Duration::ZERO)?;
         drop(directory);
 
-        let directory = open()?;
+        let directory = open_watched(dir.path())?;
         let shared = &directory.shared;
-        assert_eq!(sent(&directory)?, 0);
+        assert_eq!(watcher.sent(dir.path())?, 0);
         let mut turn = shared.turn(board.id).await.unwrap();
-        turn.slot.wake(shared, board.id)?;
-        board.submit(shared, &mut turn, 2, &peer, "add")?;
+        board.act(shared, &mut turn, (2, &peer), "add", None)?;
         drop(turn);
-        shared.invalidate_from(board.id, Some(RuleCause::session(&peer)))?;
-        shared.tasks.close();
-        shared.tasks.wait().await;
-        assert_eq!(sent(&directory)?, 1);
+        rules_have_run(shared).await?;
+        assert_eq!(watcher.sent(dir.path())?, 1);
         let kept = shared.catalog.rule_sources(watcher.id)?;
         assert_eq!(kept.len(), 1);
         assert!(!kept.contains_key(&gone));
 
         let mut turn = shared.turn(watcher.id).await.unwrap();
-        turn.slot.wake(shared, watcher.id)?;
-        watcher.submit(shared, &mut turn, 3, &peer, "leave")?;
+        watcher.act(shared, &mut turn, (3, &peer), "leave", None)?;
         drop(turn);
-        assert_eq!(shared.catalog.rule_wakes(board.id, true)?.len(), 0);
+        assert!(shared.catalog.rule_wakes(board.id, true)?.is_empty());
+        Ok(())
+    }
+
+    /// The board changes after the rule has read it and before the catalog has
+    /// the edge, so the commit finds no rule to run.
+    #[tokio::test]
+    async fn a_rule_runs_for_a_change_that_came_before_its_edge() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let watcher = RuleSpace::install(&directory, &peer, WATCHER, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(watcher.id).await.unwrap();
+        turn.slot.wake(shared, watcher.id)?;
+        let change = {
+            let (shared, peer, board) = (shared.clone(), peer.clone(), board.clone());
+            let runtime = tokio::runtime::Handle::current();
+            move || {
+                let _runtime = runtime.enter();
+                let wakes = shared.catalog.rule_wakes(board.id, true);
+                assert!(wakes.unwrap().is_empty());
+                let mut turn = shared.available(board.id).ok().unwrap();
+                let add = board.act(&shared, &mut turn, (2, &peer), "add", None);
+                add.unwrap();
+            }
+        };
+        // Other requests commit on threads of their own.
+        let change = move || std::thread::spawn(change).join().unwrap();
+        let live = turn.slot.live.as_mut().unwrap();
+        live.application.after_rule_read = Some(Box::new(change));
+        watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+        drop(turn);
+        rules_have_run(shared).await?;
+        assert_eq!(watcher.sent(dir.path())?, 1);
+        Ok(())
+    }
+
+    /// The board changes while the catalog has no edge for the rule yet. An act
+    /// in the rule's own space then makes the event due while other work has the
+    /// board, and nothing changes afterwards.
+    #[tokio::test]
+    async fn a_rule_waits_for_an_occupied_space_after_an_act_in_its_own() -> HostResult<()> {
+        let watcher = WATCHER
+            .replace("saved:Default", "on:Default<boolean,false>; saved:Default")
+            .replace(
+                "const leave=",
+                "const start=handler<void,State>((_,s)=>{s.on=true;});\nconst leave=",
+            )
+            .replace("leave:leave(s),", "leave:leave(s),start:start(s),")
+            .replace("once(send,n>0?", "once(send,s.on&&n>0?");
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let watcher = RuleSpace::install(&directory, &peer, &watcher, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(watcher.id).await.unwrap();
+        watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+        let recorded = shared.catalog.rule_sources(watcher.id)?;
+        assert!(!recorded.is_empty());
+        let none = recorded.into_keys().map(|rule| (rule, BTreeSet::new()));
+        shared
+            .catalog
+            .replace_rule_sources(watcher.id, &none.collect())?;
+        turn.slot.live.as_mut().unwrap().application.rule_sources = None;
+
+        let mut occupied = shared.turn(board.id).await.unwrap();
+        board.act(shared, &mut occupied, (2, &peer), "add", None)?;
+        assert!(shared.catalog.pending_rules(None)?.is_empty());
+        watcher.act(shared, &mut turn, (3, &peer), "start", None)?;
+        drop(turn);
+        assert_eq!(watcher.sent(dir.path())?, 0);
+        assert!(!shared.catalog.pending_rules(None)?.is_empty());
+        drop(occupied);
+        rules_have_run(shared).await?;
+        assert_eq!(watcher.sent(dir.path())?, 1);
+        Ok(())
+    }
+
+    /// The rule reads a value that its source computes from a third space, and
+    /// nobody has a page open.
+    #[tokio::test]
+    async fn a_rule_runs_when_a_space_changes_that_its_source_reads() -> HostResult<()> {
+        let relay = r#"
+import {pattern,handler,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{n:number}>;
+interface State {board?:Board}
+const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
+export const Relay=pattern((s:PatternState<State>)=>{
+ const {board}=s;
+ return {n:board===undefined?0:board.n,connect:connect(s)};
+});"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let watcher = RuleSpace::install(&directory, &peer, WATCHER, |_| {}).await?;
+        let relay = RuleSpace::install_seeded(&directory, &peer, 10, relay, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+        let shared = &directory.shared;
+        for (n, (from, to)) in (1..).zip([(&relay, &board), (&watcher, &relay)]) {
+            let mut turn = shared.turn(from.id).await.unwrap();
+            from.act(shared, &mut turn, (n, &peer), "connect", Some(to))?;
+        }
+        assert_eq!(shared.catalog.rule_wakes(board.id, true)?, [watcher.id]);
+        directory.park_idle(std::time::Duration::ZERO)?;
+        drop(directory);
+
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(board.id).await.unwrap();
+        board.act(shared, &mut turn, (3, &peer), "add", None)?;
+        drop(turn);
+        rules_have_run(shared).await?;
+        assert_eq!(watcher.sent(dir.path())?, 1);
+        // The rule has now read the prepared value of the relay too.
+        assert_eq!(shared.catalog.rule_wakes(board.id, true)?, [watcher.id]);
+        assert_eq!(shared.catalog.rule_wakes(relay.id, true)?, [watcher.id]);
+        Ok(())
+    }
+
+    /// A call to an agent runs as the person who made the last change. What it
+    /// reads is the same for everybody, so one person's act can end it for all,
+    /// but not where that person may not read the board.
+    #[tokio::test]
+    async fn a_rule_that_runs_as_each_person_has_the_same_edges_for_all() -> HostResult<()> {
+        use commonfabric_core_store::members::Subject;
+        let watcher = r#"
+import {pattern,handler,agent,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{n:number}>;
+interface State {board?:Board; notes:Default<{n:number}[],[]>}
+const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const leave=handler<void,State>((_,s)=>{s.board=undefined;});
+const note=handler<void,State>((_,s)=>{s.notes.push({n:1});});
+export const Watcher=pattern((s:PatternState<State>)=>{
+ const {board}=s;
+ const n=board===undefined?0:board.n;
+ return {connect:connect(s),leave:leave(s),note:note(s),
+ asked:agent<string>(n>0?{prompt:"Look",key:`${n}`}:undefined).pending};
+});"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let (_b, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let watcher = RuleSpace::install(&directory, &first, watcher, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &first, 9, BOARD, |_| {}).await?;
+        let file = super::super::sharded_path(&dir.path().join("data"), watcher.id);
+        let mut store = Store::open(file.join("space.sqlite"))?;
+        let member = Subject::Principal(second.session.principal);
+        store.set_member(member, Some(Role::Writer))?;
+        store.park()?;
+        let shared = &directory.shared;
+        for (n, (peer, name, to, read)) in (1..).zip([
+            (&first, "connect", Some(&board), true),
+            (&second, "note", None, true),
+            (&second, "leave", None, false),
+        ]) {
+            let mut turn = shared.turn(watcher.id).await.unwrap();
+            watcher.act(shared, &mut turn, (n, peer), name, to)?;
+            let wakes = shared.catalog.rule_wakes(board.id, true)?;
+            assert_eq!(wakes.contains(&watcher.id), read, "{name}");
+        }
         Ok(())
     }
 

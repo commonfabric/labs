@@ -90,6 +90,9 @@ pub(super) struct Worker {
     pub(super) writer: std::sync::Weak<Peer>,
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
+    /// Runs once after a trigger query has read, before the catalog knows it.
+    #[cfg(test)]
+    pub(super) after_rule_read: Option<Box<dyn FnOnce() + Send>>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
     /// The server's own session for each creator whose rules have run.
     pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
@@ -473,6 +476,8 @@ impl Worker {
             rule_sources: None,
             #[cfg(test)]
             issue_time: None,
+            #[cfg(test)]
+            after_rule_read: None,
             changed: None,
 
             assets: Default::default(),

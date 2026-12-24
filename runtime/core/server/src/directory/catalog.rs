@@ -1336,6 +1336,14 @@ mod tests {
         let page = BTreeMap::from([(board, EdgeKind::DerivedExport)]);
         catalog.replace_views(space, &page).unwrap();
         catalog.replace_views(space, &BTreeMap::new()).unwrap();
+        // The space follows the board's pattern, and then stops.
+        let follow = Follow {
+            source_space: board,
+            lineage: LineageId([9; 32]),
+            publisher: board,
+        };
+        catalog.replace_follows(space, &[follow]).unwrap();
+        catalog.replace_follows(space, &[]).unwrap();
         catalog.replace_edges(space, &[]).unwrap();
         drop(catalog);
         let catalog = Catalog::open(dir.path(), false).unwrap();

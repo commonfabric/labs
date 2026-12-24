@@ -384,8 +384,14 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   match `(source_space, RuleTrigger)` (so in $C \to B \to R$ a commit in
   $C$ wakes $B$ to refresh its export and wake $R$ if triggered) and wakes
   zero parked spaces that hold only non-rule-backed `DerivedExport` edges.
-  The edges of a rule are the spaces that its trigger query read last. They
-  stay when no page is open, and after the server restarts.
+  The edges of a rule are the spaces that the server read when it evaluated
+  the trigger query last, including the spaces that an instance in between
+  reads. They stay when no page is open, and after the server restarts. A
+  rule has no edges before its first evaluation. If a source space commits
+  between the read and the edge, or is in use during the evaluation, the host
+  records that commit as a cause of the rule. An evaluation that could not
+  read every source adds edges and removes none. An edge to the Home that a
+  wish reads is not recorded yet.
   When `source_space` is on another server, the directory maintains a
   server-level `RuleWatch` registration without keeping the parked consumer
   space open in memory

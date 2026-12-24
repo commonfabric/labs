@@ -27,6 +27,8 @@ struct SourceLoan<'a> {
     held: Vec<Space>,
     /// The remote spaces the consumer refers to by other edges.
     touched: std::collections::BTreeSet<Space>,
+    /// The spaces that the provider's own evaluation has read.
+    dependencies: std::collections::BTreeSet<Space>,
 }
 
 impl<'a> SourceLoan<'a> {
@@ -41,7 +43,13 @@ impl<'a> SourceLoan<'a> {
             provider,
             held: provider.held.replace(held),
             touched,
+            dependencies: provider.remote_dependencies.take(),
         }
+    }
+
+    /// Returns the spaces that the provider has read for the consumer.
+    fn read(&self) -> std::collections::BTreeSet<Space> {
+        self.provider.remote_dependencies.borrow().clone()
     }
 
     /// Returns the remote spaces the provider has referred to.
@@ -60,6 +68,11 @@ impl Drop for SourceLoan<'_> {
             .touched
             .append(&mut self.touched);
         self.provider.held.replace(std::mem::take(&mut self.held));
+        // A commit in what the provider read changes the consumer's result too.
+        let own = std::mem::take(&mut self.dependencies);
+        let mut read = self.provider.remote_dependencies.replace(own);
+        let mut dependencies = self.consumer.remote_dependencies.borrow_mut();
+        dependencies.append(&mut read);
     }
 }
 
@@ -237,6 +250,8 @@ struct PreparedExports {
     /// Spaces read through images. A new image reaches this reader, but the
     /// prepared fields answer no later read.
     remote: std::collections::BTreeSet<Space>,
+    /// All spaces that the provider read, also where it got no value.
+    read: std::collections::BTreeSet<Space>,
     /// The number of edges on the longest path the provider followed.
     height: usize,
     #[cfg(test)]
@@ -743,6 +758,9 @@ impl Live {
                 };
                 if let Some(exports) = &source.exports {
                     exports.record_sources(worker, address.space)?;
+                    let mut dependencies = worker.remote_dependencies.borrow_mut();
+                    dependencies.extend(&exports.read);
+                    drop(dependencies);
                     worker.rise(exports.height);
                     #[cfg(test)]
                     if let Some(write) = exports.after_read.take() {
@@ -1294,6 +1312,7 @@ impl Live {
                     SourceLoan::new(&self.application, self.core.space_id(), &live.application);
                 let projection = live.compose_projection(peer, &target, true, current, 0);
                 exports.remote = loan.touched();
+                exports.read = loan.read();
                 projection
             };
             let cuts = live.application.cuts.replace(cuts);
@@ -1380,6 +1399,7 @@ impl Live {
                     labels,
                 );
                 exports.remote.append(&mut loan.touched());
+                exports.read.append(&mut loan.read());
                 inherited
             };
             let cuts = live.application.cuts.replace(cuts);

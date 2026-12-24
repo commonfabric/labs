@@ -1,8 +1,11 @@
 //! Keeps the other spaces that each trigger query reads in the catalog, so that
 //! a commit in one of them evaluates the rule while nobody has a page open.
 use super::*;
-use crate::directory::{catalog::RuleSources, create::Shared};
-use commonfabric_core_ir::plan::RuleDef;
+use crate::directory::{
+    catalog::{RuleCut, RuleSources},
+    create::Shared,
+};
+use commonfabric_core_ir::plan::{RuleDef, ViewInput};
 
 /// Whether a change in another space evaluates `rule`. A call in the user scope
 /// waits until its person reads it.
@@ -26,6 +29,39 @@ pub(super) fn watching(
     rules.map(move |(&id, _)| (*instance.as_bytes(), id))
 }
 
+/// Whether the trigger query of `rule` can read other spaces for each person
+/// that the rule runs as, because it reads values that a person has for
+/// themself.
+pub(super) fn by_person(
+    plan: &ExecutablePlan,
+    rule: &RuleDef,
+    policy: &client::BrowserPolicy,
+) -> bool {
+    let shared = |relation: &RelationId| {
+        let relation = plan.relations.get(relation);
+        relation.is_some_and(|relation| relation.scope == Scope::PerSpace)
+    };
+    let field = |field: &FieldUse| {
+        let scope = plan.interface.field_scopes.get(field);
+        shared(&field.relation) && scope.is_none_or(|&scope| scope == Scope::PerSpace)
+    };
+    let same_for_all = |input: &ViewInput| match input {
+        ViewInput::Relation { relation } | ViewInput::NextExpiry { relation } => shared(relation),
+        ViewInput::ThroughField {
+            field: use_,
+            target,
+        } => field(use_) && shared(target),
+        ViewInput::Binding { input } => policy.inputs.get(input).is_some_and(field),
+        ViewInput::Viewer => false,
+        _ => true,
+    };
+    firing::personal(&rule.principal)
+        && plan
+            .queries
+            .get(&rule.query)
+            .is_none_or(|query| query.viewer_dependent || !query.inputs.iter().all(same_for_all))
+}
+
 /// What the catalog has for the rules of `space`, read once.
 fn recorded<'a>(
     cached: &'a mut Option<RuleSources>,
@@ -39,18 +75,29 @@ fn recorded<'a>(
 }
 
 impl Live {
+    /// Whether `actor` may read each of `spaces`. Somebody else can reach more
+    /// spaces through one that `actor` may not read.
+    pub(super) fn may_read_all(&self, actor: PrincipalId, spaces: &BTreeSet<SpaceId>) -> bool {
+        let Some(directory) = self.application.directory.upgrade() else {
+            return false;
+        };
+        spaces.iter().all(|&space| {
+            let head = directory.heads.get(space);
+            head.is_none_or(|head| head.roles.role(actor).is_some_and(Role::can_read))
+        })
+    }
+
     /// Records that the trigger query of a rule read `sources`. If the
     /// evaluation was not `whole`, the query can read more than these. Returns
-    /// whether the rule has to be evaluated again: a commit in a space that was
-    /// not recorded before can have come after the read and woken nobody.
-    pub(super) fn watch_sources(
+    /// those that were not recorded before.
+    pub(super) fn record_sources(
         &mut self,
         rule: RuleKey,
         mut sources: BTreeSet<SpaceId>,
         whole: bool,
-    ) -> HostResult<bool> {
+    ) -> HostResult<BTreeSet<SpaceId>> {
         let Some(directory) = self.application.directory.upgrade() else {
-            return Ok(false);
+            return Ok(BTreeSet::new());
         };
         let space = self.core.space_id();
         // The catalog orders deliveries between the spaces of this host.
@@ -61,9 +108,9 @@ impl Live {
             sources.extend(&before);
         }
         if sources == before {
-            return Ok(false);
+            return Ok(BTreeSet::new());
         }
-        let added = !sources.is_subset(&before);
+        let added = &sources - &before;
         directory
             .catalog
             .replace_rule_sources(space, &[(rule, sources.clone())].into())?;
@@ -73,6 +120,60 @@ impl Live {
             recorded.insert(rule, sources);
         }
         Ok(added)
+    }
+
+    /// Queues another evaluation of the rules here for each space that a trigger
+    /// query has to read again, as if that space had changed now. These are the
+    /// `occupied` spaces, and those of the spaces `added` to the record that
+    /// changed after the query read them: that commit found no rule to run.
+    pub(super) fn evaluate_later(
+        &self,
+        added: &BTreeSet<SpaceId>,
+        occupied: &BTreeSet<SpaceId>,
+        writer: &RuleWriter,
+    ) -> HostResult<()> {
+        let Some(directory) = self.application.directory.upgrade() else {
+            return Ok(());
+        };
+        let space = self.core.space_id();
+        for &source in added.union(occupied).filter(|&&source| source != space) {
+            let head = directory.heads.get(source);
+            let changed = self
+                .application
+                .observed
+                .borrow()
+                .get(&source)
+                .is_some_and(|read| !head.is_some_and(|head| read.cut.is_head(&head)));
+            if !changed && !occupied.contains(&source) {
+                continue;
+            }
+            // A rule does not wait for another space that is sealed or that has
+            // left the server (VIEW-95).
+            let Ok(_permit) = directory.admit_local(source) else {
+                continue;
+            };
+            let (generation, position) = match directory.last_cut(source) {
+                Ok(cut) => cut,
+                // The rules here do not depend on a damaged space.
+                Err(error) => {
+                    crate::auth::log_error("Cannot evaluate the rules that read a space", error);
+                    continue;
+                }
+            };
+            let cut = RuleCut {
+                source,
+                generation,
+                position,
+            };
+            directory.catalog.queue_rules(
+                source,
+                (generation, position),
+                writer,
+                &[space].into(),
+            )?;
+            directory.resume_cut(cut, self.application.writer.upgrade())?;
+        }
+        Ok(())
     }
 
     /// Forgets what the rules read that no plan in this space has any more.
