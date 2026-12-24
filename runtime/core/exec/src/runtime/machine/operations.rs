@@ -668,13 +668,32 @@ impl Machine<'_, '_, '_> {
                                     &mut remaining,
                                 )
                             };
-                            let (value, bytes) = result.map_err(|err| match err {
-                                crate::Refusal::Limit => Failure::limit(),
-                                _ => Failure::read_refused(),
-                            })?;
                             self.charge(budget - remaining)?;
-                            self.allocate(bytes)?;
+                            let (value, bytes) = match result {
+                                Ok(answer) => answer,
+                                Err(failed) => {
+                                    // A run cannot go on without a label.
+                                    let label = failed
+                                        .label
+                                        .map_err(|_| Failure(Box::new(FailureKind::Policy)))?;
+                                    if let Some(label) = label {
+                                        self.use_read_label(&label)?;
+                                    }
+                                    return Err(match failed.refusal {
+                                        crate::Refusal::Limit => Failure::limit(),
+                                        _ => Failure::read_refused(),
+                                    });
+                                }
+                            };
                             self.use_read_label(&value.label)?;
+                            if let Err(error) = self.allocate(bytes) {
+                                // The size depends on the nested values too.
+                                // The answer to a compiled query has their
+                                // labels already.
+                                let label = value.joined_label(self.labels)?;
+                                self.use_read_label(&label)?;
+                                return Err(error);
+                            }
                             self.whole(&value)?;
                             return self.select(&value);
                         }
