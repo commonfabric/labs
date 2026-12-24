@@ -31,7 +31,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 26 | A button in another view can use an action that also writes a tab value | SHOW-4 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | #11018 is merged, so it can start; decided: the value belongs to the tab in which the button is pressed; still broken after #10874 |
 | 27 | A refused press leaves the page as it is | SHOW-32 | | | ☐ | | | ☐ | ☐ | not started; happens in every run of the script |
 | 28 | A row that uses many shared values is not refused as too large | SHOW-45 | session of #10885 | | ☐ | | | ☐ | ☐ | asked on 23 December; since #10885, not #10882 |
-| 29 | A list that uses an unavailable value is missing only at its own place | SHOW-46 | Showcase builder | `claude/showcase-withheld-field` | ☐ | | | ☐ | ☐ | reproducing change 1.5 of `docs/plans/runtime-layers/01-reasons.md` (labs#11111), with SHOW-51; then 1.6 after #11056, with SHOW-46 and item 31 |
+| 29 | A list that uses an unavailable value is missing only at its own place | SHOW-46 | Showcase builder | `claude/showcase-withheld-field` | ☐ | #11165 | | ☐ | ☐ | building change 1.5 of `docs/plans/runtime-layers/01-reasons.md` (labs#11111), with SHOW-51; then 1.6 after #11056, with SHOW-46 and item 31 |
 | 30 | A page shows that a call of `once` is done | SHOW-47 | being given to the session that changes `once` | | ☐ | | | ☐ | ☐ | not for the builder; asked on 24 December; found while SHOW-18 was run again |
 | 31 | A copy button with private text of another space does not take the page away | SHOW-48 | Showcase builder | | ☐ | | | ☐ | ☐ | with item 29; the builder finds out whether 1.5 or 3.5 of the layering plans repairs it |
 
