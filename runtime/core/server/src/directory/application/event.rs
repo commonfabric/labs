@@ -3337,15 +3337,20 @@ impl Execution<'_> {
                 .get(interface)
                 .and_then(|contract| contract.verbs.get(verb))
                 .ok_or(ReasonClass::Invalid)?;
-            let (id, owner, path) = live
+            let passed = live
                 .member_owner(peer, *id.as_bytes(), &contract_verb.name)
-                .map_err(|_| ReasonClass::Unavailable)?
-                .ok_or(ReasonClass::NotFound)?;
+                .map_err(|_| ReasonClass::Unavailable)?;
             // Without a label, what the receiver stores would tell everyone which
-            // instance a private input names.
-            if path != Default::default() {
-                return Err(ReasonClass::Policy);
+            // instance a private input names. The reason is the same wherever the
+            // input leads.
+            if passed.label != Default::default() {
+                let mut refused = declined(Disposition::Refused {
+                    reason: call::Reason::new(ReasonClass::Policy),
+                })?;
+                refused.0.commit_decision.record_observation(observation);
+                return Ok(refused);
             }
+            let (id, owner) = passed.owner.ok_or(ReasonClass::NotFound)?;
             let forwarded = forwarded.insert(owner);
             let mut routed = entry.clone();
             let Change::SendMember(member, ..) = &mut routed.change else {

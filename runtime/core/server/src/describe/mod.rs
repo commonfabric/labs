@@ -348,9 +348,9 @@ fn assemble(
     let mut origins = std::collections::BTreeMap::new();
     let mut reserved = std::collections::BTreeSet::new();
     let mut hash = result.plan_hash;
-    loop {
+    while plan.interface.delegate.is_some() {
         let reservations = crate::resolve::lock::retained(store, hash, plan.header.lineage).ok()?;
-        let next = path.next(store, current.instance, hash, &plan, reservations.first());
+        let next = path.next(store, current.instance, hash, &plan);
         let Some(instance) = next.ok()? else {
             break;
         };

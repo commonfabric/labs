@@ -6933,42 +6933,160 @@ async fn client_of(server: &Server, dir: &Path, viewer: u8) -> commonfabric_core
         .unwrap()
 }
 
-// LABEL-32. An instance that everyone may know of does not pass on the fields of one
-// that only some people may know of, not even to them.
+// LABEL-32, DATA-12. An instance does not pass on the fields of one that only some
+// people may know of, not even to them. If its own input is private, then only the
+// input's readers learn that it passes on nothing. The role that a person has in the
+// space of the instance is no secret in either case.
 #[tokio::test]
 async fn an_instance_does_not_pass_on_a_protected_one() {
+    let between = r#"
+import {myRole,pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern(({card}:PatternState<{card:InstanceRef<{title:string}>}>)=>({
+    role:myRole(card)==="owner"?"mine":"other"
+}));
+"#;
+    let source = r#"
+import {handler,isUnavailable,pattern,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
+type State = {card:InstanceRef<{title:string}>;between:InstanceRef<{role:string}>;log:Default<string,"empty">;body:Default<Text,"">};
+const asks = handler<void,State>((_,s)=>{s.log=isUnavailable(s.card.title)?"gone":"there";});
+const role = handler<void,State>((_,s)=>{s.log=s.between.role;});
+export const Page = pattern((s:PatternState<State>)=>({
+    asks:asks(s), role:role(s),
+    [UI]:<div>EDITOR<p>{s.log}</p><p>{isUnavailable(s.card.title)?"gone":s.card.title}</p></div>
+}));
+"#;
     let mut wrong = vec![];
-    for editing in [false, true] {
+    for (editing, private) in [(false, false), (false, true), (true, false), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
         let mut owner = server.connect(1).await;
         let place = space_for_root(&mut owner).await;
         let lock = pattern(&mut owner, place, PASSED, 11).await;
         let note = instance(&mut owner, place, &lock, 12, &[("title", text("first"))]).await;
-        let lock = pattern(&mut owner, place, &passing_on(false), 13).await;
+        let lock = pattern(&mut owner, place, &passing_on(private), 13).await;
         let named = [("card", Value::Ref(note.1))];
         let middle = instance(&mut owner, place, &lock, 14, &named).await;
-        let content = "<p>{isUnavailable(s.card.title)?\"gone\":s.card.title}</p>";
-        let source = owned_page("card:InstanceRef<{title:string}>", content, editing);
-        let page = pattern(&mut owner, place, &source, 15).await;
-        let bound = [("card", Value::Ref(middle.1))];
-        let app = instance(&mut owner, place, &page, 16, &bound).await;
-        shows(open(&server, 1, app, &page).await, "first");
+        let lock = pattern(&mut owner, place, between, 15).await;
+        let named = [("card", Value::Ref(middle.1))];
+        let role = instance(&mut owner, place, &lock, 16, &named).await;
+        let editor = if editing {
+            "<cf-code-editor $value={s.body}/>"
+        } else {
+            ""
+        };
+        let page = pattern(&mut owner, place, &source.replace("EDITOR", editor), 17).await;
+        let bound = [
+            ("card", Value::Ref(middle.1)),
+            ("between", Value::Ref(role.1)),
+        ];
+        let app = instance(&mut owner, place, &page, 18, &bound).await;
         drop(owner);
         server.stop().await;
-        protect(dir.path(), note);
 
-        let server = Server::start(dir.path(), 99).await;
-        let reply = open(&server, 1, app, &page).await;
-        if !matches!(&reply, ServerMessage::First(first)
-            if contains_value(&first.rows, text("gone"))
-                && !contains_value(&first.rows, text("first")))
-        {
-            wrong.push((editing, format!("{reply:?}")));
+        for protected in [false, true] {
+            if protected {
+                protect(dir.path(), note);
+            }
+            let server = Server::start(dir.path(), 99).await;
+            let case = (editing, private, protected);
+            let (shown, hidden) = match protected {
+                false => ("first", "gone"),
+                true => ("gone", "first"),
+            };
+            let reply = open(&server, 1, app, &page).await;
+            if !matches!(&reply, ServerMessage::First(first)
+                if contains_value(&first.rows, text(shown))
+                    && !contains_value(&first.rows, text(hidden)))
+            {
+                wrong.push((case, format!("{reply:?}")));
+            }
+            let mut owner = server.connect(1).await;
+            let verbs = [("asks", !private), ("role", true)];
+            let verbs = &verbs[..if protected { 1 } else { 2 }];
+            for (n, &(verb, public)) in (20..).zip(verbs) {
+                let event = unit_event(&mut owner, app, verb, n + 10 * u8::from(protected)).await;
+                let outcome = &invoke(&mut owner, event).await.outcomes[0].kind;
+                let expected = match outcome {
+                    Outcome::Committed { .. } => public,
+                    Outcome::Refused { reason } => !public && reason.class() == ReasonClass::Policy,
+                    _ => false,
+                };
+                if !expected {
+                    wrong.push((case, format!("{verb}: {outcome:?}")));
+                }
+            }
+            drop(owner);
+            server.stop().await;
         }
-        server.stop().await;
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// LANG-61. A pattern that was installed as a release has no source in the space. Its
+// instance passes on the fields of a public input beside a private one of its own.
+#[tokio::test]
+async fn an_instance_of_a_followed_release_passes_on_fields() {
+    use commonfabric_core_client::releases::{Apply, Audience, Mode, Publish, Settings, Source};
+    use commonfabric_core_client::{Entity, Read, at, parse_lenient};
+    let wrapper = r#"
+import {pattern,type Confidential,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type State = {card:InstanceRef<{title:string}>;note:Confidential<string,Owner>};
+export const Page = pattern(({card,note}:PatternState<State>)=>({...card,note}));
+"#
+    .replace("OWNER", &did(&id(1)));
+    let (dir, server, mut owner, [near, far, _]) = three_spaces().await;
+    let released = pattern(&mut owner, near, &wrapper, 1).await;
+    let lineage = hex::decode(&released.lineage).unwrap().try_into().unwrap();
+    let base = |space: Space| {
+        parse_lenient(&format!("cf://{}/{}", server.addr, did(&space.0)), None).unwrap()
+    };
+    let mut client = client_of(&server, dir.path(), 1).await;
+    let publish = Publish {
+        audience: Some(Audience::Everyone),
+        base: 0,
+        offer_source: false,
+    };
+    client
+        .publish(&base(near), lineage, publish, [2; 32], |_| {})
+        .await
+        .unwrap();
+    let source = Source {
+        address: base(near),
+        lineage,
+        publisher: key(1).did().clone(),
+    };
+    let settings = Settings {
+        mode: Mode::Review,
+        hold_ms: 0,
+        keeps_source: false,
+    };
+    client
+        .follow_releases(&base(far), Some(&source), settings, [3; 32])
+        .await
+        .unwrap();
+    let applied = client
+        .apply(&base(far), lineage, Apply::Release(1), [4; 32])
+        .await
+        .unwrap();
+    assert_eq!(applied["status"], "committed", "{applied}");
+
+    let lock = pattern(&mut owner, far, PASSED, 10).await;
+    let note = instance(&mut owner, far, &lock, 11, &[("title", text("first"))]).await;
+    let bound = [("card", Value::Ref(note.1)), ("note", text("private"))];
+    let middle = instance(&mut owner, far, &released, 12, &bound).await;
+    let mut client = client_of(&server, dir.path(), 2).await;
+    let title = at(&base(far), Entity::Row(middle.1), vec!["title".into()]).unwrap();
+    client.read(&title, Read::default()).await.unwrap();
+    for (n, editing) in (13..).step_by(2).zip([false, true]) {
+        let content = "<p>{isUnavailable(s.card.title)?\"gone\":s.card.title}</p>";
+        let source = owned_page("card:InstanceRef<{title:string}>", content, editing);
+        let page = pattern(&mut owner, far, &source, n).await;
+        let bound = [("card", Value::Ref(middle.1))];
+        let app = instance(&mut owner, far, &page, n + 1, &bound).await;
+        shows(open(&server, 2, app, &page).await, "first");
+    }
+    server.stop().await;
 }
 
 const READS_PASSED: &str = r#"

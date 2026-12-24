@@ -145,6 +145,7 @@ impl Instance<'_> {
                 interface,
                 role,
                 audience: labels.public(),
+                path: Default::default(),
             };
             frame
                 .project_reference(

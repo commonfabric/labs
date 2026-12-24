@@ -767,7 +767,7 @@ impl Live {
                             break kind;
                         }
                         entity = path
-                            .next(self.core.store(), entity, p.hash, &p.plan, locks.first())
+                            .next(self.core.store(), entity, p.hash, &p.plan)
                             .ok()??;
                         p = self.instance_plan(peer, entity, branch)?;
                     }

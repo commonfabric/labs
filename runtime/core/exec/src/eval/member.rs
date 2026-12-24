@@ -221,6 +221,7 @@ pub struct QuerySource {
     session: Session,
     labels: Option<RefCell<LabelDictionary>>,
     audience: TimedLabel,
+    direct: bool,
     indexes: RefCell<crate::runtime::ProviderIndexes>,
 }
 
@@ -562,12 +563,16 @@ pub(crate) struct Answer {
 }
 
 impl QuerySource {
+    /// `audience` is the label of whatever the source answers. `direct` says
+    /// that it tells only who may read the source, and not also which instance
+    /// a private input names.
     pub fn new(
         plan: Rc<dyn SourcePlan>,
         world: World,
         session: Session,
         labels: Option<LabelDictionary>,
         audience: TimedLabel,
+        direct: bool,
     ) -> Self {
         Self {
             plan,
@@ -575,6 +580,7 @@ impl QuerySource {
             session,
             labels: labels.map(RefCell::new),
             audience,
+            direct,
             indexes: Default::default(),
         }
     }
@@ -708,7 +714,7 @@ impl QuerySource {
                 .map_err(FailedRead::unread)?;
             evaluate(arg, &mut dictionary)
                 .and_then(|(value, bytes)| {
-                    let plain = crate::across::unrestricted(&value, &dictionary);
+                    let plain = self.direct && crate::across::unrestricted(&value, &dictionary);
                     transfer_observing(&value, &dictionary, labels, &self.audience)
                         .map(|value| (value, bytes, plain))
                         .map_err(|refusal| {
@@ -1252,6 +1258,7 @@ export const Page = pattern((s: PatternState<{card: InstanceRef<Card>}>) => ({
             session.clone(),
             None,
             public.clone(),
+            true,
         );
         let reader = reader.verified();
         let contract = reader.interface.requires.values().next().unwrap();

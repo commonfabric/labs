@@ -2,7 +2,7 @@
 //! its compiler lock. Collection occurrences are minted inside the writer turn.
 
 use super::*;
-use crate::{exec_core, protocol::ReasonClass};
+use crate::{exec_core, protocol::ReasonClass, resolve::Passed};
 use commonfabric_core_exec::space_instance::{
     AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
 };
@@ -614,8 +614,13 @@ impl Inputs {
 }
 
 fn parameters(plan: &ExecutablePlan) -> impl Iterator<Item = &AtomParameter> {
-    plan.policies
-        .values()
+    policy_parameters(plan.policies.values())
+}
+
+fn policy_parameters<'a>(
+    policies: impl Iterator<Item = &'a PolicyDef>,
+) -> impl Iterator<Item = &'a AtomParameter> {
+    policies
         .flat_map(|d| &d.confidentiality.clauses)
         .flat_map(|c| &c.alternatives)
         .flat_map(|a| &a.parameters)
@@ -648,11 +653,69 @@ pub(crate) fn roles_with_references(
     bindings: &BTreeMap<InputId, Binding>,
     references: &References,
 ) -> Option<BTreeMap<InputId, Vec<String>>> {
+    resolve_roles(parameters(plan), bindings, references)
+}
+
+/// The policies that a plan declares for the values of one of its inputs: for
+/// the existence of the row, for all of its fields and for this one.
+pub(crate) fn policies<'a>(
+    plan: &'a ExecutablePlan,
+    column: Option<&FieldUse>,
+) -> Option<Vec<&'a PolicyDef>> {
+    if plan.policies.is_empty() {
+        return Some(vec![]);
+    }
+    let column = column?;
+    let relation = plan.relations.get(&column.relation)?;
+    let row = [
+        relation.policies.existence,
+        relation.policies.declared_floor,
+    ];
+    let field = relation.fields.get(&column.field)?.floor;
+    row.into_iter()
+        .chain([field])
+        .flatten()
+        .map(|id| plan.policies.get(&id))
+        .collect()
+}
+
+/// The members of the roles that these policies use. None if a role has no
+/// members at this snapshot, or if not everyone may know them.
+pub(crate) fn policy_roles(
+    snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+    labels: &mut LabelStore,
+    policies: &[&PolicyDef],
+    bindings: &BTreeMap<InputId, Binding>,
+) -> commonfabric_core_store::binding::Result<Option<BTreeMap<InputId, Vec<String>>>> {
+    let now = (crate::lifecycle::now() / 1000) as i64;
+    let used = || policy_parameters(policies.iter().copied());
+    let mut references = References::new();
+    for parameter in used() {
+        let AtomParameter::Input { input } = parameter else {
+            continue;
+        };
+        let Some(binding) = bindings.get(input) else {
+            return Ok(None);
+        };
+        if let Some(role) = reference(snapshot, labels, binding, |_| true)?
+            && role.expiry.is_none_or(|end| end >= now)
+        {
+            references.insert(*input, role);
+        }
+    }
+    Ok(resolve_roles(used(), bindings, &references))
+}
+
+fn resolve_roles<'a>(
+    parameters: impl Iterator<Item = &'a AtomParameter>,
+    bindings: &BTreeMap<InputId, Binding>,
+    references: &References,
+) -> Option<BTreeMap<InputId, Vec<String>>> {
     let mut roles = BTreeMap::new();
     let principal = |v: &Value| {
         commonfabric_core_exec::space_instance::binding_principal(v).map(|did| did.to_string())
     };
-    for p in parameters(plan) {
+    for p in parameters {
         let AtomParameter::Input { input } = p else {
             continue;
         };
@@ -916,14 +979,13 @@ pub fn attach(plan: &ExecutablePlan, policy: &BrowserPolicy, world: &mut World) 
 impl Live {
     /// Find the first declaring instance before checking the requested kind or
     /// permission. A missing or ambiguous binding ends this member lookup, and
-    /// so does an input that this person may not read. The label of the inputs
-    /// that led to the instance belongs to everything that is read from it.
+    /// so does an input that this person may not read.
     pub(super) fn member_owner(
         &self,
         peer: &Peer,
         mut id: [u8; 32],
         name: &ExportName,
-    ) -> Result<Option<([u8; 32], InstancePlan, Label)>> {
+    ) -> Result<Passed<([u8; 32], InstancePlan)>> {
         let failure = |error: Box<dyn std::error::Error + Send + Sync>| {
             match error.downcast::<commonfabric_core_store::binding::Error>() {
                 Ok(e) => AdminError::Store(*e),
@@ -932,12 +994,12 @@ impl Live {
         };
         let token = String::from_utf16(&name.current.to_utf16()).map_err(|_| invalid())?;
         let mut path = crate::resolve::ExportPath::new(self.path_reader(peer, None));
-        loop {
+        let owner = loop {
             let Some(owner) = self.instance_plan(peer, id, None) else {
-                return Ok(None);
+                break None;
             };
             if owner.plan.interface.delegate.is_none() {
-                return Ok(Some((id, owner, path.into_label())));
+                break Some((id, owner));
             }
             let locks = crate::resolve::lock::retained(
                 self.core.store(),
@@ -946,22 +1008,15 @@ impl Live {
             )
             .map_err(failure)?;
             if crate::resolve::lock::owns_member(&owner.plan, &locks, &token).map_err(failure)? {
-                return Ok(Some((id, owner, path.into_label())));
+                break Some((id, owner));
             }
-            let Some(next) = path
-                .next(
-                    self.core.store(),
-                    id,
-                    owner.hash,
-                    &owner.plan,
-                    locks.first(),
-                )
-                .map_err(failure)?
-            else {
-                return Ok(None);
+            let next = path.next(self.core.store(), id, owner.hash, &owner.plan);
+            let Some(next) = next.map_err(failure)? else {
+                break None;
             };
             id = next;
-        }
+        };
+        Ok(path.ends(owner))
     }
 }
 

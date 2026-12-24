@@ -35,11 +35,6 @@ impl Declarations {
         Ok(Self { plan, locks })
     }
 
-    /// The lock of the plan itself, which its installed sources supply.
-    pub fn lock(&self) -> Option<&PlanLock> {
-        self.locks.first()
-    }
-
     pub fn export(&self, token: &str) -> HostResult<Option<(Kind, String)>> {
         export(&self.plan, &self.locks, token)
     }

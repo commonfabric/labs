@@ -909,7 +909,10 @@ ends.
   exports added after the wrapper was compiled. The input type states the
   minimum the body can use. An explicit output type must be satisfied by
   that minimum and the local fields. A local declaration takes precedence
-  in either source order, even if the caller cannot use it.
+  in either source order, even if the caller cannot use it. Whoever may not
+  read the input gets none of its exports through the wrapper, and the label
+  of the input goes with each value that others get
+  ([DATA-12](05-data-model.md)).
 
   Only the result spread delegates. Spread inside a data expression copies
   its statically known fields. A pattern that names individual fields in
