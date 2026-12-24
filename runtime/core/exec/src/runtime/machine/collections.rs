@@ -1,7 +1,10 @@
 //! Typed collection instructions and run-local mutation.
 
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_oplib::{collections::MAX_ELEMENTS, text::relative_index};
+use commonfabric_core_oplib::{
+    collections::MAX_ELEMENTS,
+    text::{element_at, relative_index},
+};
 
 use super::super::value::{CollectionIndex, LocalCollection, ScalarKey};
 use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
@@ -43,7 +46,8 @@ impl Machine<'_, '_, '_> {
                 ..
             } => {
                 self.charge(1)?;
-                match self.array_position(frame, index, rows.len())? {
+                let from_end = *out_of_range == OutOfRange::AbsentFromEnd;
+                match self.array_position(frame, index, rows.len(), from_end)? {
                     Some(i) => {
                         let (key, label) = &rows[i];
                         self.operand(label)?;
@@ -53,10 +57,8 @@ impl Machine<'_, '_, '_> {
                         slot.scan_item = true;
                         Ok(Some(slot))
                     }
-                    None if *out_of_range == OutOfRange::Absent => {
-                        self.immutable_result(Value::Undefined)
-                    }
-                    None => Err(RunFault::Range.into()),
+                    None if *out_of_range == OutOfRange::Fault => Err(RunFault::Range.into()),
+                    None => self.immutable_result(Value::Undefined),
                 }
             }
             ArraySlice { start, end, .. } => {
@@ -239,11 +241,16 @@ impl Machine<'_, '_, '_> {
                         index: position,
                         out_of_range,
                         ..
-                    } => match self.array_position(frame, *position, items.len())? {
-                        Some(i) => return self.select(&items[i]),
-                        None if *out_of_range == OutOfRange::Absent => Value::Undefined,
-                        None => return Err(RunFault::Range.into()),
-                    },
+                    } => {
+                        let from_end = *out_of_range == OutOfRange::AbsentFromEnd;
+                        match self.array_position(frame, *position, items.len(), from_end)? {
+                            Some(i) => return self.select(&items[i]),
+                            None if *out_of_range == OutOfRange::Fault => {
+                                return Err(RunFault::Range.into());
+                            }
+                            None => Value::Undefined,
+                        }
+                    }
                     ArrayPush { value, .. } => {
                         let value = self.arg(frame, *value)?;
                         let length = items.len() + 1;
@@ -265,7 +272,7 @@ impl Machine<'_, '_, '_> {
                         ..
                     } => {
                         let position = self
-                            .array_position(frame, *position, items.len())?
+                            .array_position(frame, *position, items.len(), false)?
                             .ok_or(RunFault::Range)?;
                         let value = self.arg(frame, *value)?;
                         let mut items = items.clone();
@@ -346,16 +353,23 @@ impl Machine<'_, '_, '_> {
         self.immutable_result(value)
     }
 
-    /// Observes the index even when an absent read is allowed.
+    /// Observes the index even when an absent read is allowed. With `from_end` it
+    /// is the argument of `at`, and else only a whole number names an element.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn array_position(
         &mut self,
         frame: &Frame<'_>,
         id: ValueId,
         len: usize,
+        from_end: bool,
     ) -> Step<Option<usize>> {
         let position = self.branch_arg(frame, id)?;
-        Ok(array_index(index(&position.value)?).filter(|&p| p < len))
+        let position = index(&position.value)?;
+        Ok(if from_end {
+            element_at(position, len)
+        } else {
+            array_index(position).filter(|&p| p < len)
+        })
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]

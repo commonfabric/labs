@@ -1,6 +1,10 @@
 //! Dense array operations whose arguments need no callback.
 
-use crate::{Fault, Fuel, numeric, text::Text, value::ScalarValue};
+use crate::{
+    Fault, Fuel, numeric,
+    text::{Text, element_at},
+    value::ScalarValue,
+};
 
 use super::{
     Data, Error, MAX_DEPTH, MAX_VALUE_BYTES, Result, UNDEFINED, VALUE_HEADER, array_with_part,
@@ -118,7 +122,7 @@ pub(super) fn run(op: ArrayOp, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<
             if op == Index && (!index.is_finite() || index.fract() != 0.0 || index < 0.0) {
                 UNDEFINED
             } else {
-                index_in(index, length)
+                element_at(index, length)
                     .and_then(|index| values.get(index).cloned())
                     .unwrap_or(UNDEFINED)
             }
@@ -208,7 +212,7 @@ pub(super) fn run(op: ArrayOp, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<
             }
         }
         (With, [index, _]) => {
-            let idx = index_in(number(index)?, length).ok_or(Fault::Range)?;
+            let idx = element_at(number(index)?, length).ok_or(Fault::Range)?;
             values[idx] = arguments.nth(1).unwrap();
             Data::Array(values)
         }
@@ -314,20 +318,6 @@ fn optional_number(value: Option<&Data>, default: f64) -> Result<f64> {
     match value {
         None | Some(&UNDEFINED) => Ok(default),
         Some(value) => number(value),
-    }
-}
-
-fn index_in(index: f64, length: usize) -> Option<usize> {
-    let index = if index.is_nan() { 0.0 } else { index.trunc() };
-    let adjusted = if index < 0.0 {
-        length as f64 + index
-    } else {
-        index
-    };
-    if !(0.0..length as f64).contains(&adjusted) {
-        None
-    } else {
-        Some(adjusted as usize)
     }
 }
 

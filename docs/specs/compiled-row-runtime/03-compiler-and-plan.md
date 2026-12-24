@@ -544,7 +544,7 @@ The instructions, by group:
 | Records | `record.new`, `record.get`, `record.with` |
 | Optionals | `opt.none`, `opt.some`, `opt.is_some`, `opt.get`, which the verifier accepts only where `opt.is_some` was tested on the path |
 | Unions and enums | `union.new`, `union.tag`, `union.get` inside the matching arm of a `switch`, `enum.eq` |
-| Arrays, maps, sets | `array.new`, `array.len`, `array.get` with a fault or an absent result out of range as the source form requires, `array.push`, `array.set`, `array.slice`, `array.concat`, and the same for `Map` and `Set`. The array methods that take a callback are lowered to loops. |
+| Arrays, maps, sets | `array.new`, `array.len`, `array.get` with a fault or an absent result out of range as the source form requires, and with a position that counts from the end for `at`, `array.push`, `array.set`, `array.slice`, `array.concat`, and the same for `Map` and `Set`. The array methods that take a callback are lowered to loops. |
 | References | `ref.eq`. `row.get(row, field)` and `row.exists(row)` read through a row reference. `field.get(ref)` reads through a field reference. |
 | Queries | `query(id, args)`: runs a query of the plan with arguments and gives its rows as an array, or one row that may be absent |
 | Writes | `row.create(relation, record)`, `row.set(row, field, value)`, `row.remove(row)`, `field.set(ref, value)`, `coll.append`, `coll.insert`, `coll.move`, `coll.remove`, `instance.create(use, bindings)` |

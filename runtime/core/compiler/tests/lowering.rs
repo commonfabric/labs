@@ -2788,7 +2788,7 @@ fn vector_windows_declare_a_metric_and_a_locked_index_per_call_site() {
 #[test]
 fn an_element_of_a_list_of_plain_values_is_read_directly() {
     use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
-    for (position, rounded) in [("1", false), ("-1", true), ("s.n", true)] {
+    for position in ["1", "-1", "s.n"] {
         let (_, plan) = accepted(&request(&format!(
             r#"import {{pattern,type PatternState}} from '@commonfabric/pattern-language';
 export const Reads = pattern((s:PatternState<{{n:number}}>)=>({{at:[1,2].concat(3).at({position})}}));"#
@@ -2800,13 +2800,9 @@ export const Reads = pattern((s:PatternState<{{n:number}}>)=>({{at:[1,2].concat(
             _ => None,
         });
         let calls = calls.collect::<Vec<_>>();
-        assert!(!calls.contains(&(Op::ArrayAt as u32)), "{position}");
-        assert!(!calls.contains(&(Op::ArrayConcat as u32)), "{position}");
-        assert_eq!(
-            calls.contains(&(Op::MathTrunc as u32)),
-            rounded,
-            "{position}"
-        );
+        for op in [Op::ArrayAt, Op::ArrayConcat, Op::MathTrunc] {
+            assert!(!calls.contains(&(op as u32)), "{position}");
+        }
         let reads = ops.filter(|op| matches!(op, Operation::ArrayGet { .. }));
         assert_eq!(reads.count(), 1, "{position}");
     }

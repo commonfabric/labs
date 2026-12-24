@@ -395,16 +395,8 @@ impl Text {
     /// Returns the code unit at a relative index, counting negative indices from the end.
     pub fn at(&self, index: f64, fuel: &mut Fuel) -> Result<Option<Self>, Fault> {
         let len = self.length(fuel)?;
-        let index = integer(index);
-        let index = if index < 0.0 {
-            len as f64 + index
-        } else {
-            index
-        };
-        Ok((0.0..len as f64)
-            .contains(&index)
-            .then(|| self.unit_at(index as usize))
-            .flatten()
+        Ok(element_at(index, len)
+            .and_then(|index| self.unit_at(index))
             .map(|unit| Self::from_utf16(&[unit])))
     }
 
@@ -1079,13 +1071,25 @@ fn extend_match<T: Eq>(needle: &[T], prefix: &[usize], mut matched: usize, unit:
 
 /// Converts an ECMAScript numeric offset to an index relative to a sequence.
 pub fn relative_index(value: f64, length: usize) -> usize {
+    (from_end(value, length) as usize).min(length)
+}
+
+/// The index of the element that `at` reads, or nothing outside the sequence.
+pub fn element_at(value: f64, length: usize) -> Option<usize> {
+    let value = from_end(value, length);
+    (0.0..length as f64)
+        .contains(&value)
+        .then_some(value as usize)
+}
+
+/// Rounds an offset and counts a negative one from the end.
+fn from_end(value: f64, length: usize) -> f64 {
     let value = integer(value);
-    let value = if value < 0.0 {
+    if value < 0.0 {
         length as f64 + value
     } else {
         value
-    };
-    (value as usize).min(length)
+    }
 }
 
 fn clamped(value: f64, length: usize) -> usize {

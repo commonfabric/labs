@@ -1513,45 +1513,6 @@ impl<'a> Lower<'a, '_> {
         )))
     }
 
-    /// The position that a number names, as `at` rounds it and counts a negative
-    /// one from the end.
-    fn position_from_end(&mut self, f: &mut Frame, raw: Value, array: &Value) -> Result<Value> {
-        let index = self.library(f, Op::MathTrunc, TypeDef::Number, vec![raw]);
-        let zero = self.literal(
-            f,
-            TypeDef::Number,
-            Literal::Number {
-                value: Number::new(0.),
-            },
-        );
-        let nan = self.library(f, Op::NumberIsNaN, TypeDef::Bool, vec![index.clone()]);
-        let yes = self.branch_frame(f, 0)?;
-        let no = self.branch_frame(f, 1)?;
-        let index = f.push(
-            index.ty,
-            Operation::If {
-                condition: nan.id,
-                yes: Box::new(yes.arm(index.ty, Some(zero.id))),
-                no: Box::new(no.arm(index.ty, Some(index.id))),
-            },
-            index.trace,
-        );
-        let negative = self.binary(f, index.clone(), "<", zero)?;
-        let mut yes = self.branch_frame(f, 0)?;
-        let no = self.branch_frame(f, 1)?;
-        let length = self.array_length(&mut yes, array.clone());
-        let relative = self.binary(&mut yes, length, "+", index.clone())?;
-        Ok(f.push(
-            index.ty,
-            Operation::If {
-                condition: negative.id,
-                yes: Box::new(yes.arm(index.ty, Some(relative.id))),
-                no: Box::new(no.arm(index.ty, Some(index.id))),
-            },
-            index.trace,
-        ))
-    }
-
     pub(super) fn intrinsic(&mut self, f: &mut Frame, c: &'a CallExpression<'a>) -> Result<Value> {
         let args = c
             .arguments
@@ -2121,19 +2082,10 @@ impl<'a> Lower<'a, '_> {
             return Ok(self.library(f, op, result, values));
         }
         if name == "at" {
-            // The typed read keeps the element's label, and row handles and other
-            // opaque values cannot cross the library boundary. Normalize the index
-            // before it, unless it is a constant that needs no change.
-            let raw = self.expr(f, args[0])?;
+            // The typed read keeps the element's label (LABEL-116), and row handles
+            // and other opaque values cannot cross the library boundary.
+            let index = self.expr(f, args[0])?;
             f.refresh(&mut array);
-            let whole = matches!(
-                args[0].get_inner_expression(),
-                Expression::NumericLiteral(n) if n.value.fract() == 0.
-            );
-            let index = match whole {
-                true => raw,
-                false => self.position_from_end(f, raw, &array)?,
-            };
             array.trace.extend(index.trace);
             let item = f
                 .push(
@@ -2141,7 +2093,7 @@ impl<'a> Lower<'a, '_> {
                     Operation::ArrayGet {
                         array: array.id,
                         index: index.id,
-                        out_of_range: OutOfRange::Absent,
+                        out_of_range: OutOfRange::AbsentFromEnd,
                     },
                     array.trace,
                 )

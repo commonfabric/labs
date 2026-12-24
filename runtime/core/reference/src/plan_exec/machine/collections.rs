@@ -1,7 +1,10 @@
 //! Typed collection instructions and run-local mutation.
 
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_oplib::{collections::MAX_ELEMENTS, text::relative_index};
+use commonfabric_core_oplib::{
+    collections::MAX_ELEMENTS,
+    text::{element_at, relative_index},
+};
 
 use super::super::value::{CollectionIndex, LocalCollection, ScalarKey};
 use super::{Datum, Frame, Machine, RunFault, Slot, Step, Value};
@@ -119,14 +122,19 @@ impl Machine<'_, '_, '_> {
                     } => {
                         let position = self.arg(frame, *position)?;
                         self.branch_on()?;
-                        match array_index(index(&position.value)?)
-                            .and_then(|position| items.get(position))
-                        {
+                        let position = index(&position.value)?;
+                        let position = match out_of_range {
+                            OutOfRange::AbsentFromEnd => element_at(position, items.len()),
+                            _ => array_index(position),
+                        };
+                        match position.and_then(|position| items.get(position)) {
                             Some(item) => {
                                 return self.select(item);
                             }
-                            None if *out_of_range == OutOfRange::Absent => Value::Undefined,
-                            None => return Err(RunFault::Range.into()),
+                            None if *out_of_range == OutOfRange::Fault => {
+                                return Err(RunFault::Range.into());
+                            }
+                            None => Value::Undefined,
                         }
                     }
                     ArrayPush { value, .. } => {
