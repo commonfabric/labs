@@ -3,11 +3,13 @@
 use super::create::replace;
 use crate::HostResult;
 use commonfabric_core_exec::outbox::RequestId;
+use commonfabric_core_kernel::FactoredLabel;
 use commonfabric_core_store::{
     binding::{self, Error},
     events::{EventTarget, PrincipalId},
     members::AuthorityRecord,
     outbox::{self, Attempt, Outbox},
+    two_commit::{decode_label, encode_label},
 };
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::{
@@ -417,7 +419,7 @@ fn attempts(log: &Connection, id: RequestId) -> HostResult<Vec<Attempt>> {
 // attempt replaces a row, and a sweep removes the rows of old requests. Each
 // row names its original space ingress, even after a restore.
 use commonfabric_core_store::log::EventOutcome;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 
 #[cfg(test)]
 thread_local! {
@@ -1191,16 +1193,66 @@ pub(super) struct IssueWriter {
     /// Whether the event runs as the creator of its instance, whoever caused it.
     #[serde(default)]
     creator: bool,
+    /// The call, if its event runs as a person.
+    #[serde(default)]
+    pub call: Option<HeldCall>,
+}
+
+/// A call whose event can be refused after everybody who could evaluate the call
+/// has left. The refusal records these facts, so that the call reads as an
+/// error.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct HeldCall {
+    pub rule: u32,
+    /// The row that the call belongs to, or the instance or person if none.
+    pub owner: [u8; 32],
+    pub partition: u32,
+    label: Vec<u8>,
+}
+
+impl HeldCall {
+    pub fn new(
+        rule: u32,
+        owner: [u8; 32],
+        partition: u32,
+        label: &FactoredLabel,
+    ) -> HostResult<Self> {
+        Ok(Self {
+            rule,
+            owner,
+            partition,
+            label: encode_label(label)?,
+        })
+    }
+
+    /// The label of the call's event.
+    pub fn label(&self) -> HostResult<FactoredLabel> {
+        Ok(decode_label(&self.label)?)
+    }
 }
 
 impl IssueWriter {
-    fn new(writer: &super::routing::RuleWriter, depth: u32, creator: bool) -> Self {
+    fn new(
+        writer: &super::routing::RuleWriter,
+        depth: u32,
+        creator: bool,
+        call: Option<HeldCall>,
+    ) -> Self {
         Self {
             actor: writer.actor,
             session: writer.session,
             proof: writer.proof.clone(),
             depth,
             creator,
+            call,
+        }
+    }
+
+    pub fn writer(&self) -> super::routing::RuleWriter {
+        super::routing::RuleWriter {
+            actor: self.actor,
+            session: self.session,
+            proof: self.proof.clone(),
         }
     }
 
@@ -1260,39 +1312,53 @@ pub(super) fn release_creator_issues(database: &Path, holder: Holder) -> HostRes
     Ok(())
 }
 
-/// Whose act `target` waits for.
-pub(super) fn pinned_writer(
-    database: &Path,
-    target: EventTarget,
-) -> HostResult<Option<super::routing::RuleWriter>> {
-    use rusqlite::OptionalExtension;
-    let query = "SELECT writer FROM issue_writers WHERE target=?";
-    let pin: Option<Vec<u8>> = reader(database)?
-        .query_row(query, [target.encode()], |r| r.get(0))
-        .optional()?;
-    let Some(pin) = pin else {
-        return Ok(None);
-    };
-    let pin: IssueWriter = rmp_serde::from_slice(&pin)?;
-    Ok(Some(super::routing::RuleWriter {
-        actor: pin.actor,
-        session: pin.session,
-        proof: pin.proof,
-    }))
+/// Whose act the event `target` waits for.
+pub(super) fn issue_pin(database: &Path, target: EventTarget) -> HostResult<Option<IssueWriter>> {
+    pin(&reader(database)?, &target.encode())
 }
 
-/// Gives up the pin of an event that runs as the creator where a server stored
-/// it that ran such an event as the person who caused it. Only the scan of that
-/// person's act could send the event, and that scan can have ended. Returns the
-/// depth of the event.
-fn release_older_pin(tx: &rusqlite::Transaction<'_>, key: &[u8]) -> HostResult<Option<u32>> {
-    use rusqlite::OptionalExtension;
-    let pin = "SELECT writer FROM issue_writers WHERE target=?";
-    let pin: Option<Vec<u8>> = tx.query_row(pin, [key], |r| r.get(0)).optional()?;
-    let pin = pin.map(|bytes| rmp_serde::from_slice::<IssueWriter>(&bytes));
-    let Some(pin) = pin.transpose()?.filter(|pin| !pin.creator) else {
+fn pin(db: &Connection, key: &[u8]) -> HostResult<Option<IssueWriter>> {
+    let query = "SELECT writer FROM issue_writers WHERE target=?";
+    let pin: Option<Vec<u8>> = db.query_row(query, [key], |r| r.get(0)).optional()?;
+    Ok(pin.map(|pin| rmp_serde::from_slice(&pin)).transpose()?)
+}
+
+/// Those of the events `held` that run as a person.
+pub(super) fn personal_issues(
+    database: &Path,
+    held: &BTreeSet<Vec<u8>>,
+) -> HostResult<Vec<EventTarget>> {
+    let db = reader(database)?;
+    let mut personal = Vec::new();
+    for key in held {
+        if pin(&db, key)?.is_some_and(|pin| pin.call.is_some()) {
+            personal.push(EventTarget::decode(ValueRef::Blob(key))?);
+        }
+    }
+    Ok(personal)
+}
+
+/// Gives up the pin of an event that its writer may never send. A server that
+/// ran the events of a creator as the person who caused them stored such pins:
+/// only the scan of that person's act could send the event, and that scan can
+/// have ended. A read leaves such a pin too, because it starts no scan. The next
+/// act or read of the same person then sends the event with the authority of its
+/// own session. Returns the depth of the event.
+fn release_pin(
+    tx: &rusqlite::Transaction<'_>,
+    key: &[u8],
+    (writer, creator): (&super::routing::RuleWriter, bool),
+) -> HostResult<Option<u32>> {
+    let Some(pin) = pin(tx, key)?.filter(|pin| !pin.creator && !pin.is(writer)) else {
         return Ok(None);
     };
+    let waits = "SELECT EXISTS(SELECT 1 FROM issue_sources WHERE target=?1)
+        OR EXISTS(SELECT 1 FROM queued_issues WHERE target=?1)";
+    if !creator
+        && (pin.actor != writer.actor || tx.query_row(waits, [key], |r| r.get::<_, bool>(0))?)
+    {
+        return Ok(None);
+    }
     for table in ["issue_sources", "queued_issues", "issue_writers"] {
         tx.execute(&format!("DELETE FROM {table} WHERE target=?"), [key])?;
     }
@@ -1300,26 +1366,22 @@ fn release_older_pin(tx: &rusqlite::Transaction<'_>, key: &[u8]) -> HostResult<O
 }
 
 /// Pin a marker before checking the interval budget. Later scans may
-/// observe the same key but cannot substitute their own authority. The one
-/// exception is an event of the creator that an older server pinned to the
-/// person who caused it: it becomes the creator's.
+/// observe the same key but cannot substitute their own authority, except where
+/// `release_pin` says that nobody sends the event.
 pub(super) fn issue_writers(
     database: &Path,
     batch: Option<u64>,
     cause: Option<i64>,
     (writer, depth, creator): (&super::routing::RuleWriter, u32, bool),
-    targets: impl Iterator<Item = EventTarget>,
+    targets: impl IntoIterator<Item = (EventTarget, Option<HeldCall>)>,
 ) -> HostResult<Vec<(IssueWriter, bool)>> {
     let mut connection = space_writer(database)?;
     let tx = connection.transaction()?;
     let mut writers = Vec::new();
-    for target in targets {
+    for (target, call) in targets {
         let key = target.encode();
-        let older = match creator {
-            true => release_older_pin(&tx, &key)?,
-            false => None,
-        };
-        let pin = IssueWriter::new(writer, older.unwrap_or(depth), creator);
+        let released = release_pin(&tx, &key, (writer, creator))?;
+        let pin = IssueWriter::new(writer, released.unwrap_or(depth), creator, call);
         if tx.execute(
             "INSERT OR IGNORE INTO issue_writers VALUES(?,?)",
             params![key, rmp_serde::to_vec(&pin)?],
@@ -2260,7 +2322,7 @@ mod tests {
                 Some(batch),
                 None,
                 (&writer, batch as u32, false),
-                markers.into_iter().map(target),
+                markers.into_iter().map(|marker| (target(marker), None)),
             )?;
             assert_eq!((writers[0].0.actor.0, writers[0].0.depth), ([10; 32], 10));
             assert_eq!(writers[0].1, batch == 10);

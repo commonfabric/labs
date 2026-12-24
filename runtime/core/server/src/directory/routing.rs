@@ -4005,8 +4005,7 @@ impl Shared {
         session: &Weak<Peer>,
         at: u64,
     ) -> HostResult<HeldRetry> {
-        // A person who left sends the event with their next read, unless the
-        // event is bound to the session that ended.
+        // A person who left sends the event with their next read.
         let peer = session.upgrade();
         let reader = peer.as_ref().filter(|p| p.active());
         if matches!(held, HeldBy::Read { .. }) && reader.is_none() {
@@ -14566,7 +14565,7 @@ export const Form=pattern((s:PatternState<State>)=>({
     }
 
     #[tokio::test]
-    async fn a_revoked_writers_deferred_key_stays_pinned_after_refusal() -> HostResult<()> {
+    async fn the_held_run_of_a_revoked_writer_is_refused() -> HostResult<()> {
         check_local_retry(LocalRetry::Revoke, Call::Agent).await
     }
 
@@ -19031,7 +19030,19 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             assert!(super::super::restore::deferred_scan(&path, ingress)?.is_none());
             let live = turn.slot.live.as_ref().unwrap();
             let before = live.core.store().read(|s| s.scan_relation(markers))?;
-            assert_eq!(before.len(), 1, "Only the seed should have fired");
+            let ended = matches!((case, call), (LocalRetry::Revoke, Call::Agent));
+            if ended {
+                // The call of a person without access reads as an error.
+                let held = before.iter().find(|row| row.id == key[36..]).unwrap();
+                let error = [(0, Value::text(&"policy".into())), (1, Value::Bool(false))];
+                assert_eq!(held.fields[&11], Value::Record(error.into()));
+                assert_eq!(
+                    held.fields[&7],
+                    Value::Bytes(first.session.principal.0.to_vec())
+                );
+            }
+            let sent = 1 + usize::from(ended);
+            assert_eq!(before.len(), sent, "Only the seed should have fired");
             submit(&mut turn, 3, &second, "y")?;
             if matches!((case, call), (LocalRetry::ExhaustFuel, Call::Once)) {
                 // The other member's commit finds the held event and its own.
@@ -19056,8 +19067,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             }
             let live = turn.slot.live.as_ref().unwrap();
             let rows = live.core.store().read(|s| s.scan_relation(markers))?;
-            assert_eq!(rows.len(), 2);
-            let new = rows.iter().find(|row| row.id != before[0].id).unwrap();
+            assert_eq!(rows.len(), sent + 1);
+            let new = rows
+                .iter()
+                .find(|row| before.iter().all(|old| old.id != row.id));
+            let new = new.unwrap();
             if matches!((case, call), (LocalRetry::Revoke, Call::Once)) {
                 // The second writer's commit finds both events. One of them
                 // uses up what the rule may send in this interval.
@@ -19094,6 +19108,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             assert_ne!(new.id, key[36..]);
             let runner = runs_as(second.session.principal);
             assert_eq!(new.fields[&7], Value::Bytes(runner.0.to_vec()));
+            if ended {
+                let pins = "SELECT 1 FROM issue_writers WHERE target=?";
+                assert!(!db.prepare(pins)?.exists([key])?);
+                return Ok(());
+            }
             let writer: Vec<u8> = db.query_row(
                 "SELECT writer FROM issue_writers JOIN issue_sources USING(target) WHERE target=?",
                 [key],

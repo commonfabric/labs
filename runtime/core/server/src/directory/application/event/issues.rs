@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     directory::{
         catalog::{PendingRule, RuleCut},
-        restore::{self, DeferredScan, Holder},
+        restore::{self, DeferredScan, HeldCall, Holder},
         routing::{HeldBy, RuleWriter},
     },
     exec_core::reads_call,
@@ -63,6 +63,25 @@ struct LocalScan {
     deferred: BTreeSet<Vec<u8>>,
     unseen: BTreeSet<Vec<u8>>,
     failed: BTreeSet<u32>,
+    /// The rule firings that the scan follows (VIEW-70).
+    depth: u32,
+}
+
+/// A call whose event is refused, with the plan and the relation of its value.
+struct RefusedCall {
+    installed: InstancePlan,
+    relation: RelationKey,
+    marker: [u8; 32],
+    call: HeldCall,
+}
+
+/// What the refusals of events that waited changed.
+#[derive(Default)]
+struct Refusals {
+    /// The instances with a call that reads as an error now.
+    instances: BTreeSet<[u8; 32]>,
+    /// The greatest depth of these events (VIEW-70).
+    depth: u32,
 }
 
 /// The principal that a rule's events run as (VIEW-90).
@@ -285,12 +304,17 @@ impl Live {
             }
             let actor = event.principal();
             let batch = entry.causing_batch.ok_or("Missing issue source")?;
-            if let Some(scan) = &mut retained {
+            let mut held = BTreeSet::new();
+            if retained.is_some() || self.core.store().holds_issues(batch)? {
                 // The server can stop before a retry has stored the events that
                 // it left. What the commit has pinned and not sent is held too.
                 let pinned = restore::pinned_issues(self.core.store().path(), batch)?;
                 let own = |key: &Vec<u8>| key.starts_with(&target.instance);
-                scan.targets.extend(pinned.into_iter().filter(own));
+                held.extend(pinned.into_iter().filter(own));
+            }
+            if let Some(scan) = &mut retained {
+                held.append(&mut scan.targets);
+                scan.targets.clone_from(&held);
             }
             let peer = peer.filter(|p| p.session.principal == actor && p.active());
             let writer = RuleWriter::new(actor, peer);
@@ -314,6 +338,7 @@ impl Live {
                     .unwrap_or_default(),
                 retained,
                 deferred: Default::default(),
+                depth: 0,
             };
             let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
@@ -330,6 +355,21 @@ impl Live {
                             && p.verified.live(now()).is_ok()
                     }))
                 && self.core.role(actor).is_some_and(Role::can_write);
+            if !admitted && !held.is_empty() {
+                let calls = restore::personal_issues(self.core.store().path(), &held)?;
+                let refusals;
+                (self, refusals) = self.refuse_issues(&scan.writer, calls, settings)?;
+                if !refusals.instances.is_empty() {
+                    changed = true;
+                    self.publish_for(&scan.writer, refusals.instances)?;
+                    // The calls of the creator can read the errors, so they are
+                    // evaluated as after a commit.
+                    scan.retained = None;
+                    scan.unseen.clear();
+                    scan.failed.clear();
+                    scan.depth = refusals.depth;
+                }
+            }
             if let Some(installed) = installed
                 && (admitted || runs(&installed.plan, false, |_| true))
             {
@@ -375,12 +415,7 @@ impl Live {
                     }
                 }
                 if fired {
-                    // What the events changed can evaluate rules in other
-                    // spaces, also after the session has ended.
-                    let writer = Some(scan.writer);
-                    let outer = std::mem::replace(&mut self.application.response_writer, writer);
-                    self.publish_response(target.instance)?;
-                    self.application.response_writer = outer;
+                    self.publish_for(&scan.writer, [target.instance])?;
                 }
                 if deferred.is_some() {
                     continue;
@@ -406,6 +441,22 @@ impl Live {
             settings.configure(&mut self.core);
         }
         Ok((self, changed))
+    }
+
+    /// Publishes what rules changed in `instances` for an act of `writer`. This
+    /// can evaluate rules in other spaces, also after the session has ended.
+    fn publish_for(
+        &mut self,
+        writer: &RuleWriter,
+        instances: impl IntoIterator<Item = [u8; 32]>,
+    ) -> HostResult<()> {
+        let writer = Some(writer.clone());
+        let outer = std::mem::replace(&mut self.application.response_writer, writer);
+        for instance in instances {
+            self.publish_response(instance)?;
+        }
+        self.application.response_writer = outer;
+        Ok(())
     }
 }
 
@@ -518,7 +569,20 @@ impl Live {
                     owning_row: None,
                 });
             }
-            self = self.refuse_issues(writer, remaining, settings)?;
+            let refusals;
+            (self, refusals) = self.refuse_issues(writer, remaining, settings)?;
+            if !refusals.instances.is_empty() {
+                for instance in refusals.instances {
+                    self.publish_response(instance)?;
+                }
+                // The calls of the creators can read the errors.
+                let depth = cause.depth.max(refusals.depth);
+                let cause = PendingRule {
+                    depth,
+                    ..cause.clone()
+                };
+                return self.fire_space_issues(&cause, peer, current, held, settings);
+            }
         }
         Ok((self, retry, busy))
     }
@@ -567,57 +631,162 @@ impl Live {
             let holder = Holder::Cause(cause.id);
             restore::release_creator_issues(self.core.store().path(), holder)?;
             let remaining = self.core.store().queued_issues(cause.id)?;
-            self = self.refuse_issues(&cause.writer, remaining, settings)?;
+            let refusals;
+            (self, refusals) = self.refuse_issues(&cause.writer, remaining, settings)?;
+            self.publish_for(&cause.writer, refusals.instances)?;
         }
         Ok(self)
     }
 
     /// Refuses `targets`, each for the person whose act it waited for. That is
-    /// `writer` for those without a record.
+    /// `writer` for those without a record. A call whose event is refused reads
+    /// as an error, and its event is not sent any more (LANG-136).
     fn refuse_issues(
         mut self,
         writer: &RuleWriter,
         targets: Vec<EventTarget>,
         settings: &CreationPolicy,
-    ) -> HostResult<Self> {
+    ) -> HostResult<(Self, Refusals)> {
+        let mut refusals = Refusals::default();
         for target in targets {
-            let pinned = restore::pinned_writer(self.core.store().path(), target)?;
-            let writer = pinned.as_ref().unwrap_or(writer);
+            let pin = restore::issue_pin(self.core.store().path(), target)?;
+            let (writer, depth, call) = match pin {
+                Some(pin) => (pin.writer(), pin.depth.max(1), pin.call),
+                None => (writer.clone(), 1, None),
+            };
             let actor = writer.actor;
+            let held = call.is_some();
+            let call = match call.zip(target.owning_row) {
+                Some((call, marker)) => self.refused_call(target.instance, marker, call)?,
+                None => None,
+            };
+            if let Some(call) = &call
+                && self
+                    .reader
+                    .borrow_mut()
+                    .read(|s| s.get(call.relation, &call.marker))?
+                    .is_some()
+            {
+                restore::materialized_issue(self.core.store().path(), target)?;
+                continue;
+            }
+            // If the person still has access, only the session that had it has
+            // ended, or a later change took the place of theirs. The refusal of
+            // an event without a call says nothing about that.
+            let id = Id::from_bytes(target.instance);
+            let access = held
+                && self.core.role(actor).is_some_and(Role::can_write)
+                && self.reads_instance(id, actor)?;
+            let reason = match access {
+                true => ReasonClass::Unavailable,
+                false => ReasonClass::Policy,
+            };
             self = self.with_ingress()?;
             let time = self.application.sequencing.event_time(self.core.store())?;
-            let Some(Admission::New(entry)) = self.application.reserved()?.admit(
-                actor,
-                target,
-                target.owning_row.map(|key| key.to_vec()),
-                now() as i64,
-                now() as i64,
-            )?
-            else {
-                return Err("Missing refusal ingress".into());
+            let mut key = target.owning_row.map(|key| key.to_vec());
+            let entry = loop {
+                let first = key.is_some();
+                match self.application.reserved()?.admit(
+                    actor,
+                    target,
+                    key.take(),
+                    now() as i64,
+                    now() as i64,
+                )? {
+                    Some(Admission::New(entry)) => break entry,
+                    // The server stopped between this refusal and the record of
+                    // the call's error.
+                    Some(Admission::Redelivery { .. }) if first => (),
+                    _ => return Err("Missing refusal ingress".into()),
+                }
             };
-            let queued = entry.queue([0; 32], vec![], None, time, [0; 32]);
-            let mut store = self.core.into_store()?;
-            let overlay = EventOverlay::new(EventOutcome::Refused(RefusalReason::class(
-                ReasonClass::Policy,
-            )));
             let mut effects = Effects::default();
-            effects.writer = writer.proof.clone();
+            effects.writer = writer.proof;
+            let mut overlay =
+                EventOverlay::new(EventOutcome::Refused(RefusalReason::class(reason)));
+            let mut hash = [0; 32];
+            let mut seed = [0; 32];
+            let mut store = self.core.into_store()?;
+            if let Some(refused) = &call {
+                overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                hash = refused.installed.hash.0;
+                seed = refused.marker;
+                let label = refused.call.label()?;
+                let class = LabelStore::open(&store)?
+                    .write(&mut store, |tx| tx.intern_class_shape(&label))?;
+                let marker = Marker {
+                    id: refused.marker,
+                    instance: target.instance,
+                    owner: refused.call.owner,
+                    partition: refused.call.partition,
+                    class,
+                    depth,
+                    actor: actor.0,
+                    time,
+                    request: None,
+                    outcome: Outcome::Failed(reason, class),
+                };
+                let row = marker.row(store.indexes(refused.relation)?);
+                overlay.upserts.push((refused.relation, row));
+            }
             let report = commit(
                 &mut store,
                 &mut self.application.sequencing,
                 &self.application.effects,
-                None,
-                queued,
+                call.as_ref().map(|refused| &**refused.installed.plan),
+                entry.queue(hash, vec![], None, time, seed),
                 (overlay, vec![], effects),
                 None,
             )?;
+            let recorded = |(_, o): &(_, EventOutcome)| o.applied() == call.is_some();
+            if held && report.outcomes.iter().any(recorded) {
+                restore::materialized_issue(store.path(), target)?;
+            }
+            if call.is_some() && !report.changed.is_empty() {
+                refusals.instances.insert(target.instance);
+                refusals.depth = refusals.depth.max(depth);
+                if let Some(directory) = self.application.directory.upgrade() {
+                    let mut chains = directory.chains.lock().unwrap();
+                    chains
+                        .entry(self.application.space_id)
+                        .or_default()
+                        .fired(depth);
+                }
+            }
             let store =
                 Self::install_batch(&mut self.engine, &mut self.application, store, &report)?;
             self.core = SpaceInstance::open(store, settings.sender_role)?;
             settings.configure(&mut self.core);
         }
-        Ok(self)
+        Ok((self, refusals))
+    }
+
+    /// Where to record that `call` was refused, or none if the plan of `instance`
+    /// has no such call any more.
+    fn refused_call(
+        &self,
+        instance: [u8; 32],
+        marker: [u8; 32],
+        call: HeldCall,
+    ) -> HostResult<Option<RefusedCall>> {
+        let id = Id::from_bytes(instance);
+        let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
+            return Ok(None);
+        };
+        let Some(installed) = self.installed_plan(id, row.plan)? else {
+            return Ok(None);
+        };
+        let relation = RelationKey {
+            lineage: installed.plan.header.lineage,
+            relation: RelationId(call.rule),
+        };
+        let has = installed.plan.rules.contains_key(&RuleId(call.rule));
+        Ok(has.then_some(RefusedCall {
+            installed,
+            relation,
+            marker,
+            call,
+        }))
     }
 
     /// Sends the events of the calls in the user scope that `view` reads for
@@ -794,7 +963,9 @@ impl Live {
         let mut passes = if checking_withdrawal {
             Passes::retry(plan)
         } else {
-            Passes::after(plan, remote.as_ref().map_or(0, |remote| remote.depth))
+            let local = local.as_ref().map(|scan| scan.depth);
+            let depth = local.or_else(|| remote.as_ref().map(|remote| remote.depth));
+            Passes::after(plan, depth.unwrap_or(0))
         };
         loop {
             for (&id, rule) in &plan.rules {
@@ -994,7 +1165,13 @@ impl Live {
                 // VIEW-69 charges independent intervals for each trigger
                 // class. Refused events consume the same allowance.
                 let mut usage = allowance.usage(id, &projected.world, &projected.labels)?;
+                let personal = firing::personal(&rule.principal);
+                let partition = match scope {
+                    Scope::PerSpace => 0,
+                    _ => projected.policy.partition,
+                };
                 let mut unmarked = Vec::new();
+                let mut targets = Vec::new();
                 for event in events {
                     let marker = *event.marker.as_bytes();
                     let mut arg = event.value;
@@ -1032,7 +1209,17 @@ impl Live {
                         arg.label = projected.labels.join_ids(&arg.label, &bound)?;
                     }
                     let shape = projected.labels.resolve(&arg.label)?.clone();
-                    unmarked.push((target, marker, event.owner, arg, shape));
+                    let owner = match event.owner {
+                        Some(row) => *row.as_bytes(),
+                        None if projected.configured && scope == Scope::PerUser => actor.0,
+                        None => owner(instance, actor.0, scope),
+                    };
+                    let call = match personal {
+                        true => Some(HeldCall::new(id.0, owner, partition, &shape)?),
+                        false => None,
+                    };
+                    targets.push((target, call));
+                    unmarked.push((target, marker, owner, arg, shape));
                 }
                 assert!(
                     settled.is_none() || unmarked.is_empty(),
@@ -1049,13 +1236,13 @@ impl Live {
                     self.core.store().path(),
                     source,
                     remote.as_ref().map(|remote| remote.cause),
-                    (&writer, passes.depth(), !firing::personal(&rule.principal)),
-                    unmarked.iter().map(|(target, ..)| *target),
+                    (&writer, passes.depth(), !personal),
+                    targets,
                 )?;
-                for ((target, marker, row_owner, arg, shape), (pinned, owns)) in
+                for ((target, marker, owner, arg, shape), (pinned, owns)) in
                     unmarked.into_iter().zip(writers)
                 {
-                    if !owns || firing::personal(&rule.principal) && !pinned.is(&writer) {
+                    if !owns || personal && !pinned.is(&writer) {
                         continue;
                     }
                     let depth = pinned.depth.max(1);
@@ -1204,21 +1391,8 @@ impl Live {
                         let marker = Marker {
                             id: marker,
                             instance,
-                            owner: row_owner.map_or_else(
-                                || {
-                                    if projected.configured && scope == Scope::PerUser {
-                                        actor.0
-                                    } else {
-                                        owner(instance, actor.0, scope)
-                                    }
-                                },
-                                |id| *id.as_bytes(),
-                            ),
-                            partition: if scope == Scope::PerSpace {
-                                0
-                            } else {
-                                projected.policy.partition
-                            },
+                            owner,
+                            partition,
                             class,
                             depth,
                             actor: actor.0,

@@ -783,7 +783,10 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   firing is written (VIEW-65), so no party chooses it afterwards. The check of
   VIEW-67 is made for that principal when the firing runs. A person whose
   access ended between the write and the firing causes a refusal, which is
-  recorded. Where the instance's creator may no longer write to the space or
+  recorded. An event of an `agent` call that the budget held back (VIEW-69)
+  then reads as the error `policy`. It reads as `unavailable` where the person
+  still has access and only the session that lent its authority has ended
+  (XSPACE-70). Where the instance's creator may no longer write to the space or
   read the instance, an event that would run as the creator is refused at the
   next evaluation that a person who may write causes and in which the trigger
   has the event for that person. The call then reads as the error
