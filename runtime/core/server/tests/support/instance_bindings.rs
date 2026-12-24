@@ -4757,12 +4757,13 @@ type Private<T> = Confidential<T,readonly [{{type:"https://commonfabric.org/cfc/
 type State = {{secret:Private<Default<string,"">>;kept:Private<Default<string,"">>;log:Default<string,"">}};
 const keep = handler<{{text:string}},State>(({{text}},s)=>{{s.kept=text;}});
 const say = handler<{{text:string}},State>(({{text}},s)=>{{s.log=`${{s.log}}${{text}};`;}});
+const start = handler<void,State>((_,s)=>{{s.log="start;";}});
 export const Page = pattern((s:PatternState<State>)=>{{
     const store = keep(s);
     const speak = say(s);
     {hidden}
     const open = once(speak,{{text:"hello"}});
-    return {{store,speak,{output}open:open.pending?"waiting":"done",[UI]:<p>{{s.log}}</p>}};
+    return {{start:start(s),store,speak,{output}open:open.pending?"waiting":"done",[UI]:<p>{{s.log}}</p>}};
 }});
 "#
         )
@@ -4775,6 +4776,8 @@ export const Page = pattern((s:PatternState<State>)=>{{
     let app = instance(&mut owner, target, &before, 2, &[]).await;
     let grant = SpaceVerb::Grant(person(2), Role::Reader);
     commit(&mut owner, target, 3, grant).await;
+    // Only a commit that writes a row lets a request run (EFFECT-61).
+    invoke_unit(&mut owner, app, "start", 5).await;
     let view = |lock: &PlanLock, name: &str| lock.views.active[&format!("entry#Page.{name}")];
     let (hidden, open) = (view(&before, "hidden"), view(&before, "open"));
     for (viewer, view) in [(1, hidden), (1, open), (2, open)] {
@@ -4801,7 +4804,7 @@ export const Page = pattern((s:PatternState<State>)=>{{
     }
     for viewer in [1, 2] {
         sees(&server, viewer, app, view(&after, "open"), "done").await;
-        sees(&server, viewer, app, view(&after, "[UI]"), "hello;").await;
+        sees(&server, viewer, app, view(&after, "[UI]"), "start;hello;").await;
     }
     assert_hidden(&mut reader, app, hidden).await;
     server.stop().await;

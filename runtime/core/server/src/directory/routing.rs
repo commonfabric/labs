@@ -12418,7 +12418,10 @@ export default pattern((s: PatternState<State>) => {{
 
         // The lock can stay as it is while each number stands for the same
         // request, also after an edit.
-        let edited = source(&format!("{FIRST}{SECOND}"), "second.pending");
+        let edited = source(
+            &format!("{FIRST}{SECOND}"),
+            "first.pending && second.pending",
+        );
         for (source, expected) in [
             (&both, &numbered),
             (&edited, &numbered),
@@ -13790,19 +13793,21 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         check_local_retry(LocalRetry::Refused).await
     }
 
-    /// The name of the pattern decides the order of its rules, so the call that
-    /// a held event causes is evaluated before it in one case and after it in
-    /// the other.
+    /// The name of a pattern decides the order of its rules. The names are tried
+    /// until the call that a held event causes was evaluated before the event in
+    /// one pattern and after it in another.
     #[tokio::test]
     async fn a_held_event_without_its_session_has_all_of_its_effects() -> HostResult<()> {
         let mut orders = std::collections::BTreeSet::new();
-        for name in ["Tasks", "Rules"] {
+        for name in ["Tasks", "Rules", "Page", "List", "Board"] {
             for interrupted in [false, true] {
                 orders.insert(check_held_effects(name, interrupted).await?);
             }
+            if orders.len() == 2 {
+                return Ok(());
+            }
         }
-        assert_eq!(orders.len(), 2, "Both patterns order their rules alike");
-        Ok(())
+        panic!("All patterns order their rules alike")
     }
 
     /// An event that waited sets its writer's own field, removes a row and

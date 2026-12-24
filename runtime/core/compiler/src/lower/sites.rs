@@ -142,7 +142,14 @@ pub(super) fn reference_target(
         }
         None => calls
             .find(|(_, (_, ty, _))| matches!(ty, Ty::Pattern(..)))
-            .and_then(|(_, (call, _, _))| last_name(graph, file, state, &call.callee)),
+            .map(|(_, (call, _, _))| call.callee.get_inner_expression())
+            .filter(|callee| {
+                !matches!(
+                    callee,
+                    Expression::ConditionalExpression(_) | Expression::LogicalExpression(_)
+                )
+            })
+            .and_then(|callee| last_name(graph, file, state, callee)),
     };
     let kind = if slot.is_some() { "slot" } else { "call" };
     match name {
@@ -236,8 +243,8 @@ fn place(
 /// and what the site calls, so no other site changes it.
 ///
 /// A lock can also number the sites by their order. Only the source that the
-/// lock was made from shows which site has which number. Without it, one site
-/// continues the only entry of its kind, and the author decides about several.
+/// lock was made from shows which site has which number. Without it, the author
+/// decides about each entry.
 pub(super) fn paths(
     graph: &mut Graph,
     root: &str,
@@ -269,12 +276,21 @@ pub(super) fn paths(
             .then(|| format!("{root}{}{}", site.prefix, site.number))
             .filter(|path| locked(path) && !locked(name));
         if uses[name] > 1 && old.is_none() {
+            // Other JSX cannot show a constant that holds an element.
+            let example = if site.prefix == SLOT {
+                " A child in a view has the name of the constant for its reference, such as \
+                 `First` in `const First = s.editor` and `<First/>`."
+            } else {
+                ""
+            };
             return Err(graph.error(
                 file,
                 Span::new(site.start, site.start),
                 "PLAN-12",
-                "The compiler cannot tell this request or child from another one here. Give each \
-                 one a constant with its own name.",
+                format!(
+                    "The compiler cannot tell this request or child from another one here. Give \
+                     each one a constant with its own name.{example}"
+                ),
             ));
         }
         if let Some(old) = &old

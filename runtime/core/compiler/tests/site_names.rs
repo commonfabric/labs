@@ -216,6 +216,14 @@ fn requests_that_share_a_name_need_constants() {
         message.contains("a constant with its own name"),
         "{message}"
     );
+
+    let message = refused(
+        compile(&notes(&[], "<s.left/><s.left/>"), None, LockMode::Init),
+        "PLAN-12",
+    );
+    assert!(message.contains("`const First = s.editor`"), "{message}");
+    let constants = ["const First = s.left;", "const Second = s.left;"];
+    first(&notes(&constants, "<First/><Second/>"));
 }
 
 #[test]

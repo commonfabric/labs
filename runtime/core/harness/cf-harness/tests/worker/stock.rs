@@ -339,7 +339,13 @@ export const Work=pattern((s:PatternState<State>)=>{
                 }
                 _ => ",ceiling:[]",
             };
-            format!(r#"const run=agent<{result}>({{prompt:["Summarize",{command},s.command+"!"],inputs:{{list:s.tasks}},progress:true{options}}});"#)
+            let request = format!(r#"{{prompt:["Summarize",{command},s.command+"!"],inputs:{{list:s.tasks}},progress:true{options}}}"#);
+            // The agent waits for the copy, whatever the order of their rules.
+            let request = match scenario {
+                Scenario::Fired | Scenario::PassedOn => format!(r#"s.command!==""?{request}:undefined"#),
+                _ => request,
+            };
+            format!("const run=agent<{result}>({request});")
         }
     };
     let follow = !per_user && scenario != Scenario::Inputs;
@@ -354,8 +360,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             },
         );
     let source = if matches!(scenario, Scenario::Fired | Scenario::PassedOn) {
-        // The first two request sites in Work put the copy before the agent
-        // in the rule scan. Check the actual prompt below as well as its label.
+        // A rule copies the message into the text of the prompt.
         let message = if scenario == Scenario::Fired {
             r#"message:Default<string,"">;"#
         } else {
