@@ -2324,7 +2324,7 @@ impl Execution<'_> {
         let plan = &installed.plan;
         let assets;
         let checked;
-        let verified = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
+        let verified = if !plan.sub_plans.is_empty() {
             let core = self.core.ok_or(ReasonClass::Invalid)?;
             assets = self
                 .application
@@ -2659,6 +2659,7 @@ impl Execution<'_> {
             )
             .ok_or(ReasonClass::Invalid)?;
             let mut edges = std::collections::BTreeSet::new();
+            let mut wishes = std::collections::BTreeSet::new();
             super::inputs::instance_arguments(
                 plan,
                 definition.argument_row_type,
@@ -2667,10 +2668,6 @@ impl Execution<'_> {
                 &mut external,
             )
             .ok_or(ReasonClass::Invalid)?;
-            let mut edge_marks = BTreeMap::new();
-            for edge in edges {
-                edge_marks.insert(edge, argument.label.clone());
-            }
             if installed.branch.is_none()
                 && !plan.interface.requires.is_empty()
                 && plan.inputs.iter().any(|(id, slot)| {
@@ -2691,7 +2688,7 @@ impl Execution<'_> {
                     &wish_bindings,
                     &wish_authority,
                 );
-                let mut wish_edges = Vec::new();
+                let mut wished = std::collections::BTreeSet::new();
                 for (&input, slot) in &plan.inputs {
                     if slot.wish.is_none()
                         || world.inputs.contains_key(&input)
@@ -2704,31 +2701,17 @@ impl Execution<'_> {
                     let Ok(datum) = eval.wish(input, &mut labels) else {
                         continue;
                     };
-                    let public = labels.public();
                     commonfabric_core_exec::instances::visit_handles(
                         plan,
                         slot.ty,
                         &datum,
-                        &public,
-                        &mut labels,
-                        &mut |id, interface, mark| {
-                            wish_edges.push((id, interface, mark));
+                        &mut |id, interface| {
+                            wished.insert((id, interface));
                         },
                     )
                     .map_err(|_| ReasonClass::Policy)?;
                 }
-                for (id, interface, mark) in wish_edges {
-                    match edge_marks.entry((id, interface)) {
-                        std::collections::btree_map::Entry::Vacant(slot) => {
-                            slot.insert(mark);
-                        }
-                        std::collections::btree_map::Entry::Occupied(mut slot) => {
-                            let joined = labels
-                                .join_ids(slot.get(), &mark)
-                                .map_err(|_| ReasonClass::Policy)?;
-                            slot.insert(joined);
-                        }
-                    }
+                for &(id, _) in &wished {
                     if let Some(target) = self.application.homes.external(
                         peer.session.principal,
                         Some(&peer.verified),
@@ -2737,8 +2720,9 @@ impl Execution<'_> {
                         external.entry(id).or_insert(target);
                     }
                 }
+                wishes = wished;
             }
-            if !edge_marks.is_empty() {
+            if !edges.is_empty() || !wishes.is_empty() {
                 let live = self
                     .live
                     .filter(|_| installed.branch.is_none())
@@ -2751,7 +2735,7 @@ impl Execution<'_> {
                     world,
                     positions.space,
                 );
-                for ((id, interface), mut mark) in edge_marks {
+                for &(id, interface) in edges.union(&wishes) {
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
                     let target = self.foreign_instance(&external, id);
@@ -2771,17 +2755,25 @@ impl Execution<'_> {
                         )?;
                         continue;
                     }
+                    let mut audience = labels.public();
                     let projected = live
                         .project_handle(
                             peer,
                             &mut host,
                             &verified,
-                            (id, interface, &mut mark),
+                            (id, interface, &mut audience),
                             target,
                             (&mut labels, &mut Default::default()),
                             // An event can name the instance that it is sent to.
                             &Trail::outside(),
                         )
+                        // An argument does not say that its instance is protected.
+                        // A handler could store it where others can read it.
+                        .filter(|_| {
+                            target.is_some()
+                                || !edges.contains(&(id, interface))
+                                || labels.is_public(&audience)
+                        })
                         .ok_or(ReasonClass::NotFound)
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
                     if let Err(class) = projected {
