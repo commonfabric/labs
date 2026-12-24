@@ -141,7 +141,8 @@ these limits:
 - Write `var(--name)` without a fallback. The host puts a theme around every
   pattern, so each published variable has a value.
 - `background`, `position`, `z-index`, `cursor`, `transition`, `transform` and
-  `transform-origin` accept literal values only. For a themed fill use `background-color`.
+  `transform-origin` accept literal values only. For a themed fill use
+  `background-color`.
 - A value given to `cf-theme` must be self-contained. An entry that holds a
   function that loads a resource, such as `url(...)`, a `;` or an escape is
   ignored. The enclosing theme supplies that entry, or the default theme where

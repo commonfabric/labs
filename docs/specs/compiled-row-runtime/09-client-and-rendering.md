@@ -481,9 +481,9 @@ A template holds:
   the renderer lists those for each component.
 - **CLIENT-137.** A drawing is an `svg` element with the shapes `g`, `path`,
   `circle`, `ellipse`, `rect`, `line`, `polyline` and `polygon`. It has its own
-  list of attributes: geometry, `transform`, paint, opacity, `role`, `aria-label` and
-  `aria-hidden`. It has no event, link, style, text or reference to another
-  resource. A region and a list inside a drawing hold shapes only, and no
+  list of attributes: geometry, `transform`, paint, opacity, `role`,
+  `aria-label` and `aria-hidden`. It has no event, link, style, text or
+  reference to another resource. A region and a list inside a drawing hold shapes only, and no
   template is used both inside and outside a drawing. Every attribute except
   `role` can have a computed value.
   - The compiler and the verifier check a literal, and the renderer checks every
