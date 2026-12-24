@@ -1,6 +1,7 @@
 //! Maintains projected text keys in the same write transaction as the base rows.
 
 use super::*;
+use crate::plans::verified::intact;
 use commonfabric_core_exec::{
     InstalledPlan,
     eval::postings::{Document as Projected, Site},
@@ -579,6 +580,9 @@ fn stored_plan(
     let bytes = snapshot
         .plan_bytes(hash)?
         .ok_or(Error::Format("Missing application plan"))?;
+    if !intact(hash, &bytes) {
+        return Err(Error::Format("Application plan does not match its hash"));
+    }
     let plan = decode_executable(&bytes).map_err(|_| Error::Format(INVALID_PLAN))?;
     Ok((bytes, plan))
 }

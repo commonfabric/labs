@@ -431,6 +431,53 @@ value.
 What a case reads decides what runs after it. If a case returns early because of
 a private value, a later write to a field with more readers is refused.
 
+## Show another instance's view
+
+Write the reference itself in JSX to show the instance's own view there. This
+board shows each card that a person added to it:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  type InstanceRef,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+type Entry = { card: InstanceRef<{ title: string }> };
+type State = { cards: Default<Entry[], []> };
+
+const add = handler<Entry, State>(({ card }, state) => {
+  state.cards.push({ card });
+});
+
+export const Board = pattern((state: PatternState<State>) => ({
+  add: add(state),
+  [UI]: (
+    <main>
+      {state.cards.map((entry) => <section>{entry.card}</section>)}
+    </main>
+  ),
+}));
+```
+
+The instance can use any pattern that exports the declared fields and a
+`[UI]`. Its controls work as on its own page, except for shared editors and
+`PerSession` fields ([their limits](#choose-the-lifetime-and-the-readers)).
+
+If the instance was removed, the reader has no access to it, or its view fails,
+its place shows "This item is not available." and the rest of the page stays.
+The pattern cannot tell that this happened. An instance is never drawn inside
+itself, so two boards that show each other end in the same text.
+
+An instance of another space, on this server or on another one, shows that text
+too, because only instances of the page's own space are drawn. Its exported
+fields can still be read, as
+[Read another instance's rows](#read-another-instances-rows) describes.
+
 ## Read another instance's query
 
 Declare the part of the provider you use. For example, a board that takes
@@ -1078,6 +1125,21 @@ Keep the live list independent of the stored data to avoid this limitation.
 For example, render pins in one list and map `present(s.pointer)` to a
 separate overlay of coordinates. Test with a second tab while a pointer
 is visible and again after it leaves.
+
+**Browser limitation for shared editors in a shown instance.**
+A page can show another instance whose view has a
+[shared editor](../../specs/compiled-row-runtime/02-pattern-language.md#views),
+`<cf-code-editor $value={note.body} />`. The page shows its text, but a person
+cannot change it there, and the editor says so. The address of an editor does
+not name an instance, so the server could store the change in a field of the
+page. Give the instance a page of its own, and link to it, so that people can
+edit the text there. Other fields, such as a `cf-input`, can be changed in place.
+
+**Browser limitation for tab fields in a shown instance.**
+The `PerSession` fields of an instance do not work where a page shows it from a
+stored reference. If a person types a draft there, the text does not appear, and
+the instance's handlers do not save it. Keep the draft in a `PerUser` field if
+other pages show the instance.
 
 **Browser limitation for wishes in a part.**
 A part that a page applies can declare a

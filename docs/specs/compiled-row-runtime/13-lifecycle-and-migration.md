@@ -324,9 +324,10 @@ source with the plan.
   `unavailable` (CALL-14). A session that may not see it gets `not-found`, as
   for an instance that does not exist. To another instance that reads its
   exports, it is as if it were removed: a view shows its fallback, and an
-  event that needs such an export is refused. A call to it from another space
-  (XSPACE-67) is refused as `not-found`. A call that still waits when the plan
-  that made it is refused ends as `plan-changed`.
+  event that needs such an export is refused. A page that draws it keeps the
+  rest (CLIENT-41). A call to it from another space (XSPACE-67) is refused as
+  `not-found`. A call that still waits when the plan that made it is refused
+  ends as `plan-changed`.
 - **LIFE-62.** A space records, for each plan that an upgrade installed,
   the plan it replaced and whether the two have one bundle. The
   _succession_ of a lineage in a space is that chain, from the first plan
@@ -1077,7 +1078,9 @@ an outcome, a retry key, and a place in the batch log
   the plan is refused, and run once it is accepted. After a restart with a
   verifier that accepts the plan, every instance runs with the rows it had.
   Where the bytes of a plan do not decode, an undo and a branch of the other
-  instances work.
+  instances work. An undo that needs the plan's functions for a text index is
+  refused. A call from another space ends as LIFE-98 says, whether it waited
+  or was made later.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

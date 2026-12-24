@@ -315,14 +315,19 @@ async fn a_refused_root_leaves_the_rest_of_its_space_usable() {
 
 /// Returns the hash of the one plan that the plan of `app` links.
 fn linked(desk: &Desk, app: &App) -> PlanHash {
+    let path = sharded_path(&desk.dir.path().join("directory/data"), app.address.0);
+    let database = rusqlite::Connection::open(path.join("space.sqlite")).unwrap();
+    linked_by(&database, app.plan)
+}
+
+/// Returns the hash of the one plan that `plan` links.
+pub(super) fn linked_by(database: &rusqlite::Connection, plan: PlanHash) -> PlanHash {
     use commonfabric_core_ir::plan::{SubPlanTarget, decode_executable};
 
-    let path = sharded_path(&desk.dir.path().join("directory/data"), app.address.0);
-    let bytes: Vec<u8> = rusqlite::Connection::open(path.join("space.sqlite"))
-        .unwrap()
+    let bytes: Vec<u8> = database
         .query_row(
             "SELECT executable FROM plans WHERE hash = ?",
-            [app.plan.0],
+            [plan.0],
             |row| row.get(0),
         )
         .unwrap();
@@ -463,6 +468,41 @@ async fn a_page_that_shows_a_refused_instance_keeps_its_own_state() {
     desk.server.stop().await;
 }
 
+/// CLIENT-41. The place of the refused instance stays empty.
+#[tokio::test]
+async fn a_page_that_draws_a_refused_instance_still_opens() {
+    let source = SHOWS_ANOTHER.replace(
+        "<p>{isUnavailable(s.other.count) ? \"gone\" : `${s.other.count}`}</p>",
+        "<div><p>Drawn below</p>{s.other}</div>",
+    );
+    assert!(source.contains("{s.other}</div>"));
+    let (mut desk, _root) = Desk::rooted(&PAGE.replace("NAME", "root i")).await;
+    let shown = desk.install(&PAGE.replace("NAME", "neighbor i")).await;
+    let n = desk.next();
+    let lock = pattern(&mut desk.owner, desk.space, &source, n).await;
+    let n = desk.next();
+    let other = [("other", Value::Ref(shown.address.1))];
+    let (space, page) = instance(&mut desk.owner, desk.space, &lock, n, &other).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let plan = shown.plan;
+    for refused in [false, true, false] {
+        if refused {
+            desk = desk.stricter(plan).await;
+            desk.withheld(&shown).await;
+        } else {
+            desk = desk.repaired(plan).await;
+        }
+        let mut tab = desk.tab(1).await;
+        let reply = exchange(&mut tab, subscription(space, page, view)).await;
+        let reply = ServerMessage::decode(&reply).unwrap();
+        assert!(
+            matches!(reply, ServerMessage::First(_)),
+            "{refused} {reply:?}"
+        );
+    }
+    desk.server.stop().await;
+}
+
 #[tokio::test]
 async fn a_page_and_the_refused_instance_it_shows_can_both_be_replaced() {
     let source = PAGE.replace("NAME", "neighbor h");
@@ -515,10 +555,7 @@ async fn plans_that_no_longer_decode_leave_the_rest_of_their_space_usable() {
     let with_wish = PAGE
         .replace("type PerSession}", "type PerSession,type Wish}")
         .replace("draft:", "alias?:Wish<string,\"space\",\"alias\">; draft:")
-        .replace(
-            "handler<void,State>",
-            "handler<void,{items:Default<{title:string}[],[]>}>",
-        )
+        .replace("title:\"added\"", "title:s.alias ?? \"added\"")
         .replace("NAME", "neighbor f {s.alias}");
     let neighbor = desk.install(&with_wish).await;
     let parent = desk.install(&PARENT.replace("NAME", "parent f")).await;
@@ -576,8 +613,10 @@ async fn plans_that_no_longer_decode_leave_the_rest_of_their_space_usable() {
     let outcome = desk.undo(before).await;
     assert!(matches!(outcome, Outcome::Refused { .. }), "{outcome:?}");
     let branch = desk.branch().await;
-    let page = desk.on_branch(&fresh, branch).await;
-    assert!(matches!(page, ServerMessage::First(_)), "{page:?}");
+    for app in [&fresh, &neighbor] {
+        let page = desk.on_branch(app, branch).await;
+        assert!(matches!(page, ServerMessage::First(_)), "{page:?}");
+    }
     let branch = desk.branch().await;
     let page = desk.on_branch(&old, branch).await;
     assert_shown_unavailable(&page);

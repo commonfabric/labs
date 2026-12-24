@@ -1770,15 +1770,40 @@ async fn a_call_waits_while_the_other_space_fails_and_then_runs_once() {
     spaces.stop().await;
 }
 
-/// LIFE-98. The caller learns as much of a board whose plan is refused as of a
-/// removed one. A call from a view whose plan is refused ends as after an
+/// LIFE-98. The caller learns as much of a board whose plan does not run as of a
+/// removed one. A call from a view whose plan does not run ends as after an
 /// upgrade that takes the plan's source away.
 #[tokio::test]
-async fn a_call_ends_where_the_plan_of_the_view_or_the_board_is_refused() {
+async fn a_call_ends_where_the_plan_of_the_view_or_the_board_does_not_run() {
+    use commonfabric_core_ir::plan::UNREADABLE;
     use commonfabric_core_verify::REFUSED;
-    for (of_board, n) in [(true, "101"), (false, "102")] {
+    #[derive(Debug, PartialEq)]
+    enum Case {
+        Refused,
+        Undecodable,
+        PartRefused,
+    }
+    let cases = [
+        (true, Case::Refused),
+        (true, Case::Undecodable),
+        (true, Case::PartRefused),
+        (false, Case::Refused),
+        (false, Case::Undecodable),
+    ];
+    for (n, (of_board, case)) in (101..).zip(cases) {
         // Other tests run the same patterns at the same time.
-        let board = BOARD.replace("s.n=100", &format!("s.n={n}"));
+        let board = BOARD
+            .replace("s.n=100", &format!("s.n={n}"))
+            .replace(
+                "export const Board",
+                &format!(
+                    "const Count = pattern((s:PatternState<{{n:number}}>)=>({{
+    [UI]:<b>{n}: {{s.n}}</b>
+}}));
+export const Board"
+                ),
+            )
+            .replace("<p>{s.n}</p>", "<p><Count n={s.n}/></p>");
         let view = VIEW.replace("s.saved=6", &format!("s.saved={n}"));
         let mut spaces = Spaces::with(&board, &view).await;
         let broken = |s: &Spaces| interrupt(&s.database(s.board), "INSERT ON events");
@@ -1792,29 +1817,44 @@ async fn a_call_ends_where_the_plan_of_the_view_or_the_board_is_refused() {
         } else {
             &spaces.view_shape
         };
-        let plan = PlanHash(shape.plan_hash.0);
-        REFUSED.lock().unwrap().insert(plan);
+        let mut plan = PlanHash(shape.plan_hash.0);
+        if case == Case::PartRefused {
+            plan = refused_plans::linked_by(&spaces.database(spaces.board), plan);
+        }
+        let list = match case {
+            Case::Undecodable => &UNREADABLE,
+            Case::Refused | Case::PartRefused => &REFUSED,
+        };
+        list.lock().unwrap().insert(plan);
         let repaired = |s: &Spaces| repair(&s.database(s.board));
         spaces.restart(repaired).await;
         let waited = reply(&mut spaces.tab, event).await;
         let later = spaces.verb("addOne", []).await;
         if of_board {
             for called in [&waited, &later] {
-                assert_eq!(refused(called), Some(ReasonClass::NotFound), "{called:?}");
+                assert_eq!(
+                    refused(called),
+                    Some(ReasonClass::NotFound),
+                    "{case:?} {called:?}"
+                );
             }
         } else {
             assert!(
                 matches!(&waited, Outcome::Receipt(r) if r.disposition == Disposition::PlanChanged),
-                "{waited:?}"
+                "{case:?} {waited:?}"
             );
-            assert_eq!(refused(&later), Some(ReasonClass::Unavailable), "{later:?}");
+            assert_eq!(
+                refused(&later),
+                Some(ReasonClass::Unavailable),
+                "{case:?} {later:?}"
+            );
             spaces.count(0.0).await;
         }
 
-        REFUSED.lock().unwrap().remove(&plan);
+        list.lock().unwrap().remove(&plan);
         spaces.restart(|_| ()).await;
         let called = spaces.verb("addOne", []).await;
-        assert_eq!(refused(&called), None, "{called:?}");
+        assert_eq!(refused(&called), None, "{case:?} {called:?}");
         spaces.count(1.0).await;
         spaces.stop().await;
     }
