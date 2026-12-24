@@ -8,7 +8,7 @@ use crate::{
 };
 use commonfabric_core_ir::identity::Id;
 
-pub use commonfabric_core_store::schema::projection::AllocationCause;
+pub use commonfabric_core_store::schema::projection::{AllocationCause, Creation};
 
 /// A destination resolved by a verified binding at the mounted row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -326,7 +326,7 @@ pub(super) struct Candidate<'a> {
     pub id: &'a [u8],
     pub revisions: Revisions,
     pub edits: Vec<Staged>,
-    pub allocations: PlanTable<Id, (SiteId, u64)>,
+    pub allocations: PlanTable<Id, Creation>,
 }
 
 pub(super) fn dependencies(
@@ -363,15 +363,14 @@ pub(super) fn dependencies(
                 .iter()
                 .any(|range| range.conflicts(key, before.as_ref(), after.as_ref()))
         });
-        for (id, (site, ordinal)) in &event.allocations {
+        for (id, creation) in &event.allocations {
             if ids.contains(id) {
                 depends = true;
                 causes.insert(
                     *id,
                     AllocationCause {
                         event: event.id.to_vec(),
-                        site: *site,
-                        ordinal: *ordinal,
+                        creation: *creation,
                     },
                 );
             }
