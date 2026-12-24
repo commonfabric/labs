@@ -29,17 +29,18 @@ pub struct Options {
     pub dev_reload: bool,
 }
 
-/// The stack of a thread that may evaluate a pattern: a directory worker, and
-/// every thread of [`runtime`], whose blocking threads run the work that waits
-/// for another space or for a time. An evaluation nests as deeply as the
-/// pattern's calls, queries and values do.
-pub const STACK_BYTES: usize = 8 << 20;
+/// The stack of every thread of the server that may evaluate a pattern: the
+/// directory and engine workers, the projection pool, the thread that opens and
+/// parks spaces, and the threads of [`runtime`], whose blocking threads run the
+/// work that waits for another space or for a time. An evaluation nests as deeply
+/// as the pattern's calls, queries and values do.
+pub const EVALUATION_STACK_BYTES: usize = 8 << 20;
 
 /// Builds the runtime that a server runs on.
 pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .thread_stack_size(STACK_BYTES)
+        .thread_stack_size(EVALUATION_STACK_BYTES)
         .build()
 }
 
