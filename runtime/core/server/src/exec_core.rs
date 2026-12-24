@@ -33,6 +33,7 @@ pub use install::{
     Offer as UpgradeOffer, PatternSpace, UpgradeAuthority, authorize_pattern_upgrade,
 };
 mod links;
+pub(crate) mod lookups;
 pub(crate) mod mounts;
 pub(crate) trait DirectoryLinks: Send + Sync {
     fn columns(&self) -> Option<Arc<std::sync::Mutex<columns::SessionColumns>>>;
@@ -74,7 +75,7 @@ pub use links::{LinkResolver, LinkWindow};
 mod projection;
 pub(crate) use projection::restore_editor;
 mod provider;
-pub(crate) use provider::Provider;
+pub(crate) use provider::{Handles, Provider, wished_handles};
 mod text;
 pub(crate) use text::Checked;
 pub(crate) use text::PublishedText;
@@ -832,7 +833,8 @@ impl BrowserBindings {
             policy.access.facts.push(fact.clone());
             policy.access.display.push(fact);
         }
-        self.roots.read_facts(actor, plan, &mut policy);
+        let parts = || self.assets.parts(plan).lookups;
+        self.roots.read_facts(actor, plan, parts, &mut policy);
         Ok(Some(policy))
     }
 }
@@ -1384,6 +1386,7 @@ impl BrowserBindings {
         home_inputs.extend(direct);
         let externals = provider::resolve_external_handles(
             &verified,
+            &home_inputs,
             world,
             &session,
             self.identity.as_ref().ok_or("Missing mint")?,
@@ -4102,9 +4105,13 @@ impl ExecSpaceCore {
     }
 
     /// Returns an installed plan for the exact bytes read under this writer turn.
-    pub(crate) fn matching_plan(&self, hash: PlanHash, bytes: &[u8]) -> Option<&ExecutablePlan> {
+    pub(crate) fn matching_plan(
+        &self,
+        hash: PlanHash,
+        bytes: &[u8],
+    ) -> Option<&crate::plans::verified::PlanAsset> {
         let asset = self.assets.installed_plan(hash)?;
-        (asset.bytes.as_ref() == bytes).then(|| asset.installed.verified().executable())
+        (asset.bytes.as_ref() == bytes).then_some(asset)
     }
 
     /// Binds additional delivery requirements to an invocation site. The host

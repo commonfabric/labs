@@ -186,6 +186,14 @@ from a control on the page, or by calling the verb. When `once` or the response
 to a web request runs the handler, the event is refused with `policy`, and none
 of its changes are saved.
 
+The first instance of a pattern gives the space the tables for all its later
+instances. If you then add, change or remove a field in the created pattern, an
+event that creates an instance is refused with `unavailable`. The same happens
+when its view starts to need another index, for example for the first five rows
+of a list in another order. The server's log names the pattern or the list whose
+fields or indexes changed. Creation works again when you save the earlier
+version. A new list is no problem, because it gets a table of its own.
+
 ```tsx
 // Shown as a compiled pattern.
 import {
@@ -1054,6 +1062,20 @@ Keep the live list independent of the stored data to avoid this limitation.
 For example, render pins in one list and map `present(s.pointer)` to a
 separate overlay of coordinates. Test with a second tab while a pointer
 is visible and again after it leaves.
+
+**Browser limitation for wishes in a part.**
+A part that a page applies can declare a
+[wish](../../specs/compiled-row-runtime/02-pattern-language.md#composition)
+itself. The server resolves it and composes the page. A wish does not make the
+server compose a page that has, at any depth, a part with a field of its own.
+Such a field is `PerSession` or `PerUser` or has a default, and the page does
+not bind it. Unless something else on the page needs the server to compose it,
+the browser does. The browser cannot resolve a wish, so each wish that a part of
+this page declares is unavailable: `isUnavailable` returns `true` for it, and
+any other expression that uses it shows nothing. The rest of the page is shown.
+
+Declare the wish on the page and pass its value to the part to avoid this
+limitation.
 
 Scope decides which state is selected. A confidentiality label limits who can
 read a value and follows it into derived results. Put the scope wrapper

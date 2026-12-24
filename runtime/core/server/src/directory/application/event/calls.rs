@@ -1295,7 +1295,6 @@ impl Live {
             self.application.homes.prepare_labels(
                 actor,
                 session.map(|peer| &peer.verified),
-                &installed.plan,
                 &mut store,
             )?;
             self.core = resume(store)?;
