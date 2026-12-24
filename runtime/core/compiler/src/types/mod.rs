@@ -489,8 +489,8 @@ pub(crate) struct Source<'a> {
     pub accesses: Map<u32, &'a StaticMemberExpression<'a>>,
     pub decls: Map<SymbolId, AstKind<'a>>,
 
-    /// The variable declarators, object properties and attributes of elements,
-    /// by their start.
+    /// The variable declarators, object properties, attributes of elements and
+    /// assignments, by their start.
     pub holders: Map<u32, AstKind<'a>>,
 
     pub origins: Map<SymbolId, Origin>,
@@ -538,7 +538,10 @@ impl<'a> Source<'a> {
     pub fn index(&mut self, node: AstKind<'a>, scopes: &oxc_semantic::Scoping) {
         if matches!(
             node,
-            AstKind::VariableDeclarator(_) | AstKind::ObjectProperty(_) | AstKind::JSXAttribute(_)
+            AstKind::VariableDeclarator(_)
+                | AstKind::ObjectProperty(_)
+                | AstKind::JSXAttribute(_)
+                | AstKind::AssignmentExpression(_)
         ) {
             self.holders.insert(node.span().start, node);
         }
