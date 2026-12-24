@@ -905,6 +905,15 @@ reading it stores nothing. So people can open a page that they have not used
 before, also after others have stored values. An optional wish for something in
 the home of a person without a home reads as `undefined`.
 
+A field of a list row can have its own scope, as in
+`items: Default<{ name: string; mine: PerUser<Default<string, "">> }[], []>`. A
+handler can give it a value in `push` or assign it later. The value then belongs
+to the person whom the handler runs for, or to their session if the field is
+`PerSession`. A person or a session without a value of its own reads the
+default, so such a field needs a `Default`. Everyone who can read the list sees
+that a new row exists, so `push` cannot give it a `Confidential` value that some
+of them may not read. Assign such a value after the `push`.
+
 **Submit a guarded draft.** A baker edits a public notice in
 `draft: PerSession<string | undefined>`. If the edit handler checks the
 issuer against shared state, the server can confirm an edit while a later
