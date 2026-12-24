@@ -8,6 +8,7 @@
  */
 
 import {
+  type AdmitsSender,
   type Default,
   handler,
   pattern,
@@ -55,7 +56,7 @@ const addScorecard = handler<
   });
 });
 
-const toggleHistory = handler<{ track: string }, HarnessState>(
+const toggleHistory = handler<AdmitsSender<{ track: string }>, HarnessState>(
   ({ track }, s) => {
     s.expandedScorecardTrack = s.expandedScorecardTrack === track ? "" : track;
   },

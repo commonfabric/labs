@@ -7,6 +7,7 @@ export const mixedDateFormatsSelectExactlyOneLatestCard = test(
   "selects exactly one latest scorecard and keeps history toggle accessible when ISO and free-form dates mix",
   (t) => {
     const owner = t.owner("Gideon");
+    const reader = t.reader("Alex");
     const view = MatrixScorecardsHarness({});
     return [
       // Exact 3-row mixed-date cycle test:
@@ -49,6 +50,11 @@ export const mixedDateFormatsSelectExactlyOneLatestCard = test(
       owner.presses(button("Toggle s2 run history", view)),
       owner.sees(view.expandedScorecardTrack, ""),
       owner.sees(control("note", "Earlier s2 run", view).count, 0),
+      // Read-only viewers can also expand history locally without mutating the owner's view.
+      reader.presses(button("Toggle s2 run history", view)),
+      reader.sees(view.expandedScorecardTrack, "s2"),
+      reader.sees(control("note", "Earlier s2 run", view).count, 2),
+      owner.sees(view.expandedScorecardTrack, ""),
     ];
   },
 );
