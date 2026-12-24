@@ -383,20 +383,18 @@ fn regexp_costs_the_same_for_each_unit_of_a_long_text() {
 #[cfg(feature = "text")]
 #[test]
 fn regexp_pays_for_each_different_row() {
-    let digits: String = (0..60_000_u32)
-        .map(|n| {
-            if (n * n / 7 + n / 3) % 5 < 2 {
-                'a'
-            } else {
-                'b'
-            }
+    let mut state = 1_u32;
+    let letters: String = (0..6_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            if state & (1 << 16) == 0 { 'a' } else { 'b' }
         })
         .collect();
     let args = || {
         vec![
-            Data::text("(?:a|b)*a(?:a|b){40}c"),
+            Data::text("(?:a|b){40}a"),
             Data::text(""),
-            Data::text(&digits),
+            Data::text(&letters),
         ]
     };
     let mut fuel = Fuel::new(1 << 20);

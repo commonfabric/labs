@@ -7,7 +7,7 @@
 //! character, and from the assertions that hold there. Positions that agree in
 //! these three have the same row, so a long text needs few of them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use super::{
     Fuel, Result,
@@ -303,10 +303,9 @@ impl<'a> Machine<'a> {
             let (kind, units) = match self.point(index) {
                 None => (0, 0),
                 Some((character, units)) => {
-                    let known = characters.get(&character.into()).copied();
-                    let kind = match known {
-                        Some(kind) => kind,
-                        None => {
+                    let kind = match characters.entry(character.into()) {
+                        Entry::Occupied(known) => *known.get(),
+                        Entry::Vacant(unknown) => {
                             fuel.charge(width as u64 + class_checks)?;
                             let atoms = self.atoms(index, character, units);
                             let new = kinds.len() as u32;
@@ -316,8 +315,7 @@ impl<'a> Machine<'a> {
                                 kinds.push(atoms);
                                 kind = new;
                             }
-                            characters.insert(character.into(), kind);
-                            kind
+                            *unknown.insert(kind)
                         }
                     };
                     (kind, units)
@@ -335,10 +333,13 @@ impl<'a> Machine<'a> {
             };
             // A text has at most 2^20 units, so it has fewer than 2^24 kinds.
             let step = u64::from(after) << 32 | u64::from(kind) << 8 | holds;
-            if let Some(&row) = steps.get(&step) {
-                self.rows[index] = row;
-                continue;
-            }
+            let step = match steps.entry(step) {
+                Entry::Occupied(known) => {
+                    self.rows[index] = *known.get();
+                    continue;
+                }
+                Entry::Vacant(unknown) => unknown,
+            };
             fuel.charge(4 * width as u64)?;
             self.matching = Some(std::mem::take(&mut kinds[kind as usize]));
             self.add_row(index);
@@ -356,7 +357,7 @@ impl<'a> Machine<'a> {
                 self.decisions.truncate(start);
                 self.rows[index] = row;
             }
-            steps.insert(step, self.rows[index]);
+            step.insert(self.rows[index]);
         }
         Ok(())
     }
@@ -648,7 +649,7 @@ fn random(state: &mut u32, limit: u32) -> u32 {
 /// Writes an expression over a few letters, with every part that can end a
 /// shared row: assertions, classes, repetitions, and characters of two units.
 #[cfg(test)]
-fn expression(state: &mut u32, depth: u32) -> String {
+fn expression(state: &mut u32, depth: u32, sets: bool) -> String {
     const ATOMS: [&str; 14] = [
         "a",
         "b",
@@ -665,21 +666,27 @@ fn expression(state: &mut u32, depth: u32) -> String {
         "$",
         "\\b",
     ];
+    // The flag `v` has classes that name whole texts and yet match only single
+    // characters.
+    const SETS: [&str; 3] = [r"[\w--\q{ab}]", r"[\q{ab|c}&&\w]", r"[[a-c]--[b]]"];
     const REPEATS: [&str; 7] = ["*", "+", "?", "*?", "+?", "{2}", "{1,3}"];
     let kind = if depth == 0 { 0 } else { random(state, 6) };
     if kind == 0 {
+        if sets && random(state, 3) == 0 {
+            return SETS[random(state, SETS.len() as u32) as usize].into();
+        }
         return ATOMS[random(state, ATOMS.len() as u32) as usize].into();
     }
-    let first = expression(state, depth - 1);
+    let first = expression(state, depth - 1, sets);
     match kind {
         1 => format!("({first})"),
-        2 => format!("(?:{first}|{})", expression(state, depth - 1)),
+        2 => format!("(?:{first}|{})", expression(state, depth - 1, sets)),
         3 => {
             let repeat = REPEATS[random(state, REPEATS.len() as u32) as usize];
             // An empty body cannot repeat, so a letter stands before it.
             format!("(?:c{first}|a){repeat}")
         }
-        _ => first + &expression(state, depth - 1),
+        _ => first + &expression(state, depth - 1, sets),
     }
 }
 
@@ -689,10 +696,10 @@ fn positions_that_share_a_row_have_the_decisions_of_their_own() {
     let mut state = 7;
     let mut shared = 0;
     for round in 0..4_000 {
-        let source: Vec<_> = expression(&mut state, 4).encode_utf16().collect();
-        let flags: Vec<_> = ["", "i", "m", "s", "u", "iu", "imsu"][round % 7]
-            .encode_utf16()
-            .collect();
+        let flags = ["", "i", "m", "s", "u", "iu", "imsu", "v", "iv"][round % 9];
+        let source = expression(&mut state, 4, flags.contains('v'));
+        let source: Vec<_> = source.encode_utf16().collect();
+        let flags: Vec<_> = flags.encode_utf16().collect();
         let Ok((node, flags, names)) = super::parse(&source, &flags) else {
             continue;
         };
@@ -701,8 +708,10 @@ fn positions_that_share_a_row_have_the_decisions_of_their_own() {
             text += LETTERS[random(&mut state, LETTERS.len() as u32) as usize];
         }
         let mut input: Vec<_> = text.encode_utf16().collect();
-        if round % 5 == 0 {
-            input.push(0xd834);
+        match round % 5 {
+            0 => input.push(0xd834),
+            1 => input.insert(0, 0xdd1e),
+            _ => {}
         }
         let mut own = Machine::undecided(node.clone(), &flags, &input, names.len());
         own.add_rows();

@@ -586,11 +586,13 @@ run's inputs and of nothing else.
   to the text's length times the expression's size. Finding every match of
   an expression in a text does not examine any part of the text twice for
   one state. Positions whose states have the same continuations share one row
-  of states. The charge is four units of fuel for each code unit of the text,
-  and four for each state in each different row. In a text of ordinary lines
-  the rows are few, so the size of the expression matters little. In the worst
-  text each position has a row of its own, and fuel pays for its memory too. A
-  class of whole texts, such as `\p{RGI_Emoji}`, has a row for each position.
+  of states. Each code unit of the text costs a few units of fuel. In
+  addition, each different character costs one for each state, and each
+  different pair of a character's kind and the row after it costs four for
+  each state. A text of ordinary lines has few such pairs, so the size of the
+  expression matters little. In the worst text each position has a row of its
+  own, and fuel pays for its memory too. A class of whole texts, such as
+  `\p{RGI_Emoji}`, needs a row for each position.
 - **CORE-72.** A run has a memory limit. Every value a run allocates is
   counted against it, and a single value has its own size limit and its
   own limit on how deep its records and arrays nest. A value past the

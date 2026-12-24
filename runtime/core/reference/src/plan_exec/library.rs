@@ -256,20 +256,32 @@ fn from_data(data: Data, label: &TimedLabel) -> Result<Value, RunFault> {
     })
 }
 
-/// Numbers the parts of a match, and its named groups, in their order.
+/// Numbers the parts of a match in their order.
 fn matched(data: Data, input: &Rc<Value>, label: &TimedLabel) -> Result<Value, RunFault> {
     let Data::Record(parts) = data else {
         return from_data(data, label);
     };
     let parts = (0..).zip(parts).map(|(id, (name, part))| {
         // The library leaves out the text of a match, which its caller has.
-        let mut part = Datum::new(matched(part, input, label)?, label.clone());
+        let mut part = Datum::new(numbered(part, label)?, label.clone());
         if name.iter().copied().eq("input".encode_utf16()) {
             part.value = input.clone();
         }
         Ok((id, part))
     });
     Ok(Value::Record(parts.collect::<Result<_, RunFault>>()?))
+}
+
+/// Numbers the named groups of a match, which are a record, in their order.
+fn numbered(part: Data, label: &TimedLabel) -> Result<Value, RunFault> {
+    let Data::Record(groups) = part else {
+        return from_data(part, label);
+    };
+    let groups = (0..).zip(groups).map(|(id, (_, group))| {
+        let group = from_data(group, label)?;
+        Ok((id, Datum::new(group, label.clone())))
+    });
+    Ok(Value::Record(groups.collect::<Result<_, RunFault>>()?))
 }
 
 fn text(value: &Value) -> Result<&Text, RunFault> {
@@ -511,7 +523,7 @@ mod tests {
         let text = |text: &str| datum(Value::Text(text.into()));
         let find = |op, input: &str, global| {
             let regex = Constant::Regex {
-                source: "(?<first>a)?(?<last>b)".into(),
+                source: "(?<first>a)?(?<input>b)".into(),
                 global,
                 ignore_case: false,
                 multiline: false,

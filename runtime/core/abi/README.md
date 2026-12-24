@@ -86,7 +86,8 @@ search and vector, boolean, JSON, array, map, set, and record. The string family
 exposes `compare`, `concat`, and `length`. Comparison returns an exact integer
 in the range −1 to 1. The numeric family exposes `add`, `subtract`, `multiply`,
 `divide`, `remainder`, `exp`, `log`, `log2`, `log10`, and `power`. The remaining
-families use the operation names from `oplib`. The reply includes the fuel used
+families use the operation names from `oplib`. A regexp match has no `input`,
+because the caller has the text. The reply includes the fuel used
 as `u64`, then one result value. A call allows 64 arguments and at most
 33,554,432 fuel units. Decoding charges a shared 8 MiB storage budget before
 allocating text or collection entries. Each value slot costs 64 bytes, and each

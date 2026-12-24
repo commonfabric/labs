@@ -299,7 +299,7 @@ mod tests {
             find(
                 BootstrapLibraryOp::RegExpMatch,
                 "xb",
-                "(?<first>a)?(?<last>b)",
+                "(?<first>a)?(?<input>b)",
                 false
             ),
             Value::Union {
