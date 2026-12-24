@@ -292,6 +292,40 @@ fn a_stored_source_keeps_a_lock_that_numbers_its_sites() {
     assert!(message.contains("/request/0"), "{message}");
 }
 
+/// An earlier compiler accepted two requests with one name. Such a source still
+/// names the others, and the author decides about these two.
+#[test]
+fn a_stored_source_names_no_requests_that_it_does_not_tell_apart() {
+    let third = r#"const third = once(speak, {text: "three"});"#;
+    let next = requests(&[FIRST, SECOND, third]);
+    let named = first(&next).updated_lock;
+    let old = numbered(
+        &named,
+        &[
+            (FIRST_SITE, "/request/0"),
+            (SECOND_SITE, "/request/1"),
+            ("/const:third/once:say", "/request/2"),
+        ],
+    );
+    let stored = notes(
+        &[FIRST],
+        r#"{first.pending}{once(speak, {text: "two"}).pending}{once(speak, {text: "three"}).pending}"#,
+    );
+    let same = compiled(compile(&stored, Some(&old), LockMode::Stored));
+    assert_eq!(same.updated_lock, old);
+
+    let names = compiled(compile(&stored, Some(&old), LockMode::NameSites)).updated_lock;
+    let mut taken = old.clone();
+    taken.take_site_names(&names, &BTreeMap::new());
+    assert_eq!(numbers(&taken, FIRST_SITE), numbers(&named, FIRST_SITE));
+    for site in ["/request/1", "/request/2"] {
+        assert_eq!(numbers(&taken, site), numbers(&old, site));
+    }
+    let message = refused(compile(&next, Some(&taken), LockMode::Update), "PLAN-11");
+    assert!(message.contains("/request/1"), "{message}");
+    assert!(!message.contains("/request/0"), "{message}");
+}
+
 /// The lock does not show which request had the number, also if there is one.
 #[test]
 fn a_number_goes_to_no_request_without_the_source_of_the_lock() {
