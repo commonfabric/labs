@@ -97,8 +97,9 @@ impl QueryOutput {
         Self::array_rows(identity, collection, input, &array, false)
     }
 
-    // Only a direct projection carries provider occurrence identities.
-    // Ordinary arrays can repeat a copied element at several positions.
+    // A row that an instance reads from another one keeps its identity there.
+    // A list that the other instance puts together can hold a row twice. The
+    // second time it is known by its position.
     pub(super) fn array_rows(
         identity: &SpaceIdentity,
         collection: Id,
@@ -109,11 +110,14 @@ impl QueryOutput {
         let Value::Array(items) = &*array.value else {
             return None;
         };
+        let mut seen = std::collections::BTreeSet::new();
         let rows = items
             .iter()
             .enumerate()
             .map(|(index, record)| {
-                let occurrence = record.query_cursor().filter(|_| member);
+                let occurrence = record
+                    .query_cursor()
+                    .filter(|cursor| member && seen.insert(cursor.id));
                 OutputRow {
                     id: mint(
                         identity,
@@ -1434,6 +1438,7 @@ impl Read<'_, '_> {
                     .space_members(
                         self.evaluator.session,
                         target.as_ref().map(|d| d.value.as_ref()),
+                        self.labels,
                     )
                     .map_err(|_| Refusal::Refused)?;
                 self.observe(&list.label)?;
@@ -1473,16 +1478,23 @@ impl Read<'_, '_> {
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(source) = self.evaluator.world.member_arrays.get(input) {
                     use crate::runtime::ArraySource;
+                    let named;
                     let (handle, array, member) = match source {
-                        ArraySource::Member(handle, interface, field) => (
-                            *handle,
-                            self.evaluator
+                        ArraySource::Member(handle, interface, field, mark) => {
+                            let array = self
+                                .evaluator
                                 .world
                                 .member_values
                                 .get(&(*handle, *interface, Some(*field)))
-                                .ok_or(Refusal::Refused)?,
-                            true,
-                        ),
+                                .ok_or(Refusal::Refused)?;
+                            let mut value = array.clone();
+                            value.label = self
+                                .labels
+                                .observe(&array.label, mark)
+                                .map_err(|_| Refusal::Refused)?;
+                            named = value;
+                            (*handle, &named, true)
+                        }
                         ArraySource::Passed(handle, value) => (*handle, value, true),
                         ArraySource::Capture(parent, value) => (*parent, value, false),
                     };
@@ -3305,21 +3317,11 @@ impl Evaluator<'_> {
                         .contains_key(&(id, parameter.id))
                     && self.plan.inputs[&input].wish.is_some() =>
             {
-                let value = match self.wish(input, labels) {
-                    Ok(value) => value,
-                    Err(crate::wish::Unavailable::Integrity)
-                        if matches!(
-                            self.plan.types[parameter.ty.0 as usize],
-                            TypeDef::Optional { .. }
-                        ) =>
-                    {
-                        Datum::new(Value::Undefined, labels.public())
-                    }
-                    Err(_) => {
-                        Datum::new(Value::Reason(UnavailableReason::Refused), labels.public())
-                    }
-                };
-                Some(value)
+                let optional = matches!(
+                    self.plan.types[parameter.ty.0 as usize],
+                    TypeDef::Optional { .. }
+                );
+                Some(self.looked_up(input, optional, labels))
             }
             ParameterSource::Input { input } if self.world.inputs.contains_key(&input) => {
                 Some(self.input(input, labels)?)
@@ -3574,6 +3576,35 @@ mod tests {
             assert_eq!(index.probe(i, total), Some((pairs.as_slice(), cost)));
             assert!(index.probe(i, total - 1).is_none());
         }
+    }
+
+    // A browser gives no row an identity of its own.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_row_that_a_list_holds_twice_keeps_its_identity_once() {
+        let id = |n: u8| Id::from_bytes([n; 32]);
+        let row = |n: u8| {
+            let mut row = Datum::new(Value::Int(n.into()), LabelDictionary::new().public());
+            row.set_occurrence(id(n), 0);
+            row
+        };
+        let list = |rows: &[u8]| {
+            let rows = rows.iter().map(|&n| row(n)).collect();
+            let list = Datum::new(Value::Array(rows), LabelDictionary::new().public());
+            let space = SpaceIdentity::new(&[1; 32]);
+            let output = QueryOutput::array_rows(&space, id(9), InputId(0), &list, true).unwrap();
+            output
+                .rows
+                .into_iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+        };
+        let [first, second] = list(&[1, 2])[..] else {
+            panic!("Expected two rows")
+        };
+        let again = list(&[2, 1, 2]);
+        assert_eq!(again[..2], [second, first]);
+        assert!(!again[..2].contains(&again[2]));
     }
 
     #[test]

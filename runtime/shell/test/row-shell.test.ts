@@ -5,8 +5,8 @@ import { FakeTime } from "@std/testing/time";
 import {
   type Deployment,
   type DeviceConnection,
-  DeviceHandshakeInterrupted,
   DeviceIdentity,
+  DirectoryBusy,
   hostChannel,
   hostProofBytes,
   RowDisconnected,
@@ -38,7 +38,6 @@ import {
   verifySignature,
 } from "../../client/src/identity/mod.ts";
 import {
-  connectionRecovery,
   identityConnections,
   matchesDelegation,
   openingAddress,
@@ -59,7 +58,11 @@ import {
   showUnconfirmed,
   startSession,
 } from "../src/row/mod.ts";
-import { registrationStatus } from "../src/row/panels.ts";
+import {
+  describeRunnable,
+  empty,
+  registrationStatus,
+} from "../src/row/panels.ts";
 import { previewExport } from "../src/row/pattern-history.ts";
 import { proposalEvent } from "../src/row/proposals.ts";
 import { deviceLogin, openEnrolledConnection } from "../src/row/sign-in.ts";
@@ -580,6 +583,60 @@ describe("previewExport()", () => {
   });
 });
 
+describe("describeRunnable()", () => {
+  it("says so only for an instance that the server cannot run", async () => {
+    using _browser = browser();
+    const panel = new Control();
+    const describe = (error: Error) =>
+      describeRunnable(
+        panel as unknown as HTMLElement,
+        { describe: () => Promise.reject(error) },
+        "page",
+      );
+    await expect(describe(new RowUnavailable("Request refused"))).rejects
+      .toThrow("Request refused");
+    expect(panel.children).toEqual([]);
+    const stopped = new RowUnavailable("Request refused", "unavailable");
+    expect(await describe(stopped)).toBeUndefined();
+    expect(panel.children.map((line) => line.textContent)).toEqual([
+      "This page is not available right now",
+      "The server cannot run it. Its data has not changed.",
+    ]);
+  });
+});
+
+describe("empty()", () => {
+  it("offers to set the root only where the space lists its patterns", async () => {
+    using _browser = browser();
+    const row = (field: number, id: number) => {
+      const value = { kind: "bytes", value: new Uint8Array(32).fill(id) };
+      return { kind: "update", fields: new Map([[field, { value }]]) };
+    };
+    const offered = async (exports: { name: string }[]) => {
+      const panel = new Control();
+      // The space's root pattern is 7. It also has the pattern 8.
+      const driver = {
+        describe: () => Promise.resolve({ exports }),
+        read: (view: number) =>
+          Promise.resolve({
+            edits: view === 2 ? [row(2, 7)] : [row(1, 8), row(1, 7)],
+          }),
+      };
+      await empty(
+        panel as unknown as HTMLElement,
+        driver as unknown as Parameters<typeof empty>[1],
+        "space",
+      );
+      return panel.children.map((line) => line.textContent)
+        .filter((text) => text.startsWith("Set root"));
+    };
+    expect(await offered([])).toEqual([]);
+    expect(await offered([{ name: "lineages" }])).toEqual([
+      "Set root " + "07".repeat(32),
+    ]);
+  });
+});
+
 describe("registrationStatus()", () => {
   it("reports a background rejection before the panel is ready and skips Home", async () => {
     const recording = Promise.withResolvers<boolean>();
@@ -723,89 +780,6 @@ describe("showEnd()", () => {
     } finally {
       restore();
     }
-  });
-});
-
-describe("connectionRecovery()", () => {
-  /** A page whose connections and boots the test settles by hand. */
-  function lostPage() {
-    const connection = () => ({
-      socket: { readyState: Number(WebSocket.OPEN) },
-    });
-    const page = {
-      connection: connection(),
-      closed: false,
-      delays: [] as (number | undefined)[],
-      boots: [] as PromiseWithResolvers<void>[],
-      connect: () => page.connection = connection(),
-    };
-    const reconnect = connectionRecovery({
-      boot() {
-        const boot = Promise.withResolvers<void>();
-        page.boots.push(boot);
-        return boot.promise;
-      },
-      closed: () => page.closed,
-      primary: () => page.connection,
-      refresh(delay) {
-        page.delays.push(delay);
-        return Promise.resolve();
-      },
-    });
-    /** Starts a recovery and waits until it boots the session. */
-    async function recover(delay?: number) {
-      const recovered = reconnect(delay);
-      await Promise.resolve();
-      return { recovered };
-    }
-    return { page, recover };
-  }
-  const lost = new Error("The connection closed");
-
-  it("goes on when an older recovery fails after a newer one has connected (T-CONN-10)", async () => {
-    const { page, recover } = lostPage();
-    const older = await recover();
-    page.connect();
-    const newer = await recover();
-    page.connect();
-    page.boots[1].resolve();
-    await newer.recovered;
-    page.boots[0].reject(lost);
-    await older.recovered;
-    expect(page.boots).toHaveLength(2);
-  });
-
-  it("leaves a lost newer connection to its own recovery (T-CONN-10)", async () => {
-    const { page, recover } = lostPage();
-    const { recovered } = await recover();
-    page.connect().socket.readyState = WebSocket.CLOSED;
-    page.boots[0].reject(lost);
-    await recovered;
-    expect(page.boots).toHaveLength(1);
-  });
-
-  it("fails when the page cannot go on, on an open connection or on none", async () => {
-    for (const connected of [true, false]) {
-      const { page, recover } = lostPage();
-      const { recovered } = await recover();
-      if (connected) page.connect();
-      page.boots[0].reject(lost);
-      await expect(recovered).rejects.toThrow("The connection closed");
-    }
-  });
-
-  it("tries again after an interrupted handshake, and waits longer each time", async () => {
-    const { page, recover } = lostPage();
-    const { recovered } = await recover(5);
-    for (const count of [1, 2, 3]) {
-      page.boots[count - 1].reject(new DeviceHandshakeInterrupted());
-      while (page.boots.length === count) await Promise.resolve();
-    }
-    expect(page.delays).toEqual([5, 250, 500, 1000]);
-    page.closed = true;
-    page.boots[3].reject(new DeviceHandshakeInterrupted());
-    await recovered;
-    expect(page.boots).toHaveLength(4);
   });
 });
 
@@ -1803,12 +1777,11 @@ describe("Row shell browser", () => {
       expect(first.isClosed()).toBe(false);
     }
 
-    // 4. Distributed router where probe returns notFound/unavailable or throws
+    // 4. Distributed router where probe returns notFound or throws
     //    RowUnavailable/RowDisconnected: closes first socket, runs registerHome, reconnects.
     for (
       const probeResult of [
         () => Promise.resolve({ kind: "notFound" }),
-        () => Promise.resolve({ kind: "unavailable" }),
         () => Promise.reject(new RowUnavailable("refused")),
         () => Promise.reject(new RowDisconnected("closed")),
       ]
@@ -1914,6 +1887,84 @@ describe("Row shell browser", () => {
         }),
       ).rejects.toThrow("authentication");
       expect(established).toBe(0);
+    }
+  });
+
+  describe("openEnrolledConnection() with a parked personal space", () => {
+    /** Signs in while the probe of the space gives `answers`, then the last. */
+    function enroll(...answers: ({ kind: string } | Error)[]) {
+      const root = new SigningKey();
+      let probes = 0;
+      let established = 0;
+      const connection = {
+        socket: { close() {} },
+        welcome: { offers: ["base"] },
+        driver: {
+          resolve() {
+            const answer = answers[Math.min(probes++, answers.length - 1)];
+            return answer instanceof Error
+              ? Promise.reject(answer)
+              : Promise.resolve(answer);
+          },
+        },
+      } as unknown as DeviceConnection;
+      const result = openEnrolledConnection(
+        {
+          base: new URL("https://watershed.example/"),
+          identity: new SigningKey().did,
+        },
+        root,
+        { principal: root.did } as unknown as DeviceIdentity,
+        false,
+        {
+          connect: () => Promise.resolve(connection),
+          establish: () => {
+            established++;
+            return Promise.resolve();
+          },
+        },
+      );
+      return {
+        connection,
+        result,
+        probes: () => probes,
+        established: () => established,
+      };
+    }
+
+    /** Advances the clock from one wait to the next until `result` is there. */
+    async function elapse<T>(time: FakeTime, result: Promise<T>) {
+      let waiting = true;
+      const done = result.finally(() => waiting = false);
+      while (waiting) await time.nextAsync();
+      return done;
+    }
+
+    const waking = { kind: "unavailable", retryAfterMs: 250 };
+
+    it("returns the first connection once the space is awake", async () => {
+      using time = new FakeTime();
+      const { connection, result, probes, established } = enroll(
+        new DirectoryBusy(),
+        waking,
+        new DirectoryBusy(),
+        { kind: "found" },
+      );
+      expect(await elapse(time, result)).toBe(connection);
+      expect(probes()).toBe(4);
+      expect(established()).toBe(0);
+    });
+
+    for (const answer of [new DirectoryBusy(), waking]) {
+      const name = answer instanceof Error ? "busy" : answer.kind;
+      it(`throws \`DirectoryBusy\` if the space stays \`${name}\``, async () => {
+        using time = new FakeTime();
+        const { result, probes, established } = enroll(answer);
+        const failed = await elapse(time, result.catch((error) => error));
+        expect(failed).toBeInstanceOf(DirectoryBusy);
+        expect(probes()).toBeGreaterThan(2);
+        expect(established()).toBe(0);
+      });
     }
   });
 

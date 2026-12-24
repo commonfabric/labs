@@ -9,13 +9,19 @@ import { didFromDigest } from "@commonfabric/lib-shell/row";
 
 import {
   type Control,
+  decodeClientMessage,
   decodeServerMessage,
   encodeControl,
+  encodeMessage,
   FrameReader,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { chrome, type Page } from "../../client/integration/browser.ts";
+import {
+  chrome,
+  type Page,
+  type WebSocketRoute,
+} from "../../client/integration/browser.ts";
 import {
   createSpace,
   instantiate,
@@ -290,6 +296,16 @@ async function exerciseInstance(
   );
 }
 
+/** Reads the subscription to a view that a page sends in `payload`. */
+function viewRequest(payload: string | Uint8Array) {
+  if (typeof payload === "string") return;
+  const bytes = new Uint8Array(payload);
+  // Handshakes and signed messages have formats of their own.
+  if (bytes[5] >= 13 && bytes[5] <= 19 || bytes[5] === 41) return;
+  const message = decodeClientMessage(bytes);
+  return message.kind === "subscribe" ? message : undefined;
+}
+
 /** Waits until the server has answered every action made on the page. */
 function settled(page: Page) {
   return page.evaluate(() =>
@@ -369,6 +385,99 @@ describe("directory instances", { ignore: unavailable }, () => {
         expect(await draft.inputValue()).toBe("");
         await save.click();
         await page.locator('p:text-is("No draft")').waitFor();
+      },
+    );
+  });
+  it("keeps the tab's draft and the page when the connection drops", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page) => {
+        const draft = page.locator("cf-input input");
+        // The page has stored the identity once it shows the pattern.
+        await draft.waitFor();
+        const sockets: WebSocketRoute[] = [];
+        let online = Promise.resolve();
+        await page.routeWebSocket(/\/ws$/, async (route) => {
+          await online;
+          route.connectToServer();
+          sockets.push(route);
+        });
+        await page.reload();
+        await draft.pressSequentially("Milk");
+        const shown = page.locator('span:text-is("Milk")');
+        await shown.waitFor();
+        await shown.evaluate((span) => span.dataset.drawn = "once");
+        const kept = page.locator("span[data-drawn=once]");
+        const save = page.getByRole("button", { name: "Save draft" });
+        const interruption = page.getByText("Connection interrupted.");
+        const drop = async () => {
+          const before = sockets.length;
+          await Promise.all(sockets.splice(0, before).map((s) => s.close()));
+          return before;
+        };
+
+        // A press waits for the connection, and the server gets the draft.
+        const back = Promise.withResolvers<void>();
+        online = back.promise;
+        expect(await drop()).toBe(1);
+        await interruption.waitFor();
+        expect(await kept.textContent()).toBe("Milk");
+        expect(await draft.inputValue()).toBe("Milk");
+        await save.click();
+        back.resolve();
+        await page.locator('p:text-is("Milk")').waitFor();
+        await interruption.waitFor({ state: "detached" });
+        await kept.and(page.locator('span:text-is("")')).waitFor({
+          state: "attached",
+        });
+
+        // The same view follows the next connection too, and the panels
+        // around it read from the new connection.
+        await draft.pressSequentially("Bread");
+        await page.locator('span:text-is("Bread")').waitFor();
+        const again = Promise.withResolvers<void>();
+        online = again.promise;
+        expect(await drop()).toBe(1);
+        await interruption.waitFor();
+        again.resolve();
+        await interruption.waitFor({ state: "detached" });
+        await page.evaluate(() =>
+          (globalThis as typeof globalThis & {
+            commonfabric: { viewSettled(): Promise<void> };
+          }).commonfabric.viewSettled()
+        );
+        expect(await kept.textContent()).toBe("Bread");
+        expect(await draft.inputValue()).toBe("Bread");
+        await save.click();
+        await page.locator('p:text-is("Bread")').waitFor();
+        await page.getByRole("link", { name: "History" }).click();
+        await page.getByLabel("History position").waitFor();
+        expect(await kept.count()).toBe(1);
+        await page.reload();
+        await page.locator('p:text-is("Bread")').waitFor();
+      },
+    );
+  });
+  it("keeps every letter that a person types before the server answers", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page) => {
+        const draft = page.locator("cf-input input");
+        await draft.waitFor();
+        // Each answer arrives several letters after the one it belongs to.
+        await page.routeWebSocket(/./, (socket) => {
+          const server = socket.connectToServer();
+          server.onMessage((message) => {
+            setTimeout(() => socket.send(message), 300);
+          });
+        });
+        await page.reload();
+        const text = "Milk and honey";
+        await draft.pressSequentially(text, { delay: 60 });
+        expect(await draft.inputValue()).toBe(text);
+        await page.getByRole("button", { name: "Save draft" }).click();
+        await page.locator(`p:text-is("${text}")`).waitFor();
+        expect(await draft.inputValue()).toBe("");
       },
     );
   });
@@ -568,14 +677,16 @@ describe("directory instances", { ignore: unavailable }, () => {
         socket.protocol = "ws:";
         const withheld = Promise.withResolvers<() => void>();
         const closing = Promise.withResolvers<() => void>();
-        let state: "open" | "withholding" | "lost" = "open";
+        let state: "open" | "withholding" | "lost" | "refused" = "open";
         await page.routeWebSocket(socket.href, (route) => {
           const server = route.connectToServer();
           const close = () => {
             route.close();
             server.close();
           };
-          if (state === "lost") route.onClose(() => closing.resolve(close));
+          if (state === "refused") {
+            route.onClose(() => closing.resolve(close));
+          }
           route.onMessage((message) => {
             if (
               state === "withholding" &&
@@ -583,6 +694,20 @@ describe("directory instances", { ignore: unavailable }, () => {
             ) {
               state = "lost";
               withheld.resolve(close);
+              return;
+            }
+            // The page draws itself again when the server refuses the view
+            // that it moves to the new connection.
+            const request = state === "lost" && viewRequest(message);
+            if (request && request.instance === instance) {
+              state = "refused";
+              route.send(Buffer.from(encodeMessage({
+                kind: "refusal",
+                seq: 1n,
+                subId: request.subId,
+                requestId: request.requestId,
+                reason: "refused",
+              })));
             } else server.send(message);
           });
           server.onMessage((message) => route.send(message));
@@ -594,7 +719,7 @@ describe("directory instances", { ignore: unavailable }, () => {
         state = "withholding";
         await page.getByRole("button", { name: "Add item" }).click();
         const lose = await withheld.promise;
-        // The page fails after its new connection has opened.
+        // The page cannot be drawn again on an open connection.
         await page.evaluate(() => {
           globalThis.IntersectionObserver = class {
             constructor() {

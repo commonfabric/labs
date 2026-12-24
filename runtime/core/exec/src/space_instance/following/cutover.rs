@@ -253,13 +253,7 @@ impl SpaceInstance {
         else {
             return Err(INVALID);
         };
-        Ok(Some((
-            lock.clone(),
-            imports
-                .chunks_exact(32)
-                .map(|b| b.try_into().unwrap())
-                .collect(),
-        )))
+        Ok(Some((lock.clone(), imports.as_chunks::<32>().0.to_vec())))
     }
 
     pub fn lineage_imports(&self, saved: Saved) -> binding::Result<Vec<Hash>> {
@@ -280,10 +274,7 @@ impl SpaceInstance {
         if hashes.len() % 32 != 0 {
             return Err(INVALID);
         }
-        Ok(hashes
-            .chunks_exact(32)
-            .map(|h| h.try_into().unwrap())
-            .collect())
+        Ok(hashes.as_chunks::<32>().0.to_vec())
     }
 
     pub fn lineage_lock(&self, lineage: LineageId) -> binding::Result<Option<Vec<u8>>> {
