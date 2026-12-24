@@ -1030,6 +1030,16 @@ describe("RowDriver", () => {
         expect(invalid.reason.class).toBe("invalid");
         if (denied.kind !== "refused") throw new Error(denied.kind);
         expect(denied.reason.class).toBe("evidence");
+        const reserved = await driver.spaceInstance();
+        const exports = (await driver.describe(reserved)).exports;
+        const history = exports.find((e) => e.kind !== "verb" && e.id === 10);
+        if (!history || history.kind === "verb") {
+          throw new Error("Expected the history of the space");
+        }
+        const ticks = await driver.history();
+        expect(ticks.length).toBeGreaterThan(0);
+        const items = await driver.list(history, { instance: reserved });
+        expect(items).toHaveLength(ticks.length);
         driver.unsubscribe(1);
         const pending = driver.receive();
         await Promise.all([

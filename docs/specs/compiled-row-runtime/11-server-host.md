@@ -34,8 +34,10 @@ One process serves many spaces. Its threads are of five kinds:
 | Network | Accept connections, read and write frames, authenticate sessions | Enter the core for a space's write |
 | Space workers | Run a space's turn: take its queued events as one batch, run them, commit | Run two turns of one space at once |
 | Readers | Serve `read` at a durable position from the memory image or from SQLite | Wait for a space worker |
-| Timer | Fire the frame tick, due rules, lease renewals, and idle parking | Run pattern code |
+| Timer | Fire the frame tick, due rules, lease renewals, and idle parking. Open a space whose calls are due, and evaluate them | Take an event from a session |
 | Compile workers | Compile a bundle a session sent, or start and watch the child process that compiles it | Enter the core, or run inside a space's turn |
+
+Each thread that may run pattern code has a stack of 8 MiB.
 
 - **SERVER-1.** A space with queued work is one entry on a shared run queue.
   Any space worker may take it. A flag on the space keeps two workers from
@@ -425,9 +427,9 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   the delay. The server's log records each fencing, with its cause, and each
   reopening. It names the space by its redacted identifier, and attempts that
   fail with the same cause add no lines. Reopening a space resumes the queued
-  rules that its fence kept from running, under the writer's session while
-  that session lasts. It starts no rule that another wave already holds, such
-  as one that waits for its budget.
+  rules that its fence kept from running, with the session of the person whose
+  commit queued them while that session lasts. It starts no rule that another
+  wave already holds, such as one that waits for its budget.
 - **SERVER-65.** The server cannot tell whether a fenced space holds an event,
   because the turn that failed may have committed it. It answers `busy` with a
   delay to every event, saved pattern, subscription, review, and query, and
@@ -755,7 +757,7 @@ relies on are taken outside the code they measure:
   request is told to try again. A space whose recovery checks keep failing
   stays fenced, and one that SQLite reports as damaged is not tried again. A
   rule whose source failed after its commit fires once when the source has
-  reopened, and a rule that waits for its budget keeps its writer when an
+  reopened, and a rule that waits for its budget keeps its principal when an
   unrelated space reopens.
 
 ## Interfaces to other modules
