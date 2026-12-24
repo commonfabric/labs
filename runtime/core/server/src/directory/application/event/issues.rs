@@ -75,6 +75,15 @@ struct RefusedCall {
     call: HeldCall,
 }
 
+/// What the instance of a call says when its event is refused.
+enum Record {
+    Found(Box<RefusedCall>),
+    /// The instance has no such call any more.
+    Gone,
+    /// This build refuses the plan of the instance.
+    Unloaded,
+}
+
 /// What the refusals of events that waited changed.
 #[derive(Default)]
 struct Refusals {
@@ -85,6 +94,9 @@ struct Refusals {
     /// The events over the allowance of their rule, and when it renews.
     waiting: BTreeSet<Vec<u8>>,
     deadline: Option<u64>,
+    /// The instances with a call that keeps its event, because this build refuses
+    /// their plan (LIFE-98).
+    unloaded: BTreeSet<[u8; 32]>,
 }
 
 impl Refusals {
@@ -196,7 +208,7 @@ impl Live {
         installed: &InstancePlan,
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
-        let plan: (&ExecutablePlan, _) = (&installed.plan, installed.hash);
+        let plan = (&**installed.plan, installed.hash);
         self.stage_issue_scan(source, person, instance, plan, overlay)
     }
 
@@ -349,7 +361,11 @@ impl Live {
             };
             let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
-            let installed = self.installed_plan(key, hash)?;
+            let installed = match self.installed_plan(key, hash)? {
+                Delayed::Ready(installed) => Some(installed),
+                Delayed::Refused => continue,
+                Delayed::Gone => None,
+            };
             let readable = self.reads_instance(key, actor)?;
             // The events of a person need that person's access. The other
             // events of the instance run as its creator.
@@ -370,6 +386,10 @@ impl Live {
                 let calls = restore::held_calls(self.core.store().path(), &held)?;
                 let refusals;
                 (self, refusals) = self.refuse_issues(&scan.writer, calls, settings)?;
+                // The scan waits for a plan that this build accepts.
+                if !refusals.unloaded.is_empty() {
+                    continue;
+                }
                 deadline = refusals.deadline;
                 waiting = refusals.waiting;
                 if !refusals.instances.is_empty() {
@@ -495,6 +515,15 @@ impl Live {
     }
 }
 
+/// When a queued rule that did not finish runs again.
+#[derive(Clone, Copy)]
+pub(in crate::directory) enum RuleRetry {
+    At(u64),
+    /// When an instance of the space, whose plan this build refuses, may have
+    /// another one (LIFE-98).
+    Reopened,
+}
+
 /// A change of another space, for which rules run here.
 struct Remote<'a> {
     cause: i64,
@@ -517,6 +546,8 @@ struct Evaluated {
     retry: Option<u64>,
     /// The spaces for whose turns a rule waits.
     busy: BTreeSet<SpaceId>,
+    /// The instances whose rules wait for a plan that this build accepts.
+    waiting: BTreeSet<[u8; 32]>,
     /// Whether a rule that runs as a person did not run.
     unrun: bool,
 }
@@ -536,12 +567,13 @@ impl Live {
         current: bool,
         held: &BTreeSet<SpaceId>,
         settings: &CreationPolicy,
-    ) -> HostResult<(Self, Option<u64>, BTreeSet<SpaceId>)> {
+    ) -> HostResult<(Self, Option<RuleRetry>, BTreeSet<SpaceId>)> {
         let evaluated;
         (self, evaluated) = self.evaluate_cause(cause, peer, current, held, settings)?;
         let Evaluated {
             mut retry,
             mut busy,
+            mut waiting,
             unrun,
         } = evaluated;
         // The events that the change made due use the allowance first. The rest is
@@ -550,32 +582,35 @@ impl Live {
         let time = self.issue_time()?;
         if !busy.is_empty() || retry.is_some_and(|at| i64::try_from(at).is_ok_and(|at| at <= time))
         {
-            return Ok((self, retry, busy));
+            return Ok((self, retry.map(RuleRetry::At), busy));
         }
         let path = self.core.store().path();
-        let earlier = restore::replaced_issues(path, cause.id)?;
-        let left = if retry.is_some() {
-            earlier.clone()
+        let replaced = restore::replaced_issues(path, cause.id)?;
+        let earlier = replaced.iter().copied().collect::<HashSet<_>>();
+        let mut left = if retry.is_some() {
+            replaced
         } else {
             if !self.core.store().queued_issues(cause.id)?.is_empty() {
                 restore::release_issues(path, Holder::Cause(cause.id))?;
             }
             // A newer projection may have withdrawn a deferred candidate.
-            let mut left = self.core.store().queued_issues(cause.id)?;
-            if unrun && left.is_empty() {
-                left.push(EventTarget {
-                    instance: self.instance,
-                    handler: ISSUE_SCAN,
-                    owning_row: None,
-                });
-            }
-            left
+            self.core.store().queued_issues(cause.id)?
         };
+        let unsent = unrun && retry.is_none() && left.is_empty();
+        // The events that this change made due in an instance that did not run stay.
+        left.retain(|target| !waiting.contains(&target.instance) || earlier.contains(target));
+        if unsent {
+            left.push(EventTarget {
+                instance: self.instance,
+                handler: ISSUE_SCAN,
+                owning_row: None,
+            });
+        }
         // What the refusals of earlier changes record says nothing about this one.
-        let earlier = earlier.into_iter().collect::<HashSet<_>>();
         let unrecorded = unrun && left.iter().all(|target| earlier.contains(target));
         let refusals;
         (self, refusals) = self.refuse_issues(&cause.writer, left, settings)?;
+        waiting.extend(&refusals.unloaded);
         if !refusals.instances.is_empty() {
             for instance in refusals.instances {
                 self.publish_response(instance)?;
@@ -590,13 +625,17 @@ impl Live {
             (self, evaluated) = self.evaluate_cause(&after, peer, current, held, settings)?;
             Evaluated { retry, busy, .. } = evaluated;
             // Another space can have its turn before this one refuses more.
-            if retry.is_none()
-                && (unrecorded || !self.core.store().queued_issues(cause.id)?.is_empty())
-            {
+            let mut queued = self.core.store().queued_issues(cause.id)?;
+            queued.retain(|target| !waiting.contains(&target.instance));
+            if retry.is_none() && (unrecorded || !queued.is_empty()) {
                 retry = Some(refusals.deadline.unwrap_or_else(now));
             }
         }
         let retry = retry.into_iter().chain(refusals.deadline).min();
+        let reopened = busy.is_empty() && !waiting.is_empty();
+        let retry = retry
+            .map(RuleRetry::At)
+            .or(reopened.then_some(RuleRetry::Reopened));
         Ok((self, retry, busy))
     }
 
@@ -621,6 +660,7 @@ impl Live {
         let admitted = current && may_write;
         let mut unrun = !current;
         let mut retry = None;
+        let mut waiting = BTreeSet::new();
         let mut busy = BTreeSet::new();
         let mut watching = BTreeSet::new();
         let mut unknown = BTreeSet::new();
@@ -631,22 +671,34 @@ impl Live {
             };
             let installed = self.installed_plan(id, row.plan)?;
             let readable = self.reads_instance(id, actor)?;
-            let Some(installed) = installed else {
-                // Another version of the server can accept the plan.
-                unknown.insert(*id.as_bytes());
-                continue;
+            let person = (admitted && readable).then_some((actor, peer));
+            let mut fires = |plan: &ExecutablePlan| {
+                let personal = runs(plan, true, |scope| scope == Scope::PerSpace);
+                unrun |= personal && !admitted;
+                // A writer can be between its commit and the queue. This is
+                // certain with the turn of the source.
+                if personal && may_write && !current && !held.contains(&cause.cut.source) {
+                    busy.insert(cause.cut.source);
+                }
+                personal && person.is_some() || runs(plan, false, |_| true)
+            };
+            let installed = match installed {
+                Delayed::Ready(installed) => installed,
+                other => {
+                    // What the rules read stays recorded for the plan's return.
+                    unknown.insert(*id.as_bytes());
+                    if matches!(other, Delayed::Refused) {
+                        let plan = self.core.executable_bytes(row.plan)?;
+                        let plan = plan.and_then(|bytes| declared(row.plan, &bytes));
+                        if plan.is_none_or(|plan| fires(&plan)) {
+                            waiting.insert(*id.as_bytes());
+                        }
+                    }
+                    continue;
+                }
             };
             watching.extend(sources::watching(id, &installed.plan));
-            let person = (admitted && readable).then_some((actor, peer));
-            let personal = runs(&installed.plan, true, |scope| scope == Scope::PerSpace);
-            unrun |= personal && !admitted;
-            // A writer can be between its commit and the queue. This is certain
-            // with the turn of the source.
-            if personal && may_write && !current && !held.contains(&cause.cut.source) {
-                busy.insert(cause.cut.source);
-            }
-            let by_person = personal && person.is_some();
-            if !by_person && !runs(&installed.plan, false, |_| true) {
+            if !fires(&installed.plan) {
                 continue;
             }
             let target = *id.as_bytes();
@@ -675,7 +727,15 @@ impl Live {
             }
         }
         self.forget_sources(&watching, &unknown)?;
-        Ok((self, Evaluated { retry, busy, unrun }))
+        Ok((
+            self,
+            Evaluated {
+                retry,
+                busy,
+                waiting,
+                unrun,
+            },
+        ))
     }
 
     /// Whether an evaluation has to wait for one of the `busy` spaces. If the
@@ -759,7 +819,14 @@ impl Live {
             let actor = writer.actor;
             let held = call.is_some();
             let call = match call.zip(target.owning_row) {
-                Some((call, marker)) => self.refused_call(target.instance, marker, call)?,
+                Some((call, marker)) => match self.refused_call(target.instance, marker, call)? {
+                    Record::Found(call) => Some(*call),
+                    Record::Gone => None,
+                    Record::Unloaded => {
+                        refusals.unloaded.insert(target.instance);
+                        continue;
+                    }
+                },
                 None => None,
             };
             if let Some(call) = &call
@@ -908,32 +975,35 @@ impl Live {
         Ok(usage)
     }
 
-    /// Where to record that `call` was refused, or none if the plan of `instance`
-    /// has no such call any more.
+    /// Where to record that `call` was refused.
     fn refused_call(
         &self,
         instance: [u8; 32],
         marker: [u8; 32],
         call: HeldCall,
-    ) -> HostResult<Option<RefusedCall>> {
+    ) -> HostResult<Record> {
         let id = Id::from_bytes(instance);
         let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
-            return Ok(None);
+            return Ok(Record::Gone);
         };
-        let Some(installed) = self.installed_plan(id, row.plan)? else {
-            return Ok(None);
+        let installed = match self.installed_plan(id, row.plan)? {
+            Delayed::Ready(installed) => *installed,
+            Delayed::Refused => return Ok(Record::Unloaded),
+            Delayed::Gone => return Ok(Record::Gone),
         };
         let relation = RelationKey {
             lineage: installed.plan.header.lineage,
             relation: RelationId(call.rule),
         };
-        let has = installed.plan.rules.contains_key(&RuleId(call.rule));
-        Ok(has.then_some(RefusedCall {
+        if !installed.plan.rules.contains_key(&RuleId(call.rule)) {
+            return Ok(Record::Gone);
+        }
+        Ok(Record::Found(Box::new(RefusedCall {
             installed,
             relation,
             marker,
             call,
-        }))
+        })))
     }
 
     /// Sends the events of the calls in the user scope that `view` reads for

@@ -405,6 +405,64 @@ fn run_25_run_says_that_a_log_cannot_be_read_and_the_session_is_marked_failed() 
     assert_eq!(status, "failed");
 }
 
+#[test]
+fn run_25_run_ends_when_the_store_fails_and_the_next_command_resumes_the_run() {
+    let world = World::new(
+        vec![held(says("Never sent.")), says("Hello."), says("Hello.")],
+        json!({}),
+    );
+    let mut serving = world.serve();
+    let session = serving.client.open(None).unwrap().session;
+    serving.client.say(&session, "Say hello.").unwrap();
+    assert!(world.gateway.wait_for_requests(1, LIMIT));
+    serving.kill();
+    let store = rusqlite::Connection::open(world.store()).unwrap();
+    store
+        .execute_batch(
+            "CREATE TRIGGER refuse_response BEFORE INSERT ON event
+             WHEN NEW.kind = 'model-message' BEGIN
+                 SELECT RAISE(ABORT, 'refused response');
+             END;",
+        )
+        .unwrap();
+
+    let failed = resumed(&world, session.as_str());
+    let errors = text(&failed.stderr);
+    assert_eq!(failed.status.code(), Some(1), "{errors}");
+    assert!(failed.stdout.is_empty());
+    assert!(
+        errors.contains("stays in flight") && errors.contains("refused response"),
+        "{errors}"
+    );
+    assert!(errors.contains(session.as_str()), "{errors}");
+
+    store.execute_batch("DROP TRIGGER refuse_response").unwrap();
+    let ended = resumed(&world, session.as_str());
+    assert_eq!(text(&ended.stdout), "Hello.\n", "{}", text(&ended.stderr));
+}
+
+#[test]
+fn run_23_run_reports_its_run_where_the_session_cannot_be_closed() {
+    let world = World::new(vec![says("Hello."), says("Hello.")], json!({}));
+    let say = || world.output("run", &["--profile", "main", "Say hello."]);
+    assert_eq!(say().status.code(), Some(0));
+    rusqlite::Connection::open(world.store())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_close BEFORE INSERT ON event
+             WHEN NEW.kind = 'session-closed' BEGIN
+                 SELECT RAISE(ABORT, 'refused close');
+             END;",
+        )
+        .unwrap();
+
+    let ended = say();
+    let errors = text(&ended.stderr);
+    assert_eq!(text(&ended.stdout), "Hello.\n", "{errors}");
+    assert_eq!(ended.status.code(), Some(1), "{errors}");
+    assert!(errors.contains("could not be closed"), "{errors}");
+}
+
 /// Relays `front` to `address` until `silent` is set. Each connection after
 /// that is sent to the returned receiver, and nothing on it is answered.
 fn relay(front: TcpListener, address: SocketAddr, silent: Arc<AtomicBool>) -> Receiver<TcpStream> {

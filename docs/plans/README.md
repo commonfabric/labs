@@ -20,6 +20,9 @@ a record: archive it to `docs/history/plans/` following the procedure in
 - [Language and runtime features that patterns in general need](language-and-runtime-features.md)
   finishes rules, model calls, lookups, search and tools for agents, and adds
   bytes, dates and parsers for outside data.
+- [What an intention engine needs from the harness](intention-engine.md) says
+  what `cf-harness` and the runtime have to do for agents that act on what a
+  person wants, first with rules written as instructions and later with checks.
 - [Model requests for one tab](session-model-requests.md) proposes a way to
   ask a model about a draft without sharing it across tabs or saving it.
 - [Compiled-row cutover](compiled-row-cutover.md) tracks launch decisions,
