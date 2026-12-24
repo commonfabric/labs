@@ -116,11 +116,12 @@ membership command cannot provision an outbox grant.
 
 A binding holds for one plan, so a saved change needs a binding of its own.
 The exception is a replacement map, as `cf deprecate --replacement-map` signs
-it. The binding of the deprecated pattern then also holds for the paired
-request of the replacement and of its later releases. In a later release the
-publisher decides which request that is, and a pattern can compute an address
-while it runs. Treat such a binding as permission to send any request that the
-entry allows: to every path of its `url`, with its methods and its credential.
+it, that pairs the request with one of the replacement. The binding then also
+holds for that request of the replacement and of its later releases. In a later
+release the publisher decides which request that is, and a pattern can compute
+an address while it runs. Treat such a binding as permission to send every
+request that the entry allows, with its credential. For `http` that is each path
+of its `url` with each of its methods.
 
 The lock of a pattern shows the path that a `fetch` in a handler sends to. If
 that path has a key, as some webhooks do, write the key into a field of the

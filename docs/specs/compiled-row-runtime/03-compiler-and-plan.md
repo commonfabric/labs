@@ -190,12 +190,13 @@ with it.
   method and its address. A sink is bound to such a call (FOLLOW-36), so a
   constant in the address counts by the text that it holds, also in a template,
   a sum or either side of a conditional: another text is another call. An
-  operator, as in `page - 1`, counts with both its sides. Any other value, such
-  as the result of a function or a field of a constant record, gives its name,
-  as in `/items/{id}`, and what it can hold changes no name. A query can hold a
-  key that the lock must not repeat, so the name shows an address only up to the
-  first `?`, `&`, `=` or `#`. It also stops at a text after a value that does not
-  start with `/`, at an operator, and after 120 characters. It then ends in a
+  operator or a function counts with its operands, as in `page - 1` and
+  `urlOf(id)`. Any other value gives its name, as in `/items/{id}`. What such a
+  value holds changes no name, and neither does the body of a function or the
+  text in a constant record. A query can hold a key that the lock must not
+  repeat, so the name shows an address only up to the first `?`, `&`, `=` or
+  `#`. It also stops after an operator, after a function, after 120 characters
+  and where the text after a value does not start with `/`. It then ends in a
   digest of the whole address. A key in a path is part of the name. Such a call
   has no result for a constant to hold. Two calls with the same name need a
   function each, declared in the handler.

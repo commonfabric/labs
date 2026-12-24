@@ -1153,6 +1153,14 @@ fn a_fetch_in_a_handler_has_its_method_and_its_address_as_name() {
             "fetch:POST:%2Fitems%2F{}?2d16aac79234d141",
         ),
         (
+            post(r#"["/a", "/secret"].join("")"#),
+            "fetch:POST:{join}?3885d9703f14a6e9",
+        ),
+        (
+            format!("const url = s.hook.trim(); {}", post("url")),
+            "fetch:POST:{hook}?f83f3214ef584b38",
+        ),
+        (
             post("`/items/${s.item}/done`"),
             "fetch:POST:%2Fitems%2F{item}%2Fdone",
         ),
@@ -1236,7 +1244,8 @@ fn a_fetch_to_another_address_is_another_call() {
     assert_eq!(same.updated_lock, base);
 }
 
-/// The compiler computes no value, so a sum of numbers differs from its result.
+/// The name keeps the operators and functions of an address. It does not hold
+/// the value that they give.
 #[test]
 fn fetches_to_different_addresses_have_different_names() {
     let numbers = |one: &str, two: &str| [one, two].map(|n| format!("`/p/${{{n}}}`"));
@@ -1254,6 +1263,8 @@ fn fetches_to_different_addresses_have_different_names() {
             choice("s.item", "s.hook") + ".trim()",
         ],
         [choice("SAVE", "\"\""), choice("SAVE", "\"|\"")],
+        ["s.hook.trim()", "s.hook"].map(String::from),
+        ["`/${text}`.slice(1)", "`/${text}`.slice(2)"].map(String::from),
     ] {
         let body = [&*one, &two].map(post).concat();
         let lock = first(&saves(&body)).updated_lock;

@@ -193,9 +193,8 @@ const SHOWN_ADDRESS: usize = 120;
 
 /// The start of the SHA-256 digest of `text`.
 fn digest(text: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = format!("{:x}", Sha256::digest(text));
-    digest[..16].into()
+    let hash = commonfabric_core_ir::bundle::content_hash(text.as_bytes());
+    hash[..8].iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Returns `text` with the code of each of these characters.
@@ -260,13 +259,13 @@ impl Address {
         }
     }
 
-    /// A value that `operator` computes.
-    fn computed(operator: &str, operands: &[Self]) -> Self {
-        let mut whole = operator.to_owned();
+    /// A value that an operator or a function computes.
+    fn computed(operation: &str, operands: &[Self], shown: String) -> Self {
+        let mut whole = operation.to_owned();
         for operand in operands {
             whole += &format!(" {}", operand.whole());
         }
-        Self::value(format!("{{{whole}}}"), "{}".into())
+        Self::value(format!("{{{whole}}}"), shown)
     }
 
     /// The text of this value and then of `next`.
@@ -328,8 +327,9 @@ impl Address {
     }
 }
 
-/// Reads the address that `expr` gives. A constant counts by the text that it
-/// holds, and any other value by its name. `known` has the constants so far.
+/// Reads the address that `expr` gives. A constant counts by what it holds, an
+/// operator or a function also by its operands, and any other value by its name.
+/// `known` has the constants so far.
 fn read_address<'a>(
     graph: &mut Graph<'a, '_>,
     owner: &Owner,
@@ -354,7 +354,7 @@ fn read_address<'a>(
             match commonfabric_core_oplib::numeric::to_decimal(number.value, &mut fuel) {
                 Ok(text) => Address {
                     text: false,
-                    ..Address::fixed(&text.to_string())
+                    ..Address::fixed(&String::from_utf8_lossy(text.index_key()))
                 },
                 Err(_) => name(graph),
             }
@@ -385,11 +385,33 @@ fn read_address<'a>(
             if e.operator.as_str() == "+" && (left.text || right.text) {
                 left.join(right)
             } else {
-                Address::computed(e.operator.as_str(), &[left, right])
+                Address::computed(e.operator.as_str(), &[left, right], "{}".into())
             }
         }
         E::UnaryExpression(e) => {
-            Address::computed(e.operator.as_str(), &[read(graph, &e.argument)?])
+            let operand = read(graph, &e.argument)?;
+            Address::computed(e.operator.as_str(), &[operand], "{}".into())
+        }
+        E::CallExpression(call) => {
+            let member = call.callee.get_member_expr();
+            let function = match &call.callee {
+                E::Identifier(id) => id.name.as_str(),
+                _ => member
+                    .and_then(MemberExpression::static_property_name)
+                    .unwrap_or_default(),
+            };
+            let object = member.map(|member| member.object());
+            let arguments = call.arguments.iter().filter_map(Argument::as_expression);
+            let operands: Vec<_> = object
+                .into_iter()
+                .chain(arguments)
+                .map(|operand| read(graph, operand))
+                .collect::<Result<_>>()?;
+            let shown = match name(graph).shown() {
+                none if none == "{}" => format!("{{{function}}}"),
+                shown => shown,
+            };
+            Address::computed(function, &operands, shown)
         }
         E::Identifier(id) => {
             let key = graph.target(file, id);
@@ -405,6 +427,8 @@ fn read_address<'a>(
                     | E::TemplateLiteral(_)
                     | E::BinaryExpression(_)
                     | E::UnaryExpression(_)
+                    | E::CallExpression(_)
+                    | E::StaticMemberExpression(_)
                     | E::Identifier(_)),
                 ) = graph.initializer(&key)
             {

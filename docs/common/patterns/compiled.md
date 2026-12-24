@@ -1506,11 +1506,12 @@ or the list that it adds to. Adding, removing or moving one of these leaves the
 others with their stored state. After a new name for one, the save asks whether
 it is still the same one.
 
-An update recognizes a `fetch` in a handler by its method, its address and the
-function that it is in. After you change one of them, the save asks whether it
-is still the same call. It does not ask when the address comes from a function,
-a `let` or a field of a record, and that value changes. A handler that has a
-second call to the same address needs a function for it, such as
+An update recognizes a `fetch` in a handler by its method, the function that it
+is in, and its address as you wrote it. After you change one of them, the save
+asks whether it is still the same call. A change elsewhere, such as in the body
+of a function that gives the address, in a `let` or in a field of a record, can
+change the address without that question. A handler that has a second call with
+the same method and address needs a function for it, such as
 `const again = () => { fetch({...}); };`, which you call as `again()`.
 
 Give each request a constant that holds nothing else, such as
