@@ -1622,14 +1622,21 @@ impl BrowserBindings {
                 self.session_results.insert(request.ingress(), vec![result]);
             }
         }
-        let writes = client::called_writes(
-            plan,
-            &run,
-            policy.instance,
-            policy.partition,
-            dictionary,
-            Default::default(),
-        );
+        let sends = run
+            .changes
+            .iter()
+            .any(|e| matches!(e.change, Change::SendMember(..)));
+        let mut writes = Ok(Default::default());
+        if drawn_by_server || sends {
+            writes = client::called_writes(
+                plan,
+                &run,
+                policy.instance,
+                policy.partition,
+                dictionary,
+                Default::default(),
+            );
+        }
         let mut session_fields = vec![];
         if drawn_by_server {
             session_fields.push(dispatch::SessionFields {
@@ -1677,10 +1684,6 @@ impl BrowserBindings {
             allocations: &allocations,
         };
         let mut edits = dispatch::Edits::default();
-        let sends = run
-            .changes
-            .iter()
-            .any(|e| matches!(e.change, Change::SendMember(..)));
         let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
         let staged = match edits.apply(world, policy.partition, &run, None) {
             Err(error) => {

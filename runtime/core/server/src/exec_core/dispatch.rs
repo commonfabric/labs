@@ -565,7 +565,9 @@ impl Transaction<'_, '_> {
     /// A call runs in the session of its caller. It reads the session fields
     /// that the server holds for the member, under those in `carried`, which
     /// the browser holds. `supplied` names the fields that the instance of the
-    /// event already has. What it writes to them is not stored (CLIENT-54).
+    /// event already has, and `own` holds those that its handler wrote. What a
+    /// call writes to such a field belongs to the tab. The result has it for each
+    /// instance, and no row of the store does (CLIENT-54).
     #[allow(clippy::too_many_arguments)]
     pub fn deliver(
         &self,
