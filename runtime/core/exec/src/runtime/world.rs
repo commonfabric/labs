@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, KernelFault, LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::Fuel;
 
 use super::{Datum, RowKey, RowTable, RunFault};
@@ -461,7 +461,8 @@ impl ReferenceRead {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug)]
 pub enum ArraySource {
-    Member(Id, InterfaceId, ExportFieldId),
+    /// A member of an instance that an input names, and the label of the input.
+    Member(Id, InterfaceId, ExportFieldId, TimedLabel),
     /// A member of an instance that a parent passed. The value also has the
     /// label of the choice of that instance.
     Passed(Id, Datum),
@@ -816,6 +817,26 @@ impl RowKey {
 }
 
 impl World {
+    /// The label of what a read of a stored field observes, or `None` if the
+    /// snapshot does not hold the field.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stored_label(
+        &self,
+        key: &RowKey,
+        field: FieldId,
+        labels: &mut LabelDictionary,
+    ) -> Result<Option<TimedLabel>, KernelFault> {
+        let Some(row) = self.rows.get(key) else {
+            return Ok(None);
+        };
+        let declared = self.field_labels.get(&(key.relation, field));
+        let (Some(value), Some(declared)) = (row.fields.get(&field), declared) else {
+            return Ok(None);
+        };
+        let label = labels.join_ids(&row.existence, declared)?;
+        labels.join_ids(&label, &value.label).map(Some)
+    }
+
     /// Whether the host left out a row of this collection.
     pub(crate) fn withholds_any(&self, relation: RelationId) -> bool {
         self.omitted

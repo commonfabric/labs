@@ -793,7 +793,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         labels: &mut commonfabric_core_kernel::LabelDictionary,
         handle: commonfabric_core_ir::identity::Id,
         interface: commonfabric_core_ir::plan::InterfaceId,
-        mark: &mut commonfabric_core_kernel::TimedLabel,
+        audience: &mut commonfabric_core_kernel::TimedLabel,
         display: bool,
     ) -> HostResult<Result<(ExternalInstance, super::application::ProviderExpiry), UnavailableReason>>
     {
@@ -864,7 +864,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             }
             // The provider sends another image when this one ends.
             let current = super::application::ProviderExpiry(None);
-            let edge = (handle, interface, mark);
+            let edge = (handle, interface, audience);
             return Ok(image
                 .project(&peer, reader, world, session, edge, labels)
                 .map(|()| (target, current))
@@ -893,7 +893,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             reader,
             world,
             session,
-            (handle, interface, mark),
+            (handle, interface, audience),
             target,
             labels,
         );

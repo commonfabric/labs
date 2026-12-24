@@ -909,13 +909,13 @@ export const nested = test("nested providers", t=>{
 }
 
 #[test]
-fn handles_in_map_keys_and_nested_union_payloads_keep_their_enclosing_labels() {
+fn handles_in_map_keys_and_nested_union_payloads_are_visited() {
     use commonfabric_core_exec::{Datum, Reference, Value, instances::visit_handles};
     use commonfabric_core_ir::{
         identity::Id,
         plan::{InterfaceId, LineageId, RefKind, TypeDef},
     };
-    use commonfabric_core_kernel::{Atom, Label, LabelDictionary};
+    use commonfabric_core_kernel::LabelDictionary;
     use commonfabric_core_workloads::PlanBuilder;
     let mut builder = PlanBuilder::new(LineageId([1; 32]));
     let interface = InterfaceId(4);
@@ -931,19 +931,12 @@ fn handles_in_map_keys_and_nested_union_payloads_keep_their_enclosing_labels() {
         key: handle,
         value: optional,
     });
-    let mut labels = LabelDictionary::new();
-    let public = labels.public();
-    let private = labels
-        .intern(Label {
-            confidentiality: vec![vec![Atom::User("Ada".into())]],
-            ..Default::default()
-        })
-        .unwrap();
+    let public = LabelDictionary::new().public();
     let key = Id::from_bytes([1; 32]);
     let value = Id::from_bytes([2; 32]);
     let reference = |id| Datum::new(Value::Reference(Reference::Handle(id)), public.clone());
     let payload = Datum::new(Value::Set(vec![reference(value)]), public.clone());
-    let case = Datum::new(Value::Union { tag: 7, payload }, private.clone());
+    let case = Datum::new(Value::Union { tag: 7, payload }, public.clone());
     let items = Datum::new(
         Value::Map(vec![(
             reference(key),
@@ -952,19 +945,11 @@ fn handles_in_map_keys_and_nested_union_payloads_keep_their_enclosing_labels() {
         public.clone(),
     );
     let mut seen = vec![];
-    visit_handles(
-        &builder.finish(),
-        map,
-        &items,
-        &public,
-        &mut labels,
-        &mut |id, slot, label| seen.push((id, slot, label)),
-    )
+    visit_handles(&builder.finish(), map, &items, &mut |id, slot| {
+        seen.push((id, slot))
+    })
     .unwrap();
-    assert_eq!(
-        seen,
-        [(key, interface, public), (value, interface, private)]
-    );
+    assert_eq!(seen, [(key, interface), (value, interface)]);
 }
 
 #[test]
