@@ -305,23 +305,26 @@ fn hidden_region(
                     let base = eval
                         .delivered_slot(query, 0, args)?
                         .and_then(|output| output.as_ref().ok());
-                    let derived;
+                    let mut derived = None;
                     let output = match eval
                         .delivered_window(query, window, args, labels, BUDGET, counters)
                     {
-                        Ok(Some(output)) => output,
-                        // A list that could not be computed has no rows.
-                        Err(_) if counters.unavailable.is_some() => continue,
-                        Err(error) => return Err(error),
+                        Ok(Some(output)) => Ok(output),
+                        Err(error) => Err(error),
                         Ok(None) => {
                             let Some(source) = base else {
                                 continue;
                             };
-                            derived = eval.window_from_rows(
+                            eval.window_from_rows(
                                 query, window, args, source, labels, BUDGET, counters,
-                            )?;
-                            &derived
+                            )
+                            .map(|rows| &*derived.insert(rows))
                         }
+                    };
+                    let output = match output {
+                        // A list that could not be computed has no rows.
+                        Err(_) if counters.unavailable.is_some() => continue,
+                        output => output?,
                     };
                     let owns_row = output.rows.iter().any(|r| r.id == target.row);
                     if *item == target.template {
