@@ -1,5 +1,8 @@
 //! Only a stable operand prunes an alternative. Joins keep the observations
 //! on each reaching path, including observations inside helpers.
+//!
+//! A loop is followed pass by pass while the number of its passes is known and
+//! small. One further pass then stands for all the others.
 
 use super::*;
 
@@ -135,19 +138,41 @@ impl Walk<'_> {
         Ok(paths)
     }
 
+    /// Makes `path` stand for any later pass of a loop. What an earlier pass can
+    /// have changed is unknown. The path has the reads of one pass, which every
+    /// run with that pass makes, so a refusal on it is certain. The runtime read
+    /// stands for the other passes, so nothing on it is known to be allowed.
+    fn generalize(&mut self, file: &str, span: Span, path: &mut Path) -> checked::Result<()> {
+        path.guards.clear();
+        let values = path.env.values_mut().chain(&mut path.stack);
+        let callers = path.callers.iter_mut().flat_map(Map::values_mut);
+        for value in values.chain(callers) {
+            self.budget.charge(file, 16)?;
+            value.forget();
+        }
+        self.observe(path, file, span, Input::EarlierPasses)?;
+        Ok(())
+    }
+
     fn iterations(&mut self, file: &str, step: &Step, mut paths: Paths) -> checked::Result<Paths> {
         let span = step.span;
         let mut done = vec![];
-        for i in 0..=MAX_ITERATIONS {
+        let mut general = false;
+        for i in 0.. {
             if paths.is_empty() {
                 break;
             }
+            // Whether the values on each path tell if this pass runs.
+            let mut known = true;
             let body = match &step.op {
                 Op::Loop {
                     test, body, first, ..
                 } => {
                     if !test.is_empty() && (i != 0 || !first) {
                         let checked = self.block(file, test, paths)?;
+                        known = checked
+                            .iter()
+                            .all(|p| p.stack.last().is_some_and(|v| v.truth.is_some()));
                         let (enter, leave) = self.split(file, span, checked, false)?;
                         done.extend(leave);
                         paths = enter;
@@ -163,12 +188,16 @@ impl Walk<'_> {
                         path.heap
                             .read(&receiver.roots, &mut receiver.reads, file, self.budget)?;
                         path.control.extend(&receiver.reads);
-                        let length = receiver
-                            .length
-                            .ok_or_else(|| unsupported(file, span, "unknown iteration bound"))?;
-                        if i == length {
-                            done.push(path);
-                            continue;
+                        match receiver.length {
+                            Some(length) if i == length => {
+                                done.push(path);
+                                continue;
+                            }
+                            Some(_) => (),
+                            None => {
+                                known = false;
+                                done.push(path.fork(file, self.budget)?);
+                            }
                         }
                         let element =
                             self.project(&mut path, file, span, &receiver, Place::Element, false)?;
@@ -181,6 +210,9 @@ impl Walk<'_> {
                 }
                 _ => unreachable!(),
             };
+            if general {
+                break;
+            }
             self.limit(file, span, done.len() + paths.len())?;
             if paths.is_empty() {
                 if i == 0 {
@@ -188,8 +220,15 @@ impl Walk<'_> {
                 }
                 break;
             }
-            if i == MAX_ITERATIONS {
-                return Err(unsupported(file, span, "iteration limit"));
+            // Each pass of a loop without a known length can double the paths.
+            let many =
+                matches!(step.op, Op::Loop { .. }) && done.len() + 2 * paths.len() >= MAX_PATHS / 2;
+            if !known || many || i == MAX_ITERATIONS {
+                for path in &mut paths {
+                    self.generalize(file, span, path)?;
+                }
+                general = true;
+                self.repeated += 1;
             }
             let next = self.block(file, body, paths)?;
             paths = vec![];
@@ -217,6 +256,7 @@ impl Walk<'_> {
                 paths = self.block(file, update, paths)?;
             }
         }
+        self.repeated -= usize::from(general);
         self.limit(file, span, done.len())?;
         Ok(done)
     }
