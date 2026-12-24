@@ -1349,6 +1349,7 @@ impl Response {
         &self,
         live: &Live,
         installed: &InstancePlan,
+        lost: bool,
     ) -> Result<Prepared, ReasonClass> {
         let plan = &installed.plan;
         let (relation, mut row, output) =
@@ -1367,7 +1368,7 @@ impl Response {
             .flatten();
         let bytes = match &self.result.response {
             // An unbounded result takes its label from the request's row.
-            OutboxResponse::Ok(bytes) if !task.unbounded || source.is_some() => {
+            OutboxResponse::Ok(bytes) if !lost && (!task.unbounded || source.is_some()) => {
                 Some(bytes.as_slice())
             }
             _ => None,
