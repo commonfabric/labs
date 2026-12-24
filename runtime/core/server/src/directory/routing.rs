@@ -14426,6 +14426,19 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     const QUERY_FUEL: u64 = 2048;
     const COPIES: u64 = 256;
 
+    /// Runs `test` on the stack of a directory worker. An evaluation nests deeply.
+    fn on_worker_stack<F: Future<Output = HostResult<()>>>(test: impl FnOnce() -> F + Send) {
+        const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().thread_stack_size(STACK).build();
+        std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().stack_size(STACK);
+            let run = || runtime.unwrap().block_on(test()).unwrap();
+            let run = thread.spawn_scoped(scope, run).unwrap();
+            run.join().unwrap();
+        });
+    }
+
     /// One instance of a compiled pattern whose rules fire in its commits.
     #[derive(Clone)]
     struct RuleSpace {
@@ -15925,9 +15938,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// write when it arrives starts it.
     #[test]
     fn an_answer_starts_an_agent_only_for_the_person_who_began() {
-        /// The stack of a directory worker. An evaluation nests deeply.
-        const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
-        let test = async {
+        on_worker_stack(|| async {
             let principal = |seed: u8| SigningKey::from_seed(&[seed; 32]).did().digest();
             let (writer, sender) = ((5, Role::Writer), (6, Role::Sender));
             // The store does not return them in the order of their names.
@@ -15941,14 +15952,6 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             }
             check_agent_after_answers(&writers, false, true).await?;
             check_agent_after_answers(&[writer], true, false).await
-        };
-        let mut runtime = tokio::runtime::Builder::new_current_thread();
-        let runtime = runtime.enable_all().thread_stack_size(STACK).build();
-        std::thread::scope(|scope| {
-            let thread = std::thread::Builder::new().stack_size(STACK);
-            let run = || runtime.unwrap().block_on(test).unwrap();
-            let run = thread.spawn_scoped(scope, run).unwrap();
-            run.join().unwrap();
         });
     }
 
