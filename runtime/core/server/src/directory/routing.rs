@@ -2427,12 +2427,9 @@ impl Shared {
                     if let Some(live) = slot.live.as_mut() {
                         live.application.watching.insert(source.0);
                     }
-                    self.watchers
-                        .lock()
-                        .unwrap()
-                        .entry(source.0)
-                        .or_default()
-                        .insert((id, peer.id), Arc::downgrade(peer));
+                    let mut watchers = self.watchers.lock().unwrap();
+                    let entry = ((id, peer.id), Arc::downgrade(peer));
+                    self.watch(&mut watchers, source.0, [entry].into());
                 }
             }
         }
@@ -2626,27 +2623,31 @@ impl Shared {
         for source in std::mem::take(&mut live.application.watching) {
             if let Some(entries) = watchers.get_mut(&source) {
                 entries.retain(|(space, _), _| *space != id);
-                if entries.is_empty() {
+                if entries.is_empty() && !next.contains_key(&source) {
                     watchers.remove(&source);
+                    self.followed.lock().unwrap().remove(&source);
                 }
             }
         }
         for (source, entries) in next {
+            live.application.watching.insert(source);
+            self.watch(&mut watchers, source, entries);
             // Close the gap between pinning a cut and installing its watcher.
+            let elsewhere = self.elsewhere(source);
             if busy.contains(&source)
                 || images.changed(self.remote.as_ref(), source)
+                || images.consulted(source) && !elsewhere
                 || observed.get(&source).is_some_and(|old| {
                     old.cut.image().is_none()
-                        && self
-                            .heads
-                            .get(source)
-                            .is_none_or(|head| !old.cut.is_head(&head))
+                        && (elsewhere
+                            || self
+                                .heads
+                                .get(source)
+                                .is_none_or(|head| !old.cut.is_head(&head)))
                 })
             {
                 retry.insert(source);
             }
-            live.application.watching.insert(source);
-            watchers.entry(source).or_default().extend(entries);
         }
         drop(watchers);
         for source in retry {
@@ -2661,6 +2662,22 @@ impl Shared {
         }
         self.schedule_views(id, live.view_expiry());
         Ok(())
+    }
+
+    /// Has the readers in `entries` refreshed when `source` changes or moves.
+    fn watch(
+        &self,
+        watchers: &mut Watchers,
+        source: SpaceId,
+        entries: BTreeMap<(SpaceId, SpaceId), Weak<Peer>>,
+    ) {
+        watchers.entry(source).or_default().extend(entries);
+        let mut followed = self.followed.lock().unwrap();
+        if let std::collections::btree_map::Entry::Vacant(slot) = followed.entry(source)
+            && let Some(guard) = self.follow_gate(source)
+        {
+            slot.insert(guard);
+        }
     }
 
     pub(super) fn invalidate_home(self: &Arc<Self>, home: SpaceId) {
