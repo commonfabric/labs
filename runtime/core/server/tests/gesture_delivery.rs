@@ -4208,41 +4208,38 @@ async fn a_returned_tab_value_preserves_newer_typing() {
     app.shutdown().await;
 }
 
-/// CLIENT-54: a later event carries a value of the tab without its label. The
-/// tab therefore receives a private text only if its field declares the label.
+/// CLIENT-54: a browser that predicted the event keeps its own value, which
+/// still names the person who typed it. A returned value names nobody.
 #[tokio::test]
-async fn a_private_value_is_not_returned_to_a_field_that_does_not_declare_it() {
-    let unguarded = COPIED_DRAFT.replace("if (!s.open) throw new Error(\"Start first.\");", "");
-    let private = unguarded
-        .replace(
-            "import { handler,",
-            "import { type Confidential, type CurrentPrincipal, type PerUser, handler,",
-        )
-        .replace(
-            r#"saved: Default<string, "">;"#,
-            r#"saved: PerUser<Confidential<Default<string, "">, readonly [{
-    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
-  }]>>;"#,
-        );
-    assert!(private.contains("CurrentPrincipal;\n"));
-    for (source, returned) in [(&unguarded, true), (&private, false)] {
-        let mut app = Harness::install(compile(source), &[1]).await;
-        app.fire(0, edit("Bread")).await;
-        for button in ["Save", "Start"] {
-            let delivery = app.fire(0, click(button)).await;
-            assert!(
-                matches!(delivery.outcome, Some(Outcome::Committed { .. })),
-                "{button}: {:?}",
-                delivery.outcome
-            );
-        }
-        let event = app.submit(0, click("Save")).event.unwrap();
-        let text: Vec<_> = "Bread".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let sent = event
-            .session_values
-            .windows(text.len())
-            .any(|part| part == text);
-        assert_eq!(sent, returned);
-        app.shutdown().await;
-    }
+async fn a_predicted_tab_value_keeps_its_author() {
+    let source = r#"
+import { handler, pattern, principalOf, UI, type Default, type PatternState, type PerSession } from "@commonfabric/pattern-language";
+interface State {
+  count: Default<number, 0>;
+  draft: PerSession<Default<string, "">>;
+  mark: PerSession<Default<string, "">>;
+}
+const publish = handler<{ detail: { value: string } }, Pick<State, "count" | "draft">>(({ detail }, s) => {
+  s.count = s.count + 1;
+  s.draft = detail.value;
+});
+const sign = handler<void, Pick<State, "draft" | "mark">>((_, s) => {
+  s.mark = principalOf(s.draft, "authored-by") === undefined ? "nobody" : "somebody";
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    <cf-input oncf-submit={publish(s)} />
+    <button onClick={sign(s)}>Sign</button>
+    <span>{s.count}</span>
+    <p>{s.mark}</p>
+  </div>,
+}));
+"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    let published = app.fire(0, publish("Bread")).await;
+    assert_eq!(published.submission.predicted.one("span").text, "1");
+    assert!(matches!(published.outcome, Some(Outcome::Committed { .. })));
+    app.fire(0, click("Sign")).await;
+    assert_eq!(app.view(0).one("p").text, "somebody");
+    app.shutdown().await;
 }
