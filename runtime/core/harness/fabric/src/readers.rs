@@ -288,10 +288,8 @@ mod tests {
         let user = |name: &str| Atom::User(name.into());
         let withheld = Atom::Redacted { digest: [5; 32] };
         for other in [user("did:ben"), withheld.clone()] {
-            assert_eq!(
-                bound(vec![other, reader.clone()]).unwrap(),
-                [person.clone()]
-            );
+            let stated = bound(vec![other, reader.clone()]).unwrap();
+            assert_eq!(stated, std::slice::from_ref(&person));
         }
         assert!(bound(vec![user("did:ben"), withheld]).is_err());
         let opaque = Atom::Service("bakery".into());
