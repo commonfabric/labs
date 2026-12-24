@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { stub } from "@std/testing/mock";
 import { FakeTime } from "@std/testing/time";
 
 import {
@@ -435,6 +436,11 @@ async function elapse<T>(time: FakeTime, result: Promise<T>): Promise<T> {
   return done;
 }
 
+/** Makes the monotonic clock, which `FakeTime` leaves alone, follow it. */
+function followTime() {
+  return stub(performance, "now", () => Date.now());
+}
+
 describe("registerHome()", () => {
   const install = [
     "resolve ~space",
@@ -510,6 +516,7 @@ describe("registerHome()", () => {
 
   it("throws `DirectoryBusy` if creating Home stays `busy`", async () => {
     using time = new FakeTime();
+    using _clock = followTime();
     const home = personalSpace({
       delay: (name) => name === "create" ? "busy" : undefined,
     });
@@ -523,6 +530,7 @@ describe("registerHome()", () => {
 
   it("creates Home when a slow first reply is `busy`", async () => {
     using time = new FakeTime();
+    using _clock = followTime();
     const home = personalSpace({
       createDelayMs: 25_000,
       delay: (name, earlier) =>

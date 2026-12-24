@@ -210,7 +210,7 @@ export async function exchangeGenesis(
   options?: { maxWaitMs?: number },
 ) {
   const maxWaitMs = options?.maxWaitMs ?? SETTLE_BUDGET_MS;
-  let deadline = Date.now() + maxWaitMs;
+  let deadline = performance.now() + maxWaitMs;
   let late: Error = new Error("Space operation refused");
   let current = request;
   let fallbackId = request.requestId;
@@ -221,7 +221,7 @@ export async function exchangeGenesis(
     while (true) {
       const reply = await receiveWithTimeout(
         driver.receive(index++),
-        deadline - Date.now(),
+        deadline - performance.now(),
         late,
       );
       if (!("requestId" in reply) || reply.requestId !== current.requestId) {
@@ -244,10 +244,10 @@ export async function exchangeGenesis(
       }
     }
     if (!(late instanceof DirectoryBusy)) {
-      deadline = Date.now() + maxWaitMs;
+      deadline = performance.now() + maxWaitMs;
       late = new DirectoryBusy();
     }
-    const remaining = deadline - Date.now();
+    const remaining = deadline - performance.now();
     if (remaining <= 0) throw late;
     const delay = Math.min(
       remaining,
@@ -262,7 +262,7 @@ export async function exchangeGenesis(
       ),
     );
     await waitForRetry(socket, delay);
-    if (Date.now() >= deadline) throw late;
+    if (performance.now() >= deadline) throw late;
     const nextId = nextRequest ? nextRequest() : --fallbackId;
     current = { ...current, requestId: nextId };
   }
