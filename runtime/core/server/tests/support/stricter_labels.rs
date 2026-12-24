@@ -1,6 +1,7 @@
 //! An update that makes a label stricter writes nothing into stored rows. Each
 //! way of reading adds the installed label, so it closes those rows as well.
 
+use super::instance_bindings::{SPACE_WISH, instance, pattern, removes};
 use super::*;
 
 /// Each alias stands for the rule of one part of the state, and of the output
@@ -92,17 +93,18 @@ fn holds(bytes: &[u8], text: &str) -> bool {
     holds(&units) || holds(text.as_bytes())
 }
 
-/// Installs `source` in the space with this number. Returns the instance, its
-/// lock, and the directory of the space.
+/// Installs `source` in the space with this number, as its `root` or beside it.
+/// Returns the instance, its lock, and the directory of the space.
 async fn install(
     server: &Server,
     number: u8,
     source: &str,
+    root: bool,
 ) -> (Space, commonfabric_core_compiler::PlanLock, Space) {
     let modules = [("main.tsx", source)];
     let bindings = |_: &_| Default::default();
     let (frame, lock, space) =
-        install_instance(server, number, "main.tsx", &modules, bindings, false).await;
+        install_instance(server, number, "main.tsx", &modules, bindings, root).await;
     let Value::Bytes(instance) = result(&frame) else {
         panic!("{frame:?}")
     };
@@ -112,10 +114,14 @@ async fn install(
 
 impl Shelf {
     async fn start(page: &str) -> Self {
+        Self::install(page, false).await
+    }
+
+    async fn install(page: &str, root: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
         let source = SHELF.replace("PAGE", page);
-        let (shelf, lock, space) = install(&server, 11, &source).await;
+        let (shelf, lock, space) = install(&server, 11, &source, root).await;
         let mut owner = server.connect(OWNER).await;
         invoke_unit(&mut owner, shelf, "add", 5).await;
         Self {
@@ -137,7 +143,19 @@ impl Shelf {
     /// Whether a browser of person `reader` receives `text` from `view`. A view
     /// that is refused shows nothing.
     async fn shows(&self, reader: u8, branch: Option<u64>, view: &str, text: &str) -> bool {
-        let request = subscription(self.shelf.0, self.shelf.1, self.view(view));
+        let view = self.view(view);
+        self.receives(reader, branch, self.shelf, view, text).await
+    }
+
+    async fn receives(
+        &self,
+        reader: u8,
+        branch: Option<u64>,
+        target: Space,
+        view: u32,
+        text: &str,
+    ) -> bool {
+        let request = subscription(target.0, target.1, view);
         let request = ClientMessage::decode(&request).unwrap();
         let url = format!("ws://{}/ws", self.server.addr);
         let mut browser = socket::authenticate_url(url, reader).await;
@@ -207,7 +225,7 @@ impl Shelf {
     async fn book(&mut self) -> (Space, u32, EventMessage) {
         use commonfabric_core_protocol::argument::{Argument, encode_arguments};
         use commonfabric_core_protocol::describe::Type;
-        let (book, book_lock, _) = install(&self.server, 10, BOOK).await;
+        let (book, book_lock, _) = install(&self.server, 10, BOOK, false).await;
         let describe = Describe {
             request_id: 1,
             space: book.0,
@@ -336,11 +354,32 @@ async fn a_stricter_label_withdraws_the_value_from_open_pages() {
             }
             let (frame, ended) = FrameMessage::decode_batch(&bytes).unwrap();
             let mut deltas = frame.deltas.iter();
-            if !ended.is_empty() || deltas.any(|d| instance_bindings::removes(&d.delta)) {
+            if !ended.is_empty() || deltas.any(|d| removes(&d.delta)) {
                 break;
             }
         }
     }
+    shelf.server.stop().await;
+}
+
+/// A wish reads what the root of its space declares now.
+#[tokio::test]
+async fn a_stricter_label_withholds_the_value_from_a_wish() {
+    let mut shelf = Shelf::install("", true).await;
+    let wish = pattern(&mut shelf.owner, shelf.space, SPACE_WISH, 21).await;
+    let page = instance(&mut shelf.owner, shelf.space, &wish, 22, &[]).await;
+    let view = wish.views.active["entry#Page.[UI]"];
+    for reader in [OWNER, OTHER] {
+        let open = shelf.receives(reader, None, page, view, "alpha").await;
+        assert!(open, "person {reader} before the save");
+    }
+    shelf.restrict(&["Title"], &[]).await;
+    let open = shelf.receives(OWNER, None, page, view, "alpha").await;
+    assert!(open, "the owner after the save");
+    let other = shelf.receives(OTHER, None, page, view, "missing").await;
+    assert!(other, "another person after the save");
+    let open = shelf.receives(OTHER, None, page, view, "alpha").await;
+    assert!(!open, "another person after the save");
     shelf.server.stop().await;
 }
 

@@ -858,7 +858,7 @@ export const Page = pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
-const SPACE_WISH: &str = r#"
+pub(super) const SPACE_WISH: &str = r#"
 import {pattern,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
 export const Page = pattern((s:PatternState<{name?:Wish<string,"space","title">}>)=>({
     [UI]: <p>{s.name ?? "missing"}</p>
