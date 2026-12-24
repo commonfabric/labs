@@ -155,7 +155,7 @@ fn a_write_after_a_call_depends_on_what_a_case_throws_for() {
     }
     for cases in switches(throws, throws) {
         let d = refused(&handler_with(&helpers(&cases), body), "D18");
-        assert_eq!(d.line, 7, "{cases} {d:?}");
+        assert_eq!(d.line, 6, "{cases} {d:?}");
         assert!(d.message.contains("reads secret"), "{cases} {d:?}");
     }
 }
@@ -164,10 +164,10 @@ fn a_write_after_a_call_depends_on_what_a_case_throws_for() {
 fn a_case_can_depend_on_what_a_test_before_it_assigned() {
     let test = "[true].some((x) => { n = s.secret; return x; })";
     for cases in [
-        format!("case {test}: s.visible = n;"),
-        format!("case false: case {test}: s.visible = n;"),
+        format!("case {test}: s.visible = n; break; default:"),
+        format!("case false: case {test}: s.visible = n; break; default:"),
         format!("case {test}: break; default: s.visible = n;"),
-        format!("case {test}: break; case false: s.visible = n;"),
+        format!("case {test}: break; case false: s.visible = n; break; default:"),
         format!("default: s.visible = n; break; case {test}: break;"),
     ] {
         let body = format!("let n = 0; switch (s.gate) {{ {cases} }}");

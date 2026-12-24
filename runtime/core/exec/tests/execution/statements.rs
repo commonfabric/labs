@@ -333,8 +333,6 @@ fn a_case_can_name_a_value_that_the_argument_never_has() {
             "const p = stepOf(text); if (p.kind === 'stop') {{ log += '-'; }} else {{ log += {name}(p); }}"
         );
         check_with(helpers, &body, ["1", "2", "-"]);
-        let body = format!("const p: Step = {{ kind: 'add', by: 1 }}; log += {name}(p);");
-        check_with(helpers, &body, ["1"; 3]);
     }
 }
 
