@@ -514,11 +514,10 @@ impl Live {
         let mut execution = self.execution();
         execution.render_positions = Some(action.positions);
         let labels = &mut LabelDictionary::new();
-        let mut original =
-            {
-                let (trail, limit) = (Trail::new(instance), peer.limit(self));
-                execution.composed(peer, installed, true, labels, &trail, limit.as_ref())?
-            };
+        let mut original = {
+            let (trail, limit) = (Trail::new(instance), peer.limit(self));
+            execution.composed(peer, installed, true, labels, &trail, limit.as_ref())?
+        };
         self.review_action(
             peer,
             instance,
@@ -565,9 +564,14 @@ impl Live {
         let (projection, dictionary) = match source {
             Review::Fresh(dictionary) => {
                 let trail = Trail::new(instance);
-                fresh = self
-                    .execution()
-                    .composed(peer, &installed, true, dictionary, &trail, peer.limit(self).as_ref())?;
+                fresh = self.execution().composed(
+                    peer,
+                    &installed,
+                    true,
+                    dictionary,
+                    &trail,
+                    peer.limit(self).as_ref(),
+                )?;
                 (&mut fresh, Some(dictionary))
             }
             Review::Shared(hash, projection) => {

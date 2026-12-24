@@ -858,7 +858,9 @@ impl Execution<'_> {
         installed: &InstancePlan,
         skip: bool,
     ) -> Option<Projection> {
-        let limit = peer.zip(self.live).and_then(|(peer, live)| peer.limit(live));
+        let limit = peer
+            .zip(self.live)
+            .and_then(|(peer, live)| peer.limit(live));
         self.project_with(
             actor,
             peer,
@@ -1450,7 +1452,9 @@ impl Execution<'_> {
                     .ok()?;
                 if !plan.relations[&row.relation].allow_skip
                     || clearance.allows(class)
-                    || as_person.as_ref().is_some_and(|person| person.allows(class))
+                    || as_person
+                        .as_ref()
+                        .is_some_and(|person| person.allows(class))
                 {
                     visible.push(row);
                 } else if !row.expired(time) {
@@ -2141,7 +2145,11 @@ impl Execution<'_> {
                     let shape = labels.resolve(value).ok()?;
                     bindings::portable(shape)?;
                     let own = direct && clearance.allows(shape);
-                    if !own && !as_person.as_ref().is_some_and(|person| person.allows(shape)) {
+                    if !own
+                        && !as_person
+                            .as_ref()
+                            .is_some_and(|person| person.allows(shape))
+                    {
                         return None;
                     }
                 }

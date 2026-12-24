@@ -313,7 +313,9 @@ impl Resolver<'_> {
             &make_principal(crate::lifecycle::now() / 1000, &facts),
             &[],
             labels.position(),
-            self.verified.and_then(|auth| auth.limit_as(self.actor)).as_ref(),
+            self.verified
+                .and_then(|auth| auth.limit_as(self.actor))
+                .as_ref(),
         )
     }
 
@@ -347,8 +349,7 @@ impl Resolver<'_> {
             return Ok(false);
         };
         let shape = labels.dictionary().resolve(label)?;
-        Ok(shape.exchange_units().is_empty()
-            && self.clearance(&labels).allows(shape))
+        Ok(shape.exchange_units().is_empty() && self.clearance(&labels).allows(shape))
     }
 
     pub(crate) fn active_owner(&self, store: &Store, owner: Identifier) -> HostResult<bool> {

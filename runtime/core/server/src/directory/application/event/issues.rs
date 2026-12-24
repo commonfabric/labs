@@ -633,9 +633,7 @@ impl Live {
             None => {
                 let labels = &mut LabelDictionary::new();
                 let execution = self.execution();
-                execution.project_with(
-                    actor, None, instance, installed, false, labels, named, None,
-                )
+                execution.project_with(actor, None, instance, installed, false, labels, named, None)
             }
         }?;
         let session = projected

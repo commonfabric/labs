@@ -2474,9 +2474,7 @@ impl Execution<'_> {
             }
             None => {
                 let labels = &mut commonfabric_core_kernel::LabelDictionary::new();
-                self.project_with(
-                    actor, peer, instance, installed, false, labels, named, None,
-                )
+                self.project_with(actor, peer, instance, installed, false, labels, named, None)
             }
         }
         .ok_or(ReasonClass::NotFound)?;

@@ -54,15 +54,13 @@ impl projection::Read<'_> {
             self.policy.access.limit.as_ref(),
         )?;
         if policy.instance != *member.instance.as_bytes()
-            || !self
-                .roots
-                .sees(
-                    self.actor,
-                    self.store,
-                    self.labels,
-                    member.instance,
-                    self.policy.access.limit.as_ref(),
-                )
+            || !self.roots.sees(
+                self.actor,
+                self.store,
+                self.labels,
+                member.instance,
+                self.policy.access.limit.as_ref(),
+            )
         {
             return Err("Member unavailable".into());
         }

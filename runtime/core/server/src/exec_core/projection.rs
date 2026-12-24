@@ -211,16 +211,13 @@ impl Read<'_> {
 
     fn check_existence(&self) -> HostResult<()> {
         let instance = Id::from_bytes(self.policy.instance);
-        if !self
-            .roots
-            .sees(
-                self.actor,
-                self.store,
-                self.labels,
-                instance,
-                self.policy.access.limit.as_ref(),
-            )
-        {
+        if !self.roots.sees(
+            self.actor,
+            self.store,
+            self.labels,
+            instance,
+            self.policy.access.limit.as_ref(),
+        ) {
             return Err("Instance unavailable".into());
         }
         Ok(())
@@ -405,7 +402,10 @@ impl Read<'_> {
                 self.policy,
                 self.labels,
                 columns::Source::Store(self.store),
-                &|id| self.roots.sees(self.actor, self.store, self.labels, id, limit),
+                &|id| {
+                    self.roots
+                        .sees(self.actor, self.store, self.labels, id, limit)
+                },
                 Some(demand),
                 &Trail::new(self.policy.instance),
             )?;
@@ -504,7 +504,10 @@ impl Read<'_> {
             projection,
             self.labels,
             columns::Source::Store(self.store),
-            |id| self.roots.sees(self.actor, self.store, self.labels, id, limit),
+            |id| {
+                self.roots
+                    .sees(self.actor, self.store, self.labels, id, limit)
+            },
         )?;
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();

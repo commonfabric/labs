@@ -1095,7 +1095,8 @@ impl Source for Windows<'_, '_> {
         let read = self.read;
         let visible = |id| {
             let limit = read.policy.access.limit.as_ref();
-            read.roots.sees(read.actor, read.store, read.labels, id, limit)
+            read.roots
+                .sees(read.actor, read.store, read.labels, id, limit)
         };
         if !visible(id) {
             return None;

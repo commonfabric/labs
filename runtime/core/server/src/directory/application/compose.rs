@@ -1176,9 +1176,14 @@ impl Live {
                     unavailable_fields(world, reference, &fields, &site.audience);
                     continue;
                 };
-                nested = self
-                    .execution()
-                    .composed(peer, &installed, true, labels, &trail, peer.limit(self).as_ref())?;
+                nested = self.execution().composed(
+                    peer,
+                    &installed,
+                    true,
+                    labels,
+                    &trail,
+                    peer.limit(self).as_ref(),
+                )?;
                 expiry.include(nested.provider_expiry);
                 wrapper.2.append(&mut nested.dependencies);
                 extra = nested.frame(installed.hash)?;
@@ -1435,8 +1440,14 @@ impl Live {
             projection
         } else {
             let labels = &mut LabelDictionary::new();
-            live.execution()
-                .composed(peer, &target, true, labels, trail, peer.limit(live).as_ref())?
+            live.execution().composed(
+                peer,
+                &target,
+                true,
+                labels,
+                trail,
+                peer.limit(live).as_ref(),
+            )?
         };
         let frame = nested.frame(target.hash)?;
         let members = if external.is_some() && reader.reads_space_members() {
@@ -2393,7 +2404,12 @@ impl Live {
                                 let labels = &mut current.labels;
                                 let limit = peer.limit(self);
                                 execution.composed(
-                                    peer, &installed, true, labels, &trail, limit.as_ref(),
+                                    peer,
+                                    &installed,
+                                    true,
+                                    labels,
+                                    &trail,
+                                    limit.as_ref(),
                                 )
                             });
                             let Some(mut projection) = projection else {
