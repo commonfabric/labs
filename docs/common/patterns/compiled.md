@@ -1512,8 +1512,13 @@ or the list that it adds to. Adding, removing or moving one of these leaves the
 others with their stored state. After a new name for one, the save asks whether
 it is still the same one.
 
-A `fetch` in a handler is the exception. An update recognizes it by its order
-among the `fetch` calls of that handler.
+An update recognizes a `fetch` in a handler by its method, the function that it
+is in, and its address as you wrote it. After you change one of them, the save
+asks whether it is still the same call. A change elsewhere, such as in the body
+of a function that gives the address or in a field of a record, can change the
+address without that question. A handler that has a second call with the same
+method and address needs a function for it, such as
+`const again = () => { fetch({...}); };`, which you call as `again()`.
 
 Give each request a constant that holds nothing else, such as
 `const summary = agent(...)`. A constant that takes fields out of a request,

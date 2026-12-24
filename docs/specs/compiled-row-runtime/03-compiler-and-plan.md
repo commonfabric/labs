@@ -186,9 +186,30 @@ with it.
   with the same name are refused, and a constant for each one gives them names.
   A slice of a list allocates nothing and has no entry.
 
-  The compiler still numbers the `fetch` calls of a handler by their order in
-  the handler. A call that is added, removed or moved can therefore give its
-  entry to another one.
+  A `fetch` in a handler is named by its place in the same way, and by its
+  method and its address. A sink is bound to such a call (FOLLOW-36), so another
+  address in the source is another call. A constant counts by the text that it
+  holds, also in a template, a sum or either side of a conditional. A field of
+  the state and a parameter count by their name: `{.hook}` is a field, and
+  `{@.text}` a field of the event. Every other expression counts as it is
+  written, without its layout and comments, as in `page - 1`, `urlOf(id)` and
+  `s.hooks.at(0)?.url`. In it, each variable stands for what the source gives
+  it: a constant for its value, a `let` for every value that is assigned to it,
+  the variable of a loop for the list, and a list, a map or a set of the handler
+  for every `push`, `set`, `add` and `delete` in the handler. Four other things
+  in the source can change the address and leave the name: what a caller passes
+  to a parameter, the body of a function, the content of a constant record, and
+  when the handler assigns or changes a value. A query can hold a key that the
+  lock must not repeat, so the name shows an address only up to the first `?`,
+  `&`, `=` or `#`. It also stops after a value that it can show only in part,
+  after 120 characters, before a host that can be a name and a password, and
+  where the text after a value does not start with `/`. It then ends in a digest
+  of the whole address. A key in a path is part of the name. What the name shows
+  of an expression can be the name of a variable or a function in it, so another
+  name for that one is another call. An address is refused if more than 256
+  expressions and constants stand in each other.
+  Such a call has no result for a constant to hold. Two calls with the same name
+  need a function each, declared in the handler.
 
   A lock can also number these sites by their order. Such a lock says
   which entry a site continues only together with the source that it was made
