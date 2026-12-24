@@ -419,11 +419,11 @@ export default pattern((s: PatternState<State>) => {
   const choose = decide(s);
   return {
     decide: choose, turn: turn(s), saved: s.saved,
-    [UI]: <div>{s.title}{s.late
-      ? <button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Decide"
-          discloses={[s.title]} onClick={() => choose({ answer: "Reject" })}>Reject</button>
-      : <button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Decide"
-          discloses={[s.title]} onClick={() => choose({ answer: "Approve" })}>Approve</button>}</div>,
+    [UI]: <div>{s.late
+      ? <p>{s.title}<button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Decide"
+          discloses={[s.title]} onClick={() => choose({ answer: "Reject" })}>Reject</button></p>
+      : <p>{s.title}<button data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Decide"
+          discloses={[s.title]} onClick={() => choose({ answer: "Approve" })}>Approve</button></p>}</div>,
   };
 });
 "#;
