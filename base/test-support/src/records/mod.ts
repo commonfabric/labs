@@ -113,9 +113,12 @@ export type {
   ResultsDeclaration,
 } from "./results.ts";
 export {
+  clockSkew,
   der,
   importRsaSigningKey,
+  KeyRefusedError,
   METADATA_TOKEN_URL,
+  refusesKey,
   rs256Jwt,
   saAssertion,
   tokenFromKey,
