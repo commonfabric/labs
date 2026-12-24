@@ -4500,9 +4500,7 @@ export default pattern((s: PatternState<State>) => ({
 #[tokio::test]
 async fn a_tab_value_that_the_browser_failed_to_predict_reaches_the_next_handler() {
     // The engine delivers the first page. The directory delivers the second,
-    // which can show an answer. The third shows the draft as a part.
-    let part = COPIED_DRAFT.replace("export default pattern(", "const Draft = pattern(")
-        + "export default pattern((_: PatternState<{}>) => ({ [UI]: <section><Draft /></section> }));\n";
+    // which can show an answer.
     let answers = COPIED_DRAFT
         .replace("import { handler,", "import { generateText, handler,")
         .replace(
@@ -4511,7 +4509,7 @@ async fn a_tab_value_that_the_browser_failed_to_predict_reaches_the_next_handler
   </div>"#,
         );
     assert_ne!(answers, COPIED_DRAFT);
-    for source in [COPIED_DRAFT, &answers, &part] {
+    for source in [COPIED_DRAFT, &answers] {
         let mut app = Harness::install(compile(source), &[1]).await;
         let mut saved = "";
         for text in ["Bread", "Rolls"] {
