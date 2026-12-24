@@ -1738,6 +1738,61 @@ async fn t_agent_9_children_that_only_read_overlap_and_one_that_fails_leaves_the
 }
 
 #[tokio::test]
+async fn agent_13_a_child_that_cannot_start_leaves_the_others_running() {
+    let world = world(parent(), helper(&["peek"]), vec![meeting(2)]);
+    answer(&world, |goal, outcomes| match (goal, outcomes) {
+        (None, 0) => delegate_all(&[
+            (GOALS[0], "helper"),
+            (GOALS[1], "stranger"),
+            (GOALS[2], "helper"),
+        ]),
+        (Some(_), 0) => calls(&[("peek", json!({}))]),
+        _ => says("done"),
+    });
+    let session = world.open("one").await;
+
+    // Each child waits for the call of the other.
+    world
+        .turn(&session, vec![part(PromptRole::Context, "plan the trip")])
+        .await;
+
+    let outcomes: Vec<_> = world
+        .outcomes(&session)
+        .into_iter()
+        .map(|outcome| outcome.record.outcome.disposition)
+        .collect();
+    let unknown = Disposition::Failed {
+        class: Class::not_found(),
+        correctable: true,
+    };
+    assert_eq!(outcomes, [Disposition::Ok, unknown, Disposition::Ok]);
+}
+
+#[tokio::test]
+async fn agent_43_a_run_that_stops_closes_the_children_it_planned_and_starts_none() {
+    let (mut parent, mut helper) = (parent(), helper(&["peek"]));
+    parent.limits.elapsed_ms = 500;
+    helper.limits.elapsed_ms = 500;
+    let world = world(parent, helper, kit_tools());
+    answer(&world, |_, _| helpers());
+    let session = world.open("one").await;
+    // The time runs out while the first child is planned.
+    let clock = world.clock.clone();
+    *world.kit.on_open.lock().unwrap() = Some(Box::new(move || clock.advance_active(500)));
+
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "plan the trip")])
+        .await;
+
+    assert!(
+        matches!(report.outcome, RunOutcome::Failed { failure } if failure.limit == Some(LimitName::ElapsedTime))
+    );
+    assert!(report.children.is_empty());
+    assert_eq!(child_directories(&world).len(), 1);
+    assert_eq!(world.kit.closed.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn agent_13_a_child_that_can_change_something_keeps_its_place_in_the_order() {
     let mut parent = parent();
     parent.child_profiles.push("writer".into());
