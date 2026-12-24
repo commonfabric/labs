@@ -7,7 +7,7 @@ use commonfabric_core_store::{
     LabelClassId,
     binding::{self, Error},
     events::EventTarget,
-    labels::LabelStore,
+    labels::{self, LabelStore},
     outbox::{Outbox, Request, RequestId},
     schema::{
         Value,
@@ -187,7 +187,7 @@ impl SpaceInstance {
     }
 
     /// Finds or stores the class of a label.
-    pub fn intern_label(&mut self, label: Label) -> binding::Result<LabelClassId> {
+    pub fn intern_label(&mut self, label: Label) -> Result<LabelClassId, labels::Error> {
         LabelStore::open(&self.store)?.write(&mut self.store, |tx| tx.intern_class(label))
     }
 
