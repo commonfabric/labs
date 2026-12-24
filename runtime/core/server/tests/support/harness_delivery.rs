@@ -18,8 +18,10 @@ use commonfabric_core_server::{
 };
 use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
 use serde_json::Value as Json;
-use std::sync::{Arc, Mutex};
-use tokio::{net::TcpStream, task::JoinSet};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 fn origin(readers: &[u8]) -> ExecutablePlan {
     use fixture::*;
@@ -288,25 +290,43 @@ async fn t_effect_19_private_response_accepts_the_matching_write_floor() {
     delivery(&[1], &[1, 4]).await;
 }
 
-/// Forwards the connections `listener` accepts to `addr` until they are
-/// dropped.
-fn forward(listener: TcpListener, addr: SocketAddr) -> Arc<Mutex<JoinSet<()>>> {
-    let links = Arc::new(Mutex::new(JoinSet::new()));
-    let held = links.clone();
+/// Forwards the connections `listener` accepts to `addr`. Each has a flag, in
+/// the order in which they were accepted. Once it is set, the connection ends
+/// at the next answer, which is lost.
+fn forward(listener: TcpListener, addr: SocketAddr) -> Arc<Mutex<Vec<Arc<AtomicBool>>>> {
+    let flags = Arc::new(Mutex::new(Vec::new()));
+    let links = flags.clone();
     tokio::spawn(async move {
         loop {
             let (mut near, _) = listener.accept().await.unwrap();
-            held.lock().unwrap().spawn(async move {
+            let lose = Arc::new(AtomicBool::new(false));
+            links.lock().unwrap().push(lose.clone());
+            tokio::spawn(async move {
                 let mut far = TcpStream::connect(addr).await.unwrap();
-                let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+                let (mut asks, mut hears) = near.split();
+                let (mut answers, mut asked) = far.split();
+                let back = async {
+                    let mut bytes = [0; 8192];
+                    while let Ok(n @ 1..) = answers.read(&mut bytes).await {
+                        if lose.load(Ordering::SeqCst)
+                            || hears.write_all(&bytes[..n]).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = tokio::io::copy(&mut asks, &mut asked) => {}
+                    () = back => {}
+                }
             });
         }
     });
-    links
+    flags
 }
 
-/// The session that sends a client's writes is opened again with the one that
-/// reads, and the call goes on.
+/// A client whose writing session ends opens both sessions again and finds the
+/// receipt of the event that was not answered.
 #[tokio::test]
 async fn a_call_through_a_writing_session_survives_a_lost_connection() {
     let temp = tempfile::tempdir().unwrap();
@@ -343,7 +363,13 @@ async fn a_call_through_a_writing_session_survives_a_lost_connection() {
     let claim = address(front, instance, "claim");
     let claimed = call(&mut worker, claim, json!({"requestId":id}), 51).await;
     assert_eq!(claimed["status"], "committed", "{claimed}");
-    links.lock().unwrap().abort_all();
+    // The writing session was opened last.
+    links
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .store(true, Ordering::SeqCst);
     let record = address(front, instance, "recordResult");
     let args = json!({"requestId":id,"result":"done"});
     let recorded = call(&mut worker, record, args, 52).await;

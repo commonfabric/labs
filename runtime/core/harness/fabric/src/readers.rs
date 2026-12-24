@@ -45,7 +45,8 @@ pub fn floor(label: &Label, target: &Address) -> Result<Label> {
 }
 
 /// IDENT-17 accepts a conjunction of user atoms. A clause that a space
-/// governs is stated as the person, who is one of its readers. Refuse other
+/// governs is stated as the person, who is one of its readers. The server may
+/// name the other readers, or withhold their names (CLIENT-89). Refuse other
 /// ceilings the session cannot express, including a disjunction or an opaque
 /// atom.
 pub(super) fn reads(label: &Label) -> Result<Vec<MlDsa65Did>> {
@@ -55,9 +56,12 @@ pub(super) fn reads(label: &Label) -> Result<Vec<MlDsa65Did>> {
             Atom::SpaceReader { principal, .. } => Some(principal),
             _ => None,
         });
-        let readers = clause
-            .iter()
-            .all(|atom| matches!(atom, Atom::User(_) | Atom::SpaceReader { .. }));
+        let readers = clause.iter().all(|atom| {
+            matches!(
+                atom,
+                Atom::User(_) | Atom::SpaceReader { .. } | Atom::Redacted { .. }
+            )
+        });
         let user = match (person, clause.as_slice()) {
             (Some(person), _) if readers => person,
             (None, [Atom::User(person)]) => person,
@@ -282,10 +286,14 @@ mod tests {
             reads(&label)
         };
         let user = |name: &str| Atom::User(name.into());
-        assert_eq!(
-            bound(vec![user("did:ben"), reader.clone()]).unwrap(),
-            [person]
-        );
+        let withheld = Atom::Redacted { digest: [5; 32] };
+        for other in [user("did:ben"), withheld.clone()] {
+            assert_eq!(
+                bound(vec![other, reader.clone()]).unwrap(),
+                [person.clone()]
+            );
+        }
+        assert!(bound(vec![user("did:ben"), withheld]).is_err());
         let opaque = Atom::Service("bakery".into());
         assert!(bound(vec![opaque, reader]).is_err());
         assert!(bound(vec![user("did:ada"), user("did:ben")]).is_err());
