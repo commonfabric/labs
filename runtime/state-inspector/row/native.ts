@@ -1,4 +1,4 @@
-/** Links the offline decoder against the locked native store outside the checkout. */
+/** Links the offline decoder against the locked native store. */
 
 import { dirname, fromFileUrl, join } from "@std/path";
 
@@ -21,20 +21,11 @@ export function buildDecoder(
   directory: string,
   source: "decode" | "fixture" = "decode",
 ) {
-  const target = Deno.env.get("CARGO_TARGET_DIR") ??
-    join(
-      Deno.env.get("HOME") ?? directory,
-      ".cache",
-      "cf-inspector",
-      "target",
-    );
   const artifacts = run("cargo", [
     "build",
     "--locked",
     "--offline",
     "--lib",
-    "--target-dir",
-    target,
     "-p",
     "commonfabric-core-exec",
     "-p",

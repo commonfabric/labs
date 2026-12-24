@@ -86,7 +86,7 @@ fn cli() -> &'static Path {
     CLI.get_or_init(|| {
         let dir = Path::new(SERVER).parent().unwrap();
         let mut build = Command::new(env!("CARGO"));
-        build.args(["build", "--locked", "-p", "commonfabric-core-cf"]);
+        build.args(["build", "--locked", "--workspace", "--bin", "cf"]);
         if dir.ends_with("release") {
             build.arg("--release");
         }

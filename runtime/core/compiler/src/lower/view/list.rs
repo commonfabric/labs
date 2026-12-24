@@ -690,6 +690,9 @@ impl<'a> Lower<'a, '_> {
                 ParameterSource::CurrentDate => {
                     pipe.inputs.insert(ViewInput::CurrentDate);
                 }
+                ParameterSource::TimeBucket { seconds } => {
+                    pipe.inputs.insert(ViewInput::TimeBucket { seconds });
+                }
                 ParameterSource::Caller => {}
                 _ => return Err(f.fail("unsupported list parameter")),
             }
