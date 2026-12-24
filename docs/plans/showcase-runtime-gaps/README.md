@@ -17,7 +17,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | # | Item | Id | Owner | Branch | Built | PR | Commit | Confirmed | Merged | Notes |
 | - | - | - | - | - | - | - | - | - | - | - |
 | 1 | Let every visitor in | SHOW-36 | Showcase builder | `claude/showcase-let-visitors-in` | ✅ | #10989 | `dd7a842f75` | ✅ | ✅ | merged as `84fdfc5521` |
-| 23 | A wish that does not fit leaves the rest of the page | SHOW-41 | Showcase builder | `claude/showcase-wish-misfit` | ✅ | #11056 | | ☐ | ☐ | in review; waiting for an answer from the confirmer: the input's number in the log in place of the wish's name? |
+| 23 | A wish that does not fit leaves the rest of the page | SHOW-41 | Showcase builder | `claude/showcase-wish-misfit` | ✅ | #11056 | | ☐ | ☐ | on hold for one part: for handlers it keeps what `main` does until Berni answers, see the spec. The rest goes on. The log names the input by its number |
 | 24 | A page can wish for some of the fields of a record | SHOW-42 | | | ☐ | | | ☐ | ☐ | not started; after item 23. #10872 is merged |
 | 2 | Keep buttons working after an update that adds a field | SHOW-37 | Showcase builder | `claude/showcase-added-field` | ☐ | | | ☐ | ☐ | being checked on #10901, which replaces #10898; the case with a `PerUser` field on a root made with `--root` also needs item 1 |
 | 3 | Show a stored file on a page that knows its reader's profile | SHOW-38 | Showcase builder | `claude/showcase-stored-file` | ☐ | | | ☐ | ☐ | building; the fix is committed and its tests pass; the wider tests and the browser check are left |
@@ -31,9 +31,9 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 26 | A button in another view can use an action that also writes a tab value | SHOW-4 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | #11018 is merged, so it can start; decided: the value belongs to the tab in which the button is pressed; still broken after #10874 |
 | 27 | A refused press leaves the page as it is | SHOW-32 | | | ☐ | | | ☐ | ☐ | not started; happens in every run of the script |
 | 28 | A row that uses many shared values is not refused as too large | SHOW-45 | session of #10885 | | ☐ | | | ☐ | ☐ | asked on 23 December; since #10885, not #10882 |
-| 29 | A list that uses an unavailable value is missing only at its own place | SHOW-46 | Showcase builder | `claude/showcase-list-unavailable` | ☐ | | | ☐ | ☐ | waiting for an answer from the confirmer: build it as change 1.6 of `docs/plans/runtime-layers` (labs#11111)? |
+| 29 | A list that uses an unavailable value is missing only at its own place | SHOW-46 | Showcase builder | `claude/showcase-list-unavailable` | ☐ | | | ☐ | ☐ | free to start since 24 December: built as changes 1.5 and then 1.6 of `docs/plans/runtime-layers/01-reasons.md` (labs#11111), two pull requests, together with item 31 and SHOW-51; 1.6 after #11056; before item 24 |
 | 30 | A page shows that a call of `once` is done | SHOW-47 | being given to the session that changes `once` | | ☐ | | | ☐ | ☐ | not for the builder; asked on 24 December; found while SHOW-18 was run again |
-| 31 | A copy button with private text of another space does not take the page away | SHOW-48 | fix session "removed instances" | | ☐ | | | ☐ | ☐ | not for the builder; the part of SHOW-25 that #10953 leaves open; that session takes it after its current work |
+| 31 | A copy button with private text of another space does not take the page away | SHOW-48 | Showcase builder | | ☐ | | | ☐ | ☐ | with item 29; the builder finds out whether 1.5 or 3.5 of the layering plans repairs it |
 
 ### Items that already have an owner
 
@@ -57,7 +57,7 @@ Fix sessions started before this plan keep these. Do not start them.
 | SHOW-24 | Storing a file of another space stops the space | fix session "removed instances" | #10975 | Merged |
 | SHOW-43 | The front page (root) of a space cannot read or embed another instance; its whole page is refused | fix session "removed instances" | | After SHOW-23. Item 25 is another fault: its pages are not roots |
 | SHOW-25 | Private text in an avatar or a copy button empties the page | fix session "removed instances" | #10953 | Merged (6159923ef5); the avatar **works** at `0c0cebf9be`, and the compiler refuses declared private text in a copy button. Text of another space still takes the page away: item 31 |
-| SHOW-51 | A person who may not read a private list gets no page at all, also when the names are plain text | fix session "removed instances" | | Asked on 24 December. The first step is to find out whether this page is the exception of VIEW-82, a strict read of a list. Test pattern: [`retests/private-avatar`](cases/retests/private-avatar), opened by a person who is not a baker |
+| SHOW-51 | A person who may not read a private list gets no page at all, also when the names are plain text | Showcase builder, with item 29 | | Berni decided on 24 December: a strict list shows one line "Not shown to you" in its place, unless the pattern declares `skip`. Test pattern: [`retests/private-avatar`](cases/retests/private-avatar), opened by a person who is not a baker |
 | SIDE-1 | A home does not open after a list is added | fix session "homes" | #10901 | Green |
 | SIDE-18, SIDE-20 | Name the limit that stopped a page; hide a sub-pattern | fix session "pages" | #10909, #10911 | Both merged (#10909 as 1817dc6e53) |
 | | A stored list passed to a child pattern | fix session "pages" | #10908 | Merged (9641771a40), and works |
@@ -174,7 +174,8 @@ the whole page is refused with "Pattern subscription refused", for people with a
   shown (LANG-92). `isUnavailable` and the other guards see it. #10884 already shows the rest of a view when a value in it
   fails, so look there first.
 - *There.*
-- A handler that needs such a wish is refused with a message that names the wish. A handler that does not need it runs.
+- For handlers, keep what `main` does until Berni answers. #11056 also refused each event whose handler takes an optional wish
+  that the caller may not read, so an agent limited to one space could no longer call such handlers.
 - The server logs the plan, the number of the input and the reason, such as `input=3 reason=shape`. It does not log the name of
   the wish, because an operator reads the log and the name is text of the pattern's source. The page's author sees the reason
   too, where one is shown today.
@@ -606,6 +607,15 @@ place. The rest of the view stays. A view that repeats over it draws nothing the
 - [ ] When the value becomes available while the page is open, the list appears, and it goes again when the value does.
 - [ ] A value that is withheld from the reader gives the same result, and the reason tells nothing about it.
 - [ ] A handler that uses such a list is refused, and does not run with an empty one.
+
+**Added on 24 December: built with item 31 and SHOW-51,** as changes 1.5 and 1.6 of the layering plans.
+- [ ] A person who may not read a value gets equal bytes whether the value is there, absent or different. The same for a list
+  with and without the private row.
+- [ ] The owner still sees the value and the list.
+- [ ] One page with a private value in a list, in a condition, in an attribute and in an embedded pattern: only these places are
+  withheld, and the rest stays.
+- [ ] `retests/private-avatar` opened by a person who is not a baker shows "Not shown to you" in the place of the list. With
+  `skip` declared, the rows are left out.
 
 ### 30. A page shows that a call of `once` is done
 
