@@ -3105,7 +3105,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                     plan,
                     owner: None,
                 };
-                store = suspend_connector(store, peer.session.principal, root, None)?.0;
+                store = suspend_connector(store, peer.session.principal, root, None, 0)?.0;
             }
             assert!(store.read(pending_internal)?.is_empty());
             live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
@@ -3207,18 +3207,17 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                 owner: None,
             };
             for _ in 0..responses {
-                store = suspend_connector(store, principal, root, None)?.0;
+                store = suspend_connector(store, principal, root, None, 0)?.0;
             }
-            // Without a service each request ends when it expires, which records
-            // a response.
+            // Without a service, each expired request gets a response.
             let mut dispatcher = OutboxDispatcher::open(store, Default::default())?;
             let long = std::time::Duration::from_secs(60);
             let waker = std::task::Waker::noop();
-            dispatcher.drive(&Default::default(), i64::MAX, waker, long)?;
+            dispatcher.drive(&Default::default(), 0, waker, long)?;
             let mut store = dispatcher.into_store();
             assert_eq!(store.read(pending_internal)?.len(), responses);
             for _ in 0..requests {
-                store = suspend_connector(store, principal, root, None)?.0;
+                store = suspend_connector(store, principal, root, None, i64::MAX)?.0;
             }
             live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
             shared.policy.configure(&mut live.core);
@@ -3584,6 +3583,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         principal: PrincipalId,
         root: Instance,
         publish: Option<u8>,
+        expires_at_ms: i64,
     ) -> HostResult<(Store, crate::connectors::OutboxDispatcher, u64)> {
         use commonfabric_core_store::{
             events::{Admission, EventAdmission, EventTarget, reserved_bound},
@@ -3613,7 +3613,8 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         };
         let mut sequencer = Sequencer::open(&mut store, Default::default())?;
         let time = sequencer.coarse_time_ms();
-        // An unavailable destination produces a terminal reply without row changes.
+        // Without a service, the request gets its reply when it expires, and the
+        // reply changes no rows.
         let binding = Binding {
             idempotent: false,
             response_label: Default::default(),
@@ -3652,7 +3653,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                     payload: vec![],
                     label: 0,
                     principal: principal.0,
-                    expires_at_ms: i64::MAX,
+                    expires_at_ms,
                 });
                 Ok(overlay)
             },
@@ -3978,7 +3979,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
             turn.slot.wake(shared, id)?;
             turn.slot.update(|mut live| {
                 let (store, dispatcher, previous) =
-                    suspend_connector(live.core.into_store()?, principal, root, None)?;
+                    suspend_connector(live.core.into_store()?, principal, root, None, 0)?;
                 suspended = Some((dispatcher, previous));
                 live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
                 shared.policy.configure(&mut live.core);
@@ -4392,10 +4393,10 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
             turn.slot.update(|mut live| {
                 let mut store = live.core.into_store()?;
                 if matches!(case, Case::TwoBatches) {
-                    store = suspend_connector(store, principal, root, Some(76))?.0;
+                    store = suspend_connector(store, principal, root, Some(76), 0)?.0;
                 }
                 let (store, dispatcher, previous) =
-                    suspend_connector(store, principal, root, Some(77))?;
+                    suspend_connector(store, principal, root, Some(77), 0)?;
                 suspended = Some((dispatcher, previous));
                 live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
                 shared.policy.configure(&mut live.core);
@@ -4446,7 +4447,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                     if refused {
                         let store = live.core.into_store()?;
                         let (store, dispatcher, previous) =
-                            suspend_connector(store, principal, root, None)?;
+                            suspend_connector(store, principal, root, None, 0)?;
                         suspended = Some((dispatcher, previous));
                         live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
                         shared.policy.configure(&mut live.core);

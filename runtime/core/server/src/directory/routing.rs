@@ -14875,6 +14875,7 @@ export const Form=pattern((s:PatternState<State>)=>({
     /// exists.
     fn agent_queue(
         recipient: commonfabric_core_exec::outbox::Recipient,
+        ceiling: Vec<Vec<commonfabric_core_kernel::Atom>>,
     ) -> HostResult<crate::connectors::Registry> {
         use crate::connectors::{AGENTS, Harness, Registry, answered_by, test_service};
         use commonfabric_core_exec::outbox::SinkSpec;
@@ -14884,6 +14885,7 @@ export const Form=pattern((s:PatternState<State>)=>({
             std::time::Duration::from_secs(60),
             SinkSpec {
                 recipient,
+                ceiling,
                 integrity: vec![answered_by(AGENTS)],
                 ..test_service(7, false)
             },
@@ -14939,7 +14941,7 @@ export const Tasks=pattern((s:PatternState<State>)=>({
             lineage,
             relation: RelationId(plan.rules.keys().next().unwrap().0),
         };
-        let registry = agent_queue(Recipient::Everyone)?;
+        let registry = agent_queue(Recipient::Everyone, vec![])?;
         let dir = tempfile::tempdir()?;
         let directory = super::super::Directory::with_effects(
             dir.path(),
@@ -15032,6 +15034,7 @@ export const Tasks=pattern((s:PatternState<State>)=>({
     async fn an_agent_starts_after_an_act_of_a_limited_session() -> HostResult<()> {
         use commonfabric_core_exec::outbox::Recipient;
         use commonfabric_core_ir::plan;
+        use commonfabric_core_kernel::Atom;
         use commonfabric_core_store::schema::Value;
         let code = r#"
 import {pattern,handler,agent,type PatternState,type Default} from "@commonfabric/pattern-language";
@@ -15045,7 +15048,9 @@ export const Tasks=pattern((s:PatternState<State>)=>({
         let plan = plan::decode_executable(&compiled.1.plan_bytes)?;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, person, _output) = connect(&host);
-        let services = agent_queue(Recipient::Deployment)?;
+        // What the first session writes has its own reader as a declared reader.
+        let user = Atom::User(crate::auth::did(&person.session.principal.0));
+        let services = agent_queue(Recipient::Deployment, vec![vec![user]])?;
         let dir = tempfile::tempdir()?;
         let policy = super::super::CreationPolicy {
             default: Some(1),
@@ -16825,7 +16830,7 @@ export const Watcher=pattern((s:PatternState<State>)=>{
             dir.path(),
             policy,
             gate.clone(),
-            agent_queue(Recipient::Deployment)?,
+            agent_queue(Recipient::Deployment, vec![])?,
         )?;
         let shared = &directory.shared;
         let watcher = RuleSpace::install_compiled(&directory, &first, 3, watcher, |_| {}).await?;

@@ -252,12 +252,16 @@ impl Host {
                 .unwrap(),
         );
         let log = lines(process.0.stderr.take().unwrap());
+        // A space with unfinished requests opens before the server listens.
+        let mut logged = vec![];
         let address = loop {
             let line = log.recv_timeout(LIMIT).unwrap();
             if let Some(address) = line.strip_prefix("Compiled-row server listening on ") {
                 break address.trim().to_owned();
             }
+            logged.push(line);
         };
+        self.logged.replace(logged);
         let (sender, lines) = channel();
         thread::spawn(move || {
             for line in log.iter() {
