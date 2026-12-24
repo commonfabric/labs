@@ -143,12 +143,10 @@ impl Edits {
     ) -> HostResult<()> {
         let mut reordered = BTreeSet::new();
         for entry in &run.changes {
-            if !world.scoped_fields.is_empty() {
-                if let Change::Set(row, field, _) = &entry.change {
-                    self.written.insert((row.clone(), *field));
-                } else {
-                    self.structural = true;
-                }
+            if let Change::Set(row, field, _) = &entry.change {
+                self.written.insert((row.clone(), *field));
+            } else {
+                self.structural = true;
             }
             if entry.text.is_some() || matches!(&entry.change, Change::Create(..)) {
                 self.text.push(entry.clone());
@@ -344,6 +342,7 @@ impl Edits {
                     relation: r,
                     field: *field,
                 };
+                let written = self.written.contains(&(row_key.clone(), *field));
                 if let Some(scope) = plan.interface.field_scopes.get(&column) {
                     let def = &plan.relations[&r].fields[field];
                     // The shared occurrence stores only the declared default.
@@ -359,7 +358,6 @@ impl Edits {
                         &dictionary.public(),
                     );
                     let default = checked(client::encode_field(plan, def.ty.ty, &default))?;
-                    let written = self.written.contains(&(row_key.clone(), *field));
                     if written || initial.contains_key(&row_key) {
                         let value = commonfabric_core_store::instances::Labeled {
                             label: resolve(&value.label)?,
@@ -403,6 +401,13 @@ impl Edits {
                     }
                     row.fields.insert(field.0, default);
                     row.field_labels.insert(field.0, row.labels.existence);
+                    continue;
+                }
+                if !written
+                    && client::has_optional_reference(plan, &plan.relations[&r].fields[field].ty)
+                    && let Some(stored) = prior.remove(&field.0)
+                {
+                    row.fields.insert(field.0, stored);
                     continue;
                 }
                 // Stage ordinary columns first. Each text edit consumes its
