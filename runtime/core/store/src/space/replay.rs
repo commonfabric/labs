@@ -73,6 +73,7 @@ pub(crate) enum Mutation {
     Interface(Key, Key, Vec<u8>, Vec<u32>),
     RemoveInterface(Key, Key),
     ExternalInstance(Key, Key),
+    Lease(PrincipalId, Key, leases::Step, i64),
 }
 
 impl Snapshot<'_> {
@@ -322,6 +323,11 @@ impl Changes {
                     }
                     if let Some(through) = through {
                         crate::events::record_limit(writer, batch, through)?;
+                    }
+                }
+                Lease(person, id, step, time) => {
+                    if !writer.step_lease(person, id, step, time)? {
+                        return Err(Error::Format("Conflicting lease replay"));
                     }
                 }
                 ExternalInstance(space, instance) => {
