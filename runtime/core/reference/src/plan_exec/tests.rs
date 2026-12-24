@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use commonfabric_core_ir::identity::{Cause, SpaceIdentity, mint};
 use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, MemoPosition,
-    TimedLabel, make_principal,
+    TimedLabel, links::direct_event, make_principal,
 };
 use commonfabric_core_oplib::{Fuel, collections::Family, profile::BootstrapLibraryOp as Profile};
 
@@ -2415,6 +2415,55 @@ fn t_label_45_a_write_claims_only_what_its_origin_shows() {
                 assert!(label.integrity().contains(atom), "{origin:?} {kind}");
             }
         }
+    }
+}
+
+/// LABEL-109. A stored text has the mark of its own value and not that of the
+/// text that it replaces.
+#[test]
+fn a_stored_text_keeps_the_mark_that_a_person_entered_it() {
+    let mark = vec![direct_event("did:alice".into())];
+    for entered in [true, false] {
+        let mut fixture = Fixture::new();
+        let marked = fixture.labels.intern(Label {
+            integrity: mark.clone(),
+            ..Label::default()
+        });
+        let [typed, plain] = [marked.unwrap(), fixture.public.clone()]
+            .map(|label| Datum::new(Value::Text(text("https://example.org/")), label));
+        let (previous, next) = if entered {
+            (plain, typed)
+        } else {
+            (typed, plain)
+        };
+        let row = fixture.world.rows.get_mut(&fixture.row).unwrap();
+        row.fields.insert(FIELD, previous);
+
+        let mut plan = plan();
+        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+            panic!()
+        };
+        fields.get_mut(&FIELD).unwrap().ty = TEXT;
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        relation.fields.get_mut(&FIELD).unwrap().ty.ty = TEXT;
+        let mut body = Body::new(&[OTHER, TEXT]);
+        body.add(
+            Operation::RowSet {
+                row: v(0),
+                field: FIELD,
+                value: v(1),
+            },
+            None,
+        );
+        let edit = handler(&mut plan, body.finish(Exit::Return { value: None }), &[]);
+        let run = fixture.run(&plan, edit, vec![fixture.link(), next], 256);
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        let Change::Set(_, _, stored) = &run.changes[0].change else {
+            panic!()
+        };
+        let expected = if entered { mark.as_slice() } else { &[] };
+        let label = fixture.labels.resolve(&stored.label).unwrap();
+        assert_eq!(label.integrity(), expected);
     }
 }
 

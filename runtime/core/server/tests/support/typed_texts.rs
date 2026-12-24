@@ -1,0 +1,192 @@
+//! Addresses that a person types into a control of a page (LABEL-109). The
+//! server keeps the mark that a person entered them, whatever limits the field
+//! has that a handler stores them in.
+
+use super::{part_lookups::call, *};
+use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_exec::Datum;
+use commonfabric_core_ir::plan::{HandlerId, PlanHash};
+use commonfabric_core_protocol::argument::Argument;
+
+const PAGE: &str = r#"
+import {cfcAtom,handler,pattern,UI,type AnyOf,type AuthoredByCurrentUser,type Confidential,type Default,type PatternState} from "@commonfabric/pattern-language";
+const readers = [cfcAtom.user("ONE"), cfcAtom.user("TWO")] as const;
+type State = {
+    shared: Confidential<Default<{url:string}[],[]>, readonly [AnyOf<typeof readers>]>;
+    signed: Default<{url:AuthoredByCurrentUser<string>}[],[]>;
+    noted: Default<{url?:string}[],[]>;
+};
+const share = handler<{value:string},State>((e,s)=>{
+    const url = e.value.trim();
+    if (!s.shared.some((i)=>i.url===url)) s.shared.push({url});
+});
+const sign = handler<{value:string},State>((e,s)=>{
+    const url = e.value.trim();
+    if (url !== "") s.signed.push({url});
+});
+const note = handler<{value:string},State>((e,s)=>{ s.noted.push({url:e.value}); });
+export const Page = pattern((s:PatternState<State>)=>({
+    share: share(s),
+    [UI]:<div>
+        <input onInput={share(s)}/><input onInput={sign(s)}/><input onInput={note(s)}/>
+        {s.shared.map((i)=><a href={i.url}>{i.url}</a>)}
+        {s.signed.map((i)=><a href={i.url}>{i.url}</a>)}
+        {s.noted.map((i)=>i.url===undefined ? <i>None</i> : <a href={i.url}>{i.url}</a>)}
+    </div>
+}));
+"#;
+
+/// A page of one instance, open in the browser of a person.
+struct Open<'a> {
+    server: &'a Server,
+    lock: &'a PlanLock,
+    plan: PlanHash,
+    app: Space,
+    view: u32,
+}
+
+impl<'a> Open<'a> {
+    /// Opens the one instance that `frame` created.
+    async fn new(
+        server: &'a Server,
+        (frame, lock, target): &'a (FrameMessage, PlanLock, Space),
+        view: &str,
+    ) -> Self {
+        let Value::Bytes(instance) = result(frame) else {
+            panic!("{frame:?}")
+        };
+        let app = (target.0, instance.as_slice().try_into().unwrap());
+        let mut caller = server.connect(1).await;
+        let request = Describe {
+            space: app.0,
+            instance: app.1,
+            request_id: 10,
+        };
+        let reply = exchange(&mut caller, request.encode().unwrap()).await;
+        Self {
+            server,
+            lock,
+            plan: Described::decode(&reply).unwrap().plan_hash,
+            app,
+            view: lock.views.active[view],
+        }
+    }
+
+    async fn show(&self, person: u8) -> (Socket, FirstMessage) {
+        let socket = socket::authenticate_url(format!("ws://{}/ws", self.server.addr), person);
+        let (space, instance) = (self.app.0.to_vec(), self.app.1.to_vec());
+        socket::subscription(socket.await, space, instance, false, self.view).await
+    }
+
+    /// Types `text` into the control that `handler` listens to.
+    async fn send(&self, page: &mut Socket, handler: &str, text: &str, n: u8) {
+        use commonfabric_core_exec::Value as V;
+        let public = commonfabric_core_kernel::LabelDictionary::new().public();
+        let mut input = socket::browser_event(page, 10, self.plan, &[n; 32]);
+        input.handler = HandlerId(self.lock.handlers.active[handler]);
+        input.arguments = [(0, Datum::new(V::Text(text.into()), public))].into();
+        let bytes = commonfabric_core_abi::Core::encode_event(&input).unwrap();
+        let ClientMessage::Event(mut event) = ClientMessage::decode(&bytes).unwrap() else {
+            panic!("Expected an event")
+        };
+        event.space = self.app.0.to_vec();
+        let bytes = ClientMessage::Event(event).encode().unwrap();
+        page.send(Message::Binary(bytes.into())).await.unwrap();
+    }
+
+    /// Waits for the outcomes of `count` events.
+    async fn committed(page: &mut Socket, count: usize) {
+        let mut outcomes = vec![];
+        while outcomes.len() < count {
+            // An update of the page can arrive before the answer.
+            if let ServerMessage::Frame(frame) = socket::receive(page).await {
+                outcomes.extend(frame.outcomes);
+            }
+        }
+        for outcome in outcomes {
+            assert!(
+                matches!(outcome.kind, Outcome::Committed { .. }),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    /// The page shows the address to `person`, and its link opens as `opens` says.
+    async fn check(&self, person: u8, url: &str, opens: bool) {
+        let (_page, first) = self.show(person).await;
+        let bytes = ServerMessage::First(first).encode().unwrap();
+        assert!(contains_value(&bytes, Value::text(&url.into())), "{url}");
+        let link = Value::Opaque(url.as_bytes().to_vec());
+        assert_eq!(contains_value(&bytes, link), opens, "{person} {url}");
+    }
+}
+
+/// Each handler stores the address in a field with labels of its own. The space
+/// has no class for them before the first event.
+#[tokio::test]
+async fn t_label_42_a_typed_address_opens_whatever_the_limits_of_its_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = PAGE
+        .replace("ONE", &did(&id(1)))
+        .replace("TWO", &did(&id(2)));
+    let created = instantiate_bound_root(&server, "main.tsx", &[("main.tsx", &source)], |_| {
+        Default::default()
+    })
+    .await;
+    let open = Open::new(&server, &created, "entry#Page.[UI]").await;
+    let (mut page, _) = open.show(1).await;
+    for (n, handler) in [(1, "entry#share"), (3, "entry#sign"), (5, "entry#note")] {
+        // The second event finds the class that the first one added, also if
+        // the server runs both together.
+        let urls = [n, n + 1].map(|n| (n, format!("https://example.org/{n}")));
+        for (n, url) in &urls {
+            open.send(&mut page, handler, url, *n).await;
+        }
+        Open::committed(&mut page, 2).await;
+        for (_, url) in &urls {
+            open.check(1, url, true).await;
+            open.check(2, url, true).await;
+        }
+    }
+
+    // The page declares the control. A call by the verb's export has none.
+    let mut caller = server.connect(1).await;
+    let url = "https://example.org/called";
+    let argument = Argument::Text(url.into());
+    call(&mut caller, open.app, "share", 7, vec![("value", argument)]).await;
+    open.check(1, url, false).await;
+    drop((page, caller));
+    server.stop().await;
+}
+
+/// The message box of Bookmarks supplies the address, and its handler trims it.
+#[tokio::test]
+async fn t_label_42_an_address_sent_from_the_box_of_bookmarks_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = include_str!("../../../../../patterns/apps/bookmarks/main.tsx");
+    let created = instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+        Default::default()
+    })
+    .await;
+    let open = Open::new(&server, &created, "entry#Bookmarks.[UI]").await;
+    let (mut page, _) = open.show(2).await;
+    open.send(&mut page, "entry#add", " https://example.org/sent ", 1)
+        .await;
+    Open::committed(&mut page, 1).await;
+    let mut caller = server.connect(1).await;
+    let text = |text: &str| Argument::Text(text.into());
+    let arguments = vec![
+        ("url", text("https://example.org/saved")),
+        ("title", text("")),
+        ("description", text("")),
+    ];
+    call(&mut caller, open.app, "save", 2, arguments).await;
+    for person in [1, 2] {
+        open.check(person, "https://example.org/sent", true).await;
+        open.check(person, "https://example.org/saved", false).await;
+    }
+    drop((page, caller));
+    server.stop().await;
+}

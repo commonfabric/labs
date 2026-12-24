@@ -834,16 +834,12 @@ impl Machine<'_, '_, '_> {
     }
 
     /// The authorship that a firing passes on with a value it stores (LABEL-108).
-    /// A person's own event writes under its own name instead. An optional field,
-    /// or one of several types, wraps the value that a person wrote.
-    fn passed_authorship(&self, mut value: &Datum) -> Step<Vec<IntegrityAtom>> {
+    /// A person's own event writes under its own name instead.
+    fn passed_authorship(&self, value: &Datum) -> Step<Vec<IntegrityAtom>> {
         if self.environment.origin != EventOrigin::Engine {
             return Ok(vec![]);
         }
-        while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*value.value {
-            value = inner;
-        }
-        Ok(Self::resolve(self.labels, &value.label)?
+        Ok(Self::resolve(self.labels, &written(value).label)?
             .integrity()
             .iter()
             .filter(|atom| atom.is_authorship())
@@ -855,12 +851,13 @@ impl Machine<'_, '_, '_> {
     /// that a firing passes on, and the mark of a text that a person entered.
     fn passed_on(&self, value: &Datum) -> Step<Vec<IntegrityAtom>> {
         let mut kept = self.passed_authorship(value)?;
-        if matches!(*value.value, Value::Text(_)) {
+        let written = written(value);
+        if matches!(*written.value, Value::Text(_)) {
             kept.extend(
-                Self::resolve(self.labels, &value.label)?
+                Self::resolve(self.labels, &written.label)?
                     .integrity()
                     .iter()
-                    .find(|atom| crate::runtime::is_direct_event(atom))
+                    .filter(|atom| crate::runtime::is_direct_event(atom))
                     .cloned(),
             );
         }
@@ -1586,6 +1583,15 @@ impl Machine<'_, '_, '_> {
             self.operation_label()?,
         ))
     }
+}
+
+/// The value that somebody wrote. An optional field, or one of several types,
+/// wraps it.
+fn written(mut value: &Datum) -> &Datum {
+    while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*value.value {
+        value = inner;
+    }
+    value
 }
 
 /// Returns the label of a field in the snapshot before any staged changes.

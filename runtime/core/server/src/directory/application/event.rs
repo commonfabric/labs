@@ -2964,7 +2964,8 @@ impl Execution<'_> {
                 EventOrigin::Session
             };
             evaluator.from_view = match origin {
-                Origin::Live(_) => !peer.verified.calls_export(m),
+                // The page that the server gave this session declares the control.
+                Origin::Live(_) => installed.ui.is_some(),
                 // A branch does not record how the event selected the verb.
                 Origin::Replay { .. } => plan.handlers[&handler].exported_verb.is_none(),
             };
@@ -3551,8 +3552,6 @@ impl Execution<'_> {
         let staged_labels = std::cell::RefCell::new(Vec::new());
         let class_for = |label: &commonfabric_core_kernel::TimedLabel,
                          ceiling: Option<PolicyId>| {
-            use commonfabric_core_kernel::IntegrityAtom;
-
             let shape = labels.resolve(label).map_err(|_| ReasonClass::Policy)?;
             if let Some(id) = classes.find_class(shape) {
                 return Ok(id);
@@ -3569,16 +3568,17 @@ impl Execution<'_> {
                     .and_then(|id| plan.policies.get(&id))
                     .and_then(|policy| policy.condition(atom_kind::UI_ACTION))
                     .is_some();
-            let has = |evidence: fn(&IntegrityAtom) -> bool| shape.integrity().iter().any(evidence);
+            if installed.branch.is_some() {
+                // A branch adds no class. It stores a text that a person entered
+                // without that mark, so an address in it does not open there.
+                return shape
+                    .without_direct_event()
+                    .and_then(|shape| classes.find_class(&shape))
+                    .ok_or(ReasonClass::Policy);
+            }
             let admitted = matches!(input, Input::Demand(..) | Input::Call(_))
-                || has(|atom| matches!(atom, IntegrityAtom::ExternalIngest(_)))
-                || match has(|atom| {
-                    matches!(atom, IntegrityAtom::PolicyCertified { enforcer: None, .. })
-                }) {
-                    true => reviewed,
-                    false => has(IntegrityAtom::is_authorship),
-                };
-            if installed.branch.is_some() || !admitted {
+                || crate::exec_core::adds_class(shape, reviewed);
+            if !admitted {
                 return Err(ReasonClass::Policy);
             }
             let mut staged = staged_labels.borrow_mut();

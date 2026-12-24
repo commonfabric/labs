@@ -6139,6 +6139,8 @@ mod plan_loads;
 mod removed_instances;
 #[path = "support/root_upgrades.rs"]
 mod root_upgrades;
+#[path = "support/typed_texts.rs"]
+mod typed_texts;
 #[path = "support/wished_instances.rs"]
 mod wished_instances;
 

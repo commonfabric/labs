@@ -281,17 +281,19 @@ pub(crate) fn partition(principal: PrincipalId) -> u32 {
     u32::from_le_bytes(principal.0[..4].try_into().unwrap()).max(1)
 }
 
-/// Resolves index joins against the writer's installed dictionary.
+/// Resolves index joins against the writer's installed dictionary. `find`
+/// returns the class of a joined label.
 pub(crate) fn index_classes(
     row: &mut Row,
     def: &RelationDef,
     labels: &LabelStore,
+    find: impl Fn(&FactoredLabel) -> Option<u32>,
 ) -> HostResult<()> {
     for index in row.visibility.keys().copied().collect::<Vec<_>>() {
         let shape = row
             .index_label(def, index, |id| labels.class_shape(id))
             .ok_or("Unknown index label")?;
-        let class = labels.find_class(&shape).ok_or("Uninstalled index class")?;
+        let class = find(&shape).ok_or("Uninstalled index class")?;
         row.visibility.insert(index, class);
     }
     Ok(())
@@ -429,6 +431,18 @@ pub(crate) fn principal_labels(principal: PrincipalId) -> [Label; 7] {
             ..represented
         },
     ]
+}
+
+/// Whether an event may add the exact label of a value that it stores as a class
+/// of the space, because the label says where the value came from. A certificate
+/// needs a review, also where the label has an author.
+pub(crate) fn adds_class(label: &FactoredLabel, reviewed: bool) -> bool {
+    let has = |evidence: fn(&IntegrityAtom) -> bool| label.integrity().iter().any(evidence);
+    has(|atom| matches!(atom, IntegrityAtom::ExternalIngest(_)))
+        || match has(|atom| matches!(atom, IntegrityAtom::PolicyCertified { enforcer: None, .. })) {
+            true => reviewed,
+            false => has(IntegrityAtom::is_authorship),
+        }
 }
 
 /// The classes a delegate's writes need beside the
@@ -1463,8 +1477,8 @@ impl BrowserBindings {
         }
         if rule.is_none() {
             evaluator.origin = EventOrigin::Session;
-            // This host does not learn how the event selected an exported verb.
-            evaluator.from_view = definition.exported_verb.is_none();
+            // A call that names an export runs in the directory writer.
+            evaluator.from_view = true;
         }
         evaluator.allocations = Some(&allocations);
         evaluator.session_inputs = Some(&values);
@@ -1654,6 +1668,14 @@ impl BrowserBindings {
         let refusal = match staged {
             Ok(refusal) => refusal,
             Err(error) if error.is::<binding::Error>() => return Err(error),
+            Err(error) if error.is::<dispatch::NewClasses>() => {
+                worlds.batch.decide(false);
+                worlds.invalidate_instance(request.target.instance);
+                if let Some(upload) = upload {
+                    worlds.uploads.insert(request.ingress(), upload);
+                }
+                return Err(error);
+            }
             Err(error) => {
                 self.report_event(verified.hash(), request, &*error);
                 Some(refused(ReasonClass::Policy))
@@ -3363,6 +3385,13 @@ impl Bindings for BrowserBindings {
         let result = self
             .evaluate(verified, request, overlay, labels, worlds)
             .map_err(|error| {
+                let error = match error.downcast::<dispatch::NewClasses>() {
+                    Ok(new) => {
+                        worlds.new_classes = new.0;
+                        return binding::Error::Format("Missing label classes");
+                    }
+                    Err(error) => error,
+                };
                 self.report_event(hash, request, &*error);
                 error
                     .downcast::<binding::Error>()
@@ -4530,14 +4559,22 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                 _ => &asset.installed,
             };
             let invalid = |_| binding::Error::Format("Cannot stage upload labels");
-            let Some(classes) = &mut staged else {
-                return self.bindings.invoke(
-                    installed.verified(),
-                    request,
-                    overlay,
-                    resources.labels,
-                    resources.worlds,
-                );
+            let classes = match &mut staged {
+                Some(classes) => classes,
+                None => {
+                    let result = self.bindings.invoke(
+                        installed.verified(),
+                        request,
+                        overlay,
+                        resources.labels,
+                        resources.worlds,
+                    );
+                    if resources.worlds.new_classes.is_empty() {
+                        return result;
+                    }
+                    let labels = LabelStore::load(overlay.durable_snapshot()).map_err(invalid)?;
+                    staged.insert(labels)
+                }
             };
             // A late refusal frees its provisional IDs for the next event.
             if provisional
@@ -4552,13 +4589,23 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                 }
             }
             let first = classes.next_class(0).map_err(invalid)?;
-            let mut result = self.bindings.invoke(
-                installed.verified(),
-                request,
-                overlay,
-                classes,
-                resources.worlds,
-            )?;
+            // An event that stores a label for the first time runs again once
+            // the batch has staged its class. Every other event runs once.
+            let mut result = loop {
+                for shape in std::mem::take(&mut resources.worlds.new_classes) {
+                    classes.stage_class(&shape).map_err(invalid)?;
+                }
+                let result = self.bindings.invoke(
+                    installed.verified(),
+                    request,
+                    overlay,
+                    classes,
+                    resources.worlds,
+                );
+                if resources.worlds.new_classes.is_empty() {
+                    break result?;
+                }
+            };
             let end = classes.next_class(0).map_err(invalid)?;
             if first < end {
                 result.classes = (first..end)

@@ -2862,6 +2862,16 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
         }
     }
 
+    #[test]
+    fn t_label_42_an_optional_field_keeps_the_mark_of_a_typed_text() {
+        check_link_copy(
+            "s.maybe=e.value.trim();",
+            "{s.maybe===undefined ? <i>None</i> : <a href={s.maybe}>Bookmark</a>}",
+            LinkSource::CONTROL,
+            LinkOutcome::Direct,
+        );
+    }
+
     /// What decided a choice adds its limits to the address, so the address
     /// tells it to nobody else (LABEL-109, LABEL-116).
     #[test]
@@ -2935,7 +2945,7 @@ type State = {
  copy:AuthoredByCurrentUser<WriteAuthorizedBy<string,typeof save>>;
  authField:AuthoredByCurrentUser<string>;
  required:RequiresIntegrity<string,readonly [{kind:"authored-by";subject:CurrentPrincipal}]>;
- bookmarks:Default<{url:string;label:string}[],[]>;
+ bookmarks:Default<{url:string;label:string}[],[]>; maybe?:string;
 };
 const either=(first:boolean,a:string,b:string):string=>first?a:b;
 const save=handler<{value:string},State>((e,s)=>{

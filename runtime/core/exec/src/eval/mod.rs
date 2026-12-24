@@ -677,12 +677,10 @@ impl<'a> Evaluator<'a> {
             {
                 continue;
             }
-            let mut integrity = vec![author.clone(), crate::runtime::direct_event(sender.clone())];
-            integrity.sort();
             let label = FactoredLabel::new(
                 Label {
                     confidentiality: label.confidentiality().to_vec(),
-                    integrity,
+                    integrity: vec![author.clone(), crate::runtime::direct_event(sender.clone())],
                 },
                 label.exchange_units().to_vec(),
             )

@@ -14,8 +14,8 @@ use commonfabric_core_exec::{
 use commonfabric_core_ir::collaborative::{
     Change as Replacement, Edit as Mapping, Error as Invalid,
 };
-use commonfabric_core_kernel::LabelDictionary;
-use std::collections::VecDeque;
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use std::{cell::RefCell, collections::VecDeque};
 
 pub(super) struct Edit<'a> {
     pub input: InputId,
@@ -104,6 +104,19 @@ pub(super) struct Edits {
     requests: bool,
     text: Vec<Staged>,
 }
+
+/// Labels of an event's writes that the space does not store yet and may add.
+/// The batch adds them and runs the event again.
+#[derive(Debug)]
+pub(super) struct NewClasses(pub Vec<FactoredLabel>);
+
+impl std::fmt::Display for NewClasses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("New label classes")
+    }
+}
+
+impl std::error::Error for NewClasses {}
 
 impl Edits {
     /// Stages a defaulted singleton on its first edit. The history writer
@@ -244,6 +257,22 @@ impl Edits {
         let partition = partition(actor.principal);
         let dictionary = &projection.dictionary;
         let world = &projection.world;
+        // A row that refers to a new class is never committed, so any number
+        // stands for it until the loop has found the others.
+        let new = RefCell::new(Vec::<FactoredLabel>::new());
+        let find = |shape: &FactoredLabel, admitted: bool| {
+            labels.find_class(shape).or_else(|| {
+                let mut new = new.borrow_mut();
+                if admitted && !new.contains(shape) {
+                    new.push(shape.clone());
+                }
+                admitted.then_some(0)
+            })
+        };
+        let resolve = |label: &TimedLabel| -> HostResult<u32> {
+            let shape = dictionary.resolve(label)?;
+            find(shape, adds_class(shape, false)).ok_or_else(|| "Uninstalled write class".into())
+        };
         let mut initial = BTreeMap::new();
         let mut edits = BTreeSet::new();
         for entry in &self.text {
@@ -322,11 +351,6 @@ impl Edits {
             {
                 row.issuer = Some(actor.principal.0);
             }
-            let resolve = |l: &commonfabric_core_kernel::TimedLabel| -> HostResult<u32> {
-                labels
-                    .find_class(dictionary.resolve(l)?)
-                    .ok_or_else(|| "Uninstalled write class".into())
-            };
             row.labels.existence = resolve(&data.existence)?;
             row.occurrence = world
                 .row_order
@@ -434,7 +458,9 @@ impl Edits {
             if session_only {
                 continue;
             }
-            index_classes(&mut row, &plan.relations[&r], labels)?;
+            index_classes(&mut row, &plan.relations[&r], labels, |shape| {
+                find(shape, true)
+            })?;
             result.upserts.push((k, row));
         }
         for entry in self.text {
@@ -452,17 +478,14 @@ impl Edits {
                 result,
                 &entry,
                 |address| Ok(collaborative::field(plan, address)),
-                |label| {
-                    dictionary
-                        .resolve(label)
-                        .ok()
-                        .and_then(|shape| labels.find_class(shape))
-                        .ok_or(binding::Error::Format("Missing text class"))
-                },
+                |label| resolve(label).map_err(|_| binding::Error::Format("Missing text class")),
             )?;
             projection.history.stage(plan, entry);
         }
-        Ok(())
+        match new.into_inner() {
+            new if new.is_empty() => Ok(()),
+            new => Err(NewClasses(new).into()),
+        }
     }
 }
 
