@@ -3811,6 +3811,16 @@ const local = handler<void, Pin>((_, s) => { s.mark = "local"; });"#,
     // Only the browser knows this value until the next call carries it.
     app.fire(0, click("Local")).await;
     assert_eq!(show(&app, 0), ["Pinned", "local", "none"]);
+    // The server does not read the default when the event lacks the value.
+    let mut without = app.submit(0, click("Note"));
+    without.event.as_mut().unwrap().session_values = vec![0; 4];
+    let refused = app.settle(without).await.outcome;
+    assert!(
+        matches!(&refused, Some(Outcome::Refused { reason } | Outcome::Rejected { reason })
+            if reason.class() == ReasonClass::Invalid),
+        "{refused:?}"
+    );
+    assert_eq!(show(&app, 0), ["Pinned", "local", "none"]);
     app.fire(0, click("Note")).await;
     assert_eq!(show(&app, 0), ["Free", "called", "local"]);
     app.fire(0, click("Note")).await;

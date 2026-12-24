@@ -715,8 +715,12 @@ server's durable store (DATA-24).
   holds for a verb of another instance that the handler calls: a call runs
   in the session of the event that causes it, so the verb reads the
   session-scope values that its instance has in that tab. The message
-  carries those of an instance that the browser draws. A call with no tab
-  behind it, such as one from a rule or from `cf call`, reads the defaults.
+  carries those of every instance whose values the browser holds, also when
+  a value is the default. If the browser draws an instance and the message
+  lacks a value that a called verb of that instance reads, the server
+  refuses the event as invalid: it does not read the default instead. A
+  call with no tab behind it, such as one from a rule or from `cf call`,
+  reads the defaults.
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
@@ -741,9 +745,11 @@ server's durable store (DATA-24).
 
   A session-scope write by a called verb belongs to the tab in the same way.
   The server's run of the verb decides the value, since the browser can lack
-  the rows and the plan of the called instance. Every view of that instance
-  in the tab shows it, no other tab does, and a refused event changes
-  nothing. The server keeps the session-scope fields of an instance that it
+  the rows and the plan of the called instance. The browser core of a tab
+  holds the session-scope values of every instance, by space, instance and
+  plan, also of an instance that no page of the tab shows. Every view of the
+  instance in the tab shows the value, including a view that opens later, no
+  other tab does, and a refused event changes nothing. The server keeps the session-scope fields of an instance that it
   draws inside a page, or that a page calls, in memory for as long as the
   session lasts. It drops what a call writes when no tab is behind it, and
   what a called verb writes to a session-scope list.
@@ -1794,8 +1800,10 @@ run in a native application in place of a browser.
   bound to a handler that the pattern does not return, which writes a shared
   field, commits on the server and reaches the second person. A button that
   calls a verb of another instance changes that instance's session-scope
-  value in its own tab only, whether or not the page shows the instance, and
-  the next call reads that value.
+  value in its own tab only, whether or not the page shows the instance. The
+  next call reads that value, and so does a page of the instance that opens
+  later in the tab. The server refuses a call whose event lacks a value that
+  the browser holds and the verb reads.
 - **T-CLIENT-14. The session's principal.** An event whose body names another
   principal, sent from the browser host and from each page that ships with
   the runtime, runs as the session's principal or is refused.
