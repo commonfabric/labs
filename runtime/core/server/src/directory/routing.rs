@@ -6473,28 +6473,47 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn a_delivery_graph_asks_no_revocation_provider() -> HostResult<()> {
-        use commonfabric_core_identity::{DelegationId, MlDsa65Did, Target};
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    /// Counts how often it is asked whether a delegation is revoked.
+    #[derive(Default)]
+    struct Counted(std::sync::atomic::AtomicUsize);
 
-        #[derive(Default)]
-        struct Counted(AtomicUsize);
-        impl crate::lifecycle::chain::Revocations for Counted {
-            fn revoked(&self, _: &MlDsa65Did, _: DelegationId, _: &MlDsa65Did) -> Option<bool> {
-                self.0.fetch_add(1, Ordering::Relaxed);
-                Some(false)
-            }
-            fn record(&self, _: &MlDsa65Did, _: &Target) -> HostResult<()> {
-                unreachable!()
-            }
+    impl Counted {
+        fn checks(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
         }
 
+        fn host(self: &Arc<Self>) -> HostResult<Arc<Deployment>> {
+            let mut config = crate::lifecycle::SessionConfig::default();
+            config.delegations.as_mut().unwrap().revocations = self.clone();
+            Deployment::new(SigningKey::from_seed(&[1; 32]), config)
+        }
+    }
+
+    impl crate::lifecycle::chain::Revocations for Counted {
+        fn revoked(
+            &self,
+            _: &commonfabric_core_identity::MlDsa65Did,
+            _: commonfabric_core_identity::DelegationId,
+            _: &commonfabric_core_identity::MlDsa65Did,
+        ) -> Option<bool> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(false)
+        }
+
+        fn record(
+            &self,
+            _: &commonfabric_core_identity::MlDsa65Did,
+            _: &commonfabric_core_identity::Target,
+        ) -> HostResult<()> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delivery_graph_asks_no_revocation_provider() -> HostResult<()> {
         // The graph holds the watcher lock, and the provider can block.
         let provider = Arc::new(Counted::default());
-        let mut config = crate::lifecycle::SessionConfig::default();
-        config.delegations.as_mut().unwrap().revocations = provider.clone();
-        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), config)?;
+        let host = provider.host()?;
         let (lease, peer, _output) = connect_writer(&host, AuthorityCase::Delegate);
         let dir = tempfile::tempdir()?;
         let directory = super::super::Directory::open(dir.path(), Default::default())?;
@@ -6506,16 +6525,43 @@ pub(super) mod tests {
             [((consumer, peer.id), Arc::downgrade(&peer))].into(),
         );
 
-        let checks = provider.0.load(Ordering::Relaxed);
+        let checks = provider.checks();
         assert_ne!(checks, 0);
         let (ranks, _) = shared.delivery_graph(source, false)?;
         assert_eq!(ranks, [[(consumer, [source].into())].into()]);
-        assert_eq!(provider.0.load(Ordering::Relaxed), checks);
+        assert_eq!(provider.checks(), checks);
 
         // A session that has ended watches nothing.
         drop(lease);
         assert!(shared.delivery_graph(source, false)?.0.is_empty());
         assert!(shared.watchers.lock().unwrap()[&source].is_empty());
+        Ok(())
+    }
+
+    /// All spaces share the lock on the sessions that wait to send the events of
+    /// a read, and the provider can block.
+    #[tokio::test]
+    async fn finding_who_waits_to_send_asks_no_revocation_provider() -> HostResult<()> {
+        let provider = Arc::new(Counted::default());
+        let host = provider.host()?;
+        let (lease, peer, _output) = connect_writer(&host, AuthorityCase::Delegate);
+        let dir = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(dir.path(), Default::default())?;
+        let shared = &directory.shared;
+        let (space, instance) = ([5; 32], [6; 32]);
+        let writer = RuleWriter::new(peer.session.principal, Some(&peer));
+        let read = (space, instance, 0, peer.id);
+        let mut timers = shared.held_reads.lock().unwrap();
+        timers.insert(read, Arc::downgrade(&peer));
+        drop(timers);
+
+        let checks = provider.checks();
+        assert_ne!(checks, 0);
+        assert!(shared.waits_to_send((space, instance), &writer));
+        assert_eq!(provider.checks(), checks);
+
+        drop(lease);
+        assert!(!shared.waits_to_send((space, instance), &writer));
         Ok(())
     }
 
@@ -15252,6 +15298,15 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         check_refused_run(Held::Replaced).await
     }
 
+    /// A server that did not store the calls of the runs that wait has stopped.
+    /// Nothing says how these read as errors. They still work only for the person
+    /// who asked for them, and the next change of another person starts no run but
+    /// its own.
+    #[tokio::test]
+    async fn a_run_that_an_older_server_held_works_for_nobody_else() -> HostResult<()> {
+        check_refused_run(Held::Older).await
+    }
+
     /// Evaluates the first commit whose events wait for their allowance, when that
     /// renews and without the session that made the commit.
     fn retry_held(shared: &Shared, turn: &mut Turn) -> HostResult<()> {
@@ -15268,13 +15323,15 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     #[derive(Clone, Copy, PartialEq)]
     enum Held {
         Ended,
+        Older,
         Overtaken,
         Replaced,
     }
 
-    /// Two of three runs start, or one if they all belong to one commit. The other
-    /// ones read as errors, and the calls of the creator that wait for them see
-    /// that.
+    /// Two of four runs start, or one of three if they all belong to one commit.
+    /// The other ones read as errors, and the calls of the creator that wait for
+    /// them see that. A refusal uses the allowance as a run does, so each one waits
+    /// for an interval of its own.
     async fn check_refused_run(held: Held) -> HostResult<()> {
         use super::super::catalog::PendingRule;
         use commonfabric_core_store::{members::Subject, schema::Value};
@@ -15341,9 +15398,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         // The server has no agent, so a run that starts ends at once.
         let [started, refused] =
             ["policy", "unavailable"].map(|reason| Value::text(&reason.into()));
-        if held != Held::Ended {
+        if matches!(held, Held::Overtaken | Held::Replaced) {
             space.submit(shared, &mut turn, 1, &limited, "one")?;
-            space.copies(shared, &mut turn, space.relation("text"), 0..2, true)?;
+            space.copies(shared, &mut turn, space.relation("text"), 0..3, true)?;
             let cause = |id| PendingRule {
                 id,
                 consumer: space.id,
@@ -15356,36 +15413,66 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 depth: 0,
             };
             let turns = [[9; 32]].into();
-            let fire = |turn: &mut Turn, id, current: bool| {
+            // Returns whether something is left for a later interval.
+            let fire = |turn: &mut Turn, id, current, interval| -> HostResult<bool> {
+                let mut left = None;
                 turn.slot.update(|mut live| {
-                    live.application.issue_time = Some(start + 2_000);
+                    live.application.issue_time = Some(start + interval * 2_000);
                     let peer = Some(&*limited);
-                    let (live, waits, _) =
+                    let live =
                         live.fire_space_issues(&cause(id), peer, current, &turns, &shared.policy)?;
-                    assert_eq!(waits.is_some(), id == 7 && current);
-                    Ok(live)
-                })
+                    left = live.1;
+                    Ok(live.0)
+                })?;
+                Ok(left.is_some())
             };
-            fire(&mut turn, 7, true)?;
-            assert_eq!(read(&turn)?, (vec![started.clone(); 2], 2));
-            let errors = vec![started.clone(), started, refused];
-            if held == Held::Overtaken {
-                fire(&mut turn, 7, false)?;
-            } else {
-                let replace = |live: Live| live.replace_causes(&[cause(7)], &shared.policy);
+            assert!(fire(&mut turn, 7, true, 1)?);
+            let mut errors = vec![started; 2];
+            assert_eq!(read(&turn)?, (errors.clone(), 2));
+            let (id, current) = match held {
+                Held::Replaced => (8, true),
+                _ => (7, false),
+            };
+            if held == Held::Replaced {
+                let replace =
+                    |live: Live| live.replace_causes(&[cause(7)], &cause(8), &shared.policy);
                 turn.slot.update(replace)?;
-                assert_eq!(read(&turn)?.0, errors);
-                fire(&mut turn, 8, true)?;
             }
-            assert_eq!(read(&turn)?, (errors, 3));
+            assert!(fire(&mut turn, id, current, 1)?);
+            assert_eq!(read(&turn)?, (errors.clone(), 2));
+            for (interval, left) in [(2, true), (3, false)] {
+                assert_eq!(fire(&mut turn, id, current, interval)?, left);
+                errors.push(refused.clone());
+                assert_eq!(read(&turn)?, (errors.clone(), errors.len()));
+            }
             return Ok(());
         }
         space.submit(shared, &mut turn, 1, &limited, "all")?;
         assert_eq!(read(&turn)?, (vec![started.clone()], 1));
 
+        if held == Held::Older {
+            let path = super::super::sharded_path(&dir.path().join("data"), id);
+            let db = super::super::restore::space_writer(&path.join("space.sqlite"))?;
+            let writer = RuleWriter::new(limited.session.principal, Some(&limited));
+            let pin = rmp_serde::to_vec(&(writer.actor, writer.session, &writer.proof, 1, false))?;
+            assert_eq!(db.execute("UPDATE issue_writers SET writer=?", [pin])?, 2);
+            drop((db, lease));
+            retry_held(shared, &mut turn)?;
+            assert_eq!(read(&turn)?, (vec![started], 1));
+            let live = turn.slot.live.as_mut().unwrap();
+            assert!(live.application.issue_deadlines.is_empty());
+            live.application.issue_time = Some(start + 4_000);
+            space.submit(shared, &mut turn, 1, &first, "one")?;
+            let live = turn.slot.live.as_ref().unwrap();
+            assert!(live.application.issue_deadlines.is_empty());
+            let rows = live.core.store().read(|s| s.scan_relation(runs))?;
+            let people = [&limited, &first];
+            let people = people.map(|peer| Value::Bytes(peer.session.principal.0.to_vec()));
+            let of = |person: &Value| rows.iter().filter(|row| row.fields[&7] == *person).count();
+            assert_eq!(people.each_ref().map(of), [1, 1]);
+            return Ok(());
+        }
         drop(lease);
-        // A refusal uses the allowance as a run does, so each one waits for an
-        // interval of its own.
         let mut errors = vec![started];
         while errors.len() < 3 {
             retry_held(shared, &mut turn)?;
@@ -15397,22 +15484,38 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    /// The first read is that of a session with limits. One event waits for its
-    /// allowance, and another session of the same person leaves it to the first
-    /// one while that is open. The next read after it has ended sends the event.
+    /// The first read is that of a session with limits. Two events wait for their
+    /// allowance, and another session of the same person leaves them to the first
+    /// one while that is open. It evaluates its read again when the allowance
+    /// renews, and sends an event once the first session has ended.
     #[tokio::test]
     async fn a_read_sends_the_event_that_an_ended_session_left() -> HostResult<()> {
-        check_left_event(false).await
+        check_left_event(LeftBy::Read).await
     }
 
     /// A read can send the event of a call in the user scope, so it is not refused
     /// when the session ends whose commit caused it.
     #[tokio::test]
     async fn a_read_sends_the_event_that_the_commit_of_an_ended_session_left() -> HostResult<()> {
-        check_left_event(true).await
+        check_left_event(LeftBy::Commit).await
     }
 
-    async fn check_left_event(committed: bool) -> HostResult<()> {
+    /// The commit also asked for runs of an agent, which are refused over several
+    /// intervals. The read does not wait for the last of them.
+    #[tokio::test]
+    async fn a_read_sends_an_event_while_runs_wait_to_be_refused() -> HostResult<()> {
+        check_left_event(LeftBy::CommitWithRuns).await
+    }
+
+    /// What left an event in the user scope when the session ended.
+    #[derive(Clone, Copy, PartialEq)]
+    enum LeftBy {
+        Read,
+        Commit,
+        CommitWithRuns,
+    }
+
+    async fn check_left_event(left_by: LeftBy) -> HostResult<()> {
         use commonfabric_core_store::members::Subject;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, first, _out_a) = connect(&host);
@@ -15428,18 +15531,26 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let directory = super::super::Directory::open(dir.path(), policy)?;
         let shared = &directory.shared;
         let code = r#"
-import {pattern,handler,once,type PatternState,type Default,type PerUser} from "@commonfabric/pattern-language";
+import {pattern,handler,once,agent,type PatternState,type Default,type PerUser} from "@commonfabric/pattern-language";
 interface State {tasks:Default<{text:string}[],[]>; seen:Default<{note:string}[],[]>}
-const add=handler<void,State>((_,s)=>{for(const text of ["a","b"]) s.tasks.push({text});});
+const add=handler<void,State>((_,s)=>{for(const text of ["a","b","c"]) s.tasks.push({text});});
 const see=handler<{text:string},State>(({text},s)=>{s.seen.push({note:text});});
 export const Tasks=pattern((s:PatternState<State>)=>{
  const seeTask=see(s);
- return {add:add(s),seeTask,tasks:s.tasks.map(task=>({pending:once<PerUser<boolean>>(seeTask,{text:task.text}).pending}))};
+ return {add:add(s),seeTask,tasks:s.tasks.map(task=>({pending:once<PerUser<boolean>>(seeTask,{text:task.text}).pending}))RUNS};
 });"#;
-        let space = RuleSpace::install(&directory, &first, code, |plan| {
-            let budget = &mut plan.rules.values_mut().next().unwrap().budget;
-            budget.effects = 1;
-            budget.interval_seconds = 1;
+        let runs = match left_by {
+            LeftBy::CommitWithRuns => {
+                ",runs:s.tasks.map(task=>({pending:agent<string>({prompt:task.text}).pending}))"
+            }
+            _ => "",
+        };
+        let code = code.replace("RUNS", runs);
+        let space = RuleSpace::install(&directory, &first, &code, |plan| {
+            for rule in plan.rules.values_mut() {
+                rule.budget.effects = 1;
+                rule.budget.interval_seconds = 1;
+            }
         })
         .await?;
         let member = Subject::Principal(person.session.principal);
@@ -15448,7 +15559,10 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         turn.slot.wake(shared, id)?;
         let start = crate::lifecycle::now();
         turn.slot.live.as_mut().unwrap().application.issue_time = Some(start);
-        let adds = if committed { &limited } else { &first };
+        let adds = match left_by {
+            LeftBy::Read => &first,
+            _ => &limited,
+        };
         space.submit(shared, &mut turn, 1, adds, "add")?;
         let seen = |turn: &Turn| -> HostResult<usize> {
             let store = turn.slot.live.as_ref().unwrap().core.store();
@@ -15456,10 +15570,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 .read(|s| s.scan_relation(space.relation("note")))?
                 .len())
         };
-        // The person who added the rows sees one of them, and waits for the other.
+        // The person who added the rows sees one of them, and waits for the others.
         let before = seen(&turn)?;
         let views = space.plan.views.keys();
-        let read = |turn: &mut Turn, peer: &Arc<Peer>, at: u64| -> HostResult<()> {
+        // Returns whether the session evaluates its read again.
+        let read = |turn: &mut Turn, peer: &Arc<Peer>, at: u64| -> HostResult<bool> {
             let live = turn.slot.live.as_mut().unwrap();
             live.application.issue_time = Some(at);
             let installed = live.instance_plan(peer, space.instance, None);
@@ -15471,21 +15586,23 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             if let Some(at) = held {
                 shared.schedule_read(id, peer, (space.instance, view), at);
             }
-            Ok(())
+            Ok(held.is_some())
         };
-        let sent = if committed {
-            before
-        } else {
-            read(&mut turn, &limited, start + 2_000)?;
-            assert_eq!(seen(&turn)?, before + 1);
-            read(&mut turn, &person, start + 4_000)?;
-            before + 1
-        };
+        let mut sent = before;
+        if left_by == LeftBy::Read {
+            assert!(read(&mut turn, &limited, start + 2_000)?);
+            sent += 1;
+            assert_eq!(seen(&turn)?, sent);
+        }
+        assert!(read(&mut turn, &person, start + 4_000)?);
         assert_eq!(seen(&turn)?, sent);
         drop(lease);
-        if committed {
+        if left_by != LeftBy::Read {
             retry_held(shared, &mut turn)?;
             assert_eq!(seen(&turn)?, sent);
+            let live = turn.slot.live.as_ref().unwrap();
+            let waiting = !live.application.issue_deadlines.is_empty();
+            assert_eq!(waiting, left_by == LeftBy::CommitWithRuns);
         }
         read(&mut turn, &person, start + 6_000)?;
         assert_eq!(seen(&turn)?, sent + 1);

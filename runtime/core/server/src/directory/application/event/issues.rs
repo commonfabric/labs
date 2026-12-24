@@ -663,6 +663,7 @@ impl Live {
     pub(in crate::directory) fn replace_causes(
         mut self,
         causes: &[PendingRule],
+        _later: &PendingRule,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
         for cause in causes {
