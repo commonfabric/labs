@@ -97,7 +97,17 @@ dedicated worker.
 - **CLIENT-10.** Changes that follow from a person's own gesture are applied
   when the core returns them, and are not held for the next frame. Changes
   that come from the server are collected and applied once per frame, or
-  before a gesture where CLIENT-11 requires it.
+  before a gesture where CLIENT-11 requires it. If a view gets a new
+  baseline after a person made a gesture on it, or before the page has
+  painted that baseline, the gesture takes effect as long as its element
+  still stands for the same row and view. It uses the values that the page
+  showed. New baselines of other views do not matter. Otherwise, for example
+  because the conditional part around the element closed, the client refuses
+  the gesture for lack of evidence and tells the person that the action
+  changed. It also refuses a gesture that two new baselines of its
+  view overtook, because it keeps only one earlier page, and a gesture that
+  carries evidence, because the evidence names a delivery that the page no
+  longer shows (CLIENT-65).
 - **CLIENT-11.** A text field's editing state stays in its component. A handle
   carries the field's value in and out under the component's debounce. A
   value that arrives from the core does not replace text a person is
@@ -607,8 +617,12 @@ the only source of confirmed state.
   the pending events after it. A pending event is never carried forward as a
   stored copy of the rows it once produced.
 - **CLIENT-46.** A row a prediction creates has a provisional identifier
-  that is local to the session, because a client cannot mint the identifier
-  the server will (DATA-19). A later event names such a row by its cause
+  that is local to the page, because a client cannot mint the identifier
+  the server will (DATA-19). The same holds for a row that the client
+  computes for a view, such as a group or a join. These rows keep their
+  identifiers when a reconnection starts a new session, so their elements
+  stay on the page. When another person signs in, the page starts with new
+  identifiers. A later event names a predicted row by its cause
   within client event _e_: the allocation site and the ordinal at that
   site (DATA-17). The outcome of _e_ lists the identifiers the server
   minted, each with its site and ordinal, and the core rekeys the rows

@@ -88,6 +88,10 @@ pub enum Change {
     Refused {
         event: Option<Vec<u8>>,
     },
+    /// The batch paints the new baseline of a view that the page already showed.
+    Baseline,
+    /// The element of a gesture is gone, or stands for another row or view.
+    Outdated,
     /// A handler refused its gesture in the browser with this message.
     Threw {
         text: Text,
