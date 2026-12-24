@@ -1,0 +1,154 @@
+//! Parameters that a call can leave out, and records that leave out optional
+//! fields.
+
+use super::*;
+
+fn source(declarations: &str, body: &str) -> CompileRequest {
+    request(&format!(
+        r#"import {{ handler, pattern, type PatternState, type Confidential, type Default }} from '@commonfabric/pattern-language';
+type Team = readonly [{{ type: 'https://commonfabric.org/cfc/atom/User'; subject: 'alice' }}];
+type State = {{ secret: Confidential<number, Team>; text: Default<string, "">; size: Default<number, 0>; nums: Default<number[], []> }};
+type Event = {{ xs: string[]; ns: number[]; i: number; o?: string; t: string }};
+{declarations}
+const load = handler<Event, State>(({{ xs, ns, i, o, t }}, s) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{ text: s.text, size: s.size, nums: s.nums, load: load(s) }}));"#
+    ))
+}
+
+fn problem(declarations: &str, body: &str) -> Diagnostic {
+    let CompileResponse::Rejected(found) = parity(&source(declarations, body)) else {
+        panic!("compiled: {declarations} {body}");
+    };
+    found.into_iter().next().unwrap()
+}
+
+#[test]
+fn a_call_can_leave_out_the_last_arguments_that_admit_undefined() {
+    for (declarations, body) in [
+        (
+            "const name = (t: string, size = 10, unit?: string) => t + size + (unit ?? \"\");",
+            "s.text = name(t) + name(t, i) + name(t, undefined, o);",
+        ),
+        (
+            "const area = (w: number, h = w) => w * h;",
+            "s.size = area(i) + area(i, 2);",
+        ),
+        (
+            "const kind = (k: \"a\" | \"b\" = \"a\") => k === \"a\" ? 1 : 2;",
+            "s.size = kind() + kind(\"b\") + kind(i > 1 ? \"b\" : undefined);",
+        ),
+        (
+            "",
+            "const base = xs.length; const add = (n: number, by = base) => n + by; s.size = add(1) + add(1, 2);",
+        ),
+        ("", "s.nums = [i, undefined].map((x = 3) => x);"),
+        (
+            "type Bag = { name?: string; items: readonly { size: number; note?: string }[] }; \
+             const total = (bag: Bag) => (bag.name ?? \"\").length + bag.items.length;",
+            "const bag = { items: [{ size: 1 }] }; s.size = total(bag);",
+        ),
+        (
+            "type Shape = { kind: \"dot\"; label?: string } | { kind: \"box\"; side: number }; \
+             const side = (shape: Shape) => shape.kind === \"box\" ? shape.side : (shape.label ?? \"\").length;",
+            "s.size = side({ kind: \"dot\" }) + side({ kind: \"box\", side: 2 });",
+        ),
+        (
+            "type Box = { nums: number[]; note?: string }; \
+             const grow = (box: Box): number => box.nums.push(4);",
+            "const own = [1]; const box = { nums: own }; s.size = grow(box); s.nums = own;",
+        ),
+    ] {
+        accepted(&source(declarations, body));
+    }
+}
+
+/// A default runs in the calls that need it, so a change that it makes counts
+/// as a change by the function.
+#[test]
+fn what_a_default_changes_or_calls_belongs_to_the_function() {
+    let next = "function next(s: PatternState<State>): number { s.size += 1; return s.size; } \
+                function tag(s: PatternState<State>, id = next(s)): string { return \"#\" + id; }";
+    let found = problem(next, "s.text = ns.reduce((all, n) => all + tag(s), \"\");");
+    assert!(found.message.contains("read-only callback"), "{found:?}");
+    let (compiled, _) = accepted(&source(
+        next,
+        "s.text = ns.map(() => tag(s) + s.size).join();",
+    ));
+    assert!(!compiled.flows.is_empty());
+    let found = parity(&request(
+        r#"import { htmlToMarkdown, pattern, type PatternState, type Default } from '@commonfabric/pattern-language';
+type State = { html: Default<string, ""> };
+const text = (html: string, shown = htmlToMarkdown(html)) => shown;
+export default pattern((s: PatternState<State>) => ({ text: text(s.html) }));"#,
+    ));
+    let CompileResponse::Rejected(found) = found else {
+        panic!("compiled a view that needs the server");
+    };
+    assert!(found[0].message.contains("only on the server"), "{found:?}");
+}
+
+/// Whether the copy of a record exists depends on what decided that the record
+/// does, also if the copy has no field of it.
+#[test]
+fn a_record_without_a_field_keeps_the_label_of_the_choice() {
+    let options = "type Options = { wide?: boolean }; \
+                   const mode = (options?: Options) => options ? \"on\" : \"off\";";
+    let found = problem(
+        options,
+        "const chosen = s.secret > 0 ? {} : undefined; s.text = mode(chosen);",
+    );
+    assert_eq!(found.rule, "D18", "{found:?}");
+    assert!(
+        found.message.contains("secret") && found.message.contains("text"),
+        "{found:?}"
+    );
+    accepted(&source(
+        options,
+        "const chosen = i > 0 ? {} : undefined; s.text = mode(chosen);",
+    ));
+}
+
+#[test]
+fn a_call_or_a_default_that_cannot_work_says_why() {
+    for (declarations, body, reason) in [
+        (
+            "const name = (t: string, size = 10) => t + size;",
+            "s.text = name();",
+            "the function takes 1 to 2, not 0",
+        ),
+        (
+            "const name = (t: string, size = 10) => t + size;",
+            "s.text = name(t, 1, 2);",
+            "the function takes 1 to 2, not 3",
+        ),
+        (
+            "",
+            "s.nums = [i, undefined].toSorted((a = 0, b = 0) => a - b).map((x) => x ?? 0);",
+            "A comparator cannot give a default",
+        ),
+    ] {
+        let found = problem(declarations, body);
+        assert!(found.message.contains(reason), "{body}: {found:?}");
+    }
+    for (parameters, reason) in [
+        (
+            "(event = { t: \"\" }, s)",
+            "Name each field of this parameter",
+        ),
+        (
+            "({ t }, { size = 3 })",
+            "Declare the default in the state type",
+        ),
+    ] {
+        let response = parity(&request(&format!(
+            r#"import {{ handler, pattern, type PatternState, type Default }} from '@commonfabric/pattern-language';
+type State = {{ size: Default<number, 0> }};
+const load = handler<{{ t: string }}, State>({parameters} => {{}});
+export default pattern((s: PatternState<State>) => ({{ size: s.size, load: load(s) }}));"#
+        )));
+        let CompileResponse::Rejected(found) = response else {
+            panic!("compiled: {parameters}");
+        };
+        assert!(found[0].message.contains(reason), "{parameters}: {found:?}");
+    }
+}

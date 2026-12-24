@@ -546,13 +546,17 @@ ends.
   value can stand in an `if` and in a loop, but not in a `switch`. A handler
   returns a value only in its last statement. A parameter of a helper can be
   optional, as in `note?: string`, or have a default value, as in `width = 3`.
-  A call can leave out the last arguments whose types admit `undefined`. A
-  default value stands for `undefined` and not for `null`. Each call that needs
-  it computes it, from the parameters before it. A field that a
-  handler takes from its event, or that a callback takes from a row, can have a
-  default value too, as in `({ title, size = 1 }) => ...`. The event and the row
-  themselves have none, and a state field declares its default in the state type
-  (LANG-19).
+  A call can leave out the last arguments whose types admit `undefined`. That
+  includes a parameter `note: string | undefined`, for which TypeScript asks for
+  an argument. A default value stands for `undefined` and not for `null`. It is
+  computed at each call that leaves the argument out or passes `undefined`. It
+  can use the parameters before it, and what it reads, writes and calls belongs
+  to the function. A record that is an argument, or that stands after `??` or
+  `||`, can leave out the optional fields of the type that is read. A field that
+  a handler takes from its event, or that a callback takes from a row, can have
+  a default value too, as in `({ title, size = 1 }) => ...`. A default for the
+  whole event or the whole row is refused, and so is one for a state field,
+  whose default stands in the state type (LANG-19).
 - **LANG-36.** A handler that holds a row writes a field by assignment
   through the row: `mine.mark = mark`, or `state.count += 1` for a pattern's
   own count. Assigning to a binding that was destructured from a row would

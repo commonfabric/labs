@@ -168,6 +168,12 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// The source of the parameters, whose defaults the function computes, and
+    /// of the body.
+    pub fn span(self) -> Span {
+        Span::new(self.params.span.start, self.body.span.end)
+    }
+
     pub fn returned(self) -> Option<&'a Expression<'a>> {
         match self.body.statements.last()? {
             Statement::ExpressionStatement(st) if self.expression => Some(&st.expression),
@@ -247,7 +253,7 @@ impl<'a> Graph<'a, '_> {
                 // handlers can still be explained as standalone declarations.
                 continue;
             };
-            let mut pending = vec![(file, body.body.span)];
+            let mut pending = vec![(file, body.span())];
             while let Some((file, span)) = pending.pop() {
                 let source = &self.sources[file.as_str()];
                 for (_, symbol) in source.refs.range(span.start..span.end) {
@@ -340,7 +346,7 @@ impl<'a> Graph<'a, '_> {
             if !visited.insert(state.clone()) {
                 continue;
             }
-            let span = body.body.span;
+            let span = body.span();
             let source = &self.sources[file.as_str()];
             for (_, (owner, name)) in self
                 .facts
@@ -418,7 +424,7 @@ impl<'a> Graph<'a, '_> {
                 if let Some(f) = self.helper(&k)
                     && seen.insert(k.clone())
                 {
-                    todo.push((file.clone(), f.body.span))
+                    todo.push((file.clone(), f.span()))
                 }
                 free.insert(k);
             }

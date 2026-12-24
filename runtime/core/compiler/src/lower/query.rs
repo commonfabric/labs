@@ -88,7 +88,7 @@ impl<'a> Lower<'a, '_> {
                 break;
             }
             if let Ok((module, body)) = self.graph.resolved_callback(&f.file, c) {
-                let symbols = self.graph.callback_symbols(&module, body.body.span)?;
+                let symbols = self.graph.callback_symbols(&module, body.span())?;
                 if symbols.iter().any(|key| {
                     f.env.contains_key(key)
                         && !self.graph.initializer(key).is_some_and(|init| {
