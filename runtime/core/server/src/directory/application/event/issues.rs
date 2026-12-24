@@ -1121,7 +1121,7 @@ impl Live {
                     count
                 });
                 let time = now() / 1000;
-                let before = self.application.busy_sources.take();
+                let outer = self.application.busy_sources.take();
                 let rows = binding::Reader::with_snapshot(&self.reader, time, || {
                     let place = (instance, installed);
                     let evaluate =
@@ -1136,7 +1136,7 @@ impl Live {
                     }
                     rows
                 })?;
-                let busy = self.application.busy_sources.replace(before);
+                let busy = self.application.busy_sources.replace(outer);
                 if let Some(remote) = &mut remote
                     && self.waits(remote, &busy)
                 {
@@ -1455,7 +1455,7 @@ impl Live {
                             .exported_verb
                             .is_some_and(|verb| settings.reviews(installed.hash, verb));
                         let mut observed = shape.clone();
-                        let before = self.application.busy_sources.take();
+                        let outer = self.application.busy_sources.take();
                         let prepared = if let Some((reason, label)) = &refused {
                             observed = label.clone();
                             Err(*reason)
@@ -1480,7 +1480,7 @@ impl Live {
                             observed = execution.used.refusal(&shape, user.clone())?;
                             prepared
                         };
-                        let busy = self.application.busy_sources.replace(before);
+                        let busy = self.application.busy_sources.replace(outer);
                         if let Some(remote) = &mut remote
                             && self.waits(remote, &busy)
                         {
