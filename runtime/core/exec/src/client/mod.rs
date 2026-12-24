@@ -2525,7 +2525,7 @@ fn terminal_assignment(
                         &body.instructions,
                         vec![Source::Unknown; body.parameters.len()],
                         fields,
-                        public,
+                        labels,
                     )?;
                 }
                 Operation::FieldSet { reference, value } => {
