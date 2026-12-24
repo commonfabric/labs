@@ -1055,7 +1055,7 @@ impl Live {
                 .insert(field);
         }
         // The role does not depend on the inputs that lead to the fields.
-        let viewer = wrapper.0.actor.principal.as_str().into();
+        let viewer = did(&peer.session.principal.0).as_str().into();
         world
             .instance_roles
             .insert(site.handle, (viewer, site.role, site.audience.clone()));
