@@ -1508,9 +1508,10 @@ it is still the same one.
 
 An update recognizes a `fetch` in a handler by its method, its address and the
 function that it is in. After you change one of them, the save asks whether it
-is still the same call. A handler that has a second call to the same address
-needs a function for it, such as `const again = () => { fetch({...}); };`, which
-you call as `again()`.
+is still the same call. It does not ask when the address comes from a function,
+a `let` or a field of a record, and that value changes. A handler that has a
+second call to the same address needs a function for it, such as
+`const again = () => { fetch({...}); };`, which you call as `again()`.
 
 Give each request a constant that holds nothing else, such as
 `const summary = agent(...)`. A constant that takes fields out of a request,

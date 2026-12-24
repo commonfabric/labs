@@ -186,24 +186,23 @@ pub(super) fn request_target<'a>(
     }
 }
 
-/// The length from which a digest stands for a text.
+/// The length from which a digest stands for the text of an address.
 const LONG_TEXT: usize = 4096;
 /// The length of an address up to which the lock shows it.
 const SHOWN_ADDRESS: usize = 120;
 
-/// The first half of the SHA-256 digest of `text`.
+/// The start of the SHA-256 digest of `text`.
 fn digest(text: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = format!("{:x}", Sha256::digest(text));
-    digest[..32].into()
+    digest[..16].into()
 }
 
-/// Returns `text` with the code of each character that has a meaning in an
-/// address or in [`address_text`].
-fn coded(text: &str) -> String {
+/// Returns `text` with the code of each of these characters.
+fn coded(text: &str, characters: &[char]) -> String {
     let mut coded = String::with_capacity(text.len());
     for c in text.chars() {
-        if matches!(c, '{' | '}' | '?' | '&' | '=' | '#') {
+        if characters.contains(&c) {
             coded += &format!("%{:02X}", u32::from(c));
         } else {
             coded.push(c);
@@ -212,60 +211,190 @@ fn coded(text: &str) -> String {
     coded
 }
 
-/// Returns the text that an address always has, without a brace, which stands
-/// for a value.
-fn fixed(text: &str) -> String {
-    escaped(text).replace('{', "%7B").replace('}', "%7D")
+/// A part of an address.
+#[derive(Clone)]
+enum Part {
+    /// Text that the address always has.
+    Fixed(String),
+
+    /// A value in braces. `whole` tells it from others, and `shown` is what the
+    /// lock can show of it.
+    Value { whole: String, shown: String },
 }
 
-/// The text of an address, such as `%2Fitems%2F{id}`. A constant counts by the
-/// text that it holds, and any other value by its name in braces. A choice has
-/// both sides in braces. `known` has the texts of the constants so far.
-fn address_text<'a>(
+/// An address, or a value in it.
+#[derive(Clone, Default)]
+struct Address {
+    parts: Vec<Part>,
+
+    /// Whether this is certainly a text, which `+` joins to the other side.
+    text: bool,
+}
+
+impl Address {
+    fn fixed(text: &str) -> Self {
+        // A brace stands for a value, and `|` separates the sides of a choice.
+        let text = coded(&escaped(text), &['{', '}', '|']);
+        let parts = (!text.is_empty()).then_some(Part::Fixed(text));
+        Self {
+            parts: parts.into_iter().collect(),
+            text: true,
+        }
+    }
+
+    fn value(whole: String, shown: String) -> Self {
+        Self {
+            parts: vec![Part::Value { whole, shown }],
+            text: false,
+        }
+    }
+
+    /// A value that is one of two.
+    fn choice(first: &Self, second: &Self) -> Self {
+        Self {
+            text: first.text && second.text,
+            ..Self::value(
+                format!("{{{}|{}}}", first.whole(), second.whole()),
+                format!("{{{}|{}}}", first.shown(), second.shown()),
+            )
+        }
+    }
+
+    /// A value that `operator` computes.
+    fn computed(operator: &str, operands: &[Self]) -> Self {
+        let mut whole = operator.to_owned();
+        for operand in operands {
+            whole += &format!(" {}", operand.whole());
+        }
+        Self::value(format!("{{{whole}}}"), "{}".into())
+    }
+
+    /// The text of this value and then of `next`.
+    fn join(mut self, next: Self) -> Self {
+        for part in next.parts {
+            match (self.parts.last_mut(), part) {
+                (Some(Part::Fixed(text)), Part::Fixed(more)) => text.push_str(&more),
+                (_, part) => self.parts.push(part),
+            }
+        }
+        self.text = true;
+        self
+    }
+
+    /// The text that tells this address from others. It can hold a key.
+    fn whole(&self) -> String {
+        let parts = self.parts.iter().map(|part| match part {
+            Part::Fixed(text) | Part::Value { whole: text, .. } => text.as_str(),
+        });
+        parts.collect()
+    }
+
+    /// The start of [`Self::whole`] that the lock can show. A query can hold a
+    /// key, and a value can end in the middle of a query. So this ends at a
+    /// character that separates the fields of a query, and at a fixed text that
+    /// does not begin a path.
+    fn shown(&self) -> String {
+        let mut shown = String::new();
+        for (index, part) in self.parts.iter().enumerate() {
+            match part {
+                Part::Fixed(text) => {
+                    // A name and a password can stand before the host.
+                    let host = index == 0 && text.starts_with("http") && !text.contains('@');
+                    if !host && !text.starts_with("%2F") {
+                        break;
+                    }
+                    let end = text.find(['?', '&', '=', '#']);
+                    shown += &text[..end.unwrap_or(text.len())];
+                    if end.is_some() {
+                        break;
+                    }
+                }
+                Part::Value {
+                    whole,
+                    shown: value,
+                } => {
+                    shown += value;
+                    if whole != value {
+                        break;
+                    }
+                }
+            }
+        }
+        let end = shown.char_indices().nth(SHOWN_ADDRESS);
+        if let Some((end, _)) = end {
+            shown.truncate(end);
+        }
+        shown
+    }
+}
+
+/// Reads the address that `expr` gives. A constant counts by the text that it
+/// holds, and any other value by its name. `known` has the constants so far.
+fn read_address<'a>(
     graph: &mut Graph<'a, '_>,
     owner: &Owner,
     file: &str,
     expr: &'a Expression<'a>,
-    known: &mut Map<(String, SymbolId), String>,
-) -> Result<String> {
+    known: &mut Map<(String, SymbolId), Address>,
+) -> Result<Address> {
     use Expression as E;
     let expr = expr.get_inner_expression();
     // The state is a parameter of the handler, so only its file has it.
     let state = owner.state.filter(|_| file == owner.file);
     let name = |graph: &Graph<'a, '_>| {
         let name = last_name(graph, file, state, expr).unwrap_or_default();
-        format!("{{{}}}", coded(&name))
+        let name = format!("{{{}}}", coded(&name, &['{', '}', '|', '?']));
+        Address::value(name.clone(), name)
     };
-    let mut choice = |graph: &mut Graph<'a, '_>, first, second| -> Result<String> {
-        let first = address_text(graph, owner, file, first, known)?;
-        let second = address_text(graph, owner, file, second, known)?;
-        Ok(format!("{{{first},{second}}}"))
-    };
-    let text = match expr {
-        E::StringLiteral(text) => fixed(&text.value),
-        E::NumericLiteral(number) => escaped(&number.value.to_string()),
-        E::BooleanLiteral(boolean) => boolean.value.to_string(),
-        E::ConditionalExpression(e) => choice(graph, &e.consequent, &e.alternate)?,
-        E::LogicalExpression(e) => choice(graph, &e.left, &e.right)?,
+    let mut read = |graph: &mut Graph<'a, '_>, expr| read_address(graph, owner, file, expr, known);
+    let address = match expr {
+        E::StringLiteral(text) => Address::fixed(&text.value),
+        E::NumericLiteral(number) => {
+            let mut fuel = commonfabric_core_oplib::Fuel::new(4096);
+            match commonfabric_core_oplib::numeric::to_decimal(number.value, &mut fuel) {
+                Ok(text) => Address {
+                    text: false,
+                    ..Address::fixed(&text.to_string())
+                },
+                Err(_) => name(graph),
+            }
+        }
+        E::BooleanLiteral(boolean) => Address {
+            text: false,
+            ..Address::fixed(&boolean.value.to_string())
+        },
+        E::ConditionalExpression(e) => {
+            Address::choice(&read(graph, &e.consequent)?, &read(graph, &e.alternate)?)
+        }
+        E::LogicalExpression(e) => Address::choice(&read(graph, &e.left)?, &read(graph, &e.right)?),
         E::TemplateLiteral(template) => {
-            let mut text = String::new();
+            let mut address = Address::fixed("");
             let mut values = template.expressions.iter();
             for quasi in &template.quasis {
-                text += &fixed(&quasi.value.cooked.unwrap_or(quasi.value.raw));
+                let text = quasi.value.cooked.unwrap_or(quasi.value.raw);
+                address = address.join(Address::fixed(&text));
                 if let Some(value) = values.next() {
-                    text += &address_text(graph, owner, file, value, known)?;
+                    address = address.join(read(graph, value)?);
                 }
             }
-            text
+            address
         }
-        E::BinaryExpression(sum) if sum.operator.as_str() == "+" => {
-            let left = address_text(graph, owner, file, &sum.left, known)?;
-            left + &address_text(graph, owner, file, &sum.right, known)?
+        E::BinaryExpression(e) => {
+            let left = read(graph, &e.left)?;
+            let right = read(graph, &e.right)?;
+            if e.operator.as_str() == "+" && (left.text || right.text) {
+                left.join(right)
+            } else {
+                Address::computed(e.operator.as_str(), &[left, right])
+            }
+        }
+        E::UnaryExpression(e) => {
+            Address::computed(e.operator.as_str(), &[read(graph, &e.argument)?])
         }
         E::Identifier(id) => {
             let key = graph.target(file, id);
-            if let Some(text) = key.as_ref().and_then(|key| known.get(key)) {
-                text.clone()
+            if let Some(address) = key.as_ref().and_then(|key| known.get(key)) {
+                address.clone()
             } else if let Some(key) = key
                 && let Some(
                     value @ (E::StringLiteral(_)
@@ -275,43 +404,45 @@ fn address_text<'a>(
                     | E::LogicalExpression(_)
                     | E::TemplateLiteral(_)
                     | E::BinaryExpression(_)
+                    | E::UnaryExpression(_)
                     | E::Identifier(_)),
                 ) = graph.initializer(&key)
             {
                 known.insert(key.clone(), name(graph));
-                let text = address_text(graph, owner, &key.0, value, known)?;
-                known.insert(key, text.clone());
-                text
+                let address = read_address(graph, owner, &key.0, value, known)?;
+                known.insert(key, address.clone());
+                address
             } else {
                 name(graph)
             }
         }
         _ => name(graph),
     };
-    graph.budget.charge(file, 1 + text.len())?;
-    Ok(if text.len() > LONG_TEXT {
-        format!("#{}", digest(&text))
+    let whole = address.whole();
+    graph.budget.charge(file, 1 + whole.len())?;
+    Ok(if whole.len() > LONG_TEXT {
+        Address {
+            text: address.text,
+            ..Address::value(format!("#{}", digest(&whole)), address.shown())
+        }
     } else {
-        text
+        address
     })
 }
 
-/// The address that a `fetch` sends to, for its name in the lock. The part from
-/// the query on has only its digest, because it can hold a key that the lock
-/// must not repeat. A value before it can already have the `?`, so any character
-/// that separates the fields of a query begins that part.
+/// The address that a `fetch` sends to, for its name in the lock. A digest
+/// stands for what the lock does not show.
 fn address<'a>(
     graph: &mut Graph<'a, '_>,
     owner: &Owner,
     url: &'a Expression<'a>,
 ) -> Result<String> {
-    let text = address_text(graph, owner, owner.file, url, &mut Map::new())?;
-    let shown = text
-        .char_indices()
-        .find(|&(at, c)| at >= SHOWN_ADDRESS || matches!(c, '?' | '&' | '=' | '#'));
-    Ok(match shown {
-        Some((at, _)) => format!("{}?{}", &text[..at], &digest(&text[at..])[..16]),
-        None => text,
+    let address = read_address(graph, owner, owner.file, url, &mut Map::new())?;
+    let (whole, shown) = (address.whole(), address.shown());
+    Ok(if whole == shown {
+        shown
+    } else {
+        format!("{shown}?{}", digest(&whole))
     })
 }
 

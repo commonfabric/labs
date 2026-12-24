@@ -189,13 +189,16 @@ with it.
   A `fetch` in a handler is named by its place in the same way, and by its
   method and its address. A sink is bound to such a call (FOLLOW-36), so a
   constant in the address counts by the text that it holds, also in a template,
-  a sum or either side of a conditional: another text is another call. Any
-  other value, such as the result of a function, gives its name, as in
-  `/items/{id}`, and what it can hold changes no name. A query can hold a key
-  that the lock must not repeat, so from the first `?`, `&`, `=` or `#` on, the
-  name has only a digest of the address. The same holds for the end of a long
-  address. Such a call has no result for a constant to hold. Two calls with the
-  same name need a function each, declared in the handler.
+  a sum or either side of a conditional: another text is another call. An
+  operator, as in `page - 1`, counts with both its sides. Any other value, such
+  as the result of a function or a field of a constant record, gives its name,
+  as in `/items/{id}`, and what it can hold changes no name. A query can hold a
+  key that the lock must not repeat, so the name shows an address only up to the
+  first `?`, `&`, `=` or `#`. It also stops at a text after a value that does not
+  start with `/`, at an operator, and after 120 characters. It then ends in a
+  digest of the whole address. A key in a path is part of the name. Such a call
+  has no result for a constant to hold. Two calls with the same name need a
+  function each, declared in the handler.
 
   A lock can also number these sites by their order. Such a lock says
   which entry a site continues only together with the source that it was made

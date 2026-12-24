@@ -1126,36 +1126,53 @@ fn a_fetch_in_a_handler_has_its_method_and_its_address_as_name() {
         ),
         (
             post("`${ROOT}/items/${s.item}?key=secret`"),
-            "fetch:POST:%2Fapi%2Fitems%2F{item}?c28002e9704924a2",
+            "fetch:POST:%2Fapi%2Fitems%2F{item}?38ed5d3694c69838",
         ),
         (
             post(r##""/items/" + text + "#secret""##),
-            "fetch:POST:%2Fitems%2F{text}?be657c0527e122bf",
+            "fetch:POST:%2Fitems%2F{text}?8d26e4e30435d030",
         ),
         // The value can already have a query.
         (
             post(r#"s.item + "&key=secret""#),
-            "fetch:POST:{item}?29ea3d84f5ea85aa",
+            "fetch:POST:{item}?49033e40f7402755",
         ),
-        (post(r#""/a=secret""#), "fetch:POST:%2Fa?3eb96dd24a0c5e4f"),
+        (post(r#""/a=secret""#), "fetch:POST:%2Fa?1c72be8b974b6d29"),
         (post("s.hook"), "fetch:POST:{hook}"),
+        // A value can also end in the middle of a query.
+        (
+            post(r#"s.hook + "secret""#),
+            "fetch:POST:{hook}?594d0d94a0b1324f",
+        ),
+        (
+            post(r#""https://me:secret@example.com/save""#),
+            "fetch:POST:?087548a68cbb628c",
+        ),
+        (
+            post("`/items/${text.length - 1}/done`"),
+            "fetch:POST:%2Fitems%2F{}?2d16aac79234d141",
+        ),
+        (
+            post("`/items/${s.item}/done`"),
+            "fetch:POST:%2Fitems%2F{item}%2Fdone",
+        ),
         (post(r#""/{item}""#), "fetch:POST:%2F%7Bitem%7D"),
         (
             post(r#"text === "" ? "/blank?secret" : SAVE"#),
-            "fetch:POST:{%2Fblank?06faf59ffbc9cd81",
+            "fetch:POST:{%2Fblank|%2Fsave}?93b47ff2938df276",
         ),
         (
             post(r#""/api" + (text === "" ? "/blank" : SAVE)"#),
-            "fetch:POST:%2Fapi{%2Fblank,%2Fsave}",
+            "fetch:POST:%2Fapi{%2Fblank|%2Fsave}",
         ),
-        (post(r#"s.hook || SAVE"#), "fetch:POST:{{hook},%2Fsave}"),
+        (post(r#"s.hook || SAVE"#), "fetch:POST:{{hook}|%2Fsave}"),
         (
             format!("const version = 1; {}", post("`/v${version}`")),
             "fetch:POST:%2Fv1",
         ),
         (
             post(&format!("\"/{}\"", "a".repeat(200))),
-            "fetch:POST:%2Faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?e14eff3310babb7d",
+            "fetch:POST:%2Faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?f06031c9caad5c19",
         ),
         (
             format!("const path = `${{SAVE}}/all`; {}", post("path")),
@@ -1217,6 +1234,33 @@ fn a_fetch_to_another_address_is_another_call() {
     let same = saves(&post(r#"`/${"sa" + "ve"}`"#));
     let same = compiled(compile(&same, Some(&base), LockMode::Check));
     assert_eq!(same.updated_lock, base);
+}
+
+/// The compiler computes no value, so a sum of numbers differs from its result.
+#[test]
+fn fetches_to_different_addresses_have_different_names() {
+    let numbers = |one: &str, two: &str| [one, two].map(|n| format!("`/p/${{{n}}}`"));
+    let choice = |one: &str, two: &str| format!("\"/\" + (text === \"\" ? {one} : {two})");
+    for [one, two] in [
+        numbers("1 + 1", "11"),
+        numbers("2 * 3", "2 * 4"),
+        numbers("-1", "-2"),
+        numbers("text.length - 1", "text.length - 2"),
+        numbers("text.length - 1", "text.length * 1"),
+        numbers("!true", "!false"),
+        numbers("1e21", "\"1000000000000000000000\""),
+        [
+            choice("\"item\"", "\"hook\""),
+            choice("s.item", "s.hook") + ".trim()",
+        ],
+        [choice("SAVE", "\"\""), choice("SAVE", "\"|\"")],
+    ] {
+        let body = [&*one, &two].map(post).concat();
+        let lock = first(&saves(&body)).updated_lock;
+        let sites = lock.derived_sites.active.into_keys();
+        let names = sites.filter(|site| site.contains("/fetch:"));
+        assert_eq!(names.count(), 2, "{one} and {two}");
+    }
 }
 
 /// Each constant is twice as long as the one before it.

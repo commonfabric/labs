@@ -122,6 +122,10 @@ publisher decides which request that is, and a pattern can compute an address
 while it runs. Treat such a binding as permission to send any request that the
 entry allows: to every path of its `url`, with its methods and its credential.
 
+The lock of a pattern shows the path that a `fetch` in a handler sends to. If
+that path has a key, as some webhooks do, write the key into a field of the
+pattern and not into its source. The lock then shows only the field's name.
+
 `max_response_bytes` limits a response twice: the body as the destination
 sends it, and the bytes that are stored. For `http` and `post`, 28 bytes or
 more of these are the status and the kept headers, so the largest body is
