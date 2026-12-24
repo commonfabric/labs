@@ -17,6 +17,8 @@ mod socket;
 mod bundle;
 #[path = "support/gesture.rs"]
 mod gesture;
+#[path = "gesture_delivery/new_rows.rs"]
+mod new_rows;
 
 use commonfabric_core_abi::event_arguments;
 use commonfabric_core_compiler::CompiledPlan;
@@ -3906,10 +3908,24 @@ async fn subscribed_answer(
 // the page can ask again.
 #[tokio::test]
 async fn a_lost_answer_ends_the_wait_of_its_row() {
+    lost_answer("Notes", false).await;
+}
+
+// LIFE-98. The answer waits until the row's plan runs again.
+#[tokio::test]
+async fn a_lost_answer_waits_while_the_plan_of_its_row_is_refused() {
+    lost_answer("Remarks", true).await;
+}
+
+/// Loses the history of a request before its answer comes. A server that
+/// refuses the plan can take the answer first. `label` gives each plan a hash
+/// of its own.
+async fn lost_answer(label: &str, refused: bool) {
     use commonfabric_core_abi::Core;
     use commonfabric_core_ir::plan::{HandlerId, PlanHash};
     use commonfabric_core_server::{launch, protocol::ServerMessage};
     use commonfabric_core_store::{binding::Store, log::trim_batch_log};
+    use commonfabric_core_verify::REFUSED;
     use futures_util::SinkExt;
     use std::time::Duration;
     use tokio::{
@@ -3958,7 +3974,7 @@ async fn a_lost_answer_ends_the_wait_of_its_row() {
         )
         .replace(
             "<p>",
-            "<button onClick={note(s)}>Notes: {s.notes}</button>\n      <p>",
+            &format!("<button onClick={{note(s)}}>{label}: {{s.notes}}</button>\n      <p>"),
         );
     let compiled = compile(&source);
     let dir = tempfile::tempdir().unwrap();
@@ -4003,21 +4019,44 @@ async fn a_lost_answer_ends_the_wait_of_its_row() {
     while trim_batch_log(&mut store, head).unwrap() < head {}
     store.park().unwrap();
 
-    let (ready, started) = tokio::sync::oneshot::channel();
-    let options = launch::Options {
-        base: dir.path().to_owned(),
-        ..Default::default()
+    let serve = || async {
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let options = launch::Options {
+            base: dir.path().to_owned(),
+            ..Default::default()
+        };
+        let task = tokio::spawn(launch::serve(
+            dir.path().join("server.json"),
+            options,
+            Some(ready),
+        ));
+        (started.await.unwrap(), task)
     };
-    let task = tokio::spawn(launch::serve(
-        dir.path().join("server.json"),
-        options,
-        Some(ready),
-    ));
-    let ready = started.await.unwrap();
+    if refused {
+        REFUSED.lock().unwrap().insert(hash);
+        let (ready, task) = serve().await;
+        answer(asked(&service).await).await;
+        let stored = async {
+            let db = rusqlite::Connection::open(installed::path(dir.path(), 7)).unwrap();
+            let sql = "SELECT count(*) FROM outbox_responses";
+            while db.query_row(sql, [], |row| row.get::<_, u32>(0)).unwrap() == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        timeout(LIMIT, stored).await.expect("a stored answer");
+        ready.stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        REFUSED.lock().unwrap().remove(&hash);
+    }
+    let (ready, task) = serve().await;
     let (mut browser, first) = socket::connect_view(ready.address, 7, hash, 1, false, ui).await;
-    assert!(has_text(&first.rows, "pending"));
-    answer(asked(&service).await).await;
-    shows(&mut browser, "Expired").await;
+    if !refused {
+        assert!(has_text(&first.rows, "pending"));
+        answer(asked(&service).await).await;
+    }
+    if !has_text(&first.rows, "Expired") {
+        shows(&mut browser, "Expired").await;
+    }
     let ask = click(&browser, 3, "entry#ask");
     browser.send(ask).await.unwrap();
     shows(&mut browser, "pending").await;

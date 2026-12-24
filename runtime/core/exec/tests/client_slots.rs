@@ -85,7 +85,14 @@ fn member_events_follow_the_provider_through_moves_and_stop_on_removal() {
         core.tick_composed(3.).unwrap().changes.as_slice(),
         [Change::ListRemove { .. }]
     ));
-    assert!(core.submit(gesture(), 4.).is_err());
+    is_outdated(core.submit(gesture(), 4.).unwrap());
+}
+
+/// The element of a gesture is gone. The page says so, and sends no event.
+#[track_caller]
+fn is_outdated(submitted: Submission) {
+    assert_eq!(submitted.render.changes, [Change::Outdated]);
+    assert!(submitted.event.is_none() && submitted.children.is_empty());
 }
 
 #[test]
@@ -123,7 +130,7 @@ fn an_unpublished_paint_does_not_consume_child_ids_or_events() {
         handles: Default::default(),
         payload: Default::default(),
     };
-    assert!(core.submit(gesture, 1.).is_err());
+    is_outdated(core.submit(gesture, 1.).unwrap());
     assert!(core.tick_composed(2.).unwrap().children.is_empty());
 }
 

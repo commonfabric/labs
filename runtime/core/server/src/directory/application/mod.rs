@@ -59,7 +59,7 @@ use commonfabric_core_store::{
     schema::RelationKey,
 };
 use commonfabric_core_verify::VerifiedPlan;
-pub(super) use event::Setter;
+pub(super) use event::{RuleRetry, Setter};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -219,21 +219,6 @@ impl Worker {
             mounts_instances,
             installed.plan.parts.composed(),
         )
-    }
-
-    /// Calls `read` with the checked plan of `installed`. A plan that links
-    /// another one is read with the imports of its installation, from `store`.
-    pub(super) fn verified<T>(
-        &self,
-        store: Option<&Store>,
-        installed: &InstancePlan,
-        read: impl FnOnce(&VerifiedPlan<'_>) -> Option<T>,
-    ) -> Option<T> {
-        if let Some(plan) = installed.checked() {
-            return read(&plan.verified());
-        }
-        let assets = self.assets(store?, installed.hash).ok()?;
-        read(&assets.root(installed.hash)?.installed.verified())
     }
 
     pub(super) fn assets(
@@ -774,7 +759,7 @@ impl Live {
 /// What the root of a space declares about one of its exports.
 #[derive(Clone, Copy)]
 enum Offer {
-    /// The space has no root.
+    /// The space has no root that runs.
     NoRoot,
     /// The root exports nothing by that name.
     Missing(Id),
@@ -821,6 +806,10 @@ impl Offer {
         };
         let plans = &live.application.plans;
         let plan = bytes.and_then(|bytes| plans.declared(core.store(), hash, &bytes));
+        if plans.refusal(hash).is_some() {
+            // To its readers a root that does not run is as if removed (LIFE-98).
+            return Some(Self::NoRoot);
+        }
         let missing = plan.is_some_and(|plan| {
             let mut outputs = plan.interface.outputs.values();
             outputs.all(|output| output.name.current != *name)
@@ -834,22 +823,6 @@ impl Offer {
 }
 
 impl Execution<'_> {
-    /// Calls `read` with the checked plan of `installed` and of the plans that
-    /// it uses.
-    pub(super) fn verified<T>(
-        &self,
-        installed: &InstancePlan,
-        read: impl FnOnce(&VerifiedPlan<'_>) -> Option<T>,
-    ) -> Option<T> {
-        match self.member_asset {
-            Some(asset) => read(&asset.installed.verified()),
-            None => {
-                let store = self.core.map(|core| core.store());
-                self.application.verified(store, installed, read)
-            }
-        }
-    }
-
     fn project_for(
         &self,
         actor: commonfabric_core_store::events::PrincipalId,
@@ -1458,7 +1431,12 @@ impl Execution<'_> {
                 }
                 let reference = reader
                     .read(|snapshot| {
-                        inputs::reference(snapshot, &mut store, binding, |id| {
+                        let plan = |hash| {
+                            let bytes = snapshot.plan_bytes(hash)?;
+                            let plans = &self.application.plans;
+                            Ok(bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)))
+                        };
+                        inputs::reference(snapshot, &mut store, binding, plan, |id| {
                             live.core.live_instance(id)
                         })
                     })
@@ -1664,18 +1642,22 @@ impl Execution<'_> {
                     .map(|row| ConfirmedRow { relation, row }),
             );
         }
-        if !configured && installed.branch.is_none() && !plan.interface.field_scopes.is_empty() {
+        if configured || installed.branch.is_some() {
+            crate::exec_core::columns::defaults(plan, &mut rows).ok()?;
+        } else if !plan.interface.field_scopes.is_empty() {
             reader
                 .read(|s| crate::exec_core::columns::flags(s, plan, &principal, &mut rows))
                 .ok()?;
-            if let Some(peer) = peer {
+            // The merge of a branch has no live space. It reads the defaults of
+            // the fields that belong to a session.
+            if let (Some(peer), Some(core)) = (peer, self.core) {
                 let flags = peer.columns.lock().ok()?;
                 for row in &mut rows {
                     for (field, scope) in &plan.interface.field_scopes {
                         if *scope == Scope::PerSession
                             && row.relation == field.relation
                             && let Some(value) = flags.get(&(
-                                self.core?.space_id(),
+                                core.space_id(),
                                 instance,
                                 installed.hash,
                                 row.row.id,
@@ -1988,20 +1970,18 @@ impl Execution<'_> {
             }
             if plan.rules.keys().any(|&id| plan.reply(id).is_some()) {
                 let (caller, _) = policy.session(&session, 0, labels).ok()?;
-                let host = std::rc::Rc::new(self.verified(installed, |verified| {
-                    Some(Requests::new(
-                        verified,
-                        &policy,
-                        &store,
-                        &caller,
-                        &self.application.effects,
-                        &|installer| {
-                            self.core
-                                .and_then(|core| core.role(installer))
-                                .is_some_and(|r| r.can_write())
-                        },
-                    ))
-                })?);
+                let host = std::rc::Rc::new(Requests::new(
+                    &installed.plan.verified(),
+                    &policy,
+                    &store,
+                    &caller,
+                    &self.application.effects,
+                    &|installer| {
+                        self.core
+                            .and_then(|core| core.role(installer))
+                            .is_some_and(|r| r.can_write())
+                    },
+                ));
                 provider_expiry.include(host.expiry(&world));
                 world.requests = Some(host.clone());
                 // A branch sends no request (LIFE-21), so a view waits for a
@@ -2037,17 +2017,15 @@ impl Execution<'_> {
             }
             let home_inputs = if fallback.needs_binding() {
                 let (caller, _) = policy.session(&session, 0, labels).ok()?;
-                self.verified(installed, |verified| {
-                    fallback
-                        .bind(
-                            verified,
-                            &mut world,
-                            &caller,
-                            &self.application.identity,
-                            labels,
-                        )
-                        .ok()
-                })?
+                fallback
+                    .bind(
+                        &installed.plan.verified(),
+                        &mut world,
+                        &caller,
+                        &self.application.identity,
+                        labels,
+                    )
+                    .ok()?
             } else {
                 BTreeMap::new()
             };

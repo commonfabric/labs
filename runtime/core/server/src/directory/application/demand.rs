@@ -98,10 +98,8 @@ pub(super) fn resolve(
     id: RuleId,
     time: i64,
 ) -> Option<(Site, PrincipalId, Binding)> {
-    let application = &live.application;
-    application.verified(Some(live.core.store()), installed, |verified| {
-        resolve_site(verified, instance, id, &application.effects, time)
-    })
+    let registry = &live.application.effects;
+    resolve_site(&installed.plan.verified(), instance, id, registry, time)
 }
 
 fn resolve_site(
@@ -272,22 +270,6 @@ fn session_binding(plan: &ExecutablePlan, policy: &BrowserPolicy, query: QueryId
 }
 
 impl Activation {
-    /// Computes each request again and checks it before transferring it to the
-    /// dispatch handler. A request that no longer passes is left out.
-    pub(super) fn arguments(
-        &self,
-        execution: &Execution,
-        reader: &Reader,
-        labels: &mut LabelDictionary,
-        fuel: &mut u64,
-    ) -> Result<Vec<Datum>, ReasonClass> {
-        execution
-            .verified(&self.installed, |verified| {
-                Some(self.checked_arguments(verified, execution, reader, labels, fuel))
-            })
-            .unwrap_or(Err(ReasonClass::Invalid))
-    }
-
     /// The rows that the request reads, and whether another space was in use when
     /// they were loaded. For a session they include the members of other
     /// instances. A member in a space that is in use is withheld.
@@ -309,14 +291,16 @@ impl Activation {
         (rows, !worker.busy_sources.replace(before.0).is_empty())
     }
 
-    fn checked_arguments(
+    /// Computes each request again and checks it before transferring it to the
+    /// dispatch handler. A request that no longer passes is left out.
+    pub(super) fn arguments(
         &self,
-        verified: &commonfabric_core_exec::VerifiedPlan,
         execution: &Execution,
         reader: &Reader,
         labels: &mut LabelDictionary,
         fuel: &mut u64,
     ) -> Result<Vec<Datum>, ReasonClass> {
+        let verified = &self.installed.plan.verified();
         // A request waits like one over the rate if it reads a space that is in
         // use, or if its rows cannot be loaded meanwhile.
         let (viewer, busy) = self.rows(execution, reader);
