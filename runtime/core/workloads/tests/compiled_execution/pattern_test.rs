@@ -1033,7 +1033,7 @@ const take=handler<{text:string},State>(({text},s)=>{s.got=`${s.got}${text};`;})
 const count=handler<{by:number},State>(({by},s)=>{s.n+=by;});
 export default pattern((s:PatternState<State>)=>{
  const send=take(s);
- const sent=once(send,isReady(s.text)?{text:`${s.text} ${s.n}`}:undefined,s.n);
+ const sent=once(send,isReady(s.text)?{text:`${s.text} ${s.n}`}:undefined,{key:s.n});
  return {send,count:count(s),got:s.got,[UI]:<div>{sent.pending}</div>};
 });"#,
         r#"import {test} from "@commonfabric/pattern-language/test";

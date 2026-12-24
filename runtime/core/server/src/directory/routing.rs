@@ -16391,6 +16391,10 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         let watcher = RuleSpace::install_compiled(&directory, &first, 3, watcher, |_| {}).await?;
         let other = RuleSpace::install_seeded(&directory, &first, 10, board, |_| {}).await?;
         let board = RuleSpace::install_seeded(&directory, &first, 9, board, |_| {}).await?;
+        // The server evaluates the calls of the new instances in tasks.
+        shared.tasks.close();
+        shared.tasks.wait().await;
+        directory.park_idle(std::time::Duration::ZERO)?;
         // A wave takes turns in this order. While it waits for the first one, the
         // gate has not admitted the space of the rules yet.
         assert!(other.id < watcher.id);

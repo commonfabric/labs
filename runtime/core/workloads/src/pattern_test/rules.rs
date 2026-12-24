@@ -211,6 +211,16 @@ impl Firing {
         *self.event.marker.as_bytes()
     }
 
+    /// The key under which the event is admitted once. The event of a period is
+    /// admitted once for each of its times.
+    pub(super) fn retry_key(&self, plan: &ExecutablePlan, time: i64) -> Vec<u8> {
+        let mut key = self.marker().to_vec();
+        if let RuleTrigger::Schedule { .. } = plan.rules[&self.rule].trigger {
+            key.extend(time.to_be_bytes());
+        }
+        key
+    }
+
     pub(super) fn label(&self) -> &TimedLabel {
         &self.event.value.label
     }

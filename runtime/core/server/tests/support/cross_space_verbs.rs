@@ -1578,7 +1578,7 @@ export const Watcher = pattern((s:PatternState<State>)=>{
     const {board}=s;
     const send = note(s);
     const event = board!==undefined && board.n>0 ? {n:board.n} : undefined;
-    const sent = once(send, event, board!==undefined ? board.n : 0);
+    const sent = once(send, event, { key: board!==undefined ? board.n : 0 });
     const asked = agent<string>(
         board!==undefined && board.n>0 ? {prompt:"Look",key:board.n} : undefined);
     return {connect:connect(s),send,seen:s.seen,pending:sent.pending||asked.pending,
