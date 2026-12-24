@@ -479,7 +479,9 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// Adds what the earlier passes of a loop read to each write of a pass. The
-    /// writes are those recorded since there were `start` sinks.
+    /// writes are those recorded since there were `start` sinks. No output or
+    /// list is among those sinks: a pattern shows what its body returns at the
+    /// end, and a loop statement in the body cannot return.
     fn follow_passes(&mut self, start: usize, reads: &Trace) -> Result<()> {
         let mut pass = self.sinks.split_off(start);
         for sink in pass.iter_mut().filter(|sink| sink.write) {
