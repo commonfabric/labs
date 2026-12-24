@@ -34,7 +34,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 29 | A list that uses an unavailable value is missing only at its own place | SHOW-46 | Showcase builder | `claude/showcase-withheld-field` | ☐ | #11165 | | ☐ | ☐ | building change 1.5 of `docs/plans/runtime-layers/01-reasons.md` (labs#11111), with SHOW-51; then 1.6 after #11056, with SHOW-46 and item 31 |
 | 30 | A page shows that a call of `once` is done | SHOW-47 | being given to the session that changes `once` | | ☐ | | | ☐ | ☐ | not for the builder; asked on 24 December; found while SHOW-18 was run again |
 | 31 | A copy button with private text of another space does not take the page away | SHOW-48 | Showcase builder | | ☐ | | | ☐ | ☐ | with item 29; the builder finds out whether 1.5 or 3.5 of the layering plans repairs it |
-| 32 | A page that got too large says so, and can be repaired | SIDE-167 | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 4; owner to be named by the review session |
+| 32 | A page that got too large says so, and can be repaired | SIDE-167 | fix session "pages" | ☐ | | | ☐ | ☐ | not for the builder; that session takes it after its current repair |
 
 ### Items that already have an owner
 
@@ -691,11 +691,16 @@ in Chrome:
 
 2,800 short rows are a list that a pattern can reach in ordinary use.
 
+**Found by the review session in the code of `main`.** `value-bytes` counts every value that one evaluation makes, and never
+subtracts what is no longer used (`exec/src/runtime/machine.rs`). Splitting, cutting and joining the text costs about 12 KB for
+each row. The two numbers of `number` may come from two limits: the server's `value-bytes` and the browser's work budget.
+#10909 leaves out one case, a page that is the root of its space. The test pages above are not roots, so there is more to find.
+
 **Build.**
 - The page names the limit, for a person who may learn it (READ-20), in the first load and in an open page. The log names it too.
 - A page that was open shows the pattern again by itself when the data is small enough.
-- Find out why 2,800 rows of 57 characters need 32 MB. If memory is counted that is free again after each row, count what is in
-  use at one time.
+- Measure what the evaluation of `rows` holds at one time. If it is far less than 32 MB, count what is in use and not every
+  value ever made.
 - An open page never keeps an old state without a message.
 - A page already names a limit that the browser reaches ("reached the limit “fuel”"). The same is missing for a limit that the
   server reaches.
