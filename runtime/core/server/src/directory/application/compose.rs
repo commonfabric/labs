@@ -278,9 +278,6 @@ impl PreparedExports {
     }
 
     fn current(&self, worker: &Worker) -> bool {
-        let Some(directory) = worker.directory.upgrade() else {
-            return false;
-        };
         self.homes
             .iter()
             .all(|(&id, old)| match (old, worker.homes.get(id)) {
@@ -289,16 +286,12 @@ impl PreparedExports {
                 _ => false,
             })
             && self.sources.iter().all(|(&id, old)| {
-                directory
-                    .heads
-                    .get(id)
+                worker
+                    .directory
+                    .upgrade()
+                    .and_then(|directory| directory.heads.get(id))
                     .is_some_and(|current| old.cut.is_head(&current))
             })
-            // A space that gave no cut can be read again once it has a head.
-            && self
-                .read
-                .iter()
-                .all(|id| self.sources.contains_key(id) || directory.heads.get(*id).is_none())
     }
 }
 
@@ -1503,6 +1496,11 @@ impl Live {
                 return Some(Err(error));
             }
         }
+        // Only another read shows whether a space that could not be opened opens
+        // now.
+        cacheable &= exports
+            .read
+            .is_disjoint(&self.application.remote.borrow().closed);
         // Values that cannot be reused still record what they read, so that a
         // commit in a leaf space reaches this reader.
         exports.dependencies_only |= !cacheable;

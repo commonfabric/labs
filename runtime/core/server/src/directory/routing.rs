@@ -5713,6 +5713,8 @@ impl Live {
                     let mut tables = Dictionaries::default();
                     let released = if let Some(mut read) = demand.application.take() {
                         use super::application::Released;
+                        // The reader follows only the spaces that it waits for itself.
+                        let earlier = self.application.busy_sources.take();
                         let result = read.release_with(
                             self,
                             &peer,
@@ -5723,6 +5725,7 @@ impl Live {
                             Some(&mut fanout),
                             background,
                         );
+                        self.application.busy_sources.borrow_mut().extend(earlier);
                         if result.is_some() {
                             self.queue_missing_requests(&peer, sub, &read);
                         }

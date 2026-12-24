@@ -621,12 +621,17 @@ impl Subscription {
                 self.browser.is_some(),
                 self.window.session_independent,
             ) {
-            if let Some((image, deps)) = cache.images.get(&key) {
+            let busy = &live.application.busy_sources;
+            if let Some((image, deps, waits)) = cache.images.get(&key) {
+                busy.borrow_mut().extend(waits);
                 (Some(image.clone()), None, deps.clone())
             } else {
                 let result = evaluate()?;
                 if let Some(image) = &result.0 {
-                    cache.images.insert(key, (image.clone(), result.2.clone()));
+                    let waits = busy.borrow().clone();
+                    cache
+                        .images
+                        .insert(key, (image.clone(), result.2.clone(), waits));
                 }
                 result
             }
@@ -1257,11 +1262,14 @@ impl Projection {
 /// catalog and input bindings are fixed for a direct principal in this turn.
 pub(in crate::directory) struct Fanout {
     time: u64,
-    images: BTreeMap<Group, (Rendered, BTreeSet<[u8; 32]>)>,
+    images: BTreeMap<Group, SharedImage>,
     plans: BTreeMap<PlanHash, PublicationPlan>,
 }
 
 type PublicationPlan = (std::sync::Arc<PlanAsset>, Option<Vec<u8>>);
+
+/// A rendered view, with what it depends on and the spaces that it waits for.
+type SharedImage = (Rendered, BTreeSet<[u8; 32]>, BTreeSet<[u8; 32]>);
 
 impl Fanout {
     // Only immutable code and its lock are common to this publication.
