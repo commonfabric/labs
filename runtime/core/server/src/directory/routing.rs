@@ -2767,6 +2767,7 @@ impl Shared {
             // Close the gap between pinning a cut and installing its watcher.
             let elsewhere = self.elsewhere(source);
             if busy.contains(&source)
+                || images.closed.contains(&source) && self.heads.get(source).is_some()
                 || images.changed(self.remote.as_ref(), source)
                 || images.consulted(source) && !elsewhere
                 || observed.get(&source).is_some_and(|old| {
@@ -5712,6 +5713,8 @@ impl Live {
                     let mut tables = Dictionaries::default();
                     let released = if let Some(mut read) = demand.application.take() {
                         use super::application::Released;
+                        // The reader follows only the spaces that it waits for itself.
+                        let earlier = self.application.busy_sources.take();
                         let result = read.release_with(
                             self,
                             &peer,
@@ -5722,6 +5725,7 @@ impl Live {
                             Some(&mut fanout),
                             background,
                         );
+                        self.application.busy_sources.borrow_mut().extend(earlier);
                         if result.is_some() {
                             self.queue_missing_requests(&peer, sub, &read);
                         }
@@ -16792,36 +16796,72 @@ export const Relay=pattern((s:PatternState<State>)=>{
         change_before_the_edge(AfterChange::Evicted).await
     }
 
-    /// An act in the space of the rule evaluates it while the board is sealed. The
-    /// rule runs without the board, and again when the board changes.
+    /// An event waits for its allowance, and the board is sealed meanwhile. The
+    /// retry evaluates the rule that reads the board too. That rule does not wait
+    /// for the board, and runs when it changes.
     #[tokio::test]
     async fn a_rule_does_not_wait_for_a_sealed_space_that_did_not_change() -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, _output) = connect(&host);
         let dir = tempfile::tempdir()?;
         let (directory, gate) = open_gated(dir.path())?;
-        let watcher = RuleSpace::install(&directory, &peer, &started_watcher(), |_| {}).await?;
+        let code = WATCHER
+            .replace("saved:Default", "rows:Default<{n:number}[],[]>; saved:Default")
+            .replace(
+                "const leave=",
+                "const add=handler<void,State>((_,s)=>{for(const n of [-1,-2]) s.rows.push({n});});\nconst leave=",
+            )
+            .replace(
+                "leave:leave(s),",
+                "leave:leave(s),add:add(s),rows:s.rows.map(row=>({told:once(send,{n:row.n}).pending})),",
+            );
+        let watcher = RuleSpace::install(&directory, &peer, &code, |plan| {
+            for rule in plan.rules.values_mut() {
+                rule.budget.effects = 1;
+            }
+        })
+        .await?;
         let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
         let shared = &directory.shared;
+        let sent = || -> HostResult<usize> {
+            let file = super::super::sharded_path(&dir.path().join("data"), watcher.id);
+            let read =
+                commonfabric_core_store::binding::ParkedRead::open(file.join("space.sqlite"))?;
+            let events = |rule: &commonfabric_core_ir::plan::RuleId| {
+                let rows = read.snapshot().scan_relation(watcher.key(rule.0))?;
+                Ok(rows.len())
+            };
+            watcher.plan.rules.keys().map(events).sum()
+        };
         let mut turn = shared.turn(watcher.id).await.unwrap();
         watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
-        drop(turn);
         assert_eq!(
             shared.catalog.watching_rules(board.id)?,
             [watcher.id].into()
         );
+        let live = turn.slot.live.as_mut().unwrap();
+        live.application.issue_time = Some(crate::lifecycle::now());
+        watcher.act(shared, &mut turn, (2, &peer), "add", None)?;
+        assert_eq!(sent()?, 1);
         let did = crate::auth::did(&board.id);
         gate.table.seal(&did);
-        let mut turn = shared.turn(watcher.id).await.unwrap();
-        watcher.act(shared, &mut turn, (2, &peer), "start", None)?;
+        turn.slot.update(|mut live| {
+            let held = &live.application.issue_deadlines;
+            let (&ingress, &at) = held.first_key_value().unwrap();
+            live.application.issue_time = Some(at);
+            Ok(live
+                .drain_issue_scan(Some(ingress), None, &shared.policy)?
+                .0)
+        })?;
         drop(turn);
+        assert_eq!(sent()?, 2);
         assert!(shared.catalog.pending_rules(None)?.is_empty());
         gate.table.open(&did, 2);
         let mut turn = shared.turn(board.id).await.unwrap();
         board.act(shared, &mut turn, (3, &peer), "add", None)?;
         drop(turn);
         rules_have_run(shared).await?;
-        assert_eq!(watcher.sent(dir.path())?, 1);
+        assert_eq!(sent()?, 3);
         Ok(())
     }
 
@@ -16896,6 +16936,199 @@ export const Relay=pattern((s:PatternState<State>)=>{
             shared.catalog.watching_rules(board.id)?,
             [watcher.id].into()
         );
+        Ok(())
+    }
+
+    /// Shows the title of a card, or of the card behind another instance of this
+    /// pattern.
+    const TITLE: &str = r#"
+import {pattern,handler,isUnavailable,UI,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type Card=InstanceRef<{title:string}>;
+interface State {card?:Card}
+const connect=handler<{card:Card},State>(({card},s)=>{s.card=card;});
+export const Page=pattern((s:PatternState<State>)=>{
+ const {card}=s;
+ const title=card===undefined||isUnavailable(card.title)?"Nothing here":card.title;
+ return {title,connect:connect(s),[UI]:<p>{title}</p>};
+});"#;
+
+    const NOTE: &str = r#"
+import {pattern,type PatternState,type Default} from "@commonfabric/pattern-language";
+export const Note=pattern((s:PatternState<{title:Default<string,"Hello">}>)=>({title:s.title}));"#;
+
+    /// What a page meets before it can show the title.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Closed {
+        /// The gate refuses the space of the note while the page opens.
+        Sealed,
+        /// The gate refuses it before the open page shows a new reference to it.
+        Connected,
+        /// The space is closed after a failure. It opens after the page has read
+        /// it and before the page follows it.
+        Fenced,
+        /// The space is closed after a failure, and is evicted then. It opens when
+        /// somebody reads it.
+        Evicted,
+    }
+
+    /// Waits until every refresh has ended. The tasks that follow a gate go on.
+    async fn refreshes_rest(shared: &Shared) {
+        while shared.tasks.len() > shared.followed.lock().unwrap().len() {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The page reads a note through two other spaces, and the space of the note is
+    /// closed at first. Only that space opens again, and nothing changes in it.
+    async fn page_before_its_title(closed: Closed) -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, mut output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let gate = Arc::new(LocationGate::default());
+        let policy = super::super::CreationPolicy {
+            default: Some(4),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::gated(dir.path(), policy, Some(gate.clone()))?;
+        let mut path = vec![];
+        for (seed, code) in [(3, TITLE), (9, TITLE), (10, TITLE), (11, NOTE)] {
+            let key = SigningKey::from_seed(&[seed; 32]);
+            let did = crate::auth::did(&key.did().digest());
+            gate.table.open(&did, 1);
+            path.push(RuleSpace::install_seeded(&directory, &peer, seed, code, |_| {}).await?);
+        }
+        let shared = &directory.shared;
+        let (page, note) = (&path[0], &path[3]);
+        let connect = async |n: usize| {
+            let mut turn = shared.turn(path[n].id).await.unwrap();
+            let to = Some(&path[n + 1]);
+            path[n].act(shared, &mut turn, (n as u8 + 1, &peer), "connect", to)
+        };
+        let later = closed == Closed::Connected;
+        for n in 0..if later { 2 } else { 3 } {
+            connect(n).await?;
+        }
+        let did = crate::auth::did(&note.id);
+        if closed == Closed::Sealed {
+            gate.table.seal(&did);
+        } else if matches!(closed, Closed::Fenced | Closed::Evicted) {
+            // It would open again on its own after a moment.
+            shared
+                .hold_fences
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut turn = shared.turn(note.id).await.unwrap();
+            turn.slot.fence(&std::fmt::Error);
+        }
+        while output.try_recv().is_ok() {}
+
+        let mut turn = shared.turn(page.id).await.unwrap();
+        turn.slot.wake(shared, page.id)?;
+        peer.ids.lock().unwrap().sent(page.id, page.instance);
+        let view = crate::http::root_view(&page.plan).unwrap().0;
+        let first = open_view(
+            shared,
+            &mut turn,
+            &peer,
+            &mut output,
+            page.instance,
+            view,
+            1,
+        )?;
+        assert!(!bytes_have_text(&first, "Hello"));
+        if closed == Closed::Fenced {
+            shared.reopen_fenced(shared.turn(note.id).await.unwrap());
+        }
+        shared.finish_sources(turn.slot.live.as_mut().unwrap())?;
+        if later {
+            // The page waits for its turn until the space is sealed.
+            connect(2).await?;
+            gate.table.seal(&did);
+        }
+        drop(turn);
+        let limit = std::time::Duration::from_secs(30);
+        if closed != Closed::Fenced {
+            tokio::time::timeout(limit, refreshes_rest(shared))
+                .await
+                .map_err(|_| "The refreshes did not end")?;
+            if closed == Closed::Evicted {
+                gate.table.seal(&did);
+                shared.evict(note.id).await?;
+                assert!(shared.heads.get(note.id).is_none());
+            }
+            gate.table.open(&did, 2);
+        }
+        let title = async { while !bytes_have_text(&output.recv().await.unwrap().0, "Hello") {} };
+        tokio::time::timeout(limit, title).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_page_follows_a_space_that_was_sealed_when_the_page_opened() -> HostResult<()> {
+        page_before_its_title(Closed::Sealed).await
+    }
+
+    #[tokio::test]
+    async fn a_page_follows_a_sealed_space_behind_a_new_reference() -> HostResult<()> {
+        page_before_its_title(Closed::Connected).await
+    }
+
+    #[tokio::test]
+    async fn a_page_sees_a_space_that_opened_before_the_page_followed_it() -> HostResult<()> {
+        page_before_its_title(Closed::Fenced).await
+    }
+
+    #[tokio::test]
+    async fn a_page_reads_a_space_again_that_was_evicted_after_a_failure() -> HostResult<()> {
+        page_before_its_title(Closed::Evicted).await
+    }
+
+    /// Two people have the same page open, and each has a reference of their own to
+    /// a note in another space. Both spaces are sealed, and one turn evaluates both
+    /// pages.
+    #[tokio::test]
+    async fn a_page_does_not_follow_what_another_page_waits_for() -> HostResult<()> {
+        let code = TITLE
+            .replace("type InstanceRef}", "type InstanceRef,type PerUser}")
+            .replace("card?:Card", "card?:PerUser<Card>");
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, first_output) = connect(&host);
+        let (_b, second, second_output) = connect_as(&host, AuthorityCase::Direct, 5);
+        let dir = tempfile::tempdir()?;
+        let (directory, gate) = open_gated(dir.path())?;
+        let shared = &directory.shared;
+        let page = RuleSpace::install(&directory, &first, &code, |_| {}).await?;
+        let member = commonfabric_core_store::members::Subject::Principal(second.session.principal);
+        page.admit(dir.path(), &[(member, Role::Writer)])?;
+        let view = crate::http::root_view(&page.plan).unwrap().0;
+        let mut turn = shared.turn(page.id).await.unwrap();
+        turn.slot.wake(shared, page.id)?;
+        let mut waits = vec![];
+        for (n, peer, mut output) in [(1, &first, first_output), (2, &second, second_output)] {
+            let seed = 8 + n;
+            let name = crate::auth::did(&SigningKey::from_seed(&[seed; 32]).did().digest());
+            gate.table.open(&name, 1);
+            let note = RuleSpace::install_seeded(&directory, peer, seed, NOTE, |_| {}).await?;
+            page.act(shared, &mut turn, (n, peer), "connect", Some(&note))?;
+            while output.try_recv().is_ok() {}
+            peer.ids.lock().unwrap().sent(page.id, page.instance);
+            let shown = open_view(shared, &mut turn, peer, &mut output, page.instance, view, 1)?;
+            assert!(bytes_have_text(&shown, "Hello"));
+            waits.push((note.id, peer.id, name, output));
+        }
+        for (_, _, name, _) in &waits {
+            gate.table.seal(name);
+        }
+        let notes = waits.iter().map(|(note, ..)| *note).collect();
+        turn.slot.update(|live| {
+            let mut live = live.refresh_home(notes, &shared.policy)?;
+            shared.finish_sources(&mut live)?;
+            Ok(live)
+        })?;
+        let watchers = shared.watchers.lock().unwrap();
+        for (note, peer, ..) in &waits {
+            let pages = watchers[note].keys().collect::<Vec<_>>();
+            assert_eq!(pages, [&(page.id, *peer)]);
+        }
         Ok(())
     }
 

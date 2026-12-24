@@ -1351,11 +1351,6 @@ impl Live {
                 return None;
             }
             exports.record_sources(&self.application, address.space)?;
-            // Nothing tells a reader of the prepared values when a space that gave
-            // no cut can be read again.
-            let known =
-                |space| exports.sources.contains_key(space) || exports.homes.contains_key(space);
-            cacheable &= exports.read.iter().all(known);
             let Some(projection) = projection else {
                 return Some(Err("Provider composition failed".into()));
             };
@@ -1500,6 +1495,11 @@ impl Live {
                 return Some(Err(error));
             }
         }
+        // Only another read shows whether a space that could not be opened opens
+        // now.
+        cacheable &= exports
+            .read
+            .is_disjoint(&self.application.remote.borrow().closed);
         // Values that cannot be reused still record what they read, so that a
         // commit in a leaf space reaches this reader.
         exports.dependencies_only |= !cacheable;
@@ -4352,16 +4352,19 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>; own
             drop(shared.turn(space(&page)?).await.unwrap());
             assert!(shared.watchers.lock().unwrap().contains_key(&leaf));
             shared.reopen_fenced(shared.turn(leaf).await.unwrap());
-            loop {
-                let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
-                    panic!("Expected the title")
-                };
-                let mut deltas = update.deltas.iter();
-                let title = if direct { "Before" } else { "Before here" };
-                if deltas.any(|delta| has_text(&delta.delta, true, title)) {
-                    break;
+            let expected = if direct { "Before" } else { "Before here" };
+            let title = async {
+                loop {
+                    let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
+                        panic!("Expected the title")
+                    };
+                    let mut deltas = update.deltas.iter();
+                    if deltas.any(|delta| has_text(&delta.delta, true, expected)) {
+                        break;
+                    }
                 }
-            }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), title).await?;
             stop.cancel();
             server.await??;
             return Ok(());
