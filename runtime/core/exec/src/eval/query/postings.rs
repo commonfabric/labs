@@ -280,7 +280,7 @@ impl Read<'_, '_> {
             }));
         }
         let Value::Text(text) = &*text.value else {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         };
         let SearchSpec::Text {
             weights,
@@ -288,7 +288,7 @@ impl Read<'_, '_> {
             prefix,
         } = &site.spec
         else {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         };
         let options = Options {
             weights: weights
@@ -597,7 +597,7 @@ impl Read<'_, '_> {
                     .id
                     .as_slice()
                     .try_into()
-                    .map_err(|_| Refusal::InvalidInput)?,
+                    .map_err(|_| crate::why())?,
             );
             let key = RowKey {
                 relation: site.relation,

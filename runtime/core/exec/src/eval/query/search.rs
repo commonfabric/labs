@@ -12,12 +12,12 @@ pub(super) fn index<'a>(
     plan: &'a ExecutablePlan,
 ) -> Result<&'a IndexDef, Refusal> {
     let Operator::Scan { relation } = query.nodes[from.node.0 as usize].operator else {
-        return Err(Refusal::InvalidInput);
+        return Err(crate::why());
     };
     plan.relations[&relation]
         .indexes
         .get(&index)
-        .ok_or(Refusal::InvalidInput)
+        .ok_or_else(|| crate::why())
 }
 
 pub(super) fn fault(error: Fault) -> Refusal {
@@ -57,7 +57,7 @@ impl Read<'_, '_> {
                 ..
             } = index(query, &source.from, source.index, self.evaluator.plan())?
             else {
-                return Err(Refusal::InvalidInput);
+                return Err(crate::why());
             };
             if matches!(spec, SearchSpec::Text { .. }) {
                 direction = Direction::Descending;
@@ -156,18 +156,18 @@ impl Read<'_, '_> {
         for hit in hits {
             self.observe(&hit.label)?;
             let fields = record(hit)?;
-            let position = fields.get(&0).ok_or(Refusal::InvalidInput)?;
+            let position = fields.get(&0).ok_or_else(|| crate::why())?;
             self.observe(&position.label)?;
             let Value::Int(position) = *position.value else {
-                return Err(Refusal::InvalidInput);
+                return Err(crate::why());
             };
-            let position = usize::try_from(position).map_err(|_| Refusal::InvalidInput)?;
-            let (id, input_order) = origins.get(position).ok_or(Refusal::InvalidInput)?;
+            let position = usize::try_from(position).map_err(|_| crate::why())?;
+            let (id, input_order) = origins.get(position).ok_or_else(|| crate::why())?;
             if std::mem::replace(&mut seen[position], true) {
-                return Err(Refusal::InvalidInput);
+                return Err(crate::why());
             }
-            let record = fields.get(&1).ok_or(Refusal::InvalidInput)?.clone();
-            let score = fields.get(&2).ok_or(Refusal::InvalidInput)?.clone();
+            let record = fields.get(&1).ok_or_else(|| crate::why())?.clone();
+            let score = fields.get(&2).ok_or_else(|| crate::why())?.clone();
             self.value(&score)?;
             let order = tuple(
                 vec![
@@ -199,11 +199,11 @@ impl Read<'_, '_> {
         prefix: bool,
     ) -> Result<Rows, Refusal> {
         let IndexDef::Text { fields, filter, .. } = index else {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         };
         self.value(text)?;
         let Value::Text(text) = &*text.value else {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         };
         let mut readable_rows = Vec::new();
         let mut documents = Vec::new();
@@ -223,7 +223,7 @@ impl Read<'_, '_> {
                     Value::Text(text) if search::LOCAL_SCAN => document.push(text.clone()),
                     Value::Undefined if search::LOCAL_SCAN => document.push(Text::from_utf16(&[])),
                     Value::Text(_) | Value::Undefined => {}
-                    _ => return Err(Refusal::InvalidInput),
+                    _ => return Err(crate::why()),
                 }
             }
             if search::LOCAL_SCAN {
@@ -264,14 +264,14 @@ impl Read<'_, '_> {
             ..
         } = index
         else {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         };
         self.value(target)?;
         if *target.value == Value::Undefined {
             return Ok(Vec::new());
         }
         let Value::Vector { origin, components } = &*target.value else {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         };
         let goal = numeric::vector(origin, components, &mut self.fuel).map_err(fault)?;
         let metric = numeric::metric(metric);

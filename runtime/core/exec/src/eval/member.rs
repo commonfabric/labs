@@ -20,11 +20,11 @@ struct Window<'a> {
 
 impl<'a> Window<'a> {
     fn new(args: &'a [Datum]) -> Result<Self, Refusal> {
-        let (bound, rest) = args.split_first().ok_or(Refusal::InvalidInput)?;
+        let (bound, rest) = args.split_first().ok_or_else(|| crate::why())?;
         let Value::Int(n) = *bound.value else {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         };
-        let count = usize::try_from(n).map_err(|_| Refusal::InvalidInput)?;
+        let count = usize::try_from(n).map_err(|_| crate::why())?;
         if count > commonfabric_core_oplib::collections::MAX_ELEMENTS {
             return Err(Refusal::Limit);
         }
@@ -32,14 +32,11 @@ impl<'a> Window<'a> {
             [] => None,
             [column, key] => {
                 let (Value::Int(column), Value::Text(key)) = (&*column.value, &*key.value) else {
-                    return Err(Refusal::InvalidInput);
+                    return Err(crate::why());
                 };
-                Some((
-                    u32::try_from(*column).map_err(|_| Refusal::InvalidInput)?,
-                    key,
-                ))
+                Some((u32::try_from(*column).map_err(|_| crate::why())?, key))
             }
-            _ => return Err(Refusal::InvalidInput),
+            _ => return Err(crate::why()),
         };
         Ok(Self { count, filter })
     }
@@ -60,7 +57,7 @@ impl<'a> Window<'a> {
         };
         *membership = join(labels, membership, &item.label)?;
         let Value::Record(fields) = &*item.value else {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         };
         let column = match shape {
             Translation::Copy => column,
@@ -71,17 +68,17 @@ impl<'a> Window<'a> {
                 mapping
                     .iter()
                     .find(|c| c.target == column)
-                    .ok_or(Refusal::InvalidInput)?
+                    .ok_or_else(|| crate::why())?
                     .source
             }
-            _ => return Err(Refusal::InvalidInput),
+            _ => return Err(crate::why()),
         };
-        let field = fields.get(&column).ok_or(Refusal::InvalidInput)?;
+        let field = fields.get(&column).ok_or_else(|| crate::why())?;
         *membership = join(labels, membership, &field.label)?;
         let value = match &*field.value {
             Value::Text(value) => value,
             Value::Reason(reason) => return Ok(Err(*reason)),
-            _ => return Err(Refusal::InvalidInput),
+            _ => return Err(crate::why()),
         };
         *remaining = remaining
             .checked_sub(1 + (value.index_key().len() + needle.index_key().len()) as u64)
@@ -314,7 +311,7 @@ fn translate(
             tag: *tag,
             payload: translate(
                 payload,
-                cases.get(tag).ok_or(Refusal::InvalidInput)?,
+                cases.get(tag).ok_or_else(|| crate::why())?,
                 labels,
                 remaining,
             )?,
@@ -350,7 +347,7 @@ fn translate(
             }
             Value::Record(result)
         }
-        _ => return Err(Refusal::InvalidInput),
+        _ => return Err(crate::why()),
     };
     let label = labels
         .without_authorship(&value.label)
@@ -383,7 +380,7 @@ pub fn column(
     remaining: &mut u64,
 ) -> Result<Datum, Refusal> {
     if shape.sequence {
-        return Err(Refusal::InvalidInput);
+        return Err(crate::why());
     }
     let value = translate(value, &shape.value, labels, remaining)?;
     Ok(wrap(shape, value))
@@ -475,7 +472,7 @@ impl Selection {
         }
         match self.values.as_slice() {
             [value] => Ok(value.clone()),
-            _ => Err(Refusal::InvalidInput),
+            _ => Err(crate::why()),
         }
     }
 
@@ -526,12 +523,12 @@ impl Selection {
                         if let Some(second) = output.rows.get(1) {
                             self.observe(&second.record.label, labels)?;
                         }
-                        return Err(Refusal::InvalidInput);
+                        return Err(crate::why());
                     };
                     let element = match &shape.value {
                         Translation::Array(element) => &**element,
                         Translation::Copy => &Translation::Copy,
-                        _ => return Err(Refusal::InvalidInput),
+                        _ => return Err(crate::why()),
                     };
                     for item in items {
                         *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;

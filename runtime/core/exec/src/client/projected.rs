@@ -500,7 +500,7 @@ impl Windows {
                     _ => return Err(Refusal::Refused),
                 },
                 TemplateNode::MemberView { interface, .. } => (Some(*interface), None),
-                _ => return Err(Refusal::InvalidInput),
+                _ => return Err(crate::why()),
             };
             let child = plans.get(&m.plan).ok_or(Refusal::Missing)?.verified();
             if interface.is_some_and(|id| {
@@ -519,7 +519,7 @@ impl Windows {
                     .slot_output(*sub_plan, &child)
                     .ok_or(Refusal::Missing)?;
                 if view != m.view {
-                    return Err(Refusal::InvalidInput);
+                    return Err(crate::why());
                 }
                 Some(field)
             } else {
@@ -605,7 +605,7 @@ impl Windows {
                         match &*reference.value {
                             Value::Reference(crate::Reference::Pattern { .. }) => {}
                             Value::Undefined => continue,
-                            _ => return Err(Refusal::InvalidInput),
+                            _ => return Err(crate::why()),
                         }
                     }
                     let mut captures = site.bindings.clone();
@@ -657,7 +657,7 @@ impl Windows {
                         instance: m.instance,
                     }
                 }
-                _ => return Err(Refusal::InvalidInput),
+                _ => return Err(crate::why()),
             };
             let mut image = views::Image::new();
             views::apply(&mut image, &m.changes)?;
@@ -766,7 +766,7 @@ impl Windows {
             let Some(TemplateNode::MemberView { member: hole, .. }) =
                 slots.get(place.slot as usize)
             else {
-                return Err(Refusal::InvalidInput);
+                return Err(crate::why());
             };
             let field = definition.holes[hole].field;
             let owner = self.addresses.iter().find(|(p, addr)| {

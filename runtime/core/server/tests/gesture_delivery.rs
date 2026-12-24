@@ -4659,3 +4659,231 @@ async fn a_returned_tab_value_preserves_newer_typing() {
     assert_eq!(app.view(0).one("cf-input").value, "Rolls");
     app.shutdown().await;
 }
+
+const MAIN_PAGE: &str = r#"
+import { pattern, UI, type Default, type PatternState, type PerSpace } from "@commonfabric/pattern-language";
+interface State { note: PerSpace<Default<string, "">> }
+export default pattern((s: PatternState<State>) => ({
+  note: s.note,
+  [UI]: <main><h1>Main page</h1><p>{s.note}</p></main>,
+}));"#;
+
+const READS_MAIN_PAGE: &str = r#"
+import { pattern, UI, type PatternState, type Wish } from "@commonfabric/pattern-language";
+interface State { note?: Wish<string, "space", "note"> }
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main><h1>Other page</h1><p>{s.note ?? "none"}</p></main>,
+}));"#;
+
+/// The main page of a space exports a value of the space whose label admits only
+/// Ada. A session that reads for Ada, and only what everyone may read, opens
+/// another page of the space that shows this value. It gets the page without the
+/// value, whether or not its own person is a member of the space.
+#[tokio::test]
+async fn a_limited_session_does_not_get_a_private_value_of_the_main_page() {
+    use commonfabric_core_ir::plan::{FieldId, LineageId, RelationId, encode_executable};
+    use commonfabric_core_kernel::{Atom, Label};
+    use commonfabric_core_server::{
+        exec_core::{Bootstrap, SeedRow},
+        http::PlanAssets,
+    };
+    use commonfabric_core_store::{
+        binding::Store, labels::LabelStore, members::Subject, schema::RelationKey,
+    };
+    const ADA: u8 = 1;
+    const MEMBER: u8 = 2;
+    const NOT_A_MEMBER: u8 = 3;
+    const NOTE: &str = "Only for Ada";
+    let (main, page, home) = (compile(MAIN_PAGE), compile(READS_MAIN_PAGE), compile(HOME));
+    let ui = |plan: &CompiledPlan| plan.updated_lock.views.active[&format!("{}.[UI]", plan.root)];
+    let dir = tempfile::tempdir().unwrap();
+    let root = decode_executable(&main.plan_bytes).unwrap();
+    let mut other = decode_executable(&page.plan_bytes).unwrap();
+    other.header.lineage = LineageId([10; 32]);
+    let files = [
+        ("main.plan", main.plan_bytes.clone()),
+        ("other.plan", encode_executable(&other).unwrap()),
+    ]
+    .map(|(name, bytes)| {
+        let file = dir.path().join(name);
+        std::fs::write(&file, bytes).unwrap();
+        file
+    });
+    let inputs = stored_inputs(&main, &root);
+    let [_, relation, field] = inputs[0];
+    installed::seed(
+        dir.path(),
+        7,
+        &root,
+        PlanAssets::load(&files).unwrap(),
+        &[ADA, MEMBER],
+        Bootstrap {
+            inputs,
+            rows: vec![SeedRow {
+                relation,
+                each_principal: false,
+                subject: None,
+                fields: [(field, json!(NOTE))].into(),
+                attest: Default::default(),
+            }],
+            ..Default::default()
+        },
+    );
+    // A grant to read for Ada counts where Ada has a Home.
+    let home = decode_executable(&home.plan_bytes).unwrap();
+    installed::root(dir.path(), ADA, &socket::key(ADA), &home);
+
+    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let member = commonfabric_core_exec::space_instance::PrincipalId(installed::id(MEMBER));
+    store
+        .set_member(Subject::Principal(member), Some(Role::Reader))
+        .unwrap();
+    let only_ada = Label {
+        confidentiality: vec![vec![Atom::User(socket::key(ADA).did().to_string())]],
+        ..Default::default()
+    };
+    let only_ada = LabelStore::open(&store)
+        .unwrap()
+        .write(&mut store, |tx| tx.intern_class(only_ada))
+        .unwrap();
+    let relation = RelationKey {
+        lineage: root.header.lineage,
+        relation: RelationId(relation),
+    };
+    let rows = store.read(|s| s.scan_relation(relation)).unwrap();
+    let [mut row] = <[_; 1]>::try_from(rows).unwrap();
+    row.field_labels.insert(FieldId(field).0, only_ada);
+    store.write(|w| w.upsert(relation, &row)).unwrap();
+    let instance = |lineage| *store.configured_instance(lineage).unwrap().as_bytes();
+    let pages = [
+        ("main page", (instance(root.header.lineage), ui(&main))),
+        ("other page", (instance(other.header.lineage), ui(&page))),
+    ];
+    drop(store);
+
+    let mut app = Harness::start(dir, main, &[ADA]).await;
+    assert!(app.received(0, NOTE));
+    let mut leaks = vec![];
+    for (name, page) in pages {
+        for (signer, reads) in [
+            (ADA, None),
+            (MEMBER, None),
+            (MEMBER, Some(Limited(false))),
+            (MEMBER, Some(Limited(true))),
+            (NOT_A_MEMBER, Some(Limited(false))),
+            (NOT_A_MEMBER, Some(Limited(true))),
+        ] {
+            let opened = app.open_page(signer, reads, page).await;
+            let shown = (opened.as_ref()).map(|&v| app.view(v).one("p").text.clone());
+            let sent = opened.is_ok_and(|v| app.received(v, NOTE));
+            println!("{name}, person {signer}, {reads:?}: shows {shown:?}, sent {sent}");
+            if sent && matches!((signer, reads), (MEMBER, None) | (_, Some(Limited(true)))) {
+                leaks.push((name, signer));
+            }
+        }
+    }
+    assert_eq!(leaks, []);
+    app.shutdown().await;
+}
+
+/// A page whose handler makes notes. Each note has a call of its own.
+const NOTES: &str = r#"
+import { handler, once, pattern, UI, type Default, type InstanceRef, type PatternState } from "@commonfabric/pattern-language";
+interface Shown { title: string }
+interface Marks { opened: Default<boolean, false>; marks: Default<number, 0> }
+const open = handler<void, Marks>((_, s) => { s.opened = true; });
+const mark = handler<{ by: number }, Marks>(({ by }, s) => { s.marks += by; });
+export const Note = pattern((s: PatternState<Marks>) => {
+  const marking = mark(s);
+  const marked = once(marking, s.opened ? { by: 1 } : undefined);
+  return { title: "Note", marking, open: open(s), [UI]: <p>
+    <b>{marked.pending ? "waits" : `marked ${s.marks}`}</b>
+    <button type="button" onClick={open(s)}>Open</button>
+  </p> };
+});
+interface State { notes: Default<{ note: InstanceRef<Shown> }[], []> }
+const make = handler<void, State>((_, s) => {
+  const note: InstanceRef<Shown> = Note({});
+  s.notes.push({ note });
+});
+export default pattern((s: PatternState<State>) => ({ make: make(s), [UI]: <div>
+  <button type="button" onClick={make(s)}>Make</button>
+  {s.notes.map(({ note }) => <section>{note}</section>)}
+</div> }));
+"#;
+
+/// Serves the pattern to two members. Its handlers can make instances of the
+/// patterns that it links, which needs their saved source.
+async fn with_saved_source(source: &str) -> Harness {
+    let compiled = compile(source);
+    let lock = compiled.updated_lock.clone();
+    let app = Harness::install(compiled, &[1, 2]).await;
+    socket::save_pattern(app.addr, installed::id(7), &lock, 1, source).await;
+    // The server starts again so that the views open after the save.
+    app.restart(compile(source), &[1, 2]).await
+}
+
+async fn notes_are_shown(name: &'static str, source: &'static str) {
+    let mut app = with_saved_source(source).await;
+    for count in 1..3 {
+        app.fire(0, click("Make")).await;
+        for viewer in 0..2 {
+            app.wait(viewer, |view| view.all("b").count() == count)
+                .await;
+            let shown: Vec<_> = app.view(viewer).all("b").map(|b| b.text.clone()).collect();
+            println!("{name}: viewer {viewer}: {shown:?}");
+        }
+    }
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn notes_made_by_a_handler_are_shown_with_a_call() {
+    notes_are_shown("with the call", NOTES).await;
+}
+
+/// The same page with a note that has other fields of its own, or none.
+#[tokio::test]
+async fn notes_made_by_a_handler_are_shown_by_fields() {
+    let start = NOTES.find("interface Marks").unwrap();
+    let end = NOTES.find("interface State").unwrap();
+    let mut failed = false;
+    for (name, note) in [
+        (
+            "no fields",
+            r#"export const Note = pattern((_: PatternState<{}>) => ({ title: "Note", [UI]: <p><b>note</b></p> }));"#,
+        ),
+        (
+            "a session field",
+            r#"interface Marks { open: PerSession<Default<boolean, false>> }
+export const Note = pattern((s: PatternState<Marks>) => ({ title: "Note", [UI]: <p><b>{s.open ? "open" : "closed"}</b></p> }));"#,
+        ),
+        (
+            "a space field",
+            r#"interface Marks { marks: Default<number, 0> }
+export const Note = pattern((s: PatternState<Marks>) => ({ title: "Note", [UI]: <p><b>{s.marks}</b></p> }));"#,
+        ),
+    ] {
+        let source = format!("{}{note}\n{}", &NOTES[..start], &NOTES[end..])
+            .replace("handler, once,", "handler,")
+            .replace(
+                "type PatternState }",
+                "type PatternState, type PerSession }",
+            );
+        let source: &'static str = source.leak();
+        let done = tokio::task::LocalSet::new()
+            .run_until(async move { tokio::task::spawn_local(notes_are_shown(name, source)).await })
+            .await;
+        println!("{name}: {}", if done.is_ok() { "works" } else { "FAILS" });
+        failed |= done.is_err();
+    }
+    assert!(!failed);
+}
+
+#[tokio::test]
+async fn notes_made_by_a_handler_are_shown_without_a_call() {
+    let state = "marked.pending ? \"waits\" : ";
+    assert!(NOTES.contains(state));
+    let source = NOTES.replace(state, "");
+    notes_are_shown("without the call", source.leak()).await;
+}

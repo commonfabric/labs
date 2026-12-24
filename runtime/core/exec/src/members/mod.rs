@@ -23,7 +23,7 @@ pub fn member_argument(
     let (TypeDef::Row { fields }, Value::Record(values)) =
         (&provider.types[row.0 as usize], &*event.value)
     else {
-        return Err(Refusal::InvalidInput);
+        return Err(crate::why());
     };
     let mut normalized = None;
     for (id, field) in fields {
@@ -79,7 +79,7 @@ impl Member {
     ) -> Result<(commonfabric_core_ir::plan::HandlerId, crate::Datum), Refusal> {
         use crate::runtime::{Change, Destination};
         let Change::SendMember(target, interface, verb, event) = &send.change else {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         };
         if self.plan != provider.hash()
             || !matches!(&*target.value, crate::Value::Reference(crate::Reference::Handle(id)) if *id == self.instance)
@@ -137,7 +137,7 @@ impl Collection {
     /// Checks the plan on first use and records one occurrence.
     pub fn add(&mut self, occurrence: Id, member: Member, exports: &Shape) -> Result<(), Refusal> {
         if self.occurrences.contains_key(&occurrence) {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         }
         if let std::collections::btree_map::Entry::Vacant(entry) = self.plans.entry(member.plan) {
             entry.insert(Export {

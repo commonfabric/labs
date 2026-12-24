@@ -103,7 +103,7 @@ pub(super) fn project(
     let input_rows = provider.input(input, &Default::default())?.rows;
     for row in &input_rows {
         let Value::Reference(Reference::Handle(id)) = *row.record.value else {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         };
         occurrences.entry(id).or_default().push(row.id);
     }
@@ -147,7 +147,7 @@ pub(super) fn project(
             .parameter(&ParameterSource::Viewer, labels)
             .ok_or(Refusal::Missing)?;
         let Value::Principal(viewer) = &*principal.value else {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         };
         source.project(
             Request {
@@ -155,13 +155,12 @@ pub(super) fn project(
                 input,
                 interface,
                 mounts,
-                viewer: String::from_utf16(&viewer.to_utf16())
-                    .map_err(|_| Refusal::InvalidInput)?,
+                viewer: String::from_utf16(&viewer.to_utf16()).map_err(|_| crate::why())?,
                 time: evaluator
                     .session
                     .event_time()
                     .try_into()
-                    .map_err(|_| Refusal::InvalidInput)?,
+                    .map_err(|_| crate::why())?,
                 identity: evaluator.identity,
             },
             &mut output.members,

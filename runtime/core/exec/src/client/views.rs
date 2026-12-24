@@ -243,7 +243,7 @@ impl Field {
     ) -> Result<Datum, Refusal> {
         if let Some(reason) = self.reason {
             let ([label], None) = (self.labels.as_slice(), &self.value) else {
-                return Err(Refusal::InvalidInput);
+                return Err(crate::why());
             };
             let label = labels.intern(label.clone()).map_err(|_| Refusal::Refused)?;
             return Ok(Datum::new(Value::Reason(reason), label));
@@ -261,14 +261,11 @@ impl Field {
         ) && let Some(Stored::Opaque(bytes)) = &self.value
         {
             let [label] = self.labels.as_slice() else {
-                return Err(Refusal::InvalidInput);
+                return Err(crate::why());
             };
             let label = labels.intern(label.clone()).map_err(|_| Refusal::Refused)?;
             let use_id = SubPlanUseId(u32::from_le_bytes(
-                bytes
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| Refusal::InvalidInput)?,
+                bytes.as_slice().try_into().map_err(|_| crate::why())?,
             ));
             let value = Datum::new(
                 Value::Reference(Reference::Pattern {
@@ -280,7 +277,7 @@ impl Field {
             return match (self.wrapped, optional || ty.optional) {
                 (true, true) => Ok(Datum::new(Value::Some(value), label)),
                 (false, _) => Ok(value),
-                _ => Err(Refusal::InvalidInput),
+                _ => Err(crate::why()),
             };
         }
         let mut value = match &self.value {
@@ -300,7 +297,7 @@ impl Field {
             labels: &mut LabelDictionary,
         ) -> Result<(), Refusal> {
             value.label = labels
-                .intern(classes.next().ok_or(Refusal::InvalidInput)?.clone())
+                .intern(classes.next().ok_or_else(|| crate::why())?.clone())
                 .map_err(|_| Refusal::Refused)?;
             match Rc::make_mut(&mut value.value) {
                 Value::Some(child) | Value::Union { payload: child, .. } => {
@@ -321,20 +318,20 @@ impl Field {
             Ok(())
         }
         if !valid_input(plan, ty, &value) {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         }
         // An optional column can have an explicit presence wrapper with
         // its own label. Durable storage erases that wrapper.
         if self.wrapped {
             if !ty.optional || self.value.is_none() {
-                return Err(Refusal::InvalidInput);
+                return Err(crate::why());
             }
             value = Datum::new(Value::Some(value), labels.public());
         }
         let mut classes = self.labels.iter();
         visit(&mut value, &mut classes, labels)?;
         if classes.next().is_some() {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         }
         Ok(value)
     }
@@ -343,7 +340,7 @@ impl Field {
 fn columns(plan: &ExecutablePlan, id: ViewId) -> Result<&PlanTable<FieldId, FieldType>, Refusal> {
     let view = plan.views.get(&id).ok_or(Refusal::Missing)?;
     let TypeDef::Row { fields } = &plan.types[view.row_type.0 as usize] else {
-        return Err(Refusal::InvalidInput);
+        return Err(crate::why());
     };
     Ok(fields)
 }
@@ -576,7 +573,7 @@ fn pack_output(
     let types = columns(plan, id)?;
     // Direct delivery must apply the declared export floor even when
     // the query reads only public arguments or returns a constant.
-    let view = plan.views.get(&id).ok_or(Refusal::InvalidInput)?;
+    let view = plan.views.get(&id).ok_or_else(|| crate::why())?;
     let existence = if let LabelExpr::Declared { .. } = &view.label {
         let floor = evaluator.view_label(&view.label, view.query, &[], labels)?;
         labels
@@ -644,7 +641,7 @@ fn pack_output(
             }
             let mut fields = PlanTable::new();
             for (&id, datum) in row.fields()? {
-                let ty = types.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?;
+                let ty = types.get(&FieldId(id)).ok_or_else(|| crate::why())?;
                 // Withhold only the destination. The
                 // link's children have independent display checks.
                 if (display_only.contains(&FieldId(id)) && *datum.value == Value::Undefined)
@@ -1029,7 +1026,7 @@ pub(super) fn restore_delta(
             }
             let mut fields = PlanTable::new();
             for (&key, field) in &row.fields {
-                let ty = types.get(&FieldId(key)).ok_or(Refusal::InvalidInput)?;
+                let ty = types.get(&FieldId(key)).ok_or_else(|| crate::why())?;
                 // Only the server may supply a display encoding. It cannot
                 // replace an event argument or a general reference column.
                 if let Some(Stored::Opaque(bytes)) = &field.value
@@ -1049,7 +1046,7 @@ pub(super) fn restore_delta(
                         })
                 {
                     let [label] = field.labels.as_slice() else {
-                        return Err(Refusal::InvalidInput);
+                        return Err(crate::why());
                     };
                     let shown = if bytes.is_empty() {
                         Value::Undefined
@@ -1084,7 +1081,7 @@ pub(super) fn restore_delta(
                 .iter()
                 .any(|(key, ty)| !ty.optional && !row.fields.contains_key(&key.0))
             {
-                return Err(Refusal::InvalidInput);
+                return Err(crate::why());
             }
             output.rows.push(OutputRow {
                 id: row.id,
@@ -1399,7 +1396,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                     }
                 )
             }) {
-                return Err(Refusal::InvalidInput);
+                return Err(crate::why());
             }
             &mut output.members
         };
@@ -1425,7 +1422,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                         .get(id)
                         .map(|&i| &mut by_id[i])
                         .and_then(Option::take)
-                        .ok_or(Refusal::InvalidInput)?;
+                        .ok_or_else(|| crate::why())?;
                     order.retain(|x| x != id);
                 }
                 Edit::Place { id, at } => {
@@ -1433,7 +1430,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                         order.retain(|x| x != id);
                     }
                     if *at as usize > order.len() || order.len() >= MAX_ROWS {
-                        return Err(Refusal::InvalidInput);
+                        return Err(crate::why());
                     }
                     order.insert(*at as usize, *id);
                 }
@@ -1450,7 +1447,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                     if let Some(label) = label {
                         let mut values = PlanTable::new();
                         for (&key, value) in fields {
-                            values.insert(key, value.clone().ok_or(Refusal::InvalidInput)?);
+                            values.insert(key, value.clone().ok_or_else(|| crate::why())?);
                         }
                         support_rows.insert(
                             key,
@@ -1461,7 +1458,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                             },
                         );
                     } else if !fields.is_empty() || support_rows.remove(&key).is_none() {
-                        return Err(Refusal::InvalidInput);
+                        return Err(crate::why());
                     }
                 }
                 Edit::Update {
@@ -1479,7 +1476,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                         Some(row) => row,
                         None => slot.insert(Row {
                             id: *id,
-                            label: label.clone().ok_or(Refusal::InvalidInput)?,
+                            label: label.clone().ok_or_else(|| crate::why())?,
                             fields: Default::default(),
                         }),
                     };
@@ -1490,7 +1487,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                         if let Some(v) = v {
                             row.fields.insert(k, v.clone());
                         } else {
-                            row.fields.remove(&k).ok_or(Refusal::InvalidInput)?;
+                            row.fields.remove(&k).ok_or_else(|| crate::why())?;
                         }
                     }
                 }
@@ -1502,11 +1499,11 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                     .get(&key)
                     .map(|&i| &mut by_id[i])
                     .and_then(Option::take)
-                    .ok_or(Refusal::InvalidInput)?,
+                    .ok_or_else(|| crate::why())?,
             );
         }
         if by_id.iter().any(Option::is_some) {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         }
     }
     Ok(())

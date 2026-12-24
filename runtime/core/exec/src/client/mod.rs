@@ -496,7 +496,7 @@ impl BrowserCore {
             .get(&id)
             .is_some_and(|previous| previous != &label)
         {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         }
         self.classes.insert(id, label);
         Ok(())
@@ -559,7 +559,7 @@ impl BrowserCore {
         }
         if current.id == first.session.id {
             if self.session_id_pending {
-                return Err(Refusal::InvalidInput);
+                return Err(crate::why());
             }
             return Ok(false);
         }
@@ -737,7 +737,7 @@ impl BrowserCore {
                         .and_then(|snapshot| snapshot.classes.get(&id))
                         && previous != &core.classes[&id]
                     {
-                        return Err(Refusal::InvalidInput);
+                        return Err(crate::why());
                     }
                 }
             }
@@ -790,7 +790,7 @@ impl BrowserCore {
                     || first.user_position < old.user_position
             })
         {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         }
         let mut plans = self.plans.clone();
         self.install_plans(&mut plans, first.plans)?;
@@ -810,7 +810,7 @@ impl BrowserCore {
         let support_ids = support.iter().map(|r| image::parse_id(&r.row.id)).collect();
         first.rows.append(&mut support);
         if !plan.executable().views.contains_key(&request.view) || first.rows.len() > MAX_ROWS {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         }
         let decoded = image::Refresh::first(&first.rows)?.decode(
             &first.policy,
@@ -820,7 +820,7 @@ impl BrowserCore {
         )?;
         let id = request.id;
         if first.request_id == 0 {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         }
         let old = self.snapshots.get(&id);
         let mut latest_request_id = first.request_id;
@@ -832,7 +832,7 @@ impl BrowserCore {
                 || first.request_id != old.confirmed_request_id
                 || old.request != request
             {
-                return Err(Refusal::InvalidInput);
+                return Err(crate::why());
             }
             latest_request_id = old.latest_request_id;
         }
@@ -919,7 +919,7 @@ impl BrowserCore {
                 || delta.user_position < snapshot.user_position
                 || replacement.contains_key(&delta.subscription)
             {
-                return Err(Refusal::InvalidInput);
+                return Err(crate::why());
             }
             let plan = plans[&snapshot.request.plan].verified();
             let views = if let Some(edits) = changes.remove(&delta.subscription) {
@@ -985,7 +985,7 @@ impl BrowserCore {
             );
         }
         if !changes.is_empty() {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         }
         let mut rejected = PlanSet::new();
         let mut completed = PlanSet::new();
@@ -996,7 +996,7 @@ impl BrowserCore {
         let mut seen = PlanSet::new();
         for settlement in frame.settlements {
             if !seen.insert(settlement.id.clone()) {
-                return Err(Refusal::InvalidInput);
+                return Err(crate::why());
             }
             let Some(index) = self
                 .pending
@@ -1017,7 +1017,7 @@ impl BrowserCore {
                             .is_some()
                             || !confirmed.insert(allocation.confirmed)
                         {
-                            return Err(Refusal::InvalidInput);
+                            return Err(crate::why());
                         }
                     }
                     // Resolve provisional references in recovered session
@@ -1307,7 +1307,7 @@ impl BrowserCore {
             if window {
                 let snapshot = self.snapshots.get_mut(&sub).ok_or(Refusal::Missing)?;
                 if request <= snapshot.latest_request_id {
-                    return Err(Refusal::InvalidInput);
+                    return Err(crate::why());
                 }
                 snapshot.latest_request_id = request;
             } else {
@@ -1423,8 +1423,7 @@ impl BrowserCore {
                 };
                 let snapshot = &self.snapshots[&child.id];
                 let overtaken = self.overtaken(child.id, made);
-                let now = time
-                    .max(i64::try_from(snapshot.policy.time).map_err(|_| Refusal::InvalidInput)?);
+                let now = time.max(i64::try_from(snapshot.policy.time).map_err(|_| crate::why())?);
                 let refresh = snapshot.deadlines.needs_refresh(now);
                 // Only a deadline can have changed what the page shows.
                 let expired = !overtaken && snapshot.deadlines.painted_at.is_some();
@@ -2162,7 +2161,7 @@ impl BrowserCore {
         if self.last_sequence.checked_add(1) == Some(sequence) {
             Ok(())
         } else {
-            Err(Refusal::InvalidInput)
+            Err(crate::why())
         }
     }
 
@@ -2742,7 +2741,7 @@ fn install_plans(
     let mut missing = PlanMap::new();
     for entry in incoming {
         if !plans.contains_key(&entry.hash) && missing.insert(entry.hash, entry.bytes).is_some() {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         }
     }
     let mut incoming = missing;
@@ -2758,7 +2757,7 @@ fn install_plans(
             }
         }
         if admitted.is_empty() {
-            return Err(Refusal::InvalidInput);
+            return Err(crate::why());
         }
         for (hash, plan) in admitted {
             incoming.remove(&hash);
@@ -2770,7 +2769,7 @@ fn install_plans(
 
 fn seconds(now_ms: f64) -> Result<i64, Refusal> {
     if !now_ms.is_finite() || now_ms.is_sign_negative() || now_ms / 1000.0 >= i64::MAX as f64 {
-        return Err(Refusal::InvalidInput);
+        return Err(crate::why());
     }
     Ok((now_ms / 1000.0) as i64)
 }
@@ -3006,9 +3005,7 @@ impl BrowserPolicy {
         time: i64,
         labels: &LabelDictionary,
     ) -> Result<(Session, Clearance), Refusal> {
-        let now = self
-            .time
-            .max(time.try_into().map_err(|_| Refusal::InvalidInput)?);
+        let now = self.time.max(time.try_into().map_err(|_| crate::why())?);
         let mut evidence = self.access.clone();
         let user = Atom::User(browser.principal.clone());
         let display = Atom::DisplayableToUser(browser.principal.clone());
@@ -3024,7 +3021,7 @@ impl BrowserPolicy {
                 clearance,
                 self.partition.to_le_bytes().to_vec(),
                 browser.id.clone(),
-                now.try_into().map_err(|_| Refusal::InvalidInput)?,
+                now.try_into().map_err(|_| crate::why())?,
             )
             .with_role(self.viewer_role)
             // D38 uses the ambient space boundary for local data. Foreign

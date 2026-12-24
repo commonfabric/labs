@@ -270,7 +270,7 @@ impl Read<'_, '_> {
                 id,
             });
             let order = self
-                .window_order(spec, id, input, &|_| Err(Refusal::InvalidInput))
+                .window_order(spec, id, input, &|_| Err(crate::why()))
                 .ok()?;
             rows.push(OutputRow {
                 id,
