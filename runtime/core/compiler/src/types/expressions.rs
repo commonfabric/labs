@@ -939,6 +939,7 @@ impl<'a> Checker<'a, '_> {
     /// Requires that two values can be equal. A loop checks its body several
     /// times, so an error in one counts only once the loop is known.
     pub(super) fn comparable(&mut self, l: &Ty, r: &Ty, op: &str, s: Span) -> Result<()> {
+        self.computable(l, r, op, s)?;
         if [l, r].iter().any(|t| t.present() == T::Opaque)
             && !matches!(
                 (l, r),
@@ -963,6 +964,17 @@ impl<'a> Checker<'a, '_> {
         self.comparisons.push(error);
         Ok(())
     }
+    /// Refuses the operator between two dates, and for `time` before its call.
+    fn computable(&self, l: &Ty, r: &Ty, op: &str, s: Span) -> Result<()> {
+        if l.is_time() || r.is_time() {
+            return Err(self.error(s, TIME));
+        }
+        let (l, r) = (l.upper_bound().present(), r.upper_bound().present());
+        if let (T::Temporal(kind), T::Temporal(_)) = (&l, &r) {
+            return Err(self.error(s, &kind.operator(op)));
+        }
+        Ok(())
+    }
     fn binary(&mut self, op: &str, l: Ty, r: Ty, s: Span) -> Result<Ty> {
         if matches!(op, "===" | "!==") {
             self.comparable(&l, &r, op, s)?;
@@ -976,17 +988,12 @@ impl<'a> Checker<'a, '_> {
                 t.wide()
             }
         };
-        if l.is_time() || r.is_time() {
-            return Err(self.error(s, TIME));
-        }
+        self.computable(&l, &r, op, s)?;
         let (a, b) = (operand(&l), operand(&r));
         let invalid = |c: &Self| {
             let operands = format!("{} and {}", a.plan(), b.plan());
             c.error(s, &format!("invalid operands for {op}: {operands}"))
         };
-        if let (T::Temporal(kind), T::Temporal(_)) = (&a.present(), &b.present()) {
-            return Err(self.error(s, &kind.operator(op)));
-        }
         match op {
             "<" | ">" | "<=" | ">=" if a == b && matches!(a, T::String | T::Number | T::Int) => {
                 Ok(T::Bool)
