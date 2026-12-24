@@ -15082,6 +15082,74 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// The runs of an agent work for the person whose act asked for them, with
+    /// the limits of that session. It ends while two of them wait for their
+    /// allowance, and nothing lends them its authority any more (XSPACE-70).
+    #[tokio::test]
+    async fn a_held_run_of_an_agent_is_refused_after_its_session_has_ended() -> HostResult<()> {
+        use commonfabric_core_store::{members::Subject, schema::Value};
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let id = SigningKey::from_seed(&[3; 32]).did().digest();
+        let (lease, limited, _out_b) = connect_as(&host, AuthorityCase::Within(id), 5);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,agent,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>}
+const add=handler<void,State>((_,s)=>{for(const text of ["a","b","c"]) s.tasks.push({text});});
+export const Tasks=pattern((s:PatternState<State>)=>({add:add(s),
+ tasks:s.tasks.map(task=>({pending:agent<string>({prompt:task.text}).pending}))}));"#;
+        let space = RuleSpace::install(&directory, &first, code, |plan| {
+            plan.rules.values_mut().next().unwrap().budget.effects = 1;
+        })
+        .await?;
+        let member = Subject::Principal(limited.session.principal);
+        space.admit(dir.path(), &[(member, Role::Writer)])?;
+        let mut turn = shared.turn(id).await.unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        live.application.issue_time = Some(crate::lifecycle::now());
+        let calls = space.key(space.plan.rules.keys().next().unwrap().0);
+        // What each call reads: its error, and whether it still waits.
+        let read = |turn: &Turn| -> HostResult<Vec<_>> {
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let rows = store.read(|s| s.scan_relation(calls))?;
+            let mut read = Vec::new();
+            for row in rows {
+                let person = Value::Bytes(limited.session.principal.0.to_vec());
+                assert_eq!(row.fields[&7], person);
+                let Value::Record(output) = &row.fields[&11] else {
+                    panic!("{row:?}")
+                };
+                read.push((output.get(&0).cloned(), output[&1].clone()));
+            }
+            read.sort_by_key(|(error, _)| error.is_some());
+            Ok(read)
+        };
+        space.submit(shared, &mut turn, 1, &limited, "add")?;
+        let started = (None, Value::Bool(true));
+        assert_eq!(read(&turn)?, [started.clone()]);
+
+        drop(lease);
+        turn.slot.update(|mut live| {
+            let deadlines = &live.application.issue_deadlines;
+            let (&ingress, &at) = deadlines.first_key_value().unwrap();
+            live.application.issue_time = Some(at);
+            Ok(live
+                .drain_issue_scan(Some(ingress), None, &shared.policy)?
+                .0)
+        })?;
+        let refused = (Some(Value::text(&"unavailable".into())), Value::Bool(false));
+        assert_eq!(read(&turn)?, [started, refused.clone(), refused]);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_refusal_that_no_marker_records_is_recorded_by_the_next_scan() -> HostResult<()> {
         check_local_retry(LocalRetry::Refused, Call::Once).await
