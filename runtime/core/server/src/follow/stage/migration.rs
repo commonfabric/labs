@@ -2,13 +2,18 @@
 //! A reviewed call and offline restore already own their destination.
 
 use super::*;
-use crate::directory::create::Turn;
+use crate::directory::create::{Lease, Turn};
 use commonfabric_core_store::binding::ReleaseMigration;
 
 pub(in crate::directory::follow) enum Destination<'a> {
     Held(&'a mut Live),
     Replay(&'a mut SpaceInstance, &'a mut BTreeMap<Hash, Stage>),
-    Automatic(Option<Turn>),
+    /// The turn is absent while other writers run. The lease keeps the
+    /// space from parking meanwhile.
+    Automatic {
+        turn: Option<Turn>,
+        lease: Lease,
+    },
 }
 
 impl Destination<'_> {
@@ -16,10 +21,18 @@ impl Destination<'_> {
         match self {
             Self::Held(live) => Ok(live),
             Self::Replay(..) => Err("Merge owns the space writer".into()),
-            Self::Automatic(turn) => turn
+            Self::Automatic { turn, .. } => turn
                 .as_mut()
                 .and_then(|t| t.slot.live.as_deref_mut())
-                .ok_or_else(|| "Space parked during migration".into()),
+                .ok_or_else(|| "Space closed during migration".into()),
+        }
+    }
+
+    /// Gives up the turn, and returns the lease of an automatic release.
+    pub(super) fn into_lease(self) -> Option<Lease> {
+        match self {
+            Self::Automatic { lease, .. } => Some(lease),
+            _ => None,
         }
     }
 
@@ -34,12 +47,12 @@ impl Destination<'_> {
         match self {
             Self::Held(live) => Some(live.core.space_id()),
             Self::Replay(core, _) => Some(core.space_id()),
-            Self::Automatic(_) => None,
+            Self::Automatic { .. } => None,
         }
     }
 
     fn interleave<T>(&mut self, dir: &Shared, work: impl FnOnce() -> T) -> HostResult<T> {
-        if let Self::Automatic(turn) = self {
+        if let Self::Automatic { turn, .. } = self {
             let id = turn.take().ok_or("Missing migration turn")?.id;
             let result = work();
             *turn = Some(acquire_turn(dir, id)?);
@@ -59,7 +72,7 @@ impl Destination<'_> {
     }
 
     fn validate(&mut self, f: Follow, revision: u64, generation: u64) -> HostResult<()> {
-        if matches!(self, Self::Automatic(_)) {
+        if matches!(self, Self::Automatic { .. }) {
             let live = self.live()?;
             if live.generation != generation
                 || !live.core.store().list_follows()?.contains(&f)
@@ -83,7 +96,7 @@ impl Destination<'_> {
         input: &UpgradeCheckInput<'_>,
         source: Option<&Source<'_>>,
     ) -> HostResult<Option<ReleaseMigration>> {
-        let generation = if matches!(self, Self::Automatic(_)) {
+        let generation = if matches!(self, Self::Automatic { .. }) {
             self.live()?.generation
         } else {
             0
@@ -107,10 +120,14 @@ impl Destination<'_> {
                     let held = self.held();
                     let current =
                         self.interleave(dir, || Source::open_for(dir, Key::from(&f), held))?;
-                    if !current.is_some_and(|observed| {
+                    let same = current.as_ref().is_some_and(|observed| {
                         exchange::encode(&observed.records) == exchange::encode(&source.records)
-                    }) {
-                        return Err(Restage.into());
+                    });
+                    if !same {
+                        return Err(Restage {
+                            newer: current.is_some(),
+                        }
+                        .into());
                     }
                     self.validate(f, revision, generation)?;
                     if !self
@@ -165,10 +182,68 @@ pub(super) fn restore(
 
 /// A newer observation or a busy source requires a fresh occasion.
 #[derive(Debug)]
-pub(super) struct Restage;
+pub(super) struct Restage {
+    /// The source shows other statements or the space runs another plan, so
+    /// a new attempt has other work.
+    pub(super) newer: bool,
+}
 impl std::fmt::Display for Restage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Release observation changed")
     }
 }
 impl std::error::Error for Restage {}
+
+/// Other writers run between two pages, and so does the sweeper.
+#[cfg(test)]
+#[tokio::test]
+async fn a_space_does_not_park_between_two_pages_of_a_migration() {
+    use commonfabric_core_abi::space::{CreateResult, Genesis};
+
+    let root = tempfile::tempdir().unwrap();
+    let owner = SigningKey::from_seed(&[10; 32]).did().digest();
+    let space = SigningKey::from_seed(&[11; 32]);
+    let id = space.did().digest();
+    let policy = crate::directory::CreationPolicy {
+        default: Some(4),
+        ..Default::default()
+    };
+    let directory = crate::directory::Directory::open(root.path(), policy).unwrap();
+    let shared = directory.shared.clone();
+    shared
+        .following
+        .start(
+            &shared,
+            Arc::new(SigningKey::from_seed(&[13; 32])),
+            Weak::new(),
+        )
+        .unwrap();
+    let mut genesis = Genesis {
+        space_id: id,
+        first_owner: owner,
+        created_at_ms: 1,
+        root: None,
+        space_key: vec![],
+        signature: vec![],
+    };
+    genesis.sign(&space).unwrap();
+    let created = directory.create(PrincipalId(owner), &genesis).unwrap();
+    assert!(matches!(created, CreateResult::Created { .. }));
+    let directory = tokio::task::spawn_blocking(move || {
+        let sweep = || directory.park_idle(Duration::ZERO).unwrap();
+        let mut turn = shared.blocking_turn(id);
+        turn.slot.wake(&shared, id).unwrap();
+        let mut dest = Destination::Automatic {
+            turn: Some(turn),
+            lease: shared.lease(id),
+        };
+        assert_eq!(dest.interleave(&shared, sweep).unwrap(), 0);
+        assert!(dest.live().is_ok());
+        drop(dest);
+        assert_eq!(sweep(), 1);
+        directory
+    })
+    .await
+    .unwrap();
+    directory.shutdown().await;
+}
