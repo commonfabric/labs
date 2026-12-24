@@ -4,7 +4,7 @@ use commonfabric_core_protocol::interaction as wire;
 
 async fn authenticate(
     s: &mut Socket,
-    server: &Server,
+    addr: SocketAddr,
     challenge: &[u8],
     slot: u16,
     signer: u8,
@@ -33,7 +33,7 @@ async fn authenticate(
         client_nonce,
         keys,
         signing_key: key(signer).public_key().to_vec(),
-        signature: open_proof(&key(signer), &nonce, &identity, &server.addr.to_string()).unwrap(),
+        signature: open_proof(&key(signer), &nonce, &identity, &addr.to_string()).unwrap(),
         chain,
         scope: None,
         client: None,
@@ -57,15 +57,15 @@ async fn signed_socket_as(server: &Server, signer: u8) -> (Socket, wire::Session
     socket_features(server, signer, true).await
 }
 async fn socket_features(server: &Server, signer: u8, live: bool) -> (Socket, wire::Session) {
-    delegated_socket(server, signer, live, &[]).await
+    delegated_socket(server.addr, signer, live, &[]).await
 }
 async fn delegated_socket(
-    server: &Server,
+    addr: SocketAddr,
     signer: u8,
     live: bool,
     chain: &[Vec<u8>],
 ) -> (Socket, wire::Session) {
-    let mut request = format!("ws://{}/ws", server.addr)
+    let mut request = format!("ws://{addr}/ws")
         .into_client_request()
         .unwrap();
     request
@@ -77,6 +77,6 @@ async fn delegated_socket(
         instance: [0; 32],
     };
     let challenge = receive(&mut s).await;
-    let a = authenticate(&mut s, server, &challenge, 0, signer, live, chain).await;
+    let a = authenticate(&mut s, addr, &challenge, 0, signer, live, chain).await;
     (s, a)
 }

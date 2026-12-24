@@ -57,6 +57,8 @@ pub struct CreationPolicy {
     pub(crate) single_response: bool,
     #[serde(skip)]
     pub composition: CompositionPolicy,
+    #[serde(skip)]
+    pub supplied: Arc<super::system::Supplied>,
     #[serde(default)]
     pub max_file_bytes: usize,
     #[serde(default)]
@@ -454,7 +456,9 @@ struct Resident {
 }
 
 /// Every queued caller owns a lease, including while waiting for the writer.
-/// The last lease drops after its guard, even on cancellation.
+/// The last lease drops after its guard, even on cancellation. The sweeper
+/// parks a space only if nobody else holds a lease on it, so work of several
+/// turns holds one between them.
 pub(super) struct Lease {
     maintenance: bool,
     id: SpaceId,
@@ -1054,6 +1058,21 @@ fn reviewed_actions_are_unique_by_export_or_complete_template_binding() -> HostR
             "Invalid reviewed action"
         );
     }
+    // The server has a rule of its own for a decision on a Home proposal.
+    let proposals = &super::system::PROPOSALS;
+    let supplied = |kind, verb| super::Surface {
+        plan: hex(&proposals.hash().0),
+        verb: proposals.verb(verb),
+        ..surface(kind, 2, "0")
+    };
+    for verb in ["approve", "reject", "expire"] {
+        let refused = open(vec![supplied(Verb, verb)]).err().unwrap();
+        assert_eq!(refused.to_string(), "Invalid reviewed action");
+    }
+    open(vec![
+        supplied(Verb, "propose"),
+        supplied(Template, "approve"),
+    ])?;
     open(vec![
         surface(Verb, 2, "0"),
         surface(Template, 2, "0"),
@@ -1145,8 +1164,6 @@ impl Directory {
         remote: Arc<dyn RemoteView>,
     ) -> HostResult<Self> {
         let workers = crate::launch::directory_workers()?;
-        let mut policy = policy;
-        policy.reviewed_actions.extend(super::system::decisions());
         let canonical_hash = |s: &str| decode_hex::<32>(s).is_some_and(|hash| hex(&hash) == s);
         if !policy
             .endorsed_plans
@@ -1166,6 +1183,7 @@ impl Directory {
                 || surface.action.is_empty()
                 || surface.purpose.is_empty()
                 || !actions.insert((&surface.plan, surface.verb, binding))
+                || super::system::decides(surface)
                 || surface.inputs.values().any(String::is_empty)
                 || surface
                     .inputs

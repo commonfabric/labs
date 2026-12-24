@@ -38,12 +38,15 @@ impl<'a> Server<'a> {
             .spawn()
             .unwrap();
         let mut stderr = BufReader::new(child.stderr.take().unwrap());
-        let mut line = String::new();
-        stderr.read_line(&mut line).unwrap();
-        let addr = line
-            .trim()
-            .strip_prefix("Compiled-row server listening on ")
-            .unwrap_or_else(|| panic!("{line}"));
+        let addr = loop {
+            let mut line = String::new();
+            let length = stderr.read_line(&mut line).unwrap();
+            assert_ne!(length, 0, "The server stopped");
+            if let Some(addr) = line.strip_prefix("Compiled-row server listening on ") {
+                break addr.trim().to_string();
+            }
+            eprint!("{line}");
+        };
         std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::stderr()));
         Self {
             child,
@@ -101,6 +104,19 @@ impl<'a> Server<'a> {
             String::from_utf8_lossy(&output.stderr)
         );
         serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    /// Wakes the followers of a publication, and checks how many end in each
+    /// state. The command succeeds only if all of them are current.
+    pub fn wake(&self, source: &str, lineage: &str, states: &Value) {
+        let output = self
+            .command(1, &["wake-followers", source, lineage])
+            .output()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(&reply["states"], states, "{reply}");
+        let current = states.as_object().unwrap().keys().all(|s| s == "current");
+        assert_eq!(output.status.success(), current, "{reply}");
     }
 }
 
