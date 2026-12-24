@@ -153,6 +153,7 @@ async fn subscribe_output(row: &mut socket::Socket, view: u32, sub_id: u32) {
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     });
     row.send(Message::Binary(subscribe.encode().unwrap().into()))
         .await
@@ -525,6 +526,7 @@ export const Board=pattern((s:PatternState<State>)=>({
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     });
     peer.send(Message::Binary(second.encode().unwrap().into()))
         .await

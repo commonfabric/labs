@@ -146,7 +146,7 @@ type Active = {
 
 /** Coordinates a single app subscription and its owner-only timeline. */
 export class HistoryScrubberController extends EventTarget {
-  readonly #client: Client;
+  readonly #connected: () => Client;
   readonly #view: HistoryView;
   #ticks: readonly HistoryTick[] = [];
   #branches: readonly SpaceBranch[] = [];
@@ -159,11 +159,18 @@ export class HistoryScrubberController extends EventTarget {
   #owner = false;
   #error = "";
 
-  /** Constructs an instance with the app's authenticated session and view. */
-  constructor(client: Client, view: HistoryView) {
+  /**
+   * Constructs an instance with the app's view and a function that returns
+   * the authenticated session of the connection that is open now.
+   */
+  constructor(connected: () => Client, view: HistoryView) {
     super();
-    this.#client = client;
+    this.#connected = connected;
     this.#view = view;
+  }
+
+  get #client() {
+    return this.#connected();
   }
 
   /** Snapshot consumed by the toolbar on each change event. */

@@ -371,6 +371,7 @@ function fixture(
   }
   let heldPlanHashes = [oldHash];
   let releases = 0;
+  const resumed = new Map<number, Bytes>();
   let onDeliver = (_message: KnownServerMessage): CoreReply => success();
   let onSessionUnsubscribe = (): CoreReply => success();
   let onTick = (): void => {};
@@ -407,7 +408,17 @@ function fixture(
 
   const core: CoreBridge = {
     deliver(bytes) {
-      if (readEnvelope(bytes).kind === 0x47) return success();
+      if (readEnvelope(bytes).kind === 0x47) {
+        const writer = new FrameWriter();
+        writer.u8(0);
+        if (!resumed.size) return writer.finish();
+        writer.u32(resumed.size);
+        for (const [subId, values] of resumed) {
+          writer.u32(subId);
+          writer.blob(values);
+        }
+        return writer.finish();
+      }
       const message = decodeServerMessage(bytes);
       if (message.kind === "unknown") throw new Error("Unexpected delivery");
       deliveries.push(message);
@@ -563,6 +574,7 @@ function fixture(
     submissions,
     committedReply,
     deliveries,
+    resumed,
     modes,
     targets,
     notices,
@@ -663,6 +675,49 @@ describe("host", () => {
       expect(f.errors).toEqual([]);
       await f.host.close();
     });
+  });
+
+  it("gives a new session the values of the tab once", async () => {
+    const f = fixture();
+    f.show();
+    f.open(2);
+    f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
+    f.scheduler.paint();
+    const values = Uint8Array.of(1, 2, 3);
+    f.resumed.set(1, values);
+    const reconnect = () => {
+      const before = f.transport.subscriptions().length;
+      f.transport.setConnected(false);
+      f.transport.setConnected(true);
+      return f.transport.subscriptions().slice(before);
+    };
+    expect(reconnect().map((s) => s.sessionValues)).toEqual([
+      values,
+      undefined,
+    ]);
+    // This connection drops too, before the server has answered.
+    const [again, other] = reconnect();
+    expect(again!.sessionValues).toEqual(values);
+    f.transport.receive(first(again!, 1n));
+    f.transport.receive(first(other!, 2n));
+    f.resumed.clear();
+    const without = reconnect();
+    expect(without.map((s) => s.sessionValues)).toEqual([undefined, undefined]);
+    expect(without.every((s) => s.positions)).toBe(true);
+    f.transport.receive(first(without[0]!, 1n));
+    f.transport.receive(first(without[1]!, 2n));
+    // The page holds a value that it cannot send, so changes are not enough.
+    f.resumed.set(1, new Uint8Array());
+    const [withheld, unchanged] = reconnect();
+    expect(withheld!.positions).toBeUndefined();
+    expect(unchanged!.positions).toBeDefined();
+    f.resumed.clear();
+    const [unanswered] = reconnect();
+    expect(unanswered!.positions).toBeUndefined();
+    f.transport.receive(first(unanswered!, 1n));
+    expect(reconnect()[0]!.positions).toBeDefined();
+    expect(f.errors).toEqual([]);
+    await f.host.close();
   });
 
   describe("a text field with unanswered gestures", () => {
@@ -2544,7 +2599,7 @@ describe("host", () => {
       } as const;
       f.transport.receive(refusal);
       f.scheduler.paint();
-      expect(refusals).toEqual([[1, refusal.bound]]);
+      expect(refusals).toEqual([[1, "subscribe", refusal.bound]]);
     });
 
     it("keeps the loading deadline when a busy window is replaced by a reconnect subscribe", () => {
