@@ -889,7 +889,8 @@ impl BrowserBindings {
                 .world
                 .stored_label(key, *field, &mut parent.dictionary)?
                 .ok_or("Unlabeled input")?;
-            // The readers of the instance's space, once they are known.
+            // The readers of the instance's space or the label of its existence,
+            // once they are known.
             let mut audience = parent.dictionary.public();
             if let Some(demand) = demand.as_deref_mut() {
                 demand.targets_read.insert(Target::Handle(*id.as_bytes()));

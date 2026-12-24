@@ -81,8 +81,8 @@ pub struct ReferenceSite {
     pub selected: Option<MemberSelection>,
     pub interface: InterfaceId,
     pub role: commonfabric_core_exec::roles::Role,
-    /// The readers of the instance's space, or public in the reader's own space.
-    /// It guards availability even when an export is absent.
+    /// The readers of the instance's space, or the label of its existence in the
+    /// reader's own space. It guards availability even when an export is absent.
     pub audience: TimedLabel,
 }
 
