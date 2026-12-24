@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    exec_core::{MemberInput, install},
+    exec_core::{MemberInput, install, user_singletons},
     http::PlanAssets,
 };
 use commonfabric_core_exec::{
@@ -221,7 +221,7 @@ fn world(
     actor: PrincipalId,
     labels: &mut LabelDictionary,
 ) -> Option<World> {
-    let mut rows = vec![];
+    let mut rows: Vec<ConfirmedRow> = vec![];
     let user = request.viewer.encode_utf16().collect::<Vec<_>>();
     for relation in policy
         .inputs
@@ -246,9 +246,13 @@ fn world(
                 partition,
             },
         );
-        let row = snapshot
-            .get(RelationKey { lineage, relation }, id.as_bytes())
-            .ok()??;
+        let row = snapshot.get(RelationKey { lineage, relation }, id.as_bytes());
+        let Some(row) = row.ok()? else {
+            if scope == Scope::PerUser {
+                continue;
+            }
+            return None;
+        };
         if (scope == Scope::PerSpace && row.partition != 0)
             || (scope == Scope::PerUser
                 && (row.partition != policy.partition || row.owner != actor.0))
@@ -264,6 +268,10 @@ fn world(
             row: row.into(),
         });
     }
+    // The store has no row of a person who has not written one.
+    let held = |relation| rows.iter().any(|row| row.relation == relation);
+    let identity = request.identity;
+    rows.extend(user_singletons(identity, plan, policy, actor, store, held).ok()?);
     labels.advance_positions(policy.position).ok()?;
     let mut classes = BTreeMap::new();
     for class in policy

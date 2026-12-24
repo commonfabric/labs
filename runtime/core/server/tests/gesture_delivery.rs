@@ -1710,6 +1710,45 @@ async fn forwarded_verbs_keep_the_actor_without_signing_generated_text() {
     app.shutdown().await;
 }
 
+/// Nobody has a row of their own in the instance until they mark it. Everybody
+/// sees what the instance shares, with a mark and without one.
+#[tokio::test]
+async fn a_page_shows_the_shared_fields_of_an_instance_without_a_personal_row() {
+    const NOTE: &str = r#"
+interface Marks { saved: Default<string, "Nothing saved">; mark: PerUser<Default<string, "No mark">> }
+const save = handler<void, Pick<Marks, "saved">>((_, s) => { s.saved = "Shared"; });
+const mark = handler<void, Pick<Marks, "mark">>((_, s) => { s.mark = "Marked"; });
+export const Note = pattern((s: PatternState<Marks>) => ({
+  title: "Note", toggle: save(s), [UI]: <main>
+    <button onClick={save(s)}>Save</button><button onClick={mark(s)}>Mark</button>
+    <b>{s.saved}</b><em>{s.mark}</em>
+  </main>
+}));
+export const Poll"#;
+    let (before, rest) = MEMBERS.split_once("export const Note").unwrap();
+    let (_, after) = rest.split_once("export const Poll").unwrap();
+    let mut app = Harness::members(compile(&format!("{before}{NOTE}{after}")), &[1, 2], None).await;
+    let shown = |app: &Harness, viewer| {
+        let view = app.view(viewer);
+        (view.one("b").text.clone(), view.one("em").text.clone())
+    };
+    let row = |saved: &str, mark: &str| (saved.to_owned(), mark.to_owned());
+    assert_eq!(shown(&app, 1), row("Nothing saved", "No mark"));
+    for (viewer, button) in [(0, "Save"), (0, "Mark")] {
+        let result = app.fire(viewer, click(button)).await;
+        assert!(
+            matches!(result.outcome, Some(Outcome::Committed { .. })),
+            "{:?}",
+            result.outcome
+        );
+    }
+    assert_eq!(shown(&app, 0), row("Shared", "Marked"));
+    assert_eq!(shown(&app, 1), row("Shared", "No mark"));
+    app.reload(1).await;
+    assert_eq!(shown(&app, 1), row("Shared", "No mark"));
+    app.shutdown().await;
+}
+
 async fn mounted_members() -> Harness {
     let app = Harness::members(compile(MEMBERS), &[1, 2], None).await;
     assert_eq!(app.view(1).one("nav").text, "NoteNotePollPoll");
