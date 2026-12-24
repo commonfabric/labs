@@ -3815,14 +3815,12 @@ impl Shared {
                         }
                         Ok(live)
                     })?;
-                    if turn.slot.live.as_ref().unwrap().application.pending
-                        && shared.waves.lock().unwrap().reserved.contains_key(&id)
-                    {
+                    // A wave that reserved the space, or an event, can wait
+                    // for this turn. The delivery then goes on after it.
+                    if turn.slot.live.as_ref().unwrap().application.pending {
                         return Ok(Continue((0, suspended, deadline)));
                     }
-                    if let Some(at) = next
-                        && !turn.slot.live.as_ref().unwrap().application.pending
-                    {
+                    if let Some(at) = next {
                         let held = turn.slot.live.as_ref().and_then(|live| live.held_demand());
                         let at = held.map_or(at, |held| at.min(held));
                         return Ok(Continue((at, suspended, deadline)));
