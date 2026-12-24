@@ -141,7 +141,7 @@ already refuse the first five for any reviewed action.
 
 ## What the demonstration shows
 
-The CFS pattern `cf-private-notes` keeps notes under the viewer's clause and
+A demonstration pattern, `cf-private-notes` (kept outside this repository), keeps notes under the viewer's clause and
 draws them in a shelf. It also puts a shared value in the shelf, to show the
 refusal. Sharing a note is typed again into a shared field, the way the lunch
 poll submits a private draft: the event's own value is what is stored, and
