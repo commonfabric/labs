@@ -48,7 +48,7 @@ rules and the commit.
 | Paired edits, branches, a system verb | no | yes | no |
 | A call to another instance as the only change | yes | yes, not for branches or receivers with effects | "unsupported" |
 | Several calls, a call and a write | yes | `policy` | "unsupported" |
-| A call from a called handler | yes | `policy`, except for one call from a verb that a limited session calls from another space | "unsupported" |
+| A call from a called handler | yes | `policy`, except for one call from a verb that is called from another space | "unsupported" |
 | A called handler that uses a `PerSession` value | "Unbound provider session" | `policy` | "unsupported" |
 | An instance on another server, a call into another space | no | yes | no |
 | An event of a rule (`once`, `agent`), as creator or as the person | no | yes, needs a writer | yes, needs a writer |

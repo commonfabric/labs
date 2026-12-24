@@ -446,10 +446,10 @@ over authenticated peer connections as follows:
   event, or from an event with a paired edit; one that is not its handler's
   only change; an argument that holds a reference, a file, an opaque value, a
   vector, or reviewed text; a verb that needs a reviewed gesture, or that
-  reads the exports of another instance; a verb that calls another instance,
-  if the call does not have the limits of a session; and a space that this
-  server does not hold. A call waits without an outcome while the called space cannot
-  run it, or if that space leaves this server after the call is recorded.
+  reads the exports of another instance or calls into a further space; and a
+  space that this server does not hold. A call waits without an outcome while the
+  called space cannot run it, or if that space leaves this server after the call
+  is recorded.
 
 ### Two commits
 

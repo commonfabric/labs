@@ -3346,7 +3346,15 @@ impl Execution<'_> {
                 refused.0.commit_decision.record_observation(observation);
                 return Ok(refused);
             }
-            let (Some(live), Some(peer)) = (self.live, peer) else {
+            // A call without the limits of a session has the access that its
+            // person has now.
+            let unlimited = match input {
+                Input::Call(call) if call.session.is_none() => {
+                    Some(Peer::detached(actor).map_err(|_| ReasonClass::Unavailable)?)
+                }
+                _ => None,
+            };
+            let (Some(live), Some(peer)) = (self.live, peer.or(unlimited.as_deref())) else {
                 return Err(ReasonClass::Policy);
             };
             if installed.branch.is_some() {
@@ -3397,7 +3405,9 @@ impl Execution<'_> {
                 .composed(peer, forwarded, false, &mut labels, &Trail::new(id))
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
-            if peer.detached {
+            if let Input::Call(call) = input {
+                frame.session.bind_session_key(call.session_key.into());
+            } else if peer.detached {
                 frame.session.clear_session_key();
             } else {
                 let signer = peer.verified.signer();
