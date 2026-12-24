@@ -910,10 +910,12 @@ A field of a list row can have its own scope, as in
 handler can give it a value in `push` or assign it later. The value then belongs
 to the person whom the handler runs for, or to their session if the field is
 `PerSession`. A person or a session without a value of its own reads the
-default, so such a field needs a `Default`. Everyone who can read the list sees
-that a new row exists, so `push` cannot give it a `Confidential` value that some
-of them may not read. Assign such a value in another handler, in a later event.
-`cf test` refuses an event that adds such a row.
+default. The field needs a `Default` for this: without one, an event that gives
+it a value is refused, also if its type allows `undefined`. A new row can be
+read by nobody who may not read all the values in its `push`. So `push` cannot
+give a `Confidential` value to a row of a public list. Assign such a value in
+another handler, in a later event. `cf test` refuses an event that adds such a
+row.
 
 **Submit a guarded draft.** A baker edits a public notice in
 `draft: PerSession<string | undefined>`. If the edit handler checks the

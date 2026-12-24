@@ -195,6 +195,7 @@ impl Resolver<'_> {
                             let [ConfirmedRow { row: own, .. }] = rows;
                             row.fields = own.fields;
                             row.field_labels = own.field_labels;
+                            row.reference_labels = own.reference_labels;
                         }
                         return Ok(Some((key, row, hash, plan)));
                     }

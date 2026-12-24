@@ -397,6 +397,8 @@ impl Edits {
                                 );
                             }
                             // This creator has no session to keep the value in.
+                            // The row's own label, which the default gets, has
+                            // the confidentiality of every value in the `push`.
                             _ if unchanged => {}
                             _ => return Err("Unbound occurrence field".into()),
                         }

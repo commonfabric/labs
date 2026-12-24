@@ -3982,7 +3982,9 @@ impl Execution<'_> {
                                     value,
                                 );
                             }
-                            // Here nobody can have a value of their own.
+                            // Here nobody can have a value of their own. The
+                            // row's own label, which the default gets, has the
+                            // confidentiality of every value in the `push`.
                             _ if unchanged => {}
                             _ => return Err(ReasonClass::Policy),
                         }
