@@ -1054,13 +1054,11 @@ export const events=test("events",t=>{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
-/// The rule of `once` runs without arguments, whether or not another export
+/// The rule of `once` runs without arguments, whether or not an export other
 /// than `area` reads the event.
 #[test]
 fn once_is_sent_beside_an_export_with_arguments() {
-    for others in ["waits:sent.pending,", ""] {
-        let report = run(
-        &r#"import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+    let source = r#"import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
 type State={shop:Default<string,"">;got:Default<string,"">};
 const take=handler<{text:string},State>(({text},s)=>{s.got=`${s.got}${text};`;});
 const open=handler<{text:string},State>(({text},s)=>{s.shop=text;});
@@ -1069,19 +1067,50 @@ export default pattern((s:PatternState<State>)=>{
  const sent=once(send,s.shop===""?undefined:{text:s.shop});
  return {send,open:open(s),got:s.got,OTHERS
   area:(q:{text:string})=>`${q.text}${sent.pending}`};
-});"#.replace("OTHERS", others),
-        r#"import {test} from "@commonfabric/pattern-language/test";
+});"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
 import P from "./main.tsx";
 export const events=test("events",t=>{
  const a=t.owner("ada");
  const p=P({});
  return [a.sends(p.open,{text:"North"}),a.sees(p.got,"North;")];
+});"#;
+    for others in ["waits:sent.pending,", ""] {
+        let report = run(&source.replace("OTHERS", others), test, 1, None);
+        assert_eq!(report.kind, ResultKind::Passed, "{report}");
+    }
+}
+
+/// The body has a list of requests, one for each row.
+#[test]
+fn once_for_each_row_is_sent_where_only_an_export_with_arguments_reads_it() {
+    let report = run(
+        r#"import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={orders:Default<{text:string}[],[]>;got:Default<string,"">};
+const take=handler<{text:string},State>(({text},s)=>{s.got=`${s.got}${text};`;});
+const add=handler<{text:string},State>(({text},s)=>{s.orders.push({text});});
+export default pattern((s:PatternState<State>)=>{
+ const send=take(s);
+ const sent=s.orders.map(order=>once(send,{text:order.text},order.text));
+ return {send,add:add(s),got:s.got,
+  area:(q:{text:string})=>`${q.text}${sent.some(one=>one.pending)}`};
+});"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const events=test("events",t=>{
+ const a=t.owner("ada");
+ const p=P({});
+ return [
+  a.sends(p.add,{text:"rye"}),
+  a.sees(p.got,"rye;"),
+  a.sends(p.add,{text:"oat"}),
+  a.sees(p.got,"rye;oat;"),
+ ];
 });"#,
         1,
         None,
     );
-        assert_eq!(report.kind, ResultKind::Passed, "{report}");
-    }
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
 // `cf test` predicts an event in the browser's executor before the server runs

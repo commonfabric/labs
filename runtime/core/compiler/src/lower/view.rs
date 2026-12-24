@@ -2634,8 +2634,7 @@ impl<'a> Lower<'a, '_> {
                 }
                 let root = self.template_root(&mut f, &mut projection, Some(e))?;
                 let lists = (body.body.span, &collections);
-                let all = |_| true;
-                self.issue_queries(&f, all, lists, &parameters, &inputs, &guard_slots)?;
+                self.page_issues(&f, lists, &parameters, &inputs, &guard_slots)?;
                 let tid = TemplateId(self.lock.templates.active[&path]);
                 template = Some(tid);
                 self.install_template(Some(&f), tid, root, &mut projection)?;
@@ -3102,26 +3101,14 @@ impl<'a> Lower<'a, '_> {
                 );
             }
         }
-        // Automated work must not wait until somebody opens a page. The rule of
-        // a request has no arguments for a function that reads the request.
-        let unserved = self.plan.rules.keys().copied().filter(|&rule| {
-            let queries = self.plan.queries.values();
-            let mut queries = queries.filter(|q| q.issues(&self.plan, rule)).peekable();
-            queries.peek().is_some() && queries.all(QueryDef::takes_arguments)
-        });
-        let unserved: Set<RuleId> = unserved.collect();
-        if !unserved.is_empty() {
-            let lists = (body.body.span, &collections);
-            let wanted = |rule| unserved.contains(&rule);
-            self.issue_queries(&base, wanted, lists, &parameters, &inputs, &guard_slots)?;
-        }
         if first {
             if !base.block.instructions.is_empty() {
                 return Err(base.fail("return the derived value in the pattern output"));
             }
             self.plan.functions.pop();
         }
-        Ok(())
+        let lists = (body.body.span, &collections);
+        self.serve_silent_issues(&base, lists, &parameters, &inputs, &guard_slots)
     }
 }
 

@@ -682,9 +682,9 @@ export const Work = pattern((s: PatternState<State>) => {
 }
 
 /// The rule of a request cannot run the query of a function with a parameter.
-/// A query is added for it only if the pattern has no other.
+/// A request gets a query of its own if the pattern has no other for it.
 #[test]
-fn a_request_has_one_query_without_arguments() {
+fn a_request_that_only_functions_read_gets_one_query() {
     let waits = "waits: sent.pending";
     let area = "area: (q: { text: string }) => `${q.text}${sent.pending}`";
     let other = "other: (q: { text: string }) => sent.pending ? q.text : \"\"";
@@ -695,22 +695,96 @@ fn a_request_has_one_query_without_arguments() {
         vec![area, other, unrelated],
         vec![area, other, unrelated, waits],
     ] {
-        let source = r#"import { handler, once, pattern, type Default, type PatternState } from "@commonfabric/pattern-language";
-interface State { order: Default<string, "">; got: Default<string, ""> }
+        let source = SILENT.replace("EXPORTS", &exports.join(", "));
+        let plan = executable(&source);
+        let usable: Vec<_> = plan.rules.keys().map(|&id| usable(&plan, id)).collect();
+        let rules = plan.rules.values();
+        let run: Vec<_> = rules.map(|rule| vec![rule.query]).collect();
+        assert_eq!(usable, run, "{exports:?}");
+    }
+}
+
+const SILENT: &str = r#"import { handler, once, pattern, type Default, type PatternState, type PerUser } from "@commonfabric/pattern-language";
+interface State { order: Default<string, "">; orders: Default<{ text: string }[], []>; mine: PerUser<Default<string, "">>; got: Default<string, "">; noted: PerUser<Default<string, "">> }
 const take = handler<{ text: string }, State>(({ text }, s) => { s.got = text; });
+const note = handler<{ text: string }, State>(({ text }, s) => { s.noted = text; });
 export const Work = pattern((s: PatternState<State>) => {
     const send = take(s);
+    const tell = note(s);
     const sent = once(send, s.order === "" ? undefined : { text: s.order });
-    return { send, EXPORTS };
+    return { send, tell, EXPORTS };
 });"#;
-        let compiled = accepted(&source.replace("EXPORTS", &exports.join(", ")));
-        let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
-        let (&id, rule) = plan.rules.iter().next().unwrap();
-        let queries = plan.queries.iter();
-        let usable = queries.filter(|(_, q)| q.issues(&plan, id) && !q.takes_arguments());
-        let usable: Vec<_> = usable.map(|(&query, _)| query).collect();
-        assert_eq!(usable, [rule.query], "{exports:?}");
+
+fn executable(source: &str) -> ExecutablePlan {
+    let compiled = accepted(source);
+    decode_plan(&compiled.with_debug()).unwrap().executable
+}
+
+/// The queries that the rule `id` can run.
+fn usable(plan: &ExecutablePlan, id: RuleId) -> Vec<QueryId> {
+    let queries = plan.queries.iter();
+    let usable = queries.filter(|(_, q)| q.issues(plan, id) && !q.takes_arguments());
+    usable.map(|(&query, _)| query).collect()
+}
+
+/// The query of a later request also computes the request that it depends on,
+/// with inputs that the earlier one cannot have.
+#[test]
+fn a_new_query_leaves_the_rule_of_an_earlier_request_alone() {
+    let depends = r#"
+    const told = once<PerUser<boolean>>(tell, sent.pending ? undefined : { text: s.mine });
+    return { send, tell, "#;
+    let source = SILENT.replace("\n    return { send, tell, ", depends);
+    let area = "area: (q: { text: string }) => `${q.text}${told.pending}`";
+    for exports in [&format!("waits: sent.pending, {area}"), area] {
+        let plan = executable(&source.replace("EXPORTS", exports));
+        let rule = |scope| {
+            let mut rules = plan.rules.iter();
+            let found = rules.find(|(_, rule)| {
+                matches!(rule.principal, RulePrincipal::Writer { scope: s, .. } if s == scope)
+            });
+            let (&id, rule) = found.unwrap();
+            (id, rule.query)
+        };
+        let ((sent, first), (told, second)) = (rule(Scope::PerSpace), rule(Scope::PerUser));
+        assert!(usable(&plan, sent).contains(&first), "{exports}");
+        assert!(usable(&plan, told).contains(&second), "{exports}");
+        assert!(!plan.queries[&first].issues(&plan, told), "{exports}");
     }
+}
+
+#[test]
+fn a_request_for_each_row_that_only_a_function_reads_has_a_query() {
+    let each = r#"
+    const each = s.orders.map((order) => once(send, { text: order.text }, order.text));
+    return { send, tell, "#;
+    let source = SILENT.replace("\n    return { send, tell, ", each).replace(
+        "EXPORTS",
+        "area: (q: { text: string }) => `${q.text}${each.some((one) => one.pending)}`, \
+         waits: sent.pending",
+    );
+    let plan = executable(&source);
+    for (&id, rule) in &plan.rules {
+        assert!(usable(&plan, id).contains(&rule.query));
+    }
+}
+
+/// A request that a function itself makes can use the parameter, so no rule
+/// can run it.
+#[test]
+fn a_request_that_is_never_sent_has_a_notice() {
+    let inside = r#"area: (q: { text: string }) => `${once(send, { text: q.text }).pending}`"#;
+    let waits = "waits: sent.pending";
+    let source = SILENT.replace("EXPORTS", &format!("{inside}, {waits}"));
+    let found = |source: &str| {
+        let CompileResponse::Analyzed { diagnostics, .. } = compile(source) else {
+            panic!("{source}")
+        };
+        let mut found = diagnostics.iter();
+        found.any(|d| d.severity == Severity::Notice && d.message.contains("never sent"))
+    };
+    assert!(found(&source));
+    assert!(!found(&SILENT.replace("EXPORTS", waits)));
 }
 
 /// The request's own query has the inputs of the queries that its event runs.
