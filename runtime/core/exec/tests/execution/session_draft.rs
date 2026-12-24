@@ -421,6 +421,54 @@ fn a_bound_verb_receives_a_present_optional_argument() {
     );
 }
 
+/// This page lacks the text that the button replaces, so only the server can
+/// run the handler, and it needs the draft for that (CLIENT-53). The person who
+/// typed the draft is its author, which does not make it private.
+#[test]
+fn a_save_that_only_the_server_can_run_carries_the_typed_draft() {
+    let source = r#"
+    import {
+      type Default, handler, pattern, type PatternState, type PerSession, UI,
+    } from "@commonfabric/pattern-language";
+    type Draft = { draft: PerSession<string | undefined> };
+    type List = Draft & { saved: Default<string, ""> };
+    const edit = handler<{ detail: { value: string } }, Draft>(({ detail }, s) => {
+        s.draft = detail.value;
+    });
+    const save = handler<void, List>((_, s) => {
+        s.saved = s.draft ?? "No draft";
+        s.draft = undefined;
+    });
+    export const ListView = pattern((s: PatternState<List>) => ({
+        [UI]: <div>
+            <cf-input value={s.draft ?? ""} oncf-input={edit(s)} />
+            <button onClick={save(s)}>Save</button>
+        </div>
+    }));
+    "#;
+    let (mut core, instance) = mount_draft(source, |_| {});
+    let sent = |core: &mut BrowserCore, time| {
+        let gesture = Gesture {
+            binding: 1,
+            ..click(instance)
+        };
+        let event = core.submit(gesture, time).unwrap().event.unwrap();
+        let sent = event.session_values.into_values().map(|v| v.value);
+        sent.collect::<Vec<_>>()
+    };
+    assert_eq!(sent(&mut core, 2.), [Value::Undefined.into()]);
+    let value = Literal::String {
+        value: "Milk".into(),
+    };
+    let typed = Gesture {
+        event_type: "cf-input".into(),
+        payload: [("detail".into(), GesturePayload::Literal(value))].into(),
+        ..click(instance)
+    };
+    core.submit(typed, 3.).unwrap();
+    assert_eq!(sent(&mut core, 4.), [Value::Text("Milk".into()).into()]);
+}
+
 #[test]
 fn optional_item_does_not_block_local_typing() {
     assert_local_typing(submit_draft(SESSION_LIST).unwrap());
