@@ -142,13 +142,15 @@ The vocabulary:
    // SPEC-PENDING https://github.com/commonfabric/specs/pull/NN
    ```
 
-   The tree holds at most forty such markers at once. Marked code may run at
-   the `enforce-strict` default only when it is fail-closed, meaning it refuses
-   more than the ruled behavior would and persists nothing new, since the
-   ruling can then only loosen it. Anything that admits more, or changes what
-   is stored, waits behind a dial that defaults to the current behavior until
-   ruled. The change that re-derives the kernel at the merged pin removes the
-   marker.
+   The tree holds at most forty such markers at once. While a question is open,
+   what people can do stays as the labels already decide it. Marked code may run
+   at the `enforce-strict` default only when it refuses nothing that worked
+   before, admits nothing that was refused before, and stores nothing new.
+   Anything else waits for the ruling. The change that re-derives the kernel at
+   the merged pin removes the marker. Refusing more is not the safe choice
+   ([Runtime layers](runtime-layers.md#reasons-for-a-restriction-that-do-not-hold)).
+   Repairing a leak that the specification already forbids is a conforming
+   implementation. It needs no ruling and no marker.
 
 5. **Keep the pin current.** When specs `main` changes a critical function's
    pseudocode, the next CFC pull request here re-derives every kernel function
