@@ -1209,15 +1209,21 @@ impl<'p> Machine<'p, '_, '_> {
                 } = &instruction.operation
                 {
                     let inputs = self.branch_arguments(top, arguments)?;
-                    let mut waits = None;
+                    // A call that does not run has the first-ranked reason of all its
+                    // inputs, also of one that the function would ask about.
+                    let mut first: Option<Failure> = None;
+                    let mut runs = true;
                     for (index, input) in inputs.iter().enumerate() {
-                        if let Err(failure) = self.available(input.datum.clone())
-                            && !self.guards(*callee, index)?
-                        {
-                            waits = Some(failure.waiting()?);
+                        if let Err(failure) = self.available(input.datum.clone()) {
+                            runs = runs && self.guards(*callee, index)?;
+                            if first.as_ref().is_none_or(|f| f.waits() && !failure.waits()) {
+                                first = Some(failure);
+                            }
                         }
                     }
-                    waits.map_or(Ok(()), Err)?;
+                    if let Some(failure) = first.filter(|_| !runs) {
+                        return Err(failure);
+                    }
                     let dependencies = self.operands.clone();
                     Some(Slot::of(self.nested_call(
                         *callee,

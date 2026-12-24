@@ -463,7 +463,8 @@ fn a_comparison_with_an_unavailable_value_fails() {
 
 // VIEW-80. A value that can still arrive leaves a gap, as one that failed does.
 // The failed one ranks first, also if it comes second. A refused one ends the
-// view. A gap keeps the label of its reason (VIEW-83).
+// view. A gap keeps the label of its reason (VIEW-83). `joined` stores `left` in
+// a variable, which counts as a function that asks if `left` is available.
 #[test]
 fn a_value_that_can_still_arrive_leaves_a_gap_unless_another_one_failed() {
     use UnavailableReason::{Error, Refused, Syncing};
