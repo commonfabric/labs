@@ -16426,8 +16426,13 @@ export const Work=pattern((s:PatternState<State>)=>{
         };
         let file = super::super::sharded_path(&dir.path().join("data"), space.id);
         let database = rusqlite::Connection::open(file.join("space.sqlite"))?;
-        let events = || -> HostResult<usize> {
-            Ok(database.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?)
+        // The target of the refusal names no handler of the plan.
+        let refusals = || -> HostResult<usize> {
+            Ok(database.query_row(
+                "SELECT count(*) FROM events WHERE substr(target,33,4)=?",
+                [(u32::MAX - 4).to_le_bytes()],
+                |row| row.get(0),
+            )?)
         };
         let refused = &commonfabric_core_verify::REFUSED;
         for (accepted, recorded) in [(false, 0), (false, 0), (true, 1)] {
@@ -16439,7 +16444,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             directory.park_idle(std::time::Duration::ZERO)?;
             let mut turn = shared.turn(space.id).await.unwrap();
             turn.slot.wake(shared, space.id)?;
-            let before = events()?;
+            let before = refusals()?;
             let mut waits = false;
             turn.slot.update(|live| {
                 let held = BTreeSet::new();
@@ -16448,7 +16453,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                 Ok(live.0)
             })?;
             assert_eq!(waits, !accepted);
-            assert_eq!(events()? - before, recorded);
+            assert_eq!(refusals()? - before, recorded);
         }
         Ok(())
     }
