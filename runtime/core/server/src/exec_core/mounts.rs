@@ -9,7 +9,7 @@ use commonfabric_core_exec::{
     Datum, Reference, VerifiedPlan, World, client::projected, eval::OutputRow,
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
-use std::collections::btree_map::Entry;
+use std::{cell::Cell, collections::btree_map::Entry, rc::Rc};
 
 /// Checked static leaves from one pass over a viewer's projection. The
 /// packed inputs carry resolved labels, including nested deadlines, across
@@ -129,7 +129,19 @@ pub(crate) struct Member {
 /// A lookup depends on nothing that a page binds, so all rows of a list share
 /// what their part looks up.
 #[derive(Default)]
-pub(crate) struct SharedParts(BTreeMap<(PlanHash, BTreeSet<InputId>), SharedPart>);
+pub(crate) struct SharedParts {
+    parts: BTreeMap<(PlanHash, BTreeSet<InputId>), SharedPart>,
+    /// How many contexts the page keeps, including those of the parts of its
+    /// parts.
+    contexts: Rc<Cell<usize>>,
+}
+
+impl SharedParts {
+    /// Rows can choose their parts at run time, so a page can use any number of
+    /// them, and a context can be as large as the state of the page. A part
+    /// beyond this limit looks its values up for each use.
+    const MAX_CONTEXTS: usize = 32;
+}
 
 struct SharedPart {
     found: Found,
@@ -231,6 +243,7 @@ pub(crate) fn collect<'a>(
             let mut context = None;
             let mut looks_up = false;
             let mut member_parts = SharedParts::default();
+            let mut unshared = None;
             let nested;
             let (hash, instance, view, world, assets) = match node {
                 TemplateNode::MemberView {
@@ -362,23 +375,46 @@ pub(crate) fn collect<'a>(
                     })
                     .map(|(id, _)| id)
                     .collect::<BTreeSet<_>>();
-                    let part = match parts.0.entry((hash, open)) {
+                    let part = match parts.parts.entry((hash, open)) {
                         Entry::Occupied(part) => part.into_mut(),
-                        Entry::Vacant(part) => {
-                            let open = &part.key().1;
+                        Entry::Vacant(entry) => {
+                            let open = &entry.key().1;
                             let found = if open.is_empty() {
                                 Found::Nothing
                             } else {
-                                let session = if child.reads_space_members() {
-                                    with_members(labels)?
-                                } else {
-                                    eval.session
-                                };
-                                look_up(source, &child, open, eval, session, labels)
-                                    .map_or(Found::Failed, |world| Found::Context(world.into()))
+                                let mut world = captured_world(eval.world, &Default::default());
+                                match source.look_up(&child, open, eval, &mut world, labels) {
+                                    None => Found::Failed,
+                                    Some(()) => {
+                                        let session = if child.reads_space_members() {
+                                            with_members(labels)?
+                                        } else {
+                                            eval.session
+                                        };
+                                        read_lookups(
+                                            &child, open, eval, session, &mut world, labels,
+                                        );
+                                        Found::Context(world.into())
+                                    }
+                                }
                             };
-                            let parts = Default::default();
-                            part.insert(SharedPart { found, parts })
+                            let contexts = parts.contexts.clone();
+                            let part = SharedPart {
+                                parts: SharedParts {
+                                    parts: Default::default(),
+                                    contexts: contexts.clone(),
+                                },
+                                found,
+                            };
+                            let kept = contexts.get();
+                            if !matches!(part.found, Found::Context(_)) {
+                                entry.insert(part)
+                            } else if kept < SharedParts::MAX_CONTEXTS {
+                                contexts.set(kept + 1);
+                                entry.insert(part)
+                            } else {
+                                unshared.insert(part)
+                            }
                         }
                     };
                     looks_up = !matches!(part.found, Found::Nothing);
@@ -557,23 +593,20 @@ pub(crate) fn collect<'a>(
     Some(())
 }
 
-/// Resolves the wishes `open` of a part and returns the context to evaluate it
-/// in. Reads each value that a query of the part takes as a parameter, so that
+/// Reads each value that a query of a part takes from the lookups `open`, so that
 /// no row has to read it again.
-fn look_up(
-    source: &mut impl Source,
+fn read_lookups(
     part: &VerifiedPlan,
     open: &BTreeSet<InputId>,
     page: &Evaluator,
     session: &commonfabric_core_exec::cfc::Session,
+    world: &mut World,
     labels: &mut LabelDictionary,
-) -> Option<World> {
-    let mut world = captured_world(page.world, &Default::default());
-    source.look_up(part, open, page, &mut world, labels)?;
+) {
     let mut parameters = vec![];
     {
         let (bindings, authority) = Default::default();
-        let eval = Evaluator::new(part, &world, session, page.identity, &bindings, &authority);
+        let eval = Evaluator::new(part, world, session, page.identity, &bindings, &authority);
         let mut values = BTreeMap::new();
         for (&query, def) in &part.queries {
             for parameter in &def.parameters {
@@ -594,7 +627,6 @@ fn look_up(
         }
     }
     world.query_parameters.extend(parameters);
-    Some(world)
 }
 
 /// Holds each open wish of a part to the floor that the part's own plan
@@ -1128,14 +1160,14 @@ mod tests {
     use commonfabric_core_store::schema::Value as Stored;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A home that offers a title and counts how often it is read.
-    struct Home {
+    /// The root of a space that offers a title. Counts how often it is read.
+    struct Offer {
         assets: Arc<PlanAssets>,
         identity: SpaceIdentity,
         reads: AtomicUsize,
     }
 
-    impl Root for Home {
+    impl Root for Offer {
         fn plan(&self) -> VerifiedPlan<'_> {
             let (_, asset) = self.assets.roots().next().unwrap();
             asset.installed.verified()
@@ -1154,8 +1186,8 @@ mod tests {
     /// Supplies the parts of a page.
     struct Host {
         assets: Arc<PlanAssets>,
-        /// Without a home, every lookup fails.
-        home: Option<Arc<Home>>,
+        /// Without a root, every lookup fails.
+        root: Option<Arc<Offer>>,
         lookups: usize,
         mounts: Vec<views::Mount>,
     }
@@ -1177,14 +1209,14 @@ mod tests {
             &mut self,
             _: &VerifiedPlan,
             _: &BTreeSet<InputId>,
-            page: &Evaluator,
+            _: &Evaluator,
             world: &mut World,
             _: &mut LabelDictionary,
         ) -> Option<()> {
             self.lookups += 1;
-            world.wishes.reset([2; 32]);
-            let home = self.home.clone()?;
-            world.wishes.designate(page.session.home_space(), home);
+            let space = [2; 32];
+            world.wishes.reset(space);
+            world.wishes.designate(space, self.root.clone()?);
             Some(())
         }
 
@@ -1244,11 +1276,93 @@ mod tests {
         texts
     }
 
+    /// Composes a page that shows a list of `rows` rows. Its space has a root
+    /// that offers the title "Ada", or none.
+    fn composed(source: &str, rows: u8, has_root: bool) -> Host {
+        const OFFERS: &str = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Offer = pattern((_s:PatternState<{}>)=>({title:"Ada"}));
+"#;
+        let (assets, lock) = compiled(source);
+        let page = assets.roots().next().unwrap().1.installed.verified();
+        let texts = lock.fields.values().filter_map(|f| f.active.get("text"));
+        let texts: BTreeSet<_> = texts.map(|&id| FieldId(id)).collect();
+        let mut fields = page
+            .relations
+            .iter()
+            .flat_map(|(&id, r)| r.fields.keys().map(move |&field| (id, field)));
+        let (relation, text) = fields.find(|(_, field)| texts.contains(field)).unwrap();
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let mut world = public_world(&page, &labels);
+        for n in 0..rows {
+            let id = Id::from_bytes([n + 1; 32]);
+            let value = Datum::new(
+                Value::Text(format!("row {n}").as_str().into()),
+                public.clone(),
+            );
+            let row = Row {
+                existence: public.clone(),
+                fields: [(text, value)].into(),
+            };
+            let key = RowKey { relation, id };
+            world
+                .row_order
+                .insert(key.clone(), (n.into(), public.clone()));
+            world.rows.insert(key, row);
+        }
+        let facts = [Atom::User("viewer".into())];
+        let display = Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
+        let session =
+            Session::authenticated("viewer".into(), public, display.clone(), vec![], vec![], 0);
+        let identity = SpaceIdentity::new(&[2; 32]);
+        let (bindings, authority) = Default::default();
+        let eval = Evaluator::new(&page, &world, &session, &identity, &bindings, &authority);
+        let request = BrowserSubscription {
+            id: 1,
+            space: vec![2; 32],
+            instance: vec![3; 32],
+            plan: page.hash(),
+            view: ViewId(lock.views.active["entry#Page.[UI]"]),
+            params: vec![],
+            window: Default::default(),
+        };
+        let image = window(&eval, &request, &display, &mut labels).unwrap();
+        let root = has_root.then(|| {
+            Arc::new(Offer {
+                assets: compiled(OFFERS).0,
+                identity: SpaceIdentity::new(&[4; 32]),
+                reads: Default::default(),
+            })
+        });
+        let mut host = Host {
+            assets: assets.clone(),
+            root,
+            lookups: 0,
+            mounts: vec![],
+        };
+        let collected = collect(
+            &mut host,
+            &eval,
+            &request,
+            &display,
+            &image,
+            &mut labels,
+            0,
+            0,
+            Default::default(),
+            &|_: &LabelDictionary| None,
+            &mut Default::default(),
+        );
+        assert!(collected.is_some());
+        host
+    }
+
     #[test]
     fn the_rows_of_a_page_share_what_their_parts_look_up() {
         const PAGE: &str = r#"
 import {pattern,UI,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
-type Name = {name?:Wish<string,"home","title">};
+type Name = {name?:Wish<string,"space","title">};
 const Inner = pattern((s:PatternState<Name>)=>({[UI]:<b>{s.name ?? "nobody"}</b>}));
 const Row = pattern((s:PatternState<Name & {text:string}>)=>({
     [UI]:<li>{s.text}<i>{s.name ?? "nobody"}</i><Inner/></li>
@@ -1259,104 +1373,57 @@ export const Page = pattern((s:PatternState<{rows:Default<{text:string}[],[]>}>)
         <Row text="last" name="Grace"/></ul>
 }));
 "#;
-        const HOME: &str = r#"
-import {pattern,type PatternState} from "@commonfabric/pattern-language";
-export const Home = pattern((_s:PatternState<{}>)=>({title:"Ada"}));
-"#;
-        let (assets, lock) = compiled(PAGE);
-        let home = compiled(HOME).0;
-        let page = assets.roots().next().unwrap().1.installed.verified();
-        let mut text = lock.fields.values().filter_map(|f| f.active.get("text"));
-        let text = FieldId(*text.next().unwrap());
-        let mut lists = page.relations.iter();
-        let (&relation, _) = lists.find(|(_, r)| r.fields.contains_key(&text)).unwrap();
-        let view = ViewId(lock.views.active["entry#Page.[UI]"]);
-        let identity = SpaceIdentity::new(&[2; 32]);
-        for (rows, has_home) in [(1, true), (3, true), (3, false)] {
-            let mut labels = LabelDictionary::new();
-            let public = labels.public();
-            let mut world = public_world(&page, &labels);
-            for n in 0..rows {
-                let id = Id::from_bytes([n + 1; 32]);
-                let value = Datum::new(
-                    Value::Text(format!("row {n}").as_str().into()),
-                    public.clone(),
-                );
-                let row = Row {
-                    existence: public.clone(),
-                    fields: [(text, value)].into(),
-                };
-                let key = RowKey { relation, id };
-                world
-                    .row_order
-                    .insert(key.clone(), (n.into(), public.clone()));
-                world.rows.insert(key, row);
-            }
-            let facts = [Atom::User("viewer".into())];
-            let display = Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
-            let session =
-                Session::authenticated("viewer".into(), public, display.clone(), vec![], vec![], 0);
-            let (bindings, authority) = Default::default();
-            let eval = Evaluator::new(&page, &world, &session, &identity, &bindings, &authority);
-            let request = BrowserSubscription {
-                id: 1,
-                space: vec![2; 32],
-                instance: vec![3; 32],
-                plan: page.hash(),
-                view,
-                params: vec![],
-                window: Default::default(),
-            };
-            let image = window(&eval, &request, &display, &mut labels).unwrap();
-            let home = has_home.then(|| {
-                Arc::new(Home {
-                    assets: home.clone(),
-                    identity: SpaceIdentity::new(&[4; 32]),
-                    reads: Default::default(),
-                })
-            });
-            let mut host = Host {
-                assets: assets.clone(),
-                home: home.clone(),
-                lookups: 0,
-                mounts: vec![],
-            };
-            let collected = collect(
-                &mut host,
-                &eval,
-                &request,
-                &display,
-                &image,
-                &mut labels,
-                0,
-                0,
-                Default::default(),
-                &|_: &LabelDictionary| None,
-                &mut Default::default(),
-            );
-            assert!(collected.is_some());
+        for (rows, has_root) in [(1, true), (3, true), (3, false)] {
+            let host = composed(PAGE, rows, has_root);
             let mut shown: Vec<_> = host.mounts.iter().map(texts).collect();
             shown.sort();
             // A failed lookup leaves out the part that needs it.
             let mut expected = vec![vec!["Grace".into(), "last".into()]];
             for row in (0..rows).map(|n| format!("row {n}")) {
                 expected.push(vec![row.clone()]);
-                if has_home {
+                if has_root {
                     expected.extend([vec!["Ada".into(), row], vec!["Ada".into()]]);
                     expected.push(vec!["Ada".into()]);
                 }
             }
-            if has_home {
+            if has_root {
                 expected.push(vec!["Ada".into()]);
             }
             expected.sort();
             assert_eq!(shown, expected);
             // One lookup for the part of a row, and one for `Inner` in each of
             // the three parts that contain it.
-            let reads = home.map(|home| home.reads.load(Ordering::Relaxed));
-            let expected = if has_home { (4, Some(4)) } else { (3, None) };
+            let reads = host.root.map(|root| root.reads.load(Ordering::Relaxed));
+            let expected = if has_root { (4, Some(4)) } else { (3, None) };
             assert_eq!((host.lookups, reads), expected, "{rows} rows");
         }
+    }
+
+    #[test]
+    fn a_page_keeps_what_a_limited_number_of_parts_look_up() {
+        let count = SharedParts::MAX_CONTEXTS + 2;
+        let mut source = String::from(
+            r#"
+import {pattern,UI,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
+type Named = {text:string;name?:Wish<string,"space","title">};
+"#,
+        );
+        let mut content = String::new();
+        for n in 0..count {
+            source += &format!(
+                "const P{n} = pattern((s:PatternState<Named>)=>({{[UI]:<b>{{s.text}}{{s.name}}{n}</b>}}));\n"
+            );
+            content += &format!("<P{n} text={{row.text}}/>");
+        }
+        source += &format!(
+            "export const Page = pattern((s:PatternState<{{rows:Default<{{text:string}}[],[]>}}>)=>({{\
+             [UI]:<ul>{{s.rows.map(row=><li>{content}</li>)}}</ul>}}));"
+        );
+        let host = composed(&source, 3, true);
+        let named = |mount: &&views::Mount| texts(mount).contains(&"Ada".to_owned());
+        assert_eq!(host.mounts.iter().filter(named).count(), 3 * count);
+        // The two parts beyond the limit look the name up in every row.
+        assert_eq!(host.lookups, SharedParts::MAX_CONTEXTS + 2 * 3);
     }
 
     #[test]
