@@ -521,9 +521,10 @@ struct Welcome {
   A session that did not list the feature of a new answer (CONN-6) gets the
   general one.
 
-Of CONN-27, the browser shell connects again by itself after a lost
-connection, `restart` and `expired`, and keeps its views and their events
-while it does. Its own wait has the bounds above, but it makes the first
+A part of CONN-27 is built. A page of the browser shell that shows a pattern
+connects again by itself after a lost connection, `restart` and `expired`. It
+keeps its views and their events while it does, and goes on after
+`unavailable`. Its own wait has the bounds above, but it makes the first
 attempt at once and adds no random time. The rest of CONN-27, and CONN-28, are
 not built.
 
