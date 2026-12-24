@@ -22,10 +22,13 @@ fn body(parameters: Vec<TypeId>, instructions: Vec<Instruction>) -> Block {
 }
 
 /// A plan whose first function holds each kind of local number, also in every
-/// kind of nested block. `others` entries of each table precede its own.
+/// kind of nested block. `others` entries of each table precede its own, and
+/// as many fields precede the one that it reads from a record.
 fn plan(others: u32) -> ExecutablePlan {
     let ty = |n: u32| TypeId(others + n);
     let (number, row, reference, signature) = (ty(0), ty(1), ty(2), ty(3));
+    let (record, point) = (ty(4), ty(5));
+    let slot = others;
     let mut types = vec![TypeDef::Bool; others as usize];
     types.extend([
         TypeDef::Number,
@@ -39,7 +42,29 @@ fn plan(others: u32) -> ExecutablePlan {
             parameters: vec![row, reference],
             result: number,
         },
+        TypeDef::Record {
+            fields: (0..=slot).map(|n| (n, field(number))).collect(),
+        },
+        TypeDef::Record {
+            fields: [(0, field(number))].into(),
+        },
+        TypeDef::Array { element: number },
+        TypeDef::Set { element: number },
+        TypeDef::Optional { value: number },
+        TypeDef::Available { value: number },
+        TypeDef::Map {
+            key: number,
+            value: number,
+        },
+        TypeDef::Union {
+            cases: [(0, point), (1, number)].into(),
+        },
+        TypeDef::Vector {
+            source: VectorSource::Effect { sink: EffectId(1) },
+        },
     ]);
+    let mut names: Vec<Text> = (0..slot).map(|n| format!("a{n}").as_str().into()).collect();
+    names.push("read".into());
     let mut constants = vec![
         Constant::Value {
             ty: TypeId(0),
@@ -65,6 +90,30 @@ fn plan(others: u32) -> ExecutablePlan {
         dot_all: false,
         unicode: false,
     });
+    // Shapes 7 to 13 each contain the one before, and 7 contains the scalar.
+    let inside = |n: u32| ConstantId(others + n);
+    let shapes = [
+        JsonShape::Record {
+            fields: vec![JsonField {
+                name: "x".into(),
+                shape: inside(5),
+            }],
+        },
+        JsonShape::Array { element: inside(7) },
+        JsonShape::Optional { value: inside(8) },
+        JsonShape::Nullable { value: inside(9) },
+        JsonShape::Tuple {
+            elements: vec![inside(10)],
+        },
+        JsonShape::Union {
+            cases: vec![inside(11)],
+        },
+        JsonShape::Tagged {
+            tag: "kind".into(),
+            cases: vec![inside(12)],
+        },
+    ];
+    constants.extend(shapes.map(|shape| Constant::Json { ty: number, shape }));
     let constant = |n: u32| Instruction {
         result: Some(number),
         operation: Operation::Constant {
@@ -106,7 +155,7 @@ fn plan(others: u32) -> ExecutablePlan {
         }),
         step(Operation::Loop {
             initial: vec![VALUE],
-            body: Box::new(body(vec![number], vec![library(5), library(6)])),
+            body: Box::new(body(vec![number], vec![library(13), library(6)])),
         }),
         step(Operation::Call {
             function: FunctionId(called),
@@ -121,11 +170,31 @@ fn plan(others: u32) -> ExecutablePlan {
             value: VALUE,
             requirement: PolicyId(others),
         }),
+        step(Operation::Library {
+            op: LibraryOpId::member(LibraryOpId::MEMBER_VALUE, reference, ExportFieldId(1))
+                .unwrap(),
+            arguments: vec![VALUE],
+            regex: None,
+        }),
+        Instruction {
+            result: Some(record),
+            operation: Operation::RecordNew {
+                fields: vec![RecordEntry {
+                    field: slot,
+                    value: VALUE,
+                }],
+            },
+        },
+        // Two parameters and nine results precede the record.
+        step(Operation::RecordGet {
+            record: ValueId(11),
+            field: slot,
+        }),
     ];
     let function = |body: Block, calls: &[u32]| Function {
         signature,
         kind: FunctionKind::Pure,
-        locals: vec![number],
+        locals: (0..=12).filter(|n| *n != 3).map(ty).collect(),
         body,
         effects: EffectSummary::default(),
         calls: calls.iter().map(|&n| FunctionId(n)).collect(),
@@ -174,7 +243,10 @@ fn plan(others: u32) -> ExecutablePlan {
         templates: Default::default(),
         sub_plans: Default::default(),
         labels: Default::default(),
-        interface: Default::default(),
+        interface: InterfaceDef {
+            record_names: [(record, names), (point, vec!["x".into()])].into(),
+            ..Default::default()
+        },
     }
 }
 
@@ -226,17 +298,80 @@ fn every_part_that_a_local_number_stands_for_counts() {
         };
     }));
     assert!(!same(|plan| plan.constants.swap(7, 8)));
+    // A shape inside six others, and each of those.
+    assert!(!same(|plan| {
+        if let Constant::Json { shape, .. } = &mut plan.constants[7] {
+            *shape = JsonShape::Literals { values: vec![] };
+        }
+    }));
+    for n in 9..=15 {
+        assert!(!same(|plan| {
+            if let Constant::Json { shape, .. } = &mut plan.constants[n] {
+                *shape = JsonShape::Scalar;
+            }
+        }));
+    }
+    assert!(!same(|plan| {
+        if let Constant::Json {
+            shape: JsonShape::Record { fields },
+            ..
+        } = &mut plan.constants[9]
+        {
+            fields[0].name = "y".into();
+        }
+    }));
     assert!(!same(|plan| {
         if let Constant::Regex { source, .. } = &mut plan.constants[8] {
             *source = "b".into();
         }
     }));
-    assert!(!same(|plan| plan.constants.truncate(8)));
+    assert!(!same(|plan| plan.constants.truncate(7)));
     // The type of a read, of a variable, and of a parameter.
     assert!(!same(|plan| {
         plan.functions[2].body.instructions[0].result = Some(TypeId(0));
     }));
-    assert!(!same(|plan| plan.functions[2].locals = vec![TypeId(0)]));
+    assert!(!same(|plan| plan.functions[2].locals[0] = TypeId(0)));
+    // The types inside each kind of container.
+    for (n, changed) in [
+        (8, TypeDef::Array { element: TypeId(0) }),
+        (9, TypeDef::Set { element: TypeId(0) }),
+        (10, TypeDef::Optional { value: TypeId(0) }),
+        (11, TypeDef::Available { value: TypeId(0) }),
+        (
+            12,
+            TypeDef::Map {
+                key: TypeId(2),
+                value: TypeId(0),
+            },
+        ),
+        (
+            13,
+            TypeDef::Union {
+                cases: [(0, TypeId(7)), (1, TypeId(0))].into(),
+            },
+        ),
+        (
+            14,
+            TypeDef::Vector {
+                source: VectorSource::Effect { sink: EffectId(2) },
+            },
+        ),
+    ] {
+        assert!(!same(|plan| plan.types[n] = changed), "type {n}");
+    }
+    assert!(!same(|plan| plan.types.truncate(14)));
+    // The name of a field in a case, and of the field that it reads.
+    for ty in [6, 7] {
+        assert!(!same(|plan| {
+            let names = plan.interface.record_names.get_mut(&TypeId(ty)).unwrap();
+            *names.last_mut().unwrap() = "other".into();
+        }));
+    }
+    assert!(!same(|plan| {
+        if let Operation::RecordGet { field, .. } = operation(plan, 10) {
+            *field = 0;
+        }
+    }));
     assert!(!same(|plan| plan.functions[2].locals.clear()));
     for ty in [2, 4] {
         assert!(!same(|plan| {
@@ -263,4 +398,61 @@ fn every_part_that_a_local_number_stands_for_counts() {
             field: OTHER,
         };
     }));
+}
+
+#[test]
+fn plans_that_pair_their_functions_in_many_ways_are_refused() {
+    // Each function calls the next one of a cycle. The cycles have no common
+    // length, so the comparison would visit each pair of their functions.
+    let cycle = |length: u32| {
+        let mut plan = plan(0);
+        let mut function = plan.functions[1].clone();
+        let own = plan.functions.len() as u32;
+        for n in 0..length {
+            function.body.instructions[0].operation = Operation::Call {
+                function: FunctionId(own + (n + 1) % length),
+                arguments: vec![VALUE],
+            };
+            plan.functions.push(function.clone());
+        }
+        (plan, FunctionId(own))
+    };
+    let ((old, from), (new, to), (long, start)) = (cycle(2), cycle(3), cycle(101));
+    let check = |a: &ExecutablePlan, x, b: &ExecutablePlan, y| {
+        same_function(&PlanSchema::unchecked(a), x, &PlanSchema::unchecked(b), y)
+    };
+    assert!(check(&old, from, &new, to));
+    let (other, second) = cycle(100);
+    assert!(!check(&other, second, &long, start));
+}
+
+#[test]
+fn an_identity_is_compared_by_what_its_key_computes() {
+    let (old, mut new) = (plan(0), plan(2));
+    let (a, b) = (SiteId([1; 32]), SiteId([2; 32]));
+    let (x, y) = (FunctionId(0), FunctionId(2));
+    let kinds: [fn(FunctionId, SiteId) -> ElementIdentity; 3] = [
+        |key, site| ElementIdentity::Group { key, site },
+        |key, site| ElementIdentity::Distinct { key, site },
+        |key, site| ElementIdentity::SubKey {
+            from: NodeId(0),
+            key,
+            site,
+        },
+    ];
+    let check = |new: &ExecutablePlan, x: &ElementIdentity, y: &ElementIdentity| {
+        let (old, new) = (PlanSchema::unchecked(&old), PlanSchema::unchecked(new));
+        same_identity(&old, x, &new, y)
+    };
+    for kind in kinds {
+        assert!(check(&new, &kind(x, a), &kind(y, a)));
+        assert!(!check(&new, &kind(x, a), &kind(y, b)));
+        assert!(!check(&new, &kind(x, a), &ElementIdentity::Untraced));
+    }
+    let node = |n| ElementIdentity::Input { from: NodeId(n) };
+    assert!(check(&new, &node(0), &node(0)) && !check(&new, &node(0), &node(1)));
+    new.functions[2].body.instructions.clear();
+    for kind in kinds {
+        assert!(!check(&new, &kind(x, a), &kind(y, a)));
+    }
 }

@@ -1172,13 +1172,14 @@ fn same_query(old: &PlanSchema<'_>, from: QueryId, new: &PlanSchema<'_>, to: Que
     if old.hash() == new.hash() && from == to {
         return true;
     }
-    a.identity == b.identity
+    order::same_identity(old, &a.identity, new, &b.identity)
         && a.row_set_mode == b.row_set_mode
         && same_parameters(old, &a.parameters, new, &b.parameters)
         && same_order(old, a, new, b)
 }
 
-// Compares the order independently of the input edge's local row type.
+// Compares the sorts and windows of two queries. A list that one function
+// sorts, without a node of its own for it, is not compared.
 fn same_order(old: &PlanSchema<'_>, a: &QueryDef, new: &PlanSchema<'_>, b: &QueryDef) -> bool {
     fn rules(query: &QueryDef) -> Vec<&Operator> {
         let operators = query.nodes.iter().map(|node| &node.operator);
