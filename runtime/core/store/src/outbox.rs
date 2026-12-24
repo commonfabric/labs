@@ -453,6 +453,24 @@ pub fn attempt(store: &Store, id: RequestId, number: u32) -> Result<Option<Attem
         .transpose()
 }
 
+fn response(store: &Store, id: RequestId) -> Result<Option<ResponseEvent>> {
+    let mut rows = store.db().query(
+        "SELECT ingress,response,label FROM outbox_responses WHERE request_id=?",
+        [id],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get(2)?)),
+    )?;
+    rows.pop()
+        .map(|(ingress, bytes, label)| {
+            Ok(ResponseEvent {
+                request_id: id,
+                ingress: ingress as u64,
+                response: decode(&bytes)?,
+                label,
+            })
+        })
+        .transpose()
+}
+
 fn egress(store: &Store, id: RequestId, attempt: u32) -> Result<Option<Egress>> {
     store
         .db()
@@ -588,8 +606,12 @@ impl Outbox {
     /// Resolves the input of a queued response without overloading the
     /// handler's instance or owning row with the request identifier.
     pub fn response_for_ingress(&self, ingress: u64) -> Result<Option<ResponseEvent>> {
-        let key = self
-            .store()
+        Self::lookup_response(self.store(), ingress)
+    }
+
+    /// Does the same during a writer turn without opening a second dispatcher.
+    pub fn lookup_response(store: &Store, ingress: u64) -> Result<Option<ResponseEvent>> {
+        let key = store
             .db()
             .query(
                 "SELECT request_id FROM outbox_responses WHERE ingress=?",
@@ -598,27 +620,13 @@ impl Outbox {
             )?
             .pop();
         match key {
-            Some(id) => self.response(id),
+            Some(id) => response(store, id),
             None => Ok(None),
         }
     }
 
     pub fn response(&self, id: RequestId) -> Result<Option<ResponseEvent>> {
-        let mut rows = self.store().db().query(
-            "SELECT ingress,response,label FROM outbox_responses WHERE request_id=?",
-            [id],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get(2)?)),
-        )?;
-        rows.pop()
-            .map(|(ingress, bytes, label)| {
-                Ok(ResponseEvent {
-                    request_id: id,
-                    ingress: ingress as u64,
-                    response: decode(&bytes)?,
-                    label,
-                })
-            })
-            .transpose()
+        response(self.store(), id)
     }
 
     pub fn cancel(&mut self, id: RequestId) -> Result<bool> {

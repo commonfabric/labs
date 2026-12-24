@@ -446,17 +446,6 @@ fn people_ask_a_model_in_their_own_spaces() {
     host.page(3, &response)
         .shows("Answer to Why is the sky blue?");
 
-    // The server ends while the model works.
-    provider.silent.store(true, Ordering::SeqCst);
-    let page = host.page(1, &response);
-    ask(&host, 1, &instance, "And at night?");
-    drop(page);
-    host.server = None;
-    provider.silent.store(false, Ordering::SeqCst);
-    host.restart();
-    host.page(1, &response).shows("Answer to And at night?");
-    provider.receives("And at night?");
-
     // A new version of the pattern uses the same service.
     let source = fs::read_to_string(LLM).unwrap();
     let changed = source.replace("Your Question:", "You asked:");
@@ -465,6 +454,16 @@ fn people_ask_a_model_in_their_own_spaces() {
     let page = host.page(1, &response);
     ask(&host, 1, &instance, "And on Mars?");
     page.shows("Answer to And on Mars?");
+
+    // The server ends while the model works.
+    provider.silent.store(true, Ordering::SeqCst);
+    ask(&host, 1, &instance, "And at night?");
+    drop(page);
+    host.server = None;
+    provider.silent.store(false, Ordering::SeqCst);
+    host.restart();
+    host.page(1, &response).shows("Answer to And at night?");
+    provider.receives("And at night?");
     provider.received_nothing_else();
 }
 
@@ -514,7 +513,7 @@ fn a_service_that_everyone_can_read_takes_requests_only_from_public_spaces() {
     provider.receives("POST /board?room=1 HTTP/1.1\nHello");
 
     // The answer that the space has stays there when it is private again.
-    host.done(1, &["revoke", &space, "everyone"]);
+    host.done(1, &["revoke", &space, "everyone", "--confirm-stdin"]);
     host.page(1, &weather).shows("Sunny");
     provider.received_nothing_else();
 }
@@ -536,7 +535,7 @@ fn a_page_shows_an_answer_after_its_maker_has_left_the_space() {
     provider.silent.store(true, Ordering::SeqCst);
     host.ask(1, &instance, "Who are you?");
     provider.receives("Who are you?");
-    host.done(1, &["revoke", space, &did(2)]);
+    host.done(1, &["revoke", space, &did(2), "--confirm-stdin"]);
     provider.silent.store(false, Ordering::SeqCst);
     page.shows("Answer to Q: Who are you?");
 
@@ -547,11 +546,17 @@ fn a_page_shows_an_answer_after_its_maker_has_left_the_space() {
     provider.received_nothing_else();
 }
 
-/// The operator takes the service away while it works on an answer.
+/// The operator takes one of two services away while it works on an answer.
 #[test]
 fn a_request_waits_until_its_service_is_back() {
     let provider = Provider::start();
-    let mut host = Host::start(&provider, json!({ "model": model(&provider) }));
+    let other = json!({
+        "kind": "http",
+        "address": format!("http://{}/", provider.address),
+        "recipient": "deployment",
+    });
+    let both = json!({ "model": model(&provider), "http": other });
+    let mut host = Host::start(&provider, both.clone());
     let (_, instance) = host.install(1, &host.file(ANSWER));
     let answer = format!("{instance}/answer");
     let page = host.page(1, &answer);
@@ -564,13 +569,13 @@ fn a_request_waits_until_its_service_is_back() {
     host.server = None;
     provider.silent.store(false, Ordering::SeqCst);
 
-    host.configure(json!({}));
+    host.configure(json!({ "http": other }));
     host.restart();
     host.page(1, &answer).shows("failed: MissingService");
     host.logs("wait for a service that this server no longer has");
     provider.received_nothing_else();
 
-    host.configure(json!({ "model": model(&provider) }));
+    host.configure(both);
     host.restart();
     host.page(1, &answer).shows("Answer to Q: Who are you?");
     provider.receives("Who are you?");
@@ -598,8 +603,8 @@ fn the_log_names_what_a_person_does_not_see() {
 
     let other = ANSWER.replace("prompt:", "model: \"huge\", prompt:");
     assert_ne!(ANSWER, other);
-    let (_, instance) = host.install(1, &host.file(&other));
-    host.page(1, &format!("{instance}/answer"))
+    let (_, instance) = host.install(2, &host.file(&other));
+    host.page(2, &format!("{instance}/answer"))
         .shows("failed: Destination");
     host.logs("to the service \"model\": its \"models\" do not list the one");
     let logged = host.logged.borrow().concat();

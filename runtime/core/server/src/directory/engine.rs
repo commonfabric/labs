@@ -1334,10 +1334,8 @@ impl Live {
                 .ok()
                 .is_none_or(|id| self.inspect_plan(peer, id, |_, _| ()).is_none())
         {
-            peer.refuse(&crate::http::socket::Request::View(
-                message,
-                Default::default(),
-            ));
+            let request = crate::http::socket::Request::View(message, Default::default());
+            self.refuse(peer, &request, None);
             return Ok(self);
         }
         let target = target.map(<[u8; 32]>::try_from).transpose()?;
@@ -3070,6 +3068,72 @@ mod recovery {
         Ok(())
     }
 
+    /// LIFE-98. One turn reads at most 16 responses. More than that can wait
+    /// for a plan, and a response after them still runs.
+    #[tokio::test]
+    async fn responses_that_wait_for_their_plan_do_not_hold_up_another() -> HostResult<()> {
+        use super::super::routing::tests::{RuleSpace, connect};
+        use commonfabric_core_store::events::pending_internal;
+        use commonfabric_core_verify::PlanRejection;
+
+        const CODE: &str = r#"
+import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {count:Default<number,0>}
+const add=handler<void,State>((_,s)=>{s.count=s.count+1;});
+export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count}));"#;
+        let host =
+            crate::lifecycle::Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let space = RuleSpace::install(&directory, &peer, CODE, |_| ()).await?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        turn.slot.update(|mut live| {
+            let mut store = live.core.into_store()?;
+            let refused = PlanHash(space.hash);
+            let gone = PlanHash([0; 32]);
+            for plan in std::iter::repeat_n(refused, 17).chain([gone]) {
+                let root = Instance {
+                    id: commonfabric_core_ir::identity::Id::from_bytes(space.instance),
+                    lineage: commonfabric_core_ir::plan::LineageId([0; 32]),
+                    plan,
+                    owner: None,
+                };
+                store = suspend_connector(store, peer.session.principal, root, None)?.0;
+            }
+            assert!(store.read(pending_internal)?.is_empty());
+            live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
+            shared.policy.configure(&mut live.core);
+            live.application.plans = Default::default();
+            live.application
+                .plans
+                .refuse(refused, PlanRejection::SizeLimit);
+            live.application.pending = true;
+            Ok(live)
+        })?;
+        shared.deliver(turn);
+        let delivery = async {
+            loop {
+                let turn = shared.turn(space.id).await.unwrap();
+                if turn.slot.delivering.is_none() {
+                    return turn;
+                }
+                drop(turn);
+                tokio::task::yield_now().await;
+            }
+        };
+        let turn = tokio::time::timeout(std::time::Duration::from_secs(60), delivery).await?;
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        assert_eq!(store.read(pending_internal)?.len(), 17);
+        Ok(())
+    }
+
     /// Delivers `responses` and sends `requests`, which get no answer. Returns how
     /// many responses are left and how many requests were sent each time that a
     /// waiting event gets the space, until the delivery has nothing left to do.
@@ -3190,6 +3254,11 @@ mod recovery {
     #[tokio::test]
     async fn engine_event_follows_a_no_op_connector_response() -> HostResult<()> {
         exercise(Case::Connector)
+    }
+
+    #[tokio::test]
+    async fn a_reply_waits_while_the_plan_of_its_instance_is_refused() -> HostResult<()> {
+        exercise(Case::RefusedReply)
     }
 
     #[test]
@@ -3386,6 +3455,7 @@ mod recovery {
         Harness,
         Automatic,
         Connector,
+        RefusedReply,
         Batch,
         Edits,
         Publication,
@@ -4360,6 +4430,58 @@ mod recovery {
             assert!(
                 matches!(ServerMessage::decode(&second.try_recv()?.0)?,ServerMessage::Frame(frame) if !frame.deltas.is_empty())
             );
+            return Ok(());
+        }
+        if matches!(case, Case::RefusedReply) {
+            let mut turn = shared.available(id).unwrap();
+            let batch = |live: &Live| {
+                let positions = live.core.store().read(|s| s.image_positions())?;
+                HostResult::Ok(positions.batch)
+            };
+            let mut suspended = None;
+            let mut sent = 0;
+            for refused in [true, false] {
+                turn.slot.update(|mut live| {
+                    live.application.plans = Default::default();
+                    if refused {
+                        let store = live.core.into_store()?;
+                        let (store, dispatcher, previous) =
+                            suspend_connector(store, principal, root, None)?;
+                        suspended = Some((dispatcher, previous));
+                        live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
+                        shared.policy.configure(&mut live.core);
+                        sent = batch(&live)?;
+                        let reason = commonfabric_core_verify::PlanRejection::SizeLimit;
+                        live.application.plans.refuse(hash, reason);
+                    }
+                    live.drive_connectors(
+                        &shared.policy,
+                        &mut suspended,
+                        std::task::Waker::noop(),
+                        &mut None,
+                        &mut None,
+                    )
+                })?;
+                let live = turn.slot.live.as_mut().unwrap();
+                assert_eq!(batch(live)?, sent + u64::from(!refused));
+                // The reply reads the batch that sent its request, however long
+                // it waits. Afterwards nothing keeps that batch.
+                for _ in 0..=sent {
+                    live.core.retain_outcomes(i64::MAX, 0)?;
+                }
+                let floor = live.core.store().read(log::history_floor)?;
+                assert_eq!(floor > sent, !refused);
+                // The request is settled only when its receiver could run.
+                let path = super::super::sharded_path(&dir.path().join("data"), id);
+                let db = rusqlite::Connection::open(path.join("space.sqlite"))?;
+                let settled: bool = db.query_row(
+                    "SELECT count(*) = 1 FROM events JOIN outbox_responses USING(ingress)
+                     WHERE outcome IS NOT NULL",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(settled, !refused);
+            }
             return Ok(());
         }
         if matches!(case, Case::Automatic) {

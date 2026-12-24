@@ -102,30 +102,24 @@ pub(super) fn resolve(
     id: RuleId,
     time: i64,
 ) -> Option<(Site, PrincipalId, Binding)> {
-    let application = &live.application;
-    application.verified(Some(live.core.store()), installed, |verified| {
-        let creator = live.core.instance_creator(Id::from_bytes(instance))?;
-        let roles = SpaceRoles::new(live.core.store().members());
-        let asks = roles.asks_for_pages(creator)?;
-        let (site, service) = find_site(verified, instance, id, &application.effects).ok()?;
-        let rate = verified.executable().rules[&id].budget.effects;
-        let sends = service.spec.repeatable && service.spec.serves(&roles);
-        sends.then(|| (site, asks, bind(&service, asks, rate, time)))
-    })
+    let creator = live.core.instance_creator(Id::from_bytes(instance))?;
+    let roles = SpaceRoles::new(live.core.store().members());
+    let asks = roles.asks_for_pages(creator)?;
+    let verified = installed.plan.verified();
+    let (site, service) = find_site(&verified, instance, id, &live.application.effects).ok()?;
+    let rate = verified.executable().rules[&id].budget.effects;
+    let sends = service.spec.repeatable && service.spec.serves(&roles);
+    sends.then(|| (site, asks, bind(&service, asks, rate, time)))
 }
 
 /// Finds the site whose requests this handler answers. Neither the service nor
 /// the person for whom a request was sent is needed for its answer.
 pub(super) fn answered_by(
-    live: &Live,
     installed: &InstancePlan,
     instance: [u8; 32],
     receiver: u32,
 ) -> Option<Site> {
-    live.application
-        .verified(Some(live.core.store()), installed, |verified| {
-            Site::answered_by(verified, instance, receiver)
-        })
+    Site::answered_by(&installed.plan.verified(), instance, receiver)
 }
 
 /// Finds where a page's requests go. Without a service, nothing names their
@@ -299,21 +293,7 @@ impl Activation {
         labels: &mut LabelDictionary,
         fuel: &mut u64,
     ) -> Result<Vec<Datum>, ReasonClass> {
-        execution
-            .verified(&self.installed, |verified| {
-                Some(self.checked_arguments(verified, execution, reader, labels, fuel))
-            })
-            .unwrap_or(Err(ReasonClass::Invalid))
-    }
-
-    fn checked_arguments(
-        &self,
-        verified: &commonfabric_core_exec::VerifiedPlan,
-        execution: &Execution,
-        reader: &Reader,
-        labels: &mut LabelDictionary,
-        fuel: &mut u64,
-    ) -> Result<Vec<Datum>, ReasonClass> {
+        let verified = &self.installed.plan.verified();
         let mut viewer = execution
             .project_for(
                 reader.actor,
