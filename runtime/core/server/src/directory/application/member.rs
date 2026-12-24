@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    exec_core::{MemberInput, install},
+    exec_core::{MemberInput, bound_columns, install, missing_singletons},
     http::PlanAssets,
 };
 use commonfabric_core_exec::{
@@ -43,7 +43,7 @@ impl Members {
             if instance.plan != hash {
                 continue;
             }
-            let seed = install::local_bindings(store, &plan)?;
+            let seed = install::local_bindings(store, &plan, hash)?;
             for (input, binding) in seed.members {
                 collections.insert((hash, InputId(input)), binding);
             }
@@ -146,7 +146,8 @@ struct ProviderRead<'a> {
 }
 
 impl ProviderRead<'_> {
-    // Missing and denied inputs both withhold the provider's support rows.
+    // A missing shared row and a denied input both withhold the provider's
+    // support rows.
     fn inputs(
         &self,
         hash: PlanHash,
@@ -167,6 +168,7 @@ impl ProviderRead<'_> {
         let ui = Ui {
             inputs: Some(inputs.clone()),
             edits: Default::default(),
+            returned: Default::default(),
         };
         let provider = catalog.assets.entries[&hash].installed.verified();
         let view = request
@@ -220,7 +222,7 @@ fn world(
     actor: PrincipalId,
     labels: &mut LabelDictionary,
 ) -> Option<World> {
-    let mut rows = vec![];
+    let mut rows: Vec<ConfirmedRow> = vec![];
     let user = request.viewer.encode_utf16().collect::<Vec<_>>();
     for relation in policy
         .inputs
@@ -245,9 +247,13 @@ fn world(
                 partition,
             },
         );
-        let row = snapshot
-            .get(RelationKey { lineage, relation }, id.as_bytes())
-            .ok()??;
+        let row = snapshot.get(RelationKey { lineage, relation }, id.as_bytes());
+        let Some(row) = row.ok()? else {
+            if scope == Scope::PerUser {
+                continue;
+            }
+            return None;
+        };
         if (scope == Scope::PerSpace && row.partition != 0)
             || (scope == Scope::PerUser
                 && (row.partition != policy.partition || row.owner != actor.0))
@@ -263,6 +269,16 @@ fn world(
             row: row.into(),
         });
     }
+    // The store has no row of a person who has not written one.
+    let held = |key: RelationKey, _: &[u8; 32]| {
+        let mut relations = rows.iter().map(|row| row.relation);
+        Ok(relations.any(|relation| relation == key.relation))
+    };
+    let bindings = snapshot.bindings(Id::from_bytes(policy.instance)).ok()?;
+    let bound = bound_columns(&policy.inputs, &bindings);
+    let identity = request.identity;
+    let missing = missing_singletons(identity, plan, policy, &bound, actor, store, held);
+    rows.extend(missing.ok()?);
     labels.advance_positions(policy.position).ok()?;
     let mut classes = BTreeMap::new();
     for class in policy

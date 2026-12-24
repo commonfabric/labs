@@ -5,11 +5,12 @@ use super::{Peer, create::Live};
 use crate::{auth::hex, lifecycle::now, plans::ReviewCrypto, protocol::EventMessage};
 use commonfabric_core_abi::space::{Nonce, Review, TemplateReview};
 use commonfabric_core_exec::{cfc::ReviewTarget, space_instance::SpaceVerbId};
-use commonfabric_core_ir::plan::{HandlerId, PlanHash, VerbId, ViewId};
+use commonfabric_core_ir::plan::{ExecutablePlan, HandlerId, PlanHash, VerbId, ViewId};
 use commonfabric_core_kernel::trusted::{
     self, Action, Binding, NonceRecord, Refusal, ReviewState, SignedGesture, Transaction, Values,
 };
 use serde::Deserialize;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "lowercase")]
@@ -63,17 +64,10 @@ fn exported_review_ignores_a_colliding_handler_number() {
     plan.handlers.insert(HandlerId(7), handler.clone());
     handler.exported_verb = Some(VerbId(7));
     plan.handlers.insert(HandlerId(8), handler);
-    let installed = super::views::InstancePlan {
-        plan: plan.into(),
-        hash: PlanHash([1; 32]),
-        existence: Default::default(),
-        ui: None,
-        branch: None,
-        lock: None,
-    };
+    let hash = PlanHash([1; 32]);
     let policy = super::CreationPolicy {
         reviewed_actions: vec![Surface {
-            plan: hex(&installed.hash.0),
+            plan: hex(&hash.0),
             kind: SurfaceKind::Verb,
             verb: 7,
             template: hex(&[2; 32]),
@@ -83,8 +77,8 @@ fn exported_review_ignores_a_colliding_handler_number() {
         }],
         ..Default::default()
     };
-    assert!(!policy.requires_review(&installed, HandlerId(7)));
-    assert!(policy.requires_review(&installed, HandlerId(8)));
+    assert!(!policy.requires_review(hash, &plan, HandlerId(7)));
+    assert!(policy.requires_review(hash, &plan, HandlerId(8)));
 }
 
 #[test]
@@ -193,21 +187,34 @@ impl super::CreationPolicy {
     /// Both wire identities of an exported handler share its deployment policy.
     pub(super) fn requires_review(
         &self,
-        installed: &super::views::InstancePlan,
+        hash: PlanHash,
+        plan: &ExecutablePlan,
         handler: HandlerId,
     ) -> bool {
-        installed.plan.interface.reviewed_writers.contains(&handler)
-            || installed
-                .plan
+        plan.interface.reviewed_writers.contains(&handler)
+            || plan
                 .handlers
                 .get(&handler)
                 .and_then(|h| h.exported_verb)
-                .is_some_and(|verb| self.reviews(installed.hash, verb))
+                .is_some_and(|verb| self.reviews(hash, verb))
     }
 
     /// Whether an exported verb needs a gesture for a deployment surface.
     pub(super) fn reviews(&self, plan: PlanHash, verb: VerbId) -> bool {
         self.surface(plan, verb.0, None).is_some()
+    }
+
+    /// The exported verbs for which the deployment configured a surface. The
+    /// decisions on agent proposals, which `reviews` includes, are not in it.
+    pub(super) fn reviewed_verbs(&self) -> BTreeSet<(PlanHash, VerbId)> {
+        let verbs = self.reviewed_actions.iter();
+        let verbs = verbs.filter(|surface| surface.kind == SurfaceKind::Verb);
+        verbs
+            .filter_map(|surface| {
+                let plan = crate::auth::decode_hex(&surface.plan)?;
+                Some((PlanHash(plan), VerbId(surface.verb)))
+            })
+            .collect()
     }
 
     /// Applies the same policy at challenge and commit. A configured binding
@@ -949,16 +956,17 @@ impl Live {
         let expires = gesture_time_ms
             .checked_add(peer.verified.validity as i64)
             .ok_or(invalid)?;
-        if !(gesture_time_ms..=expires).contains(&time) {
+        // The device signed the time of the gesture. This bounds how old that
+        // may be, and admission how far ahead it may lie (CALL-6).
+        if time > expires {
             return Err(invalid.into());
         }
         // The executor consumes this claim in the space transaction. Its key
-        // carries the signed timestamp and a digest of this exact transcript.
+        // is the digest of this exact transcript.
         let payload = envelope
             .payload(anchor, None, commonfabric_core_identity::sha256)
             .map_err(|_| invalid)?;
-        let mut nonce = commonfabric_core_identity::sha256(&payload);
-        nonce[..8].copy_from_slice(&gesture_time_ms.to_le_bytes());
+        let nonce = commonfabric_core_identity::sha256(&payload);
         let db = super::restore::space_writer(self.core.store().path())
             .map_err(commonfabric_core_store::binding::Error::Sqlite)?;
         db.execute(

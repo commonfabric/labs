@@ -30,6 +30,8 @@ reference in `patterns-legacy/`.
 `deno task compare-row-plans` runs where a change reaches the compiler. It
 compiles the patterns of the base commit with that commit's compiler and with
 the changed one, and writes how the plans differ into the job summary, by kind.
+Beside `patterns/` it reads the directories of `base/pattern-language/survey/`
+that tests install, such as `chat-extensions`.
 These also raise a warning: a label that became looser, other writers of a
 field, a lock number that is no longer used, a pattern that one of the
 compilers refuses, and an earlier plan that the verifier now refuses. `code`
@@ -38,9 +40,21 @@ where it cannot compare. It also fails where a plan differs, the changed
 compiler refuses a pattern or the lock of its earlier plan, or its verifier
 refuses an earlier plan, and the change adds no line to the list in
 `runtime/core/compiler/src/version.rs`. It fails as well where a line that the
-base has is missing, changed or moved. It covers pull requests and local
-branches. On `main` it compares nothing, because the base is then the commit
-itself.
+base has is missing, changed or moved.
+
+The new line has to name these effects at its end where an unchanged pattern
+shows them: `confidentiality relaxed`, `integrity relaxed`, `writers`,
+`identifier retired`, `refused`, and `only on one side`. The last one stands for
+a plan that only one of the compilers makes, so its labels and writers were
+compared with nothing. An example is
+`"A list keeps its order. [refused, writers]"`. Naming an effect is enough. It
+records that the effect is intended, and nobody has to approve it. The task
+prints the patterns and the line to use. Where a label of stored data becomes
+looser, it also advises to wait with the merge, because a handler can be refused
+when it writes back a value stored under the old label.
+
+The task covers pull requests and local branches. On `main` it compares nothing,
+because the base is then the commit itself.
 
 Each of these gates fails CI on its own, and none of them run as part of
 `deno task check`:
@@ -92,7 +106,7 @@ Each of these gates fails CI on its own, and none of them run as part of
   function whose `@spec` header hash the snapshot no longer carries or that
   imports past the kernel, a section citation in the Rust decisions or
   harness that the snapshot lacks, more
-  than forty `SPEC-PENDING` markers in the files it governs (`GOVERNED_SOURCE`
+  than sixty `SPEC-PENDING` markers in the files it governs (`GOVERNED_SOURCE`
   in `tasks/check-cfc-correspondence.ts`), or one naming no specs pull request. The specification is private and the snapshot is what crosses:
   `deno task cfc-spec-snapshot` regenerates it from a specs checkout, and labs
   CI never reads the specification itself. A citation written on purpose to

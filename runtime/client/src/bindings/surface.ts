@@ -74,7 +74,8 @@ const css = `
   footer { display:flex; flex-wrap:wrap; gap:.5em; font:13px system-ui }
   [data-peer] { margin-top:.6rem; padding:3px 9px; border-radius:12px;
     background:var(--wash); color:var(--ink); overflow-wrap:anywhere }
-  [role=alert] { font:14px system-ui; color:#a63024 }
+  [role=note], [role=alert] { font:14px system-ui }
+  [role=alert] { color:#a63024 }
 `;
 
 const inks = ["#1065ab", "#9d3478", "#4b6280", "#6c40a4", "#097551"];
@@ -88,13 +89,22 @@ export function surface(host: HTMLElement) {
   const frame = doc.createElement("section");
   const input = doc.createElement("textarea");
   const names = doc.createElement("footer");
+  const note = doc.createElement("div");
+  note.setAttribute("role", "note");
   const alert = doc.createElement("div");
   alert.setAttribute("role", "alert");
   input.rows = 18;
   input.readOnly = true;
   input.maxLength = MAX_TEXT_UNITS;
   frame.append(input);
-  root.replaceChildren(style, frame, names, alert, doc.createElement("slot"));
+  root.replaceChildren(
+    style,
+    frame,
+    names,
+    note,
+    alert,
+    doc.createElement("slot"),
+  );
 
   /** Keeps identical line breaks across resizes, scrolling and soft wrapping. */
   function align() {
@@ -164,6 +174,7 @@ export function surface(host: HTMLElement) {
   return {
     input,
     paint,
+    note,
     alert,
     dispose() {
       resize.disconnect();

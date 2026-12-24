@@ -40,6 +40,11 @@ export interface SubscribeMessage extends Session {
   readonly rows?: boolean;
   /** Permanent field identifiers of the exported row. */
   readonly projection?: readonly number[];
+  /**
+   * The tab's values of the fields that the view reads, encoded as in an event.
+   * A new session starts without them (CLIENT-7).
+   */
+  readonly sessionValues?: Bytes;
 }
 
 /** Moves a subscription's window. */
@@ -135,7 +140,11 @@ export type RefusalMessage =
     readonly requestId: number;
   }
   & (
-    | { readonly reason: "refused"; readonly code?: "not-found" }
+    | {
+      readonly reason: "refused";
+      /** An unavailable instance exists, and the server cannot run its plan. */
+      readonly code?: "not-found" | "unavailable";
+    }
     | {
       readonly reason: "refused";
       readonly code: "budget";

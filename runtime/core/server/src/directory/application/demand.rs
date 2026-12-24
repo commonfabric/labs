@@ -96,10 +96,8 @@ pub(super) fn resolve(
     id: RuleId,
     time: i64,
 ) -> Option<(Site, PrincipalId, Binding)> {
-    let application = &live.application;
-    application.verified(Some(live.core.store()), installed, |verified| {
-        resolve_site(verified, instance, id, &application.effects, time)
-    })
+    let registry = &live.application.effects;
+    resolve_site(&installed.plan.verified(), instance, id, registry, time)
 }
 
 fn resolve_site(
@@ -279,21 +277,7 @@ impl Activation {
         labels: &mut LabelDictionary,
         fuel: &mut u64,
     ) -> Result<Vec<Datum>, ReasonClass> {
-        execution
-            .verified(&self.installed, |verified| {
-                Some(self.checked_arguments(verified, execution, reader, labels, fuel))
-            })
-            .unwrap_or(Err(ReasonClass::Invalid))
-    }
-
-    fn checked_arguments(
-        &self,
-        verified: &commonfabric_core_exec::VerifiedPlan,
-        execution: &Execution,
-        reader: &Reader,
-        labels: &mut LabelDictionary,
-        fuel: &mut u64,
-    ) -> Result<Vec<Datum>, ReasonClass> {
+        let verified = &self.installed.plan.verified();
         let mut viewer = execution
             .project_for(
                 reader.actor,
@@ -566,14 +550,8 @@ impl Live {
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
         let calls = Subscription::activation_for(&self, instance, None, vec![], missing, || {
-            let mut store = self.reader.borrow_mut();
-            super::event::installation(
-                &mut store,
-                Id::from_bytes(instance),
-                reader.actor,
-                installed.hash,
-            )
-            .ok()?
+            self.installation(Id::from_bytes(instance), reader.actor, installed.hash)
+                .ok()?
         });
         self.send(reader, calls.unwrap_or_default(), settings)
     }

@@ -47,8 +47,11 @@ permanent identifiers, and a reader and a writer agree by identifier
 - **LIFE-4.** A site, which is an allocation, an application of a
   sub-pattern, or a call that issues an effect, is identified by the
   identifier of its enclosing declaration and a name the lock records.
-  Moving or reformatting code does not change a site's identifier. Changing
-  an identifier's spelling in the source does not either.
+  Moving or reformatting code does not change a site's identifier, and
+  neither does another spelling of an identifier in the source. The exception
+  is a change to what the recorded name contains, as the name of a request
+  contains the constant that holds the request (PLAN-12). The compiler then
+  asks for the decision of LIFE-3, and a rename keeps the site's identifier.
 - **LIFE-5.** A compiler change never renumbers an unchanged pattern. A
   repository check compiles every pattern and compares against its
   lock.
@@ -69,7 +72,9 @@ permanent identifiers, and a reader and a writer agree by identifier
 - **LIFE-7.** A _migration function_ is a pure function in the function
   representation, checked by the plan verifier and subject to the same label
   derivation as any computation. It cannot produce a row with a label lower
-  than its inputs' or with integrity its inputs lacked.
+  than its inputs' or with integrity its inputs lacked. Whoever may know that
+  the new row exists may know the same of each row it came from, by the
+  rules of those rows' relations too.
 - **LIFE-8.** A migration runs as logged batches in background turns of
   about one millisecond
   ([SERVER-4](11-server-host.md#the-process)), followed by one cutover
@@ -275,6 +280,58 @@ source with the plan.
   compiler tightened.
   [Updating patterns and updating the runtime](../../common/concepts/updating-patterns-and-the-runtime.md)
   states the reasons.
+- **LIFE-98.** A space opens when it holds a plan that the core cannot run,
+  because the plan verifier refuses it or its bytes no longer decode. Such a
+  plan never runs. The instances of its lineage are unavailable, and so are
+  those of every plan that links it, directly or through another import. All
+  other instances, saves and administration work as before. The rows and
+  installations of an unavailable instance stay as they are. Bytes that do
+  not match the hash of their plan are damage to the store, and the space
+  does not open.
+
+  A rule's event, a rule that another space's change fires, and an effect's
+  reply wait as long as the lineage keeps that plan, and run when a build of
+  the core runs it. Of several changes of one other space, only the last one
+  fires the rule. A rule that runs as the person who made the change (VIEW-90)
+  no longer does if that space has changed again without a person's event, for
+  example by a release that it follows. History keeps the batch of a request
+  only until the request expires (STORE-64), so a reply that waits longer can
+  be lost. An upgrade of the lineage treats waiting work as it treats that of
+  any instance: a reply to the replaced plan is refused, and its result is not
+  delivered. A rule on new members does not run for those who join while its
+  plan cannot run.
+
+  An owner can save a new version of an unavailable instance, or of one that
+  is bound to it. The comparison (LIFE-10) needs the replaced plan and its
+  imports to decode and to pass the checks for a stored plan. When they do
+  not, the save is refused as `unavailable`. A new check of the plan verifier
+  that a stored plan can fail therefore leaves stored plans out where the
+  comparison does not rely on it. When the plan at the other end of a binding
+  does not decode or pass, the binding counts as broken (LIFE-12). A follow
+  installs no release over a plan that does not decode or pass, and keeps no
+  refusal of that release.
+
+  An undo, a merge or an event on a branch that would write rows of a lineage
+  is refused as `unavailable` when the plan it runs does not decode. A lineage
+  that only plans of other lineages use can have retained plans and none that
+  is installed. For its rows, an undo and an event on a branch are refused
+  when any retained plan of it does not decode. While rows with this limit
+  exist, a recovery of the space is refused as well. An undo is also refused
+  when the rows are in a text index (SEARCH-16) whose texts come from
+  functions of a plan that the core refuses. A branch is unavailable as a
+  whole when a version that was saved on it does not decode.
+
+  The server's log names the plan by its hash and gives the refusal, once
+  for each time the space is opened. A session that opens, describes or
+  invokes an unavailable instance that it may see gets the reason
+  `unavailable` (CALL-14). A session that may not see it gets `not-found`, as
+  for an instance that does not exist. To another instance that reads its
+  exports, it is as if it were removed: a view shows its fallback, and an
+  event that needs such an export is refused. A page that draws it keeps the
+  rest (CLIENT-41). A call to it from another space (XSPACE-67) ends as
+  `unavailable` for a person who may see the instance, and as `not-found` for
+  anyone else. A call that still waits when the plan that made it is refused
+  ends as `unavailable`.
 - **LIFE-62.** A space records, for each plan that an upgrade installed,
   the plan it replaced and whether the two have one bundle. The
   _succession_ of a lineage in a space is that chain, from the first plan
@@ -309,6 +366,12 @@ that space's queue.
   new site starts from its defaults. State owned through a site that the new
   plan lacks is kept for the retention period, is counted in the upgrade's
   report, and is read by nothing.
+  The space's root follows the same rule: the values it was made with stay
+  in its rows, and its relations and columns are those of the installed
+  plan and its lock, whether a save or a release installed them. A value
+  can be bound to an input before any row holds the input's field. The
+  first stored row then includes the value, and reads before that return
+  it.
 - **LIFE-12.** An upgrade is refused, and changes nothing, when:
   - an identifier is used with an incompatible type and no migration
     function is given;
@@ -318,6 +381,9 @@ that space's queue.
     way the consumer's contract does not accept
     ([XSPACE-37](12-across-spaces-and-servers.md#contracts-at-binding)), and
     the consumer is not upgraded in the same event;
+  - an instance is linked to a field, or has a list from its creator, and the
+    type of that field or the scope of the field or the list changes in a way
+    that the link or the instance does not accept (DATA-23);
   - the lock is missing, or the plan was compiled against another
     lock than the one the space's current plan extends;
   - a migration function fails verification;
@@ -857,8 +923,10 @@ an outcome, a retry key, and a place in the batch log
 
 ## Tests
 
-- **T-LIFE-1. Baselines.** Renaming every identifier and reordering every
-  declaration of a pattern leaves its lock unchanged. Removing a
+- **T-LIFE-1. Baselines.** Renaming every identifier that no name in the lock
+  contains, and reordering every declaration of a pattern, leaves its lock
+  unchanged. A new name for the constant that holds a request fails until the
+  author decides, and as a rename it keeps the request's identifiers. Removing a
   lock entry fails the repository check. A removed field's identifier is
   not given to a new field. A compiler change that would renumber an
   unchanged pattern fails the check.
@@ -882,6 +950,23 @@ an outcome, a retry key, and a place in the batch log
   command upgrades one of them alone (LIFE-15). Saving the first version's
   source again, with a lock that extends the second version's, is accepted
   as the third revision and keeps every row (LIFE-17).
+  An owner adds a list and a field to the pattern of a space's root, then
+  removes them, and the server restarts after each save. Every read and event
+  of the root is answered, and its earlier rows are kept. The same holds where
+  a release added the list, and where the server stopped between the save's
+  commit and its first read (LIFE-11). Another space's wish for a value of the
+  root is answered before anything writes the new field. A branch made before
+  that write shows the field's default (LIFE-21). A revision adds a
+  confidentiality policy to an export of a home whose page nobody opens
+  afterwards. A person whom the policy admits reads the export in the home and
+  through a wish, also after a restart, and for everyone else the wish finds
+  nothing. If an owner binds another value to an input of a home that nobody
+  has open, an open page that reads the input through a wish shows the new
+  value. A save adds an optional input for an instance to a root, and an owner
+  binds an instance to it before the root's page opens. Reads, the page, and
+  the next revision's page all have that instance. If each person has the
+  input, everyone without a row of their own has the instance too, also a
+  person who comes later and one whose page was open.
 - **T-LIFE-5. A new deployment.** A deployment that `cf init` makes holds
   only what `cf init` provisions: no space, no member, and no row of the
   Cell runtime (LIFE-26, LIFE-27).
@@ -989,6 +1074,21 @@ an outcome, a retry key, and a place in the batch log
   release with the same plan and another bundle names none until that
   bundle is compiled. A release whose bundle the space does not keep is not
   compared.
+- **T-LIFE-29. A plan the core cannot run.** A server whose verifier
+  refuses one plan of a space opens the space. An instance of another lineage
+  answers reads and events, and one of the refused plan, or of a plan that
+  links it, answers `unavailable` to a session that may see it and
+  `not-found` to one that may not. The same holds where the refused plan is
+  the root's. The owner saves a new version of a page that shows the refused
+  instance, and then of the refused lineage, whose instances run with the rows
+  they had. An effect's reply and a rule that another space fires wait while
+  the plan is refused, and run once it is accepted. After a restart with a
+  verifier that accepts the plan, every instance runs with the rows it had.
+  Where the bytes of a plan do not decode, an undo and a branch of the other
+  instances work. An undo that needs the plan's functions for a text index is
+  refused. So is an undo that writes rows of a lineage without an installed
+  plan, while the space keeps a plan of it that does not decode. A call from
+  another space ends as LIFE-98 says, whether it waited or was made later.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

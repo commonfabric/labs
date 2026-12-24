@@ -536,6 +536,39 @@ pub fn language() -> Table {
             attributes: Names::from([("oncf-change", "?(event: { value: Principal }) => void")]),
         },
     );
+    // A finder for one person. A pick hands the pattern one reference and
+    // nothing else: an address, or a principal by the principal event.
+    components.insert(
+        "cf-person-input",
+        Component {
+            element: "CFPersonInput",
+            attributes: Names::from([
+                ("allowAddress", "?boolean"),
+                ("excludeAddresses", "?PersonAddresses"),
+                ("excludePrincipals", "?PersonPrincipals"),
+                ("includeSelf", "?boolean"),
+                ("oncf-pick-address", "?(event: { address: string }) => void"),
+                (
+                    "oncf-pick-principal",
+                    "?(event: { value: Principal }) => void",
+                ),
+                ("placeholder", "?string"),
+            ]),
+        },
+    );
+    // A group of people, as a row of faces. Its people are references, in
+    // one list of each kind; the viewer's host says who they are.
+    components.insert(
+        "cf-people",
+        Component {
+            element: "CFPeople",
+            attributes: Names::from([
+                ("addresses", "?PersonAddresses"),
+                ("max", "?number"),
+                ("principals", "?PersonPrincipals"),
+            ]),
+        },
+    );
     components.insert(
         "cf-url-param",
         Component {
@@ -909,6 +942,7 @@ pub fn language() -> Table {
             vec![
                 ("$profile", "?CellLike<any>"),
                 ("profile", "?CellLike<any>"),
+                ("person", "?PersonReference"),
                 (
                     "size",
                     r#"?"xs" | "sm" | "md" | "lg" | "xl" | CellLike<string>"#,
@@ -1607,7 +1641,7 @@ pub fn language() -> Table {
         exports,
         members,
         components,
-        native: "article aside blockquote div h1 h2 h3 h4 h5 h6 li nav ol p section span ul button form textarea img audio video input label a main header footer strong em b i code pre small br hr table thead tbody tr td th select option details summary time progress svg path circle rect line g".split_whitespace().collect(),
+        native: "article aside blockquote div h1 h2 h3 h4 h5 h6 li nav ol p section span ul button form textarea img audio video input label a main header footer strong em b i code pre small br hr table thead tbody tr td th select option details summary time progress svg path circle rect line g ellipse polyline polygon".split_whitespace().collect(),
         standard,
         writes,
     }

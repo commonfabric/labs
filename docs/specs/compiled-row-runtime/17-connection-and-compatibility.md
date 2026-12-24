@@ -485,17 +485,19 @@ struct Welcome {
     any, and its own wait, and then a random time between zero and that wait.
     Its own wait starts at 250 ms and doubles with each attempt up to 10 s.
     Each session that a client keeps has its own, which starts again only
-    after that session has stayed open for more than 10 s. A program can ask
+    after that session has stayed open for more than 30 s. A program can ask
     during a wait, and the client then tries at once. A program can limit how
     long its client goes on, as the command line does for one command.
   - _Otherwise it stops_, or loads a newer build (CONN-21), and connects again
     only when its program asks. An interactive program asks only when its
     person asks. Any other program waits in the same way between its requests.
   - _It keeps its unsettled events_, and returns them to its program with the
-    reason, or with `unknown`. When it stops, and before it loads its page
-    again, it writes them to storage that it reads when it starts. Where it
-    cannot, it tells the person which actions were not confirmed. For a page
-    that the person closes or loads again,
+    reason, or with `unknown`. A view that stays on the page keeps them with
+    the rest of what [CLIENT-7](09-client-and-rendering.md#the-browser-host)
+    names. When the client stops, and before it loads its page again, it
+    writes them to storage that it reads when it starts. Where it cannot, it
+    tells the person which actions were not confirmed. For a page that the
+    person closes or loads again,
     [CLIENT-136](09-client-and-rendering.md#the-protocol) applies.
 
   A `closing` ends only the session it names.
@@ -510,7 +512,8 @@ struct Welcome {
   - _An unknown kind of outcome leaves the event uncertain_, and so does an
     unknown answer to an `outcome` query, because the event may have taken
     effect. On this session the client neither sends it again nor reports it
-    as refused, and later events do not wait for it. After that, CONN-15 and
+    as refused, and does not hold back later events for it. After that,
+    CONN-15 and
     [CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event) apply. An
     unknown answer to another request that changes something, such as
     `create`, is reported as uncertain too.
@@ -518,7 +521,11 @@ struct Welcome {
   A session that did not list the feature of a new answer (CONN-6) gets the
   general one.
 
-CONN-27 and CONN-28 are not built.
+Of CONN-27, the browser shell connects again by itself after a lost
+connection, `restart` and `expired`, and keeps its views and their events
+while it does. Its own wait has the bounds above, but it makes the first
+attempt at once and adds no random time. The rest of CONN-27, and CONN-28, are
+not built.
 
 ### Builds and assets
 
@@ -738,7 +745,7 @@ CONN-27 and CONN-28 are not built.
   one moment do not return at one moment. With a time of zero, the waits grow
   to 10 s. They do so also when each session delivers a `first` and then ends,
   and while another session of the client stays open. A session that was open
-  for more than 10 s starts them again. During the longest time that a message
+  for more than 30 s starts them again. During the longest time that a message
   can state, the client makes no attempt by itself, and one at once when its
   program asks. A `closing` with the number 4 is read as `protocol`, and
   another session on the same connection continues.
