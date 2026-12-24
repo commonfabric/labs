@@ -4091,6 +4091,10 @@ async fn a_person_chosen_in_a_page_reads_the_instance_that_the_event_creates() {
     app.reload(0).await;
     app.reload(1).await;
     assert_eq!(app.view(0).one("em").text, "Hello");
+    // A server reads the names from its store when it starts.
+    let app = app.restart(compile(LETTERS), &[1, 2]).await;
+    assert_eq!(app.view(0).one("em").text, "Hello");
+    assert!(app.receives(1, "Hello").await);
     assert!(!app.receives(2, "Hello").await);
     app.shutdown().await;
 }
@@ -4113,6 +4117,8 @@ async fn a_creation_that_names_no_reader_is_refused() {
     }
     let joined = app.fire(1, click("Join")).await;
     assert!(matches!(joined.outcome, Some(Outcome::Committed { .. })));
+    app.reload(1).await;
+    assert!(app.view(1).elements.iter().all(|el| el.tag != "section"));
     app.shutdown().await;
 }
 

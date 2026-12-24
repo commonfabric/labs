@@ -686,6 +686,35 @@ ada.sends(main.open,{{text:"Late"}}){steps}"#
     }
 }
 
+// A server refuses the same creation.
+#[test]
+fn a_creation_that_names_no_reader_is_refused() {
+    let main = r#"import {handler, pattern, type Confidential, type Default, type InstanceRef, type PatternState, type Principal, type UserRole} from "@commonfabric/pattern-language";
+type Letter = { readers: Principal[]; text: Confidential<string, readonly [UserRole<"readers">]> };
+type Card = { title: string };
+export const Letters = pattern((s: PatternState<Letter>) => ({ title: "Letter", text: s.text }));
+type State = { cards: Default<{ card: InstanceRef<Card> }[], []> };
+const write = handler<{ alone: boolean }, State>(({ alone }, s, { issuer }) => {
+  const card: InstanceRef<Card> = Letters({ readers: alone ? [] : [issuer], text: "Hello" });
+  s.cards.push({ card });
+});
+export const App = pattern((s: PatternState<State>) => ({ write: write(s), titles: s.cards.map(row => row.card.title) }));"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const letters = test("letters", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sends(app.write, { alone: true }).refused("invalid"),
+    ada.sees(app.titles, []),
+    ada.sends(app.write, { alone: false }),
+    ada.sees(app.titles, ["Letter"]),
+  ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 // A `null` stays apart from a value and from a missing one.
 #[test]
 fn the_first_rows_and_inputs_of_a_new_instance_can_hold_null() {

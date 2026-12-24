@@ -30,11 +30,14 @@ fn invalid() -> AdminError {
     ReasonClass::Invalid.into()
 }
 
-/// Tells a label that the inputs cannot have from a failure of the store.
-fn refusal(error: commonfabric_core_store::labels::Error) -> AdminError {
-    match error {
-        commonfabric_core_store::labels::Error::Binding(error) => error.into(),
-        _ => invalid(),
+/// Tells a label that the inputs cannot have, which is refused with `class`, from
+/// a failure of the store.
+fn refusal(class: ReasonClass) -> impl Fn(commonfabric_core_store::labels::Error) -> AdminError {
+    use commonfabric_core_store::{binding, labels::Error};
+    move |error| match error {
+        Error::Binding(error) => error.into(),
+        Error::Decode(_) => binding::Error::Format("Cannot read labels").into(),
+        Error::Kernel(_) | Error::Write(_) => class.into(),
     }
 }
 
@@ -498,7 +501,7 @@ impl Inputs {
         actor: PrincipalId,
     ) -> Result<InitialState> {
         let identity = store.space_identity()?;
-        let mut classes = LabelStore::open(store).map_err(refusal)?;
+        let mut classes = LabelStore::open(store).map_err(refusal(ReasonClass::Invalid))?;
         let roles = roles(plan, &self.bindings, Some(&classes)).ok_or_else(invalid)?;
         // Compare authenticated role assignments after resolving all
         // arguments, independent of their order on the wire.
@@ -533,7 +536,7 @@ impl Inputs {
                 }
                 Ok(())
             })
-            .map_err(refusal)?;
+            .map_err(refusal(ReasonClass::Invalid))?;
         let mut policy = BrowserPolicy::default();
         bind_roles(plan, &self.bindings, &mut policy, &classes, actor).ok_or_else(invalid)?;
         // RULING-PENDING(IDENT-26) Collection inputs materialize as
@@ -552,7 +555,7 @@ impl Inputs {
                 label.confidentiality.extend(shape.confidentiality);
                 let id = classes
                     .write(store, |tx| tx.intern_class(label))
-                    .map_err(|_| ReasonClass::Policy)?;
+                    .map_err(refusal(ReasonClass::Policy))?;
                 raised.insert(class, id);
             }
         }
@@ -591,7 +594,7 @@ impl Inputs {
                         Some(id) => id,
                         None => classes
                             .write(store, |tx| tx.intern_class_shape(&shape))
-                            .map_err(|_| ReasonClass::Policy)?,
+                            .map_err(refusal(ReasonClass::Policy))?,
                     };
                     row.visibility.insert(index, id);
                 }
@@ -646,7 +649,7 @@ pub(crate) fn uses_roles(plan: &ExecutablePlan) -> bool {
 
 /// The people that each role names, or `None` where a role has nobody or not
 /// everyone may read who has it. A name can have an author, as one that a person
-/// chose in a page does. Without `labels`, the name must have no label at all.
+/// chose in a page does.
 pub(crate) fn roles(
     plan: &ExecutablePlan,
     bindings: &BTreeMap<InputId, Binding>,
