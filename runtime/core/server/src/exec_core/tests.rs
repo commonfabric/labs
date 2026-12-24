@@ -469,7 +469,7 @@ fn cold_bound_input_and_first_event_charge_external_reads_to_the_store() -> Host
         store.set_member(Subject::Principal(actor.principal), Some(Role::Owner))?;
         let queue = config.queue(true)?;
         let running = Running::from_store(store, &config, &mut core, &queue, None)?;
-        let (mut store, _paused) = running.pause()?;
+        let (mut store, _paused) = running.pause();
         let instance = store.configured_instance(plan.header.lineage)?;
         let labels = LabelStore::open(&store)?;
         let batch = if bound {
@@ -872,7 +872,7 @@ fn projection_reset_registers_only_surviving_browser_demand() -> HostResult<()> 
     worlds.reset(&core);
     assert_eq!(worlds.active, initial);
 
-    // An effect can withdraw the view using a different worker-local cache.
+    // A view can be withdrawn through a different worker-local cache.
     let sub = first.sub_id;
     let peer = core.bindings.peers.get_mut(&actor.id).unwrap();
     peer.demand.get_mut(&sub).unwrap().withdrawn = Some(Box::new(first));
@@ -1200,7 +1200,7 @@ export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}<
     store.set_member(Subject::Principal(members[1]), Some(Role::Writer))?;
     let queue = config.queue(true)?;
     let running = Running::from_store(store, &config, &mut core, &queue, None)?;
-    let (mut store, _paused) = running.pause()?;
+    let (mut store, _paused) = running.pause();
     let instance = store.configured_instance(plan.header.lineage)?;
     let mut sessions = vec![];
     for (n, (member, handler)) in [

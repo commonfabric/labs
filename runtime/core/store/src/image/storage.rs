@@ -737,7 +737,7 @@ impl MemoryAccounting {
         let limit = Self::usable(self.budget_bytes());
         self.0
             .bytes
-            .fetch_update(Relaxed, Relaxed, |total| {
+            .try_update(Relaxed, Relaxed, |total| {
                 total.checked_add(bytes).filter(|&sum| sum <= limit)
             })
             .map(|_| ())

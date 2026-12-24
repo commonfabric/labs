@@ -8,8 +8,6 @@ publish = false
 name = "commonfabric-compiler"
 path = "src/main.rs"
 
-# Rust 1.93 is pinned by runtime/core. With Rust 1.97 or later select
-# --no-default-features --features oxc-0-158.
 [features]
 default = ["oxc-0-133"]
 oxc-0-133 = ["dep:compat_oxc_allocator", "dep:compat_oxc_ast", "dep:compat_oxc_parser", "dep:compat_oxc_semantic", "dep:compat_oxc_span", "dep:compat_oxc_syntax"]
