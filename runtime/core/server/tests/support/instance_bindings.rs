@@ -1343,16 +1343,7 @@ async fn send_text(socket: &mut Socket, target: Space, verb: &str, value: &str, 
     assert_eq!(result(&invoke(socket, call).await), &Value::Unit);
 }
 
-/// A row stores the labels that its values brought along, and not what its pattern
-/// declares. A link to a field joins the declaration, as a direct read does.
-///
-/// For each declaration, the test tells which of three people read the value
-/// through the link, and which of them can copy it into a list without readers.
-/// The copy is refused because it would not keep the value's label. Change 2.5 of
-/// `docs/plans/runtime-layers` lets a copy keep it.
-#[tokio::test]
-async fn a_linked_field_has_the_readers_that_its_pattern_declares() {
-    const SOURCE: &str = r#"
+const ITEMS: &str = r#"
 import {
     pattern, handler, type PatternState, type Default, type Confidential, type CurrentPrincipal, type Principal,
     type AuthoredByCurrentUser, type MaxConfidentiality, type RequiresIntegrity, type UserRole,
@@ -1363,12 +1354,99 @@ type State = {guest: Principal; items: ITEMS};
 const write = handler<{title: string}, State>(({title}, s) => { s.items.push({title}); });
 export const Page = pattern((s: PatternState<State>) => ({write: write(s), [UI]: <p>{s.items.length}</p>}));
 "#;
-    const COPY: &str = r#"
+
+const COPY: &str = r#"
 import {pattern, handler, type PatternState, type Default, type Text, UI} from "@commonfabric/pattern-language";
 type State = {title: Text; copies: Default<{text: string}[], []>};
 const copy = handler<void, State>((_, s) => { s.copies.push({text: s.title}); });
 export const Page = pattern((s: PatternState<State>) => ({copy: copy(s), [UI]: <p>{s.title}</p>}));
 "#;
+
+/// A page of somebody else whose title is linked to a field of the first person's
+/// list. The second person is its guest.
+struct LinkedPage {
+    server: Server,
+    owner: Socket,
+    target: Space,
+    /// The page that has the list, and its lock.
+    app: Space,
+    page: PlanLock,
+    /// The page that has the link, and its lock.
+    linked: Space,
+    reader: PlanLock,
+    _dir: tempfile::TempDir,
+}
+
+/// Declares the list with the type `items`. `private` labels the instance that has it.
+async fn linked_page(items: &str, private: bool) -> LinkedPage {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    for writer in [2, 3] {
+        let grant = SpaceVerb::Grant(person(writer), Role::Writer);
+        commit(&mut owner, target, 8 + writer, grant).await;
+    }
+    let source = ITEMS.replace("ITEMS", items).replace("OWNER", &did(&id(1)));
+    let page = pattern(&mut owner, target, &source, 1).await;
+    let guest = [("guest", text(&did(&id(2))))];
+    let app = instance(&mut owner, target, &page, 2, &guest).await;
+    send_text(&mut owner, app, "write", "item", 3).await;
+    let reader = pattern(&mut owner, target, COPY, 4).await;
+    server.stop().await;
+
+    let mut store = Store::open(database(dir.path(), target.0)).unwrap();
+    let relation = page.relations.active["entry#Page.items"];
+    let key = schema::RelationKey {
+        lineage: lineage(&page),
+        relation: RelationId(relation),
+    };
+    let [row] = &store.read(|s| s.scan_relation(key)).unwrap()[..] else {
+        panic!("one row")
+    };
+    assert!(stored_open(&store, row), "{items}: {row:?}");
+    let field = FieldSource {
+        instance: app.1,
+        relation,
+        row: row.id,
+        field: page.fields[&relation].active["title"],
+    };
+    if private {
+        let label = Label {
+            confidentiality: vec![vec![Atom::User(did(&id(1)))]],
+            integrity: vec![],
+        };
+        let class = LabelStore::open(&store)
+            .unwrap()
+            .write(&mut store, |tx| tx.intern_class(label))
+            .unwrap();
+        store
+            .write(|w| w.label_instance(Id::from_bytes(app.1), class))
+            .unwrap();
+    }
+    let (_, linked) = linked_instance(store, &reader, Label::default(), field);
+    let server = Server::start(dir.path(), 99).await;
+    let owner = server.connect(1).await;
+    LinkedPage {
+        server,
+        owner,
+        target,
+        app,
+        page,
+        linked: (target.0, linked),
+        reader,
+        _dir: dir,
+    }
+}
+
+/// A row stores the labels that its values brought along, and not what its pattern
+/// declares. A link to a field joins the declaration, as a direct read does.
+///
+/// For each declaration, the test tells which of three people read the value
+/// through the link, and which of them can copy it into a list without readers.
+/// The copy is refused because it would not keep the value's label. Change 2.5 of
+/// `docs/plans/runtime-layers` lets a copy keep it.
+#[tokio::test]
+async fn a_linked_field_has_the_readers_that_its_pattern_declares() {
     let list = "Default<{title: string}[], []>";
     let title = |ty: &str| list.replace("string", ty);
     let first = r#"Person<"OWNER">"#;
@@ -1419,67 +1497,58 @@ export const Page = pattern((s: PatternState<State>) => ({copy: copy(s), [UI]: <
         // Here the instance itself is private, and not its pattern.
         (list.to_owned(), true, only(1), none),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let server = Server::start(dir.path(), 99).await;
-        let (mut owner, target) = setup(&server).await;
-        for writer in [2, 3] {
-            let grant = SpaceVerb::Grant(person(writer), Role::Writer);
-            commit(&mut owner, target, 8 + writer, grant).await;
-        }
-        let source = SOURCE
-            .replace("ITEMS", &items)
-            .replace("OWNER", &did(&id(1)));
-        let page = pattern(&mut owner, target, &source, 1).await;
-        let guest = [("guest", text(&did(&id(2))))];
-        let app = instance(&mut owner, target, &page, 2, &guest).await;
-        send_text(&mut owner, app, "write", "item", 3).await;
-        let reader = pattern(&mut owner, target, COPY, 4).await;
-        server.stop().await;
-
-        let mut store = Store::open(database(dir.path(), target.0)).unwrap();
-        let relation = page.relations.active["entry#Page.items"];
-        let key = schema::RelationKey {
-            lineage: lineage(&page),
-            relation: RelationId(relation),
-        };
-        let [row] = &store.read(|s| s.scan_relation(key)).unwrap()[..] else {
-            panic!("one row")
-        };
-        assert!(stored_open(&store, row), "{items}: {row:?}");
-        let field = FieldSource {
-            instance: app.1,
-            relation,
-            row: row.id,
-            field: page.fields[&relation].active["title"],
-        };
-        if private {
-            let label = Label {
-                confidentiality: vec![vec![Atom::User(did(&id(1)))]],
-                integrity: vec![],
-            };
-            let class = LabelStore::open(&store)
-                .unwrap()
-                .write(&mut store, |tx| tx.intern_class(label))
-                .unwrap();
-            store
-                .write(|w| w.label_instance(Id::from_bytes(app.1), class))
-                .unwrap();
-        }
-        let (_, linked) = linked_instance(store, &reader, Label::default(), field);
-        let server = Server::start(dir.path(), 99).await;
-        let linked = (target.0, linked);
+        let test = linked_page(&items, private).await;
         for ((person, reads), copies) in (1..).zip(reads).zip(copies) {
             let case = format!("{items}, private instance {private}, person {person}");
-            let answer = open(&server, person, linked, &reader).await;
+            let answer = open(&test.server, person, test.linked, &test.reader).await;
             assert_eq!(gives(&answer, "item"), reads, "{case}: {answer:?}");
-            let mut socket = server.connect(person).await;
-            let call = unit_event(&mut socket, linked, "copy", 20 + person).await;
+            let mut socket = test.server.connect(person).await;
+            let call = unit_event(&mut socket, test.linked, "copy", 20 + person).await;
             let reply = invoke(&mut socket, call).await;
             let copied = matches!(reply.outcomes[0].kind, Outcome::Committed { .. });
             assert_eq!(copied, copies, "{case}: {reply:?}");
         }
-        server.stop().await;
+        test.server.stop().await;
     }
+}
+
+/// The role is an input of the page that has the list. A page that only links to
+/// a field of the list follows a change of it.
+#[tokio::test]
+async fn an_open_page_loses_a_linked_field_with_the_role_that_reads_it() {
+    let items = r#"Default<{title: Confidential<string, readonly [UserRole<"guest">]>}[], []>"#;
+    let mut test = linked_page(items, false).await;
+    let url = format!("ws://{}/ws", test.server.addr);
+    let mut open_page = socket::authenticate_url(url, 2).await;
+    let view = test.reader.views.active["entry#Page.[UI]"];
+    let request = subscription(test.linked.0, test.linked.1, view);
+    let first = open_view(&mut open_page, request).await;
+    assert!(gives(&first, "item"), "{first:?}");
+
+    let guest = test.page.exports.active["input:entry#Page.guest"];
+    let other = text(&did(&id(3)));
+    bind_input(&mut test.owner, test.target, test.app.1, guest, 30, other).await;
+    loop {
+        let message = timeout(LIMIT, open_page.next()).await;
+        let message = message.expect("The open page keeps the value");
+        let Some(Ok(Message::Binary(bytes))) = message else {
+            panic!("{message:?}")
+        };
+        if let ServerMessage::Refusal(_) = ServerMessage::decode(&bytes).unwrap() {
+            break;
+        }
+        let (frame, ended) = FrameMessage::decode_batch(&bytes).unwrap();
+        let mut deltas = frame.deltas.iter().map(|d| &d.delta);
+        assert!(!deltas.clone().any(|d| contains_value(d, text("item"))));
+        if !ended.is_empty() || deltas.any(|d| removes(d)) {
+            break;
+        }
+    }
+    for (person, reads) in [(2, false), (3, true)] {
+        let answer = open(&test.server, person, test.linked, &test.reader).await;
+        assert_eq!(gives(&answer, "item"), reads, "person {person}: {answer:?}");
+    }
+    test.server.stop().await;
 }
 
 /// Creates an instance of `page` whose input `title` is linked to a field of a
@@ -2262,15 +2331,18 @@ pub(super) async fn bind_input(
     result(&invoke_when_free(owner, request).await);
 }
 
-fn assert_removed(delta: &[u8]) {
+/// Whether a delivery takes a row back.
+fn removes(delta: &[u8]) -> bool {
     use commonfabric_core_protocol::payload::{Edit, decode_projection};
-    let removed = decode_projection(delta, true).unwrap();
-    assert!(
-        removed
-            .values()
-            .flatten()
-            .any(|e| matches!(e, Edit::Remove(_)))
-    );
+    let edits = decode_projection(delta, true).unwrap();
+    edits
+        .values()
+        .flatten()
+        .any(|e| matches!(e, Edit::Remove(_)))
+}
+
+fn assert_removed(delta: &[u8]) {
+    assert!(removes(delta));
 }
 
 #[tokio::test]
