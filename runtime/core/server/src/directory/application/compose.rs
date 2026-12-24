@@ -3659,13 +3659,15 @@ export const Rooms = pattern((s:PatternState<State>)=>{
             use commonfabric_core_exec::{Datum, client as browser};
             use commonfabric_core_kernel::LabelDictionary;
 
+            // The directory delivers a page that reads an optional reference. The
+            // queue of the space would deliver one that reads a required one.
             let mut code = r#"
 import {pattern, handler, once, type PatternState, type InstanceRef, type Default, type PerSession, UI} from "@commonfabric/pattern-language";
-interface State {card:InstanceRef<{title:string}>; rows:Default<{name:string}[],[]>; kept:Default<string,"">; count?:PerSession<string>}
+interface State {card?:InstanceRef<{title:string}>; rows:Default<{name:string}[],[]>; kept:Default<string,"">; count?:PerSession<string>}
 const keep=handler<void,Pick<State,"kept"|"count">>((_,s)=>{s.kept=`Kept ${s.count??"nothing"}`;});
 const tally=handler<void,Pick<State,"rows"|"count">>((_,s)=>{s.count=`${s.rows.length} rows`;});
 export const Page=pattern((s:PatternState<State>)=>({
-    [UI]: <div><p>{s.card.title}</p><p>{s.count}</p><p>{s.kept}</p>
+    [UI]: <div><p>{s.card?.title}</p><p>{s.count}</p><p>{s.kept}</p>
         <button onClick={tally(s)}>Tally</button><button onClick={keep(s)}>Keep</button></div>
 }));
 "#
@@ -3680,11 +3682,11 @@ export const Page=pattern((s:PatternState<State>)=>({
                     )
                     .replace(
                         "    [UI]:",
-                        "    mark:mark(s),marked:once(mark(s),s.rows.length>0?{n:s.rows.length}:undefined,`${s.rows.length}`).pending,\n    [UI]:",
+                        "    title:s.card?.title,mark:mark(s),marked:once(mark(s),s.rows.length>0?{n:s.rows.length}:undefined,`${s.rows.length}`).pending,\n    [UI]:",
                     )
-                    // The page shows nothing of another space, so the rows of the
+                    // The view shows nothing of another space, so the rows of the
                     // rule go out as soon as it has run.
-                    .replace("<p>{s.card.title}</p>", "<p>{s.marks.length}</p>");
+                    .replace("<p>{s.card?.title}</p>", "<p>{s.marks.length}</p>");
             }
             let (page, lock) = install_bound(&mut client, 20, &code, &note).await?;
             let Some(Entity::Row(instance)) = page.entity() else {
@@ -3703,12 +3705,17 @@ export const Page=pattern((s:PatternState<State>)=>({
             assert!(rule || has_text(&first.rows, false, "Before"));
             let hash = client.describe_labeled(&page).await?.plan_hash;
             let press = event(id, *instance, lock.handlers.active["entry#tally"], hash, 70);
+            let mut consumer = shared.turn(id).await.unwrap();
+            let subscribers = &consumer.slot.live.as_ref().unwrap().subscribers;
+            let peer = subscribers.values().find_map(|s| s.peer.upgrade());
+            let peer = peer.expect("a page that the directory delivers");
 
             let text = |text: &str| -> Vec<u8> {
                 text.encode_utf16().flat_map(u16::to_le_bytes).collect()
             };
             let holds = |delta: &[u8], bytes: &[u8]| delta.windows(bytes.len()).any(|w| w == bytes);
             if rule {
+                drop(consumer);
                 let bytes = crate::protocol::ClientMessage::Event(press.clone()).encode()?;
                 reader.send(Message::Binary(bytes.into())).await?;
                 loop {
@@ -3728,7 +3735,6 @@ export const Page=pattern((s:PatternState<State>)=>({
                 return Ok(());
             }
 
-            let mut consumer = shared.turn(id).await.unwrap();
             let rename = parse_lenient(&format!("{note}/rename"), None)?;
             let reply = client
                 .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
@@ -3737,8 +3743,6 @@ export const Page=pattern((s:PatternState<State>)=>({
             let held = shared.turn(space(&note)?).await.unwrap();
             // The update for the new title waits for both spaces. Run the
             // presses here, so they come before it and meet the busy space.
-            let subscribers = &consumer.slot.live.as_ref().unwrap().subscribers;
-            let peer = subscribers.values().find_map(|s| s.peer.upgrade()).unwrap();
             let mut run = |message: &crate::protocol::EventMessage| {
                 consumer.slot.update(|live| {
                     use crate::directory::routing::Publication;
