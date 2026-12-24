@@ -1477,21 +1477,23 @@ LANG-140](02-pattern-language.md#views)).
 - **CLIENT-110.** The `href` hole of an outside link has a sink class of its
   own. The value is read as a URL (CLIENT-63), and it is refused unless its
   scheme is `http`, `https`, `mailto`, or `tel`. An `http` or `https` location
-  also names a host and holds no user name and no password. The server sends
-  the value only where [LABEL-109](08-labels-and-policy.md#observations)
-  admits its release to the destination, and the host decides nothing about it
-  (CLIENT-2). A refused link is drawn as its children, and the client is sent
-  no URL for it. The anchor has the URL as its `href`, with
-  `rel="noopener noreferrer"` and `target="_blank"`, so that the browser can
-  show, copy and open it. A link in Markdown text has the same two attributes
-  and no title, because a title could name another location. The client
-  requests nothing from the location before the person activates the link: no
-  preview, no icon, no load ahead of the gesture, and no lookup of its host
-  (CLIENT-133). On the person's trusted activation the host application opens an
-  `http` or `https` location in a new browsing context that has no opener and
-  is sent no referrer, and never in the page or in a frame of the page. It
-  hands a `mailto` or `tel` location to the device's program for that scheme.
-  No surface of the host reviews a URL.
+  also names a host and holds no user name and no password. The server sends the
+  value only where [LABEL-109](08-labels-and-policy.md#observations) admits its
+  release to the destination, and the host decides nothing about it (CLIENT-2).
+  A refused link is drawn as its children, and the client is sent no URL for it.
+  The anchor has the URL as its `href`, with `rel="noopener noreferrer"` and
+  `target="_blank"`, so that the browser can show, copy and open it. A link in
+  Markdown text has the same two attributes and no title, because a title could
+  name another location. The client requests nothing from the location before
+  the person activates the link: no preview, no icon, no load ahead of the
+  gesture, and no lookup of its host (CLIENT-133). A browser can load a preview
+  when the person holds the link down to look at it, which is an act of theirs
+  too. A press on a control inside the link is no activation of the link. On the
+  person's trusted activation the host application opens an `http` or `https`
+  location in a new browsing context that has no opener and is sent no referrer,
+  and never in the page or in a frame of the page. It hands a `mailto` or `tel`
+  location to the device's program for that scheme. No surface of the host
+  reviews a URL.
 - **CLIENT-111.** The title of the instance the address designates is sent
   with the first screen and with each change, checked as a hole of the sink
   class of text is (CLIENT-62). The host application shows it as plain text

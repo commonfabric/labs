@@ -37,7 +37,7 @@ Paths are in `runtime/`. "Everyone" means the label for everyone.
 | Link preview | Nobody | `cf-link-preview` passes the compiler and the verifier, but no such element exists | Remove | - |
 | Picture in Markdown | Nobody | Drawn as its `alt` text (`webLinksOnly`). `sink_at` (`core/exec/src/cfc/sinks.rs`) still withholds a whole private text that contains `![` | 1 | The `alt` text |
 | Styles, fonts, drawings, `target`, `ping`, `download`, form targets | Nobody | Nothing that loads or opens is admitted: `core/verify/src/css.rs`, `client/src/render/svg.ts`, `attribute_sink` and `element-attributes.txt` in `core/verify/src/plan/` | Stays | The usual font |
-| Referrer | The site, or another server | None for an outside link. The origin of this server when a page on another server opens | None is sent | - |
+| Referrer | The site, or another server | None: the page sends `no-referrer` | Stays | - |
 | The address of a page, pasted into a messenger or a mail | The robot that fetches a preview, without a session | `navigation` (`core/server/src/http.rs`) answers every address with the same empty shell | The answer holds no title, name or picture, and a `GET` changes nothing | - |
 | Copy, save, file name, page title, print, share menu | The person | `cf-copy-button.text` and `cf-file.name` take public data only. The runtime has no call for print or share | None: whoever may read a value may copy, print or save it | - |
 | `#name=value` in the address bar (`cf-url-param`) | The person; whoever gets a copy from them | Private values are allowed after the `#`, which no request carries (CLIENT-132) | None | - |

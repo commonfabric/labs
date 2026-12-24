@@ -718,6 +718,48 @@ mod outside_links {
         assert_eq!(output.rows[0].fields[&KEY.0].labels, [direct]);
         check_release(&plan, output, INPUT);
     }
+
+    #[test]
+    fn a_private_address_is_withheld_from_a_session_that_may_not_read_it() {
+        let (plan, relation) = display_plan("a", "href", SinkClass::OutsideLink);
+        let mut labels = LabelDictionary::new();
+        let mut data = world(&labels);
+        let key = insert_ordered(
+            &mut data,
+            relation,
+            &SpaceIdentity::new(&[6; 32]),
+            &labels,
+            1,
+            [(KEY, Value::Text(INPUT.into()))],
+        );
+        let private = Label {
+            confidentiality: vec![vec![Atom::User("did:owner".into())]],
+            integrity: vec![commonfabric_core_kernel::links::direct_event(
+                "did:owner".into(),
+            )],
+        };
+        data.rows
+            .get_mut(&key)
+            .unwrap()
+            .fields
+            .get_mut(&KEY)
+            .unwrap()
+            .label = labels.intern(private.clone()).unwrap();
+        let output = packed(&plan, &data, &[], &mut labels);
+        let mut image = views::Image::from([((VIEW, 0), output)]);
+        views::release_links(&plan, "did:owner", &mut image, |_| unreachable!(), |_| true);
+        for (admitted, expected) in [(true, INPUT), (false, "")] {
+            views::withhold_outside_links(&plan, &mut image, |label| {
+                assert_eq!(label.confidentiality, private.confidentiality);
+                admitted
+            });
+            let field = &image[&(VIEW, 0)].rows[0].fields[&KEY.0];
+            assert_eq!(
+                field.value,
+                Some(Stored::Opaque(expected.as_bytes().to_vec()))
+            );
+        }
+    }
 }
 
 #[test]

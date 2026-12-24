@@ -643,9 +643,12 @@ timing the engine reports, and an audit record.
 
   Any other URL is withheld. A URL that code composed is withheld also where its
   labels admit everyone, because a value of a private space carries no label
-  that says so. Spaces around a stored URL are not part of it, and the viewer
-  is sent the URL without them. No surface of the host reviews a
-  URL, and nothing is sent before the person acts
+  that says so. A constant has the labels of what decided that it is drawn
+  (LABEL-116), such as those of the row that code draws it for. It is withheld
+  where they do not admit everyone, because a pattern could otherwise tell a
+  site a private value by which of its own URLs it shows. Spaces around a stored
+  URL are not part of it, and the viewer is sent the URL without them. No
+  surface of the host reviews a URL, and nothing is sent before the person acts
   ([CLIENT-110](09-client-and-rendering.md#links-and-the-title)).
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states
@@ -1190,9 +1193,11 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   nor a refusal that differs from an absent row's, in two worlds that differ
   only in that row. The other member, whom the row's limit names, is sent the
   URL. A URL that a person typed and a handler stored unchanged is sent, as is
-  a constant of the plan in a row that only the viewer may read, and a `tel`
-  and a `mailto` location. A typed URL that is stored with spaces around it is
-  sent without them. A URL that a handler composed, or that came from a
+  a constant of the plan, and a `tel` and a `mailto` location. A constant that a
+  view draws for each row of a list that only the viewer may read is not sent.
+  A typed URL that is stored with spaces around it is sent without them. An
+  agent whose reads are limited gets the rest of a view whose typed URL is
+  outside of its limit. A URL that a handler composed, or that came from a
   connector's response or a model's result, is not sent, also in a space that
   everyone may read. A person whom one limit on a typed URL does not name is
   not sent it. An inside link whose reference was taken from a list the

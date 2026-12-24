@@ -1111,6 +1111,28 @@ async function exerciseLinks(
   await own.waitFor();
   expect(await own.getAttribute("href")).toBe(typed);
   await opensTab(() => own.click());
+  // A press on a control inside a link does not follow the link, also if the
+  // control keeps the press from the link. A script cannot follow it either.
+  await own.evaluate((link) => {
+    const control = document.createElement("button");
+    control.textContent = "Inside";
+    for (const type of ["click", "auxclick"]) {
+      control.addEventListener(type, (event) => event.stopPropagation());
+    }
+    link.append(control);
+    for (const button of [0, 1]) {
+      const type = button ? "auxclick" : "click";
+      link.dispatchEvent(
+        new MouseEvent(type, { button, bubbles: true, cancelable: true }),
+      );
+    }
+  });
+  const inside = page.getByRole("button", { name: "Inside" });
+  await inside.click();
+  await inside.click({ button: "middle" });
+  await inside.evaluate((control) => control.remove());
+  await page.locator(`a[href="${typed}"]`).waitFor();
+  expect(page.context().pages()).toHaveLength(1);
   expect(await dialog.count()).toBe(0);
   expect(requests).toEqual(["https://example.test/constant", typed]);
   expect(referrers).toEqual(["", ""]);

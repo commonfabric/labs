@@ -265,8 +265,6 @@ which ones those are. Plans do not change.
 - The comment on `AuthoredByCurrentUser` in `base/api/cfc.ts` says that whoever
   stores a copy of another person's text is its author. It holds for text that
   they paste, and not for text that code moves. Correct it with change 3.
-- LABEL-109 releases a URL that "carries a person's authorship". It has to say
-  "the mark of a text that a person entered", as the code does.
 - LABEL-72 and LABEL-73 name `cfc::read` and `cfc::write`.
 - CFC: the open text on claims about the acting person
   ([specs#50](https://github.com/commonfabric/specs/pull/50), §8.15.12) needs
