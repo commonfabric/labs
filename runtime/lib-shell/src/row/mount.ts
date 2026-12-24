@@ -4,7 +4,6 @@
  */
 
 import {
-  changedReview,
   componentBindings,
   decodeClientMessage,
   DeploymentUnavailable,
@@ -66,12 +65,12 @@ export type {
 
 /** Only public handler text carries displayable detail. */
 export function refusalMessage(reason: Reason): string {
-  if (reason === changedReview) {
-    return "The action changed. Review it and try again.";
-  }
   if (reason.class === "handler" && reason.detail) return reason.detail;
   if (reason.class === "policy") {
     return "This action is not allowed by the space’s policy.";
+  }
+  if (reason.class === "evidence") {
+    return "The page changed before this action arrived. Check the page and try again.";
   }
   return "The action could not be completed (" + reason.class + ").";
 }

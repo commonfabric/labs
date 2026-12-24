@@ -6317,18 +6317,12 @@ pub(super) mod tests {
             )
             .unwrap();
             (vec![grant], Some(scope.encode().unwrap()))
-        } else if matches!(case, AuthorityCase::Narrowed) {
-            (
-                vec![],
-                Some(
-                    Scope {
-                        verbs: Covered::Only(vec![]),
-                        ..Scope::ALL
-                    }
-                    .encode()
-                    .unwrap(),
-                ),
-            )
+        } else if let AuthorityCase::Verb(lineage, verb) = case {
+            let scope = Scope {
+                verbs: Covered::Only(vec![(lineage, verb.into())]),
+                ..Scope::ALL
+            };
+            (vec![], Some(scope.encode().unwrap()))
         } else if let AuthorityCase::Within(space) = case {
             let scope = Scope {
                 spaces: Covered::Only(vec![crate::auth::did(&space).parse().unwrap()]),
@@ -15373,6 +15367,151 @@ export const Tasks=pattern((s:PatternState<State>)=>({
         Ok(())
     }
 
+    /// The pattern asks for an agent because of what a session did that has less
+    /// access than its person. The list of verbs applies only to what the session
+    /// calls itself.
+    #[tokio::test]
+    async fn an_agent_starts_after_an_act_of_a_limited_session() -> HostResult<()> {
+        use crate::connectors::{Harness, Registry, SinkBinding};
+        use commonfabric_core_exec::outbox::SinkSpec;
+        use commonfabric_core_ir::plan;
+        use commonfabric_core_kernel::{Atom, IntegrityAtom};
+        use commonfabric_core_store::{
+            labels::{Grant, LabelStore},
+            schema::Value,
+        };
+        let code = r#"
+import {pattern,handler,agent,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+export const Tasks=pattern((s:PatternState<State>)=>({
+ add:add(s),
+ tasks:s.tasks.map(task=>({pending:agent<string>({prompt:task.text}).pending})),
+}));"#;
+        let compiled = compile_rules(code);
+        let plan = plan::decode_executable(&compiled.1.plan_bytes)?;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, person, _output) = connect(&host);
+        let user = Atom::User(crate::auth::did(&person.session.principal.0));
+        let mut registry = Registry::default();
+        registry.register_harness(
+            SinkSpec {
+                sink_id: [7; 32],
+                ceiling: vec![vec![user.clone()]],
+                integrity: vec![IntegrityAtom::PolicyCertified {
+                    policy_id: "harness".into(),
+                    enforcer: None,
+                }],
+                response_confidentiality: vec![],
+                repeatable: false,
+                idempotent: true,
+                max_retries: 0,
+                max_response_bytes: 4096,
+            },
+            Harness::new([6; 32], [[5; 32]].into()),
+            vec![SinkBinding {
+                plan: plan::executable_hash(&plan)?,
+                effect: *plan.effects.keys().next().unwrap(),
+                name: "harness".into(),
+                site: commonfabric_core_ir::identity::SiteId([8; 32]),
+                grant: [9; 32],
+                lifetime: std::time::Duration::from_secs(60),
+                demand_installer: None,
+            }],
+        )?;
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory =
+            super::super::Directory::with_effects(dir.path(), policy, Arc::new(registry))?;
+        let space = RuleSpace::install_compiled(&directory, &person, 3, compiled, |_| {}).await?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        space.edit(shared, &mut turn, |store| {
+            LabelStore::open(store)?.write(store, |tx| {
+                tx.record_grant(Grant {
+                    id: [9; 32],
+                    kind: "send".into(),
+                    resource: [7; 32],
+                    grantee: user,
+                    deadline: None,
+                })
+            })?;
+            Ok(())
+        })?;
+        let markers = space.key(plan.rules.keys().next().unwrap().0);
+        let pending = (
+            Value::Bytes(person.session.principal.0.to_vec()),
+            Value::Record([(1, Value::Bool(true))].into()),
+        );
+        let limits = [
+            AuthorityCase::DelegateWriter,
+            AuthorityCase::Verb(plan.header.lineage.0, "add"),
+        ];
+        for (n, limits) in (1..).zip(limits) {
+            let (_lease, session, _output) = connect_writer(&host, limits);
+            space.submit(shared, &mut turn, n, &session, "add")?;
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let rows = store.read(|s| s.scan_relation(markers))?;
+            let runs = rows.iter().map(|row| (&row.fields[&7], &row.fields[&11]));
+            let runs = Vec::from_iter(runs);
+            assert_eq!(runs, vec![(&pending.0, &pending.1); n.into()]);
+        }
+        Ok(())
+    }
+
+    /// As above, with a call for each user in place of an agent. Its argument has
+    /// the limit of what the session may read, so the handler keeps it in a field
+    /// that only the person can read.
+    #[tokio::test]
+    async fn a_call_for_each_user_runs_after_an_act_of_a_limited_session() -> HostResult<()> {
+        use commonfabric_core_store::schema::Value;
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default,type PerUser,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+interface State {tasks:Default<{text:string}[],[]>; last:PerUser<Confidential<Default<string,"">,Own>>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const see=handler<{text:string},State>(({text},s)=>{s.last=text;});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const seeTask=see(s);
+ return {add:add(s),seeTask,tasks:s.tasks.map(task=>({pending:once<PerUser<boolean>>(seeTask,{text:task.text}).pending}))};
+});"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, person, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let space = RuleSpace::install(&directory, &person, code, |_| {}).await?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let markers = space.key(space.plan.rules.keys().next().unwrap().0);
+        let returned = (
+            Value::Bytes(person.session.principal.0.to_vec()),
+            Value::Record([(1, Value::Bool(false)), (2, Value::Bool(true))].into()),
+        );
+        let limits = [
+            AuthorityCase::DelegateWriter,
+            AuthorityCase::Verb(space.plan.header.lineage.0, "add"),
+        ];
+        for (n, limits) in (1..).zip(limits) {
+            let (_lease, session, _output) = connect_writer(&host, limits);
+            space.submit(shared, &mut turn, n, &session, "add")?;
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let rows = store.read(|s| s.scan_relation(markers))?;
+            let runs = rows.iter().map(|row| (&row.fields[&7], &row.fields[&11]));
+            let runs = Vec::from_iter(runs);
+            assert_eq!(runs, vec![(&returned.0, &returned.1); n.into()]);
+        }
+        Ok(())
+    }
+
     /// A handler refuses because of a field that only the person it runs as may
     /// read. The commit is another member's than the creator's.
     #[tokio::test]
@@ -18543,7 +18682,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         ReadsFor(u8, SpaceId),
         Delegate,
         DelegateWriter,
-        Narrowed,
+        /// A session that covers one verb.
+        Verb([u8; 32], &'static str),
         /// A session that covers one space.
         Within(SpaceId),
         Revoked,
@@ -18568,11 +18708,6 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Fail(&'static str),
         /// The space reopens after the failure, without a restart.
         Reopen(&'static str),
-    }
-
-    #[tokio::test]
-    async fn parked_writer_obeys_a_self_narrowed_verb_list() -> HostResult<()> {
-        check_rule_delivery(true, Role::Writer, AuthorityCase::Narrowed).await
     }
 
     #[tokio::test]
@@ -18687,12 +18822,12 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         case: AuthorityCase,
     ) -> HostResult<()> {
         // An agent runs as the person whose commit caused it, and `once` as the
-        // creator of the instance.
+        // creator of the instance. The sink here is not a harness, so the event of
+        // an agent is refused.
         let personal = matches!(
             case,
             AuthorityCase::Agent
                 | AuthorityCase::Delegate
-                | AuthorityCase::Narrowed
                 | AuthorityCase::Revoked
                 | AuthorityCase::Independent
                 | AuthorityCase::Deferred
