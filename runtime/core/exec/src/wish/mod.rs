@@ -293,6 +293,19 @@ impl Evaluator<'_> {
         Ok(value)
     }
 
+    /// The value of a wish as an expression reads it. A wish without a value
+    /// reads as a reason, which only a guard can read (LANG-92). An `optional`
+    /// one whose offer is below its floor reads as absent.
+    pub fn looked_up(&self, id: InputId, optional: bool, labels: &mut LabelDictionary) -> Datum {
+        match self.wish(id, labels) {
+            Ok(value) => value,
+            Err(Unavailable::Integrity) if optional => {
+                Datum::new(Value::Undefined, labels.public())
+            }
+            Err(_) => Datum::new(Value::Reason(UnavailableReason::Refused), labels.public()),
+        }
+    }
+
     fn wish_integrity<'a>(
         &self,
         policy: Option<PolicyId>,

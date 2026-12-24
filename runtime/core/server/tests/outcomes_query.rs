@@ -149,6 +149,7 @@ impl Server {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         let first = exchange(&mut s, request.encode().unwrap()).await;
         assert!(matches!(
