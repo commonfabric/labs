@@ -3,7 +3,13 @@
 //! read or do. A place says where the pattern is and where the page is that
 //! uses it. Every place has to answer every step alike.
 
-use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::Arc,
+    time::Duration,
+};
 
 use commonfabric_core_abi::describe::Described;
 use commonfabric_core_exec::space_instance::Role;
@@ -19,9 +25,10 @@ use commonfabric_core_protocol::{
     session::ClientKind,
 };
 use commonfabric_core_server::{
+    directory::sharded_path,
     interconnect::SessionDelegation,
     peer_protocol::consumer::{Limits, RemoteExports},
-    protocol::{Disposition, Outcome, ReasonClass, ServerMessage},
+    protocol::{Disposition, Outcome, ReasonClass, Refusal, ServerMessage},
 };
 use commonfabric_core_store::schema::Value;
 use serde_json::Value as Json;
@@ -29,12 +36,14 @@ use tokio::time::timeout;
 
 use super::{
     cluster::{AUTHORITY, Cluster, Page, Peers, Session, browser},
-    host::{DEPLOYMENT, Host, Installed, OWNER, grant, id, key, now},
+    host::{DEPLOYMENT, Host, Installed, OWNER, grant, key, now},
 };
 
 /// Bounds the wait for an answer. A value of a server that does not answer
 /// disappears when its lease ends, after 15 seconds.
 const ANSWER: Duration = Duration::from_secs(40);
+/// How long a step waits for a rule that is known not to run.
+const NOTHING: Duration = Duration::from_secs(5);
 
 /// Who does a step.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,6 +83,8 @@ pub enum Place {
 }
 pub use Place::*;
 
+const PLACES: [Place; 4] = [Alone, OneSpace, TwoSpaces, TwoServers];
+
 /// What a person gets back.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Answer {
@@ -96,6 +107,14 @@ enum Act {
     Read,
     /// Looks at the page of the instance, which shows the pattern's own page.
     Look,
+    /// Calls a verb with these fields on the pattern's own page, so that a rule
+    /// of the other instance runs, which reads `output`.
+    Wake {
+        event: Json,
+        output: &'static str,
+        /// Whether the reader has the page of the other instance open.
+        open: bool,
+    },
 }
 
 /// One thing that a person does, and the answer that every place owes them.
@@ -141,7 +160,39 @@ pub fn look(person: Person, text: &str) -> Step {
     }
 }
 
+/// `person` calls the verb `verb` on the pattern's own page, and `output` becomes
+/// `value`. A rule of the instance that uses the pattern then stores the value,
+/// although nobody has the page of that instance open. The answer is
+/// `Shown(null)` if the rule does not run. [`Alone`] has no such instance, so
+/// there the step reads the output.
+pub fn wakes(
+    person: Person,
+    verb: &'static str,
+    event: Json,
+    output: &'static str,
+    value: Json,
+) -> Step {
+    Step {
+        act: Act::Wake {
+            event,
+            output,
+            open: false,
+        },
+        answer: Shown(value),
+        ..call(person, verb, Json::Null)
+    }
+}
+
 impl Step {
+    /// The reader has the page with the rule open.
+    pub fn while_open(mut self) -> Self {
+        let Act::Wake { open, .. } = &mut self.act else {
+            panic!("{self} wakes no rule")
+        };
+        *open = true;
+        self
+    }
+
     /// Every place refuses the call.
     pub fn refused(self, reason: ReasonClass) -> Self {
         Self {
@@ -158,8 +209,9 @@ impl Step {
         }
     }
 
-    /// `place` gives `answer` until change `plan` of `docs/plans/runtime-layers`
-    /// lands. The test fails once the place answers as the others do.
+    /// `place` gives `answer` until `plan` lands: a change of
+    /// `docs/plans/runtime-layers`, or a pull request. The test fails once the
+    /// place answers as the others do.
     pub fn except(mut self, place: Place, answer: Answer, plan: &'static str) -> Self {
         assert_ne!(answer, self.answer, "This is no exception");
         // A value that is on its way passes through these.
@@ -167,6 +219,13 @@ impl Step {
         assert!(!passing.map(Missing).contains(&answer), "{answer:?}");
         self.gaps.push((place, answer, plan));
         self
+    }
+
+    /// Every place gives `answer` until `plan` lands.
+    pub fn until(self, answer: Answer, plan: &'static str) -> Self {
+        PLACES
+            .into_iter()
+            .fold(self, |step, place| step.except(place, answer.clone(), plan))
     }
 
     /// While the server that holds the pattern does not answer, the page of
@@ -187,6 +246,13 @@ impl fmt::Display for Step {
             Act::Call(event) => write!(f, "{person:?} calls {export} with {event}"),
             Act::Read => write!(f, "{person:?} reads {export}"),
             Act::Look => write!(f, "{person:?} looks at the page"),
+            Act::Wake { event, open, .. } => {
+                let watched = if *open { "with" } else { "without" };
+                write!(
+                    f,
+                    "{person:?} calls {export} with {event}, {watched} the rule's page open"
+                )
+            }
         }
     }
 }
@@ -196,12 +262,22 @@ impl fmt::Display for Step {
 /// Panics with every answer that differs from the one of its step.
 pub async fn places(pattern: &str, outputs: &[(&str, &str)], steps: &[Step]) {
     let mut wrong = vec![];
-    for place in [Alone, OneSpace, TwoSpaces, TwoServers] {
-        let mut stage = Stage::new(place, pattern, outputs).await;
+    let watched = steps.iter().filter_map(|step| match step.act {
+        Act::Wake { output, .. } => Some(output),
+        _ => None,
+    });
+    let watched = watched.collect();
+    for place in PLACES {
+        let mut stage = Stage::new(place, pattern, outputs, &watched).await;
         for (n, step) in steps.iter().enumerate() {
             if let Err(error) = stage.run(step).await {
                 wrong.push(format!("{place:?}, step {}: {step}: {error}", n + 1));
             }
+        }
+        let reads = |step: &Step| step.act == Act::Read && step.person != Owner;
+        if place == TwoServers && steps.iter().any(reads) && !stage.late.get() {
+            let late = "A page waits for a value of another server now. Remove `Stage::late`.";
+            wrong.push(late.into());
         }
         stage.stop().await;
     }
@@ -221,10 +297,19 @@ struct Stage {
     page: Installed,
     /// How many events were sent.
     events: u8,
+    /// Whether a page was refused as not found although the value was only on
+    /// its way from the other server. The next page of that person shows it.
+    /// Change 9.8 lets the first one wait.
+    late: Cell<bool>,
 }
 
 impl Stage {
-    async fn new(place: Place, source: &str, outputs: &[(&str, &str)]) -> Self {
+    async fn new(
+        place: Place,
+        source: &str,
+        outputs: &[(&str, &str)],
+        watched: &BTreeSet<&str>,
+    ) -> Self {
         let cluster = Arc::new(Cluster::default());
         let peers = Arc::new(Peers(cluster.clone()));
         let view = Arc::new(RemoteExports::new(peers, Limits::default()));
@@ -255,17 +340,21 @@ impl Stage {
             near,
             far,
             events: 0,
+            late: Cell::new(false),
         };
         if place != Alone {
-            stage.show(outputs).await;
+            stage.show(outputs, watched).await;
         }
         stage
     }
 
     /// Installs an instance that shows the pattern and calls its verbs.
-    async fn show(&mut self, outputs: &[(&str, &str)]) {
-        let shape = self.session(Owner, false, &ClientKind::Row).await.shape;
-        let source = outer(&shape, outputs);
+    async fn show(&mut self, outputs: &[(&str, &str)], watched: &BTreeSet<&str>) {
+        // An event can name only an instance that the server has described to
+        // the session. The streams of a session share this, as those of a
+        // browser tab do, so this one stays open until the call.
+        let pattern = self.session(Owner, false, &ClientKind::Row).await;
+        let source = outer(&pattern.shape, outputs, watched);
         let mut owner = self.near.client(OWNER).await;
         self.page = if self.place == OneSpace {
             let near = &self.near;
@@ -276,13 +365,17 @@ impl Stage {
             admit(&mut owner, &page, 130).await;
             page
         };
-        let instance = Argument::ExternalInstance {
-            space: self.pattern.space(),
-            instance: self.pattern.row(),
+        let instance = match self.place {
+            OneSpace => Argument::Handle(self.pattern.row()),
+            _ => Argument::ExternalInstance {
+                space: self.pattern.space(),
+                instance: self.pattern.row(),
+            },
         };
         let mut session = self.session(Owner, true, &ClientKind::Row).await;
         session.call("useInner", vec![("inner", instance)], 1).await;
         assert_eq!(answer(&session.outcome().await), Done, "{source}");
+        drop(pattern);
         self.events = 1;
     }
 
@@ -311,7 +404,6 @@ impl Stage {
                 chain: vec![link.unwrap().encode().unwrap()],
                 ..Default::default()
             };
-            evidence.principal = id(Writer.signer());
             evidence.delegation = Some(delegation.encode().unwrap());
         }
         host.session(&evidence, signer, kind, installed).await
@@ -332,6 +424,14 @@ impl Stage {
             Act::Read | Act::Look => {
                 let better = instead.map(|_| &step.answer);
                 self.reads(step, expected, better).await?
+            }
+            Act::Wake {
+                event,
+                output,
+                open,
+            } => {
+                let limit = if gap.is_some() { NOTHING } else { ANSWER };
+                self.wake(step, event, output, *open, limit).await?
             }
         };
         match gap {
@@ -355,16 +455,71 @@ impl Stage {
         Ok(())
     }
 
+    /// Makes the change of `step`, and waits for the rule until `limit`.
+    async fn wake(
+        &mut self,
+        step: &Step,
+        event: &Json,
+        output: &'static str,
+        open: bool,
+        limit: Duration,
+    ) -> Result<Answer, String> {
+        let Shown(value) = &step.answer else {
+            unreachable!()
+        };
+        let mut watching = None;
+        if open && self.place != Alone {
+            let mut session = self.session(Reader, true, &ClientKind::Row).await;
+            session.follow(&format!("noticed_{output}")).await;
+            session.next().await;
+            watching = Some(session);
+        }
+        let direct = self.calls(step, event, false).await;
+        if direct != Done {
+            return Err(format!("the pattern itself answers {direct:?}"));
+        }
+        if self.place == Alone {
+            let read = read(step.person, output, value.clone());
+            return self.reads(&read, &step.answer, None).await;
+        }
+        let stored = timeout(limit, async {
+            while !self.stores(&notice(output, value)) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        let stored = stored.await.is_ok();
+        drop(watching);
+        Ok(Shown(if stored { value.clone() } else { Json::Null }))
+    }
+
+    /// Whether the space of the page has stored `text`. A person who opened the
+    /// page to see it would run the rules of the space.
+    fn stores(&self, text: &str) -> bool {
+        let data = self.near.dir.path().join("directory/data");
+        let data = sharded_path(&data, self.page.space());
+        ["space.sqlite", "space.sqlite-wal"].iter().any(|file| {
+            let bytes = std::fs::read(data.join(file)).unwrap_or_default();
+            bytes
+                .windows(text.len())
+                .any(|part| part == text.as_bytes())
+        })
+    }
+
     /// Sends the call of `step` to the page, or to the pattern itself.
     async fn calls(&mut self, step: &Step, event: &Json, at_page: bool) -> Answer {
         self.events += 1;
         let kind = &ClientKind::Row;
         let mut session = self.session(step.person, at_page, kind).await;
-        let fields = event.as_object().into_iter().flatten();
-        let fields = fields.map(|(name, value)| (name.as_str(), argument(value)));
-        session
-            .call(step.export, fields.collect(), self.events)
-            .await;
+        let verb = session.export(step.export);
+        let fields = match &verb.event {
+            Some(ty @ Type::Record(_)) => argument(ty, event),
+            _ => Argument::Record(BTreeMap::new()),
+        };
+        let Argument::Record(fields) = fields else {
+            unreachable!()
+        };
+        let handler = verb.id;
+        session.send_event(handler, &fields, self.events).await;
         answer(&session.outcome().await)
     }
 
@@ -388,9 +543,23 @@ impl Stage {
             loop {
                 let mut message = session.next().await;
                 if let ServerMessage::Refusal(refusal) = &message {
-                    let refused = Refused(refusal.reason.class());
+                    let refused = Refused(match refusal.reason {
+                        Refusal::Refused => ReasonClass::Policy,
+                        Refusal::NotFound => ReasonClass::NotFound,
+                        Refusal::Busy { .. } => ReasonClass::Unavailable,
+                        Refusal::Limit { .. } => ReasonClass::Budget,
+                    });
                     if refused == *expected {
                         return refused;
+                    }
+                    if self.place == TwoServers && refused == Refused(ReasonClass::NotFound) {
+                        self.late.set(true);
+                        if *expected == Missing(UnavailableReason::Syncing) {
+                            return expected.clone();
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        session = self.session(step.person, true, &kind).await;
+                        session.follow(step.export).await;
                     }
                     last = Some(refused);
                     continue;
@@ -546,25 +715,71 @@ fn json(value: &Value) -> Json {
     }
 }
 
-fn argument(value: &Json) -> Argument {
-    match value {
-        Json::Null => Argument::Null,
-        Json::Bool(value) => Argument::Bool(*value),
-        Json::Number(value) => Argument::Number(Number::new(value.as_f64().unwrap())),
-        Json::String(value) => Argument::Text(value.as_str().into()),
-        other => panic!("Give {other} a case here"),
+/// The value of a field of type `ty`.
+fn argument(ty: &Type, value: &Json) -> Argument {
+    match (ty, value) {
+        (Type::Optional(inner), _) => Argument::Some(Box::new(argument(inner, value))),
+        (Type::Array(item), Json::Array(items)) => {
+            Argument::Array(items.iter().map(|value| argument(item, value)).collect())
+        }
+        (Type::Record(fields), Json::Object(values)) => {
+            let unknown = |name: &&String| !fields.iter().any(|field| field.name == **name);
+            assert_eq!(values.keys().find(unknown), None, "{fields:?}");
+            let given = fields.iter().filter_map(|field| {
+                let value = values.get(&field.name)?;
+                Some((field.id, argument(&field.ty, value)))
+            });
+            Argument::Record(given.collect())
+        }
+        (_, Json::Null) => Argument::Null,
+        (_, Json::Bool(value)) => Argument::Bool(*value),
+        (_, Json::Number(value)) => Argument::Number(Number::new(value.as_f64().unwrap())),
+        (_, Json::String(value)) => Argument::Text(value.as_str().into()),
+        other => panic!("Give {other:?} a case here"),
     }
 }
 
+/// What the rule stores when `output` has become `value`. Only the handler of
+/// the rule makes this text.
+fn notice(output: &str, value: impl fmt::Display) -> String {
+    format!("{output} is now {value}")
+}
+
 /// The source of a pattern that shows the instance that `shape` describes, with
-/// the `outputs` that the test reads, and calls its verbs.
-fn outer(shape: &Described, outputs: &[(&str, &str)]) -> String {
+/// the `outputs` that the test reads, and calls its verbs. A rule notices each
+/// change of the outputs in `watched`.
+fn outer(shape: &Described, outputs: &[(&str, &str)], watched: &BTreeSet<&str>) -> String {
     let mut inner = vec![];
+    let mut fields = vec!["inner?: Inner".to_owned()];
+    let mut rules = String::new();
     let mut handlers = String::new();
     let mut exports = vec!["useInner: useInner(s)".to_owned()];
     for (name, ty) in outputs {
         inner.push(format!("{name}: {ty}"));
         exports.push(format!("{name}: s.inner?.{name}"));
+        if watched.contains(name) {
+            assert_eq!(*ty, "number", "a step can wait for a number only");
+            fields.push(format!("noticed_{name}?: string"));
+            let text = notice(name, "${value}");
+            handlers += &format!(
+                "const notice_{name} = handler<{{ value: {ty} }}, State>(({{ value }}, s) => {{
+  s.noticed_{name} = `{text}`;
+}});
+"
+            );
+            rules += &format!(
+                "  const notice_{name}_ = notice_{name}(s);
+  const {name} = s.inner?.{name};
+  const {name}_pending = once(
+    notice_{name}_,
+    {name} === undefined ? undefined : {{ value: {name} }},
+    {name} ?? 0,
+  ).pending;
+"
+            );
+            exports.push(format!("notice_{name}: notice_{name}_, {name}_pending"));
+            exports.push(format!("noticed_{name}: s.noticed_{name}"));
+        }
     }
     for verb in shape.exports.iter().filter(|e| e.kind == ExportKind::Verb) {
         let name = &verb.name;
@@ -591,18 +806,21 @@ fn outer(shape: &Described, outputs: &[(&str, &str)]) -> String {
         exports.push("[UI]: <main>{s.inner}</main>".into());
     }
     format!(
-        r#"import {{ handler, type InstanceRef, pattern, type PatternState, UI, type Verb }}
+        r#"import {{ handler, type InstanceRef, once, pattern, type PatternState, UI, type Verb }}
   from "@commonfabric/pattern-language";
 type Inner = InstanceRef<{{ {} }}>;
-type State = {{ inner?: Inner }};
+type State = {{ {} }};
 const useInner = handler<{{ inner: Inner }}, State>(({{ inner }}, s) => {{
   s.inner = inner;
 }});
-{handlers}export const Outer = pattern((s: PatternState<State>) => ({{
+{handlers}export const Outer = pattern((s: PatternState<State>) => {{
+{rules}  return {{
   {},
-}}));
+  }};
+}});
 "#,
         inner.join("; "),
+        fields.join("; "),
         exports.join(",\n  "),
     )
 }
@@ -610,7 +828,11 @@ const useInner = handler<{{ inner: Inner }}, State>(({{ inner }}, s) => {{
 /// `ty` as an author writes it.
 fn written(ty: &Type) -> String {
     match ty {
-        Type::Scalar(name) => name.clone(),
+        Type::Scalar(name) => match name.as_str() {
+            "text" => "string".into(),
+            "bool" => "boolean".into(),
+            _ => name.clone(),
+        },
         Type::Record(fields) => {
             let fields = fields.iter().map(|field| {
                 let mark = if field.optional { "?" } else { "" };

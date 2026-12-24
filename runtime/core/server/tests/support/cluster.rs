@@ -23,7 +23,8 @@ use commonfabric_core_protocol::{
 };
 use commonfabric_core_server::{
     interconnect::{
-        self, HostMsg, MAX_HOST_FRAME, SessionBinding, StreamOpenHeader, read_frame, write_frame,
+        self, HostMsg, MAX_HOST_FRAME, SessionBinding, SessionDelegation, StreamOpenHeader,
+        read_frame, write_frame,
     },
     peer_protocol::{
         PeerAcceptor, Reader, Writer,
@@ -98,7 +99,7 @@ pub async fn relay(
 }
 
 /// The connector that the consumer holds.
-pub struct Peers(Arc<Cluster>);
+pub struct Peers(pub Arc<Cluster>);
 
 impl PeerConnector for Peers {
     fn routes(&self, space: [u8; 32]) -> BoxStream<'static, Route> {
@@ -249,7 +250,8 @@ pub struct Session {
 }
 
 impl Session {
-    fn export(&self, name: &str) -> &Export {
+    /// The export `name` as the server describes it.
+    pub fn export(&self, name: &str) -> &Export {
         let mut exports = self.shape.exports.iter();
         let found = exports.find(|export| export.name == name);
         found.unwrap_or_else(|| panic!("No export {name}: {:?}", self.shape))
@@ -269,9 +271,14 @@ impl Session {
                 .unwrap_or_else(|| panic!("No field {name}: {verb:?}"))
                 .id
         };
-        let arguments = arguments.into_iter().map(|(name, value)| (id(name), value));
-        let arguments = encode_arguments(&arguments.collect()).unwrap();
-        let handler = verb.id;
+        let fields = arguments.into_iter().map(|(name, value)| (id(name), value));
+        let fields = fields.collect();
+        self.send_event(verb.id, &fields, n).await;
+    }
+
+    /// Sends client event `n` to `handler`, with its fields by their number.
+    pub async fn send_event(&mut self, handler: u32, fields: &BTreeMap<u32, Argument>, n: u8) {
+        let arguments = encode_arguments(fields).unwrap();
         self.sequence += 1;
         let mut signed = Signed {
             request_id: self.sequence,

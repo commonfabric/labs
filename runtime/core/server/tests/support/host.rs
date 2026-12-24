@@ -219,7 +219,12 @@ pub fn interconnect(gate: Arc<Gate>) -> (Interconnect, quinn::ClientConfig) {
         .unwrap();
     tls.alpn_protocols = vec![interconnect::ALPN.to_vec()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
-    (bound, quinn::ClientConfig::new(Arc::new(crypto)))
+    let mut client = quinn::ClientConfig::new(Arc::new(crypto));
+    // A test can wait longer for an answer than an idle connection lasts.
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    client.transport_config(Arc::new(transport));
+    (bound, client)
 }
 
 impl Host {

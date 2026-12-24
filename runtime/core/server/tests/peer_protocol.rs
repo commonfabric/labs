@@ -25,16 +25,15 @@ use std::{
 use commonfabric_core_abi::peer::*;
 use commonfabric_core_client::{Address, Client, Entity};
 use commonfabric_core_exec::space_instance::Role;
-use commonfabric_core_identity::{Delegation, Kind, MlDsa65Did, Role as Ceiling, Scope, Target};
+use commonfabric_core_identity::{Delegation, Kind, Role as Ceiling, Scope, Target};
 use commonfabric_core_ir::{
     bundle::content_hash,
     plan::{PlanHash, SubPlanTarget, UnavailableReason, decode_executable},
 };
 use commonfabric_core_server::{
     auth::did,
-    interconnect::{
-        self, InterconnectGate, SessionBinding, SessionDelegation, read_frame, write_frame,
-    },
+    interconnect::{self, SessionBinding, SessionDelegation, read_frame, write_frame},
+    lifecycle::chain::Revocations,
 };
 use commonfabric_core_store::schema::Value;
 use host::*;
