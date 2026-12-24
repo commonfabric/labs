@@ -938,6 +938,8 @@ pub(crate) struct Shared {
     revocations_read: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
+    /// What follows the gate for each space in `watchers`. Locked after it.
+    pub(super) followed: Mutex<BTreeMap<SpaceId, tokio_util::sync::DropGuard>>,
     /// The peer streams that read each space.
     pub(crate) commits: Arc<crate::peer_protocol::commits::Commits>,
     pub(super) authority: std::sync::RwLock<()>,
@@ -1291,6 +1293,7 @@ impl Directory {
             waves: Default::default(),
             published: Default::default(),
             watchers: Default::default(),
+            followed: Default::default(),
             commits: Default::default(),
             columns: Default::default(),
             plans: Default::default(),
@@ -2279,6 +2282,10 @@ impl Shared {
             });
             !targets.is_empty()
         });
+        self.followed
+            .lock()
+            .unwrap()
+            .retain(|id, _| watchers.contains_key(id));
         self.published
             .lock()
             .unwrap()
