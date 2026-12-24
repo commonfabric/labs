@@ -1208,7 +1208,7 @@ pub(super) fn any_provider(
 }
 
 impl Live {
-    pub(super) fn attach_head(&self, directory: &Shared) -> HostResult<()> {
+    pub(super) fn attach_head(&mut self, directory: &Shared) -> HostResult<()> {
         let id = self.core.space_id();
         let mut engine = match self.application.space.take() {
             Some(engine) if engine.head_reader().load().is_none() => engine,
@@ -1219,7 +1219,7 @@ impl Live {
         };
         engine.open_directory(self.core.store(), id)?;
         if self.application.home {
-            engine.directory_home(&self.core, &directory.homes, &self.application.plans)?;
+            engine.directory_home(&mut self.core, &directory.homes, &self.application.plans)?;
         }
         directory.heads.insert(id, engine.head_reader());
         self.application.pages.replace(engine.pages());
@@ -2825,6 +2825,7 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         queue.request(session.clone(), request, 1)?;
         let (next, next_store, _, _) = engine.pump(store, 1, None)?;
@@ -2942,6 +2943,7 @@ async fn cross_thread_engine_frames_stay_staged_under_stage_guard() -> HostResul
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         })
     };
 
@@ -3698,6 +3700,7 @@ mod recovery {
                 held_plan_hashes: vec![],
                 positions: None,
                 include_changes: false,
+                session_values: vec![],
             })
         };
         let event = |n: u8| {

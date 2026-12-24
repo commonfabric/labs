@@ -62,9 +62,27 @@ dedicated worker.
   rows_, which are the rows the server sent for its subscriptions with the
   positions they are current at; its pending events; the state of each
   mounted view; the session-scope partitions; and the plans it has
-  installed, by hash. A client that keeps a replica holds the confirmed
-  rows, the plans, the pending events, and the session-scope partitions in
-  it as well, across sessions ([Client replica](30-client-replica.md)).
+  installed, by hash. A mounted view keeps all of this when its connection
+  ends, and continues with it on the next session (CONN-15), so a draft in
+  a session-scope field survives a lost connection for as long as the page
+  stays open. The server evaluates some of the views that read such a field,
+  and a new session starts without its value. The `subscribe` that continues a
+  view therefore carries the values that the tab gave to the session-scope
+  fields that the view reads, encoded as in an `event`, and the `first` is
+  evaluated with them. They carry no labels, so the client leaves out a value
+  that has a confidentiality label or refers to a row, and forgets it. It
+  keeps, but does not send, values that are too large for the message, and a
+  value that an event of the same instance may have replaced, if the event has
+  no outcome yet or ended without the client knowing which value it left. If
+  it leaves out a value, or sends one, the `subscribe` names no positions,
+  because changes alone would not correct a view that shows it. The server
+  drops all values of the message if the client does not hold the plan, or if
+  one of them is not a value that an edit in that plan could have sent. The
+  fields of an embedded pattern are not carried. A view of a branch does not
+  continue, because its branch ends with the connection. A client that keeps a
+  replica holds the confirmed rows, the plans, the pending events, and the
+  session-scope partitions in it as well, across sessions
+  ([Client replica](30-client-replica.md)).
 - **CLIENT-8.** The browser build is the one CORE-16 defines: the function
   representation, the operation library, the kernel, the plan verifier, the
   executor, the memory image, and the entry points, from the same source as
@@ -233,7 +251,7 @@ that a reader can skip
 
 | Message | Direction | Carries |
 | --- | --- | --- |
-| `subscribe` | Client to server | A subscription number, the instance and the exported view, the view's parameters, a window (a cursor and a count), and the hashes of the plans the client already holds |
+| `subscribe` | Client to server | A subscription number, the instance and the exported view, the view's parameters, a window (a cursor and a count), and the hashes of the plans the client already holds; from a view that continues on a new session, also the tab's session-scope values (CLIENT-7) |
 | `window` | Client to server | A subscription number and a new cursor and count |
 | `unsubscribe` | Client to server | A subscription number |
 | `event` | Client to server | A client event identifier, the instance and the handler, which is an exported verb or a bound handler, or the instance and an input that holds a verb reference (CORE-108), the owning row where the handler belongs to a sub-pattern applied per row, the arguments, the session-scope values the handler reads, the client event identifiers it depends on, an optional `sealed_burst` descriptor when sealing or replaying an open micro-frame burst (CLIENT-115, CALL-2), the session's `session_slot` and per-space `event_seq`, and the event's inline ML-DSA-65 signature (or signed gesture evidence where the action is trusted, CLIENT-65, CLIENT-112) |
@@ -765,11 +783,13 @@ server's durable store (DATA-24).
   the browser holds a value that it may not send, because the server could
   not restore its confidentiality from the declaration of the field, the
   message names the field without the value. The server refuses the event as
-  invalid if a called verb reads that field, and reads no other value for it. A
-  call with no tab behind it, such as one from a rule or from `cf call`,
-  reads the defaults. A press that calls a verb in another space belongs to
-  its tab in the same way, but the values of the tab do not travel with that
-  call yet.
+  invalid if a called verb reads that field, and reads no other value for it.
+  The same holds after the tab continues with a new session (CLIENT-7) for a
+  value that a called verb left in an instance that the page has not shown:
+  the browser cannot send it before it has the plan of that instance. A call
+  with no tab behind it, such as one from a rule or from `cf call`, reads the
+  defaults. A press that calls a verb in another space belongs to its tab in
+  the same way, but the values of the tab do not travel with that call yet.
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the

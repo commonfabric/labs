@@ -1384,6 +1384,30 @@ async fn install_instance_of(
     (frame, lock, target)
 }
 
+/// Makes the first person's home as `cf home setup` does, which also names the
+/// texts of the home's first rows.
+async fn set_up_home(
+    server: &Server,
+    modules: &[(&str, &str)],
+    bindings: impl FnOnce(
+        &commonfabric_core_compiler::PlanLock,
+    ) -> std::collections::BTreeMap<u32, Value>,
+) -> (FrameMessage, commonfabric_core_compiler::PlanLock, Space) {
+    let (mut owner, lock, home) = save_first(server, 1, 1, "main.tsx", modules, true).await;
+    let args = arguments(
+        &[
+            (1, Value::Bytes(hex::decode(&lock.lineage).unwrap())),
+            (2, Value::Record(bindings(&lock))),
+            (3, Value::Bool(true)),
+            (4, Value::Bytes(b"[]".to_vec())),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let setup = event(home, 2, SpaceVerbId::Instantiate, args, None);
+    (invoke(&mut owner, setup).await, lock, home)
+}
+
 /// Creates a space as `install_instance_of` does and saves the first revision
 /// of a pattern in it. Returns the owner's session, the lock and the space.
 async fn save_first(
@@ -2351,6 +2375,7 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Panel/></div>}
         held_plan_hashes: vec![],
         positions: Some(first.positions),
         include_changes: false,
+        session_values: vec![],
     });
     reader
         .send(Message::Binary(resume.encode().unwrap().into()))

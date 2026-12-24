@@ -735,7 +735,7 @@ impl Transaction<'_, '_> {
             written
                 .entry(destination)
                 .or_default()
-                .extend(checked(client::session_writes(
+                .extend(checked(client::called_writes(
                     definition,
                     &next,
                     destination.0,

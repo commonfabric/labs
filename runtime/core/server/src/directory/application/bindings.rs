@@ -674,6 +674,60 @@ pub(super) fn collection<'a>(
     )))
 }
 
+/// Checks the values that a browser sends for session fields of its mount. A
+/// new session has not been sent a row yet, so its values may not name one.
+pub(crate) fn checked_controls(
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    fields: &PlanKeys<FieldUse>,
+    bytes: &[u8],
+    labels: &LabelDictionary,
+    new_session: bool,
+) -> Option<Controls> {
+    let inputs =
+        commonfabric_core_abi::Core::session_inputs(bytes, &labels.public(), &Default::default())?;
+    let checked = inputs.into_iter().map(|((row, field), value)| {
+        let slot = FieldUse {
+            relation: row.relation,
+            field,
+        };
+        let key = client::session_key(policy.instance, row.relation, policy.partition);
+        if !fields.contains(&slot) || row != key {
+            return None;
+        }
+        let ty = &plan.relations[&slot.relation].fields[&field].ty;
+        if !crate::resolve::valid_principals(&value)
+            || !client::valid_input(plan, ty, &value)
+            || new_session && client::refers_to_row(&value)
+        {
+            return None;
+        }
+        Some((slot, views::Field::pack(plan, ty, &value, labels).ok()?))
+    });
+    checked.collect()
+}
+
+/// Returns the values that a tab brings to a new session (CLIENT-7), or none
+/// if one of them is invalid. The views then show the declared defaults. A tab
+/// that does not hold the plan gave its values to the fields of another one.
+pub(crate) fn resumed_controls(
+    plan: &ExecutablePlan,
+    hash: PlanHash,
+    policy: &BrowserPolicy,
+    held: &[[u8; 32]],
+    bytes: &[u8],
+    labels: &LabelDictionary,
+) -> Controls {
+    if bytes.is_empty()
+        || bytes.len() > commonfabric_core_protocol::MAX_SESSION_VALUES
+        || !held.contains(&hash.0)
+    {
+        return Controls::default();
+    }
+    let fields = views::session_fields(plan, policy, plan.views.keys().copied());
+    checked_controls(plan, policy, &fields, bytes, labels, true).unwrap_or_default()
+}
+
 type Defaults = BTreeMap<FieldUse, (views::Field, Option<commonfabric_core_exec::Datum>)>;
 
 /// CLIENT-90 binds a review to the same session-scoped controls used to
@@ -1154,6 +1208,8 @@ pub(super) struct Browser {
     held: Vec<[u8; 32]>,
     providers: BTreeMap<[u8; 32], State>,
     controls: State,
+    // The values of the subscription's message, until the first projection.
+    resumed: Mutex<Vec<u8>>,
     detached: bool,
     rows: BTreeMap<[u8; 32], RelationId>,
     window: Option<commonfabric_core_exec::subs::ViewWindow>,
@@ -1193,6 +1249,7 @@ impl Browser {
             include_changes: request.include_changes,
             held: request.held_plan_hashes.clone(),
             controls: Default::default(),
+            resumed: Mutex::new(request.session_values.clone()),
             detached,
             rows: Default::default(),
             window: None,
@@ -1242,6 +1299,20 @@ impl Subscription {
         let mut windows = windows::Windows::new(installed, projection.policy.time);
         let browser = self.browser.is_some();
         let saved = if let Some(mount) = &self.browser {
+            let resumed = std::mem::take(&mut *mount.resumed.lock().ok()?);
+            let resumed = resumed_controls(
+                plan,
+                installed.hash,
+                &projection.policy,
+                &mount.held,
+                &resumed,
+                &projection.labels,
+            );
+            for (field, value) in resumed {
+                // A sibling subscription can hold a newer value.
+                let mut mounted = mount.controls.lock().ok()?;
+                mounted.controls.entry(field).or_insert(value);
+            }
             apply_controls(
                 &mount.controls,
                 plan,

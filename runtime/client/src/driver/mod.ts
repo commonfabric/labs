@@ -195,6 +195,11 @@ interface Transcript {
   request: number;
 }
 
+/** An invocation whose outcome can be asked for again. */
+type Uncertain =
+  | EventMessage
+  | Pick<SavePattern, "kind" | "branch" | "space"> & { clientEventId: string };
+
 /** A space on a deployment session, with its own verified signing coordinates. */
 export class RowDriver {
   readonly #connection: Connection;
@@ -811,19 +816,43 @@ export class RowDriver {
   }
 
   /** Looks up a main invocation on any session of its principal. */
-  async queryOutcome(
-    event:
-      | EventMessage
-      | Pick<SavePattern, "kind" | "branch" | "space"> & {
-        clientEventId: string;
-      },
-  ) {
+  async queryOutcome(event: Uncertain) {
     // The lookup envelope has no branch scope. The same ID can exist on main.
     if (event.branch !== undefined) {
       throw new Error(
         "Retry the original branch event to retrieve its receipt",
       );
     }
+    while (true) {
+      const answer = await this.#askOutcome(event);
+      if (answer.kind !== "busy") return answer;
+      await this.#pause(answer.retryAfterMs);
+    }
+  }
+
+  /** Waits for `ms`, and throws as soon as the session ends. */
+  async #pause(ms: number) {
+    let over = false;
+    const elapsed = Promise.withResolvers<void>();
+    // A longer delay would end at once. The next answer states the rest.
+    const timer = setTimeout(() => {
+      over = true;
+      elapsed.resolve();
+    }, Math.min(ms, 2 ** 31 - 1));
+    try {
+      while (!over) {
+        if (this.#transcript.failure) throw this.#transcript.failure;
+        await Promise.race([
+          elapsed.promise,
+          this.#transcript.changed.promise,
+        ]);
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async #askOutcome(event: Uncertain) {
     const requestId = this.#nextRequest();
     const query = event.kind === "save"
       ? saveOutcomeQuery(requestId, event.space, event.clientEventId)
@@ -831,11 +860,19 @@ export class RowDriver {
     return this.#exchange(
       query,
       (message) => {
-        if (
-          message.kind === "refusal" && message.requestId === requestId &&
-          message.reason === "refused" && message.code === "not-found"
-        ) {
-          return { kind: "rejected", reason: { class: "not-found" } } as const;
+        if (message.kind === "refusal" && message.requestId === requestId) {
+          if (message.reason === "busy") {
+            return {
+              kind: "busy",
+              retryAfterMs: message.retryAfterMs,
+            } as const;
+          }
+          if (message.code === "not-found") {
+            return {
+              kind: "rejected",
+              reason: { class: "not-found" },
+            } as const;
+          }
         }
         if (message.kind !== "settled" || message.requestId !== requestId) {
           return;

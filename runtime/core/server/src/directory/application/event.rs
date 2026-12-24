@@ -791,7 +791,7 @@ impl Live {
         if ui.is_none()
             && (!matches!(message.session_values.as_slice(), [] | [0, 0, 0, 0])
                 || message.owning_row.is_some())
-            || message.session_values.len() > 65536
+            || message.session_values.len() > commonfabric_core_protocol::MAX_SESSION_VALUES
             || message.owning_row.as_ref().is_some_and(|r| r.len() != 32)
             || !message.dependencies.is_empty()
             || message.client_event_id.len() < 16
@@ -3363,7 +3363,7 @@ impl Execution<'_> {
         let mut effects = Effects::default();
         if drawn_by_server {
             let space = self.core.ok_or(ReasonClass::Policy)?.space_id();
-            let fields = client::session_writes(plan, &run, instance, policy.partition, &labels)?;
+            let fields = client::called_writes(plan, &run, instance, policy.partition, &labels)?;
             // The browser keeps the values of every instance of its tab.
             if let Some(ui) = &installed.ui
                 && matches!(disposition, Disposition::Committed { .. })
@@ -3554,7 +3554,7 @@ impl Execution<'_> {
             // An event from outside a tab has none.
             if from_tab {
                 let partition = recipient.policy.partition;
-                let written = client::session_writes(plan, &run, id, partition, &labels)?;
+                let written = client::called_writes(plan, &run, id, partition, &labels)?;
                 let returned = matches!(disposition, Disposition::Committed { .. })
                     .then(|| client::returned_fields(&frame.world, written.clone(), &labels))
                     .flatten();
@@ -5648,35 +5648,15 @@ impl Live {
             &projection.policy,
             web.into_iter().chain(controllers),
         );
-        let values = commonfabric_core_abi::Core::session_inputs(
+        let edits = super::bindings::checked_controls(
+            plan,
+            &projection.policy,
+            &fields,
             &message.session_values,
-            &projection.labels.public(),
-            &Default::default(),
+            &projection.labels,
+            false,
         )?;
-        if values.is_empty() {
-            return None;
-        }
-        let mut edits = BTreeMap::new();
-        for ((row, field), value) in values {
-            let slot = FieldUse {
-                relation: row.relation,
-                field,
-            };
-            if !fields.contains(&slot)
-                || row != client::session_key(instance, row.relation, projection.policy.partition)
-            {
-                return None;
-            }
-            let ty = &plan.relations[&row.relation].fields[&field].ty;
-            if !crate::resolve::valid_principals(&value) || !client::valid_input(plan, ty, &value) {
-                return None;
-            }
-            edits.insert(
-                slot,
-                client::views::Field::pack(plan, ty, &value, &projection.labels).ok()?,
-            );
-        }
-        Some((edits, projection.positions.space))
+        (!edits.is_empty()).then_some((edits, projection.positions.space))
     }
 }
 

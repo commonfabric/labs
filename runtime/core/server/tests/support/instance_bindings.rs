@@ -1149,32 +1149,39 @@ async fn newly_granted_reader_sees_the_space_wish() {
 
 #[tokio::test]
 async fn direct_provider_tracks_home_on_the_same_socket() {
-    track_home(false).await;
+    track_home(false, false).await;
 }
 
 #[tokio::test]
 async fn required_home_wish_recovers_on_the_same_socket() {
-    track_home(true).await;
+    track_home(true, false).await;
 }
 
-async fn track_home(required: bool) {
+#[tokio::test]
+async fn direct_provider_tracks_a_set_up_home_on_the_same_socket() {
+    track_home(false, true).await;
+}
+
+#[tokio::test]
+async fn required_home_wish_recovers_in_a_set_up_home_on_the_same_socket() {
+    track_home(true, true).await;
+}
+
+/// Saves a revision of a home that hides its title from the reader, and then
+/// one that shows it again. `set_up` makes the home as `cf home setup` does.
+async fn track_home(required: bool, set_up: bool) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let (home, lock, home_space) = install_instance(
-        &server,
-        1,
-        "main.tsx",
-        &[("main.tsx", CARD)],
-        |lock| {
-            [(
-                lock.exports.active["input:entry#Page.title"],
-                text("initial"),
-            )]
-            .into()
-        },
-        true,
-    )
-    .await;
+    let modules = [("main.tsx", CARD)];
+    let title = |lock: &PlanLock| {
+        let input = lock.exports.active["input:entry#Page.title"];
+        [(input, text("initial"))].into()
+    };
+    let (home, lock, home_space) = if set_up {
+        set_up_home(&server, &modules, title).await
+    } else {
+        install_instance(&server, 1, "main.tsx", &modules, title, true).await
+    };
     let Value::Bytes(instance_id) = result(&home) else {
         panic!("{home:?}")
     };
@@ -5617,6 +5624,20 @@ export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
             assert_eq!(stored(&app, 1), "free/called", "shown: {shown}: {button}");
         }
 
+        let invalid = |outcome: &Option<Outcome>| {
+            matches!(outcome, Some(Outcome::Refused { reason } | Outcome::Rejected { reason })
+                if reason.class() == ReasonClass::Invalid)
+        };
+        // The connection drops, and the tab continues with a new session, which
+        // starts without the value. The browser sends one that it can read. If
+        // the page does not show the board, the server refuses the call.
+        app.fire(1, click("Copy")).await;
+        app.reconnect_at(0, page, at(&paper)).await;
+        let copied = app.fire(0, click("Copy")).await.outcome;
+        assert_eq!(invalid(&copied), !shown, "shown: {shown}: {copied:?}");
+        let expected = if shown { "free/called" } else { "free/held" };
+        assert_eq!(stored(&app, 1), expected, "shown: {shown}");
+
         // The same tab opens the board, which its page may not have shown. The
         // tab still has the value.
         app.turn(0, board, at(&lock)).await;
@@ -5651,10 +5672,6 @@ export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
         // A tab that has left the board's page does not know how to add the label
         // of a private value again, so it may not send one that it still holds. The
         // server refuses the call, and reads no older value or default instead.
-        let invalid = |outcome: &Option<Outcome>| {
-            matches!(outcome, Some(Outcome::Refused { reason } | Outcome::Rejected { reason })
-                if reason.class() == ReasonClass::Invalid)
-        };
         let secret = |app: &Harness| {
             let view = app.view(1);
             (view.one("h2").text.clone(), view.one("h3").text.clone())

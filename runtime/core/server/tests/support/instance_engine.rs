@@ -295,6 +295,7 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
                 held_plan_hashes: vec![],
                 positions: None,
                 include_changes: false,
+                session_values: vec![],
             })
             .encode()?
             .into(),

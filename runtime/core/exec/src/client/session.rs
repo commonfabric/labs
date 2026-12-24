@@ -74,7 +74,7 @@ pub fn session_values(
 
 /// The session fields of `instance` that `run` wrote, for a server that keeps
 /// them for the session. It leaves out a value that cannot be kept.
-pub fn session_writes(
+pub fn called_writes(
     plan: &ExecutablePlan,
     run: &Run,
     instance: [u8; 32],
@@ -173,6 +173,16 @@ pub(super) struct Unshown {
     ordinal: u64,
     partition: u32,
     values: PlanTable<FieldUse, views::Field>,
+    /// The fields whose values a new session of the server does not have. The
+    /// browser cannot send them before it has the plan.
+    lost: PlanKeys<FieldUse>,
+}
+
+impl Unshown {
+    /// Marks the start of a new session on the server.
+    pub(super) fn reconnect(&mut self) {
+        self.lost.extend(self.values.keys().cloned());
+    }
 }
 
 /// The space, the instance and the plan that declares the fields.
@@ -198,10 +208,14 @@ impl BrowserCore {
             ordinal,
             partition,
             values: PlanTable::new(),
+            lost: PlanKeys::new(),
         });
         // Outcomes arrive in the order of their events.
         unshown.ordinal = ordinal;
-        unshown.values.extend(result.values);
+        for (slot, value) in result.values {
+            unshown.lost.remove(&slot);
+            unshown.values.insert(slot, value);
+        }
         None
     }
 
@@ -243,6 +257,7 @@ impl BrowserCore {
             plan: result.plan,
             edits: edits.ok()?,
             returned: true,
+            uncertain: Default::default(),
         })
     }
 
@@ -250,7 +265,8 @@ impl BrowserCore {
     /// instances whose values this browser holds. The server runs those verbs,
     /// and the event carries the values, defaults included (CLIENT-53). A value
     /// whose confidentiality the server could not add again stays here, and the
-    /// event says so if the server may hold an older one.
+    /// event says so if the server may hold an older one. It also names the
+    /// values that only an earlier session of the server had.
     pub(super) fn called_fields(
         &mut self,
         space: &[u8],
@@ -343,6 +359,24 @@ impl BrowserCore {
             }
             carried.extend(session_payload(&plan, fields, &mut self.labels)?);
             carried.extend(withheld);
+        }
+        // Which of these fields the verbs read is not known without the plan.
+        // The server refuses the event if they read one.
+        let calls = self.plans.get(&plan).is_some_and(|plan| {
+            let sends = &plan.verified().handlers[&handler].effects.sends;
+            let mut targets = sends.iter();
+            targets.any(|target| matches!(target, EventTarget::Member { .. }))
+        });
+        for ((of, instance, _), unshown) in self.unshown.iter().filter(|_| calls) {
+            if of != space {
+                continue;
+            }
+            for slot in &unshown.lost {
+                let key = session_key(*instance, slot.relation, unshown.partition);
+                let reason = Value::Reason(UnavailableReason::Refused);
+                let value = Datum::new(reason, self.labels.public());
+                carried.insert((key, slot.field), value);
+            }
         }
         Ok(carried)
     }
