@@ -3577,9 +3577,12 @@ impl Execution<'_> {
                     {
                         return Err(ReasonClass::Policy);
                     }
+                    // The instance can keep a label that the space has not
+                    // stored yet, as a row can.
+                    let class = |label: &_| class_for(label, None).ok();
                     let child = if entry.bound_verbs.is_empty() {
                         super::compose::child(
-                            live, installed, instance, entry, &world, &labels, &classes,
+                            live, installed, instance, entry, &world, &labels, class,
                         )
                     } else {
                         let mut staged = world.clone();
@@ -3599,8 +3602,7 @@ impl Execution<'_> {
                             entry,
                             &frame,
                             &origins,
-                            &labels,
-                            &classes,
+                            class,
                         )
                     };
                     let child = child.map_err(|_| ReasonClass::Policy)?;
@@ -5020,7 +5022,10 @@ fn commit_batch(
         // Record the event's own classes first, so that they keep the numbers
         // that its rows hold. A claim needs the registry as it is afterward.
         record_classes(store, &effects.staged_labels)?;
-        overlay.upserts.extend(child.prepare(store, actor)?);
+        match child.prepare(store, actor)? {
+            Ok(rows) => overlay.upserts.extend(rows),
+            Err(class) => overlay.commit_decision.refuse(RefusalReason::class(class)),
+        }
     }
     let claims = match overlay.plane_records.as_slice() {
         [] => None,

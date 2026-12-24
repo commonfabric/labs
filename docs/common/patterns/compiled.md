@@ -289,6 +289,9 @@ A new instance starts with public data only:
   one of its columns has a policy, a scope, a reference, a file or collaborative
   text. Leave the collection out, and add the rows through a verb of the new
   instance in a later event.
+- An input that names the readers of the new instance, as `UserRole<"owner">`
+  uses it, must name at least one person. Otherwise the event is refused with
+  `invalid`.
 - A web address that a person typed opens as an outside link only from a row that
   their event added with `push`. An address in an argument or a first row does
   not open.
@@ -1233,9 +1236,10 @@ A label on a field alone can leave the count visible.
 
 For an audience supplied as a principal or roster input named `participants`,
 use `Confidential<string, readonly [UserRole<"participants">]>`.
-Each listed principal can satisfy that clause. Use `AnyOf` for alternatives
-across several inputs. In a composed instance a committed change to the
-bound `participants: Principal[]` field changes the audience on the next
+Each listed principal can satisfy that clause. Everyone must be able to read who
+is listed, but it does not matter who chose the names. Use `AnyOf` for
+alternatives across several inputs. In a composed instance a committed change to
+the bound `participants: Principal[]` field changes the audience on the next
 snapshot. Restrict who can edit that field. A list inside an unrelated row
 cannot supply this binding. To manage access to a whole room, use a separate
 space and change its membership.
