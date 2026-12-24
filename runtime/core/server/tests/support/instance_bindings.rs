@@ -8330,6 +8330,66 @@ export const Page = pattern(({card}:PatternState<{card:InstanceRef<CONTRACT>}>)=
     server.stop().await;
 }
 
+// The other end of a binding can have a plan that this build refuses to run. What such a
+// wrapper declares for an input that nobody can follow still decides for its page.
+#[tokio::test]
+async fn a_refused_wrapper_decides_for_its_page_by_what_it_declares() {
+    use commonfabric_core_ir::plan::PlanHash;
+    use commonfabric_core_verify::REFUSED;
+    let page = |contract: &str, content: &str| {
+        r#"
+import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page = pattern(({card}:PatternState<{card:InstanceRef<CONTRACT>}>)=>({[UI]:<p>CONTENT</p>}));
+"#
+        .replace("CONTRACT", contract)
+        .replace("CONTENT", content)
+    };
+    let (dir, server, mut owner, [near, _, far]) = three_spaces().await;
+    let lock = pattern(&mut owner, far, PASSED, 1).await;
+    let distant = instance(&mut owner, far, &lock, 2, &[("title", text("first"))]).await;
+    let first = pattern(&mut owner, near, &passing_on(true), 3).await;
+    let bound = [("card", address(&server, distant))];
+    let wrapper = instance(&mut owner, near, &first, 4, &bound).await;
+    // The refused plan is one that no other test uses.
+    let source = passing_on(true).replace("({...card})", "({...card,more:\"refused\"})");
+    let saved = upgrade(&mut owner, near, &source, &first, 5, 1).await;
+    let SaveResult::Accepted { plan_hash, .. } = saved else {
+        panic!("{saved:?}")
+    };
+    let lock = pattern(&mut owner, near, &page("{title:string}", "one"), 6).await;
+    let bound = [("card", Value::Ref(wrapper.1))];
+    instance(&mut owner, near, &lock, 7, &bound).await;
+    drop(owner);
+    server.stop().await;
+
+    let refused = PlanHash(plan_hash);
+    REFUSED.lock().unwrap().insert(refused);
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let describe = Describe {
+        space: near.0,
+        instance: wrapper.1,
+        request_id: 5,
+    };
+    let reply = exchange(&mut owner, describe.encode().unwrap()).await;
+    let reply = ServerMessage::decode(&reply).unwrap();
+    assert!(
+        matches!(&reply, ServerMessage::Refusal(refusal) if refusal.reason == Refusal::Unavailable),
+        "{reply:?}"
+    );
+    for (n, contract, fits) in [
+        (8, "{title:string;later:string}", false),
+        (9, "{title:string;renamed:string}", true),
+    ] {
+        let saved = upgrade(&mut owner, near, &page(contract, "two"), &lock, n, 1).await;
+        let accepted = matches!(saved, SaveResult::Accepted { .. });
+        assert_eq!(accepted, fits, "{contract}: {saved:?}");
+    }
+    REFUSED.lock().unwrap().remove(&refused);
+    drop(owner);
+    server.stop().await;
+}
+
 // LANG-61. A wrapper passes on the fields of its public input also while another of its
 // fields has no readers.
 #[tokio::test]
