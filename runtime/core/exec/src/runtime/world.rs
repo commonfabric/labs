@@ -461,6 +461,9 @@ pub struct World {
     pub issue_instance: Option<Id>,
     /// Set only on a writer's trigger evaluation. A normal read cannot schedule work.
     pub issues: Option<crate::issues::Candidates>,
+    /// Without a host, evaluating a request in a derived value is refused.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub requests: Option<Rc<dyn crate::requests::Host>>,
     /// Other tabs' values in the client image, keyed by the host's entry number.
     pub presence: PlanTable<FieldUse, PlanTable<u64, (Text, Datum)>>,
     /// Foreign instance projections authenticated for a single reader.
@@ -483,7 +486,10 @@ pub struct World {
     pub member_writers: PlanTable<(Id, InterfaceId, ExportFieldId), Datum>,
     /// Exact events admitted by trusted gesture review for this transaction.
     pub reviewed_events: PlanTable<(HandlerId, PolicyId), Datum>,
-    /// Labeled absence or refusal decisions, independent of the withheld payload.
+    /// Labeled absence or refusal decisions, independent of the withheld
+    /// payload. A member is readable at `false` and refused at `true`. The
+    /// reason `Syncing` marks one whose source is still loading or cannot be
+    /// reached.
     pub member_unavailable: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
     /// Reader-scoped targets for parameterized queries. The client receives
     /// the projected result, never a provider's private execution frame.

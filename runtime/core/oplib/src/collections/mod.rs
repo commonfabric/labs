@@ -49,7 +49,7 @@ pub fn stable_sort_by<T>(values: &mut [T], compare: impl Fn(&T, &T) -> std::cmp:
 }
 
 pub use callback::run_array_with_callback;
-pub use json::{parse_json, read_json, steps, stringify_json};
+pub use json::{Forms, canonical_json, parse_json, read_json, read_json_as, steps, stringify_json};
 #[cfg(feature = "text")]
 pub use regexp::{RegExpReplacement, replace_regexp_with, validate_regexp};
 
@@ -64,6 +64,7 @@ const VALUE_HEADER: usize = 32;
 pub enum Data {
     Scalar(ScalarValue),
     Null,
+    Bytes(Vec<u8>),
     Array(Vec<Data>),
     Record(Vec<(Vec<u16>, Data)>),
 }
@@ -86,6 +87,8 @@ pub enum Error {
     Fault(Fault),
     InvalidOperands,
     UnknownOperation,
+    /// The value cannot be converted, for the reason that its sender reads.
+    Refused(&'static str),
 }
 
 impl From<Fault> for Error {
@@ -120,6 +123,10 @@ impl Data {
                 let bytes = text_bytes(units)?;
                 charge(bytes as u64)?;
                 bytes
+            }
+            Self::Bytes(value) => {
+                charge(value.len() as u64)?;
+                value.len()
             }
             Self::Array(values) => {
                 elements(values.len())?;

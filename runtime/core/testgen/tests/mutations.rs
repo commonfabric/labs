@@ -9,7 +9,8 @@ use commonfabric_core_testgen::{
     mutations::{Mutant, base, mutations, reasons},
 };
 
-const SEEDS: std::ops::Range<u64> = 0..20;
+/// Enough plans that each kind of mutation finds a place in one of them.
+const SEEDS: std::ops::Range<u64> = 0..64;
 
 #[derive(Default)]
 struct Report {

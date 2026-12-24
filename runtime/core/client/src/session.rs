@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
     sync::Arc,
     time::Duration,
 };
@@ -356,6 +357,57 @@ async fn discover_endpoint(
     Ok((uri, authority, deployment, body))
 }
 
+/// Resolves the `socket` of a verified description against the deployment's
+/// `ws` or `wss` origin, or returns `None` for a location the client must not
+/// open.
+///
+/// The location is a path on the origin or an absolute URL. An absolute URL
+/// keeps TLS when the origin has it, and names the origin's host or a subdomain
+/// of it unless the caller `pinned` the deployment's identity. The session
+/// still authenticates the origin's authority, whichever host serves the socket.
+fn socket_url(origin: &Uri, location: &str, pinned: bool) -> Option<String> {
+    // `Uri` discards a fragment, so the text is checked instead.
+    if location.contains(['?', '#']) {
+        return None;
+    }
+    let secure = match origin.scheme_str()? {
+        "wss" => true,
+        "ws" => false,
+        _ => return None,
+    };
+    if location.starts_with('/') && !location.starts_with("//") {
+        let scheme = if secure { "wss" } else { "ws" };
+        return Some(format!("{scheme}://{}{location}", origin.authority()?));
+    }
+    let url: Uri = location.parse().ok()?;
+    let scheme = match url.scheme_str()? {
+        "wss" | "https" => "wss",
+        "ws" | "http" if !secure => "ws",
+        _ => return None,
+    };
+    let host = url.host()?;
+    // `Uri` accepts a port that is not a number, which would connect to the
+    // default port. Rebuilding the authority refuses that and any user name.
+    let authority = match url.port_u16() {
+        Some(0) => return None,
+        Some(port) => format!("{host}:{port}"),
+        None => host.into(),
+    };
+    if url.authority()?.as_str() != authority || !(pinned || within(host, origin.host()?)) {
+        return None;
+    }
+    Some(format!("{scheme}://{authority}{}", url.path()))
+}
+
+/// Whether `host` is `parent` or, when `parent` is a name rather than an IP
+/// address, a subdomain of it.
+fn within(host: &str, parent: &str) -> bool {
+    let (host, parent) = (host.to_ascii_lowercase(), parent.to_ascii_lowercase());
+    let address = parent.trim_matches(['[', ']']).parse::<IpAddr>().is_ok();
+    host.strip_suffix(&parent)
+        .is_some_and(|label| label.is_empty() || (!address && label.ends_with('.')))
+}
+
 impl Client {
     /// Requests a deployment-local wake over HTTP. The operator never
     /// opens a space session or submits an upgrade event.
@@ -491,16 +543,14 @@ impl Client {
             if pinned.is_some_and(|d| d != &deployment) {
                 return Err("Deployment identity mismatch".into());
             }
-            let scheme = uri.scheme_str().ok_or("Missing deployment scheme")?;
             let host = uri
                 .authority()
                 .ok_or("Missing deployment authority")?
                 .as_str();
-            let path = body["socket"]
-                .as_str()
-                .filter(|p| p.starts_with('/') && !p.starts_with("//"))
-                .ok_or("Expected same-origin socket path")?;
-            let socket = connect_socket(&format!("{scheme}://{host}{path}"), tls).await?;
+            let location = body["socket"].as_str().ok_or("Missing deployment socket")?;
+            let pinned = pinned.or(credentials.deployment.as_ref()).is_some();
+            let url = socket_url(&uri, location, pinned).ok_or("Unexpected deployment socket")?;
+            let socket = connect_socket(&url, tls).await?;
             let destination = Destination {
                 config,
                 endpoint: endpoint.into(),

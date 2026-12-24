@@ -167,7 +167,7 @@ describe("controls", { ignore: unitOnly }, () => {
       expect(await name.textContent()).toBe("<b>Guest</b>");
       expect(await badge.locator("b,img").count()).toBe(0);
       expect(await badge.locator("a").getAttribute("href")).toBe(
-        rowPath(target, false),
+        rowPath(target, false, new URL(origin).host),
       );
       await badge.evaluate((element) => {
         Object.assign(element, {
@@ -198,7 +198,9 @@ describe("controls", { ignore: unitOnly }, () => {
         (element, target) => Reflect.set(element, "cell", { address: target }),
         target,
       );
-      expect(await anchor.getAttribute("href")).toBe(rowPath(target, false));
+      expect(await anchor.getAttribute("href")).toBe(
+        rowPath(target, false, new URL(origin).host),
+      );
       expect(await anchor.getAttribute("draggable")).toBe("false");
       await link.evaluate((element) =>
         Reflect.set(element, "link", "javascript:bad")
@@ -210,7 +212,9 @@ describe("controls", { ignore: unitOnly }, () => {
         did,
       );
       await page.getByRole("link", { name: "Open item" }).click();
-      await page.waitForURL(origin + rowPath(target, false));
+      await page.waitForURL(
+        origin + rowPath(target, false, new URL(origin).host),
+      );
 
       await page.goto(origin + "/denied");
       await copy.evaluate((element) => Reflect.set(element, "disabled", false));

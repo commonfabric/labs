@@ -44,6 +44,30 @@ export type StructuralType =
   | { readonly kind: "reference"; readonly rowType: number }
   | { readonly kind: "instance"; readonly interfaceId: number };
 
+/** Whether `null` is the only value of the type. */
+export function isNull(type: StructuralType): boolean {
+  return type.kind === "scalar" && type.name === "null";
+}
+
+/** Whether `null` is one of the values of the type. */
+export function admitsNull(type: StructuralType): boolean {
+  return isNull(type) ||
+    (type.kind === "optional" && admitsNull(type.element)) ||
+    (type.kind === "union" && type.fields.some((f) => isNull(f.type)));
+}
+
+/**
+ * The case `T` of `T | null`, whose values need no case name to identify them.
+ * A case without a value of its own is known only by its name.
+ */
+export function besideNull(type: StructuralType): InterfaceField | undefined {
+  if (type.kind !== "union" || type.fields.length !== 2) return;
+  const others = type.fields.filter((f) => !isNull(f.type));
+  if (others.length !== 1) return;
+  const { type: other } = others[0];
+  if (other.kind !== "scalar" || other.name !== "unit") return others[0];
+}
+
 const kinds = ["view", "query", "verb", "output", "title"] as const;
 const calls = ["meets", "doesNotMeet", "atCommit"] as const;
 
@@ -95,6 +119,8 @@ export interface Described extends Session {
   readonly requestId: number;
   readonly lineage: string;
   readonly planHash: string;
+  /** The server supplies this plan and enforces rules of its own for it. */
+  readonly system?: true;
   readonly exports: readonly InterfaceExport[];
   /** Provider upgrades can change this interface without changing planHash. */
   readonly delegated?: true;
@@ -338,6 +364,7 @@ export function encodeDescription(m: Describe | Described): Bytes {
       );
       fields.push([8, inherited.finish()]);
     }
+    if (m.system) fields.push([9, new Uint8Array()]);
     if (m.spaceKey) fields.push([16, m.spaceKey]);
   }
   return w.finishMessage(fields, m.session);
@@ -359,7 +386,7 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
       if (b.length !== PUBLIC_KEY_LENGTH) {
         throw new TypeError("Invalid space key");
       }
-    } else if (tag < 1 || tag > (kind === 23 ? 8 : 3)) return;
+    } else if (tag < 1 || tag > (kind === 23 ? 9 : 3)) return;
     if (fields.has(tag)) throw new TypeError("Duplicate interface field");
     fields.set(tag, b);
   });
@@ -407,6 +434,7 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
     unique(exports, (e) => e.name);
   }
   unique(exports, exportKey);
+  if (fields.get(9)?.length) throw new TypeError("Invalid system mark");
   const declarations = fields.get(7);
   const reads = declarations && new FrameReader(declarations, "payload");
   const indexes = reads?.list(() => ({
@@ -428,6 +456,7 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
     seq,
     lineage: a.toHex(),
     planHash: b.toHex(),
+    ...(fields.has(9) && { system: true as const }),
     ...(indexes && { indexes }),
     ...(inherited && { delegated: true as const }),
     exports,

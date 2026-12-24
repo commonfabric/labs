@@ -25,6 +25,62 @@ impl<'a> Schema<'a> {
         compatible(self.budget, self.plan, local, imported, remote)
     }
 
+    /// Checks the first rows that a creation writes into a list of the new
+    /// instance (DATA-32). The argument is a record whose only key is the
+    /// list's relation, and each row names its columns by permanent ID.
+    /// The writer check of a restricted list belongs to its own handlers.
+    pub fn first_rows(
+        &self,
+        argument: &PlanTable<u32, FieldType>,
+        imported: &ExecutablePlan,
+        row_type: TypeId,
+    ) -> Check<RelationId> {
+        let mut lists = argument.iter();
+        let (Some((&id, list)), None) = (lists.next(), lists.next()) else {
+            return Err(InvalidBinding);
+        };
+        let id = RelationId(id);
+        let relation = imported.relations.get(&id).ok_or(UnknownRelation(id))?;
+        let TypeDef::Array { element } = self.ty(list.ty)? else {
+            return Err(InvalidBinding);
+        };
+        let TypeDef::Record { fields } = self.ty(*element)? else {
+            return Err(InvalidBinding);
+        };
+        self.charge(relation.fields.len())?;
+        require(
+            !list.optional
+                && relation.row_type == row_type
+                && relation.kind == RowKind::Record
+                && relation.scope == Scope::PerSpace
+                && relation.source == RelationSource::Stored
+                && relation.owner_column.is_none()
+                && relation.policies == RelationPolicies::default()
+                && fields.len() == relation.fields.len(),
+            InvalidBinding,
+        )?;
+        for ((&slot, field), (&column, def)) in fields.iter().zip(&relation.fields) {
+            require(
+                slot == column.0
+                    && field.optional == def.ty.optional
+                    && field.requires_integrity.is_none()
+                    && def.ty.requires_integrity.is_none()
+                    && def.storage == StorageClass::Column
+                    && def.nested_path.is_none()
+                    && def.floor.is_none()
+                    && def.write_ceiling.is_none()
+                    && imported.is_data(def.ty.ty)
+                    && !imported.interface.field_scopes.contains_key(&FieldUse {
+                        relation: id,
+                        field: column,
+                    }),
+                InvalidBinding,
+            )?;
+            self.import_type(field.ty, imported, def.ty.ty)?;
+        }
+        Ok(id)
+    }
+
     pub fn instance_interface(&self, target: &SubPlanTarget, id: InterfaceId) -> Check {
         let expected = self.interface(id)?;
         match *target {
@@ -92,13 +148,39 @@ fn compatible(
     imported: &ExecutablePlan,
     remote: TypeId,
 ) -> Check<bool> {
-    let mut pairs = vec![(local, remote)];
-    // Share the ordered type-pair cache representation with array reachability.
     let mut seen = TypePairs::new();
+    compatible_unless(&mut seen, budget, plan, local, imported, remote)
+}
+
+/// Compares two types, apart from the pairs in `accepted`. The pairs it
+/// compares are added there, also when it does not accept them all.
+pub(super) fn compatible_unless(
+    accepted: &mut TypePairs,
+    budget: &schema::Budget,
+    plan: &ExecutablePlan,
+    local: TypeId,
+    imported: &ExecutablePlan,
+    remote: TypeId,
+) -> Check<bool> {
+    let mut pairs = vec![(local, remote)];
     while let Some((local, remote)) = pairs.pop() {
         budget.charge(1)?;
-        if seen.insert((local, remote), true).is_some() {
+        if accepted.insert((local, remote), true).is_some() {
             continue;
+        }
+        // The key of a record field is its position in one plan, so two plans
+        // can give one key to different fields (XSPACE-38). A tuple has no
+        // names, and a plan can state none at all.
+        let (ours, theirs) = (
+            &plan.interface.record_names,
+            &imported.interface.record_names,
+        );
+        if !ours.is_empty() && !theirs.is_empty() {
+            let (ours, theirs) = (ours.get(&local), theirs.get(&remote));
+            budget.charge(ours.map_or(0, |names| names.len()))?;
+            if ours != theirs {
+                return Ok(false);
+            }
         }
         let local = plan.types.get(local.0 as usize).ok_or(UnknownType(local))?;
         let remote = imported
@@ -538,18 +620,8 @@ impl VerifiedPlan<'_> {
                             && self.forwarded_field(f, provider, p)
                     })
                 })
-                || if self.array_type(f).is_some() {
-                    self.array_result(f, provider).is_some()
-                } else {
-                    provider.interface.outputs.iter().any(|(view, out)| {
-                        !provider.interface.sequences.contains(view)
-                            && out.name.accepts(&f.name)
-                            && out.fields.values().any(|field| {
-                                field.name.accepts(&f.name)
-                                    && self.accepts_export(f.ty.ty, provider, field.ty.ty)
-                            })
-                    })
-                }
+                || self.field_result(f, provider).is_some()
+                || self.copies_field(f, provider)
         }) && contract.queries.values().all(|query| {
             // Row contracts belong to template mounts and durable queries.
             // Only a value-returning method calls an output on the provider.

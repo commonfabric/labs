@@ -1332,6 +1332,7 @@ fn nested_delivery_with_host(selection: Selection, mut host: ExecutablePlan) -> 
                 KEY.0,
                 views::Field {
                     wrapped: false,
+                    reason: None,
                     value: Some(value),
                     labels: vec![label],
                     references: Default::default(),
@@ -1497,6 +1498,7 @@ fn visible_explicit_window_respects_the_second_caller_argument() {
             KEY.0,
             views::Field {
                 wrapped: false,
+                reason: None,
                 value: Some(commonfabric_core_store::schema::Value::Ref([id; 32])),
                 labels: vec![Label::default()],
                 references: Default::default(),
@@ -1569,6 +1571,15 @@ fn malformed_nested_mounts_are_refused() {
         };
         assert_eq!(core.tick_composed(now).err(), Some(expected));
     }
+}
+
+#[test]
+fn a_child_in_an_arm_that_its_row_does_not_select_is_refused() {
+    let mut first = nested_delivery(Selection::RegionArms);
+    first.policy.mounts.as_mut().unwrap()[1].template = TemplateId(2);
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    assert_eq!(core.tick_composed(2000.).err(), Some(Refusal::Missing));
 }
 
 fn nested_expiry(selection: Selection) {
@@ -1746,6 +1757,7 @@ fn nested_list_ignores_the_root_room_with_the_same_query_id() {
             KEY.0,
             views::Field {
                 wrapped: false,
+                reason: None,
                 value: Some(commonfabric_core_store::schema::Value::Int(7)),
                 labels: vec![Label::default()],
                 references: Default::default(),

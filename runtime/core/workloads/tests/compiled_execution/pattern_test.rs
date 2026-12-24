@@ -497,6 +497,53 @@ fn native_http() {
 }
 
 #[test]
+fn a_response_gives_its_status_and_the_headers_that_the_request_lists() {
+    let report = run(
+        r#"import {pattern,fetch,type PatternState} from "@commonfabric/pattern-language";
+type State={path:string};
+export default pattern((s:PatternState<State>)=>{
+ const page=fetch({url:s.path,responseHeaders:["Link","Retry-After"]});
+ const plain=fetch({url:"/plain",sink:"plain"});
+ const slow=page.result?.headers.get("Retry-After");
+ return {
+  text:page.result?.text ?? "none",
+  status:page.result?.status ?? 0,
+  ok:page.result?.ok ?? false,
+  next:page.result?.headers.get("Link") ?? "absent",
+  wait:slow===undefined?"now":slow,
+  plain:plain.result===undefined?(plain.error ?? "none"):`${plain.result.status}${plain.result.text}`,
+ };
+});"#,
+        r#"import {test, mock, wait} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const pages=test("pages",t=>{
+ const a=t.owner("ada");
+ const p=P({path:"/1"});
+ return [
+  mock("http",{ok:"one",headers:{"link":"</2>; rel=next","ETag":"unlisted"}}),
+  mock("plain",{ok:"",status:304,headers:{"Link":"unasked"}}),
+  a.sees(p.text,"none"),a.sees(p.plain,"none"),wait(1),
+  a.sees(p.text,"one"),a.sees(p.status,200),a.sees(p.ok,true),
+  a.sees(p.next,"</2>; rel=next"),a.sees(p.wait,"now"),a.sees(p.plain,"304"),
+ ];
+});
+export const busy=test("busy",t=>{
+ const a=t.owner("ada");
+ const p=P({path:"/1"});
+ return [
+  mock("http",{ok:"later",status:429,headers:{"Retry-After":"30"}}),
+  a.sees(p.status,0),wait(1),
+  a.sees(p.status,429),a.sees(p.ok,false),a.sees(p.text,"later"),
+  a.sees(p.next,"absent"),a.sees(p.wait,"30"),
+ ];
+});"#,
+        2,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn native_dialog_tool() {
     let report = run(
         r#"import {pattern,handler,llmDialog,type PatternState} from "@commonfabric/pattern-language";
@@ -551,7 +598,7 @@ type State={prompt:string};
 const edit=handler<{value:string},State>(({value},s)=>{s.prompt=value;});
 export default pattern((s:PatternState<State>)=>{
  const unused=generateText({prompt:"nobody asked"});
- const a=generateText({prompt:s.prompt,freshness_interval_ms:1000});
+ const a=generateText({prompt:s.prompt,freshness_interval_ms:60000});
  return {answer:a.result ?? "",edit:edit(s)};
 });"#,
         r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
@@ -562,7 +609,7 @@ export const check=test("digest",t=>{
  return [mock("model",{ok:"A"}),mock("model",{ok:"B"}),mock("model",{ok:"C"}),
  a.sees(p.answer,""),wait(1),a.sees(p.answer,"A"),a.sees(p.answer,"A"),
  a.sends(p.edit,{value:"two"}),a.sees(p.answer,""),wait(1),a.sees(p.answer,"B"),
- a.sends(p.edit,{value:"one"}),a.sees(p.answer,"A"),wait(1000),a.sees(p.answer,""),wait(1),a.sees(p.answer,"C")];
+ a.sends(p.edit,{value:"one"}),a.sees(p.answer,"A"),wait(60000),a.sees(p.answer,""),wait(1),a.sees(p.answer,"C")];
 });"#,
         1,
         None,
@@ -874,6 +921,97 @@ export const testRead=test("private read",t=>{
  a.sends(p.add,{text:"read"}),wait(1),a.sees(p.history,rows=>rows[3].text==="Tool refused")];
 });"#,
         0,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn once_sends_an_event_with_optional_fields() {
+    let report = run(
+        r#"import {pattern,handler,once,type PatternState} from "@commonfabric/pattern-language";
+type State={title:string;got:string};
+const take=handler<{note?:string;from:{tag?:string}},State>(({note,from},s)=>{
+ s.got=`${note??"none"} ${from.tag??"none"}`;
+});
+const edit=handler<{title:string},State>(({title},s)=>{s.title=title;});
+export default pattern((s:PatternState<State>)=>{
+ const send=take(s);
+ const note=s.title==="a"?undefined:s.title;
+ const sent=once(send,{note,from:{tag:note}},s.title);
+ return {send,edit:edit(s),got:s.got,pending:sent.pending};
+});"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const events=test("events",t=>{
+ const a=t.owner("ada");
+ const p=P({title:"",got:""});
+ return [
+  a.sends(p.edit,{title:"a"}),
+  a.sees(p.got,"none none"),
+  a.sends(p.edit,{title:"b"}),
+  a.sees(p.got,"b b"),
+ ];
+});"#,
+        1,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+// `cf test` predicts an event in the browser's executor before the server runs
+// it, so each view here also reads the record that a prediction wrote.
+#[test]
+fn a_record_keeps_the_optional_fields_that_a_pattern_computes() {
+    let report = run(
+        r#"import {pattern,handler,type PatternState,type Default,type PerSession,type Verb} from "@commonfabric/pattern-language";
+type Room={name:string;size?:number;door?:{width?:number};tags:{mark?:string}[]};
+type State={room:Room;draft?:PerSession<Room>;rooms:Default<{room:Room}[],[]>};
+const set=handler<{size?:number},State>(({size},s)=>{
+ s.room={name:"set",size:size===undefined?undefined:size+1,tags:[]};
+});
+const nested=handler<void,State>((_,s)=>{
+ const room:Room={name:"nested",door:{width:3},tags:[{mark:"a"},{}]};
+ s.room=room;
+});
+const push=handler<void,State>((_,s)=>{s.rooms.push({room:{name:"pushed",size:4,tags:[]}});});
+const sketch=handler<void,State>((_,s)=>{s.draft={name:"draft",size:(s.room.size??0)+5,tags:[]};});
+const keep=handler<void,State>((_,s)=>{if (s.draft!==undefined) s.room=s.draft;});
+export default pattern((s:PatternState<State>):{
+    set:Verb<{size?:number}>;nested:Verb<void>;push:Verb<void>;sketch:Verb<void>;keep:Verb<void>;
+    room:Room;sizes:number[];marks:string;grown:Room;draft?:Room;
+}=>({
+    set:set(s),nested:nested(s),push:push(s),sketch:sketch(s),keep:keep(s),
+    room:s.room,
+    sizes:s.rooms.map(row=>row.room.size??0),
+    marks:s.room.tags.map(tag=>tag.mark??"none").join(", "),
+    grown:{name:s.room.name,size:(s.room.size??0)+1,door:{width:s.room.door?.width??1},tags:[{mark:s.room.name}]},
+    draft:s.draft,
+}));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const records=test("records",t=>{
+ const a=t.owner("ada");
+ const p=P({room:{name:"start",tags:[]}});
+ return [
+  a.sees(p.room,{name:"start",tags:[]}),
+  a.sends(p.set,{size:8}),
+  a.sees(p.room,{name:"set",size:9,tags:[]}),
+  a.sees(p.grown,{name:"set",size:10,door:{width:1},tags:[{mark:"set"}]}),
+  a.sends(p.set,{}),
+  a.sees(p.room,{name:"set",tags:[]}),
+  a.sends(p.nested,undefined),
+  a.sees(p.room,{name:"nested",door:{width:3},tags:[{mark:"a"},{}]}),
+  a.sees(p.marks,"a, none"),
+  a.sends(p.push,undefined),
+  a.sees(p.sizes,[4]),
+  a.sends(p.sketch,undefined),
+  a.sees(p.draft,{name:"draft",size:5,tags:[]}),
+  a.sends(p.keep,undefined),
+  a.sees(p.room,{name:"draft",size:5,tags:[]}),
+ ];
+});"#,
+        42,
         None,
     );
     assert_eq!(report.kind, ResultKind::Passed, "{report}");

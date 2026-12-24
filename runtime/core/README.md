@@ -56,7 +56,8 @@ byte. Reads, control flow and repeated stores draw on the base budget.
 The default sequencer queue allows 9 MiB including the envelope for an 8 MiB
 event. A commit can write 12,288 WAL frames including padding. The sequencer
 requests a passive checkpoint at 8,192 frames and drains the WAL at 12,288
-before the next write. Recovery accepts up to 24,576 frames. SQLite syncs the
+before the next write. The transactions that merge and clean up text indexes
+have the same two limits. Recovery accepts up to 24,576 frames. SQLite syncs the
 commit once and also syncs the header when starting a new WAL cycle.
 
 On a confirmed page overflow the sequencer discards the attempted writes and
@@ -103,9 +104,8 @@ is 300. Native correctness tests cover the same code with smaller search
 fixtures.
 
 ```sh
-cargo build --locked -p commonfabric-core-floors --profile wasm-release --target wasm32-unknown-unknown --lib
 cargo run --locked --release -p commonfabric-core-floors -- > /tmp/native-floors.jsonl
-node floors/browser.mjs "$CHROMIUM" target/wasm32-unknown-unknown/wasm-release/commonfabric_core_floors.wasm > /tmp/browser-floors.jsonl
+node floors/browser.mjs "$CHROMIUM" > /tmp/browser-floors.jsonl
 python3 results.py --smoke --floor /tmp/native-floors.jsonl --floor /tmp/browser-floors.jsonl
 ```
 
@@ -153,10 +153,12 @@ entry after real controls are available.
 
 - A floor record uses its variant name as `floor`. A control or engine record
   uses the exact spec row label as `target`.
-- Floor executables embed their Git revision and dirty flag at build time. Floor
-  and engine evidence carries `revision` with the full Git commit hash. All
-  measured evidence carries a boolean `dirty` flag, which must be `false` for
-  publication.
+- Floor and engine evidence carries `revision` with the full Git commit hash of
+  the checkout it was measured from. All measured evidence carries a boolean
+  `dirty` flag, which is `true` when that checkout has changes and must be
+  `false` for publication. The floors read both from Git when they start, after
+  building from the same checkout: `cargo run` rebuilds the native floors, and
+  `browser.mjs` builds the floor Wasm module.
 - A measurement includes `samples` in milliseconds, `count`, `medianMs`,
   `p95Ms`, `naiveCheck: true`, `endpoint`, `scope`, `hardware`, and `counts`.
   Counts are integers or per-sample `{min, max}` ranges.

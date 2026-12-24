@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     HostResult,
-    auth::{did, hex},
+    auth::hex,
     lifecycle::now,
     protocol::{Dictionaries, ReadOptions, SubscribeMessage},
 };
@@ -145,14 +145,16 @@ fn verify(
 }
 
 /// Only this transition turns untrusted event data into a storable file.
+/// `author` is the claim for whoever uploaded it, which is not the principal
+/// when a delegate did.
 /// RULING-PENDING(LABEL-105) The name keeps its ordinary argument label.
 pub(crate) fn admit(
     datum: &mut Datum,
-    actor: PrincipalId,
+    (actor, author): (PrincipalId, Option<&IntegrityAtom>),
     store: Option<&Store>,
     labels: &mut LabelDictionary,
 ) -> Option<()> {
-    let child = |d: &mut Datum| admit(d, actor, store, labels);
+    let mut child = |d: &mut Datum| admit(d, (actor, author), store, labels);
     match Rc::make_mut(&mut datum.value) {
         Value::Record(fields) => fields.values_mut().try_for_each(child),
         Value::Array(items) | Value::Set(items) => items.iter_mut().try_for_each(child),
@@ -160,7 +162,7 @@ pub(crate) fn admit(
             .iter_mut()
             .flat_map(|(k, v)| [k, v])
             .try_for_each(child),
-        Value::Some(d) | Value::Union { payload: d, .. } => admit(d, actor, store, labels),
+        Value::Some(d) | Value::Union { payload: d, .. } => child(d),
         Value::Upload(input) => {
             let (mut file, code) = *input.clone();
             file.upload = Some(Box::new(verify(store?, actor, &file, &code, now())?));
@@ -170,13 +172,11 @@ pub(crate) fn admit(
                     .ok()?
                     .confidentiality()
                     .to_vec(),
-                integrity: vec![
-                    IntegrityAtom::AuthoredBy {
-                        sender: did(&actor.0),
-                        message_id: None,
-                    },
-                    commonfabric_core_exec::runtime::file_evidence(&file)?,
-                ],
+                integrity: author
+                    .cloned()
+                    .into_iter()
+                    .chain([commonfabric_core_exec::runtime::file_evidence(&file)?])
+                    .collect(),
             };
             label.integrity.sort();
             *datum = Datum::new(Value::Blob(Box::new(file)), labels.intern(label).ok()?);
@@ -426,6 +426,65 @@ mod tests {
         schema::Value as Stored,
         space::Genesis,
     };
+
+    #[test]
+    fn an_upload_names_whoever_sent_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space.sqlite")).unwrap();
+        store.prepare_instances().unwrap();
+        let alice = PrincipalId([1; 32]);
+        store
+            .initialize_space(Genesis {
+                space_id: [3; 32],
+                first_owner: alice,
+                root_lineage: None,
+                created_at_ms: 1,
+            })
+            .unwrap();
+        let policy = CreationPolicy {
+            max_file_bytes: 3,
+            max_pending_file_bytes: 3,
+            upload_lifetime_ms: 60_000,
+            ..Default::default()
+        };
+        let file = BlobRef {
+            space: [3; 32],
+            hash: content_hash(b"abc"),
+            size: 3,
+            media_type: "image/png".into(),
+            upload: None,
+        };
+        let code = store_file(&store, &policy, alice, &file, b"abc", now())
+            .unwrap()
+            .unwrap();
+        let direct = IntegrityAtom::AuthoredBy {
+            sender: "alice".into(),
+            message_id: None,
+        };
+        let indirect = IntegrityAtom::AuthoredFor {
+            principal: "alice".into(),
+            delegate: "agent".into(),
+        };
+        for author in [Some(direct), Some(indirect), None] {
+            let mut labels = LabelDictionary::new();
+            let mut datum = Datum::new(
+                Value::Upload(Box::new((file.clone(), code.clone()))),
+                labels.public(),
+            );
+            admit(
+                &mut datum,
+                (alice, author.as_ref()),
+                Some(&store),
+                &mut labels,
+            )
+            .unwrap();
+            let integrity = labels.resolve(&datum.label).unwrap().integrity().to_vec();
+            let authors = integrity.iter().filter(|a| a.is_authorship());
+            assert!(authors.eq(author.iter()), "{integrity:?}");
+            // The host's own evidence for the bytes does not depend on the author.
+            assert_eq!(integrity.len(), 1 + usize::from(author.is_some()));
+        }
+    }
 
     #[test]
     fn t_effect_20_receipts_pending_budget_and_collection() {

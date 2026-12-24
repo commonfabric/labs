@@ -156,12 +156,11 @@ impl Space {
     fn output(&mut self, d: &Declaration, s: &State, actor: &str, name: &str) -> HostResult<Value> {
         let frame = self.read(d, s, actor);
         let view = d.output(name)?;
-        let query = d.plan.views[&view].query;
-        let output = frame.query(
+        let output = frame.read_view(
             d,
             &self.identity,
             &mut self.labels,
-            query,
+            view,
             &mut Default::default(),
         )?;
         let [result] = output.rows.as_slice() else {
@@ -403,7 +402,7 @@ fn planner_posts_one_poll_twice() {
             .find(|s| matches!(s.change, Change::CreateInstance { .. }))
             .unwrap();
         let mut body = parent
-            .instantiate(&p, &poll, creation, &space.labels)
+            .instantiate(&p, &poll, creation, &space.identity, &space.labels)
             .unwrap();
         record_instance(poll.name, body.id);
         assert!(ids.insert(body.id));
