@@ -23,6 +23,7 @@ struct Links {
 enum Reference {
     Public,
     Private,
+    Bobs,
 }
 
 impl Links {
@@ -75,7 +76,11 @@ export const Links = pattern((s: PatternState<State>) => ({{
         missing: MissingTarget,
     ) -> Result<World, Refusal> {
         let (tasks, links) = (self.relation("tasks"), self.relation("links"));
-        let class = u32::from(reference == Reference::Private);
+        let class = match reference {
+            Reference::Public => 0,
+            Reference::Private => 1,
+            Reference::Bobs => 2,
+        };
         let row = |id: u8, fields: Vec<(u32, schema::Value)>| image::Row {
             id: [id; 32],
             version: 1,
@@ -146,7 +151,10 @@ export const Links = pattern((s: PatternState<State>) => ({{
         let evaluator =
             Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
         let mut counts = EvalCounters::default();
-        evaluator.query(query, &[], &mut self.labels, 65536, &mut counts)
+        let labels = &mut self.labels;
+        evaluator
+            .available_query(query, &[], labels, 65536, &mut counts)
+            .map_err(|_| Refusal::Refused)
     }
 
     /// The fields of the only row of a list.
@@ -215,6 +223,29 @@ fn a_reader_who_may_not_see_the_row_does_not_learn_that_it_is_gone() {
             assert_eq!(after.ok(), expected, "{name}");
         }
     }
+}
+
+/// Each person has other rows in this list. Bob has a reference that only Bob
+/// may read, to a row of Alice's.
+#[test]
+fn a_reference_to_another_persons_row_reads_as_absent_before_and_after() {
+    let mut links = Links::new(OWN);
+    for name in ["notes", "also", "titles", "tested"] {
+        let [before, after] = [true, false].map(|present| {
+            let world = links.world("bob", present, Reference::Bobs, GONE);
+            links.row(name, "bob", &world.unwrap()).unwrap()
+        });
+        assert_eq!(before, after, "{name}");
+        if name == "also" {
+            assert_eq!(after, [text("note"), text("none")]);
+        }
+    }
+    // The same for a reference that Alice may read, which names Alice's row.
+    let world = links
+        .world("alice", true, Reference::Private, GONE)
+        .unwrap();
+    let also = links.row("also", "alice", &world).unwrap();
+    assert_eq!(also, [text("note"), text("Alice's")]);
 }
 
 /// Alice may read the tasks. The reference says less than that, so a value that

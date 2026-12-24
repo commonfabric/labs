@@ -792,6 +792,7 @@ impl Runner<'_> {
         commonfabric_core_server::directory::attach(&plan, &policy, &mut world)
             .ok_or("invalid collection input")?;
         restore_text(&self.store, &plan, &mut world, &mut self.labels, &durable)?;
+        let at = (&*plan, &policy);
         for (key, SessionRow { row, order, .. }) in
             instance.sessions.get(&actor).into_iter().flatten()
         {
@@ -799,6 +800,14 @@ impl Runner<'_> {
             world
                 .partitions
                 .insert(key.clone(), partition_id.to_le_bytes().to_vec());
+            for (&field, value) in &row.fields {
+                let relation = key.relation;
+                let ty = &plan.relations[&relation].fields[&field].ty;
+                let (value, reader) = (value.clone(), session.clearance());
+                client::SessionValue::new(&world, at, ty, value, reader, &|_| true, labels)
+                    .and_then(|value| value.store(&mut world, at, &FieldUse { relation, field }))
+                    .map_err(debug)?;
+            }
             if let Some(order) = order {
                 world.row_order.insert(key.clone(), order.clone());
             }

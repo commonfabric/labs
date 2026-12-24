@@ -124,7 +124,13 @@ impl Machine<'_, '_, '_> {
         // no common witness guaranteed for every present and absent answer.
         let label = self.labels.join_ids(&label, &self.labels.public())?;
         self.use_read_label(&label)?;
-        Ok(self.row(key).is_some())
+        let Some(existence) = self.row(key).map(|row| row.existence.clone()) else {
+            return Ok(false);
+        };
+        // A row that this reader may not know of reads as one that is gone.
+        let label = self.labels.join_ids(&label, &existence)?;
+        let clearance = self.environment.clearance;
+        Ok(self.labels.can_access_id(clearance, &label)?)
     }
 
     pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {

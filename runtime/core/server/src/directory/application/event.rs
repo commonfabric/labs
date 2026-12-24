@@ -2517,6 +2517,7 @@ impl Execution<'_> {
             origins,
             policy,
             session,
+            complete,
             mut world,
             home_inputs,
             mut external_fields,
@@ -3001,6 +3002,14 @@ impl Execution<'_> {
                     return Err(ReasonClass::Invalid);
                 }
             }
+            client::settle_session_inputs(
+                &world,
+                (plan, &policy),
+                &mut values,
+                caller.clearance(),
+                &|relation| complete.contains(&relation),
+                &mut labels,
+            )?;
             evaluator.session_inputs = Some(&values);
             evaluator.allocations = Some(&allocations);
         }

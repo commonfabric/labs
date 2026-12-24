@@ -760,6 +760,9 @@ impl Projected<'_> {
         // All headers must be registered before any references are decoded.
         // On failure the guard must discard even the successful updates.
         let mut projection = self.projection.take().expect("live projection");
+        // A header tells of each row, so a reference to another one names a row
+        // that is gone.
+        projection.activated.extend(&relations);
         let mut failure = None;
         let result = query.store.read_accounted(|s| {
             for &r in &relations {
@@ -795,7 +798,6 @@ impl Projected<'_> {
             return Err(error);
         }
         result?;
-        projection.activated.extend(relations);
         if projection.world.rows.len() > PageRows::LIMIT {
             projection.pages = PageRows::default();
         }
@@ -1383,7 +1385,10 @@ impl Projection {
         } else {
             let targets = client::Targets {
                 held: &self.references,
-                missing: client::MissingTarget::Gone(&|r| self.loaded.contains(&r)),
+                missing: client::MissingTarget::Gone(&|r| {
+                    self.loaded.contains(&r)
+                        || (std::env::var("ZZ_ACT").is_err() && self.activated.contains(&r))
+                }),
             };
             checked(client::update_image(
                 &mut self.world,

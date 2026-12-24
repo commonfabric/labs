@@ -327,3 +327,52 @@ fn a_shared_list_can_refer_to_a_row_that_only_one_person_has() {
   ada.sees(page.notes, ["one", "two"]),"#,
     );
 }
+
+/// A tab and a person refer to rows that only this person has.
+const OWN_CHOICE: &str = r#"import {type Confidential, type CurrentPrincipal, type Default, handler, pattern, type PatternState, type PerSession, type PerUser} from "@commonfabric/pattern-language";
+interface Task { title: string }
+type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+type State = {
+  drafts: PerUser<Default<Task[], []>>;
+  secrets: Confidential<Default<Task[], []>, Own>;
+  draft?: PerSession<Task>;
+  secret?: PerSession<Task>;
+  kept?: PerUser<Task>;
+};
+const write = handler<{ title: string }, State>(({ title }, s) => { s.drafts.push({ title }); });
+const hide = handler<{ title: string }, State>(({ title }, s) => { s.secrets.push({ title }); });
+const choose = handler<{ draft: Task; secret: Task }, State>(({ draft, secret }, s) => {
+  s.draft = draft;
+  s.kept = draft;
+  s.secret = secret;
+});
+const clear = handler<{ draft: Task; secret: Task }, State>(({ draft, secret }, s) => {
+  s.drafts.remove(draft);
+  s.secrets.remove(secret);
+});
+const next = handler<void, State>((_, s) => { s.drafts.push({ title: s.draft === undefined ? "new" : s.draft.title }); });
+export const Choice = pattern((s: PatternState<State>) => ({
+  drafts: s.drafts, secrets: s.secrets,
+  write: write(s), hide: hide(s), choose: choose(s), clear: clear(s), next: next(s),
+  draft: s.draft?.title ?? "none", kept: s.kept?.title ?? "none", secret: s.secret?.title ?? "none",
+}));"#;
+
+#[test]
+fn a_choice_of_a_row_that_only_one_person_has_becomes_empty() {
+    passes(
+        OWN_CHOICE,
+        r#"
+  ada.sends(page.write, { title: "D" }),
+  ada.sends(page.hide, { title: "S" }),
+  ada.sends(page.choose, ({ read }) => ({ draft: read(page.drafts)[0], secret: read(page.secrets)[0] })),
+  ada.sees(page.draft, "D"),
+  ada.sees(page.kept, "D"),
+  ada.sees(page.secret, "S"),
+  ada.sends(page.clear, ({ read }) => ({ draft: read(page.drafts)[0], secret: read(page.secrets)[0] })),
+  ada.sees(page.draft, "none"),
+  ada.sees(page.kept, "none"),
+  ada.sees(page.secret, "none"),
+  ada.sends(page.next),
+  ada.sees(page.drafts, [{ title: "new" }]),"#,
+    );
+}

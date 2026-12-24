@@ -1713,6 +1713,9 @@ const photo = handler<void, State>((_, s) => {
 });
 const keep = handler<void, State>((_, s) => { s.kept = s.stops.at(0); });
 const show = handler<void, State>((_, s) => { s.open = s.stops.at(0); });
+const report = handler<void, State>((_, s) => {
+  s.photos.at(0)!.caption = s.open === undefined ? "Nothing is open" : s.open.name;
+});
 const remove = handler<void, State>((_, s) => {
   const stop = s.stops.at(0);
   if (stop !== undefined) s.stops.remove(stop);
@@ -1723,6 +1726,7 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
   <button onClick={keep(s)}>Keep</button>
   <button onClick={show(s)}>Show</button>
   <button onClick={remove(s)}>Remove</button>
+  <button onClick={report(s)}>Report</button>
   <b>{s.stops.length}</b>
   {s.photos.map((p) => <p><i>{p.caption}</i><em>{p.stop.name}</em><strong>{p.also?.name ?? "none"}</strong></p>)}
   <small>{s.kept?.name ?? "none"}</small>
@@ -1752,20 +1756,23 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     assert!(matches!(removed.outcome, Some(Outcome::Committed { .. })));
     for viewer in 0..3 {
         assert_eq!(texts(&app, viewer), ["0", "Boats", "", "none", "none"]);
-        assert_ne!(app.view(viewer).one("span").text, "Harbor");
+        assert_eq!(app.view(viewer).one("span").text, "none");
     }
+    // The field of the tab is absent for a handler as well.
+    app.fire(1, click("Report")).await;
+    let caption = "Nothing is open";
     // The page goes on working in each window.
     for (viewer, stops) in [(0, "1"), (1, "2"), (2, "3")] {
         app.fire(viewer, click("Add")).await;
-        assert_eq!(texts(&app, viewer), [stops, "Boats", "", "none", "none"]);
+        assert_eq!(texts(&app, viewer), [stops, caption, "", "none", "none"]);
         app.fire(viewer, click("Show")).await;
         assert_eq!(app.view(viewer).one("span").text, "Harbor");
     }
     app.reload(1).await;
-    assert_eq!(texts(&app, 1), ["3", "Boats", "", "none", "none"]);
+    assert_eq!(texts(&app, 1), ["3", caption, "", "none", "none"]);
     let app = app.restart(compiled, &signers).await;
     for viewer in 0..3 {
-        assert_eq!(texts(&app, viewer), ["3", "Boats", "", "none", "none"]);
+        assert_eq!(texts(&app, viewer), ["3", caption, "", "none", "none"]);
     }
     app.shutdown().await;
 }

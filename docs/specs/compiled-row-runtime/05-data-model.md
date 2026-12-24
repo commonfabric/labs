@@ -192,11 +192,14 @@ A _reference_ is a value that names something. There are seven kinds:
   a missing row can also be one that this reader may not know of. The field
   reads as absent only if the label of the reference covers the label of
   the collections of its type, since whoever reads the reference may then
-  know of the row. Otherwise a read through the reference finds nothing in
-  that one place, under the label of those collections. It has the same
-  outcome for a row that exists and that this reader may not know of. The
-  list, the view and an event that does not read through the reference are
-  not affected (VIEW-79).
+  know of the row. For a reference in a `PerSession` field, the clearance
+  of that session has to cover it instead. The field does not read as
+  absent if a role decides who may read such a collection, because the row
+  may have had other readers. Otherwise a read through the reference finds
+  nothing in that one place, under the label of those collections. Either
+  way, the outcome is the same for a row that exists and that this reader
+  may not know of. The list, the view and an event that does not read
+  through the reference are not affected (VIEW-79).
 - **DATA-16.** A reference into another space names the space and the
   target. Reading through it follows
   [Across spaces and servers](12-across-spaces-and-servers.md).

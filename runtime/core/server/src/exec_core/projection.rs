@@ -496,6 +496,7 @@ impl Read<'_> {
             })?;
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
+        let (loaded, activated) = (&projection.loaded, &projection.activated);
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         let homes = self.roots.attach(self.actor, plan, world);
@@ -504,6 +505,7 @@ impl Read<'_> {
             demand.cache.park();
         }
         let result = (|| -> HostResult<world::Output> {
+            let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
             for (field, (_, packed)) in &demand.controls {
                 let key = client::session_key(
                     self.policy.instance,
@@ -514,14 +516,20 @@ impl Read<'_> {
                 let value = packed.restore(plan, ty, dictionary).map_err(|e| {
                     Failure::new("restore_control", e).at("editor", demand.subscription.view)
                 })?;
-                let row = world
-                    .rows
-                    .get_mut(&key)
-                    .ok_or("Missing session singleton")?;
+                let row = world.rows.get(&key).ok_or("Missing session singleton")?;
                 saved.entry(key).or_insert_with(|| row.clone());
-                row.fields.insert(field.field, value);
+                let at = (plan, self.policy);
+                let value = checked(client::SessionValue::new(
+                    world,
+                    at,
+                    ty,
+                    value,
+                    session.clearance(),
+                    &|relation| loaded.contains(&relation) || activated.contains(&relation),
+                    dictionary,
+                ))?;
+                checked(value.store(world, at, field))?;
             }
-            let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
             let supplied = homes.bind_selected(
                 verified,
                 world,

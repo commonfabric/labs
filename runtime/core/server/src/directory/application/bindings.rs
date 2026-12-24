@@ -10,7 +10,7 @@ use crate::{
 };
 use commonfabric_core_exec::{
     client::{
-        BrowserSubscription, RowEdit,
+        BrowserSubscription, RowEdit, SessionValue,
         release::{CheckedFrame, Recipient, Release},
         views,
     },
@@ -735,15 +735,21 @@ pub(super) fn apply_controls(
     controls: &State,
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
+    session: &BrowserSession,
+    complete: &BTreeSet<RelationId>,
     world: &mut World,
     labels: &mut LabelDictionary,
 ) -> Option<Defaults> {
+    let (session, _) = policy.session(session, 0, labels).ok()?;
+    let reader = session.clearance();
     let mut saved = BTreeMap::new();
     for (field, packed) in &controls.lock().ok()?.controls {
-        let key = client::session_key(policy.instance, field.relation, policy.partition);
         let ty = &plan.relations[&field.relation].fields[&field.field].ty;
         let value = packed.restore(plan, ty, labels).ok()?;
-        let default = world.rows.get_mut(&key)?.fields.insert(field.field, value);
+        let loaded = |relation| complete.contains(&relation);
+        let at = (plan, policy);
+        let value = SessionValue::new(world, at, ty, value, reader, &loaded, labels).ok()?;
+        let default = value.store(world, at, field).ok()?;
         saved.insert(field.clone(), (packed.clone(), default));
     }
     Some(saved)
@@ -1258,6 +1264,8 @@ impl Subscription {
                 &mount.controls,
                 plan,
                 &projection.policy,
+                &projection.session,
+                &projection.complete,
                 &mut projection.world,
                 &mut projection.labels,
             )?
@@ -2498,7 +2506,11 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Per
                     &Default::default(),
                 )
                 .unwrap();
-                apply_controls(&controls, &plan, &policy, &mut world, &mut labels).unwrap();
+                let (complete, labels) = (Default::default(), &mut labels);
+                apply_controls(
+                    &controls, &plan, &policy, &member, &complete, &mut world, labels,
+                )
+                .unwrap();
                 let identity = SpaceIdentity::new(&[7; 32]);
                 let bindings = Default::default();
                 let authority = Default::default();
