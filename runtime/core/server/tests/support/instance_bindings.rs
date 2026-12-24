@@ -6933,6 +6933,44 @@ async fn client_of(server: &Server, dir: &Path, viewer: u8) -> commonfabric_core
         .unwrap()
 }
 
+// LABEL-32. An instance that everyone may know of does not pass on the fields of one
+// that only some people may know of, not even to them.
+#[tokio::test]
+async fn an_instance_does_not_pass_on_a_protected_one() {
+    let mut wrong = vec![];
+    for editing in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        let place = space_for_root(&mut owner).await;
+        let lock = pattern(&mut owner, place, PASSED, 11).await;
+        let note = instance(&mut owner, place, &lock, 12, &[("title", text("first"))]).await;
+        let lock = pattern(&mut owner, place, &passing_on(false), 13).await;
+        let named = [("card", Value::Ref(note.1))];
+        let middle = instance(&mut owner, place, &lock, 14, &named).await;
+        let content = "<p>{isUnavailable(s.card.title)?\"gone\":s.card.title}</p>";
+        let source = owned_page("card:InstanceRef<{title:string}>", content, editing);
+        let page = pattern(&mut owner, place, &source, 15).await;
+        let bound = [("card", Value::Ref(middle.1))];
+        let app = instance(&mut owner, place, &page, 16, &bound).await;
+        shows(open(&server, 1, app, &page).await, "first");
+        drop(owner);
+        server.stop().await;
+        protect(dir.path(), note);
+
+        let server = Server::start(dir.path(), 99).await;
+        let reply = open(&server, 1, app, &page).await;
+        if !matches!(&reply, ServerMessage::First(first)
+            if contains_value(&first.rows, text("gone"))
+                && !contains_value(&first.rows, text("first")))
+        {
+            wrong.push((editing, format!("{reply:?}")));
+        }
+        server.stop().await;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 const READS_PASSED: &str = r#"
 import {handler,isUnavailable,pattern,type Default,type InstanceRef,type PatternState,type Text,type Verb,UI} from "@commonfabric/pattern-language";
 type State = {card:InstanceRef<{title:string;rename:Verb<{}>}>;log:Default<string,"empty">;body:Default<Text,"">};

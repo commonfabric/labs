@@ -798,6 +798,7 @@ impl BrowserBindings {
         visible: &dyn Fn(Id) -> bool,
         reader: crate::resolve::PathReader<'_>,
         labels: &LabelStore,
+        source: columns::Source,
     ) -> HostResult<
         Option<(
             &'a commonfabric_core_store::instances::InstanceSource,
@@ -839,6 +840,9 @@ impl BrowserBindings {
             else {
                 return Ok(None);
             };
+            if existence_class(source, Id::from_bytes(next.instance))? != 0 {
+                return Ok(None);
+            }
             let state = &self.installations[&edge.instance];
             let roles = || {
                 let directory = state.selection.directory.as_ref();
@@ -1045,7 +1049,7 @@ impl BrowserBindings {
                 let mut known = audience.clone();
                 let mut view = None;
                 if let Some((owner, path)) =
-                    self.field_provider(edge, "[UI]", visible, reads(), labels)?
+                    self.field_provider(edge, "[UI]", visible, reads(), labels, source)?
                     && let Some(p) = self.programs.get(&PlanHash(owner.provider))
                 {
                     known = passed_on(&mut parent.dictionary, &audience, path)?;
@@ -1055,7 +1059,7 @@ impl BrowserBindings {
                 for (&field, required) in &contract.outputs {
                     let name = String::from_utf16(&required.name.current.to_utf16())?;
                     let Some((owner, path)) =
-                        self.field_provider(edge, &name, visible, reads(), labels)?
+                        self.field_provider(edge, &name, visible, reads(), labels, source)?
                     else {
                         unavailable_field(parent, field);
                         continue;
@@ -1076,7 +1080,7 @@ impl BrowserBindings {
                     }
                     let name = String::from_utf16(&required.name.current.to_utf16())?;
                     if let Some((owner, path)) =
-                        self.field_provider(edge, &name, visible, reads(), labels)?
+                        self.field_provider(edge, &name, visible, reads(), labels, source)?
                     {
                         let (_, _, members) =
                             sources.entry(owner.instance).or_insert((owner, path, None));
@@ -1229,6 +1233,15 @@ impl BrowserBindings {
     }
 }
 
+/// The class of an instance's existence, 0 if everyone may know of the instance.
+fn existence_class(source: columns::Source, id: Id) -> HostResult<u32> {
+    let class = match source {
+        columns::Source::Store(store) => store.read(|s| s.instance_label(id))?,
+        columns::Source::Overlay(view) => view.durable_snapshot().instance_label(id)?,
+    };
+    Ok(class.unwrap_or(0))
+}
+
 /// The label of an instance's existence. The values of the instance carry it,
 /// because a handle whose label does not tell of the instance can name it too.
 fn instance_existence(
@@ -1237,11 +1250,8 @@ fn instance_existence(
     id: Id,
     labels: &mut LabelDictionary,
 ) -> HostResult<TimedLabel> {
-    let class = match source {
-        columns::Source::Store(store) => store.read(|s| s.instance_label(id))?,
-        columns::Source::Overlay(view) => view.durable_snapshot().instance_label(id)?,
-    };
-    Ok(labels.intern(portable_class(classes, class.unwrap_or(0))?)?)
+    let class = existence_class(source, id)?;
+    Ok(labels.intern(portable_class(classes, class)?)?)
 }
 
 /// The contracts that a reader has for each instance.
