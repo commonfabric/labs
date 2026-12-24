@@ -26,6 +26,7 @@ fn t_call_8_closed_classes_and_separate_observations() {
             minted: vec![Minted {
                 site: [1; 32],
                 ordinal: 4,
+                place: None,
                 id: [3; 32],
             }],
         },
@@ -125,7 +126,9 @@ fn t_call_18_shared_outcome_envelopes() {
         serde_json::from_str(include_str!("../vectors/messages.json")).unwrap();
     let hex = |s: &str| {
         s.as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
             .collect::<Vec<_>>()
     };
@@ -170,6 +173,7 @@ fn t_call_18_shared_outcome_envelopes() {
                                         &[Minted {
                                             site: [0x55; 32],
                                             ordinal: 0,
+                                            place: None,
                                             id: [0x44; 32]
                                         }]
                                     );

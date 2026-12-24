@@ -292,7 +292,7 @@ fn shared_files_survive_the_last_plan_leaving_each_older_manifest() {
     let path = dir.path().join("space.sqlite");
     let mut store = Store::open(&path).unwrap();
     let plans = [plan(), child()];
-    let generations = [b'x', b'y', b'z'].map(generation);
+    let generations = b"xyz".map(generation);
     let records = generations
         .each_ref()
         .map(|source| source.record("compiler").unwrap());

@@ -206,7 +206,7 @@ impl Client {
         // Exhaustion requires a fresh session. A late reply must never match a new request.
         self.routes
             .next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map(|n| n + 1)
             .map_err(|_| "Session request IDs exhausted".into())
     }

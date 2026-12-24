@@ -3335,8 +3335,17 @@ async fn t_call_1_returns_the_new_row_and_replays_the_receipt_after_restart() {
                 let [event] = batch.events.as_slice() else {
                     panic!("Expected one event in the creating batch")
                 };
+                // The log also keeps the place of the new row, which no answer
+                // states (CLIENT-46).
+                let mut logged = event.outcome.clone();
+                if let commonfabric_core_store::log::EventOutcome::Invocation { receipt, .. } =
+                    &mut logged
+                    && let Disposition::Committed { minted, .. } = &mut receipt.disposition
+                {
+                    assert!(minted[0].place.take().is_some());
+                }
                 assert_eq!(
-                    event.outcome,
+                    logged,
                     commonfabric_core_store::log::EventOutcome::Invocation {
                         receipt: receipt.clone(),
                         applied: true,
