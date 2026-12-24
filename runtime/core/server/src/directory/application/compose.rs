@@ -3404,9 +3404,11 @@ enum Check {
     /// As above, where a rule of the space in the middle copies the title.
     Rule,
     /// The page opens while the space of the title is closed after a failure.
-    /// The directory delivers the page if its reference is optional.
+    /// The directory delivers the page if its reference is optional. The space in
+    /// the middle can have another text for a title that is unavailable.
     Fenced {
         optional: bool,
+        fallback: bool,
     },
     /// A press while the space of the title is in use, or one that makes a rule
     /// of the page run.
@@ -3465,10 +3467,20 @@ async fn a_page_follows_what_a_rule_of_another_space_changes() -> HostResult<()>
 /// title opens again.
 #[tokio::test]
 async fn a_page_follows_a_space_that_was_closed_when_the_page_opened() -> HostResult<()> {
-    for optional in [false, true] {
-        foreign_windows(RENAMED, Check::Fenced { optional }).await?;
-    }
-    Ok(())
+    let (optional, fallback) = (true, false);
+    foreign_windows(RENAMED, Check::Fenced { optional, fallback }).await
+}
+
+#[tokio::test]
+async fn a_page_replaces_the_text_for_a_space_that_was_closed() -> HostResult<()> {
+    let (optional, fallback) = (true, true);
+    foreign_windows(RENAMED, Check::Fenced { optional, fallback }).await
+}
+
+#[tokio::test]
+async fn a_page_with_a_required_reference_replaces_the_text_for_a_closed_space() -> HostResult<()> {
+    let (optional, fallback) = (false, true);
+    foreign_windows(RENAMED, Check::Fenced { optional, fallback }).await
 }
 
 #[tokio::test]
@@ -4136,6 +4148,14 @@ export const Page=pattern((s:PatternState<State>)=>{
 });
 "#
                 }
+                Check::Fenced { fallback: true, .. } => {
+                    r#"
+import {pattern, isUnavailable, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
+    title:isUnavailable(s.card.title)?"Nothing here":s.card.title+" here"
+}));
+"#
+                }
                 _ => {
                     r#"
 import {pattern, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
@@ -4155,7 +4175,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
 }));
 "#
         .to_string();
-        if matches!(check, Check::Fenced { optional: true }) {
+        if matches!(check, Check::Fenced { optional: true, .. }) {
             code = code.replace("{card:", "{card?:").replace("card.", "card?.");
         }
         let (page, lock) = install_bound(&mut client, 40, &code, &between).await?;
@@ -4214,8 +4234,9 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             server.await??;
             return Ok(());
         }
-        if matches!(check, Check::Fenced { .. }) {
+        if let Check::Fenced { fallback, .. } = check {
             assert!(!has_text(&first.rows, false, "Before here"));
+            assert_eq!(has_text(&first.rows, false, "Nothing here"), fallback);
             // Without a watcher the test would wait for a frame that never comes.
             drop(shared.turn(space(&page)?).await.unwrap());
             assert!(shared.watchers.lock().unwrap().contains_key(&leaf));
