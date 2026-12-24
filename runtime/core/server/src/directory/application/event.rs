@@ -336,20 +336,24 @@ impl Live {
             admitted_at_ms: time as i64,
             random_seed: [0; 32],
         };
-        let (overlay, requests, effects) =
-            binding::Reader::with_snapshot(&self.reader, time / 1000, || {
-                self.execution().prepare(
-                    Input::Verb(peer, &message, role, Origin::Live(settings)),
-                    &installed,
-                    instance,
-                    handler,
-                    &queued,
-                    &self.application.effects,
-                    preview,
-                    Some(prefix),
-                )
-            })
-            .map_err(|_| ReasonClass::Unavailable)??;
+        let prepared = binding::Reader::with_snapshot(&self.reader, time / 1000, || {
+            self.execution().prepare(
+                Input::Verb(peer, &message, role, Origin::Live(settings)),
+                &installed,
+                instance,
+                handler,
+                &queued,
+                &self.application.effects,
+                preview,
+                Some(prefix),
+            )
+        })
+        .map_err(|_| ReasonClass::Unavailable)?;
+        // A source in use can withhold a value, or make the handler fail.
+        if !self.application.busy_sources.borrow().is_empty() {
+            return Err(ReasonClass::Unavailable);
+        }
+        let (overlay, requests, effects) = prepared?;
         let field = setter_field(plan, handler).ok_or(ReasonClass::Invalid)?;
         let [(key, row)] = overlay.upserts.as_slice() else {
             return Err(ReasonClass::Invalid);
@@ -957,14 +961,6 @@ impl Live {
         let mut burst_entry = None;
         let mut resolved_pair = None;
         let signature = peer.verified.signature_len(message);
-        // Before admission a failed read leaves both retry keys available.
-        // Only an admitted invocation can record an unavailable refusal.
-        let before_admission = |reason| match reason {
-            ReasonClass::Unavailable => Outcome::Busy {
-                retry_after_ms: peer.limits.retry_after_ms,
-            },
-            _ => rejected(reason),
-        };
         if let Some(edit) = edit {
             if branch.is_some()
                 || edit.plan != Some(installed.hash.0)
@@ -978,13 +974,17 @@ impl Live {
                 match self.prepare_setter(peer, &edit, settings, false, &prefix) {
                     Ok(prepared) => prepared,
                     Err(reason @ ReasonClass::Unavailable) => {
-                        return Ok((self, Some(before_admission(reason)), None));
+                        let outcome = self.before_admission(peer, reason);
+                        return Ok((self, Some(outcome), None));
                     }
                     Err(_) => return Ok((self, Some(rejected(ReasonClass::Invalid)), None)),
                 };
             let resolved = match self.resolve_arguments(peer, message, &installed, handler) {
                 Ok(m) => m,
-                Err(class) => return Ok((self, Some(before_admission(class)), None)),
+                Err(class) => {
+                    let outcome = self.before_admission(peer, class);
+                    return Ok((self, Some(outcome), None));
+                }
             };
             let mut arguments = vec![LoggedArgument {
                 value: resolved.arguments.clone(),
@@ -1110,13 +1110,7 @@ impl Live {
                     Ok(message) => message,
                     Err(class) => {
                         release(&mut self.application)?;
-                        // A client that is told an image is unavailable has
-                        // already waited for it here.
-                        let outcome = if self.application.awaits_image() {
-                            rejected(*class)
-                        } else {
-                            before_admission(*class)
-                        };
+                        let outcome = self.before_admission(peer, *class);
                         return Ok((self, Some(outcome), None));
                     }
                 };
@@ -1143,7 +1137,8 @@ impl Live {
                         Ok(request) => execution.request = Some(request),
                         Err(class) => {
                             release(&mut self.application)?;
-                            return Ok((self, Some(before_admission(class)), None));
+                            let outcome = self.before_admission(peer, class);
+                            return Ok((self, Some(outcome), None));
                         }
                     }
                 }
@@ -1316,13 +1311,7 @@ impl Live {
                     .is_ok_and(|(_, _, effects)| effects.child.is_some());
                 let (mut store, outcome, applied) = match (prepared, installed.branch.take()) {
                     (Err(class), _) => {
-                        // A space on this server can be read again once its
-                        // turn ends. The sender cannot wait for one elsewhere.
-                        let outcome = if self.missed_local_sources() {
-                            before_admission(class)
-                        } else {
-                            rejected(class)
-                        };
+                        let outcome = self.before_admission(peer, class);
                         (self.core.into_store()?, outcome, false)
                     }
                     (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => (
@@ -1754,6 +1743,35 @@ impl Live {
         message.arguments = encode_resolved(fields).map_err(|_| ReasonClass::Invalid)?;
         message.handler = m.handler;
         Ok(message)
+    }
+
+    /// Returns the outcome of an event that stopped before its admission.
+    /// Both retry keys are still available then, so the client can send the
+    /// event again, and `busy` asks it to. Only an admitted invocation can
+    /// record an unavailable refusal.
+    ///
+    /// Sending it again soon helps while a source is in use. It does not help
+    /// where this host cannot serve the source. The host has already waited
+    /// for an image that is missing (XSPACE-66).
+    pub(in crate::directory) fn before_admission(
+        &self,
+        peer: &Peer,
+        class: ReasonClass,
+    ) -> Outcome {
+        let worker = &self.application;
+        let return_soon = || {
+            worker.directory.upgrade().is_none_or(|directory| {
+                let sources = worker.busy_sources.borrow();
+                sources.iter().all(|&space| directory.returns(space))
+            })
+        };
+        if class == ReasonClass::Unavailable && !worker.awaits_image() && return_soon() {
+            Outcome::Busy {
+                retry_after_ms: peer.limits.retry_after_ms,
+            }
+        } else {
+            rejected(class)
+        }
     }
 
     /// Lets the session name each remote instance in the arguments that an

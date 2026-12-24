@@ -259,6 +259,20 @@ A relation is in one of three scopes, as
   writes one of them (LANG-14). That holds for
   everyone who may read the instance, also for a person who is let in while
   the server holds the space open. Reading them stores nothing.
+  A shared row can have fields in the user or the session scope. The row stores
+  the declared default of such a field. A person or a session without a value of
+  its own reads the default, whatever the row holds, or an absent field if none
+  is declared. So when an update gives a shared field such a scope, nobody reads
+  its shared value any more. An assignment to such a field does not change the
+  shared row, even if the field is a `Text`. An anchor in such a field does not
+  move with the text (DATA-84). An input cannot be linked to such a field,
+  because a link gives every reader one value. For the same reason, an update is
+  refused if it gives such a scope to a linked field (LIFE-12). It is also
+  refused if it changes the scope of a field of a list that a handler passed to
+  an instance it created, because that instance reads the list as its own pattern
+  declares it. A read of the row by its address (READ-13) gives the principal of
+  the session their own value of a field in the user scope, and the default of a
+  field in the session scope.
 - **DATA-24.** Session-scope rows are held by the client and are not written
   to the server's durable store.
 - **DATA-96.** A presence-scope relation has one partition per session, as a
@@ -679,7 +693,8 @@ they typed.
 - **DATA-84.** An _anchor_ is a value that names a text field of a row, an
   offset in it, and a side. It is stored in a field typed `Anchor`, in any
   row. In the transaction that commits an edit, the core moves every
-  anchor of that field through the edit: text inserted before an anchor
+  anchor of that field through the edit, except one in a scoped field of a
+  shared row (DATA-23): text inserted before an anchor
   moves it, text inserted at an anchor goes on the anchor's side, an anchor
   inside an already-committed orphan child slice that relocates when its
   parent `span_token` commits (DATA-82) translates by that child slice's
