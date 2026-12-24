@@ -329,6 +329,27 @@ impl Frame {
             && !graph.captures(key, source)?.iter().any(changed))
     }
 
+    /// Notes that the write just made took elements out of `array`.
+    pub(super) fn array_removal(&mut self, array: &Value) {
+        self.heap.mark_removal(&array.allocations, self.write_count);
+    }
+
+    /// Whether `array` lost elements since the write number `before`.
+    pub(super) fn removed_since(&self, array: &Value, before: usize) -> bool {
+        let mut ids = array.allocations.ids.iter();
+        ids.any(|&id| self.heap.removed(id, before))
+    }
+
+    /// Whether `array` changed since the write number `before`.
+    pub(super) fn array_changed(&self, array: &Value, before: usize) -> bool {
+        let mut ids = array.allocations.ids.iter();
+        ids.any(|&id| self.heap.changed(id, before))
+    }
+
+    pub(super) fn writes_so_far(&self) -> usize {
+        self.write_count
+    }
+
     /// Marks the boundary between captured allocations and callback locals.
     pub(super) fn callback_start(&self) -> (usize, usize) {
         (self.next_allocation.get(), self.write_count)
@@ -669,31 +690,34 @@ impl<'a> Lower<'a, '_> {
         Ok(id)
     }
 
-    /// Keeps the event, authored arguments and explicit bindings. Only an
-    /// implicit reference to an initialized state column can be omitted.
+    /// Omits each state argument that no instruction uses, as if the author
+    /// had left the field out of the handler's state type. A browser holds
+    /// only some of an instance's inputs and refuses a handler that asks for
+    /// another. An input or a member of an instance that requires integrity
+    /// (LABEL-93) keeps its argument, and so does a captured row.
     fn compact_state(&self, f: &mut Frame) -> Result<Option<Map<ValueId, ValueId>>> {
-        let mut candidates = Set::new();
-        for (name, value) in &f.slots {
-            let Some(slot) = self.state.get(name) else {
-                continue;
-            };
-            let Some(field) = slot.field else { continue };
-            let input = &self.plan.inputs[&slot.input];
-            let column = &self.plan.relations[&slot.relation].fields[&field];
-            if !slot.explicit_ref
-                && slot
-                    .writable
-                    .is_some_and(|id| !self.providers.is_forwarded(id))
-                && !self.policy_inputs.contains_key(name)
-                && input.kind == InputKind::Value
-                && input.wish.is_none()
-                && input.requires_integrity.is_none()
-                && column.storage == StorageClass::Column
-                && (column.default.is_some() || column.ty.optional)
-            {
-                candidates.insert(value.id);
-            }
-        }
+        let requires_integrity =
+            |input: &InputId| self.plan.inputs[input].requires_integrity.is_some();
+        let required = |name: &str| {
+            self.state
+                .get(name)
+                .is_some_and(|slot| requires_integrity(&slot.input))
+                || self.projections.iter().any(|((source, label), input)| {
+                    requires_integrity(input)
+                        && name
+                            .strip_prefix(source.as_str())
+                            .and_then(|rest| rest.strip_prefix('.'))
+                            == Some(label.as_str())
+                })
+        };
+        let candidates = f
+            .slots
+            .iter()
+            .filter(|(name, value)| {
+                (value.id.0 as usize) < f.block.parameters.len() && !required(name)
+            })
+            .map(|(_, value)| value.id)
+            .collect();
         view::compact_arguments(&mut f.block, candidates)
     }
 
@@ -1528,7 +1552,7 @@ impl<'a> Lower<'a, '_> {
                 .map_err(|error| self.locate(&f.file, span, error))?;
             fields.push((index, value));
         }
-        Ok(self.record_of(f, ty, fields))
+        self.record_of(f, ty, fields)
     }
 
     fn expression(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {
@@ -2391,13 +2415,23 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// Marks an array that an operation of the library returned. Nothing else
-    /// refers to it, so the function can change it.
-    pub(super) fn fresh_array(&self, f: &Frame, value: Value) -> Value {
-        if matches!(self.plan.types[value.ty.0 as usize], TypeDef::Array { .. }) {
-            value.with_allocations(f.fresh_allocation())
-        } else {
-            value
+    /// refers to it, so the function can change it. An array inside it stays as
+    /// the library made it.
+    pub(super) fn fresh_array(&self, f: &mut Frame, value: Value) -> Value {
+        let TypeDef::Array { element } = self.plan.types[value.ty.0 as usize] else {
+            return value;
+        };
+        let array = f.fresh_allocation();
+        if matches!(
+            self.plan.types[element.0 as usize],
+            TypeDef::Array { .. }
+                | TypeDef::Record { .. }
+                | TypeDef::Union { .. }
+                | TypeDef::Optional { .. }
+        ) {
+            f.store(&array, Projection::Element, &Allocations::default());
         }
+        value.with_allocations(array)
     }
 
     pub(super) fn library_regex(
@@ -3560,7 +3594,7 @@ impl<'a> Lower<'a, '_> {
                     return Err(self.plan_error(
                         &f.file,
                         a.span,
-                        &format!(
+                        format!(
                             "`{op}` assigns a `let` or an element of a local array. Write an `if` \
                              statement for a field"
                         ),

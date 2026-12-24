@@ -948,6 +948,19 @@ impl<'a> Checker<'a, '_> {
     /// Classifies a change to the elements of the mutable array `e`. State
     /// enters a function as a parameter, so a member of one can be stored.
     pub(super) fn changed_array(&self, e: &Expression) -> Effect {
+        match e.get_inner_expression() {
+            Expression::LogicalExpression(l) => {
+                return self
+                    .changed_array(&l.left)
+                    .and(self.changed_array(&l.right));
+            }
+            Expression::ConditionalExpression(c) => {
+                return self
+                    .changed_array(&c.consequent)
+                    .and(self.changed_array(&c.alternate));
+            }
+            _ => {}
+        }
         let mut root = e.get_inner_expression();
         let mut member = false;
         while let Some(m) = root.as_member_expression() {

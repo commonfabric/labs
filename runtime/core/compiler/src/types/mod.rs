@@ -9,7 +9,7 @@ use crate::{
 };
 use oxc_ast::{AstKind, ast::*};
 use oxc_span::{GetSpan, Span};
-use oxc_syntax::symbol::SymbolId;
+pub(crate) use oxc_syntax::symbol::SymbolId;
 use std::{
     collections::{BTreeMap as Map, BTreeSet as Set},
     rc::Rc,
@@ -488,6 +488,11 @@ pub(crate) struct Source<'a> {
     pub refs: Map<u32, SymbolId>,
     pub accesses: Map<u32, &'a StaticMemberExpression<'a>>,
     pub decls: Map<SymbolId, AstKind<'a>>,
+
+    /// The variable declarators, object properties and attributes of elements,
+    /// by their start.
+    pub holders: Map<u32, AstKind<'a>>,
+
     pub origins: Map<SymbolId, Origin>,
     pub type_only: Set<SymbolId>,
     pub value_exports: Map<SymbolId, Vec<String>>,
@@ -515,6 +520,7 @@ impl<'a> Source<'a> {
             refs: Map::new(),
             accesses: Map::new(),
             decls: Map::new(),
+            holders: Map::new(),
             origins: Map::new(),
             type_only: Set::new(),
             value_exports: Map::new(),
@@ -530,6 +536,12 @@ impl<'a> Source<'a> {
         }
     }
     pub fn index(&mut self, node: AstKind<'a>, scopes: &oxc_semantic::Scoping) {
+        if matches!(
+            node,
+            AstKind::VariableDeclarator(_) | AstKind::ObjectProperty(_) | AstKind::JSXAttribute(_)
+        ) {
+            self.holders.insert(node.span().start, node);
+        }
         let name = match node {
             AstKind::BindingIdentifier(id) => {
                 if let Some(symbol) = id.symbol_id.get() {
@@ -700,6 +712,8 @@ pub(crate) struct Facts<'a> {
     pub handler_returns: Set<(String, u32, u32)>,
     pub owner_handlers: Set<(String, u32)>,
     pub writes: Set<(String, u32)>,
+    /// The calls of `map` over groups that each have a first row (LANG-128).
+    pub group_maps: Set<(String, u32)>,
     pub instance_writes: Map<(String, u32), (Key, String)>,
 }
 

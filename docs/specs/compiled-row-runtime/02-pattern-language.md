@@ -1329,8 +1329,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   is a compile error. The outer pattern makes the request and passes the
   answer as an input.
 - **LANG-136.** `once(verb, event)` in a derived position sends `event` to
-  `verb` at most once. `verb` is a verb reference (LANG-111), and `event` is
-  an expression over the pattern's values. This is how something that is true
+  `verb` at most once. `verb` is a reference to a verb that the pattern
+  returns (LANG-111), and `event` is an expression over the pattern's values.
+  This is how something that is true
   of the data, and not a person's gesture, causes a change: the change is the
   verb's handler's (D14), and the derived value still writes nothing
   (LANG-46). The event is sent once for each instance and call site, for each
@@ -1346,8 +1347,10 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   sent. Nobody has to be reading: what sends it is the data and not demand. In
   the user scope it is sent for a user by that user's own act: a commit of
   theirs after which the event has a value for them, or their first read of
-  the call's value while it has one. No person's event is sent because another
-  person wrote or looked ([EFFECT-61](10-effects-and-agents.md)). An author
+  the call's value while it has one. Nothing is sent for a user who may not
+  write to the space. Once they may, their next commit or the next view that
+  they open sends it. No person's event is sent because another person wrote
+  or looked ([EFFECT-61](10-effects-and-agents.md)). An author
   holds a send back by making the event `undefined`, and asks for another by
   changing the key. A later change of `event` under the same key sends
   nothing. In the space scope the event runs as the creator of the instance,
@@ -1827,12 +1830,25 @@ declarations. Compiling a pattern requires no TypeScript type check.
     can be absent. `list[i] = (list[i] ?? 0) + value` says what to add to.
   - `push`, `pop` and `list[i] = value` cost the same at every length. `shift`
     costs little more, so a loop can use an array as a queue. The cost of the
-    other methods grows with the length of the array.
+    other methods grows with the length of the array. The first change after
+    the array went into a record, another array or a `Map` copies the elements,
+    so a loop that puts it back after each `push` pays for its length each time.
+  - `for (const x of list)`, and the same over `list.entries()`, `list.keys()`
+    or `list.values()`, sees every change that the body makes. A method such as
+    `forEach` or `map` goes through as many elements as there were at the call,
+    and it is a compile error if its callback takes elements out of that array.
+  - A default in `const [a = first(), b] = list` cannot change `list`. That is a
+    compile error.
+  - The body of a pattern changes no array. A function at module scope makes the
+    array, changes it and returns it.
+  - An array inside the result of `JSON.parse` is copied before it is changed.
   - `push`, `Math.min` and `Math.max` take a list as `...list`. No other call
     does.
 - **LANG-155.** A local record is not changed. The author makes a new one, as in
   `{ ...record, count: 2 }`. A later field replaces an earlier one with the same
-  name. A field that a spread record leaves out keeps its earlier value.
+  name. A field that a spread record leaves out keeps its earlier value, and so
+  does one that is `undefined` there, because a record does not tell the two
+  apart. JavaScript would set the field to `undefined`.
   - `const { title = "none", ...others } = record` takes the default if the
     field is absent. A `null` stays `null`.
   - `Object.keys`, `Object.values` and `Object.entries` list the fields that the
@@ -2062,10 +2078,10 @@ with the fixtures that the compiler refuses.
 | `Math` | `abs`, `ceil`, `floor`, `round`, `trunc`, `sign`, `min`, `max`, `sqrt`, `pow`, `hypot`, and `log`, `log2`, `log10`, `exp` through the operation library's own implementations | `random`, and any function whose result the operation library does not fix bit for bit | |
 | `bigint` | Arithmetic within 64 bits, comparison, `BigInt(x)`, `String(n)`, `BigInt.asIntN(64, n)` | Mixed arithmetic with `number`, shifts beyond 63 bits | |
 | `boolean` | `!`, `&&`, `\|\|`, `??`, `Boolean(x)` on a typed value | | |
-| Local arrays | Literals, `length`, index, `at`, `push`, `pop`, `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill`, `slice`, `concat`, `includes`, `indexOf`, `lastIndexOf`, `find`, `findLast`, `findIndex`, `findLastIndex`, `some`, `every`, `filter`, `map`, `flatMap`, `flat` to a constant depth, `reduce`, `reduceRight`, `forEach`, `join`, `toSorted`, `toReversed`, `toSpliced`, `with`, `entries`, `keys`, `values`, spread, destructuring, `Array.from` on an iterable of known type, `for ... of` | Holes, a `length` assignment, `copyWithin`, and methods on an array whose element type is not resolved | `pop`, `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill`, array index, array index assignment, array destructuring, spread arguments |
+| Local arrays | Literals, `length`, index, `at`, `push`, `pop`, `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill`, `slice`, `concat`, `includes`, `indexOf`, `lastIndexOf`, `find`, `findLast`, `findIndex`, `findLastIndex`, `some`, `every`, `filter`, `map`, `flatMap`, `flat` to a constant depth, `reduce`, `reduceRight`, `forEach`, `join`, `toSorted`, `toReversed`, `toSpliced`, `with`, `entries`, `keys`, `values`, spread, destructuring, `Array.from` on an iterable of known type, `for ... of` | Holes, a `length` assignment, `copyWithin`, and methods on an array whose element type is not resolved | |
 | Collections | Every read method of local arrays, with the same results; `push`, `remove`, and the insert and move methods; assignment to a field of an element | `sort`, `reverse`, `splice`, `fill`, `pop`, `shift`, index assignment, and any other method that would rewrite order or membership in bulk | `insertBefore`, `insertAfter`, `moveBefore` |
-| Records | Literals, property read by a constant name, spread, destructuring, `Object.assign` with a typed patch, `Object.keys`, `Object.values`, and `Object.entries` on a record of known fields | A property name computed from a value, `delete`, getters, setters, and prototypes | `Object.assign`, `Object.entries`, `Object.values`, record spread, rest of a record |
-| `Map` and `Set` | Local values created and used inside one function with scalar keys, including literal unions and row references. Both support `has`, `delete`, `size` and iteration in insertion order. A `Map` supports `get` and `set`, and a `Set` supports `add` | A `Map` key or `Set` element that requires object identity, such as an array, record, `Map` or `Set`. A `Map` or `Set` as a field type, or one that leaves the function that created it | `Map.delete`, `Map.size`, a Map made from entries |
+| Records | Literals, property read by a constant name, spread, destructuring, `Object.assign` with a typed patch, `Object.keys`, `Object.values`, and `Object.entries` on a record of known fields | A property name computed from a value, `delete`, getters, setters, and prototypes | |
+| `Map` and `Set` | Local values created and used inside one function with scalar keys, including literal unions and row references. Both support `has`, `delete`, `size` and iteration in insertion order. A `Map` supports `get` and `set`, and a `Set` supports `add` | A `Map` key or `Set` element that requires object identity, such as an array, record, `Map` or `Set`. A `Map` or `Set` as a field type, or one that leaves the function that created it | |
 | `JSON` | `JSON.parse` into a declared type at a boundary, with a refusal on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference (LANG-141) | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference | |
 | `Uint8Array` | `length`, `Uint8Array.fromBase64`, `Uint8Array.fromHex`, `toBase64`, `toHex`, `sha256`, and `new TextEncoder().encode(text)` and `new TextDecoder().decode(bytes)` for UTF-8 (LANG-143) | Index, iteration, `slice`, the other array methods, `===`, a place in `JSON.stringify`, `new Uint8Array`, `ArrayBuffer`, and a character set other than UTF-8 | |
 | HTML | `htmlToMarkdown` (LANG-144), in a handler | A parsed document, and options that select elements or a dialect | |

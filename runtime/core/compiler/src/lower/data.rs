@@ -458,7 +458,7 @@ impl<'a> Lower<'a, '_> {
                 self.convert_checked_value(f, value, want, checked.as_ref())?,
             ));
         }
-        Ok(Some(self.record_of(f, ty, values)))
+        self.record_of(f, ty, values).map(Some)
     }
 
     fn convert_tuple(
@@ -491,7 +491,7 @@ impl<'a> Lower<'a, '_> {
                 self.convert_checked_value(f, value, want, checked.as_ref())?,
             ));
         }
-        Ok(Some(self.record_of(f, ty, values)))
+        self.record_of(f, ty, values).map(Some)
     }
 
     /// The argument `v` as the declared type of its parameter. A record can lack
@@ -552,12 +552,93 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
-    /// Whether `ty` is a stored file, which can be absent.
-    pub(super) fn stored_file(&self, ty: TypeId) -> bool {
+    /// Notes the reads that belong to some of the parts of a new record or list,
+    /// but not to all. A part that is read again has the trace of the whole, but
+    /// at run time it has only its own label.
+    pub(super) fn separate<'t>(
+        &mut self,
+        file: &str,
+        parts: impl IntoIterator<Item = &'t Trace>,
+    ) -> Result<()> {
+        let mut count = 0;
+        let mut uses = Map::<_, usize>::new();
+        for part in parts {
+            self.graph.budget.charge(file, part.len())?;
+            count += 1;
+            for read in part {
+                *uses.entry(read).or_default() += 1;
+            }
+        }
+        for (read, uses) in uses {
+            if uses < count && (read.policy.is_some() || read.input.is_some()) {
+                self.partial_reads.insert(read.place());
+            }
+        }
+        Ok(())
+    }
+
+    /// The reads whose labels a value has in the current list item, if any.
+    pub(super) fn carried(&mut self, file: &str, value: &Trace) -> Result<Trace> {
+        self.graph.budget.charge(file, value.len())?;
+        let mut trace = value.clone();
+        if let Some(item) = &self.item
+            && !value.is_disjoint(&item.reads)
+        {
+            self.graph.budget.charge(file, item.membership.len())?;
+            trace.extend(item.membership.iter().cloned());
+        }
+        Ok(trace)
+    }
+
+    /// Whether `ty` is a row or an instance, which can be absent. The label of
+    /// one is known only at run time.
+    fn referenced(&self, ty: TypeId) -> bool {
         match self.plan.types[ty.0 as usize] {
-            TypeDef::Blob => true,
-            TypeDef::Optional { value } => self.plan.types[value.0 as usize] == TypeDef::Blob,
+            TypeDef::Reference { .. } => true,
+            TypeDef::Optional { value } => self.referenced(value),
             _ => false,
+        }
+    }
+
+    /// Records the reads that reach a child's input.
+    pub(super) fn pass(&mut self, f: &Frame, input: InputId, value: &Value) -> Result<()> {
+        if !self.referenced(value.ty) {
+            let carried = self.carried(&f.file, &value.trace)?;
+            self.passed.entry(input).or_default().extend(carried);
+        }
+        self.arguments
+            .entry(input)
+            .or_default()
+            .extend(value.trace.iter().chain(&f.branch).cloned());
+        Ok(())
+    }
+
+    /// Whether this property of a component never shows a private value of type
+    /// `ty`.
+    pub(super) fn takes_public_data(
+        &self,
+        tag: &str,
+        name: &str,
+        sink: &SinkClass,
+        ty: TypeId,
+    ) -> bool {
+        use commonfabric_core_verify::{emptied_property, viewer_property};
+        if !matches!(sink, SinkClass::ComponentProperty { .. })
+            || viewer_property(tag, name)
+            || self.referenced(ty)
+        {
+            return false;
+        }
+        let ty = match self.plan.types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        match self.plan.types[ty.0 as usize] {
+            TypeDef::Array { .. } => !emptied_property(name.as_bytes()),
+            // A text control shows its own private field (CLIENT-62). The
+            // server sends any other component an empty text.
+            TypeDef::String => name != "value" || !matches!(tag, "cf-input" | "cf-textarea"),
+            _ => true,
         }
     }
 
@@ -821,6 +902,10 @@ impl<'a> Lower<'a, '_> {
                 Ok(value)
             }
             TypeDef::Row { .. } | TypeDef::Reference { .. } => {
+                let item = self
+                    .item
+                    .as_ref()
+                    .is_some_and(|item| item.function == f.id && item.row == v.id);
                 let (relation, row) =
                     if matches!(self.plan.types[v.ty.0 as usize], TypeDef::Row { .. }) {
                         let (&relation, _) = self
@@ -844,7 +929,11 @@ impl<'a> Lower<'a, '_> {
                 );
                 let def = self.plan.relations[&relation].fields[&field].clone();
                 let mut trace = row.trace;
-                trace.insert(self.influence(f, name, span, def.floor, def.write_ceiling.is_some()));
+                let read = self.influence(f, name, span, def.floor, def.write_ceiling.is_some());
+                if let Some(item) = self.item.as_mut().filter(|_| item) {
+                    item.reads.insert(read.clone());
+                }
+                trace.insert(read);
                 if !f.pure {
                     f.branch.extend(trace.iter().cloned())
                 }
@@ -1097,7 +1186,16 @@ impl<'a> Lower<'a, '_> {
                         self.tuple_field(f, &v, i as u32)
                     }
                     .map_err(|error| self.locate(&f.file, pat.span(), error))?;
+                    let before = f.writes_so_far();
                     self.bind_value(f, pat, value)?;
+                    let more = i + 1 < a.elements.len() || a.rest.is_some();
+                    if list && more && f.array_changed(&v, before) {
+                        let error = f.fail(
+                            "This default changes the array that the pattern takes apart. Change \
+                             the array in a statement before or after this one",
+                        );
+                        return Err(self.locate(&f.file, pat.span(), error));
+                    }
                 }
                 if let Some(rest) = &a.rest {
                     let rest_of = self.copied(f, v, a.elements.len());
@@ -1122,7 +1220,7 @@ impl<'a> Lower<'a, '_> {
                     .ok_or_else(|| f.fail("expected the other fields of a record"))?;
                 let mut fields = vec![];
                 self.spread(f, &mut fields, (&v, given), ty, rest.span)?;
-                let rest_of = self.record_of(f, ty, fields);
+                let rest_of = self.record_of(f, ty, fields)?;
                 self.bind_value(f, &rest.argument, rest_of)
             }
         }
@@ -1168,6 +1266,37 @@ impl<'a> Lower<'a, '_> {
             no: Box::new(no.arm(ty, Some(other.id))),
         };
         Ok(f.push(ty, result, trace).with_allocations(allocations))
+    }
+
+    /// The fields that `o` sets whatever stands before, each with the last place
+    /// that does. An earlier spread need not read them, and its field can have
+    /// another type.
+    fn replaced_fields(
+        &mut self,
+        f: &Frame,
+        o: &'a ObjectExpression<'a>,
+    ) -> Result<Map<String, usize>> {
+        let mut replaced = Map::new();
+        for (place, property) in o.properties.iter().enumerate() {
+            match property {
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    replaced.extend(p.key.static_name().map(|name| (name.into_owned(), place)));
+                }
+                ObjectPropertyKind::SpreadProperty(spread) => {
+                    let span = spread.argument.get_inner_expression().span();
+                    let Some(given) = self.graph.checked(&f.file, span)?.fields() else {
+                        continue;
+                    };
+                    let given = given.clone();
+                    self.graph.budget.charge(&f.file, 64 * given.len())?;
+                    let set = given
+                        .into_iter()
+                        .filter(|(_, field)| !matches!(field.ty, Ty::Optional(_) | Ty::Undefined));
+                    replaced.extend(set.map(|(name, _)| (name, place)));
+                }
+            }
+        }
+        Ok(replaced)
     }
 
     /// Sets in `fields` what the spread of `source` gives to a record of type
@@ -1218,7 +1347,8 @@ impl<'a> Lower<'a, '_> {
         f: &mut Frame,
         ty: TypeId,
         fields: Vec<(u32, Value)>,
-    ) -> Value {
+    ) -> Result<Value> {
+        self.separate(&f.file, fields.iter().map(|(_, value)| &value.trace))?;
         let mut trace = Trace::new();
         let mut entries = vec![];
         for (field, value) in &fields {
@@ -1239,7 +1369,7 @@ impl<'a> Lower<'a, '_> {
                 &value.allocations,
             );
         }
-        record
+        Ok(record)
     }
 
     pub(super) fn expected(
@@ -1330,7 +1460,8 @@ impl<'a> Lower<'a, '_> {
             if let TypeDef::Record { fields } = &self.plan.types[ty.0 as usize] {
                 let fields = fields.clone();
                 let mut values = vec![];
-                for p in &o.properties {
+                let replaced = self.replaced_fields(f, o)?;
+                for (place, p) in o.properties.iter().enumerate() {
                     let p = match p {
                         ObjectPropertyKind::ObjectProperty(p) => p,
                         ObjectPropertyKind::SpreadProperty(spread) => {
@@ -1343,10 +1474,16 @@ impl<'a> Lower<'a, '_> {
                                 .graph
                                 .checked(&f.file, from.get_inner_expression().span())?
                                 .clone();
-                            let given = checked
+                            let mut given = checked
                                 .fields()
-                                .ok_or_else(|| f.fail("expected a record to spread"))?;
-                            self.spread(f, &mut values, (&source, given), ty, spread.span)?;
+                                .ok_or_else(|| f.fail("expected a record to spread"))?
+                                .clone();
+                            given.retain(|name, _| {
+                                replaced
+                                    .get(name.as_str())
+                                    .is_none_or(|&last| last <= place)
+                            });
+                            self.spread(f, &mut values, (&source, &given), ty, spread.span)?;
                             continue;
                         }
                     };
@@ -1368,7 +1505,7 @@ impl<'a> Lower<'a, '_> {
                         None => values.push((field, v)),
                     }
                 }
-                return Ok(self.record_of(f, ty, values));
+                return self.record_of(f, ty, values);
             }
         }
         if let Expression::ArrayExpression(a) = e
@@ -1390,6 +1527,7 @@ impl<'a> Lower<'a, '_> {
             for value in &mut values {
                 f.refresh(value);
             }
+            self.separate(&f.file, values.iter().map(|value| &value.trace))?;
             return Ok(self.value_record(f, ty, &values));
         }
         if let Expression::ArrayExpression(a) = e
@@ -1397,6 +1535,7 @@ impl<'a> Lower<'a, '_> {
         {
             let mut elements = vec![];
             let mut trace = Trace::new();
+            let mut traces = vec![];
             let mut arrays = vec![];
             let mut children = Allocations::empty();
             for (i, el) in a.elements.iter().enumerate() {
@@ -1465,7 +1604,8 @@ impl<'a> Lower<'a, '_> {
                     } else {
                         v
                     };
-                    trace.extend(v.trace);
+                    trace.extend(v.trace.iter().cloned());
+                    traces.push(v.trace);
                     arrays.push(v.id);
                     continue;
                 }
@@ -1477,8 +1617,11 @@ impl<'a> Lower<'a, '_> {
                 )?;
                 elements.push(v.id);
                 children.merge(&v.allocations);
-                trace.extend(v.trace);
+                trace.extend(v.trace.iter().cloned());
+                traces.push(v.trace);
             }
+            // The length of the list reads none of its elements.
+            self.separate(&f.file, traces.iter().chain([&Trace::new()]))?;
             f.include_writes(&mut trace, &children);
             let result = if !arrays.is_empty() {
                 arrays.push(

@@ -8,6 +8,7 @@ fn source(body: &str) -> CompileRequest {
         r#"import {{ handler, pattern, type PatternState, type Default }} from '@commonfabric/pattern-language';
 type State = {{ text: Default<string, "">; size: Default<number, 0>; texts: Default<string[], []>; nums: Default<number[], []> }};
 type Event = {{ xs: string[]; ns: number[]; os: {{ k: string; v?: number }}[]; ls: string[][]; i: number; o?: string; t: string }};
+const drop = (list: number[]): number => list.pop() ?? 0;
 const load = handler<Event, State>(({{ xs, ns, os, ls, i, o, t }}, s) => {{ {body} }});
 export default pattern((s: PatternState<State>) => ({{ text: s.text, size: s.size, texts: s.texts, nums: s.nums, load: load(s) }}));"#
     ))
@@ -45,6 +46,12 @@ fn local_arrays_and_records_compile_as_typescript_writes_them() {
         "const queue = ls.slice(); while (queue.length && s.size < i) s.size += queue.shift()?.length ?? 0;",
         "let x = o; x ??= t; s.text = x; let y = i; y ||= 2; y &&= 3; s.size = y;",
         "const r = { v: ns[i] }; const a = ns.slice(); if (r.v) { a[0] = r.v; a.push(r.v); } s.nums = a;",
+        "for (const [n, x] of xs.entries()) if (n === i) s.text = x;",
+        "const a = ns.slice(); for (const x of a) if (x === i) a.splice(0, 1); s.nums = a;",
+        "const a = ns.slice(), b = ns.slice(); a.forEach((x) => { a.push(x); b.pop(); }); s.nums = b;",
+        r#"const e = os[0]; if (e) s.text = { ...e, v: 3, k: "x" }.k;"#,
+        "for (const e of os.slice()) s.size += Object.keys(e).length;",
+        "const g: number[][] = JSON.parse(t); g.push(ns); const f = (g[0] ?? []).slice(); f.push(1); s.nums = f;",
     ] {
         accepted(&source(body));
     }
@@ -105,6 +112,8 @@ export default pattern(({{ rows, others }}: PatternState<State>) => {{
 fn an_element_that_can_be_absent_and_a_borrowed_array_name_the_way_out() {
     const ABSENT: &str = "The value can be undefined here. Put it into a `const` and test that";
     const COPY: &str = "Copy another one first, as in `const copy = xs.slice()`";
+    const TAKEN: &str =
+        "This callback takes elements out of the array that the method goes through";
     for (body, reason) in [
         ("s.text = xs[0];", ABSENT),
         ("s.text = xs[0].trim();", ABSENT),
@@ -119,6 +128,26 @@ fn an_element_that_can_be_absent_and_a_borrowed_array_name_the_way_out() {
         ("s.texts.pop();", COPY),
         (r#"xs[0] = "x";"#, COPY),
         (r#"s.texts[0] = "x";"#, COPY),
+        (
+            "const g: number[][] = JSON.parse(t); const f = g[0]; if (f) f.push(3);",
+            COPY,
+        ),
+        (
+            "const a = ns.slice(); a.forEach((x) => { if (x === 2) a.shift(); });",
+            TAKEN,
+        ),
+        (
+            "const a = ns.slice(); const b = a; s.nums = a.map((x) => x + (b.pop() ?? 0));",
+            TAKEN,
+        ),
+        (
+            "const a = ns.slice(); s.nums = a.filter((x) => drop(a) > x);",
+            TAKEN,
+        ),
+        (
+            "const a = ns.slice(); const [p = a.push(8), q = 5] = a; s.size = p + q;",
+            "This default changes the array that the pattern takes apart",
+        ),
         (
             "const v = { a: 1 }; Object.assign(v, { a: 2 });",
             "For a record, write a new one, as in `{ ...record, ...patch }`",
@@ -141,6 +170,84 @@ fn an_element_that_can_be_absent_and_a_borrowed_array_name_the_way_out() {
             panic!("compiled: {body}");
         };
         assert!(found[0].message.contains(reason), "{body}: {found:?}");
-        assert_eq!(found[0].line, 4, "{body}: {found:?}");
+        assert_eq!(found[0].line, 5, "{body}: {found:?}");
     }
+}
+
+/// A helper can add a group that no row has. The checker sees only the call.
+#[test]
+fn a_list_of_groups_that_changed_has_no_certain_first_row() {
+    let compile = |change: &str, first: &str| {
+        parity(&request(&format!(
+            r#"import {{ handler, pattern, type PatternState, type Default }} from '@commonfabric/pattern-language';
+interface Row {{ topic: string; at: number }}
+interface State {{ rows: Default<Row[], []>; text: Default<string, ""> }}
+const add = (list: string[]): number => list.push("w");
+const run = handler<{{ t: string }}, State>(({{ t }}, s) => {{
+  const topics = [...new Set(s.rows.map((row) => row.topic))];
+  {change}
+  s.text = t + topics.map((topic) => s.rows.filter((row) => row.topic === topic).toSorted((a, b) => b.at - a.at){first}).map((row) => row?.topic ?? "none").join();
+}});
+export default pattern((s: PatternState<State>) => ({{ text: s.text, run: run(s) }}));"#
+        )))
+    };
+    for (change, first) in [("", "[0]"), ("add(topics);", ".at(0)")] {
+        let response = compile(change, first);
+        assert!(
+            matches!(
+                &response,
+                CompileResponse::Analyzed {
+                    executable: Some(_),
+                    ..
+                }
+            ),
+            "{change} {first}: {response:?}"
+        );
+    }
+    for change in ["add(topics);", "const other = topics; add(other);"] {
+        let CompileResponse::Rejected(found) = compile(change, "[0]") else {
+            panic!("compiled: {change}");
+        };
+        assert_eq!(found[0].rule, "LANG-128", "{change}: {found:?}");
+    }
+}
+
+#[test]
+fn a_view_calls_a_helper_that_changes_its_own_arrays() {
+    let compile = |body: &str| {
+        parity(&request(&format!(
+            r#"import {{ pattern, type PatternState, type Default }} from '@commonfabric/pattern-language';
+interface Row {{ a?: number; b: number }}
+type State = {{ nums: Default<number[], []> }};
+const add = (r: {{ l: number[] }}): number => r.l.push(1);
+const count = (nums: number[]): number => {{ {body} }};
+export default pattern((s: PatternState<State>) => ({{ count: count(s.nums) }}));"#
+        )))
+    };
+    for body in [
+        "const a = nums.slice(), b = [1]; (a.length > 1 ? a : b).push(3); return b.length;",
+        "const g = [nums.slice()], b = [1]; (g[0] ?? b).push(3); return b.length;",
+        "const r: Row = { b: 1 }; return Object.values(r).length + { ...r, a: 3 }.a;",
+    ] {
+        let response = compile(body);
+        assert!(
+            matches!(
+                &response,
+                CompileResponse::Analyzed {
+                    executable: Some(_),
+                    ..
+                }
+            ),
+            "{body}: {response:?}"
+        );
+    }
+    let CompileResponse::Rejected(found) = compile("return add({ l: nums.slice() });") else {
+        panic!("compiled a change inside a parameter");
+    };
+    assert!(
+        found[0]
+            .message
+            .contains("changes an array inside one of its parameters"),
+        "{found:?}"
+    );
 }
