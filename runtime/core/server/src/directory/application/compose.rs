@@ -3413,6 +3413,7 @@ fn advance_source(
 }
 
 /// Commits and publishes a write in a space whose turn the caller holds.
+#[cfg(test)]
 fn advance(
     writer: &mut crate::directory::create::Turn,
     directory: &std::sync::Arc<crate::directory::Shared>,

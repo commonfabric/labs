@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::{
-    Reference, RowKey, VerifiedPlan, cfc,
+    Reference, RowKey, cfc,
     runtime::{Destination, Run},
 };
 

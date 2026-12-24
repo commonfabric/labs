@@ -652,14 +652,14 @@ impl Block {
             }
         }
         match &self.exit {
-            Exit::Yield { value } | Exit::Return { value } => used.extend(value),
+            Exit::Yield { value } | Exit::Return { value } => used.extend(*value),
             Exit::Fault { reason } => {
                 used.insert(*reason);
             }
-            Exit::Branch { target } => used.extend(&target.arguments),
+            Exit::Branch { target } => used.extend(target.arguments.iter().copied()),
             Exit::BranchIf { condition, yes, no } => {
                 used.insert(*condition);
-                used.extend(yes.arguments.iter().chain(&no.arguments));
+                used.extend(yes.arguments.iter().chain(&no.arguments).copied());
             }
             Exit::InvalidValue => {}
         }
