@@ -237,226 +237,240 @@ fn finish(shared: &Arc<Shared>, turn: &mut Turn) -> HostResult<()> {
 
 /// Nobody has a subscription. The first evaluation loads the rows, and the next
 /// one after a change in the other space.
-#[tokio::test]
-async fn a_call_keeps_the_rows_of_another_space_until_they_change() -> HostResult<()> {
-    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-    let (_a, creator, _out_a) = connect(&host);
-    let (_b, member, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
-    let mut loads = vec![];
-    for size in [20, 200] {
-        let shelves = Shelves::new(&creator, SHELF, size).await?;
-        shelves.admit(&member).await?;
-        let mut rows = vec![];
-        for n in 1..=5 {
-            if n == 4 {
-                shelves.add(&creator, 2).await?;
+#[test]
+fn a_call_keeps_the_rows_of_another_space_until_they_change() {
+    on_worker_stack(|| async {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, creator, _out_a) = connect(&host);
+        let (_b, member, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let mut loads = vec![];
+        for size in [20, 200] {
+            let shelves = Shelves::new(&creator, SHELF, size).await?;
+            shelves.admit(&member).await?;
+            let mut rows = vec![];
+            for n in 1..=5 {
+                if n == 4 {
+                    shelves.add(&creator, 2).await?;
+                }
+                rows.push(shelves.next(&member, n).await?);
             }
-            rows.push(shelves.next(&member, n).await?);
+            let changed = [rows.remove(0), rows.remove(2)];
+            assert!(changed.iter().all(|&rows| rows >= size as usize));
+            loads.push(rows);
+            assert_eq!(shelves.sent().await?, 2);
         }
-        let changed = [rows.remove(0), rows.remove(2)];
-        assert!(changed.iter().all(|&rows| rows >= size as usize));
-        loads.push(rows);
-        assert_eq!(shelves.sent().await?, 2);
-    }
-    assert_eq!(loads[0], loads[1]);
-    Ok(())
+        assert_eq!(loads[0], loads[1]);
+        Ok(())
+    });
 }
 
 /// The values of a list are not kept where the other pattern has calls itself.
-#[tokio::test]
-async fn a_list_of_a_pattern_with_calls_is_loaded_each_time() -> HostResult<()> {
-    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-    let (_a, creator, _out_a) = connect(&host);
-    let (_b, member, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
-    let shelves = Shelves::new(&creator, CALLING_SHELF, 20).await?;
-    shelves.admit(&member).await?;
-    for n in 1..=2 {
-        assert!(shelves.next(&member, n).await? >= 20);
-        assert_eq!(shelves.kept().await?, 0);
-    }
-    Ok(())
+#[test]
+fn a_list_of_a_pattern_with_calls_is_loaded_each_time() {
+    on_worker_stack(|| async {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, creator, _out_a) = connect(&host);
+        let (_b, member, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let shelves = Shelves::new(&creator, CALLING_SHELF, 20).await?;
+        shelves.admit(&member).await?;
+        for n in 1..=2 {
+            assert!(shelves.next(&member, n).await? >= 20);
+            assert_eq!(shelves.kept().await?, 0);
+        }
+        Ok(())
+    });
 }
 
 /// The creator leaves the other space while its rows are kept for the call.
-#[tokio::test]
-async fn a_call_does_not_read_kept_rows_after_its_creator_left() -> HostResult<()> {
-    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-    let (_a, creator, _out_a) = connect(&host);
-    let (_b, other, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
-    let shelves = Shelves::new(&creator, SHELF, 3).await?;
-    let shelf = &shelves.shelf;
-    shelves.set_role(shelf, &other, Role::Owner).await?;
-    shelves.next(&creator, 1).await?;
-    assert_eq!((shelves.kept().await?, shelves.sent().await?), (1, 1));
-    shelves.leave(&creator).await?;
-    assert_eq!(shelves.kept().await?, 0);
-    shelves.add(&other, 2).await?;
-    shelves.next(&creator, 2).await?;
-    assert_eq!((shelves.kept().await?, shelves.sent().await?), (0, 1));
-    Ok(())
+#[test]
+fn a_call_does_not_read_kept_rows_after_its_creator_left() {
+    on_worker_stack(|| async {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, creator, _out_a) = connect(&host);
+        let (_b, other, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let shelves = Shelves::new(&creator, SHELF, 3).await?;
+        let shelf = &shelves.shelf;
+        shelves.set_role(shelf, &other, Role::Owner).await?;
+        shelves.next(&creator, 1).await?;
+        assert_eq!((shelves.kept().await?, shelves.sent().await?), (1, 1));
+        shelves.leave(&creator).await?;
+        assert_eq!(shelves.kept().await?, 0);
+        shelves.add(&other, 2).await?;
+        shelves.next(&creator, 2).await?;
+        assert_eq!((shelves.kept().await?, shelves.sent().await?), (0, 1));
+        Ok(())
+    });
 }
 
 /// What a call makes of the rows of another space can be stored in a field that
 /// declares no readers where everyone may read that space.
-#[tokio::test]
-async fn a_call_stores_what_it_read_in_another_space() -> HostResult<()> {
-    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-    let (_a, creator, _out_a) = connect(&host);
-    let shelves = Shelves::new(&creator, SHELF, 3).await?;
-    let shared = &shelves.directory.shared;
-    let mut turn = shelves.turn(&shelves.shelf).await?;
-    shelves.shelf.edit(shared, &mut turn, |store| {
-        Ok(store.set_member(Subject::Everyone, Some(Role::Reader))?)
-    })?;
-    drop(turn);
-    // The third evaluation loads the rows again.
-    for n in 1..=3 {
-        if n == 3 {
-            shelves.add(&creator, 2).await?;
-        }
-        shelves.next(&creator, n).await?;
-    }
-    let mut turn = shelves.turn(&shelves.reader).await?;
-    finish(shared, &mut turn)?;
-    let store = turn.slot.live.as_ref().unwrap().core.store();
-    let told = store.read(|s| s.scan_relation(shelves.reader.relation("note")))?;
-    let notes = told.iter().flat_map(|row| row.fields.values().cloned());
-    let notes = BTreeSet::from_iter(notes.map(|note| format!("{note:?}")));
-    let expected = ["3 items", "4 items"];
-    let expected = expected.map(|note| format!("{:?}", Value::text(&note.into())));
-    assert_eq!(notes, expected.into());
-    Ok(())
-}
-
-#[tokio::test]
-async fn two_instances_of_a_creator_keep_the_rows_that_each_reads() -> HostResult<()> {
-    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-    let (_a, creator, _out_a) = connect(&host);
-    let (_b, member, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
-    let shelves = Shelves::new(&creator, SHELF, 20).await?;
-    shelves.admit(&member).await?;
-    let shared = &shelves.directory.shared;
-    let other = {
+#[test]
+fn a_call_stores_what_it_read_in_another_space() {
+    on_worker_stack(|| async {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, creator, _out_a) = connect(&host);
+        let shelves = Shelves::new(&creator, SHELF, 3).await?;
+        let shared = &shelves.directory.shared;
         let mut turn = shelves.turn(&shelves.shelf).await?;
-        let other = shelves.shelf.another(&mut turn, &creator, 34)?;
-        other.submit(shared, &mut turn, 2, &creator, "add")?;
-        other
-    };
-    let mut turn = shelves.turn(&shelves.reader).await?;
-    let second = shelves.reader.another(&mut turn, &creator, 35)?;
-    drop(turn);
-    shelves.link(&creator, 10, (&second, &other)).await?;
-    let first = &shelves.reader;
-    let mut rows = vec![];
-    for n in 1..=3 {
-        for (reader, n) in [(first, n), (&second, n + 10)] {
-            rows.push(shelves.change(reader, &member, n).await?);
+        shelves.shelf.edit(shared, &mut turn, |store| {
+            Ok(store.set_member(Subject::Everyone, Some(Role::Reader))?)
+        })?;
+        drop(turn);
+        // The third evaluation loads the rows again.
+        for n in 1..=3 {
+            if n == 3 {
+                shelves.add(&creator, 2).await?;
+            }
+            shelves.next(&creator, n).await?;
         }
-        assert_eq!(shelves.kept().await?, 2);
-    }
-    assert_eq!(rows[2..4], rows[4..6]);
-    assert!(rows[4] < 20, "{rows:?}");
-    Ok(())
+        let mut turn = shelves.turn(&shelves.reader).await?;
+        finish(shared, &mut turn)?;
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let told = store.read(|s| s.scan_relation(shelves.reader.relation("note")))?;
+        let notes = told.iter().flat_map(|row| row.fields.values().cloned());
+        let notes = BTreeSet::from_iter(notes.map(|note| format!("{note:?}")));
+        let expected = ["3 items", "4 items"];
+        let expected = expected.map(|note| format!("{:?}", Value::text(&note.into())));
+        assert_eq!(notes, expected.into());
+        Ok(())
+    });
 }
 
-#[tokio::test]
-async fn nothing_of_another_space_is_kept_without_a_call_that_may_read_it() -> HostResult<()> {
-    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-    let (_a, creator, _out_a) = connect(&host);
-    let (_b, other, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
-    // The creator leaves the space of the call.
-    let shelves = Shelves::new(&creator, SHELF, 3).await?;
-    shelves.next(&creator, 1).await?;
-    assert_eq!(shelves.kept().await?, 1);
-    let (reader, shelf) = (&shelves.reader, &shelves.shelf);
-    shelves.hand_over(reader, &creator, &other).await?;
-    assert_eq!(shelves.kept().await?, 0);
-    shelves.next(&other, 2).await?;
-    assert_eq!(shelves.kept().await?, 0);
-    // They leave the other space.
-    shelves.hand_over(reader, &other, &creator).await?;
-    shelves.next(&creator, 3).await?;
-    assert_eq!(shelves.kept().await?, 1);
-    shelves.hand_over(shelf, &creator, &other).await?;
-    shelves.next(&creator, 4).await?;
-    assert_eq!(shelves.kept().await?, 0);
-    // Another plan may have no call.
-    shelves.hand_over(shelf, &other, &creator).await?;
-    shelves.next(&creator, 5).await?;
-    assert_eq!(shelves.kept().await?, 1);
-    let mut turn = shelves.turn(reader).await?;
-    turn.slot.update(|mut live| {
-        live.retire_engine()?;
-        Ok(live)
-    })?;
-    drop(turn);
-    assert_eq!(shelves.kept().await?, 0);
-    // The reference is removed.
-    shelves.next(&creator, 6).await?;
-    assert_eq!(shelves.kept().await?, 1);
-    let shared = &shelves.directory.shared;
-    let mut turn = shelves.turn(reader).await?;
-    reader.submit(shared, &mut turn, 7, &creator, "unlink")?;
-    drop(turn);
-    assert_eq!(shelves.kept().await?, 0);
-    // The instance with the call is removed.
-    shelves.link(&creator, 10, (reader, shelf)).await?;
-    shelves.next(&creator, 11).await?;
-    assert_eq!(shelves.kept().await?, 1);
-    let mut turn = shelves.turn(reader).await?;
-    let live = turn.slot.live.as_mut().unwrap();
-    let instance = commonfabric_core_ir::identity::Id::from_bytes(reader.instance);
-    live.core
-        .remove(creator.session, instance, reader.created as i64)
-        .unwrap();
-    drop(turn);
-    assert_eq!(shelves.kept().await?, 0);
-    Ok(())
+#[test]
+fn two_instances_of_a_creator_keep_the_rows_that_each_reads() {
+    on_worker_stack(|| async {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, creator, _out_a) = connect(&host);
+        let (_b, member, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let shelves = Shelves::new(&creator, SHELF, 20).await?;
+        shelves.admit(&member).await?;
+        let shared = &shelves.directory.shared;
+        let other = {
+            let mut turn = shelves.turn(&shelves.shelf).await?;
+            let other = shelves.shelf.another(&mut turn, &creator, 34)?;
+            other.submit(shared, &mut turn, 2, &creator, "add")?;
+            other
+        };
+        let mut turn = shelves.turn(&shelves.reader).await?;
+        let second = shelves.reader.another(&mut turn, &creator, 35)?;
+        drop(turn);
+        shelves.link(&creator, 10, (&second, &other)).await?;
+        let first = &shelves.reader;
+        let mut rows = vec![];
+        for n in 1..=3 {
+            for (reader, n) in [(first, n), (&second, n + 10)] {
+                rows.push(shelves.change(reader, &member, n).await?);
+            }
+            assert_eq!(shelves.kept().await?, 2);
+        }
+        assert_eq!(rows[2..4], rows[4..6]);
+        assert!(rows[4] < 20, "{rows:?}");
+        Ok(())
+    });
+}
+
+#[test]
+fn nothing_of_another_space_is_kept_without_a_call_that_may_read_it() {
+    on_worker_stack(|| async {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, creator, _out_a) = connect(&host);
+        let (_b, other, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        // The creator leaves the space of the call.
+        let shelves = Shelves::new(&creator, SHELF, 3).await?;
+        shelves.next(&creator, 1).await?;
+        assert_eq!(shelves.kept().await?, 1);
+        let (reader, shelf) = (&shelves.reader, &shelves.shelf);
+        shelves.hand_over(reader, &creator, &other).await?;
+        assert_eq!(shelves.kept().await?, 0);
+        shelves.next(&other, 2).await?;
+        assert_eq!(shelves.kept().await?, 0);
+        // They leave the other space.
+        shelves.hand_over(reader, &other, &creator).await?;
+        shelves.next(&creator, 3).await?;
+        assert_eq!(shelves.kept().await?, 1);
+        shelves.hand_over(shelf, &creator, &other).await?;
+        shelves.next(&creator, 4).await?;
+        assert_eq!(shelves.kept().await?, 0);
+        // Another plan may have no call.
+        shelves.hand_over(shelf, &other, &creator).await?;
+        shelves.next(&creator, 5).await?;
+        assert_eq!(shelves.kept().await?, 1);
+        let mut turn = shelves.turn(reader).await?;
+        turn.slot.update(|mut live| {
+            live.retire_engine()?;
+            Ok(live)
+        })?;
+        drop(turn);
+        assert_eq!(shelves.kept().await?, 0);
+        // The reference is removed.
+        shelves.next(&creator, 6).await?;
+        assert_eq!(shelves.kept().await?, 1);
+        let shared = &shelves.directory.shared;
+        let mut turn = shelves.turn(reader).await?;
+        reader.submit(shared, &mut turn, 7, &creator, "unlink")?;
+        drop(turn);
+        assert_eq!(shelves.kept().await?, 0);
+        // The instance with the call is removed.
+        shelves.link(&creator, 10, (reader, shelf)).await?;
+        shelves.next(&creator, 11).await?;
+        assert_eq!(shelves.kept().await?, 1);
+        let mut turn = shelves.turn(reader).await?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let instance = commonfabric_core_ir::identity::Id::from_bytes(reader.instance);
+        live.core
+            .remove(creator.session, instance, reader.created as i64)
+            .unwrap();
+        drop(turn);
+        assert_eq!(shelves.kept().await?, 0);
+        Ok(())
+    });
 }
 
 /// The events of the rows that were added without the creator's access stay
 /// refused after a restart. A row that is added with it again has its event.
-#[tokio::test]
-async fn a_restart_does_not_send_what_a_creator_without_access_was_refused() -> HostResult<()> {
-    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-    let (_a, creator, _out_a) = connect(&host);
-    let (_b, other, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
-    let dir = tempfile::tempdir()?;
-    let mut directory = open(dir.path())?;
-    let space = RuleSpace::install(&directory, &creator, TASKS, |_| {}).await?;
-    let path = super::super::super::sharded_path(&dir.path().join("data"), space.id);
-    let set_role = |peer: &Peer, role| -> HostResult<()> {
-        let mut store = Store::open(path.join("space.sqlite"))?;
-        store.set_member(Subject::Principal(peer.session.principal), role)?;
-        store.park()?;
+#[test]
+fn a_restart_does_not_send_what_a_creator_without_access_was_refused() {
+    on_worker_stack(|| async {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, creator, _out_a) = connect(&host);
+        let (_b, other, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let dir = tempfile::tempdir()?;
+        let mut directory = open(dir.path())?;
+        let space = RuleSpace::install(&directory, &creator, TASKS, |_| {}).await?;
+        let path = super::super::super::sharded_path(&dir.path().join("data"), space.id);
+        let set_role = |peer: &Peer, role| -> HostResult<()> {
+            let mut store = Store::open(path.join("space.sqlite"))?;
+            store.set_member(Subject::Principal(peer.session.principal), role)?;
+            store.park()?;
+            Ok(())
+        };
+        set_role(&other, Some(Role::Owner))?;
+        set_role(&creator, None)?;
+        for n in 1..=3 {
+            if n == 2 {
+                directory.shutdown().await;
+                drop(directory);
+                directory = open(dir.path())?;
+            }
+            if n == 3 {
+                directory.park_idle(Duration::ZERO)?;
+                set_role(&creator, Some(Role::Writer))?;
+            }
+            let shared = &directory.shared;
+            let mut turn = shared.turn(space.id).await.unwrap();
+            turn.slot.wake(shared, space.id)?;
+            space.submit(shared, &mut turn, n, &other, "add")?;
+        }
+        directory.park_idle(Duration::ZERO)?;
+        let store = Store::open(path.join("space.sqlite"))?;
+        let marker = space.key(space.plan.rules.keys().next().unwrap().0);
+        let rows = store.read(|s| s.scan_relation(marker))?;
+        let error = Value::text(&"creator-lost-access".into());
+        let refused = Value::Record([(0, error), (1, Value::Bool(false))].into());
+        let refused = rows.iter().filter(|row| row.fields[&11] == refused);
+        assert_eq!((rows.len(), refused.count()), (3, 2), "{rows:?}");
+        let saved = store.read(|s| s.scan_relation(space.relation("note")))?;
+        assert_eq!(saved.len(), 1);
         Ok(())
-    };
-    set_role(&other, Some(Role::Owner))?;
-    set_role(&creator, None)?;
-    for n in 1..=3 {
-        if n == 2 {
-            directory.shutdown().await;
-            drop(directory);
-            directory = open(dir.path())?;
-        }
-        if n == 3 {
-            directory.park_idle(Duration::ZERO)?;
-            set_role(&creator, Some(Role::Writer))?;
-        }
-        let shared = &directory.shared;
-        let mut turn = shared.turn(space.id).await.unwrap();
-        turn.slot.wake(shared, space.id)?;
-        space.submit(shared, &mut turn, n, &other, "add")?;
-    }
-    directory.park_idle(Duration::ZERO)?;
-    let store = Store::open(path.join("space.sqlite"))?;
-    let marker = space.key(space.plan.rules.keys().next().unwrap().0);
-    let rows = store.read(|s| s.scan_relation(marker))?;
-    let error = Value::text(&"creator-lost-access".into());
-    let refused = Value::Record([(0, error), (1, Value::Bool(false))].into());
-    let refused = rows.iter().filter(|row| row.fields[&11] == refused);
-    assert_eq!((rows.len(), refused.count()), (3, 2), "{rows:?}");
-    let saved = store.read(|s| s.scan_relation(space.relation("note")))?;
-    assert_eq!(saved.len(), 1);
-    Ok(())
+    });
 }
