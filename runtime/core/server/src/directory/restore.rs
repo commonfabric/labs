@@ -1528,6 +1528,21 @@ pub(super) fn clear(
     remove_entries(&path)
 }
 
+/// The statements that revoke delegations in `id`'s files under `root`. The
+/// space can be one sync ahead of its journal, so this reads both, and it
+/// repairs neither: the caller need not hold the space's turn.
+pub(super) fn recorded_revocations(root: &Path, id: super::SpaceId) -> HostResult<Vec<Vec<u8>>> {
+    use super::layout::locate;
+    let mut revocations = vec![];
+    let database = locate(&root.join("data"), id)?.join("space.sqlite");
+    if database.try_exists()? {
+        let statements = "SELECT statement FROM revocations";
+        read_revocations(&reader(&database)?, statements, &mut revocations)?;
+    }
+    journaled_revocations(&locate(&root.join("restore"), id)?, &mut revocations)?;
+    Ok(revocations)
+}
+
 fn journaled_revocations(path: &Path, revocations: &mut Vec<Vec<u8>>) -> HostResult<()> {
     if path.try_exists()? {
         add_new(revocations, checkpoint_state(path)?.revocations);
@@ -1996,7 +2011,10 @@ mod tests {
     fn a_deleted_space_still_revokes_its_delegations_after_a_restart() -> HostResult<()> {
         use crate::{
             directory::{CreationPolicy, Directory, layout::sharded_path},
-            lifecycle::chain::{Policy, Revocations},
+            lifecycle::{
+                Deployment,
+                chain::{Policy, Revocations},
+            },
         };
         use commonfabric_core_identity::{
             DelegationId, MlDsa65Did, Revocation, SigningKey, Target,
@@ -2010,7 +2028,8 @@ mod tests {
                 Ok(())
             }
         }
-        let [space, delegate] = [1, 2].map(|n| SigningKey::from_seed(&[n; 32]));
+        let [space, delegate, server] = [1, 2, 3].map(|n| SigningKey::from_seed(&[n; 32]));
+        let sessions = Deployment::new(server, Default::default())?.sessions;
         let id = space.did().digest();
         let link = [4; 16];
         let proof = Revocation::sign(&space, space.did().clone(), Target::Id(link))?;
@@ -2040,7 +2059,7 @@ mod tests {
                 reads_for_ms: 0,
                 revocations: std::sync::Arc::new(Nothing),
             };
-            directory.install_revocations(&mut policy)?;
+            directory.install_revocations(&mut policy, &sessions)?;
             let revoked = |link| {
                 policy
                     .revocations
@@ -2069,6 +2088,80 @@ mod tests {
         assert_eq!(store.request_causes(&request)?, [second, third]);
         replace_causes(&store, &requests, None)?;
         assert!(store.request_causes(&request)?.is_empty());
+        Ok(())
+    }
+
+    /// A host checks no delegation of a home before it has read the home's
+    /// files, and it reads them once: at its start, if the catalog marks the
+    /// home open, and otherwise at the first check that can read them.
+    #[test]
+    fn a_host_reads_the_revocations_of_a_home_once_after_its_start() -> HostResult<()> {
+        use crate::{
+            directory::{CreationPolicy, Directory, layout::sharded_path},
+            lifecycle::Deployment,
+        };
+        use commonfabric_core_abi::space::{CreateResult, Genesis};
+        use commonfabric_core_identity::{Revocation, SigningKey, Target};
+        let [home, delegate] = [1, 2].map(|n| SigningKey::from_seed(&[n; 32]));
+        let id = home.did().digest();
+        let owner = commonfabric_core_store::events::PrincipalId(id);
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let open = || {
+            let policy = CreationPolicy {
+                creators: [(home.did().to_string(), 1)].into(),
+                ..Default::default()
+            };
+            Directory::open(root, policy)
+        };
+        let mut genesis = Genesis {
+            space_id: id,
+            first_owner: id,
+            root: None,
+            created_at_ms: 7,
+            space_key: vec![],
+            signature: vec![],
+        };
+        genesis.sign(&home)?;
+        let directory = open()?;
+        let created = directory.create(owner, &genesis)?;
+        assert!(matches!(created, CreateResult::Created { .. }));
+        drop(directory);
+
+        let journal = sharded_path(&root.join("restore"), id);
+        for (link, marked) in [([4; 16], false), ([5; 16], true)] {
+            let catalog = Connection::open(root.join("catalog.sqlite"))?;
+            catalog.execute("DELETE FROM active", [])?;
+            if marked {
+                catalog.execute("INSERT INTO active VALUES(?1,?1,0)", [id])?;
+            }
+            drop(catalog);
+            let proof = Revocation::sign(&home, home.did().clone(), Target::Id(link))?;
+            entries(&journal)?.execute(
+                "INSERT INTO statements VALUES('revocations',?,?,?)",
+                params![id, link, proof.encode()?],
+            )?;
+            let directory = open()?;
+            let server = SigningKey::from_seed(&[3; 32]);
+            let mut deployment = Deployment::new(server, Default::default())?;
+            let mut policy = deployment.config.delegations.take().unwrap();
+            directory.install_revocations(&mut policy, &deployment.sessions)?;
+            let revoked = |link| policy.revocations.revoked(home.did(), link, delegate.did());
+            let before = AUXILIARY_IO.get();
+            if !marked {
+                let saved = fs::read(&journal)?;
+                fs::write(&journal, b"{")?;
+                assert_eq!(revoked(link), None);
+                assert_eq!(revoked([6; 16]), None);
+                fs::write(&journal, saved)?;
+                assert_eq!(revoked([6; 16]), Some(false));
+                assert!(AUXILIARY_IO.get() > before);
+            }
+            let read = AUXILIARY_IO.get();
+            assert_eq!(revoked(link), Some(true), "marked: {marked}");
+            assert_eq!(revoked([6; 16]), Some(false), "marked: {marked}");
+            assert_eq!(AUXILIARY_IO.get(), read, "marked: {marked}");
+        }
         Ok(())
     }
 

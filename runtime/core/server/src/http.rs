@@ -1190,8 +1190,9 @@ pub async fn serve(
     if !static_dir.is_dir() {
         return Err("Expected a public directory".into());
     }
-    if let Some(policy) = &mut auth.deployment.config.delegations {
-        directory.install_revocations(policy)?;
+    let deployment = &mut auth.deployment;
+    if let Some(policy) = &mut deployment.config.delegations {
+        directory.install_revocations(policy, &deployment.sessions)?;
     }
     if auth.dev_reload && !listener.local_addr()?.ip().is_loopback() {
         return Err("Development reload requires a loopback listener".into());
@@ -1679,7 +1680,7 @@ pub(crate) fn lookup_pool() -> HostResult<LookupPool> {
         pool.workers.push(
             std::thread::Builder::new()
                 .name("row-directory".into())
-                .stack_size(crate::launch::STACK_BYTES)
+                .stack_size(crate::launch::EVALUATION_STACK_BYTES)
                 .spawn(move || {
                     use tokio::sync::mpsc::error::TryRecvError;
                     let _guard = runtime.enter();

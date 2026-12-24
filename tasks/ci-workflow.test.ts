@@ -1,4 +1,5 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { expect } from "@std/expect";
 import { expandGlob } from "@std/fs";
 import { fromFileUrl, normalize, relative, resolve } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
@@ -846,6 +847,43 @@ test("the lanes run as many lanes, and with the arguments, the plan says", async
     tests.env?.LANE_ARGS,
     `--lane \${{ matrix.lane }} --of ${of} \${{ needs.plan.outputs.args }}`,
   );
+});
+
+test("every job restoring the runtime's Rust builds keys the cache alike", async () => {
+  // The Rust cache action keys on some of its inputs, on the toolchains
+  // installed when it runs, and on every variable the job holds under these
+  // prefixes, after setting `CARGO_INCREMENTAL` to 0 itself. The lanes find
+  // what the `rust-cache` job saved only where those agree, so this holds
+  // every input but `save-if` to agreeing, and the steps before the restore to
+  // agreeing on whether they run Rust's tools.
+  const ci = await parsedWorkflow("deno.yml");
+  const restores = Object.entries(ci.jobs).flatMap(([id, job]) =>
+    (job.steps ?? []).flatMap((step, index, steps) => {
+      if (!step.uses?.startsWith("Swatinem/rust-cache@")) return [];
+      const { "save-if": _saves, ...inputs } = step.with ?? {};
+      const env = Object.entries({
+        ...ci.env,
+        ...job.env,
+        ...step.env,
+        CARGO_INCREMENTAL: "0",
+      }).filter(([name]) => /^(CARGO|CC|CFLAGS|CXX|CMAKE|RUST)/.test(name));
+      const toolsBefore = steps.slice(0, index)
+        .some((earlier) => /\b(rustup|cargo)\b/.test(earlier.run ?? ""));
+      return [[id, {
+        inputs,
+        env: Object.fromEntries(env),
+        toolsBefore,
+      }]] as const;
+    })
+  );
+  expect(restores.map(([id]) => id).sort()).toEqual(
+    [...LANE_JOBS, "rust-cache"].sort(),
+  );
+  const keyed = Object.fromEntries(restores);
+  for (const id of LANE_JOBS) {
+    expect(keyed[id], `${id} keys the Rust cache unlike rust-cache`)
+      .toEqual(keyed["rust-cache"]);
+  }
 });
 
 test("a lane runs the lane runner and holds the token alone", async () => {
@@ -1878,7 +1916,11 @@ test("a publication that hangs ends and lets the next one start", async () => {
       `timeout-minutes ${bound[1]} is not an anchored bound`,
     );
   }
-  const { jobs } = await parsedWorkflow("compiled-row-publish.yml");
+  const { env, jobs } = await parsedWorkflow("compiled-row-publish.yml");
+  assert(
+    Number(env?.MIRROR_TIMEOUT_MINUTES) < Number(env?.INSTALL_TIMEOUT_MINUTES),
+    "the step that downloads from the mirrors ends before it can change them",
+  );
   const headroom = 10;
   let browserInstalls = 0;
   for (const [id, job] of Object.entries(jobs)) {
@@ -1902,7 +1944,7 @@ test("a publication that hangs ends and lets the next one start", async () => {
       );
     }
   }
-  assertEquals(browserInstalls, 1, "the step that installs the browsers");
+  assertEquals(browserInstalls, 3, "the steps that install the browsers");
 });
 
 for (

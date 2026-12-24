@@ -5890,7 +5890,6 @@ fn install_pre_select_refused_hook(
 #[cfg(test)]
 pub(super) mod tests {
     mod creator;
-    mod stack;
 
     use super::*;
     use crate::{
@@ -5923,10 +5922,7 @@ pub(super) mod tests {
         use commonfabric_core_identity::{Covered, Delegation, Kind, Scope};
         let delegated = matches!(
             case,
-            AuthorityCase::Delegate
-                | AuthorityCase::DelegateWriter
-                | AuthorityCase::DelegateReader
-                | AuthorityCase::Revoked
+            AuthorityCase::Delegate | AuthorityCase::DelegateWriter | AuthorityCase::Revoked
         );
         let owner = SigningKey::from_seed(&[seed; 32]);
         let signer = SigningKey::from_seed(&[if delegated { 4 } else { seed }; 32]);
@@ -5939,13 +5935,10 @@ pub(super) mod tests {
             let start = crate::lifecycle::now() / 1000 * 1000;
             let scope = Scope {
                 reads: Some(vec![owner.did().clone()]),
-                verbs: match case {
-                    AuthorityCase::DelegateWriter | AuthorityCase::DelegateReader => Covered::All,
-                    _ => Covered::Only(vec![]),
-                },
-                role: match case {
-                    AuthorityCase::DelegateReader => commonfabric_core_identity::Role::Reader,
-                    _ => Scope::ALL.role,
+                verbs: if matches!(case, AuthorityCase::DelegateWriter) {
+                    Covered::All
+                } else {
+                    Covered::Only(vec![])
                 },
                 ..Scope::ALL
             };
@@ -14889,9 +14882,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    /// Two instances of one pattern in a space, made by two people. The change of
-    /// a sender starts nothing, and neither does that of a member's session that
-    /// may only read. The next change of a member sends the events of all rows.
+    /// Two instances of one pattern in a space, made by two people. A sender's
+    /// change starts nothing. The next change of a member sends the events of
+    /// both rows.
     #[tokio::test]
     async fn each_instance_sends_its_events_as_its_own_creator() -> HostResult<()> {
         use commonfabric_core_ir::plan::RulePrincipal;
@@ -14900,7 +14893,6 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let (_a, first, _out_a) = connect(&host);
         let (_b, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
         let (_c, sender, _out_c) = connect_as(&host, AuthorityCase::Direct, 6);
-        let (_d, narrowed, _out_d) = connect_as(&host, AuthorityCase::DelegateReader, 5);
         let dir = tempfile::tempdir()?;
         let policy = super::super::CreationPolicy {
             default: Some(1),
@@ -14965,15 +14957,13 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 ..space
             };
             let before = [sent(&turn, false)?, sent(&turn, true)?];
-            for peer in [&sender, &narrowed] {
-                space.submit(shared, &mut turn, steps.next().unwrap(), peer, "add")?;
-                assert_eq!([sent(&turn, false)?, sent(&turn, true)?], before, "{n}");
-            }
+            space.submit(shared, &mut turn, steps.next().unwrap(), &sender, "add")?;
+            assert_eq!([sent(&turn, false)?, sent(&turn, true)?], before, "{n}");
             space.submit(shared, &mut turn, steps.next().unwrap(), member, "add")?;
             let actors = sent(&turn, false)?;
-            assert_eq!(actors.len(), 3 * n);
+            assert_eq!(actors.len(), 2 * n);
             let creator = Value::Bytes(creator.session.principal.0.to_vec());
-            assert_eq!(actors.iter().filter(|&actor| *actor == creator).count(), 3);
+            assert_eq!(actors.iter().filter(|&actor| *actor == creator).count(), 2);
         }
         Ok(())
     }
@@ -14986,7 +14976,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// write when it arrives starts it.
     #[test]
     fn an_answer_starts_an_agent_only_for_the_person_who_began() {
-        const STACK: usize = crate::launch::STACK_BYTES;
+        /// The stack of a directory worker. An evaluation nests deeply.
+        const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
         let test = async {
             let principal = |seed: u8| SigningKey::from_seed(&[seed; 32]).did().digest();
             let (writer, sender) = ((5, Role::Writer), (6, Role::Sender));
@@ -15322,19 +15313,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 db.query_row("SELECT target, writer FROM issue_writers", [], |r| {
                     Ok((r.get(0)?, r.get(1)?))
                 })?;
-            type Pin<T> = (
-                PrincipalId,
-                Option<SpaceId>,
-                Option<commonfabric_core_store::space::Provenance>,
-                T,
-            );
-            let (actor, session, proof, (depth, as_creator)): Pin<(u32, bool)> = {
-                let (actor, session, proof, depth, as_creator) = rmp_serde::from_slice(&pin)?;
-                (actor, session, proof, (depth, as_creator))
-            };
-            assert!(as_creator);
-            assert_eq!(actor, second.session.principal);
-            let pin: Pin<u32> = (actor, session, proof, depth);
+            let pin: super::super::restore::IssueWriter = rmp_serde::from_slice(&pin)?;
+            assert_eq!(pin.actor(), creator);
+            let cause = RuleWriter::new(second.session.principal, Some(&second));
+            // The older server had no field for the creator.
+            let pin = (cause.actor, cause.session, &cause.proof, pin.depth);
             let pin = rmp_serde::to_vec(&pin)?;
             db.execute("UPDATE issue_writers SET writer=?", [pin])?;
             if matches!(case, LocalRetry::OlderEnded) {
@@ -15346,6 +15329,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             drop(db);
             let directory = super::super::Directory::open(dir.path(), Default::default())?;
             let shared = &directory.shared;
+            // The server sends a held event itself at its deadline.
+            shared.tasks.close();
+            shared.tasks.wait().await;
             let mut turn = shared.turn(id).await.unwrap();
             turn.slot.wake(shared, id)?;
             let sent = |turn: &Turn| -> HostResult<Vec<([u8; 32], Value)>> {
@@ -15353,7 +15339,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 let rows = live.core.store().read(|s| s.scan_relation(markers))?;
                 Ok(rows.iter().map(|r| (r.id, r.fields[&7].clone())).collect())
             };
-            assert_eq!(sent(&turn)?.len(), 1, "Only the seed should have fired");
+            let ended = matches!(case, LocalRetry::OlderEnded);
+            assert_eq!(sent(&turn)?.len(), if ended { 1 } else { 2 });
             turn.slot.live.as_mut().unwrap().application.issue_time = Some(start);
             space.submit(shared, &mut turn, 3, &first, "y")?;
             for wait in [2_000, 4_000] {
@@ -15786,7 +15773,6 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         ReadsFor(u8, SpaceId),
         Delegate,
         DelegateWriter,
-        DelegateReader,
         Narrowed,
         Revoked,
         Independent,

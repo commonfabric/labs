@@ -34,11 +34,10 @@ One process serves many spaces. Its threads are of five kinds:
 | Network | Accept connections, read and write frames, authenticate sessions | Enter the core for a space's write |
 | Space workers | Run a space's turn: take its queued events as one batch, run them, commit | Run two turns of one space at once |
 | Readers | Serve `read` at a durable position from the memory image or from SQLite | Wait for a space worker |
-| Timer | Fire the frame tick, due rules, lease renewals, and idle parking | Run pattern code |
+| Timer | Fire the frame tick, due rules, lease renewals, and idle parking. Open a space whose calls are due, and evaluate them | Take an event from a session |
 | Compile workers | Compile a bundle a session sent, or start and watch the child process that compiles it | Enter the core, or run inside a space's turn |
 
-Each thread that may run pattern code has a stack of the same stated size, so
-a run that fits on one of them fits on all.
+Each thread that may run pattern code has a stack of 8 MiB.
 
 - **SERVER-1.** A space with queued work is one entry on a shared run queue.
   Any space worker may take it. A flag on the space keeps two workers from

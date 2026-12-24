@@ -29,24 +29,27 @@ pub struct Options {
     pub dev_reload: bool,
 }
 
-/// The stack of a thread that may evaluate a pattern: a directory worker, and
-/// every thread of [`runtime`], whose blocking threads run the work that waits
-/// for another space or for a time. An evaluation nests as deeply as the
-/// pattern's calls, queries and values do.
-pub const STACK_BYTES: usize = 8 << 20;
+/// The stack of every thread of the server that may evaluate a pattern: the
+/// directory and engine workers, the projection pool, the thread that opens and
+/// parks spaces, and the threads of [`runtime`], whose blocking threads run the
+/// work that waits for another space or for a time. An evaluation nests as deeply
+/// as the pattern's calls, queries and values do.
+pub const EVALUATION_STACK_BYTES: usize = 8 << 20;
 
 /// Builds the runtime that a server runs on.
 pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .thread_stack_size(STACK_BYTES)
+        .thread_stack_size(EVALUATION_STACK_BYTES)
         .build()
 }
 
-/// The bound address and deployment identity for a local client.
+/// What a local client needs from a server that has started.
 pub struct Ready {
     pub address: SocketAddr,
     pub identity: String,
+    /// The longest lifetime of an agent's delegation that this server accepts.
+    pub acts_for_ms: u64,
     pub stop: oneshot::Sender<()>,
 }
 
@@ -244,6 +247,7 @@ pub async fn serve(
         policy.acts_for_ms = config.acts_for_ms.unwrap_or(policy.acts_for_ms);
         policy.reads_for_ms = config.reads_for_ms.unwrap_or(policy.reads_for_ms);
     }
+    let acts_for_ms = settings.delegations.as_ref().map_or(0, |p| p.acts_for_ms);
 
     let mut auth = Auth::from_file(&seed, &public, settings)?;
     auth.dev_reload = config.dev_reload || options.dev_reload;
@@ -313,6 +317,7 @@ pub async fn serve(
                 let _ = sender.send(Ready {
                     address,
                     identity,
+                    acts_for_ms,
                     stop,
                 });
             }

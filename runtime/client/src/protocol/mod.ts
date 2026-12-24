@@ -112,11 +112,14 @@ export {
   type InterfaceExport,
   type InterfaceField,
   isNull,
+  type ReadableExport,
   type StructuralType,
 } from "./describe.ts";
 export {
   type Column,
   decodeRows,
+  listItems,
+  type RowColumns,
   type RowDelivery,
   type RowEdit,
 } from "./rows.ts";

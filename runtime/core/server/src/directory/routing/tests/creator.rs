@@ -334,23 +334,3 @@ async fn a_restart_does_not_send_what_a_creator_without_access_was_refused() -> 
     assert_eq!(saved.len(), 1);
     Ok(())
 }
-
-#[tokio::test]
-async fn measure_rows() -> HostResult<()> {
-    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-    let (_a, creator, _out_a) = connect(&host);
-    let (_b, member, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
-    for size in [100, 1000, 10000] {
-        let shelves = Shelves::new(&creator, SHELF, size).await?;
-        shelves.admit(&member).await?;
-        for n in 1..=5 {
-            let at = std::time::Instant::now();
-            let rows = shelves.next(&member, n).await?;
-            eprintln!(
-                "MEASURE {size} rows, change {n}: {rows} loaded, {:?}",
-                at.elapsed()
-            );
-        }
-    }
-    Ok(())
-}
