@@ -29,10 +29,10 @@ import {pattern,handler,UI,type PatternState,type Default,type PerSession,type C
 type Reader = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:"READER"}];
 type Entry = {open:string; text:Confidential<string,Reader>};
 type State = {items:Default<Entry[],[]>; draft:PerSession<Default<string,"">>};
-type Output = {add:Verb<void>; count:number; opens:string[]; texts:Entry[]; [UI]:JSX.Element};
+type Output = {add:Verb<void>; count:number; opens:string[]; text:Confidential<string,Reader>; [UI]:JSX.Element};
 const add = handler<void,State>((_,s)=>{s.items.push({open:"for everybody",text:"for one person"});});
 export const Page = pattern<State,Output>((s:PatternState<State>)=>({
-    add:add(s), count:s.items.length, opens:s.items.map(i=>i.open), texts:s.items,
+    add:add(s), count:s.items.length, opens:s.items.map(i=>i.open), text:s.items[0]?.text ?? "",
     [UI]:<p>NAME {s.items.map(i=><b>{i.open}{i.text}</b>)}{s.draft}</p>
 }));
 "#;
@@ -63,21 +63,23 @@ fn cards(desk: &Desk, installed: &[&App]) -> Vec<Space> {
         .collect()
 }
 
-async fn exported(desk: &mut Desk, target: Space, name: &str) -> u32 {
+async fn exported(desk: &mut Desk, target: Space, name: &str) -> Option<u32> {
     let exports = described(&mut desk.owner, target).await.exports;
-    exports.iter().find(|e| e.name == name).unwrap().id
+    exports.iter().find(|e| e.name == name).map(|e| e.id)
 }
 
-/// Whether the person at `desk.owner` gets a text from an exported list.
+/// Whether the person at `desk.owner` gets a text from an export.
 async fn gets(desk: &mut Desk, target: Space, name: &str, branch: Option<u64>, text: &str) -> bool {
-    let view = exported(desk, target, name).await;
+    let Some(view) = exported(desk, target, name).await else {
+        return false;
+    };
     let read = read(&mut desk.owner, target, view, vec![], branch).await;
     matches!(read, ServerMessage::First(first) if holds(&first.rows, text))
 }
 
 /// Reads an exported number of an instance.
 async fn shows(desk: &mut Desk, target: Space, name: &str, branch: Option<u64>, number: u32) {
-    let view = exported(desk, target, name).await;
+    let view = exported(desk, target, name).await.unwrap();
     let read = rows(&mut desk.owner, target, view, branch).await;
     assert_value(&read, Value::Number(f64::from(number).to_bits()));
 }
@@ -228,7 +230,7 @@ async fn a_text_for_somebody_else_leaves_the_rest_of_a_branch() {
             let at = app.address;
             shows(&mut desk, at, "count", branch, 1).await;
             assert!(gets(&mut desk, at, "opens", branch, "for everybody").await);
-            let private = gets(&mut desk, at, "texts", branch, "for one person").await;
+            let private = gets(&mut desk, at, "text", branch, "for one person").await;
             assert_eq!(private, reads, "{branch:?}");
             let page = read(&mut desk.owner, at, app.page, vec![], branch).await;
             opened.push(matches!(page, ServerMessage::First(_)));
