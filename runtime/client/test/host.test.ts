@@ -1321,6 +1321,59 @@ describe("host", () => {
       expect(f.errors).toEqual([]);
     });
 
+    it("subscribes again after the named delay when a busy reply ends an open view", () => {
+      const f = fixture();
+      f.show();
+      const opened = f.transport.subscriptions()[0]!;
+      const busy = (seq: bigint, retryAfterMs: number) =>
+        f.transport.receive({
+          kind: "refusal",
+          seq,
+          subId: 1,
+          requestId: opened.requestId,
+          reason: "busy",
+          retryAfterMs,
+        });
+      busy(2n, 10);
+      f.scheduler.advance(9);
+      expect(f.transport.subscriptions()).toHaveLength(1);
+      f.scheduler.advance(1);
+      const again = f.transport.subscriptions()[1]!;
+      expect(again.requestId).not.toBe(opened.requestId);
+      expect(again.positions).toEqual({ space: 10n, user: 1n });
+
+      // The reply names a request that the client has replaced.
+      busy(3n, 0);
+      f.scheduler.advance(0);
+      expect(f.transport.subscriptions()).toHaveLength(2);
+
+      f.transport.receive(first(again, 4n));
+      f.transport.receive(frame(5n, [], [
+        { subId: 1, positions: { space: 11n, user: 1n }, delta: empty },
+      ]));
+      expect(f.deliveries.at(-1)?.seq).toBe(5n);
+      expect(f.scheduler.timers.size).toBe(0);
+      expect(f.errors).toEqual([]);
+    });
+
+    it("subscribes again in place of a window change that the ended view left open", () => {
+      const f = fixture();
+      f.show();
+      const opened = f.transport.subscriptions()[0]!;
+      const window = { cursor: empty, count: 7 };
+      f.host.window(1, window);
+      f.transport.receive({
+        kind: "refusal",
+        seq: 2n,
+        subId: 1,
+        requestId: opened.requestId,
+        reason: "busy",
+        retryAfterMs: 0,
+      });
+      f.scheduler.advance(0);
+      expect(f.transport.subscriptions()[1]?.window).toEqual(window);
+    });
+
     it("fences frames and event replay after a busy recovery reply", () => {
       const f = fixture();
       f.show();

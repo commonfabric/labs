@@ -211,6 +211,8 @@ interface Subscription {
   window: ViewWindow;
   confirmedWindow?: ViewWindow;
   positions?: Positions;
+  /** The answered request that a server names when it ends the open view. */
+  opened?: number;
   render?: { seq: bigint; labels: ReviewLabels };
   request?: Request;
   cancelRetry?: () => void;
@@ -1543,9 +1545,17 @@ export class RowClientHost {
 
   /** Helper for receiving deliveries, which correlates a subscription reply. */
   #matchesRequest(reply: SubscriptionReply): boolean {
-    const request = this.#subscriptions.get(reply.subId)?.request;
+    const sub = this.#subscriptions.get(reply.subId);
+    const request = sub?.request;
     return request?.requestId === reply.requestId &&
-      (reply.kind !== "first" || request.kind === "subscribe");
+        (reply.kind !== "first" || request.kind === "subscribe") ||
+      this.#endsView(sub, reply);
+  }
+
+  /** Whether `reply` ends an open view that the client may subscribe to again. */
+  #endsView(sub: Subscription | undefined, reply: SubscriptionReply): boolean {
+    return reply.kind === "refusal" && reply.reason === "busy" &&
+      sub?.opened === reply.requestId;
   }
 
   /** Matches a subscribe reply that continues a held image (SERVER-18). */
@@ -2102,14 +2112,15 @@ export class RowClientHost {
     return this.#options.nextRequestId?.() ?? ++this.#nextRequest;
   }
 
-  #request(sub: Subscription, kind: Request["kind"]): void {
+  #request(sub: Subscription, kind: Request["kind"], notBefore?: number): void {
     const subId = sub.view.subId;
     if (this.#closing || !this.#subscriptions.has(subId)) return;
-    const retryAt = kind === "subscribe" &&
+    const retryAt = notBefore ?? (kind === "subscribe" &&
         (this.#restoringConnection || this.#recoveringSubs.has(subId))
       ? sub.retryAt
-      : undefined;
+      : undefined);
     this.#cancelRequest(sub);
+    if (kind === "subscribe") sub.opened = undefined;
     if (!this.#connected) {
       this.#setLoading(sub, true);
       return;
@@ -2143,6 +2154,12 @@ export class RowClientHost {
 
   #refusal(message: RefusalMessage): void {
     const sub = this.#subscriptions.get(message.subId);
+    if (sub && message.reason === "busy" && this.#endsView(sub, message)) {
+      // The space can have moved. An open window change ended with the view.
+      const retryAt = this.#clock.now() + message.retryAfterMs;
+      this.#request(sub, "subscribe", retryAt);
+      return;
+    }
     const request = sub?.request;
     if (!sub || !request || request.requestId !== message.requestId) return;
     if (message.reason === "refused") {
@@ -2200,6 +2217,7 @@ export class RowClientHost {
 
   #completeRequest(sub: Subscription): void {
     sub.confirmedWindow = sub.request?.window;
+    if (sub.request?.kind === "subscribe") sub.opened = sub.request.requestId;
     this.#cancelRequest(sub);
     this.#syncWindow(sub);
   }

@@ -171,24 +171,32 @@ with it.
   moving another site in the same declaration changes no site's identifier
   (DATA-64). Where two sites of one declaration cannot be told apart, the
   compiler reports them, and the author says which entry each continues.
-  A request, and a child that is applied through a reference, are named by
-  the pattern, by every constant, property and attribute whose value contains
-  them, by the lists whose `map` contains them, and by what they call. These
-  are the names that the source uses, such as `room.editor`, without the
+  A request, a search, a call of `requireIntegrity`, and a child or an instance
+  that is made through a reference are named by the pattern or the handler, by
+  every constant, property and attribute whose value contains them, by the lists
+  whose `map` contains them, and by what they call. In a handler, the name also
+  has the field that is set to the value and the list whose `push` takes it.
+  These are the names that the source uses, such as `room.editor`, without the
   parameter that holds the state. A constant that binds a handler, as in
   `const speak = say(s)`, is named by the handler. Any other constant is named
-  by its own name and not by what it stands for, so another value for it
-  changes no name. A constant that takes several fields out of a value is named
-  by all of them. A property name can hold a character that separates the parts
-  of a name, such as `/`, and the lock then has the code of that character. Two
-  sites with the same name are refused, and a constant for each one gives them
-  names.
+  by its own name and not by what it stands for, so another value for it changes
+  no name. A constant that takes several fields out of a value is named by all
+  of them. A property name can hold a character that separates the parts of a
+  name, such as `/`, and the lock then has the code of that character. Two sites
+  with the same name are refused, and a constant for each one gives them names.
+  A slice of a list allocates nothing and has no entry.
+
+  The compiler still numbers the `fetch` calls of a handler by their order in
+  the handler. A call that is added, removed or moved can therefore give its
+  entry to another one.
 
   A lock can also number these sites by their order. Such a lock says
   which entry a site continues only together with the source that it was made
   from. A server has that source and gives the entries their names when it
   saves the next one. A save that may not change the lock compares the names
-  in the same way and fails if a site would continue the entry of another.
+  in the same way and fails if a site would continue the entry of another. It
+  also fails if the lock has two numbers for one site, which the call of a
+  handler that two patterns run can have.
 
   Without that source, or when the compiler cannot compile it, the author
   decides about each numbered entry. A space that does not have the pattern yet
@@ -700,13 +708,14 @@ error: this write to a field anyone in the space may read reveals whether
   the _destination_ the site selects, which is the reference, the key, or
   the row the write goes to, and of _whether the site runs_, which is the
   branch label at the site (LABEL-29, LABEL-30): the join over every
-  condition, lookup, loop bound, `break`, `continue`, early return, and
-  `throw` on a path to it. A path to a site in a loop can go through earlier
-  passes of the loop, so the label includes what those passes read. Those
-  reads are in the record of the site, but they do not refuse a write when it
-  is compiled, because the first pass reaches the site without them. This is
-  sound because admission checks every write of an event against the branch
-  label at its end, which includes the reads of all passes.
+  condition, value of a `switch`, lookup, loop bound, `break`, `continue`,
+  early return, and `throw` on a path to it. A path to a site in a loop can
+  go through earlier passes of the loop, so the label includes what those
+  passes read. Those reads are in the record of the site, but they do not
+  refuse a write when it is compiled, because the first pass reaches the
+  site without them. This is sound because admission checks every write of
+  an event against the branch label at its end, which includes the reads of
+  all passes.
 - **PLAN-77.** Each term of a derivation keeps its _influences_: the source
   location of the read that contributed the term, which of the three
   derivations it entered, and the chain of calls between the read and the
@@ -1167,10 +1176,10 @@ the language and counts which ones compile to a plan that runs.
 - **T-PLAN-20. Kinds of influence.** One fixture each for a confidential
   value written, a confidential value that selects the destination, and a
   confidential value that decides whether the site runs through an `if`, a
-  loop bound, a `break`, a `continue`, an early return, and a `throw`. In
-  each, the read is also placed two calls down in a helper. Every error
-  names the read's own line and the chain of calls. Renaming the helpers
-  changes no report.
+  `switch`, a loop bound, a `break`, a `continue`, an early return, and a
+  `throw`. In each, the read is also placed two calls down in a helper.
+  Every error names the read's own line and the chain of calls. Renaming
+  the helpers changes no report.
 - **T-PLAN-21. Static verdicts hold.** Over generated handlers and
   generated declarations, a site the compiler reports as refused is refused
   by the reference interpreter in every generated state that reaches it,

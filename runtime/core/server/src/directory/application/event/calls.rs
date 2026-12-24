@@ -1211,7 +1211,7 @@ impl Live {
                 return Ok((self, Delivered::refused(ReasonClass::Policy)));
             }
         }
-        let installed = installation(&mut self.reader.borrow_mut(), id, actor, row.plan)?;
+        let installed = self.installation(id, actor, row.plan)?;
         let Some(installed) = installed else {
             return Ok((self, Delivered::refused(ReasonClass::NotFound)));
         };
@@ -1221,12 +1221,7 @@ impl Live {
         }
         if role.is_none_or(|role| role < required) || !self.core.admits_verb(actor, Some(required))
         {
-            let class = if required == Role::Owner && role.is_some_and(Role::can_write) {
-                ReasonClass::Policy
-            } else {
-                ReasonClass::NotFound
-            };
-            return Ok((self, Delivered::refused(class)));
+            return Ok((self, Delivered::refused(missing_role(required, role))));
         }
         let cap = session.map_or(Role::Owner, |peer| peer.verified.cap());
         if admitted.is_none() {
@@ -1236,7 +1231,7 @@ impl Live {
             *admitted = Some(slot);
         }
         let interface = &installed.plan.interface;
-        if settings.requires_review(&installed, handler)
+        if settings.requires_review(installed.hash, &installed.plan, handler)
             || interface.trusted_actions.contains_key(&handler)
         {
             return Ok((self, Delivered::refused(ReasonClass::Evidence)));
@@ -1681,7 +1676,7 @@ impl Live {
             self.core = resume(store)?;
         } else {
             // A created instance can bring the assets of its plan.
-            self.application.asset_position.set(None);
+            self.application.plans.forget_roots();
             self.core = SpaceInstance::open(store, settings.sender_role)?;
             settings.configure(&mut self.core);
         }
