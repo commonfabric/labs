@@ -2231,6 +2231,42 @@ fn fabrichat_links_the_thread_editor_separately_from_the_room() {
     assert_eq!(linked(&req).0, a);
 }
 
+/// Whoever has no value of their own reads the default or `undefined`.
+#[test]
+fn a_scoped_field_of_a_row_has_a_default_or_can_be_absent() {
+    let source = |field: &str| {
+        request(&format!(
+            r#"
+import {{pattern,type Default,type PatternState,type PerSession,type PerUser}} from '@commonfabric/pattern-language';
+type Item={{title:string;{field}}};
+export default pattern((s:PatternState<{{items:Default<Item[],[]>}}>)=>({{tags:s.items.map(i=>({{tag:i.tag}}))}}));
+"#
+        ))
+    };
+    for field in [
+        "tag:string",
+        "tag?:PerUser<string>",
+        "tag:PerSession<string|undefined>",
+        "tag:PerUser<Default<string,''>>",
+    ] {
+        linked(&source(field));
+    }
+    // An installation gives the state of an instance its values.
+    linked(&request(
+        r#"
+import {pattern,type PatternState,type PerUser} from '@commonfabric/pattern-language';
+export default pattern((s:PatternState<{tag:PerUser<string>}>)=>({tag:s.tag}));
+"#,
+    ));
+    for field in ["tag:PerUser<string>", "tag:PerSession<number|null>"] {
+        let message = refused(&source(field), "PLAN-50").message;
+        assert!(
+            message.contains("`tag` of the rows of `items` needs a `Default`"),
+            "{message}"
+        );
+    }
+}
+
 #[test]
 fn value_library_carries_caller_influences_into_outputs() {
     let mut req = request(

@@ -284,26 +284,29 @@ A relation is in one of three scopes, as
   writes one of them (LANG-14). That holds for
   everyone who may read the instance, also for a person who is let in while
   the server holds the space open. Reading them stores nothing.
-  A shared row can have fields in the user or the session scope. The row stores
-  the declared default of such a field. A person or a session without a value of
-  its own reads the default, whatever the row holds, or an absent field if none
-  is declared. So when an update gives a shared field such a scope, nobody reads
-  its shared value any more. An assignment to such a field does not change the
-  shared row, even if the field is a `Text`. An anchor in such a field does not
-  move with the text (DATA-84). An input cannot be linked to such a field,
-  because a link gives every reader one value. For the same reason, an update is
-  refused if it gives such a scope to a linked field (LIFE-12). It is also
-  refused if it changes the scope of a field of a list that a handler passed to
-  an instance it created, because that instance reads the list as its own
-  pattern declares it. A read of the row by its address (READ-13) gives the
-  principal of the session their own value of a field in the user scope, and the
-  default of a field in the session scope. If the field has a declared default,
-  the value that a handler assigns to it, or gives it in a new row, is stored
-  for the person or the session that the handler runs for. A default that comes
-  with a new row is not stored again, unless it has evidence that the shared row
-  lacks. A handler that runs for no session cannot assign a session-scope field,
-  or give it another value than the default in a new row. On a branch, this
-  holds for fields in both scopes.
+  A shared row can have fields in the user or the session scope. The field has a
+  declared default or is optional, and the compiler refuses any other. The row
+  stores the declared default, or no value if there is none. A person or a
+  session without a value of its own reads the default, whatever the row holds,
+  or an absent field if none is declared. So when an update gives a shared field
+  such a scope, nobody reads its shared value any more. An assignment to such a
+  field does not change the shared row, even if the field is a `Text`. An anchor
+  in such a field does not move with the text (DATA-84). An input cannot be
+  linked to such a field, because a link gives every reader one value. For the
+  same reason, an update is refused if it gives such a scope to a linked field
+  (LIFE-12). It is also refused if it changes the scope of a field of a list
+  that a handler passed to an instance it created, because that instance reads
+  the list as its own pattern declares it. A read of the row by its address
+  (READ-13) gives the principal of the session their own value of a field in the
+  user scope, and the default of a field in the session scope. The value that a
+  handler assigns to such a field, or gives it in a new row, is stored for the
+  person or the session that the handler runs for. The same holds for
+  `undefined`, which removes the value of an optional field: what is stored then
+  keeps the label of the assignment. A default that comes with a new row is not
+  stored again, unless it has evidence that the shared row lacks. A handler that
+  runs for no session cannot assign a session-scope field, or give it another
+  value than the default in a new row. On a branch, this holds for fields in
+  both scopes.
 - **DATA-24.** Session-scope rows are held by the client and are not written
   to the server's durable store.
 - **DATA-96.** A presence-scope relation has one partition per session, as a
@@ -374,7 +377,11 @@ that holds its plan's hash and its owner.
   source's lock records for it, and then by its type, by whether it may
   hold no value, and by whether a row-set read may skip withheld rows. An
   input or an export of a function type, such as a query or a verb, is
-  matched by the types of its parameters and of its result. A
+  matched by the types of its parameters and of its result. Where a
+  binding is a reference to a field or to a list of rows, the scope of
+  each field is compared too (DATA-26). A linked field has the scope of
+  its row, because a link gives every reader one value (DATA-23). The
+  fields of a list have the scopes that the reader's plan states. A
   source may export fields the reader does not ask for. The same holds
   for the fields of a record inside an exported value, at any depth. The
   reader receives the fields its type names and no others. The selection

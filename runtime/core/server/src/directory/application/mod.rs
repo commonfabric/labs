@@ -1672,8 +1672,7 @@ impl Execution<'_> {
                                 field.clone(),
                             ))
                         {
-                            row.row.fields.insert(field.field.0, value.value.clone());
-                            row.row.field_labels.insert(field.field.0, value.label);
+                            crate::exec_core::columns::place(field, &mut row.row, value);
                         }
                     }
                 }

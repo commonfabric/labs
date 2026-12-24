@@ -15,7 +15,7 @@ use crate::{
         routing::{Publication, RuleWriter},
         views::InstancePlan,
     },
-    exec_core::{ExecSpaceCore, Retry},
+    exec_core::{ExecSpaceCore, Retry, columns},
     lifecycle::now,
     plans::verified::{SpacePlans, declared},
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, call},
@@ -1225,7 +1225,7 @@ impl Live {
                     )
                 };
                 let prepared = prepared.and_then(|writes| {
-                    crate::exec_core::columns::fits(&peer.columns, [&writes.2.session_columns])
+                    columns::fits(&peer.columns, [&writes.2.session_columns])
                         .then_some(writes)
                         .ok_or(ReasonClass::Budget)
                 });
@@ -3990,8 +3990,8 @@ impl Execution<'_> {
                 .row_order
                 .get(&k)
                 .map(|(i, _)| i.to_be_bytes().to_vec());
-            stored.fields.clear();
-            stored.field_labels.clear();
+            let mut before = std::mem::take(&mut stored.fields);
+            let before_labels = std::mem::take(&mut stored.field_labels);
             stored.labels.existence = class(&row.existence)?;
             for (&field, v) in &row.fields {
                 let column = FieldUse {
@@ -4014,13 +4014,7 @@ impl Execution<'_> {
                 {
                     // The shared occurrence stores only the declared default.
                     let def = &def.fields[&field];
-                    let constant = def.default.ok_or(ReasonClass::Policy)?;
-                    let Constant::Value { value, .. } = &plan.constants[constant.0 as usize] else {
-                        return Err(ReasonClass::Invalid);
-                    };
-                    let default =
-                        commonfabric_core_exec::eval::constant_datum(value, &labels.public());
-                    let default = client::encode_field(plan, def.ty.ty, &default)?;
+                    let default = columns::default(plan, def)?;
                     let written = run
                         .changes
                         .iter()
@@ -4031,7 +4025,7 @@ impl Execution<'_> {
                         .any(|s| matches!(&s.change,Change::Create(row,_) if *row==k));
                     if written || created {
                         let value = commonfabric_core_store::instances::Labeled {
-                            value: client::encode_field(plan, def.ty.ty, v)?,
+                            value: columns::encode(plan, def, v)?,
                             label: class_for(&v.label, def.write_ceiling)?,
                         };
                         // Everyone reads the default, so a new row that has it
@@ -4067,8 +4061,11 @@ impl Execution<'_> {
                             _ => return Err(ReasonClass::Policy),
                         }
                     }
-                    stored.fields.insert(field.0, default);
-                    stored.field_labels.insert(field.0, stored.labels.existence);
+                    let label = before_labels.get(&field.0).copied();
+                    let kept = (before.remove(&field.0), label);
+                    let existence = stored.labels.existence;
+                    let stored = (&mut stored.fields, &mut stored.field_labels);
+                    columns::share((field, def), stored, default, existence, kept);
                     continue;
                 }
                 stored.field_labels.insert(

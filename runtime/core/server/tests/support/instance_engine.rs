@@ -81,6 +81,28 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
+/// No field with a scope has a default, so the shared row holds none of them. The
+/// person and the session remove one value each.
+const OPTIONAL: &str = r#"
+import {pattern,handler,type PatternState,type Default,type PerUser,type PerSession,UI} from "@commonfabric/pattern-language";
+type Item = {name:string;selected?:PerUser<boolean>;open?:PerSession<boolean>;
+  note?:PerUser<string>;draft?:PerSession<string>;old?:PerUser<string>;gone?:PerSession<string>};
+type State = {title:string;items:Default<Item[],[]>};
+const change = handler<{},State>((_,s)=>{
+  s.items.push({name:"item",note:"private",draft:"private",old:"private",gone:"private"});
+  for (const item of s.items) {
+    item.selected=true;
+    item.open=true;
+    item.old=undefined;
+    item.gone=undefined;
+  }
+});
+export const Page = pattern((s:PatternState<State>)=>({
+  [UI]: <section><button onClick={change(s)}>{s.title}</button>
+    {s.items.map(item=><p>{item.old??item.gone??(item.open?"changed":item.selected?"selected":"clear")}</p>)}</section>
+}));
+"#;
+
 #[tokio::test]
 async fn occurrence_columns_use_the_engine_and_isolate_same_user_sessions() -> HostResult<()> {
     exercise(SCOPED, false).await
@@ -89,6 +111,11 @@ async fn occurrence_columns_use_the_engine_and_isolate_same_user_sessions() -> H
 #[tokio::test]
 async fn a_new_row_keeps_the_scoped_fields_that_its_creator_gave() -> HostResult<()> {
     exercise(PUSHED, false).await
+}
+
+#[tokio::test]
+async fn an_optional_scoped_field_of_a_row_is_stored_without_a_shared_value() -> HostResult<()> {
+    exercise(OPTIONAL, false).await
 }
 
 #[tokio::test]
@@ -177,7 +204,7 @@ fn contains(bytes: &[u8], text: &str) -> bool {
 }
 
 async fn exercise(source: &str, follow: bool) -> HostResult<()> {
-    let scoped = source == SCOPED || source == PUSHED;
+    let scoped = [SCOPED, PUSHED, OPTIONAL].contains(&source);
     let dir = tempfile::tempdir()?;
     let directory = Directory::open(
         dir.path(),
@@ -524,16 +551,22 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
         if scoped {
             let fields = &lock.fields[&lock.relations.active["entry#Page.items"]].active;
             use commonfabric_core_store::schema::Value;
-            for (name, default) in [
-                ("selected", Value::Bool(false)),
-                ("open", Value::Bool(false)),
-                ("note", Value::Text(b"nothing".to_vec())),
-                ("draft", Value::Text(b"nothing".to_vec())),
-                ("body", Value::Text(b"nothing".to_vec())),
-                ("sketch", Value::Text(b"nothing".to_vec())),
-            ] {
+            let text = || Some(Value::Text(b"nothing".to_vec()));
+            let defaults = if source == OPTIONAL {
+                ["selected", "open", "note", "draft", "old", "gone"].map(|name| (name, None))
+            } else {
+                [
+                    ("selected", Some(Value::Bool(false))),
+                    ("open", Some(Value::Bool(false))),
+                    ("note", text()),
+                    ("draft", text()),
+                    ("body", text()),
+                    ("sketch", text()),
+                ]
+            };
+            for (name, default) in defaults {
                 for row in &rows {
-                    assert_eq!(row.fields[&fields[name]], default, "{name}");
+                    assert_eq!(row.fields.get(&fields[name]), default.as_ref(), "{name}");
                 }
             }
             // Only one row has values of the person who pressed.
@@ -543,7 +576,9 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
             };
             let plan = decode_executable(&live.core.executable_bytes(plan)?.unwrap()).unwrap();
             let ids: Vec<_> = rows.iter().map(|row| Id::from_bytes(row.id)).collect();
-            for name in ["selected", "note"] {
+            // The person removed the value of `old`, which its entry records.
+            let removed = (source == OPTIONAL).then_some("old");
+            for name in ["selected", "note"].into_iter().chain(removed) {
                 let column = FieldUse {
                     relation: RelationId(lock.relations.active["entry#Page.items"]),
                     field: FieldId(fields[name]),
@@ -557,6 +592,11 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
                     s.owned_state(key, &ids)
                 })?;
                 assert_eq!(own.len(), 1, "{name} {own:?}");
+                let absent = Value::Union(u32::MAX, None);
+                assert!(
+                    own.values()
+                        .all(|own| (own.value == absent) == (name == "old"))
+                );
             }
         }
     }

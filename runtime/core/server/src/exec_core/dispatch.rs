@@ -347,23 +347,12 @@ impl Edits {
                 if let Some(scope) = plan.interface.field_scopes.get(&column) {
                     let def = &plan.relations[&r].fields[field];
                     // The shared occurrence stores only the declared default.
-                    let constant = def.default.ok_or("Missing occurrence default")?;
-                    let Constant::Value {
-                        value: constant, ..
-                    } = &plan.constants[constant.0 as usize]
-                    else {
-                        return Err("Invalid occurrence default".into());
-                    };
-                    let default = commonfabric_core_exec::eval::constant_datum(
-                        constant,
-                        &dictionary.public(),
-                    );
-                    let default = checked(client::encode_field(plan, def.ty.ty, &default))?;
+                    let default = checked(columns::default(plan, def))?;
                     let written = self.written.contains(&(row_key.clone(), *field));
                     if written || initial.contains_key(&row_key) {
                         let value = commonfabric_core_store::instances::Labeled {
                             label: resolve(&value.label)?,
-                            value: checked(client::encode_field(plan, def.ty.ty, value))?,
+                            value: checked(columns::encode(plan, def, value))?,
                         };
                         // Everyone reads the default, so a new row that has it
                         // needs no value of its creator.
@@ -401,8 +390,13 @@ impl Edits {
                             _ => return Err("Unbound occurrence field".into()),
                         }
                     }
-                    row.fields.insert(field.0, default);
-                    row.field_labels.insert(field.0, row.labels.existence);
+                    let before = (
+                        prior.remove(&field.0),
+                        row.field_labels.get(&field.0).copied(),
+                    );
+                    let stored = (&mut row.fields, &mut row.field_labels);
+                    let existence = row.labels.existence;
+                    columns::share((*field, def), stored, default, existence, before);
                     continue;
                 }
                 // Stage ordinary columns first. Each text edit consumes its

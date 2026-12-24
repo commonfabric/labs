@@ -690,6 +690,16 @@ fn pack_output(
                 } else {
                     datum
                 };
+                // A row from before an update can lack a value that the plan
+                // requires. Only this column is then unavailable (VIEW-79).
+                let missing;
+                let datum = if *datum.value == Value::Undefined && !valid_input(plan, ty, datum) {
+                    let reason = Value::Reason(UnavailableReason::Error);
+                    missing = Datum::new(reason, datum.label.clone());
+                    &missing
+                } else {
+                    datum
+                };
                 let field = Field::pack(plan, ty, datum, labels)?;
                 fields.insert(id, field);
             }

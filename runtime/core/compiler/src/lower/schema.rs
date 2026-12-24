@@ -1457,6 +1457,19 @@ impl Lower<'_, '_> {
                 if optional && !attribute_present(f) && attribute(f, "Default").is_some() {
                     return Err(policy_error("optional fields cannot also have defaults"));
                 }
+                let own = FieldUse { relation, field };
+                if self.plan.interface.field_scopes.contains_key(&own)
+                    && !(optional || attribute_present(f))
+                    && attribute(f, "Default").is_none()
+                {
+                    let list = parent.rsplit('.').next().unwrap_or(parent);
+                    return Err(policy_error(&format!(
+                        "`{name}` of the rows of `{list}` needs a `Default`. Each person or \
+                         session has its own value, and whoever has none yet reads the default. \
+                         In a list that is not saved yet, the field can also be optional, as \
+                         `{name}?`"
+                    )));
+                }
                 let default = attribute(f, "Default")
                     .map(|value| self.default_value(ty, value))
                     .transpose()?
