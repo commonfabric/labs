@@ -947,6 +947,9 @@ If the question or answer needs to stay in one tab, these calls do not
 support that. Moving the question to `PerUser` makes it follow the person
 across tabs. Scope alone does not set confidentiality.
 
+A request can read what another instance exports, as in
+`generateText({ prompt: s.menu.title })`. That instance can be in another space.
+
 **Model requests for each row.** Call `generateText` or `generateObject` in a
 `map` over stored rows to ask one question for each row. To keep the answers,
 pass each one to `once`. The answers are then stored even when nobody has the

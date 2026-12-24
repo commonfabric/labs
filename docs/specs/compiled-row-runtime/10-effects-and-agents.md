@@ -257,7 +257,9 @@ declares one.
   equal, because the key follows from the computed value. If a row changed
   between them, the request that is sent is for the current value, which is
   the one the consumer reads next. A request whose key already has a response
-  row is not sent.
+  row is not sent. The rows include the members of other instances. If another
+  space that the request reads is in use at that moment, the request waits for
+  the next interval, as one over budget does.
 - **EFFECT-29.** The rule has a budget per call site and label class: fuel,
   requests per interval, and what the sink charges. A request over budget is
   not issued in that interval. A viewer reads an error that says so, and the

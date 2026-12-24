@@ -1,7 +1,9 @@
 //! Compiled demand uses the subscriber's query context and the installer's
 //! durable send authority. The request row owns coalescing across restarts.
 
-use super::{BrowserPolicy, Execution, InstancePlan, Live, Peer, ProviderExpiry, Subscription};
+use super::{
+    BrowserPolicy, Execution, InstancePlan, Live, Peer, Projection, ProviderExpiry, Subscription,
+};
 use crate::{
     HostResult, auth::did, connectors::Registry, directory::CreationPolicy, lifecycle::now,
     protocol::ReasonClass, queue::journal,
@@ -286,6 +288,27 @@ impl Activation {
             .unwrap_or(Err(ReasonClass::Invalid))
     }
 
+    /// The rows that the request reads. For a viewer they include the members of
+    /// other instances. While another space that it reads is in use, the
+    /// request waits like one over the rate.
+    fn rows(&self, execution: &Execution, reader: &Reader) -> Result<Projection, ReasonClass> {
+        let (instance, installed) = (self.site.instance, &self.installed);
+        let (Some(peer), Some(live)) = (reader.peer, execution.live) else {
+            let rows = execution.project_for(reader.actor, reader.peer, instance, installed, false);
+            return rows.ok_or(ReasonClass::Policy);
+        };
+        let named = crate::exec_core::cursor::rule(&installed.plan, self.id);
+        let windows = Default::default();
+        let busy_sources = &execution.application.busy_sources;
+        let before = busy_sources.take();
+        let rows = live.projection_of(peer, instance, installed, false, named, &windows, None);
+        if !busy_sources.replace(before).is_empty() {
+            self.waits.set(true);
+            return Err(ReasonClass::Budget);
+        }
+        rows.ok_or(ReasonClass::Policy)
+    }
+
     fn checked_arguments(
         &self,
         verified: &commonfabric_core_exec::VerifiedPlan,
@@ -294,15 +317,7 @@ impl Activation {
         labels: &mut LabelDictionary,
         fuel: &mut u64,
     ) -> Result<Vec<Datum>, ReasonClass> {
-        let mut viewer = execution
-            .project_for(
-                reader.actor,
-                reader.peer,
-                self.site.instance,
-                &self.installed,
-                false,
-            )
-            .ok_or(ReasonClass::Policy)?;
+        let mut viewer = self.rows(execution, reader)?;
         let (session, _) = viewer.policy.session(&viewer.session, 0, &viewer.labels)?;
         let bindings = Default::default();
         let authority = Default::default();
