@@ -911,8 +911,21 @@ and `error` is set. A service whose answers or requests everybody can read, such
 as a public web API, takes requests only from a space that everybody may read.
 
 Each server offers its own models, and it chooses one for a call that names
-none. State `model` only if the pattern needs that model. A call that names a
-model that the server does not offer fails.
+none. State `model` only if the pattern needs that model.
+
+`error` is one of these names:
+
+| `error` | What happened |
+| --- | --- |
+| `MissingService` | The server has no service with this name |
+| `Destination` | The service cannot do what the call asks for. It does not offer the model, the method or the response header, or the model does not accept the `schema` of a `generateObject`. The server's log names the reason |
+| `Denied` | A value in the request has declared readers |
+| `Unsupported` | Everybody can read what this service receives, and not everybody may read the space |
+| `Budget` | The call site has used its requests of this second. The request is sent later |
+| `Expired` | The server did not send the request in time |
+| `Timeout` | The service did not answer in time |
+| `Closed` | The service could not be reached, or it failed |
+| `Decode` | The answer is too long, or it does not have the form that the call asks for |
 
 A response is stored and used again, whatever its status is. This page asks
 again after a minute because it sets `freshness_interval_ms`.

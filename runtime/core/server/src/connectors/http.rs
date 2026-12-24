@@ -34,6 +34,8 @@ use crate::auth::hex;
 
 /// Host-only binding. Fetch uses an origin, model generation a full endpoint.
 pub struct HttpConfig {
+    /// What the log calls the service.
+    pub name: String,
     pub sink_id: SinkId,
     pub url: Uri,
 
@@ -187,9 +189,9 @@ impl HttpConnector {
             .next()
         {
             eprintln!(
-                "A request asks the sink {} for the response header {name:?}, which its \
+                "A request asks the service {:?} for the response header {name:?}, which its \
                  `response_headers` do not list",
-                hex(&self.endpoint.config.sink_id)
+                self.endpoint.config.name
             );
             return None;
         }
@@ -282,8 +284,10 @@ async fn fetch(
 
 /// The durable failure vocabulary groups invalid encodings and size violations
 /// under Decode. Transport failures are eligible for the sink's retry policy.
+/// A service that refuses the request itself would refuse it again.
 pub(super) enum ExchangeFailure {
     Transport,
+    Refused,
     ResponseTooLarge,
     DecodeError,
 }
@@ -298,6 +302,7 @@ impl From<ExchangeFailure> for Failure {
     fn from(value: ExchangeFailure) -> Self {
         match value {
             ExchangeFailure::Transport => Self::Closed,
+            ExchangeFailure::Refused => Self::Destination,
             ExchangeFailure::ResponseTooLarge | ExchangeFailure::DecodeError => Self::Decode,
         }
     }
@@ -749,6 +754,7 @@ mod tests {
 
     fn endpoint(url: &str) -> Arc<Endpoint> {
         Endpoint::new(HttpConfig {
+            name: "test".into(),
             sink_id: [0; 32],
             url: url.parse().unwrap(),
             headers: HeaderMap::new(),

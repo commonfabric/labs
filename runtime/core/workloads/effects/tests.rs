@@ -20,6 +20,7 @@ async fn worker(addr: SocketAddr, root: &Path) {
     assert!(addr.ip().is_loopback());
     let mut connector = ModelConnector::new(
         HttpConfig {
+            name: "model".into(),
             sink_id: SINK,
             url: format!("http://{addr}/model").parse().unwrap(),
             headers: Default::default(),

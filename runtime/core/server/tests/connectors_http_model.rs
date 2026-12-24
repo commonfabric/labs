@@ -227,6 +227,7 @@ impl Effect {
 
 fn config(url: &str) -> HttpConfig {
     HttpConfig {
+        name: "test".into(),
         sink_id: SINK,
         url: url.parse().unwrap(),
         headers: HeaderMap::from_iter([(AUTHORIZATION, HeaderValue::from_static(AUTH))]),
@@ -528,6 +529,30 @@ async fn a_header_repeats_the_model_and_an_optional_property_is_not_strict() {
     lines.get_mut().read_exact(&mut body).await.unwrap();
     let body: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["response_format"]["json_schema"]["strict"], false);
+}
+
+/// A model can refuse what it cannot do, such as an answer to a schema. Then the
+/// page reads another error than for a service that is down for the moment.
+#[tokio::test]
+async fn a_request_that_the_service_refuses_is_not_reported_as_an_outage() {
+    let peer = Peer::bind().await;
+    let mut connector = peer.model();
+    for (status, reason) in [
+        ("400 Bad Request", Failure::Destination),
+        ("404 Not Found", Failure::Destination),
+        ("408 Request Timeout", Failure::Closed),
+        ("429 Too Many Requests", Failure::Closed),
+        ("500 Internal Server Error", Failure::Closed),
+        ("302 Found", Failure::Closed),
+    ] {
+        let mut effect = Effect::commit(generate());
+        effect.dispatch(&mut connector);
+        let (mut socket, _) = peer.receive(effect.id, "/generate", MODEL_BODY).await;
+        let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+        socket.write_all(answer.as_bytes()).await.unwrap();
+        assert_eq!(effect.next(&connector).await, Progress::End);
+        assert_eq!(effect.outcome(), OutboxResponse::Error(reason), "{status}");
+    }
 }
 
 fn refused(connector: &mut dyn Connector, payload: Vec<u8>, reason: Failure) {

@@ -309,6 +309,7 @@ impl Service {
             _ => address,
         };
         let config = HttpConfig {
+            name: name.into(),
             sink_id,
             url,
             headers,

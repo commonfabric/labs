@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use axum::http::{HeaderName, Request, header::CONTENT_TYPE};
+use axum::http::{HeaderName, Request, StatusCode, header::CONTENT_TYPE};
 use commonfabric_core_exec::outbox::{Failure, SinkId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -160,11 +160,14 @@ impl Connector for ModelConnector {
 
     fn send(&mut self, delivery: Delivery<'_>) -> Reply {
         let input = self.parse(delivery.bytes);
-        let structured = input.as_ref().is_some_and(|input| input.schema.is_some());
-        let request = input.and_then(|input| self.request(&input));
-        self.endpoint.send(delivery, request, move |response| {
-            generate(response, structured)
-        })
+        let request = input.as_ref().and_then(|input| self.request(input));
+        let asked = Asked {
+            service: self.endpoint.config.name.clone(),
+            structured: input.as_ref().is_some_and(|input| input.schema.is_some()),
+            model: input.and_then(|input| input.model).unwrap_or_default(),
+        };
+        self.endpoint
+            .send(delivery, request, move |response| asked.answer(response))
     }
 
     fn decodes(&self, bytes: &[u8]) -> bool {
@@ -208,10 +211,48 @@ fn completion(bytes: &[u8]) -> Result<String, ExchangeFailure> {
     }
 }
 
-async fn generate(mut response: Response, structured: bool) -> Result<Vec<u8>, ExchangeFailure> {
-    if !response.status.is_success() {
-        return Err(ExchangeFailure::Transport);
+/// What the answer to one request has to be, and the names for the log.
+struct Asked {
+    service: String,
+    model: String,
+    structured: bool,
+}
+
+impl Asked {
+    /// Logs a failure that the operator can repair. The log gets nothing that
+    /// the service wrote, because that can repeat the request.
+    async fn answer(self, response: Response) -> Result<Vec<u8>, ExchangeFailure> {
+        let Self { service, model, .. } = &self;
+        let status = response.status;
+        if !status.is_success() {
+            eprintln!(
+                "The service {service:?} answered {status} to a request for the model {model:?}"
+            );
+            let later = [
+                StatusCode::REQUEST_TIMEOUT,
+                StatusCode::TOO_EARLY,
+                StatusCode::TOO_MANY_REQUESTS,
+            ];
+            return Err(if status.is_client_error() && !later.contains(&status) {
+                ExchangeFailure::Refused
+            } else {
+                ExchangeFailure::Transport
+            });
+        }
+        let text = generate(response).await?;
+        let answer = settled(&text, self.structured);
+        if answer.is_err() {
+            eprintln!(
+                "The model {model:?} of the service {service:?} did not answer in the form of the \
+                 schema. It does not accept one, or the answer was too long"
+            );
+        }
+        answer
     }
+}
+
+/// Reads the text that the model wrote.
+async fn generate(mut response: Response) -> Result<String, ExchangeFailure> {
     let mime = response
         .headers
         .get(CONTENT_TYPE)
@@ -226,9 +267,9 @@ async fn generate(mut response: Response, structured: bool) -> Result<Vec<u8>, E
             while let Some(part) = response.read().await? {
                 bytes.extend(part);
             }
-            settled(&completion(&bytes)?, structured)
+            completion(&bytes)
         }
-        "text/event-stream" => stream(response, structured).await,
+        "text/event-stream" => stream(response).await,
         _ => Err(ExchangeFailure::DecodeError),
     }
 }
@@ -287,7 +328,7 @@ impl Stream {
     }
 }
 
-async fn stream(mut response: Response, structured: bool) -> Result<Vec<u8>, ExchangeFailure> {
+async fn stream(mut response: Response) -> Result<String, ExchangeFailure> {
     let mut stream = Stream::default();
     let mut pending = Vec::new();
     while let Some(part) = response.read().await? {
@@ -307,6 +348,5 @@ async fn stream(mut response: Response, structured: bool) -> Result<Vec<u8>, Exc
         return Err(ExchangeFailure::DecodeError);
     }
     response.flush(&stream.text).await?;
-    let text = String::from_utf8(stream.text).map_err(|_| ExchangeFailure::DecodeError)?;
-    settled(&text, structured)
+    String::from_utf8(stream.text).map_err(|_| ExchangeFailure::DecodeError)
 }
