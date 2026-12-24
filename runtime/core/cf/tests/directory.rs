@@ -1199,8 +1199,12 @@ fn signed_directory_lifecycle() {
         ],
         11,
     );
+    let changes = format!("{space}/~space/changes");
+    assert_eq!(s.ok(&["read", &changes, "--count", "1"])["more"], true);
+    assert_eq!(s.ok(&["read", &changes])["more"], false);
     let revoked = || {
         let listed = s.ok(&["delegation", "list", home]);
+        assert_eq!(listed["more"], false);
         assert_eq!(listed["rows"].as_array().unwrap().len(), 1);
         listed["edits"]
             .as_array()
@@ -3302,9 +3306,9 @@ fn retire_deletes_an_undelivered_event_only_after_the_host_returns_its_challenge
     let created = s.ok(&["create"]);
     let space = relay.through(&s, created["address"].as_str().unwrap());
     let mut session = Session::start(&s, &relay.origin, &[]);
-    // The reply shows that the session is connected.
-    let reply = session.ask(json!({"id":1,"op":"lineage","space":space,"lineage":"06".repeat(32)}));
-    assert_eq!(reply["status"], "not-installed");
+    let connected = session.ask(json!({"id":1,"op":"connect"}));
+    assert_eq!(connected["principal"], did(1), "{connected}");
+    assert_eq!(connected["deployment"], did(9));
     relay.discard(true);
     let event = hex::encode([2; 32]);
     session.send(json!({
@@ -3319,6 +3323,8 @@ fn retire_deletes_an_undelivered_event_only_after_the_host_returns_its_challenge
     let lost = session.receive();
     assert_eq!(lost["failed"], true, "{lost}");
     assert_eq!(lost["reply"]["journaled"], true, "{lost}");
+    let connected = session.fail(json!({"id":3,"op":"connect"}));
+    assert_eq!(connected["status"], "unreachable", "{connected}");
     session.close();
 
     relay.discard(false);

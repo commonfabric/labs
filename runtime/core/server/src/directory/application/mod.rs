@@ -1932,11 +1932,12 @@ impl Execution<'_> {
             };
             // Only the authenticated root declaration can establish that an
             // optional local wish has no export. A denied read stays unavailable.
-            if !configured
-                && installed.branch.is_none()
+            if installed.branch.is_none()
                 && let (Some(live), Some(peer)) = (self.live, peer)
                 && peer.verified.unrestricted()
                 && !peer.session.acts_for
+                && let readable = peer.read_access(live).is_some_and(|role| role.can_read())
+                && (!configured || readable)
             {
                 for (&input, slot) in &plan.inputs {
                     let Some(wish) = &slot.wish else { continue };
@@ -1970,6 +1971,9 @@ impl Execution<'_> {
                             .any(|o| o.name.current == wish.name)
                     {
                         continue;
+                    }
+                    if readable {
+                        world.wishes.no_export(installed.hash, input);
                     }
                     for (&q, query) in &plan.queries {
                         for param in &query.parameters {

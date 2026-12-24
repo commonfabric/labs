@@ -476,7 +476,7 @@ pub(super) fn collection<'a>(
                             }
                             use commonfabric_core_store::binding::Error;
                             let unavailable = || Error::Format("Unavailable member export");
-                            let asset = assets.installed_plan(PlanHash(row.plan));
+                            let asset = assets.entries.get(&PlanHash(row.plan));
                             let mut child = live
                                 .instance_with_asset(
                                     peer,
@@ -549,7 +549,7 @@ pub(super) fn collection<'a>(
             },
             &mut |member, interface, field, labels| {
                 let id = *member.instance.as_bytes();
-                let asset = assets.installed_plan(member.plan)?;
+                let asset = assets.entries.get(&member.plan)?;
                 let ui = Ui::load(store, asset.installed.verified().executable(), id)?;
                 let mut child = if render_positions.is_some() && ui.configured() {
                     live.historical_member(peer, member, asset)?
@@ -3210,21 +3210,35 @@ export const Links=pattern((s:PatternState<State>)=>({
             })
             .unwrap();
         let public = labels.public();
+        let nested = |label| {
+            let item = Datum::new(Value::Int(1), label);
+            Datum::new(Value::Array(vec![item]), public.clone())
+        };
         let failure = ReadFailure {
             cause: commonfabric_core_exec::Refusal::Limit,
             bound: Some((crate::protocol::call::Limit::Elements, 4096)),
         };
         for (existence, field, visible) in [
-            (public.clone(), public.clone(), true),
-            (public.clone(), hidden.clone(), false),
-            (hidden, public, false),
+            (
+                public.clone(),
+                Datum::new(Value::Int(1), public.clone()),
+                true,
+            ),
+            (
+                public.clone(),
+                Datum::new(Value::Int(1), hidden.clone()),
+                false,
+            ),
+            (public.clone(), nested(public.clone()), true),
+            (public.clone(), nested(hidden.clone()), false),
+            (hidden, Datum::new(Value::Int(1), public.clone()), false),
         ] {
             let mut world = World::default();
             world.rows.insert(
                 client::session_key([2; 32], RelationId(7), 3),
                 Row {
                     existence,
-                    fields: [(FieldId(0), Datum::new(Value::Int(1), field))].into(),
+                    fields: [(FieldId(0), field)].into(),
                 },
             );
             assert_eq!(failure.visible(&world, &display, &mut labels), visible);

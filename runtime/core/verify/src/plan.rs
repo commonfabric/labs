@@ -292,6 +292,7 @@ struct Artifacts {
     regexes: CompiledRegexes,
     labels: VerifiedLabels,
     editors: editors::Editors,
+    listed_attributes: bool,
 }
 
 enum Checks<'a> {
@@ -396,6 +397,19 @@ impl<'a> PlanSchema<'a> {
 }
 
 impl<'a> VerifiedPlan<'a> {
+    /// Applies the rules that only a plan entering a space must meet: the
+    /// attribute list, and a stored file for every `src`. A space verifies its
+    /// stored plans whenever it opens, so a plan that an earlier compiler
+    /// produced must still verify there. The renderer refuses what such a plan
+    /// sets against these rules.
+    pub fn admit_new(&self) -> Admission<()> {
+        if self.checks.get().listed_attributes {
+            Ok(())
+        } else {
+            Err(PlanRejection::InvalidTemplate)
+        }
+    }
+
     /// Whether the function uses the entry slot, including passing it to another block.
     pub fn reads_parameter(&self, function: FunctionId, parameter: ParameterId) -> bool {
         self.checks.get().parameter_reads[function.0 as usize] & (1 << parameter.0) != 0
@@ -728,6 +742,7 @@ fn check_sections(
         labels,
         editors,
         person_inputs,
+        listed_attributes: schema.listed_attributes.get(),
     })
 }
 

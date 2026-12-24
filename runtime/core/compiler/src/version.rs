@@ -25,6 +25,8 @@ const PLAN_CHANGES: &[&str] = &[
     "A child cannot take a list whose rows have no fields and no `interface`.",
     "A handler can hold each form of loop, with `break` and `continue`.",
     "A row repeats nothing for a check that the rows of its list share.",
+    "A match has the groups of its regular expression, and a condition takes operands of any type.",
+    "`src` takes only a stored file.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.
