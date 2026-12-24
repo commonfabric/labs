@@ -215,7 +215,7 @@ impl Live {
         installed: &InstancePlan,
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
-        let plan = (&*installed.plan, installed.hash);
+        let plan: (&ExecutablePlan, _) = (&installed.plan, installed.hash);
         self.stage_issue_scan(source, scan_of(person), instance, plan, overlay)
     }
 
@@ -229,7 +229,7 @@ impl Live {
         overlay: &mut EventOverlay,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool)> {
-        let plan = (&*installed.plan, installed.hash);
+        let plan: (&ExecutablePlan, _) = (&installed.plan, installed.hash);
         let staged = if began.by_time {
             let before;
             (self, before) = self.note_due(began, (instance, installed), settings)?;
@@ -446,13 +446,8 @@ impl Live {
             // A retry keeps the limits of the session that caused the scan, also
             // after that session has ended.
             let cause = scan.retained.as_ref().map(|scan| scan.writer.clone());
-            let (installed, readable) = {
-                let reader = &mut self.reader.borrow_mut();
-                (
-                    installed_plan(reader, key, hash)?,
-                    reads_instance(reader, key, actor)?,
-                )
-            };
+            let installed = self.installed_plan(key, hash)?;
+            let readable = self.reads_instance(key, actor)?;
             let mut outcome = "refused";
             // The events of a person need that person's access. The other
             // events of the instance run as its creator.
@@ -596,13 +591,8 @@ impl Live {
             let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
                 continue;
             };
-            let (installed, readable) = {
-                let reader = &mut self.reader.borrow_mut();
-                (
-                    installed_plan(reader, id, row.plan)?,
-                    reads_instance(reader, id, actor)?,
-                )
-            };
+            let installed = self.installed_plan(id, row.plan)?;
+            let readable = self.reads_instance(id, actor)?;
             let Some(installed) = installed else {
                 continue;
             };
@@ -705,7 +695,7 @@ impl Live {
                 ReasonClass::Policy,
             )));
             let mut effects = Effects::default();
-            effects.refused_writer = writer.proof.clone();
+            effects.writer = writer.proof.clone();
             let report = commit(
                 &mut store,
                 &mut self.application.sequencing,
@@ -979,7 +969,7 @@ impl Live {
             self.application.creators.remove(&creator);
             return Ok(None);
         }
-        if !reads_instance(&mut self.reader.borrow_mut(), id, creator)? {
+        if !self.reads_instance(id, creator)? {
             return Ok(None);
         }
         let peer = match self.application.creators.entry(creator) {
@@ -1004,23 +994,7 @@ impl Live {
         let clock = |live: &Self| due_by.map_or(live.issue_time(), |by| by.max(live.issue_time()));
         let mut retry = None;
         let plan = &installed.plan;
-        // A plan that links others is checked together with them.
-        let assets;
-        let checked;
-        let verified = if plan.sub_plans.is_empty() {
-            checked = self
-                .application
-                .checked(installed)
-                .ok_or("Invalid issue plan")?;
-            checked.verified()
-        } else {
-            assets = self.application.assets(self.core.store(), installed.hash)?;
-            assets
-                .root(installed.hash)
-                .ok_or("Invalid issue plan")?
-                .installed
-                .verified()
-        };
+        let verified = plan.verified();
 
         // A read evaluates only calls in the user scope.
         let creator = match view.is_none() && runs(plan, false, |_| true) {
@@ -1584,7 +1558,7 @@ impl Live {
                         // person's session may have ended.
                         let caller = peer.filter(|p| first && !p.detached);
                         if !first {
-                            prepared.2.refused_writer = peer.and_then(Peer::provenance);
+                            prepared.2.writer = peer.and_then(Peer::provenance);
                         }
                         if !prepared.1.is_empty() {
                             let event = BTreeSet::from([queued.random_seed]);
@@ -1823,9 +1797,7 @@ impl Live {
         if root.plan != HOME_ROOT.hash() {
             return Ok(self);
         }
-        let Some(installed) =
-            installation(&mut self.reader.borrow_mut(), root.id, actor, root.plan)?
-        else {
+        let Some(installed) = self.installation(root.id, actor, root.plan)? else {
             return Ok(self);
         };
         self = self.prepare_actor(actor, *root.id.as_bytes(), &installed, settings)?;
@@ -1937,7 +1909,39 @@ fn marker_row(
 }
 
 impl Live {
-    pub(super) fn progress_marker(
+    /// Records what a verb of a request queue did for its request: progress
+    /// in the row that made the request, and a notice to the worker.
+    pub(super) fn stage_notice(
+        &mut self,
+        source: &QueuedEvent,
+        target: EventTarget,
+        id: [u8; 32],
+        overlay: &mut EventOverlay,
+        effects: &mut Effects,
+    ) -> HostResult<Option<[u8; 32]>> {
+        use crate::directory::system::REQUESTS;
+        if !overlay.commit_decision.applied() {
+            return Ok(None);
+        }
+        let is = |name| target.handler == REQUESTS.verb(name);
+        let marked = if is("claim") || is("reportProgress") || is("recordProgress") {
+            self.progress_marker(id, overlay, effects)?
+        } else {
+            None
+        };
+        if is("claim") || is("recordResult") || crate::connectors::ends_request(target.handler) {
+            self.stage_internal(
+                (source, PrincipalId(source.principal)),
+                target.instance,
+                id,
+                crate::connectors::NOTICE,
+                overlay,
+            )?;
+        }
+        Ok(marked)
+    }
+
+    fn progress_marker(
         &self,
         id: [u8; 32],
         overlay: &EventOverlay,
@@ -1956,13 +1960,7 @@ impl Live {
         let Some(source) = self.reader.borrow_mut().read(|s| s.instance(key))? else {
             return Ok(None);
         };
-        let Some(installed) = installation(
-            &mut self.reader.borrow_mut(),
-            key,
-            request.principal,
-            source.plan,
-        )?
-        else {
+        let Some(installed) = self.installation(key, request.principal, source.plan)? else {
             return Ok(None);
         };
         let Some((relation, mut row, _)) = marker_row(self, &installed.plan, &request) else {

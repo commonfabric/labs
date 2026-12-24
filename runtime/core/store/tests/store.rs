@@ -12,7 +12,7 @@ use std::{
 use commonfabric_core_ir::plan::{
     Direction, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IndexDef, LineageId,
     NestedMember, NestedPath, OrderColumn, OrderKey, ProfileHash, RefKind, RelationDef, RelationId,
-    RelationSource, RowKind, Scope, SearchIndexId, StorageClass, TypeDef, TypeId,
+    RelationSource, RowKind, Scope, SearchIndexId, StorageClass, TypeDef, TypeId, executable_hash,
 };
 use commonfabric_core_oplib::text::Text;
 use commonfabric_core_store::{
@@ -2365,4 +2365,75 @@ fn external_handles_share_a_snapshot_and_skip_an_empty_mapping() {
         reader.read(|s| s.external_instance(last.handle())),
         Err(Error::Format("Mismatched instance address"))
     ));
+}
+
+/// A server that keeps verified plans asks a store which plans it has, and
+/// which lineages have an installation.
+#[test]
+fn a_store_names_the_lineage_of_each_plan_and_installation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.retained_lineages().unwrap(), []);
+    assert_eq!(store.installed_lineages().unwrap(), []);
+
+    let [first, second, linked] = [42, 0xab, 7].map(|n| {
+        let mut plan = plan();
+        plan.header.lineage = LineageId([n; 32]);
+        plan
+    });
+    for plan in [&second, &first] {
+        let lineage = plan.header.lineage;
+        store.install_plan(plan).unwrap();
+        store.record_installation(lineage, b"descriptor").unwrap();
+    }
+    store
+        .write(|write| write.retain_executable(&linked))
+        .unwrap();
+    let named = |plans: &[&ExecutablePlan]| {
+        plans
+            .iter()
+            .map(|plan| (executable_hash(plan).unwrap(), plan.header.lineage))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let retained = |store: &Store| store.retained_lineages().map(BTreeMap::from_iter);
+    let all = named(&[&first, &second, &linked]);
+    assert_eq!(retained(&store).unwrap(), all);
+    assert_eq!(
+        store.installed_lineages().unwrap(),
+        [first.header.lineage, second.header.lineage],
+        "a retained plan without an installation is left out"
+    );
+
+    // The store checks a plan the first time that it names it.
+    let damaged = executable_hash(&linked).unwrap();
+    let inspect = Connection::open(&path).unwrap();
+    let damage = "UPDATE plans SET executable = x'00' WHERE hash = ?";
+    assert_eq!(inspect.execute(damage, [damaged.0]).unwrap(), 1);
+    assert_eq!(retained(&store).unwrap(), all);
+    drop(inspect);
+    store.park().unwrap();
+    assert!(retained(&Store::open(&path).unwrap()).is_err());
+}
+
+#[test]
+fn a_store_refuses_an_installation_key_that_names_no_lineage() {
+    for lineage in ["2a", &"é".repeat(32), &"zz".repeat(32)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("space");
+        let mut store = Store::open(&path).unwrap();
+        store.record_installation(LINEAGE, b"descriptor").unwrap();
+        assert_eq!(store.installed_lineages().unwrap(), [LINEAGE]);
+        let key = format!("installation/{lineage}");
+        let insert = "INSERT INTO meta VALUES (?, x'00')";
+        Connection::open(&path)
+            .unwrap()
+            .execute(insert, [key])
+            .unwrap();
+        let error = store.installed_lineages().unwrap_err();
+        assert!(
+            matches!(error, Error::Format("Invalid installation key")),
+            "{lineage}: {error:?}"
+        );
+    }
 }

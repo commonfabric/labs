@@ -1,6 +1,6 @@
 //! Collects durable declarations across the bundle before linking plan hashes.
 
-use super::sites::{self, Site};
+use super::sites::{self, Owner, Site};
 use super::*;
 use crate::frontend::Origin;
 
@@ -489,7 +489,12 @@ pub(super) fn declarations<'a>(
         let mut sites = Map::new();
         let mut references = Vec::new();
         let span = body.body.span;
-        let state_param = sites::state(body.params);
+        let body_owner = Owner {
+            root: &root,
+            file: &body_file,
+            body: span,
+            state: sites::parameter(body.params, 0),
+        };
         let static_application = |position: &(String, u32)| {
             graph.facts.applications.get(position).is_some_and(|key| {
                 let Some(Expression::CallExpression(call)) = graph.initializer(key) else {
@@ -527,15 +532,18 @@ pub(super) fn declarations<'a>(
                     start: *start,
                     prefix,
                     number,
-                    target: sites::reference_target(graph, &body_file, state_param, *start)?,
+                    target: sites::reference_target(graph, &body_owner, *start)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let paths = sites::paths(graph, &root, &body_file, state_param, span, &named, decl)?;
+        let paths = sites::paths(graph, &body_owner, &named, decl)?;
         for ((position, _), site) in references.into_iter().zip(paths) {
             decl.derived_sites.push(site.clone());
             sites.insert(position, site);
         }
+        // A lock that numbers sites by their order counts each of these places
+        // once.
+        let mut counted: Set<(String, u32)> = sites.keys().cloned().collect();
         for ((_, start), key) in graph
             .facts
             .applications
@@ -654,89 +662,93 @@ pub(super) fn declarations<'a>(
             );
         }
         let mut handlers = vec![];
-        let requests: Vec<_> = graph
-            .facts
-            .calls
-            .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
-            .filter_map(|((_, start, _), (call, op, _))| match op {
-                Ty::Author(name) if REQUESTS.contains(&name.as_str()) => {
-                    Some((*start, *call, name))
-                }
-                _ => None,
-            })
-            .enumerate()
-            .map(|(number, (start, call, name))| Site {
-                start,
-                prefix: sites::REQUEST,
-                number,
-                target: sites::request_target(graph, &body_file, state_param, call, name),
-            })
-            .collect();
-        let mut requests =
-            sites::paths(graph, &root, &body_file, state_param, span, &requests, decl)?.into_iter();
+        let mut named = Vec::new();
+        let mut requests = 0;
         for ((module, start, _), (call, op, _)) in graph
             .facts
             .calls
             .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
         {
-            if matches!(op,Ty::Author(n) if n=="requireIntegrity") {
-                let path = format!("{root}/integrity/{}", sites.len());
-                decl.policies.push(format!("{path}:requirement"));
-                sites.insert((module.clone(), *start), path);
-            }
-            if let Ty::Author(name) = op
-                && REQUESTS.contains(&name.as_str())
-                && let Some(path) = requests.next()
-            {
-                decl.derived_sites.push(path.clone());
-                decl.relations.push((path.clone(), vec![]));
-                decl.handlers
-                    .extend([path.clone(), format!("{path}/receive")]);
-                decl.views.push(path.clone());
-                if name == "agent" {
-                    decl.policies.push(format!("{path}:MaxConfidentiality"));
+            let position = (module.clone(), *start);
+            let name = match op {
+                Ty::Author(name) => name,
+                // A slice allocates nothing. An earlier compiler gave each one
+                // that counts from the end of a list a number.
+                Ty::Method(_, name) if name == "slice" => {
+                    let from_end = |arg: &Argument| match arg {
+                        Argument::UnaryExpression(u) => u.operator.as_str() == "-",
+                        _ => false,
+                    };
+                    if call.arguments.iter().any(from_end) {
+                        counted.insert(position);
+                    }
+                    continue;
                 }
-                // Only a dialog has an input for its response. A lock can list one
-                // for another request, made by an earlier compiler. Its number
-                // stays taken while the request is there, so that the author has
-                // no decision to make about a name that is not in the source.
-                let response = format!("response:{path}");
-                if name == "llmDialog"
-                    || req
-                        .lock
-                        .as_ref()
-                        .is_some_and(|lock| lock.exports.active.contains_key(&response))
-                {
-                    decl.exports.push(response);
+                _ => continue,
+            };
+            let (prefix, number) = match name.as_str() {
+                "requireIntegrity" => (sites::INTEGRITY, counted.len()),
+                "searchText" => (sites::SEARCH, counted.len()),
+                "nearest" => (sites::NEAREST, counted.len()),
+                request if REQUESTS.contains(&request) => {
+                    requests += 1;
+                    (sites::REQUEST, requests - 1)
                 }
-                if name == "llmDialog" {
-                    decl.handlers.extend([
-                        format!("{path}/add"),
-                        format!("{path}/stop"),
-                        format!("{path}/append"),
-                        format!("{path}/cancel"),
-                        format!("{path}/clear"),
-                        format!("{path}/reset"),
-                    ]);
+                _ => continue,
+            };
+            let target = match prefix {
+                sites::REQUEST => sites::request_target(graph, &body_owner, call, name),
+                _ => sites::call_target(graph, &body_owner, call, name),
+            };
+            let site = Site {
+                start: *start,
+                prefix,
+                number,
+                target,
+            };
+            counted.insert(position);
+            named.push((name.clone(), site));
+        }
+        let (names, named): (Vec<_>, Vec<_>) = named.into_iter().unzip();
+        let paths = sites::paths(graph, &body_owner, &named, decl)?;
+        for ((name, site), path) in names.into_iter().zip(named).zip(paths) {
+            sites.insert((body_file.clone(), site.start), path.clone());
+            match site.prefix {
+                sites::INTEGRITY => decl.policies.push(format!("{path}:requirement")),
+                sites::REQUEST => {
+                    decl.derived_sites.push(path.clone());
+                    decl.relations.push((path.clone(), vec![]));
+                    decl.handlers
+                        .extend([path.clone(), format!("{path}/receive")]);
+                    decl.views.push(path.clone());
+                    if name == "agent" {
+                        decl.policies.push(format!("{path}:MaxConfidentiality"));
+                    }
+                    // Only a dialog has an input for its response. A lock can list one
+                    // for another request, made by an earlier compiler. Its number
+                    // stays taken while the request is there, so that the author has
+                    // no decision to make about a name that is not in the source.
+                    let response = format!("response:{path}");
+                    if name == "llmDialog"
+                        || req
+                            .lock
+                            .as_ref()
+                            .is_some_and(|lock| lock.exports.active.contains_key(&response))
+                    {
+                        decl.exports.push(response);
+                    }
+                    if name == "llmDialog" {
+                        decl.handlers.extend([
+                            format!("{path}/add"),
+                            format!("{path}/stop"),
+                            format!("{path}/append"),
+                            format!("{path}/cancel"),
+                            format!("{path}/clear"),
+                            format!("{path}/reset"),
+                        ]);
+                    }
                 }
-                sites.insert((module.clone(), *start), path);
-            }
-            // Signed slices reserve a site so later allocations keep stable paths.
-            if matches!(op,Ty::Method(_,name) if name=="slice")
-                && call.arguments.iter().any(
-                    |arg| matches!(arg,Argument::UnaryExpression(u) if u.operator.as_str()=="-"),
-                )
-            {
-                let path = format!("{root}/slice/{}", sites.len());
-                decl.derived_sites.push(path.clone());
-                sites.insert((module.clone(), *start), path);
-            }
-            if let Ty::Author(name) = op
-                && matches!(name.as_str(), "nearest" | "searchText")
-            {
-                let path = format!("{root}/{name}/{}", sites.len());
-                decl.derived_sites.push(path.clone());
-                sites.insert((module.clone(), *start), path);
+                _ => decl.derived_sites.push(path),
             }
         }
         for key in &used {
@@ -792,6 +804,14 @@ pub(super) fn declarations<'a>(
                 }
             }
             let callback = graph.callback(module, call)?;
+            let owner = Owner {
+                root: &name,
+                file: module,
+                body: callback.body.span,
+                state: sites::parameter(callback.params, 1),
+            };
+            let mut instances = Vec::new();
+            let mut fetches = Vec::new();
             for (key, (site, ty, _)) in graph.facts.calls.range(
                 (module.clone(), callback.body.span.start, 0)
                     ..(module.clone(), callback.body.span.end, 0),
@@ -802,9 +822,13 @@ pub(super) fn declarations<'a>(
                         .applications
                         .contains_key(&(module.clone(), key.1))
                 {
-                    let path = format!("{name}/dynamic:{}", sites.len());
-                    decl.derived_sites.push(path.clone());
-                    sites.insert((module.clone(), key.1), path);
+                    instances.push(Site {
+                        start: key.1,
+                        prefix: sites::DYNAMIC,
+                        number: counted.len(),
+                        target: sites::instance_target(graph, &owner, site),
+                    });
+                    counted.insert((module.clone(), key.1));
                     interface::declare(&Ty::Pattern(i.clone(), o.clone()), decl)?;
                     interface::declare(&Ty::Instance(o.clone()), decl)?;
                 }
@@ -813,12 +837,21 @@ pub(super) fn declarations<'a>(
                 {
                     let Some(Expression::CallExpression(declaration)) = graph.initializer(target)
                     else {
-                        return Err(error("PLAN-4", "missing pattern declaration".into()));
+                        return Err(graph.error(
+                            module,
+                            site.span,
+                            "PLAN-4",
+                            "The compiler cannot tell which pattern this name holds. Use the \
+                             pattern's own name, or a field that holds a reference, such as \
+                             `s.make`.",
+                        ));
                     };
                     let target = path(graph, &target.0, declaration);
                     let arguments = site.arguments.as_slice();
                     let site = format!("{name}/instance:{target}");
-                    decl.derived_sites.push(site.clone());
+                    if fresh {
+                        decl.derived_sites.push(site.clone());
+                    }
                     let inputs = match ty {
                         Ty::Pattern(i, _) => i
                             .fields()
@@ -881,20 +914,9 @@ pub(super) fn declarations<'a>(
                         },
                     );
                 }
-                if matches!(ty,Ty::Author(n) if n=="fetch") {
-                    let path = format!(
-                        "{name}/fetch/{}",
-                        sites
-                            .values()
-                            .filter(|s| s.starts_with(&format!("{name}/fetch/")))
-                            .count()
-                    );
-                    if fresh {
-                        decl.relations.push((path.clone(), vec![]));
-                        decl.handlers.push(format!("{path}/receive"));
-                        decl.derived_sites.push(path.clone());
-                    }
-                    sites.insert((key.0.clone(), key.1), path);
+                if matches!(ty, Ty::Author(n) if n == "fetch") {
+                    fetches.push((key.1, *site));
+                    counted.insert((module.clone(), key.1));
                 }
                 if matches!(ty, Ty::Method(receiver, n) if n == "push"
                     && matches!(receiver.as_ref(), Ty::Array(_, crate::types::Mode::Collection)))
@@ -926,10 +948,38 @@ pub(super) fn declarations<'a>(
                     if fresh {
                         decl.derived_sites.push(path.clone());
                     }
+                    counted.insert((key.0.clone(), key.1));
                     sites.insert((key.0.clone(), key.1), path);
                 }
             }
-            handlers.push(((module.clone(), *start), name, callback, ts.clone()));
+            let types = ts.clone();
+            let paths = sites::paths(graph, &owner, &instances, decl)?;
+            for (site, path) in instances.into_iter().zip(paths) {
+                // Another pattern can run the same handler.
+                if !decl.derived_sites.contains(&path) {
+                    decl.derived_sites.push(path.clone());
+                }
+                sites.insert((module.clone(), site.start), path);
+            }
+            let mut requests = Vec::new();
+            for (number, (start, call)) in fetches.into_iter().enumerate() {
+                requests.push(Site {
+                    start,
+                    prefix: sites::FETCH,
+                    number,
+                    target: sites::fetch_target(graph, &owner, call)?,
+                });
+            }
+            let paths = sites::paths(graph, &owner, &requests, decl)?;
+            for (site, path) in requests.into_iter().zip(paths) {
+                if !decl.derived_sites.contains(&path) {
+                    decl.derived_sites.push(path.clone());
+                    decl.relations.push((path.clone(), vec![]));
+                    decl.handlers.push(format!("{path}/receive"));
+                }
+                sites.insert((module.clone(), site.start), path);
+            }
+            handlers.push(((module.clone(), *start), name, callback, types));
         }
 
         let pattern = Pattern {
@@ -1099,6 +1149,14 @@ pub(super) fn output_policies(
 }
 
 impl<'a> Lower<'a, '_> {
+    /// Removes each application that has an entry in `pending`. No code used the
+    /// others.
+    pub(super) fn drop_used_applications(&mut self) {
+        let sites = &self.lock.derived_sites.active;
+        self.applications
+            .retain(|_, app| !self.pending.contains_key(&SubPlanUseId(sites[&app.site])));
+    }
+
     /// Projects a pure library result in the caller's query. The library plan
     /// remains independently installed, and the caller retains the arguments'
     /// source influences while evaluating the result.
@@ -1410,10 +1468,20 @@ impl<'a> Lower<'a, '_> {
                 trace,
             ));
         }
+        // Each call of a function in the handler lowers its body again.
         let app = self
             .applications
-            .remove(&(f.file.clone(), c.span.start))
-            .ok_or_else(|| f.fail("expected a static pattern target"))?;
+            .get(&(f.file.clone(), c.span.start))
+            .cloned()
+            .ok_or_else(|| {
+                self.graph.error(
+                    &f.file,
+                    c.span,
+                    "PLAN-61",
+                    "A function outside a handler cannot create an instance or bind a pattern. \
+                     Declare the function in the handler.",
+                )
+            })?;
         let contract = app
             .contract
             .ok_or_else(|| f.fail("declare the remaining or created interface"))?;

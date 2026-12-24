@@ -240,6 +240,12 @@ impl QueryDef {
         })
     }
 
+    /// Whether a caller supplies some of this query's parameters.
+    pub fn takes_arguments(&self) -> bool {
+        let mut sources = self.parameters.iter().map(|p| &p.source);
+        sources.any(|source| *source == ParameterSource::Caller)
+    }
+
     /// The room snapshot is an input to the client stage only.
     pub fn reads_presence(&self) -> bool {
         self.nodes

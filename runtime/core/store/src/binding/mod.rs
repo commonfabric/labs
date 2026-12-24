@@ -32,7 +32,7 @@ pub use parked::{ParkedRead, is_unused};
 mod read_gate;
 mod release;
 pub(crate) use release::MigrationImage;
-pub use release::ReleaseMigration;
+pub use release::{LayoutChange, ReleaseMigration};
 pub mod groups;
 mod retention;
 mod rows;
@@ -54,7 +54,7 @@ use std::{
     fmt, io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -575,6 +575,8 @@ pub struct Store {
     readers: Arc<ReadGate>,
     idle_reader: RefCell<Option<Reader>>,
     idle_projections: RefCell<Vec<Store>>,
+    /// The lineage of each retained plan. The hash of a plan fixes it.
+    lineages: Arc<Mutex<BTreeMap<PlanHash, LineageId>>>,
     pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
     text_merges: TextMerges,
     wal_budget_rollbacks: u64,
@@ -602,6 +604,18 @@ fn installation_key(lineage: LineageId) -> String {
     key
 }
 
+fn installed_lineage(key: &str) -> Option<LineageId> {
+    let hex = key.strip_prefix("installation/")?;
+    let mut lineage = [0; 32];
+    if hex.len() != 2 * lineage.len() || !hex.is_ascii() {
+        return None;
+    }
+    for (index, byte) in lineage.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * index..][..2], 16).ok()?;
+    }
+    Some(LineageId(lineage))
+}
+
 fn active_plan_key(lineage: LineageId) -> String {
     format!("active/{}", installation_key(lineage))
 }
@@ -617,8 +631,8 @@ fn active_plan(db: &Database, lineage: LineageId) -> Result<Option<PlanHash>> {
 }
 
 #[cfg(feature = "test-support")]
-static TEST_GATES: std::sync::Mutex<BTreeMap<PathBuf, std::sync::Weak<ReadGate>>> =
-    std::sync::Mutex::new(BTreeMap::new());
+static TEST_GATES: Mutex<BTreeMap<PathBuf, std::sync::Weak<ReadGate>>> =
+    Mutex::new(BTreeMap::new());
 
 /// Pauses the running server's space until the test releases maintenance.
 #[cfg(feature = "test-support")]
@@ -680,6 +694,7 @@ impl Store {
             readers: Arc::default(),
             idle_reader: RefCell::default(),
             idle_projections: RefCell::default(),
+            lineages: Arc::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
             text_merges: TextMerges::default(),
@@ -795,6 +810,7 @@ impl Store {
             readers: Arc::default(),
             idle_reader: RefCell::default(),
             idle_projections: RefCell::default(),
+            lineages: Arc::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
             text_merges,
@@ -1079,12 +1095,44 @@ impl Store {
         )
     }
 
-    /// Returns the stored keys and complete frames for comparison with verified plans.
-    pub fn retained_plan_bytes(&self) -> Result<Vec<(PlanHash, Vec<u8>)>> {
-        self.db
-            .query("SELECT hash, executable FROM plans", [], |r| {
-                Ok((PlanHash(r.get(0)?), r.get(1)?))
-            })
+    /// Names each retained plan and its lineage. A plan is decoded, and its
+    /// hash checked, only the first time that this store names it.
+    pub fn retained_lineages(&self) -> Result<Vec<(PlanHash, LineageId)>> {
+        let hashes = self
+            .db
+            .query("SELECT hash FROM plans", [], |r| Ok(PlanHash(r.get(0)?)))?;
+        let mut lineages = self.lineages.lock().expect("plan lineages");
+        let mut retained = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            let lineage = match lineages.get(&hash) {
+                Some(&lineage) => lineage,
+                None => {
+                    let plans = self.db.query(
+                        "SELECT hash, executable FROM plans WHERE hash = ?",
+                        [hash.0],
+                        |row| Ok(retained_plan_row(row)),
+                    )?;
+                    let plan = plans.into_iter().next();
+                    let (_, plan) = plan.ok_or(Error::Format("Missing retained plan"))??;
+                    lineages.insert(hash, plan.header.lineage);
+                    plan.header.lineage
+                }
+            };
+            retained.push((hash, lineage));
+        }
+        Ok(retained)
+    }
+
+    /// Names the lineages that have an installation descriptor.
+    pub fn installed_lineages(&self) -> Result<Vec<LineageId>> {
+        let keys = self.db.query(
+            "SELECT k FROM meta WHERE k GLOB 'installation/*' ORDER BY k",
+            [],
+            |row| row.get::<_, String>(0),
+        )?;
+        keys.iter()
+            .map(|key| installed_lineage(key).ok_or(Error::Format("Invalid installation key")))
+            .collect()
     }
 
     /// Checks the stored field shapes independently of plan-local type numbering.
@@ -1836,6 +1884,7 @@ impl Store {
                 // can fall back to the space thread.
                 idle_reader: RefCell::new(Some(self.reader()?)),
                 idle_projections: RefCell::default(),
+                lineages: self.lineages.clone(),
                 retry_limits: self.retry_limits.clone(),
                 release_jobs: Default::default(),
                 text_merges: TextMerges::default(),

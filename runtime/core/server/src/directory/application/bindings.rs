@@ -33,14 +33,19 @@ pub(in crate::directory) struct Ui {
 }
 
 impl Ui {
-    pub(super) fn load(store: &Store, plan: &ExecutablePlan, instance: [u8; 32]) -> Option<Self> {
+    pub(super) fn load(
+        store: &Store,
+        plan: &ExecutablePlan,
+        hash: PlanHash,
+        instance: [u8; 32],
+    ) -> Option<Self> {
         let lineage = plan.header.lineage;
         let configured = install::is_configured(store, lineage, instance).ok()?;
         let inputs = if configured {
             Some(if plan.inputs.is_empty() {
                 Vec::new()
             } else {
-                install::local_bindings(store, plan).ok()?.inputs
+                install::local_bindings(store, plan, hash).ok()?.inputs
             })
         } else {
             None
@@ -220,7 +225,31 @@ pub(super) fn local_rows(
 
 type Key = ([u8; 32], u64, [u8; 32], PlanHash);
 pub(crate) type Controls = BTreeMap<FieldUse, views::Field>;
-type State = Arc<Mutex<Mounted>>;
+pub(super) type State = Arc<Mutex<Mounted>>;
+
+/// What calls into other spaces change in a page when they commit, by the
+/// sequence of the call.
+#[derive(Clone, Default)]
+pub(crate) struct Waiting(BTreeMap<u64, Controls>);
+
+impl Waiting {
+    pub(crate) fn add(&mut self, call: u64, values: Controls) {
+        self.0.insert(call, values);
+    }
+
+    pub(crate) fn take(&mut self, call: u64) -> Option<Controls> {
+        self.0.remove(&call)
+    }
+
+    /// Keeps the values just `written` from the calls made before. `call` is
+    /// the one that wrote them. Without it, an event or a refresh did, which
+    /// comes after every call that waits.
+    pub(crate) fn overwrite(&mut self, written: &Controls, call: Option<u64>) {
+        for (_, values) in self.0.range_mut(..call.unwrap_or(u64::MAX)) {
+            values.retain(|field, _| !written.contains_key(field));
+        }
+    }
+}
 
 /// The session values that a mount shows, and those that its next delivery
 /// returns to the browser.
@@ -228,13 +257,22 @@ type State = Arc<Mutex<Mounted>>;
 pub(super) struct Mounted {
     pub(super) controls: Controls,
     pub(super) returned: Vec<client::SessionResult>,
+    pub(super) waiting: Waiting,
+}
+
+impl Mounted {
+    /// Writes the values of `call`, or of an event or a refresh.
+    pub(super) fn write(&mut self, values: Controls, call: Option<u64>) {
+        self.waiting.overwrite(&values, call);
+        self.controls.extend(values);
+    }
 }
 
 impl From<Controls> for Mounted {
     fn from(controls: Controls) -> Self {
         Self {
             controls,
-            returned: vec![],
+            ..Self::default()
         }
     }
 }
@@ -264,6 +302,15 @@ fn project_windows(
     let Some(assets) = assets else {
         return Some(false);
     };
+    if !assets
+        .entries
+        .get(&installed.hash)?
+        .parts
+        .composed()
+        .is_empty()
+    {
+        return Some(true);
+    }
     let mut plans = vec![];
     for hash in assets.delivery_hashes([installed.hash]).ok()? {
         let child = assets.entries.get(&hash)?.installed.verified();
@@ -417,7 +464,8 @@ pub(super) fn collection<'a>(
             .borrow()
             .snapshot_time()
             .unwrap_or_else(|| now() / 1000);
-        let seed = install::local_bindings(live.core.store(), &installed.plan).ok()?;
+        let seed =
+            install::local_bindings(live.core.store(), &installed.plan, installed.hash).ok()?;
         let render_positions = historical.as_ref().map(|render| render.positions);
         let provider = crate::exec_core::Provider::configured(
             eval,
@@ -508,7 +556,7 @@ pub(super) fn collection<'a>(
                                 return Err(unavailable());
                             }
                             child.ui = Some(
-                                Ui::load(store, &child.plan, row.instance)
+                                Ui::load(store, &child.plan, child.hash, row.instance)
                                     .ok_or_else(unavailable)?,
                             );
                             let mut execution = live.execution();
@@ -516,10 +564,13 @@ pub(super) fn collection<'a>(
                             let mut data = execution
                                 .project_for(principal, Some(peer), row.instance, &child, false)
                                 .ok_or_else(unavailable)?;
+                            let checked;
                             let verified = match asset {
-                                Some(asset) => asset.installed.verified(),
-                                None => commonfabric_core_verify::verify_plan(&child.plan)
-                                    .map_err(|_| unavailable())?,
+                                Some(asset) => asset.verified(),
+                                None => {
+                                    checked = child.checked().ok_or_else(unavailable)?;
+                                    checked.verified()
+                                }
                             };
                             let (session, _) = data
                                 .policy
@@ -566,7 +617,12 @@ pub(super) fn collection<'a>(
             &mut |member, interface, field, labels| {
                 let id = *member.instance.as_bytes();
                 let asset = assets.entries.get(&member.plan)?;
-                let ui = Ui::load(store, asset.installed.verified().executable(), id)?;
+                let ui = Ui::load(
+                    store,
+                    asset.installed.verified().executable(),
+                    member.plan,
+                    id,
+                )?;
                 let mut child = if render_positions.is_some() && ui.configured() {
                     live.historical_member(peer, member, asset)?
                 } else {
@@ -616,6 +672,60 @@ pub(super) fn collection<'a>(
         )
         .ok()?,
     )))
+}
+
+/// Checks the values that a browser sends for session fields of its mount. A
+/// new session has not been sent a row yet, so its values may not name one.
+pub(crate) fn checked_controls(
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    fields: &PlanKeys<FieldUse>,
+    bytes: &[u8],
+    labels: &LabelDictionary,
+    new_session: bool,
+) -> Option<Controls> {
+    let inputs =
+        commonfabric_core_abi::Core::session_inputs(bytes, &labels.public(), &Default::default())?;
+    let checked = inputs.into_iter().map(|((row, field), value)| {
+        let slot = FieldUse {
+            relation: row.relation,
+            field,
+        };
+        let key = client::session_key(policy.instance, row.relation, policy.partition);
+        if !fields.contains(&slot) || row != key {
+            return None;
+        }
+        let ty = &plan.relations[&slot.relation].fields[&field].ty;
+        if !crate::resolve::valid_principals(&value)
+            || !client::valid_input(plan, ty, &value)
+            || new_session && client::refers_to_row(&value)
+        {
+            return None;
+        }
+        Some((slot, views::Field::pack(plan, ty, &value, labels).ok()?))
+    });
+    checked.collect()
+}
+
+/// Returns the values that a tab brings to a new session (CLIENT-7), or none
+/// if one of them is invalid. The views then show the declared defaults. A tab
+/// that does not hold the plan gave its values to the fields of another one.
+pub(crate) fn resumed_controls(
+    plan: &ExecutablePlan,
+    hash: PlanHash,
+    policy: &BrowserPolicy,
+    held: &[[u8; 32]],
+    bytes: &[u8],
+    labels: &LabelDictionary,
+) -> Controls {
+    if bytes.is_empty()
+        || bytes.len() > commonfabric_core_protocol::MAX_SESSION_VALUES
+        || !held.contains(&hash.0)
+    {
+        return Controls::default();
+    }
+    let fields = views::session_fields(plan, policy, plan.views.keys().copied());
+    checked_controls(plan, policy, &fields, bytes, labels, true).unwrap_or_default()
 }
 
 type Defaults = BTreeMap<FieldUse, (views::Field, Option<commonfabric_core_exec::Datum>)>;
@@ -1038,6 +1148,8 @@ pub(super) struct Browser {
     held: Vec<[u8; 32]>,
     providers: BTreeMap<[u8; 32], State>,
     controls: State,
+    // The values of the subscription's message, until the first projection.
+    resumed: Mutex<Vec<u8>>,
     detached: bool,
     rows: BTreeMap<[u8; 32], RelationId>,
     window: Option<commonfabric_core_exec::subs::ViewWindow>,
@@ -1077,6 +1189,7 @@ impl Browser {
             include_changes: request.include_changes,
             held: request.held_plan_hashes.clone(),
             controls: Default::default(),
+            resumed: Mutex::new(request.session_values.clone()),
             detached,
             rows: Default::default(),
             window: None,
@@ -1122,10 +1235,24 @@ impl Subscription {
         scan: &mut Option<super::TextRead>,
         delta: bool,
     ) -> Option<crate::exec_core::window::Rendered> {
-        let plan = installed.plan.as_ref();
+        let plan: &ExecutablePlan = &installed.plan;
         let mut windows = windows::Windows::new(installed, projection.policy.time);
         let browser = self.browser.is_some();
         let saved = if let Some(mount) = &self.browser {
+            let resumed = std::mem::take(&mut *mount.resumed.lock().ok()?);
+            let resumed = resumed_controls(
+                plan,
+                installed.hash,
+                &projection.policy,
+                &mount.held,
+                &resumed,
+                &projection.labels,
+            );
+            for (field, value) in resumed {
+                // A sibling subscription can hold a newer value.
+                let mut mounted = mount.controls.lock().ok()?;
+                mounted.controls.entry(field).or_insert(value);
+            }
             apply_controls(
                 &mount.controls,
                 plan,
@@ -1159,7 +1286,7 @@ impl Subscription {
             plan.views[&request.view].template.is_some()
         };
         let mut image = if let Some(inputs) = projection.page.take() {
-            let installed = live.application.checked(installed)?;
+            let installed = installed.checked()?;
             let identity = live.application.identity.clone();
             let token = self.window.token.clone();
             let labels = std::mem::take(labels);
@@ -1267,6 +1394,7 @@ impl Subscription {
                 })
                 .ok()?;
             windows.origins = projection.origins;
+            windows.position = positions.space;
             if browser && project {
                 // All mounted readers share one snapshot for this delivery. Only
                 // their checked windows travel in the parent browser policy.
@@ -1475,7 +1603,7 @@ impl Browser {
         rendered: &crate::exec_core::window::Rendered,
         delta: bool,
     ) -> Option<Vec<u8>> {
-        let plan = installed.plan.as_ref();
+        let plan: &ExecutablePlan = &installed.plan;
         let session = release.session;
         let policy = &rendered.policy;
         let positions = rendered.positions;
@@ -3344,6 +3472,42 @@ export const Links=pattern((s:PatternState<State>)=>({
         let mut conflict = plans(&[2]);
         *conflict.plans.last_mut().unwrap() = 4;
         assert!(append_delta(&mut frame, conflict).is_none());
+    }
+
+    #[test]
+    fn a_call_that_commits_late_keeps_what_was_written_after_it() {
+        use commonfabric_core_ir::plan::{FieldId, RelationId};
+        let written = |fields: &[u32], n: u64| -> Controls {
+            let value = views::Field {
+                wrapped: false,
+                reason: None,
+                value: Some(commonfabric_core_store::schema::Value::Number(n)),
+                labels: vec![],
+                references: Default::default(),
+            };
+            let fields = fields.iter().map(|&field| FieldUse {
+                relation: RelationId(1),
+                field: FieldId(field),
+            });
+            fields.map(|field| (field, value.clone())).collect()
+        };
+        let mut page = Mounted::default();
+        page.waiting.add(1, written(&[0, 1, 2], 1));
+        page.waiting.add(2, written(&[1, 2], 2));
+        page.waiting.add(3, written(&[2], 3));
+        page.write(written(&[0], 9), None);
+
+        // The answers to the calls can arrive in another order.
+        for (call, left) in [(2, &[1, 2][..]), (1, &[]), (3, &[2])] {
+            let values = page.waiting.take(call).unwrap();
+            assert_eq!(values, written(left, call), "{call}");
+            page.write(values, Some(call));
+        }
+        let mut last = written(&[0], 9);
+        last.extend(written(&[1], 2));
+        last.extend(written(&[2], 3));
+        assert_eq!(page.controls, last);
+        assert!(page.waiting.take(3).is_none());
     }
 
     #[test]
