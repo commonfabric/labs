@@ -238,7 +238,7 @@ mod tests {
         assert!(!left_by(&[], true).await);
         assert!(!left_by(&[unsubscribe(8)], true).await);
         assert!(left_by(&[unsubscribe(8), unsubscribe(7), unsubscribe(9)], true).await);
-        assert!(left_by(&[release.clone()], true).await);
+        assert!(left_by(std::slice::from_ref(&release), true).await);
         assert!(!left_by(&[release], false).await);
     }
 

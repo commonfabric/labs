@@ -12062,6 +12062,9 @@ export const Notes = pattern((s: PatternState<State>) => ({
         turn.slot.wake(shared, id)?;
         let live = turn.slot.live.as_mut().unwrap();
         let (instance, handler, view, _) = install_setter(live, &peer, NEWEST_NOTES)?;
+        // The fixture wrote its rows outside the sequencer.
+        turn.slot.live = None;
+        turn.slot.wake(shared, id)?;
         let event = |n: u8| crate::protocol::EventMessage {
             instance: instance.to_vec(),
             handler,
@@ -12151,7 +12154,7 @@ export const Notes = pattern((s: PatternState<State>) => ({
         let open = |turn: &mut Turn, inbox: &mut DeliveryQueue| -> HostResult<()> {
             wake(turn)?;
             serve(turn, subscribe(), false, None)?;
-            inbox.try_recv()?;
+            drop(inbox.try_recv()?);
             Ok(())
         };
         open(&mut turn, &mut inbox)?;
@@ -12192,6 +12195,9 @@ export const Notes = pattern((s: PatternState<State>) => ({
         turn.slot.wake(shared, id)?;
         let live = turn.slot.live.as_mut().unwrap();
         let (instance, handler, view, _) = install_setter(live, &peer, NEWEST_NOTES)?;
+        // The fixture wrote its rows outside the sequencer.
+        turn.slot.live = None;
+        turn.slot.wake(shared, id)?;
         let event = |n: u8| crate::protocol::EventMessage {
             instance: instance.to_vec(),
             handler,
