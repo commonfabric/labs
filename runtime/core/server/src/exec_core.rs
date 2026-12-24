@@ -5094,7 +5094,7 @@ pub(crate) fn plan_for_row(
     Ok(row_plan(snapshot, key, row, None)?.map(|(hash, plan)| (hash, plan.into_owned())))
 }
 
-fn row_plan(
+pub(crate) fn row_plan(
     snapshot: &binding::Snapshot<'_>,
     key: RelationKey,
     row: &Row,

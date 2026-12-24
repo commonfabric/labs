@@ -153,7 +153,7 @@ impl DirectoryInputs {
     ) -> binding::Result<Option<inputs::References>> {
         let mut references = inputs::References::new();
         for (&input, binding) in self.external() {
-            let Some(reference) = inputs::reference(snapshot, labels, binding, &live)? else {
+            let Some(reference) = inputs::reference(snapshot, labels, binding, None, &live)? else {
                 return Ok(None);
             };
             references.insert(input, reference);
