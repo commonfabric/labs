@@ -12817,6 +12817,33 @@ export default pattern((s: PatternState<State>) => {{
         Ok(())
     }
 
+    /// EFFECT-76. An agent has its person's role, and an address that it writes
+    /// could carry what it has read to the host that the address names.
+    #[tokio::test]
+    async fn t_effect_20_a_session_that_acts_for_a_writer_cannot_have_an_address_downloaded()
+    -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, writer, _output) = connect_as(&host, AuthorityCase::Direct, 5);
+        let (_agent_lease, agent, _agent_output) =
+            connect_as(&host, AuthorityCase::DelegateWriter, 5);
+        let root = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            max_file_bytes: 16,
+            max_pending_file_bytes: 16,
+            upload_lifetime_ms: 60_000,
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(root.path(), policy)?;
+        let (id, _) = create_space(&directory, &writer)?;
+        let shared = &directory.shared;
+        assert!(shared.may_download(shared.turn(id).await?, &writer));
+        assert!(!shared.may_download(shared.turn(id).await?, &agent));
+        let stored = shared.upload(shared.turn(id).await?, &agent, "text/plain".into(), b"note");
+        assert!(matches!(stored, Ok(Some(Ok(_)))));
+        Ok(())
+    }
+
     #[test]
     fn only_one_committed_ui_event_releases_deltas_without_a_tick() -> HostResult<()> {
         use crate::lifecycle::interaction::Evidence;

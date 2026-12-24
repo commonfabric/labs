@@ -11,6 +11,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { provision } from "../demo/serve.ts";
 import { commitGesture } from "../scripts/browser-transfers.ts";
 import { build } from "../scripts/build-browser.ts";
+import { buildFixture } from "../scripts/native-fixture.ts";
 import { decodeSigned } from "../src/trusted/interaction.ts";
 import { FrameReader } from "../src/protocol/mod.ts";
 import type * as files from "../src/render/files.ts";
@@ -80,6 +81,9 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
           upload: () => {
             throw new Error("Unexpected upload");
           },
+          add: () => {
+            throw new Error("Unexpected address");
+          },
           read: () => Promise.resolve(data),
         }, () => ({ view: 1, row: "00".repeat(32), column: 1 }));
         try {
@@ -136,7 +140,7 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
       await owner.locator(name).fill("Ada");
       await owner.getByRole("button", { name: "Save name" }).click();
       await member.locator("cf-avatar").waitFor();
-      await owner.locator("cf-file input").setInputFiles([svg]);
+      await owner.locator("cf-file input[type=file]").setInputFiles([svg]);
       const shown = async (page: Page) => {
         const picture = page.locator("img[src^='blob:'][alt='Ada']");
         await picture.waitFor();
@@ -198,7 +202,7 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
         });
         const ready = page.waitForEvent("websocket");
         await page.goto(origin + "/?viewer=" + index);
-        await page.locator("cf-file input").waitFor();
+        await page.locator("cf-file input[type=file]").waitFor();
         return await ready;
       };
       const socket = await visit(writer, 0);
@@ -214,7 +218,7 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
           counts.push(r.u32());
         }
       });
-      const picker = writer.locator("cf-file input");
+      const picker = writer.locator("cf-file input[type=file]");
       await commitGesture(socket, () => picker.setInputFiles([svg, clip]));
       expect(counts).toEqual([2]);
       const picture = viewer.locator("img[src^='blob:']");
@@ -323,7 +327,7 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
         await signIn(page, origin, dir, index, signers.identity, ids[0]);
         await page.goto(origin + "/?viewer=" + index);
       }
-      await writer.locator("cf-file input").setInputFiles([svg]);
+      await writer.locator("cf-file input[type=file]").setInputFiles([svg]);
       const picture = viewer.locator("img[src^='blob:']");
       await picture.waitFor();
       expect(
@@ -332,6 +336,62 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
           return el.naturalWidth;
         }),
       ).toBe(12);
+    });
+  });
+
+  it("shows a picture added by its address to another member, whose browser never requests the address", async () => {
+    await using resources = new AsyncDisposableStack();
+    const dir = await Deno.makeTempDir();
+    resources.defer(() => Deno.remove(dir, { recursive: true }));
+    const { fixture } = await buildFixture(
+      dir,
+      fromFileUrl(new URL("./pictures.rs", import.meta.url)),
+    );
+    await build(
+      fromFileUrl(new URL("patterns/examples/image/main.tsx", root)),
+      dir,
+      "127.0.0.1:0",
+    );
+    const { child, ids, signers } = await provision(
+      resources,
+      [{ dir }],
+      dir,
+      fixture,
+      undefined,
+      uploads,
+    );
+    await chrome(async (writer) => {
+      const viewer = await writer.context().newPage();
+      const origin = child.native;
+      const requested: string[] = [];
+      for (const [index, page] of [writer, viewer].entries()) {
+        page.on("request", (request) => requested.push(request.url()));
+        await signIn(page, origin, dir, index, signers.identity, ids[0]);
+        await page.goto(origin + "/?viewer=" + index);
+      }
+      await writer.getByText("Add a picture from the web").click();
+      const field = writer.getByLabel("Picture address");
+      const add = writer.getByRole("button", { name: "Add picture" });
+
+      await field.fill("http://127.0.0.1/loaf.png");
+      await add.click();
+      await writer.getByRole("alert")
+        .filter({ hasText: "The address could not be loaded." }).waitFor();
+      expect(await field.inputValue()).toBe("http://127.0.0.1/loaf.png");
+
+      await field.fill("http://pictures.example/loaf.png");
+      await add.click();
+      const picture = viewer.locator("img[src^='blob:']");
+      await picture.waitFor();
+      expect(
+        await picture.evaluate(async (el: HTMLImageElement) => {
+          await el.decode();
+          return [el.naturalWidth, el.naturalHeight];
+        }),
+      ).toEqual([12, 10]);
+      expect(requested.join("\n")).toContain(origin + "/api/upload/address");
+      expect(requested.join("\n")).not.toContain("loaf.png");
+      expect(await viewer.content()).not.toContain("pictures.example");
     });
   });
 });

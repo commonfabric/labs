@@ -366,6 +366,7 @@ deployment.
 | Configure, stop, and restart a server | SERVER-42, SERVER-45, CONN-17 | Configuration is one file with overrides from the environment, a shutdown loses no acknowledged event, and sessions receive `closing` with `restart`. |
 | Back up and restore one space | SERVER-43, SERVER-46, SERVER-48, SERVER-49 | A space is one file, a restore raises its generation, and the restore journal brings back what the file must not forget. |
 | Upload a file or an image into a space | EFFECT-57, EFFECT-58, CLIENT-92 | The host uploads the bytes with the session's token and is given a receipt, and an event carries the receipt to a verb that stores the reference in a row. |
+| Add a picture by its web address | EFFECT-76, CLIENT-92 | The server downloads the picture and stores it as an upload of the person who gave the address. No pattern can supply the address, and no other member's browser requests it. |
 | Accept a webhook or an ingest channel's append from a caller with a bearer secret | Not served | Every event comes from an authenticated session (SERVER-13), and the endpoint that would turn a secret into a call by a service's principal holding the `sender` role (SHARE-14) is not specified. |
 | Connect an account by OAuth and keep its token | Not served | EFFECT-3 leaves credentials with the server host, and no module says how a person connects an account or where the host keeps the token. |
 | Call a model or a web tool outside any pattern | Not served | A request leaves only from a committed outbox row (EFFECT-8). |

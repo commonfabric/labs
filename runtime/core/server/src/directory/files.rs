@@ -245,6 +245,21 @@ pub(crate) fn admit(
 }
 
 impl Shared {
+    /// Whether the server may download a file for `peer` from an address that a
+    /// person pasted. An agent can write an address from what it has read, so
+    /// a session that acts for a person has no such request (EFFECT-76).
+    pub(crate) fn may_download(&self, mut turn: Turn, peer: &Peer) -> bool {
+        turn.slot.wake(self, turn.id).is_ok()
+            && !peer.session.acts_for
+            && peer.verified.live(now()).is_ok()
+            && turn
+                .slot
+                .live
+                .as_ref()
+                .and_then(|live| peer.access(live))
+                .is_some_and(|role| role.can_write())
+    }
+
     pub(crate) fn upload(
         &self,
         mut turn: Turn,

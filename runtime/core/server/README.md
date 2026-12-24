@@ -85,8 +85,29 @@ database. A space backup alone cannot restore collected bytes.
 A writer sends a raw body to `POST /api/upload` with the session token in
 `Authorization: Bearer …`, the hexadecimal space ID in `X-CF-Space`, and the
 media type in `Content-Type`. Supply the returned receipt with the file in the
-event. For `POST /api/fetch`, use the same authorization header and a JSON body
-with the delivered `space`, `instance`, `view`, `row`, `column`, and any nested
+event.
+
+A person's session can instead send `{"address":"https://…"}` to
+`POST /api/upload/address` with the same authorization and space headers. The
+server downloads a PNG, JPEG, GIF or WebP picture of at most `max_file_bytes`
+from that address and returns the receipt of an upload. It connects only to
+public addresses, also after a redirect, and sends no cookie, credential or
+referrer. A host with no direct route to the internet answers 422, since the
+server uses no proxy.
+
+| Status | Meaning                                                                        |
+| ------ | ------------------------------------------------------------------------------ |
+| 400    | The space or the body is malformed.                                            |
+| 401    | The session is not open.                                                       |
+| 403    | Uploads are off, the role is below `writer`, or the session acts for a person. |
+| 413    | The picture is larger than `max_file_bytes`.                                   |
+| 415    | The reply is not a picture of a listed type.                                   |
+| 422    | The address is not public or could not be loaded within 30 seconds.            |
+| 429    | The person's quota is used, or a download for them is running.                 |
+| 503    | The space is busy. Repeat the request.                                         |
+
+For `POST /api/fetch`, use the same authorization header and a JSON body with
+the delivered `space`, `instance`, `view`, `row`, `column`, and any nested
 `path`. A single byte range is optional. The session must still have that
 subscription and permission to read the value. If the file belongs to another
 space, the session also needs a role that reads there. The server cannot yet
@@ -285,11 +306,11 @@ origin, and draws patterns in its own document, lists that origin in
 `host_origins`, for example `CF_HOST_ORIGINS='["https://host.example.ts.net"]'`.
 A page there opens `/ws` at this server's authority and signs that authority in
 `open`. Its description, its build, and the token routes `/api/upload`,
-`/api/fetch` and `/spaces/{space}/api/bootstrap` answer such a page with
-`Access-Control-Allow-Origin` set to its origin, and every other origin gets no
-such header. Write an origin as a browser sends it: lowercase, and with a port
-only where it is not the scheme's default. An origin cannot be both a host
-origin and a development origin.
+`/api/upload/address`, `/api/fetch` and `/spaces/{space}/api/bootstrap` answer
+such a page with `Access-Control-Allow-Origin` set to its origin, and every
+other origin gets no such header. Write an origin as a browser sends it:
+lowercase, and with a port only where it is not the scheme's default. An origin
+cannot be both a host origin and a development origin.
 
 To allow pages on every machine in one tailnet, set
 `CF_HOST_ORIGINS='["https://*.example.ts.net"]'` with the tailnet's DNS name.

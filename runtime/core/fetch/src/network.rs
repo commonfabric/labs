@@ -1,7 +1,10 @@
 //! Resolve once per hop. Only a checked socket address reaches TCP.
 
 use nix::{ifaddrs::getifaddrs, sys::socket::SockaddrStorage};
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+};
 use tokio::net::{TcpStream, lookup_host};
 
 use crate::Error;
@@ -51,37 +54,45 @@ fn local(ip: IpAddr, addr: &SockaddrStorage, mask: Option<&SockaddrStorage>) -> 
     }
 }
 
-pub(crate) trait Network: Sync {
-    fn resolve(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> impl Future<Output = Result<Vec<SocketAddr>, Error>> + Send;
-    fn connect(&self, address: SocketAddr)
-    -> impl Future<Output = Result<TcpStream, Error>> + Send;
+/// Resolves names and opens connections for [`crate::get`], which checks every
+/// address between the two calls.
+pub trait Network: Send + Sync {
+    /// Returns every address of an absolute DNS name.
+    fn resolve<'a>(&'a self, host: &'a str, port: u16) -> Reply<'a, Vec<SocketAddr>>;
+
+    /// Connects to one address that passed the check.
+    fn connect(&self, address: SocketAddr) -> Reply<'_, TcpStream>;
 }
 
-pub(crate) struct Internet;
+/// The pending result of a [`Network`] call.
+pub type Reply<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
+
+/// The network of this machine.
+pub struct Internet;
 
 impl Network for Internet {
-    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, Error> {
-        // An absolute DNS name avoids sending a search-suffix query.
-        let addresses: Vec<_> = lookup_host((format!("{host}.").as_str(), port))
-            .await
-            .map_err(|_| Error::Network)?
-            .collect();
-        Ok(addresses)
+    fn resolve<'a>(&'a self, host: &'a str, port: u16) -> Reply<'a, Vec<SocketAddr>> {
+        Box::pin(async move {
+            // An absolute DNS name avoids sending a search-suffix query.
+            let addresses = lookup_host((format!("{host}.").as_str(), port))
+                .await
+                .map_err(|_| Error::Network)?
+                .collect();
+            Ok(addresses)
+        })
     }
 
-    async fn connect(&self, address: SocketAddr) -> Result<TcpStream, Error> {
-        TcpStream::connect(address)
-            .await
-            .map_err(|_| Error::Network)
+    fn connect(&self, address: SocketAddr) -> Reply<'_, TcpStream> {
+        Box::pin(async move {
+            TcpStream::connect(address)
+                .await
+                .map_err(|_| Error::Network)
+        })
     }
 }
 
 pub(crate) async fn checked(
-    network: &impl Network,
+    network: &dyn Network,
     host: &str,
     port: u16,
 ) -> Result<SocketAddr, Error> {

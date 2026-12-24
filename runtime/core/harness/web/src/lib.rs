@@ -4,10 +4,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
-mod http;
-mod network;
-
-use fluent_uri::{Uri, UriRef};
+use commonfabric_core_fetch::{self as web, Internet, Network};
 use harness_loop::{BoxFuture, Call, Canceled, Fault, Opening, Provider};
 use harness_records::{
     Boundary, CallId, Class, Content, DescribedTool, Destination, Digest, Disposition, EffectClass,
@@ -23,15 +20,8 @@ use std::{
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-/// Resolves an absolute DNS name for a host that pins the returned socket.
-/// Refuses the entire set if any answer is private or on a local interface.
-pub async fn public_address(host: &str, port: u16) -> Option<std::net::SocketAddr> {
-    network::checked(&network::Internet, host, port).await.ok()
-}
-
 const MAX_BYTES: usize = 1_000_000;
 const MAX_MS: u64 = 60_000;
-const REDIRECTS: usize = 5;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -50,6 +40,18 @@ enum Error {
     Network,
     Timeout,
     Canceled,
+}
+
+impl From<web::Error> for Error {
+    fn from(error: web::Error) -> Self {
+        match error {
+            web::Error::Blocked => Self::Blocked,
+            web::Error::Type => Self::Type,
+            web::Error::Size => Self::Size,
+            web::Error::Redirect => Self::Redirect,
+            web::Error::Network => Self::Network,
+        }
+    }
 }
 
 impl Error {
@@ -77,63 +79,58 @@ impl Error {
     }
 }
 
-async fn fetch(
-    network: &impl network::Network,
-    url: String,
-    max: usize,
-) -> Result<ToolOutcome, Error> {
-    let mut current = url.clone();
-    for hop in 0..=REDIRECTS {
-        match http::get(network, &current, max).await? {
-            http::Reply::Redirect(location) => {
-                if hop == REDIRECTS {
-                    return Err(Error::Redirect);
-                }
-                let base = Uri::parse(current.as_str()).map_err(|_| Error::Blocked)?;
-                let next = UriRef::parse(location.as_str())
-                    .map_err(|_| Error::Blocked)?
-                    .resolve_against(&base)
-                    .map_err(|_| Error::Blocked)?;
-                current = next.to_string();
-            }
-            http::Reply::Body {
-                status,
-                media,
-                text,
-            } => {
-                let origin = StatedOrigin {
-                    origin: IngestSource::UrlFetch {
-                        url,
-                        final_url: current,
-                    },
-                    authenticated: None,
-                    received_at: OffsetDateTime::now_utc()
-                        .format(&Rfc3339)
-                        .map_err(|_| Error::Network)?,
-                    value_digest: Digest::of(text.as_bytes()),
-                };
-                let mut outcome = ToolOutcome::of(if (200..300).contains(&status) {
-                    Disposition::Ok
-                } else {
-                    Disposition::Failed {
-                        class: Class::new("http").unwrap(),
-                        correctable: (400..500).contains(&status),
-                    }
-                });
-                outcome.origin = Some(origin);
-                outcome.raw = Some(Content::Inline(
-                    json!({"status":status,"media":media,"text":text}),
-                ));
-                outcome.view = Some(ModelView {
-                    text: vec![Span::Text(text)],
-                    fields: Some(json!({"status":status,"media":media})),
-                    ..Default::default()
-                });
-                return Ok(outcome);
-            }
-        }
+/// Whether a media type is one whose bytes the model may read as text.
+fn text_media(media: &str) -> bool {
+    matches!(
+        media,
+        "text/plain" | "text/html" | "text/markdown" | "application/xhtml+xml" | "application/json"
+    ) || media
+        .strip_prefix("application/")
+        .and_then(|s| s.strip_suffix("+json"))
+        .is_some_and(|s| {
+            (1..=120).contains(&s.len())
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&c))
+        })
+}
+
+async fn fetch(network: &dyn Network, url: String, max: usize) -> Result<ToolOutcome, Error> {
+    let web::Body {
+        url: final_url,
+        status,
+        media,
+        bytes,
+    } = web::get(network, &url, max, text_media).await?;
+    let text = String::from_utf8(bytes).map_err(|_| Error::Type)?;
+    if text.contains('\0') {
+        return Err(Error::Type);
     }
-    Err(Error::Redirect)
+    let origin = StatedOrigin {
+        origin: IngestSource::UrlFetch { url, final_url },
+        authenticated: None,
+        received_at: OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .map_err(|_| Error::Network)?,
+        value_digest: Digest::of(text.as_bytes()),
+    };
+    let mut outcome = ToolOutcome::of(if (200..300).contains(&status) {
+        Disposition::Ok
+    } else {
+        Disposition::Failed {
+            class: Class::new("http").unwrap(),
+            correctable: (400..500).contains(&status),
+        }
+    });
+    outcome.origin = Some(origin);
+    outcome.raw = Some(Content::Inline(
+        json!({"status":status,"media":media,"text":text}),
+    ));
+    outcome.view = Some(ModelView {
+        text: vec![Span::Text(text)],
+        fields: Some(json!({"status":status,"media":media})),
+        ..Default::default()
+    });
+    Ok(outcome)
 }
 
 fn fault(message: &str) -> Fault {
@@ -183,7 +180,7 @@ impl Web {
 
     async fn run(
         &self,
-        network: &impl network::Network,
+        network: &dyn Network,
         id: &CallId,
         deadline: Timestamp,
         canceled: &Canceled,
@@ -284,7 +281,7 @@ impl Provider for Web {
             }
             Ok(self
                 .run(
-                    &network::Internet,
+                    &Internet,
                     &call.context.call,
                     call.context.deadline,
                     call.canceled,

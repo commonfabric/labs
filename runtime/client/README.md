@@ -455,6 +455,13 @@ selection in order. One `cf-files` gesture carries the admitted entries and
 their receipts. The control shows progress and each refusal locally. A fully
 refused selection produces no gesture.
 
+The picker also draws a field for the web address of a picture. `bindPicker`
+sets the picker's `addPicture` property, and the field passes the address to it.
+The session then has the server download and store the picture, and the renderer
+sends the same `cf-files` gesture. The address is in no attribute or DOM event,
+so a pattern cannot supply it or read it. Without `files`, the picker has no
+such field.
+
 A `BlobSource` hole targets `src` on `img`, `audio`, `video`, or a `cf-file`
 download button. The host asks for the current field by instance, view, list row
 and column. The session token travels in the authorization header. The renderer

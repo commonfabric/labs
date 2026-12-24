@@ -36,7 +36,7 @@ use commonfabric_core_ir::plan::{
     ExecutablePlan, PlanHash, SubPlanTarget, TemplateNode, ViewId, decode_executable, decode_plan,
     encode_executable, executable_hash,
 };
-use commonfabric_core_store::binding::Store;
+use commonfabric_core_store::{binding::Store, events::PrincipalId};
 use commonfabric_core_verify::InstalledPlan;
 use hyper::server::conn::http1;
 use hyper_util::{
@@ -67,6 +67,12 @@ pub(crate) mod socket;
 
 const WRITE_DEADLINE: Duration = Duration::from_secs(10);
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// The longest that the server waits for a picture from an outside address.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most downloads from outside addresses at once.
+const MAX_DOWNLOADS: usize = 16;
+/// The longest request that names an address. An address has at most 8192 bytes.
+const MAX_ADDRESS_BYTES: usize = 10_000;
 const LINGER_TIMEOUT: Duration = Duration::from_secs(2);
 const LINGER_IDLE_TIMEOUT: Duration = Duration::from_millis(500);
 const LINGER_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -1049,7 +1055,7 @@ fn cross_origin_methods(path: &str) -> Option<&'static str> {
         .is_some_and(|space| !space.is_empty() && !space.contains('/'));
     match path {
         "/.well-known/cf-server" | "/build-manifest.json" => Some("GET"),
-        "/api/upload" | "/api/fetch" => Some("POST"),
+        "/api/upload" | "/api/upload/address" | "/api/fetch" => Some("POST"),
         _ if path.starts_with("/assets/") || bootstrap || plan_file => Some("GET"),
         _ => None,
     }
@@ -1151,6 +1157,8 @@ pub(crate) struct HttpState {
     peers: Mutex<BTreeMap<[u8; 32], std::sync::Weak<crate::directory::Peer>>>,
     pub(crate) routed_sessions: crate::resolve::RoutedSessions,
     lookups: Arc<LookupPool>,
+    /// The principals for whom the server is downloading a picture.
+    downloads: Mutex<BTreeSet<PrincipalId>>,
     pub(crate) directory: crate::directory::Directory,
     compiler: Arc<CompilePool>,
     compile_slots: Arc<Semaphore>,
@@ -1244,6 +1252,7 @@ pub async fn serve(
         compile_frame,
         compile_slots: Arc::new(Semaphore::new(slots)),
         lookups: Arc::new(lookup_pool()?),
+        downloads: Mutex::default(),
         address: listener.local_addr()?,
         static_dir,
         auth,
@@ -1262,6 +1271,7 @@ pub async fn serve(
         )
         .route("/ws", get(websocket))
         .route("/api/upload", axum::routing::post(upload))
+        .route("/api/upload/address", axum::routing::post(upload_address))
         .route("/api/fetch", axum::routing::post(fetch_file))
         .route(
             "/spaces/{space}/plans/{hash}/files/{*specifier}",
@@ -2089,6 +2099,18 @@ async fn upload(State(state): State<Arc<HttpState>>, request: Request) -> Respon
     let Ok(bytes) = axum::body::to_bytes(request.into_body(), limit).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
+    store_upload(&state, peer, space, media, bytes).await
+}
+
+/// Stores one file and answers with the receipt that an event needs.
+async fn store_upload(
+    state: &HttpState,
+    peer: Arc<crate::directory::Peer>,
+    space: [u8; 32],
+    media: String,
+    bytes: Bytes,
+) -> Response {
+    let directory = state.directory.shared.clone();
     let Some(turn) = open_turn(&directory, space).await else {
         return unavailable();
     };
@@ -2102,6 +2124,101 @@ async fn upload(State(state): State<Arc<HttpState>>, request: Request) -> Respon
         Ok(Ok(Some(Err(())))) => StatusCode::TOO_MANY_REQUESTS.into_response(),
         Ok(Err(_refusal)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         _ => StatusCode::FORBIDDEN.into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddressRequest {
+    address: String,
+}
+
+/// Holds the one download that a principal may have at a time.
+struct DownloadSlot<'a> {
+    downloads: &'a Mutex<BTreeSet<PrincipalId>>,
+    principal: PrincipalId,
+}
+
+impl<'a> DownloadSlot<'a> {
+    fn take(downloads: &'a Mutex<BTreeSet<PrincipalId>>, principal: PrincipalId) -> Option<Self> {
+        let mut running = downloads.lock().ok()?;
+        // A slot that is dropped takes the lock, so make one only if it is free.
+        (running.len() < MAX_DOWNLOADS && running.insert(principal)).then(|| Self {
+            downloads,
+            principal,
+        })
+    }
+}
+
+impl Drop for DownloadSlot<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut running) = self.downloads.lock() {
+            running.remove(&self.principal);
+        }
+    }
+}
+
+/// Downloads a picture from an address that a person pasted into the shell's
+/// own field, and stores it as an upload of that person (EFFECT-76). The
+/// address reaches no event, label or log.
+/// RULING-PENDING(LABEL-105) The file has the label of an upload.
+async fn upload_address(State(state): State<Arc<HttpState>>, request: Request) -> Response {
+    let headers = request.headers();
+    let Some(peer) = session_peer(&state, headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(space) = headers
+        .get("x-cf-space")
+        .and_then(|v| v.to_str().ok())
+        .and_then(crate::auth::decode_hex)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(body) = axum::body::to_bytes(request.into_body(), MAX_ADDRESS_BYTES).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let Ok(AddressRequest { address }) = serde_json::from_slice(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let directory = state.directory.shared.clone();
+    let limit = directory.policy.max_file_bytes;
+    if limit == 0 {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(turn) = open_turn(&directory, space).await else {
+        return unavailable();
+    };
+    let checked = {
+        let (directory, peer) = (directory.clone(), peer.clone());
+        state
+            .lookup(move || directory.may_download(turn, &peer))
+            .await
+    };
+    if !matches!(checked, Ok(true)) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(slot) = DownloadSlot::take(&state.downloads, peer.session.principal) else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let network = directory.policy.network.as_deref();
+    let network = network.unwrap_or(&commonfabric_core_fetch::Internet);
+    let picture = commonfabric_core_fetch::picture(network, &address, limit);
+    let picture = tokio::select! {
+        () = peer.closed.cancelled() => return StatusCode::UNAUTHORIZED.into_response(),
+        () = state.stopping.cancelled() => return unavailable(),
+        picture = timeout(DOWNLOAD_TIMEOUT, picture) => picture,
+    };
+    drop(slot);
+    use commonfabric_core_fetch::Error;
+    match picture {
+        Ok(Ok(picture)) => {
+            let media = picture.media.to_owned();
+            store_upload(&state, peer, space, media, picture.bytes.into()).await
+        }
+        Ok(Err(Error::Size)) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Ok(Err(Error::Type)) => StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response(),
+        // The reply does not tell a private address from one that is down.
+        _ => StatusCode::UNPROCESSABLE_ENTITY.into_response(),
     }
 }
 

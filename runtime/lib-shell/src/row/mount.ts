@@ -163,6 +163,7 @@ export async function mountPattern(
         );
       return {
         upload: (file, signal) => files().upload(file, signal),
+        add: (address, signal) => files().add(address, signal),
         read: (location, signal) => files().read(location, signal),
       };
     };

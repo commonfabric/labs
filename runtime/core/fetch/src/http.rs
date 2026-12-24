@@ -27,19 +27,8 @@ pub(crate) enum Reply {
     Body {
         status: u16,
         media: String,
-        text: String,
+        bytes: Vec<u8>,
     },
-}
-
-fn json_media(media: &str) -> bool {
-    media
-        .strip_prefix("application/")
-        .and_then(|s| s.strip_suffix("+json"))
-        .is_some_and(|s| {
-            (1..=120).contains(&s.len())
-                && s.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&c))
-        })
 }
 
 fn single(headers: &HeaderMap, key: HeaderName) -> Result<&str, Error> {
@@ -59,6 +48,7 @@ async fn exchange(
     io: impl AsyncRead + AsyncWrite + Unpin + 'static,
     uri: &Uri,
     max: usize,
+    accepts: fn(&str) -> bool,
 ) -> Result<Reply, Error> {
     let request = Request::get(uri.path_and_query().map_or("/", |p| p.as_str()))
         .header(
@@ -66,6 +56,9 @@ async fn exchange(
             uri.authority().ok_or(Error::Blocked)?.as_str(),
         )
         .header(header::ACCEPT_ENCODING, "identity")
+        // Some hosts refuse a request that names no agent. This one is equal
+        // for every person and server.
+        .header(header::USER_AGENT, "Common-Fabric")
         .body(Empty::<Bytes>::new())
         .map_err(|_| Error::Blocked)?;
     let (mut sender, connection) = http1::Builder::new()
@@ -85,20 +78,14 @@ async fn exchange(
                 single(headers, header::LOCATION)?.to_owned(),
             ));
         }
-        let media = single(headers, header::CONTENT_TYPE)?
-            .split(';')
-            .next()
-            .unwrap()
-            .trim()
-            .to_ascii_lowercase();
-        if !(matches!(
-            media.as_str(),
-            "text/plain"
-                | "text/html"
-                | "text/markdown"
-                | "application/xhtml+xml"
-                | "application/json"
-        ) || json_media(&media))
+        let media = if headers.contains_key(header::CONTENT_TYPE) {
+            single(headers, header::CONTENT_TYPE)?
+        } else {
+            ""
+        };
+        let media = media.split(';').next().unwrap().trim();
+        let media = media.to_ascii_lowercase();
+        if !accepts(&media)
             || (headers.contains_key(header::CONTENT_ENCODING)
                 && !single(headers, header::CONTENT_ENCODING)?.eq_ignore_ascii_case("identity"))
         {
@@ -122,14 +109,10 @@ async fn exchange(
                 bytes.extend_from_slice(&chunk);
             }
         }
-        let text = String::from_utf8(bytes).map_err(|_| Error::Type)?;
-        if text.contains('\0') {
-            return Err(Error::Type);
-        }
         Ok(Reply::Body {
             status,
             media,
-            text,
+            bytes,
         })
     };
     tokio::pin!(read);
@@ -160,7 +143,12 @@ fn tls_config() -> Result<Arc<ClientConfig>, Error> {
     Ok(config.clone())
 }
 
-pub(crate) async fn get(network: &impl Network, url: &str, max: usize) -> Result<Reply, Error> {
+pub(crate) async fn get(
+    network: &dyn Network,
+    url: &str,
+    max: usize,
+    accepts: fn(&str) -> bool,
+) -> Result<Reply, Error> {
     let uri: Uri = url.parse().map_err(|_| Error::Blocked)?;
     let tls = match uri.scheme_str() {
         Some("https") => true,
@@ -201,9 +189,9 @@ pub(crate) async fn get(network: &impl Network, url: &str, max: usize) -> Result
             .connect(server, stream)
             .await
             .map_err(|_| Error::Network)?;
-        exchange(io, &uri, max).await
+        exchange(io, &uri, max, accepts).await
     } else {
-        exchange(stream, &uri, max).await
+        exchange(stream, &uri, max, accepts).await
     }
 }
 
