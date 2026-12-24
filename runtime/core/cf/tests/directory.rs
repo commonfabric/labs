@@ -132,6 +132,20 @@ impl Server {
         Self::launch_mode(dir, deployment, "in-process")
     }
 
+    /// What `/health` returns.
+    fn health(&self) -> Value {
+        use std::io::{Read, Write};
+        let host = self.origin.strip_prefix("ws://").unwrap();
+        let mut stream = std::net::TcpStream::connect(host).unwrap();
+        let request = format!("GET /health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        serde_json::from_str(body).unwrap()
+    }
+
     fn launch_mode(dir: TempDir, deployment: u8, mode: &str) -> Self {
         Self::try_launch_mode(dir, deployment, mode).unwrap_or_else(|message| panic!("{message}"))
     }
@@ -182,10 +196,11 @@ impl Server {
         let mut stderr = BufReader::new(process.0.stderr.take().unwrap());
         let mut line = String::new();
         stderr.read_line(&mut line).unwrap();
-        // Before the server listens, it logs each space that it cannot open
-        // and each release of its own patterns that it cannot read.
+        // Before the server listens, it logs each space that it cannot open,
+        // and each of its own patterns that it cannot update or read.
         while line.starts_with("Damaged space ")
             || line.starts_with("Proposals release ")
+            || line.contains(" was not updated and keeps its installed version: ")
             || line.starts_with("Space ") && line.contains(" fenced: ")
         {
             eprint!("{line}");
@@ -5150,6 +5165,101 @@ fn an_earlier_release_of_the_proposals_keeps_their_rules() {
         };
         let refused = s.run(1, &["call", approve[0], approve[1]], code);
         assert_eq!(refused["class"], class, "{n}");
+        drop(s._process);
+        dir = s.dir;
+    }
+}
+
+/// FOLLOW-3. The deployment has versions of Home and Proposals that this
+/// server's own cannot replace, because each has another name for a handler.
+/// Both stay in use.
+#[test]
+fn a_server_starts_where_the_updates_of_its_own_patterns_are_refused() {
+    use commonfabric_core_server::directory::system::{HOME_ROOT, PROPOSALS};
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let home = s.ok(&["home", "create"]);
+    let catalog = home["address"].as_str().unwrap().replace(&did(1), &did(9));
+    let mut installed = vec![];
+    for (name, pattern, rename, edits) in [
+        (
+            "home",
+            &*HOME_ROOT,
+            "handlers:model.ts#setUrl=model.ts#changeUrl",
+            [("setUrl", "changeUrl"), ("14px", "13px")],
+        ),
+        (
+            "proposals",
+            &*PROPOSALS,
+            "handlers:entry#expire=entry#withdraw",
+            [
+                ("const expire =", "const withdraw ="),
+                ("expire: expire(state)", "expire: withdraw(state)"),
+            ],
+        ),
+    ] {
+        let dir = s.dir.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        for (file, text) in &pattern.request.modules {
+            let text = edits
+                .iter()
+                .fold(text.clone(), |t, (from, to)| t.replace(from, to));
+            fs::write(dir.join(file), text).unwrap();
+        }
+        let lock = &pattern.compiled.updated_lock;
+        let (entry, locked) = (format!("{name}/main.tsx"), format!("{name}/main.lock"));
+        fs::write(s.dir.path().join(&locked), lock.to_json().unwrap()).unwrap();
+        let save = ["save", &catalog, &entry, "--lock", &locked, "--update-lock"];
+        let changes = ["--revision", "1", "--rename", rename];
+        let saved = s.run(9, &[&save[..], &changes].concat(), 0);
+        let publish = ["publish", &catalog, &lock.lineage, "--offer-source"];
+        s.run(9, &publish, 0);
+        s.ok(&["wake-followers", &catalog, &lock.lineage]);
+        installed.push(saved["plan_hash"].clone());
+    }
+    assert_ne!(installed[0], hex::encode(HOME_ROOT.hash().0));
+
+    let host = s.origin.replace("ws://", "cf://");
+    drop(s._process);
+    let mut dir = s.dir;
+    for n in 0..2 {
+        let s = Server::launch(dir, 9);
+        let refused = json!({"Home":"compile", "Proposals":"compile"});
+        let spaces = json!({"waiting":0, "damaged":0});
+        assert_eq!(
+            s.health(),
+            json!({"status":"ready", "spaces":spaces, "refused_updates":refused})
+        );
+        let local = |a: &Value| {
+            let origin = s.origin.replace("ws://", "cf://");
+            a.as_str().unwrap().replace(&host, &origin)
+        };
+        let call = |target: String, args: Value, code| {
+            s.run(1, &["call", &target, &args.to_string()], code)
+        };
+        let root = format!("{}/~root", local(&home["address"]));
+        let resolved = s.ok(&["resolve", &root]);
+        assert_eq!(resolved["target"]["plan_hash"], installed[0]);
+        let id = format!("order-{n}");
+        let run = json!({"requestId":id, "space":did(1), "queue":"queue", "status":"pending"});
+        call(format!("{root}/announceAgent"), run, 0);
+        let runs = s.ok(&["read", &format!("{root}/agentRuns")]).to_string();
+        for id in (0..=n).map(|n| format!("order-{n}")) {
+            let text: Vec<_> = id.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            assert!(runs.contains(&hex::encode(text)), "{id} {runs}");
+        }
+
+        let inbox = local(&home["proposals"]);
+        let described = s.ok(&["describe", &inbox]);
+        assert_eq!(described["plan_hash"], installed[1]);
+        let offer = json!({
+            "proposalId":id, "target":"bakery", "verb":"order", "args":"{}",
+            "summary":"Order", "delegate":did(1)
+        });
+        call(format!("{inbox}/propose"), offer, 0);
+        // A decision needs a gesture, which this call does not have.
+        let decision = json!({"proposalId":id, "settlement":"receipt"});
+        let refused = call(format!("{inbox}/approve"), decision, 27);
+        assert_eq!(refused["class"], "evidence");
         drop(s._process);
         dir = s.dir;
     }
