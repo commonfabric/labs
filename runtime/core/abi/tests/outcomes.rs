@@ -27,6 +27,7 @@ fn t_call_8_closed_classes_and_separate_observations() {
             minted: vec![Minted {
                 site: [1; 32],
                 ordinal: 4,
+                place: None,
                 id: [3; 32],
             }],
         },
@@ -195,6 +196,7 @@ fn t_call_18_shared_outcome_envelopes() {
                                         &[Minted {
                                             site: [0x55; 32],
                                             ordinal: 0,
+                                            place: None,
                                             id: [0x44; 32]
                                         }]
                                     );

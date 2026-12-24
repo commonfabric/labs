@@ -410,7 +410,7 @@ impl EventMessage {
                     *mint(
                         &SpaceIdentity::new(&instance),
                         &Cause::Derived {
-                            site: cause.site,
+                            site: cause.creation.site,
                             from: Derivation::Group(IdentityKey::Bytes(bytes)),
                         },
                     )

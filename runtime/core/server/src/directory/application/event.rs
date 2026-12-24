@@ -3090,13 +3090,6 @@ impl Execution<'_> {
                     if peer.access(live).is_none_or(|role| role < required) {
                         return Err(peer.missing_role(live, required));
                     }
-                    if (peer.session.acts_for || peer.verified.restricts_verbs())
-                        && definition
-                            .exported_verb
-                            .is_none_or(|v| verb_access(peer, v.0, plan, self.core).is_err())
-                    {
-                        return Err(ReasonClass::SCOPE);
-                    }
                 }
                 self.used.begin();
                 let arg = commonfabric_core_exec::across::transfer(arg, source, &mut labels)?;

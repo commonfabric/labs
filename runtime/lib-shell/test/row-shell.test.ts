@@ -339,9 +339,9 @@ function first(generation: bigint, subId = 1): FirstMessage {
 }
 
 describe("Compiled-row shell", () => {
-  it("explains a changed review and keeps server guard details private", () => {
+  it("explains a changed page and keeps server guard details private", () => {
     expect(refusalMessage(changedReview)).toBe(
-      "The action changed. Review it and try again.",
+      "The page changed before this action arrived. Check the page and try again.",
     );
     expect(refusalMessage({ class: "guard", detail: "private" })).toBe(
       "Something changed at the same time. Look again and try once more.",

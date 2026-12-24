@@ -4,7 +4,6 @@
  */
 
 import {
-  changedReview,
   componentBindings,
   decodeClientMessage,
   DeploymentUnavailable,
@@ -73,9 +72,6 @@ const holders = {
 
 /** Only public handler text carries displayable detail. */
 export function refusalMessage(reason: Reason): string {
-  if (reason === changedReview) {
-    return "The action changed. Review it and try again.";
-  }
   switch (reason.class) {
     case "handler":
       return reason.detail || "The pattern refused this action.";
@@ -102,8 +98,8 @@ export function refusalMessage(reason: Reason): string {
         "more.";
     case "evidence":
     case "stale-render":
-      return "The page changed while you pressed. Look again and press once " +
-        "more.";
+      return "The page changed before this action arrived. Check the page and " +
+        "try again.";
     case "budget":
       return reason.detail
         ? `This action reached the limit “${reason.detail.limit}” ` +

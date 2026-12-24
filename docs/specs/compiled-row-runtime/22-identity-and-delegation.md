@@ -423,7 +423,10 @@ to enter on a device, and IDENT-10 alone would let them link none.
      link's role, and it has no role in a space a link does not cover.
   2. A read is admitted when the first issuer may make it and the label
      of what is read is within each link's bound on reads.
-  3. An event is admitted when its verb is covered by each link.
+  3. An event is admitted when its verb is covered by each link. An event that
+     a rule sends because of an admitted event needs no verb in the scope of a
+     link: the pattern decides what the admitted verb leads to. Points 1 and 2
+     apply to it.
   4. Its user-scope partition is the first issuer's.
 
   An entry for the delegate in a member relation adds nothing to such a
