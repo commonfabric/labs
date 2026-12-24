@@ -722,7 +722,10 @@ mod tests {
         // SQLite alone would read the commits before the one that is cut.
         let copy = root.path().join("copy");
         for file in ["", "-wal", "-synced"] {
-            fs::copy(sidecar(&path, file), sidecar(&copy, file)).unwrap();
+            // Not every platform has a record of what was synced.
+            if sidecar(&path, file).exists() {
+                fs::copy(sidecar(&path, file), sidecar(&copy, file)).unwrap();
+            }
         }
         assert!(!is_unused(&copy).unwrap());
         let wal = fs::read(sidecar(&copy, "-wal")).unwrap();

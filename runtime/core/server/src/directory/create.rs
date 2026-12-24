@@ -1569,8 +1569,8 @@ pub(super) fn abandon_creation(root: &Path, id: SpaceId) -> HostResult<()> {
 }
 
 /// The files in the directory of an unfinished creation, in the order of their
-/// removal. A store does not open without the log that its `-synced` file
-/// describes, so this file goes first.
+/// removal. The log goes first, because without the `-synced` file nothing shows
+/// that a damaged commit at its end was never acknowledged.
 fn creation_files(path: &Path) -> HostResult<Vec<PathBuf>> {
     let mut files = vec![];
     for file in fs::read_dir(path)? {
@@ -1580,7 +1580,7 @@ fn creation_files(path: &Path) -> HostResult<Vec<PathBuf>> {
         }
     }
     files.sort_by_key(|file| {
-        if file.ends_with("space.sqlite-synced") {
+        if file.ends_with("space.sqlite-wal") {
             0
         } else if file.ends_with("space.sqlite") {
             2
@@ -3015,6 +3015,14 @@ fn a_removal_of_an_unfinished_creation_can_stop_after_every_file() -> HostResult
         drop(store);
         fs::remove_dir_all(&data)?;
         fs::rename(&left, &data)?;
+        // It can also leave a commit that never reached the disk whole.
+        let log = data.join("space.sqlite-wal");
+        let mut frames = fs::read(&log)?;
+        let page = u32::from_be_bytes(frames[8..12].try_into()?) as usize;
+        let mut torn = frames[frames.len() - page - 24..].to_vec();
+        *torn.last_mut().unwrap() ^= 1;
+        frames.append(&mut torn);
+        fs::write(&log, frames)?;
 
         let files = creation_files(&data)?;
         assert_eq!(files.len(), 4, "{files:?}");
