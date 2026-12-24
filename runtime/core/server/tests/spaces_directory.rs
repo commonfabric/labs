@@ -498,6 +498,11 @@ async fn t_space_1_a_start_keeps_spaces_whose_registrations_are_missing() {
         if !journals {
             move_tree(&root.join("restore"), &saved.join("restore"));
         }
+        let databases = spaces.map(|(space, _)| {
+            let data = sharded_path(&root.join("data"), space);
+            data.join("space.sqlite")
+        });
+        let content = databases.each_ref().map(|file| fs::read(file).unwrap());
         // Another start finds the same files and gives the same answer.
         for _ in 0..2 {
             let Err(refusal) = Directory::open(&root, policy()) else {
@@ -510,9 +515,9 @@ async fn t_space_1_a_start_keeps_spaces_whose_registrations_are_missing() {
                 let named = refusal.contains(&registration_shard(*space));
                 assert_eq!(named, n + missing >= 2, "{refusal}");
                 assert!(!refusal.contains(&hex(space)), "{refusal}");
-                let data = sharded_path(&root.join("data"), *space);
-                assert!(data.join("space.sqlite").is_file());
             }
+            let found = databases.each_ref().map(|file| fs::read(file).unwrap());
+            assert!(found == content, "A start changed a database");
         }
 
         for name in ["records", "restore"] {

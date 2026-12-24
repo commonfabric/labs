@@ -14,7 +14,7 @@ use std::{
 use commonfabric_core_abi::space::{CreateResult, Genesis};
 use commonfabric_core_exec::space_instance::{self, PrincipalId, SpaceInstance};
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_store::binding::{Error as StoreError, SenderLimits, Store};
+use commonfabric_core_store::binding::{Error as StoreError, SenderLimits, Store, is_unused};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
@@ -1495,7 +1495,7 @@ const CREATION_FILES: [&str; 5] = [
 /// Whether an unregistered space has only the files that its creation writes
 /// before it registers the space. The genesis key is kept once the creation
 /// has finished, the journal's entries begin with the first event, and the
-/// first batch moves the store's positions. A store that does not open is
+/// first batch moves the store's positions. A store that cannot be read is
 /// taken for a space in use.
 pub(super) fn unfinished(root: &Path, id: SpaceId) -> HostResult<bool> {
     let journal = layout::locate(&root.join("restore"), id)?;
@@ -1521,8 +1521,7 @@ pub(super) fn unfinished(root: &Path, id: SpaceId) -> HostResult<bool> {
     if !file.try_exists()? {
         return Ok(files == 0);
     }
-    let positions = Store::open(&file).and_then(|store| store.read(|s| s.image_positions()));
-    Ok(positions.is_ok_and(|p| p == Default::default()))
+    Ok(is_unused(&file).unwrap_or(false))
 }
 
 /// Removes every file of a space whose creation did not finish. The creation
