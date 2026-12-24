@@ -97,7 +97,13 @@ dedicated worker.
 - **CLIENT-10.** Changes that follow from a person's own gesture are applied
   when the core returns them, and are not held for the next frame. Changes
   that come from the server are collected and applied once per frame, or
-  before a gesture where CLIENT-11 requires it.
+  before a gesture where CLIENT-11 requires it. If a view
+  gets a new baseline after a person made a gesture on it, or before the page
+  has painted that baseline, the gesture takes effect as long as its element
+  still stands for the same row and view. It uses the values that the page
+  showed. Otherwise the client refuses it for lack of evidence and tells the
+  person that the action changed. It also refuses a gesture that carries evidence, because
+  the evidence names a delivery that the page no longer shows (CLIENT-65).
 - **CLIENT-11.** A text field's editing state stays in its component. A handle
   carries the field's value in and out under the component's debounce. A
   value that arrives from the core does not replace text a person is

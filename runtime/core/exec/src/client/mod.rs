@@ -9,7 +9,7 @@ use commonfabric_core_kernel::{Atom, Clearance, LabelDictionary, MemoPosition, T
 use crate::{
     Datum, InstalledPlan, Refusal, Value, World,
     cfc::Session,
-    eval::{EvalCounters, Evaluator, EventOrigin},
+    eval::{EvalCounters, Evaluator, EventOrigin, OutputRow},
     render::{self, Change, InstanceRef, RenderBatch},
     subs::{BrowserMounts, Subscription, ViewWindow},
 };
@@ -375,6 +375,30 @@ struct Pending {
     dependencies: Vec<Vec<u8>>,
 }
 
+/// How the host enters the core with a gesture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GestureMode {
+    /// Submits the gesture. The page painted `behind` new baselines
+    /// ([`render::Change::Baseline`]) after the person made it.
+    Commit { behind: u32 },
+    /// Resolves a reviewed invocation without submitting it.
+    Preview,
+}
+
+/// What the page showed at the address of a gesture.
+enum Shown {
+    /// The subscription, plan, template and row of a view that is not embedded.
+    Mount(u32, PlanHash, TemplateId, Option<OutputRow>),
+    /// Only an embedded view can have the address.
+    Embedded,
+    /// The element is gone, or stands for another row or view by now.
+    Outdated,
+}
+
+fn same_row(a: &Option<OutputRow>, b: &Option<OutputRow>) -> bool {
+    a.as_ref().map(|row| row.id) == b.as_ref().map(|row| row.id)
+}
+
 /// The same browser execution path is available to native hosts and WebAssembly.
 #[derive(Default)]
 pub struct BrowserCore {
@@ -387,6 +411,10 @@ pub struct BrowserCore {
     presence: PlanMap<(u32, FieldUse), presence::Entries>,
     watermarks: PlanMap<Vec<u8>, MemoPosition>,
     subscriptions: BrowserMounts,
+    /// The mounts and embedded views before the last paint of a new baseline.
+    /// The page can still show them when a person makes a gesture. The first
+    /// gesture that a person made after that paint drops them.
+    replaced: Option<(BrowserMounts, slots::Trees)>,
     trees: slots::Trees,
     pending: Vec<Pending>,
     session_local: Vec<SessionOverlay>,
@@ -1292,53 +1320,89 @@ impl BrowserCore {
         now_ms: f64,
         publish: impl FnOnce(Submission) -> Result<R, Refusal>,
     ) -> Result<R, Refusal> {
-        self.gesture_with(gesture, now_ms, false, publish)
+        self.gesture_with(gesture, now_ms, GestureMode::Commit { behind: 0 }, publish)
     }
 
     /// A preview resolves a reviewed invocation at the published cut. It
     /// reserves no ordinal and publishes neither a paint nor a pending edit.
+    ///
+    /// The reply is [`render::Change::Outdated`] with no event if a new baseline
+    /// took the element of the gesture away or gave it to another row or view.
+    /// A reviewed gesture gets this reply after any new baseline, because the
+    /// person has not reviewed its values.
     pub fn gesture_with<R>(
         &mut self,
         gesture: Gesture,
         now_ms: f64,
-        preview: bool,
+        mode: GestureMode,
         publish: impl FnOnce(Submission) -> Result<R, Refusal>,
     ) -> Result<R, Refusal> {
         let time = seconds(now_ms)?;
+        let (preview, behind) = match mode {
+            GestureMode::Preview => (true, 0),
+            GestureMode::Commit { behind } => (false, behind),
+        };
         if preview && (self.painted != Some((self.last_sequence, time)) || !self.staged.is_empty())
         {
             return Err(Refusal::Refused);
         }
+        let outdated = || Submission {
+            render: RenderBatch {
+                changes: vec![Change::Outdated],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Gestures arrive in the order in which people made them.
+        if mode == (GestureMode::Commit { behind: 0 }) {
+            self.replaced = None;
+        }
         let mut gesture = gesture;
-        let (id, plan, template, row, child) =
-            if let Some((id, mount)) = self.subscriptions.mounted(&gesture.instance) {
-                if self.snapshots[&id].needs_paint {
-                    return Err(Refusal::Refused);
-                }
-                (id, mount.plan, mount.template, mount.row.clone(), None)
-            } else {
+        let (id, plan, template, row, child) = match self.shown(&gesture.instance, behind, time)? {
+            Shown::Mount(id, plan, template, row) => (id, plan, template, row, None),
+            Shown::Outdated => return publish(outdated()),
+            Shown::Embedded => {
                 let instance = gesture.instance.clone();
-                let mut child = self.trees.event(&mut gesture, &self.plans)?;
-                let snapshot = &self.snapshots[&child.id];
+                let trees = match &self.replaced {
+                    Some((_, trees)) if behind != 0 => trees,
+                    _ => &self.trees,
+                };
+                let Some(mut child) = trees.event(&mut gesture, &self.plans) else {
+                    return publish(outdated());
+                };
+                let Some(snapshot) = self.snapshots.get(&child.id) else {
+                    return publish(outdated());
+                };
                 let now = time
                     .max(i64::try_from(snapshot.policy.time).map_err(|_| Refusal::InvalidInput)?);
-                if snapshot.deadlines.needs_refresh(now) {
+                let refresh = snapshot.deadlines.needs_refresh(now);
+                // Only a deadline can have changed what the page shows.
+                let expired = behind == 0 && snapshot.deadlines.painted_at.is_some();
+                if refresh || behind != 0 {
                     // Resolve the same mount through its current ancestors. Keep
                     // the repaint unpublished until the submission succeeds.
-                    let (_, trees, _) = self.prepare_tick(time, Some(child.id))?;
+                    let next;
+                    let trees = if refresh {
+                        next = self.prepare_tick(time, Some(child.id))?.1;
+                        &next
+                    } else {
+                        &self.trees
+                    };
                     gesture.instance = instance;
-                    let current = trees
-                        .event(&mut gesture, &self.plans)
-                        .map_err(|_| Refusal::Refused)?;
-                    if current.id != child.id
-                        || current.plan != child.plan
-                        || current.instance != child.instance
-                        || current.projected != child.projected
-                        || current.binding != child.binding
-                    {
-                        return Err(Refusal::Refused);
+                    let current = trees.event(&mut gesture, &self.plans).filter(|current| {
+                        current.id == child.id
+                            && current.plan == child.plan
+                            && current.instance == child.instance
+                            && current.projected == child.projected
+                            && current.binding == child.binding
+                            && same_row(&current.row, &child.row)
+                    });
+                    match current {
+                        // The arguments come from the row that the page showed.
+                        Some(current) => child.world = current.world,
+                        None if expired => return Err(Refusal::Refused),
+                        None => return publish(outdated()),
                     }
-                    child = current;
                 }
                 (
                     child.id,
@@ -1347,7 +1411,8 @@ impl BrowserCore {
                     child.row.take(),
                     Some(child),
                 )
-            };
+            }
+        };
         let browser = self.session.clone().ok_or(Refusal::Missing)?;
         let mut request = self.snapshots[&id].request.clone();
         let installed = self.plans[&plan].clone();
@@ -1374,8 +1439,12 @@ impl BrowserCore {
             }
             (binding, None)
         };
-        if preview && !matches!(binding.target, EventBindingTarget::Reviewed { .. }) {
+        let reviewed = matches!(binding.target, EventBindingTarget::Reviewed { .. });
+        if preview && !reviewed {
             return Err(Refusal::Refused);
+        }
+        if reviewed && (behind != 0 || self.snapshots[&id].needs_paint) {
+            return publish(outdated());
         }
         let session_local = binding.prediction == Prediction::SessionLocal;
         if !session_local && self.pending.len() >= MAX_PENDING {
@@ -1814,6 +1883,41 @@ impl BrowserCore {
         Ok(reply)
     }
 
+    /// Finds the view and the row that the page showed at `instance` to the
+    /// person who made a gesture. A new baseline, painted or not, must have
+    /// kept both there.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn shown(&mut self, instance: &InstanceRef, behind: u32, time: i64) -> Result<Shown, Refusal> {
+        let page = match (behind, &self.replaced) {
+            (0, _) => &self.subscriptions,
+            (1, Some((replaced, _))) => replaced,
+            _ => return Ok(Shown::Outdated),
+        };
+        let Some((id, mount)) = page.mounted(instance) else {
+            return Ok(Shown::Embedded);
+        };
+        let (plan, template, row) = (mount.plan, mount.template, mount.row.clone());
+        let Some(snapshot) = self.snapshots.get(&id) else {
+            return Ok(Shown::Outdated);
+        };
+        let unpainted = snapshot.needs_paint;
+        if behind != 0 || unpainted {
+            let next;
+            let current = if unpainted {
+                next = self.prepare_tick(time, Some(id))?.0;
+                &next
+            } else {
+                &self.subscriptions
+            };
+            if !current.mounted(instance).is_some_and(|(owner, now)| {
+                (owner, now.plan, now.template) == (id, plan, template) && same_row(&now.row, &row)
+            }) {
+                return Ok(Shown::Outdated);
+            }
+        }
+        Ok(Shown::Mount(id, plan, template, row))
+    }
+
     /// The second at which the current subscriptions next change with no message:
     /// a row or label expires, or a period ends that a view reads (T-VIEW-20).
     /// A plan that no subscription shows any more still counts. The wake then
@@ -1879,15 +1983,24 @@ impl BrowserCore {
         publish: impl FnOnce(BrowserBatch) -> Result<R, Refusal>,
     ) -> Result<R, Refusal> {
         let time = seconds(now_ms)?;
-        let (subscriptions, trees, batch) = self.prepare_tick(time, None)?;
+        let (subscriptions, trees, mut batch) = self.prepare_tick(time, None)?;
+        let replacing = self.snapshots.values().any(|s| s.needs_paint);
+        if replacing {
+            batch.roots.changes.push(Change::Baseline);
+        }
         let result = publish(batch)?;
         for snapshot in self.snapshots.values_mut() {
             snapshot.needs_paint = false;
             snapshot.deadlines.painted_at = Some(time);
         }
         self.painted = Some((self.last_sequence, time));
-        self.trees = trees;
-        self.subscriptions = subscriptions;
+        let page = (
+            std::mem::replace(&mut self.subscriptions, subscriptions),
+            std::mem::replace(&mut self.trees, trees),
+        );
+        if replacing {
+            self.replaced = Some(page);
+        }
         #[cfg(test)]
         self.reconcile_local_models();
         self.staged.clear();

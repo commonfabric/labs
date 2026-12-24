@@ -1,0 +1,328 @@
+//! Checks what a gesture reaches when a view got a new baseline after the page
+//! painted what the person saw (CLIENT-10).
+
+use super::*;
+use commonfabric_core_ir::identity::Id;
+use commonfabric_core_store::schema::Value as Stored;
+
+/// Shows a button with the number of each card, or only of the first card. A
+/// press sends the number.
+fn cards(list: bool) -> ExecutablePlan {
+    let mut plan = fixture();
+    let button = scan_template(&mut plan, REL, ROW);
+    button.prediction = Prediction::ConfirmedOnly;
+    button.arguments = [(KEY, EventArgument::Column { field: KEY })].into();
+    if list {
+        let item = TemplateId(1);
+        let root = plan.templates.get_mut(&TemplateId(0)).unwrap();
+        let list = TemplateDef {
+            view: VIEW,
+            holes: Default::default(),
+            root: TemplateNode::List {
+                view: VIEW,
+                item,
+                key: ElementIdentity::Input { from: NodeId(0) },
+                window: Window {
+                    order: [OrderColumn::InputOrder, OrderColumn::RowIdentity]
+                        .map(|column| OrderKey {
+                            column,
+                            direction: Direction::Ascending,
+                        })
+                        .into(),
+                    anchor: WindowAnchor::Start,
+                    direction: Direction::Ascending,
+                    offset: None,
+                    count: QueryArgument::Constant { id: ConstantId(0) },
+                },
+            },
+        };
+        let button = std::mem::replace(root, list);
+        plan.templates.insert(item, button);
+    }
+    verify_plan(&plan).unwrap();
+    plan
+}
+
+/// Makes the first button of `plan` ask for a review of its number.
+fn reviewed(plan: &mut ExecutablePlan) {
+    plan.interface.reviewed_writers.insert(HANDLER);
+    plan.policies
+        .insert(PolicyId(0), review_policy(atom_kind::REVIEWED_HANDLER));
+    let text = plan_type(plan, TypeDef::String);
+    let label = |value: &str| Literal::String {
+        value: value.into(),
+    };
+    let action = plan_constant(plan, text, label("Confirm"));
+    let surface = plan_constant(plan, text, label("Review"));
+    let TemplateNode::Element {
+        events, attributes, ..
+    } = &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
+    else {
+        unreachable!()
+    };
+    for (name, value) in [
+        ("data-ui-pattern", surface),
+        ("data-ui-event-integrity", surface),
+        ("data-ui-action", action),
+    ] {
+        attributes.insert(name.into(), Attribute::Constant { value });
+    }
+    events.get_mut(&"click".into()).unwrap().target = EventBindingTarget::Reviewed {
+        handler: HANDLER,
+        node: 0,
+        discloses: [HoleId(0)].into(),
+    };
+    verify_plan(plan).unwrap();
+}
+
+/// The message that a server sends for a subscription. Each card has an ID and
+/// a number.
+fn view(plan: &ExecutablePlan, sequence: u64, cards: &[(u8, i64)]) -> First {
+    let mut first = baseline(plan);
+    first.sequence = sequence;
+    first.policy.bindings = plan.policies.keys().map(|&policy| (policy, 0)).collect();
+    first.rows = (1u64..)
+        .zip(cards)
+        .map(|(place, &(id, number))| {
+            let mut card = confirmed(id, 1);
+            card.row.occurrence = Some(place.to_be_bytes().to_vec());
+            card.row.fields = [(KEY.0, Stored::Int(number))].into();
+            card
+        })
+        .collect();
+    first
+}
+
+/// A page that shows the first card with the number 7, and its button.
+fn page(plan: &ExecutablePlan, cards: &[(u8, i64)]) -> (BrowserCore, u32) {
+    let mut core = BrowserCore::default();
+    core.first(view(plan, 1, cards)).unwrap();
+    let paint = core.tick(0.).unwrap();
+    assert!(!paint.changes.contains(&Change::Baseline));
+    (core, hole(&paint, 7))
+}
+
+fn press(core: &mut BrowserCore, button: u32, behind: u32) -> Submission {
+    core.gesture_with(click(button), 0., GestureMode::Commit { behind }, Ok)
+        .unwrap()
+}
+
+/// The number that a press sends, or nothing if the core says that the page
+/// changed.
+fn sent(submission: &Submission) -> Option<i64> {
+    let Some(event) = &submission.event else {
+        assert_eq!(submission.render.changes, [Change::Outdated]);
+        return None;
+    };
+    let Value::Int(number) = *event.arguments[&KEY.0].value else {
+        panic!("a card has a number")
+    };
+    Some(number)
+}
+
+#[test]
+fn a_press_acts_on_the_card_that_the_page_showed_or_on_none() {
+    for (list, before, after, expected) in [
+        (true, &[(1, 7), (2, 9)][..], &[(1, 7), (2, 9)][..], Some(7)),
+        (true, &[(1, 7), (2, 9)], &[(2, 9), (1, 7)], Some(7)),
+        (true, &[(1, 7), (2, 9)], &[(3, 5), (1, 7)], Some(7)),
+        // The press sends the number that the person saw.
+        (true, &[(1, 7), (2, 9)], &[(1, 8), (2, 9)], Some(7)),
+        (true, &[(1, 7), (2, 9)], &[(2, 9)], None),
+        (true, &[(1, 7), (2, 9)], &[(2, 7)], None),
+        (true, &[(1, 7)], &[], None),
+        // Without a list, the button stays and can show another card.
+        (false, &[(1, 7)], &[(1, 7)], Some(7)),
+        (false, &[(1, 7)], &[(2, 9)], None),
+        (false, &[(1, 7)], &[], None),
+    ] {
+        let plan = cards(list);
+        for painted in [false, true] {
+            let (mut core, button) = page(&plan, before);
+            core.first(view(&plan, 2, after)).unwrap();
+            if painted {
+                let paint = core.tick(0.).unwrap();
+                assert!(paint.changes.contains(&Change::Baseline));
+            }
+            let submission = press(&mut core, button, painted.into());
+            let case = format!("{list} {before:?} {after:?} {painted}");
+            assert_eq!(sent(&submission), expected, "{case}");
+            if let Some(event) = submission.event {
+                assert_eq!(event.owning_row, Some([1; 32]), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn two_presses_in_a_row_each_send_one_event() {
+    let plan = cards(true);
+    let (mut core, button) = page(&plan, &[(1, 7), (2, 9)]);
+    core.first(view(&plan, 2, &[(1, 7), (2, 9)])).unwrap();
+    // The reply to the first press paints the new baseline. The second press
+    // was made before this reply arrived.
+    for behind in [0, 1] {
+        let submission = press(&mut core, button, behind);
+        let paints = submission.render.changes.contains(&Change::Baseline);
+        assert_eq!(paints, behind == 0);
+        assert_eq!(sent(&submission), Some(7));
+        let ordinal = u64::from(behind) + 1;
+        assert!(
+            submission
+                .event
+                .unwrap()
+                .id
+                .ends_with(&ordinal.to_le_bytes())
+        );
+    }
+    // The person made the next press on the new baseline.
+    assert_eq!(sent(&press(&mut core, button, 0)), Some(7));
+    assert_eq!(sent(&press(&mut core, button, 1)), None);
+}
+
+/// The host can queue a frame while the first press is still in the worker.
+#[test]
+fn a_frame_between_two_presses_does_not_lose_the_second() {
+    let plan = cards(true);
+    let (mut core, button) = page(&plan, &[(1, 7), (2, 9)]);
+    core.first(view(&plan, 2, &[(1, 7), (2, 9)])).unwrap();
+    assert_eq!(sent(&press(&mut core, button, 0)), Some(7));
+    core.tick(0.).unwrap();
+    assert_eq!(sent(&press(&mut core, button, 1)), Some(7));
+}
+
+#[test]
+fn a_press_in_an_embedded_view_acts_on_the_card_that_it_showed_or_on_none() {
+    use commonfabric_core_exec::render::Command;
+
+    let mut child = cards(false);
+    child.header.lineage = LineageId([7; 32]);
+    let hash = executable_hash(&child).unwrap();
+    let mut parent = fixture();
+    scan_template(&mut parent, REL, ROW);
+    let sub_plan = SubPlanUseId(0);
+    parent.sub_plans.insert(
+        sub_plan,
+        SubPlanUse {
+            site: SiteId([3; 32]),
+            mode: SubPlanMode::Once,
+            target: SubPlanTarget::Plan { hash },
+            bindings: Default::default(),
+        },
+    );
+    let TemplateNode::Element { children, .. } =
+        &mut parent.templates.get_mut(&TemplateId(0)).unwrap().root
+    else {
+        unreachable!()
+    };
+    children.push(TemplateNode::Application {
+        sub_plan,
+        bindings: Default::default(),
+    });
+    // The embedded view shows one card with the given ID and number, or is gone.
+    let page = |sequence, card: Option<(u8, i64)>| {
+        let mut first = view(&parent, sequence, &[(1, 7)]);
+        first.plans.push(PlanBytes {
+            hash,
+            bytes: encode_executable(&child).unwrap(),
+        });
+        let mounts = card.map(|(id, number)| {
+            let number = views::Field {
+                wrapped: false,
+                reason: None,
+                value: Some(Stored::Int(number)),
+                labels: vec![Label::default()],
+                references: Default::default(),
+            };
+            let mut output = views::Output::default();
+            output.rows.push(views::Row {
+                id: Id::from_bytes([id; 32]),
+                label: Label::default(),
+                fields: [(KEY.0, number)].into(),
+            });
+            views::Mount {
+                parent: 0,
+                template: TemplateId(0),
+                row: Id::from_bytes([1; 32]),
+                slot: 0,
+                instance: Id::from_bytes([4; 32]),
+                plan: hash,
+                view: VIEW,
+                changes: views::diff(&Default::default(), &[((VIEW, 0), output)].into()),
+            }
+        });
+        first.policy.mounts = Some(mounts.into_iter().collect());
+        first
+    };
+    for (after, expected) in [
+        (Some((7, 7)), Some(7)),
+        (Some((7, 8)), Some(7)),
+        (Some((9, 9)), None),
+        (None, None),
+    ] {
+        for painted in [false, true] {
+            let mut core = BrowserCore::default();
+            core.first(page(1, Some((7, 7)))).unwrap();
+            let shown = core.tick_composed(0.).unwrap();
+            let button = shown.children.iter().find_map(|command| match command {
+                Command::MountSlot { instance, .. } => Some(*instance),
+                _ => None,
+            });
+            core.first(page(2, after)).unwrap();
+            if painted {
+                core.tick_composed(0.).unwrap();
+            }
+            let submission = press(&mut core, button.unwrap(), painted.into());
+            assert_eq!(sent(&submission), expected, "{after:?} {painted}");
+        }
+    }
+}
+
+#[test]
+fn a_press_that_two_new_baselines_overtook_is_refused() {
+    let plan = cards(true);
+    let (mut core, button) = page(&plan, &[(1, 7)]);
+    for sequence in [2, 3] {
+        core.first(view(&plan, sequence, &[(1, 7)])).unwrap();
+        core.tick(0.).unwrap();
+    }
+    assert_eq!(sent(&press(&mut core, button, 2)), None);
+    assert_eq!(sent(&press(&mut core, button, 1)), Some(7));
+}
+
+#[test]
+fn a_reviewed_press_needs_a_person_who_saw_the_new_baseline() {
+    let mut plan = cards(false);
+    reviewed(&mut plan);
+    for painted in [false, true] {
+        let (mut core, button) = page(&plan, &[(1, 7)]);
+        assert_eq!(sent(&press(&mut core, button, 0)), Some(7));
+        core.first(view(&plan, 2, &[(1, 7)])).unwrap();
+        if painted {
+            core.tick(0.).unwrap();
+        }
+        assert_eq!(sent(&press(&mut core, button, painted.into())), None);
+        core.tick(0.).unwrap();
+        assert_eq!(sent(&press(&mut core, button, 0)), Some(7));
+    }
+}
+
+#[test]
+fn a_paint_that_cannot_be_published_keeps_the_page() {
+    let plan = cards(false);
+    let (mut core, button) = page(&plan, &[(1, 7)]);
+    let fail = |core: &mut BrowserCore| {
+        let failed = core.tick_with(0., |_| Err::<(), _>(Refusal::Limit));
+        assert_eq!(failed, Err(Refusal::Limit));
+    };
+    core.first(view(&plan, 2, &[(2, 9)])).unwrap();
+    fail(&mut core);
+    assert_eq!(sent(&press(&mut core, button, 0)), None);
+    core.tick(0.).unwrap();
+    core.first(view(&plan, 3, &[(2, 9)])).unwrap();
+    fail(&mut core);
+    let submission = press(&mut core, button, 0);
+    assert_eq!(sent(&submission), Some(9));
+    let card = Id::from_bytes([2; 32]);
+    assert_eq!(submission.event.unwrap().owning_row, Some(*card.as_bytes()));
+}

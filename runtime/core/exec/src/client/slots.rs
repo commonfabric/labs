@@ -137,11 +137,13 @@ impl Trees {
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
+    /// Finds the event binding of a gesture in an embedded view. Returns nothing
+    /// if no embedded view shows its element any more.
     pub fn event(
         &self,
         gesture: &mut Gesture,
         plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
-    ) -> Result<EventSource, Refusal> {
+    ) -> Option<EventSource> {
         let target = explicit(&mut gesture.instance);
         let (id, tree, local) = 'resolve: {
             for (&id, tree) in &self.trees {
@@ -151,11 +153,11 @@ impl Trees {
                     }
                 }
             }
-            return Err(Refusal::Missing);
+            return None;
         };
         *target = local;
         if let Some(windows) = &tree.windows {
-            return windows.event(gesture, plans, id).ok_or(Refusal::Refused);
+            return windows.event(gesture, plans, id);
         }
         for hash in tree.active.iter().map(|c| c.hash).collect::<PlanSet<_>>() {
             let plan = plans[&hash].verified();
@@ -163,9 +165,8 @@ impl Trees {
                 let context = tree
                     .active
                     .iter()
-                    .find(|c| c.hash == hash && &c.key == key)
-                    .ok_or(Refusal::Missing)?;
-                return Ok(EventSource {
+                    .find(|c| c.hash == hash && &c.key == key)?;
+                return Some(EventSource {
                     id,
                     plan: hash,
                     instance: context.instance.clone(),
@@ -176,7 +177,7 @@ impl Trees {
                 });
             }
         }
-        Err(Refusal::Refused)
+        None
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -318,7 +319,10 @@ impl Trees {
                     Change::ListMove { list, .. }
                     | Change::ListRemove { list, .. }
                     | Change::Rekey { list, .. } => id(explicit(&mut list.instance))?,
-                    Change::Refused { .. } | Change::Threw { .. } => {}
+                    Change::Refused { .. }
+                    | Change::Baseline
+                    | Change::Outdated
+                    | Change::Threw { .. } => {}
                 },
             }
             out.push(command);
