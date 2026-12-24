@@ -4235,6 +4235,26 @@ async fn upgrade(
 }
 
 async fn call_connect(server: &Server, dir: &Path, space: Space, app: Space, card: Space) {
+    let address = format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&card.0),
+        hex::encode(card.1)
+    );
+    let argument = serde_json::json!({"card":address});
+    let reply = call_verb(server, dir, (space, app.1), "connect", argument, app.1).await;
+    assert_eq!(reply["status"], "committed", "{reply}");
+}
+
+/// Calls a verb of an instance without a page.
+async fn call_verb(
+    server: &Server,
+    dir: &Path,
+    (space, app): (Space, [u8; 32]),
+    name: &str,
+    argument: serde_json::Value,
+    event: [u8; 32],
+) -> serde_json::Value {
     use commonfabric_core_client::{Client, Credentials, Entity, Journal, at, parse_lenient};
     let credentials = Credentials {
         signer: key(1),
@@ -4242,25 +4262,117 @@ async fn call_connect(server: &Server, dir: &Path, space: Space, app: Space, car
         scope: None,
         deployment: Some(key(99).did().clone()),
     };
-    let journal = Journal(dir.join("connect-journal"));
+    let journal = Journal(dir.join("verb-journal"));
     let url = format!("ws://{}", server.addr);
     let mut client = Client::connect(&url, Arc::new(credentials), journal, None)
         .await
         .unwrap();
-    let base = parse_lenient(&format!("cf://{}/{}", server.addr, did(&space.0)), None).unwrap();
-    let entity = |id| Entity::Row(id);
-    let card = at(&base, entity(card.1), vec![]).unwrap().to_string();
-    let verb = at(&base, entity(app.1), vec!["connect".into()]).unwrap();
-    let reply = client
-        .call(
-            &verb,
-            serde_json::json!({"card":card}),
-            [77; 32],
-            &mut |_| Ok(false),
-        )
+    let base = format!("cf://{}/{}", server.addr, did(&space.0));
+    let base = parse_lenient(&base, None).unwrap();
+    let verb = at(&base, Entity::Row(app), vec![name.into()]).unwrap();
+    client
+        .call(&verb, argument, event, &mut |_| Ok(false))
         .await
-        .unwrap();
-    assert_eq!(reply["status"], "committed", "{reply}");
+        .unwrap()
+}
+
+// VIEW-80, VIEW-84. A provider that no longer has what a reader declares is
+// unavailable to it, in the same space and in another one. The rest of the
+// page stays, no handler that uses the provider runs, and the page recovers.
+#[tokio::test]
+async fn a_page_stays_when_its_provider_drops_an_export() {
+    let (dir, server, mut owner, [near, _, far]) = three_spaces().await;
+    let mut n = 0;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    let provider = r#"
+import {pattern,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({
+    heading:s.title, name:s.title, detail:(q:{prefix:string})=>q.prefix+s.title, [UI]: <p>{s.title}</p>
+}));
+"#;
+    let named = ("{heading:string;name:string}", "s.card.heading");
+    let queried = (
+        "{heading:string;detail:(q:{prefix:string})=>string}",
+        r#"s.card.detail({prefix:""})"#,
+    );
+    let mut wrong = vec![];
+    for ((contract, value), old, new) in [
+        (named, "name:s.title,", ""),
+        (named, "name:s.title,", "name:7,"),
+        (queried, "detail:(q:{prefix:string})=>q.prefix+s.title,", ""),
+    ] {
+        let reader = r#"
+import {handler,isUnavailable,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Card = CONTRACT;
+type State = {card?:InstanceRef<Card>;note:string};
+const connect = handler<{card:InstanceRef<Card>},Pick<State,"card">>(({card},s)=>{s.card=card;});
+const take = handler<void,State>((_,s)=>{s.note=s.card===undefined ? "none" : s.card.heading;});
+export const Page = pattern((s:PatternState<State>)=>({
+    connect:connect(s), take:take(s), [UI]: <div>
+        <p>{s.card===undefined ? "none" : isUnavailable(VALUE) ? "gone" : VALUE}</p><i>{s.note}</i>
+    </div>
+}));
+"#
+        .replace("CONTRACT", contract)
+        .replace("VALUE", value);
+        let mut cards = pattern(&mut owner, near, provider, next()).await;
+        let card = instance(&mut owner, near, &cards, next(), &[("title", text("Tea"))]).await;
+        let mut pages = vec![];
+        for space in [near, far] {
+            let page = pattern(&mut owner, space, &reader, next()).await;
+            let inputs = [("note", text("here"))];
+            let app = instance(&mut owner, space, &page, next(), &inputs).await;
+            call_connect(&server, dir.path(), space, app, card).await;
+            pages.push((app, page));
+        }
+        // In the other space, a new page can be refused for a moment after a
+        // save, so an open one tells when the space can read the provider.
+        let mut live = watch(&server, 1, pages[1].0, &pages[1].1, "Tea").await;
+        for (revision, source, title, present, absent) in [
+            (1, provider.replace(old, new), "Milk", "gone", "Tea"),
+            (2, provider.to_owned(), "Oats", "Oats", "gone"),
+        ] {
+            let updated = upgrade(&mut owner, near, &source, &cards, next(), revision).await;
+            let SaveResult::Accepted { lock, .. } = updated else {
+                panic!("{updated:?}")
+            };
+            cards = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+            // An open page in another space hears of a change to the rows.
+            bind_title(&mut owner, near, card.1, &cards, next(), text(title)).await;
+            updates(&mut live, present).await;
+            for (app, page) in &pages {
+                let place = (new, app.0 == near.0, present);
+                let reply = open(&server, 1, *app, page).await;
+                let ServerMessage::First(first) = reply else {
+                    wrong.push((place, format!("{reply:?}")));
+                    continue;
+                };
+                let table = [first.rows, first.dictionaries.identifiers].concat();
+                for (part, shown) in [("here", true), (present, true), (absent, false)] {
+                    if contains_value(&table, text(part)) != shown {
+                        wrong.push((place, part.into()));
+                    }
+                }
+                if present == "gone" {
+                    let event = [100 + next(); 32];
+                    let space = if app.0 == near.0 { near } else { far };
+                    let argument = serde_json::json!({});
+                    let target = (space, app.1);
+                    let reply = call_verb(&server, dir.path(), target, "take", argument, event);
+                    let reply = reply.await;
+                    println!("{place:?} {reply}");
+                    if reply["status"] == "committed" {
+                        wrong.push((place, reply.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
 }
 
 // DATA-34, XSPACE-38. A reader selects the fields it declares by name, at

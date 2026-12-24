@@ -1548,6 +1548,21 @@ impl Execution<'_> {
     }
 }
 
+/// Marks one member of an instance as refused.
+pub(crate) fn unavailable_member(
+    world: &mut World,
+    slot: (
+        Id,
+        InterfaceId,
+        Option<commonfabric_core_ir::plan::ExportFieldId>,
+    ),
+    mark: commonfabric_core_kernel::TimedLabel,
+) {
+    world.member_values.remove(&slot);
+    let missing = commonfabric_core_exec::Datum::new(Value::Bool(true), mark);
+    world.member_unavailable.insert(slot, missing);
+}
+
 pub(crate) fn unavailable_instance(
     world: &mut World,
     plan: &ExecutablePlan,
@@ -1816,6 +1831,22 @@ impl Live {
             }
             let provider = Program::load(self, &target)?;
             let pd = provider.declaration();
+            let delegated = target.plan.interface.delegate.is_some();
+            let (edges, unfit): (Vec<_>, Vec<_>) =
+                edges.into_iter().partition(|(_, _, interface, _)| {
+                    delegated || d.plan.accepts_slot(*interface, &pd.plan)
+                });
+            for (_, _, interface, mark) in unfit {
+                crate::exec_core::diagnostics::unfit(d.plan.hash(), target.hash);
+                let reason = UnavailableReason::Refused;
+                unavailable_instance(&mut host.world, &d.plan, id, interface, mark, reason);
+                program
+                    .external_arguments(id, interface, &mut host.world)
+                    .ok()?;
+            }
+            if edges.is_empty() {
+                continue;
+            }
             let mut execution = self.execution();
             execution.render_positions = current.historical.as_ref().map(|render| render.positions);
             let mut nested = execution.composed(
@@ -1867,11 +1898,7 @@ impl Live {
                             .ok()?
                         else {
                             let slot = (id, interface, Some(export));
-                            host.world.member_values.remove(&slot);
-                            host.world.member_unavailable.insert(
-                                slot,
-                                commonfabric_core_exec::Datum::new(Value::Bool(true), mark.clone()),
-                            );
+                            unavailable_member(&mut host.world, slot, mark.clone());
                             continue;
                         };
                         groups
@@ -1947,26 +1974,40 @@ impl Live {
                                 }
                             }
                         }
-                        owner_frame
-                            .project_reference(
-                                &d.plan,
-                                crate::exec_core::composition::ReferenceSite {
-                                    selected: Some(fields),
-                                    handle: id,
-                                    interface,
-                                    label: mark.clone(),
-                                    audience: current.labels.public(),
-                                    role: peer.access(self)?,
-                                },
-                                &declaration,
-                                || selected.query_plan(None),
-                                &self.application.identity,
-                                &mut current.labels,
-                                None,
-                                &mut host.world,
-                                &host.session,
-                            )
-                            .ok()?;
+                        let members = fields.fields.clone();
+                        let projected = owner_frame.project_reference(
+                            &d.plan,
+                            crate::exec_core::composition::ReferenceSite {
+                                selected: Some(fields),
+                                handle: id,
+                                interface,
+                                label: mark.clone(),
+                                audience: current.labels.public(),
+                                role: peer.access(self)?,
+                            },
+                            &declaration,
+                            || selected.query_plan(None),
+                            &self.application.identity,
+                            &mut current.labels,
+                            None,
+                            &mut host.world,
+                            &host.session,
+                        );
+                        match projected {
+                            Ok(()) => {}
+                            Err(error) if error.is::<crate::exec_core::composition::Unfit>() => {
+                                crate::exec_core::diagnostics::unfit(d.plan.hash(), installed.hash);
+                                for field in members {
+                                    exports.remove(&(id, interface, field));
+                                    unavailable_member(
+                                        &mut host.world,
+                                        (id, interface, Some(field)),
+                                        mark.clone(),
+                                    );
+                                }
+                            }
+                            Err(_) => return None,
+                        }
                         providers.insert(Id::from_bytes(owner), selected);
                     }
                     if let Some(input) = input {

@@ -109,6 +109,21 @@ pub(crate) fn provider(error: &(dyn Error + 'static)) {
     report(None, None, "composition", "provider", error);
 }
 
+/// Reports an instance that lacks what its reader requires (VIEW-80). The page
+/// shows only a gap.
+pub(crate) fn unfit(reader: PlanHash, provider: PlanHash) {
+    eprintln!("{}", unfit_line(reader, provider));
+}
+
+fn unfit_line(reader: PlanHash, provider: PlanHash) -> String {
+    let short = |plan: PlanHash| crate::auth::hex(&plan.0[..6]);
+    format!(
+        "Instance unavailable plan={} provider={} reason=shape",
+        short(reader),
+        short(provider)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,6 +143,10 @@ mod tests {
         assert_eq!(
             describe(&failure),
             "Execution refused phase=projection step=pack plan=abababababab view=1 error=Refused"
+        );
+        assert_eq!(
+            unfit_line(PlanHash([0xab; 32]), PlanHash([0xcd; 32])),
+            "Instance unavailable plan=abababababab provider=cdcdcdcdcdcd reason=shape"
         );
         let private = std::io::Error::other("private row value");
         assert_eq!(

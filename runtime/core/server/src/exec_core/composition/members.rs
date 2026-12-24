@@ -66,7 +66,7 @@ pub(crate) fn transfer_export(
 }
 
 /// A spread can expose fields and methods from different providers.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct MemberSelection {
     pub fields: BTreeSet<ExportFieldId>,
     pub queries: BTreeSet<ExportQueryId>,
@@ -121,6 +121,19 @@ impl ReferenceSite {
             })
     }
 }
+
+/// The provider lacks something that its reader requires, or has it with
+/// another type. It is then unavailable to that reader (VIEW-80).
+#[derive(Debug)]
+pub(crate) struct Unfit;
+
+impl std::fmt::Display for Unfit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Provider does not fit its reader")
+    }
+}
+
+impl std::error::Error for Unfit {}
 
 impl Declaration<'_> {
     /// Match a stored occurrence against the provider's current or former
@@ -295,13 +308,13 @@ impl Frame {
         let mut queries = Vec::new();
         for (id, contract) in site.methods(reader) {
             if site.selected.is_some() && reader.member_query(contract, &provider.plan).is_none() {
-                return Err("Mismatched provider query".into());
+                return Err(Unfit.into());
             }
             queries.push(Member::Method(id));
         }
         for (id, field) in site.windows(reader) {
             if reader.array_result(field, &provider.plan).is_none() {
-                return Err("Mismatched window source".into());
+                return Err(Unfit.into());
             }
             queries.push(Member::Window(id));
         }
@@ -384,7 +397,7 @@ impl Frame {
             label,
         } = site;
         if selected.is_none() && !reader.accepts_slot(interface, provider) {
-            return Err("Mismatched instance".into());
+            return Err(Unfit.into());
         }
         if !role.can_read() {
             return Err("Unavailable instance".into());
@@ -477,14 +490,14 @@ impl Frame {
                 } else if is_optional {
                     Ok(Datum::new(Value::Undefined, label.clone()))
                 } else if column.is_none() {
-                    return Err("Missing export field".into());
+                    return Err(Unfit.into());
                 } else {
-                    return Err("Mismatched export".into());
+                    return Err(Unfit.into());
                 }
             } else if is_optional {
                 Ok(Datum::new(Value::Undefined, label.clone()))
             } else {
-                return Err("Missing required export".into());
+                return Err(Unfit.into());
             };
             let value = match value {
                 Ok(datum)

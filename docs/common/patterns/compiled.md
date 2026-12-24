@@ -284,20 +284,23 @@ server. Export a single array value for a reader there.
 Match record fields by name. A provider can export more fields than the reader
 uses in a record, also inside a list, an optional value, a value that can be
 `null` or the values of a map. It can add a field later without a change to its
-readers. A reader stops working when the provider removes or renames a field the
-reader declares, or changes its type. The lock has an entry for the exported
-value and none for the fields inside it, so `--rename` cannot name such a field.
-`cf check` and `cf save` refuse such an update when a reader in the same space
-was bound with `instantiate` or `cf bind`. They do not see a reader in another
-space, or one whose reference a handler stored. A read there returns `not-found`
-once the field is gone, or `undefined` when the reader declares the exported
-value as optional. Tuples and the members of a tagged union are matched whole,
-so adding a field to one member stops its readers in the same way. A wish also
-matches whole records. Keep the order and the tags of a union's members when you
-change it: a reader tells the members apart by their order. No check finds a new
-tag, or a swap of members whose fields have the same types. When a field of an
-exported record cannot be computed, a reader on the same server still gets the
-other fields. A reader on another server gets no part of the record.
+readers. A reader stops working when the provider removes or renames a field
+the reader declares, or changes its type. The lock has an entry for the
+exported value and none for the fields inside it, so `--rename` cannot name
+such a field. `cf check` and `cf save` refuse such an update when a reader in
+the same space was bound with `instantiate` or `cf bind`. They do not see a
+reader in another space, or one whose reference a handler stored. Once the
+field is gone, the whole provider is unavailable to that reader, with all its
+fields and queries, until the provider has the field again. Test what you read
+with `isUnavailable` to keep the rest of the page. When the reader declares the
+exported value as optional, it reads `undefined` instead. Tuples and the
+members of a tagged union are matched whole, so adding a field to one member
+stops its readers in the same way. A wish also matches whole records. Keep the
+order and the tags of a union's members when you change it: a reader tells the
+members apart by their order. No check finds a new tag, or a swap of members
+whose fields have the same types. When a field of an exported record cannot be
+computed, a reader on the same server still gets the other fields. A reader on
+another server gets no part of the record.
 
 To publish records from a stored collection, select their
 fields, for example with `state.items.map(item => ({ title: item.title }))`.
@@ -329,6 +332,8 @@ when the reader has no access to it or the provider fails. For example,
 `isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the
 rest of the page. Without the test, the whole page is unavailable to a reader
 who has no access. If the provider failed, only what shows the title is empty.
+The same test works for the result of a query, as in
+`isUnavailable(state.board.detail(page))`.
 
 The provider can be in a space on another server, whose value takes a moment to
 arrive. `isSyncing(state.board.title)` is true while the value is loading and

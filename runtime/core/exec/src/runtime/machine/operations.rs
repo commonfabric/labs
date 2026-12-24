@@ -664,11 +664,30 @@ impl Machine<'_, '_, '_> {
                                     .get(&slot)
                                     .filter(|_| kind == LibraryOpId::MEMBER_WINDOW);
                                 let Some(array) = array else {
-                                    // VIEW-83. The refusal carries the label of the reason.
-                                    if kind == LibraryOpId::MEMBER_WINDOW
-                                        && let Some(reason) = world.member_unavailable.get(&slot)
+                                    let window = kind == LibraryOpId::MEMBER_WINDOW;
+                                    // An instance without values has no queries either.
+                                    let missing = if window {
+                                        slot
+                                    } else {
+                                        (handle, interface, None)
+                                    };
+                                    let status = world.member_unavailable.get(&missing);
+                                    if let Some(status) = status {
+                                        // VIEW-83. The refusal carries the label of the reason.
+                                        self.use_label(&status.label)?;
+                                    }
+                                    let reason = status.and_then(|status| match *status.value {
+                                        Value::Bool(true) => Some(UnavailableReason::Refused),
+                                        Value::Reason(reason) => Some(reason),
+                                        _ => None,
+                                    });
+                                    // VIEW-80. Only the expression that calls
+                                    // the query is unavailable. A handler ends.
+                                    if let Some(reason) = reason
+                                        && !window
+                                        && self.handler.is_none()
                                     {
-                                        self.use_label(&reason.label)?;
+                                        return self.immutable_result(Value::Reason(reason));
                                     }
                                     return Err(Failure::read_refused());
                                 };

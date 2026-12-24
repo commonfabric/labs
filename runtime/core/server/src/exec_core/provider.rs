@@ -976,10 +976,10 @@ impl BrowserBindings {
             let mut sources = BTreeMap::new();
             let unavailable_field = |parent: &mut world::Projection, field| {
                 let slot = (id, interface, Some(field));
-                parent.world.member_values.remove(&slot);
-                parent.world.member_unavailable.insert(
+                crate::directory::application::unavailable_member(
+                    &mut parent.world,
                     slot,
-                    Datum::new(commonfabric_core_exec::Value::Bool(true), mark.clone()),
+                    mark.clone(),
                 );
             };
             if delegated {
@@ -1118,7 +1118,7 @@ impl BrowserBindings {
                 let site = composition::ReferenceSite {
                     handle: id,
                     interface,
-                    selected,
+                    selected: selected.clone(),
                     label: mark.clone(),
                     audience: parent.dictionary.public(),
                     role: nested.viewer_role.ok_or("Missing reader role")?,
@@ -1134,7 +1134,7 @@ impl BrowserBindings {
                 } else {
                     &mut guard.dictionary
                 };
-                arguments.extend(reader.project_input(
+                let projected = reader.project_input(
                     name,
                     site,
                     provider,
@@ -1144,7 +1144,15 @@ impl BrowserBindings {
                     Some(dictionary),
                     &mut parent.world,
                     &caller,
-                )?);
+                );
+                match projected {
+                    Ok(projected) => arguments.extend(projected),
+                    Err(error) if error.is::<composition::Unfit>() => {
+                        diagnostics::unfit(consumer.hash(), plan.hash());
+                        unavailable(parent);
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             // Members withheld above still need their reasons.
             reader
