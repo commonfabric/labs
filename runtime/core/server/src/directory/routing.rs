@@ -15511,29 +15511,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             name: &str,
             argument: Option<commonfabric_core_protocol::argument::Argument>,
         ) -> HostResult<()> {
-            let message = self.event(n, name, argument);
-            turn.slot.update(|live| {
-                let effects = live.application.effects.clone();
-                let (live, outcome, publication) =
-                    live.application_event(peer, &message, &shared.policy, &effects, None)?;
-                assert!(publication.is_some(), "{name}: {outcome:?}");
-                Ok(live)
-            })
-        }
-
-        /// The call of the verb `name` as event `n`, with a value for its first
-        /// field.
-        fn event(
-            &self,
-            n: u8,
-            name: &str,
-            argument: Option<commonfabric_core_protocol::argument::Argument>,
-        ) -> crate::protocol::EventMessage {
             let mut verbs = self.plan.interface.verbs.iter();
             let (verb, _) = verbs
                 .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
                 .unwrap();
-            crate::protocol::EventMessage {
+            let message = crate::protocol::EventMessage {
                 space: self.id.to_vec(),
                 instance: self.instance.to_vec(),
                 handler: verb.0,
@@ -15548,7 +15530,14 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 session_values: vec![0; 4],
                 owning_row: None,
                 dependencies: vec![],
-            }
+            };
+            turn.slot.update(|live| {
+                let effects = live.application.effects.clone();
+                let (live, outcome, publication) =
+                    live.application_event(peer, &message, &shared.policy, &effects, None)?;
+                assert!(publication.is_some(), "{name}: {outcome:?}");
+                Ok(live)
+            })
         }
 
         /// Adds copies of a row of `relation` under the identifiers in
@@ -16392,16 +16381,6 @@ export const Relay=pattern((s:PatternState<State>)=>{
     }
 
     impl RuleSpace {
-        /// A reference to the instance that `peer` can pass on.
-        fn reference(&self, peer: &Peer) -> commonfabric_core_protocol::argument::Argument {
-            // A session can pass on only what the server has shown to it.
-            peer.ids.lock().unwrap().sent(self.id, self.instance);
-            commonfabric_core_protocol::argument::Argument::ExternalInstance {
-                space: self.id,
-                instance: self.instance,
-            }
-        }
-
         /// Calls the verb `name` as event `n` and tells the other spaces, as a
         /// request of `peer` does. The argument is a reference to `to`.
         fn act(
@@ -16413,7 +16392,14 @@ export const Relay=pattern((s:PatternState<State>)=>{
             to: Option<&RuleSpace>,
         ) -> HostResult<()> {
             turn.slot.wake(shared, self.id)?;
-            let argument = to.map(|to| to.reference(peer));
+            let argument = to.map(|to| {
+                // A session can pass on only what the server has shown to it.
+                peer.ids.lock().unwrap().sent(to.id, to.instance);
+                commonfabric_core_protocol::argument::Argument::ExternalInstance {
+                    space: to.id,
+                    instance: to.instance,
+                }
+            });
             self.submit_with(shared, turn, (n, peer), name, argument)?;
             shared.finish_sources(turn.slot.live.as_mut().unwrap())?;
             shared.invalidate_from(self.id, Some(RuleCause::session(peer)))
@@ -16848,11 +16834,18 @@ export const Page=pattern((s:PatternState<State>)=>{
     enum Closed {
         /// The gate refuses the space of the note while the page opens.
         Sealed,
-        /// The gate refuses it while the open page gets its reference.
+        /// The gate refuses it before the open page shows a new reference to it.
         Connected,
         /// The space is closed after a failure. It opens after the page has read
         /// it and before the page follows it.
         Fenced,
+    }
+
+    /// Waits until every refresh has ended. The tasks that follow a gate go on.
+    async fn refreshes_rest(shared: &Shared) {
+        while shared.tasks.len() > shared.followed.lock().unwrap().len() {
+            tokio::task::yield_now().await;
+        }
     }
 
     /// The page reads a note through two other spaces, and the space of the note is
@@ -16878,16 +16871,20 @@ export const Note=pattern((s:PatternState<{title:Default<string,"Hello">}>)=>({t
             path.push(RuleSpace::install_seeded(&directory, &peer, seed, code, |_| {}).await?);
         }
         let shared = &directory.shared;
-        let connected = (closed == Closed::Connected) as usize;
-        for (n, pair) in (1..).zip(path.windows(2)).skip(connected) {
-            let mut turn = shared.turn(pair[0].id).await.unwrap();
-            pair[0].act(shared, &mut turn, (n, &peer), "connect", Some(&pair[1]))?;
-        }
         let (page, note) = (&path[0], &path[3]);
+        let connect = async |n: usize| {
+            let mut turn = shared.turn(path[n].id).await.unwrap();
+            let to = Some(&path[n + 1]);
+            path[n].act(shared, &mut turn, (n as u8 + 1, &peer), "connect", to)
+        };
+        let later = closed == Closed::Connected;
+        for n in 0..if later { 2 } else { 3 } {
+            connect(n).await?;
+        }
         let did = crate::auth::did(&note.id);
-        if closed != Closed::Fenced {
+        if closed == Closed::Sealed {
             gate.table.seal(&did);
-        } else {
+        } else if closed == Closed::Fenced {
             // It would open again on its own after a moment.
             shared
                 .hold_fences
@@ -16915,26 +16912,21 @@ export const Note=pattern((s:PatternState<{title:Default<string,"Hello">}>)=>({t
             shared.reopen_fenced(shared.turn(note.id).await.unwrap());
         }
         shared.finish_sources(turn.slot.live.as_mut().unwrap())?;
-        if closed == Closed::Connected {
-            let event = page.event(1, "connect", Some(path[1].reference(&peer)));
-            shared.dispatch(
-                Some(turn),
-                Admission::default(),
-                &peer,
-                Request::View(ClientMessage::Event(event), Default::default()),
-                Options::default(),
-                super::super::source::Compilations::default(),
-            )?;
-            let watchers = shared.watchers.lock().unwrap();
-            assert!(watchers.contains_key(&path[1].id));
-        } else {
-            drop(turn);
+        if later {
+            // The page waits for its turn until the space is sealed.
+            connect(2).await?;
+            gate.table.seal(&did);
         }
+        drop(turn);
+        let limit = std::time::Duration::from_secs(30);
         if closed != Closed::Fenced {
+            tokio::time::timeout(limit, refreshes_rest(shared))
+                .await
+                .map_err(|_| "The refreshes did not end")?;
             gate.table.open(&did, 2);
         }
         let title = async { while !bytes_have_text(&output.recv().await.unwrap().0, "Hello") {} };
-        tokio::time::timeout(std::time::Duration::from_secs(30), title).await?;
+        tokio::time::timeout(limit, title).await?;
         Ok(())
     }
 
