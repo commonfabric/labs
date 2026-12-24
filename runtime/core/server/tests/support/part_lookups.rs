@@ -131,8 +131,9 @@ export const Profile = pattern((s:PatternState<State>,{viewer})=>({
 "#;
 
 /// The text that the pages of these tests can show.
-const SHOWN: [&str; 11] = [
+const SHOWN: [&str; 12] = [
     "Ada",
+    "Hedy",
     "Lovelace",
     "Grace",
     "Hopper",
@@ -235,7 +236,7 @@ struct Page {
     without_home: &'static [&'static str],
 }
 
-const PAGES: [Page; 14] = [
+const PAGES: [Page; 15] = [
     Page {
         name: "a name",
         lookup: "",
@@ -249,6 +250,13 @@ const PAGES: [Page; 14] = [
         content: "<ByProfile/>",
         shows: &["Grace"],
         without_home: &["no profile"],
+    },
+    Page {
+        name: "a name that one row looks up and another is given",
+        lookup: "",
+        content: "<ByName/><ByName name=\"Hedy\"/><ByName/>",
+        shows: &["Ada", "Hedy"],
+        without_home: &["no name", "Hedy"],
     },
     // The browser composes this page, because only it has the part's field. It
     // cannot look anything up.
@@ -352,7 +360,7 @@ impl Page {
         }
         format!(
             "{TYPES}{parts}export const Page = pattern((s:PatternState<{{\
-             note:Default<Text,\"\">;rows:Default<{{text:string}}[],[{{text:\"Row\"}}]>;{}}}>)=>({{\
+             note:Default<Text,\"\">;rows:Default<{{text:string}}[],[{{text:\"Row\"}},{{text:\"Second\"}}]>;{}}}>)=>({{\
              [UI]:<div>{}</div>}}));",
             self.lookup, self.content
         )
