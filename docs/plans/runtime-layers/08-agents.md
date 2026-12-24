@@ -161,8 +161,8 @@ struct Stated {
   releases this too, for its one act, and also if `releases` is empty. Creating,
   renaming and removing an instance carry it as an event does. Without it, the
   server refuses the act if somebody who sees the result may not read what the
-  agent read. It never refuses for this reason that somebody leaves a space
-  (specs#166).
+  agent read. It never refuses for this reason that somebody leaves a space (CFC
+  §18.3.6 as specs#166 states it).
 - _A field that asks for a named action_ accepts the event if its handler is the
   one that the field names, and the statement takes the place of the press.
   `verify_gesture` still refuses a press from an agent.

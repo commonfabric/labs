@@ -68,21 +68,22 @@ Order: shows kind and count
 ```
 
 **Preparing shows nothing to anybody new and needs no press.** The bakery keeps
-the prepared cards in a collection whose only reader is the person for whom the
-agent stored each one, and which hides rows (`AllowListingSkip`). The runtime
-chooses the key of a card. So the other members do not see that a card exists,
-and its values keep the limits of what the agent read. The field that receives
-the order is declared with `ReleasedByAction` (plan 3), so they get the values
-only by the press, or by a statement of the agent for a command. Before events
-carry labels, the server puts the read bound of the harness's session on every
-argument (`write_bound` in `server/src/session/chain.rs`, IDENT-26). That is not
-enough here: an agent that read only the bakery's space adds no limit (plan 2,
-change 2). So the prepared fields of `Order` declare `Confidential<T, User>`.
-Plan 13, change 1 binds them to the person for whom the agent stored them,
-whatever the agent read. Without that declaration the members of the bakery read
-a prepared value before the press. A pattern whose control discloses stored
-values, such as a mail pattern with drafts, already has what an agent needs to
-prepare.
+the prepared cards in a collection of the type
+`AllowListingSkip<Confidential<Card[], User>>`. `Confidential` makes the person
+for whom the agent stored a card its only reader, and `AllowListingSkip` lets a
+list leave out the cards that its viewer may not read. The runtime chooses the
+key of a card. So the other members do not see that a card exists, and its
+values keep the limits of what the agent read. The field that receives the order
+is declared with `ReleasedByAction` (plan 3), so they get the values only by the
+press, or by a statement of the agent for a command. Before events carry labels,
+the server puts the read bound of the harness's session on every argument
+(`write_bound` in `server/src/session/chain.rs`, IDENT-26). That is not enough
+here: an agent that read only the bakery's space adds no limit (plan 2, change
+2). So the prepared fields of `Order` declare `Confidential<T, User>`. Plan 13,
+change 1 binds them to the person for whom the agent stored them, whatever the
+agent read. Without that declaration the members of the bakery read a prepared
+value before the press. A pattern whose control discloses stored values, such as
+a mail pattern with drafts, already has what an agent needs to prepare.
 
 **A question is a reference with a reason.** The contract, in
 `patterns/system/home/asks.tsx`:
