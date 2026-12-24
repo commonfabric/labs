@@ -4,7 +4,7 @@
 mod compose;
 pub use compose::Child;
 pub(in crate::directory) use compose::{Attempt, Blocked};
-pub(crate) use compose::{Program, unavailable_instance};
+pub(crate) use compose::{Program, Trail, unavailable_instance};
 pub use inputs::attach;
 mod context;
 mod demand;
@@ -17,6 +17,7 @@ pub(super) use event::calls::{Answer, Delivered, Delivery};
 pub(crate) mod exports;
 mod member;
 pub(super) use member::Members;
+mod root;
 mod subscription;
 use crate::exec_core::cursor;
 pub(crate) use cursor::prediction_windows;
@@ -39,7 +40,7 @@ use crate::{
     plans::verified::{PlanAsset, SpacePlans},
     protocol::Positions,
 };
-pub(crate) use bindings::{Controls, Waiting};
+pub(crate) use bindings::{Controls, Waiting, checked_controls, resumed_controls};
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     World,
@@ -102,6 +103,7 @@ pub(super) struct Worker {
     /// Who caused the changes of a commit that no connected session makes, for
     /// the spaces that read this one.
     pub(super) response_writer: Option<super::routing::RuleWriter>,
+    response_turns: crate::connectors::Turns,
     pub(super) supplied: Arc<super::system::Supplied>,
     /// The exported verbs that need a reviewed press in this deployment.
     pub(super) reviewed: std::collections::BTreeSet<(PlanHash, VerbId)>,
@@ -401,6 +403,7 @@ impl Worker {
             pages: RefCell::new(core.pages()),
             space: RefCell::new(Some(core)),
             response_writer: None,
+            response_turns: Default::default(),
             supplied: policy.supplied.clone(),
             reviewed: policy.reviewed_verbs(),
             writer: Default::default(),
@@ -663,10 +666,10 @@ impl Live {
             .reader
             .borrow_mut()
             .read(|s| s.bindings(Id::from_bytes(instance)))?;
-        let Some(roles) = inputs::roles(&plan.plan, &bindings) else {
+        let mut labels = LabelStore::open(self.core.store())?;
+        let Some(roles) = inputs::roles(&plan.plan, &bindings, Some(&labels)) else {
             return Ok(self);
         };
-        let mut labels = LabelStore::open(self.core.store())?;
         let mut missing = Vec::new();
         for def in plan.plan.policies.values() {
             let Ok(label) = crate::exec_core::audience(def, &name, &roles) else {
@@ -731,8 +734,13 @@ impl Live {
         installed: &InstancePlan,
         skip: bool,
     ) -> Option<Projection> {
-        self.execution()
-            .composed(peer, instance, installed, skip, LabelDictionary::new(), 0)
+        self.execution().composed(
+            peer,
+            installed,
+            skip,
+            &mut LabelDictionary::new(),
+            &Trail::new(instance),
+        )
     }
 
     /// Limits the consumer before resolving the handles selected by its view.
@@ -756,10 +764,10 @@ impl Live {
             instance,
             installed,
             skip,
-            LabelDictionary::new(),
+            &mut LabelDictionary::new(),
             named,
         )?;
-        self.compose_projection(peer, installed, skip, current, 0)
+        self.compose_projection(peer, installed, skip, current, &Trail::new(instance))
     }
 }
 
@@ -775,21 +783,44 @@ enum Offer {
 }
 
 impl Offer {
+    /// A private branch has its own version of the root's pattern. It can still
+    /// hold a root that is gone from the main line.
     fn read(
         reader: &mut commonfabric_core_store::binding::Reader,
         live: &Live,
+        branch: Option<&(
+            commonfabric_core_exec::space_instance::BranchView,
+            super::branch::Image,
+        )>,
         name: &Text,
     ) -> Option<Self> {
+        let core = &live.core;
+        let gone = |id| branch.is_some_and(|(view, image)| !image.holds(live, view, id));
         let Some(root) = reader.read(|s| s.root_instance()).ok()? else {
-            return Some(Self::NoRoot);
+            let absent =
+                branch.is_none() || !core.root_made() || core.made_root().is_some_and(gone);
+            return Some(if absent { Self::NoRoot } else { Self::Other });
         };
+        if gone(root.id) {
+            return Some(Self::NoRoot);
+        }
         let label = reader.read(|s| s.instance_label(root.id)).ok()?;
-        if !live.core.live_instance(root.id) || label.unwrap_or(0) != 0 {
+        if !core.live_instance(root.id) || label.unwrap_or(0) != 0 {
             return Some(Self::Other);
         }
-        let bytes = reader.read(|s| s.plan_bytes(root.plan)).ok()?;
+        let (hash, bytes) = match branch {
+            None => (root.plan, reader.read(|s| s.plan_bytes(root.plan)).ok()?),
+            Some((_, image)) => {
+                let Some(version) = image.version(root.lineage) else {
+                    return Some(Self::Other);
+                };
+                let hash = PlanHash(version.hash);
+                let stored = || core.executable_bytes(hash).ok().flatten();
+                (hash, version.executable.clone().or_else(stored))
+            }
+        };
         let plans = &live.application.plans;
-        let plan = bytes.and_then(|bytes| plans.declared(live.core.store(), root.plan, &bytes));
+        let plan = bytes.and_then(|bytes| plans.declared(core.store(), hash, &bytes));
         let missing = plan.is_some_and(|plan| {
             let mut outputs = plan.interface.outputs.values();
             outputs.all(|output| output.name.current != *name)
@@ -833,11 +864,13 @@ impl Execution<'_> {
             instance,
             installed,
             skip,
-            LabelDictionary::new(),
+            &mut LabelDictionary::new(),
             None,
         )
     }
 
+    /// The projection takes `labels`. They stay with the caller if it fails.
+    ///
     /// `named` is the relations the request reads, or `None` to load every
     /// relation. A branch read loads every relation.
     #[allow(clippy::too_many_arguments)]
@@ -848,7 +881,7 @@ impl Execution<'_> {
         instance: [u8; 32],
         installed: &InstancePlan,
         skip: bool,
-        mut labels: LabelDictionary,
+        labels: &mut LabelDictionary,
         named: Option<cursor::Named>,
     ) -> Option<Projection> {
         let plan = &installed.plan;
@@ -1219,6 +1252,7 @@ impl Execution<'_> {
                             plan,
                             relation,
                             &mut bindings,
+                            Some(&store),
                             |source| self.core.is_some_and(|c| c.live_instance(source)),
                         )?;
                         if let Some(id) = collection {
@@ -1440,7 +1474,7 @@ impl Execution<'_> {
         }
         let uses_roles = !configured && inputs::uses_roles(plan);
         let roles = if uses_roles {
-            inputs::roles_with_references(plan, &bindings, &references)?
+            inputs::roles_with_references(plan, &bindings, &references, Some(&store))?
         } else {
             BTreeMap::new()
         };
@@ -1902,8 +1936,8 @@ impl Execution<'_> {
                 BTreeMap::new(),
             )
         } else {
-            let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
-            inputs::apply_references(plan, &references, &mut world, &mut labels)?;
+            let mut world = client::materialize(&policy, plan, rows, labels, &classes).ok()?;
+            inputs::apply_references(plan, &references, &mut world, labels)?;
             world.issue_instance = Some(Id::from_bytes(instance));
             for (relation, id) in grouped_labels {
                 let value = labels
@@ -1924,7 +1958,7 @@ impl Execution<'_> {
             world.append_positions = append_positions.into_iter().collect();
             let mut origins = BTreeMap::new();
             for item in patterns {
-                item.restore(self.live?, &mut world, &mut origins, &store, &mut labels)?;
+                item.restore(self.live?, &mut world, &mut origins, &store, labels)?;
             }
             inputs::attach(plan, &policy, &mut world)?;
             if installed.branch.is_none() {
@@ -1948,12 +1982,12 @@ impl Execution<'_> {
                         .collect();
                 }
             }
-            crate::exec_core::composition::Frame::prepare(plan, &mut world, &mut labels).ok()?;
+            crate::exec_core::composition::Frame::prepare(plan, &mut world, labels).ok()?;
             if let Some(id) = self.core.map(|c| c.space_id()) {
                 world.wishes.reset(id);
             }
             if plan.rules.keys().any(|&id| plan.reply(id).is_some()) {
-                let (caller, _) = policy.session(&session, 0, &labels).ok()?;
+                let (caller, _) = policy.session(&session, 0, labels).ok()?;
                 let host = std::rc::Rc::new(self.verified(installed, |verified| {
                     Some(Requests::new(
                         verified,
@@ -2002,7 +2036,7 @@ impl Execution<'_> {
                 }
             }
             let home_inputs = if fallback.needs_binding() {
-                let (caller, _) = policy.session(&session, 0, &labels).ok()?;
+                let (caller, _) = policy.session(&session, 0, labels).ok()?;
                 self.verified(installed, |verified| {
                     fallback
                         .bind(
@@ -2010,7 +2044,7 @@ impl Execution<'_> {
                             &mut world,
                             &caller,
                             &self.application.identity,
-                            &mut labels,
+                            labels,
                         )
                         .ok()
                 })?
@@ -2019,8 +2053,7 @@ impl Execution<'_> {
             };
             // Only the authenticated root declaration can establish that an
             // optional local wish has no export. A denied read stays unavailable.
-            if installed.branch.is_none()
-                && let (Some(live), Some(peer)) = (self.live, peer)
+            if let (Some(live), Some(peer)) = (self.live, peer)
                 && peer.verified.unrestricted()
                 && !peer.session.acts_for
                 && let readable = peer.read_access(live).is_some_and(|role| role.can_read())
@@ -2034,7 +2067,12 @@ impl Execution<'_> {
                     {
                         continue;
                     }
-                    let root = match Offer::read(&mut reader, live, &wish.name)? {
+                    let root = match Offer::read(
+                        &mut reader,
+                        live,
+                        installed.branch.as_ref(),
+                        &wish.name,
+                    )? {
                         Offer::NoRoot => {
                             world.wishes.no_root(live.core.space_id());
                             continue;
@@ -2114,7 +2152,7 @@ impl Execution<'_> {
             local,
             policy,
             world,
-            labels,
+            labels: std::mem::take(labels),
             classes: store,
             session,
             home_inputs,
