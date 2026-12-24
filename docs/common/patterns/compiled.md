@@ -1024,6 +1024,21 @@ reading it stores nothing. So people can open a page that they have not used
 before, also after others have stored values. An optional wish for something in
 the home of a person without a home reads as `undefined`.
 
+A field of a list row can have its own scope, as in
+`items: Default<{ name: string; mine: PerUser<Default<string, "">> }[], []>`. A
+handler can give it a value in `push` or assign it later. The value then belongs
+to the person whom the handler runs for, or to their session if the field is
+`PerSession`. A person or a session without a value of its own reads the
+default. The field needs a `Default` for this: without one, an event that gives
+it a value is refused, also if its type allows `undefined`. `cf test` refuses
+every event that adds, changes or removes a row of a list with such a field.
+
+A value that a handler read from `Confidential` data makes the whole new row
+confidential, because the row then shows something about that value. So `push`
+cannot add such a row to a public list. Assign the value in another handler, in
+a later event. A field whose type is `Confidential` hides its own value, but not
+that the row exists.
+
 **Submit a guarded draft.** A baker edits a public notice in
 `draft: PerSession<string | undefined>`. If the edit handler checks the
 issuer against shared state, the server can confirm an edit while a later

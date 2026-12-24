@@ -3945,6 +3945,15 @@ impl Execution<'_> {
                     && let Some(scope) = plan.interface.field_scopes.get(&column)
                     && *scope != Scope::PerSpace
                 {
+                    // The shared occurrence stores only the declared default.
+                    let def = &def.fields[&field];
+                    let constant = def.default.ok_or(ReasonClass::Policy)?;
+                    let Constant::Value { value, .. } = &plan.constants[constant.0 as usize] else {
+                        return Err(ReasonClass::Invalid);
+                    };
+                    let default =
+                        commonfabric_core_exec::eval::constant_datum(value, &labels.public());
+                    let default = client::encode_field(plan, def.ty.ty, &default)?;
                     let written = run
                         .changes
                         .iter()
@@ -3953,18 +3962,25 @@ impl Execution<'_> {
                         .changes
                         .iter()
                         .any(|s| matches!(&s.change,Change::Create(row,_) if *row==k));
-                    if written || created && *scope == Scope::PerSession {
-                        if installed.branch.is_some() {
-                            return Err(ReasonClass::Policy);
-                        }
+                    if written || created {
                         let value = commonfabric_core_store::instances::Labeled {
-                            value: client::encode_field(plan, def.fields[&field].ty.ty, v)?,
-                            label: class(&v.label)?,
+                            value: client::encode_field(plan, def.ty.ty, v)?,
+                            label: class_for(&v.label, def.write_ceiling)?,
                         };
+                        // Everyone reads the default, so a new row that has it
+                        // needs no value of its creator.
+                        let unchanged = !written && value.value == default;
                         match scope {
-                            Scope::PerUser => effects.flag(plan, &k, &column, value),
+                            _ if unchanged && value.label == stored.labels.existence => {}
+                            Scope::PerUser if installed.branch.is_none() => {
+                                effects.flag(plan, &k, &column, value)
+                            }
+                            // The merge of a branch has no live space.
                             Scope::PerSession
-                                if matches!(input, Input::Verb(..)) && peer.is_some() =>
+                                if installed.branch.is_none()
+                                    && self.core.is_some()
+                                    && matches!(input, Input::Verb(..))
+                                    && peer.is_some() =>
                             {
                                 effects.session_columns.insert(
                                     (
@@ -3977,19 +3993,14 @@ impl Execution<'_> {
                                     value,
                                 );
                             }
+                            // Here nobody can have a value of their own. The
+                            // row's own label, which the default gets, has the
+                            // confidentiality of every value in the `push`.
+                            _ if unchanged => {}
                             _ => return Err(ReasonClass::Policy),
                         }
                     }
-                    let constant = def.fields[&field].default.ok_or(ReasonClass::Policy)?;
-                    let Constant::Value { value, .. } = &plan.constants[constant.0 as usize] else {
-                        return Err(ReasonClass::Invalid);
-                    };
-                    let initial =
-                        commonfabric_core_exec::eval::constant_datum(value, &labels.public());
-                    stored.fields.insert(
-                        field.0,
-                        client::encode_field(plan, def.fields[&field].ty.ty, &initial)?,
-                    );
+                    stored.fields.insert(field.0, default);
                     stored.field_labels.insert(field.0, stored.labels.existence);
                     continue;
                 }

@@ -480,7 +480,7 @@ fn subscribing(space: [u8; 32], instance: [u8; 32], sub_id: u32, view: u32) -> C
     ClientMessage::Subscribe(request)
 }
 
-fn holds(bytes: &[u8], text: &str) -> bool {
+pub(super) fn holds(bytes: &[u8], text: &str) -> bool {
     let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
     bytes.windows(text.len()).any(|w| w == text)
 }
