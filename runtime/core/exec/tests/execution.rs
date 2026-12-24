@@ -4868,6 +4868,10 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringSlice, LibraryOp::String("slice")),
         (ArrayJoin, LibraryOp::Collection(Family::Array, "join")),
         (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
+        (
+            ArrayToSorted,
+            LibraryOp::Collection(Family::Array, "toSorted"),
+        ),
         (ArrayAt, LibraryOp::Collection(Family::Array, "at")),
         (ArrayConcat, LibraryOp::Collection(Family::Array, "concat")),
         (ArrayWith, LibraryOp::Collection(Family::Array, "with")),
@@ -6535,6 +6539,10 @@ mod handler_admission;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/session_draft.rs"]
 mod session_draft;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/arrays.rs"]
+mod arrays;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/json.rs"]

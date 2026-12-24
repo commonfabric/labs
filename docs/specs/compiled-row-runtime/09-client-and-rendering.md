@@ -390,7 +390,7 @@ states what a committed outcome and a refusal carry:
 | Committed | The event's handler ran and its batch is durable | Removes the pending event and applies its confirmed writes, in the one step of CLIENT-16 |
 | Refused | A handler, a label check, or an earlier refusal in its dependencies stopped it | Removes the pending event and its dependents and shows the reason (CLIENT-48) |
 | `fault` | The core faulted on the event, as [Server host](11-server-host.md#faults) describes. The outcome names no cause. | As for a refusal, with a reason that says only that the action failed. It does not send the event again. |
-| `busy` | The space's queue is full, or the principal is over the bound of LABEL-59. The outcome says when to retry. | Keeps the pending event and its prediction, and sends it again as CLIENT-24 describes |
+| `busy` | The space's queue is full, the principal is over the bound of LABEL-59, or the event reads another space, such as the viewer's home, that is in use or cannot be read at the moment (SERVER-21). An event that waits for a copy from another server follows XSPACE-66. The outcome says when to retry. | Keeps the pending event and its prediction, and sends it again as CLIENT-24 describes |
 | `plan-changed` | The space moved to a new plan and the verb no longer accepts the event's arguments or runs through another handler (CALL-8), as [Lifecycle and migration](13-lifecycle-and-migration.md) describes | Removes the pending event and its dependents, and loads the new plan as CLIENT-26 describes |
 
 - **CLIENT-24.** After a `busy` outcome the client waits the stated time and
@@ -411,11 +411,12 @@ states what a committed outcome and a refusal carry:
   its waiting events as fit into these 32 beside the messages that close its
   views. Events beyond that are lost with the page.
 - **CLIENT-25.** A `subscribe` or a `window` can also be answered `busy`
-  when a space is over its memory budget. The client keeps what it shows,
-  marks the view as loading, and asks again after the stated time. A `busy`
-  that names the `subscribe` of an open view ends that view, for example
-  because its space moves to another server. The client then subscribes again
-  in the same way.
+  when a space is over its memory budget, or when a space that the view
+  reads, such as the viewer's home, is in use or cannot be read at the
+  moment. The client keeps what it shows, marks the view as loading, and
+  asks again after the stated time. A `busy` that names the `subscribe` of
+  an open view ends that view, for example because its space moves to
+  another server. The client then subscribes again in the same way.
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
   naming the plans it holds, and the `first` message carries the new plan.
   Views whose template hash changed are mounted again. The client does not
@@ -489,6 +490,18 @@ A template holds:
   `popovertarget`, `command`, `commandfor`, `referrerpolicy`, and `target`
   on an `area`. A component takes its remaining values as properties, and
   the renderer lists those for each component.
+- **CLIENT-137.** A drawing is an `svg` element with the shapes `g`, `path`,
+  `circle`, `ellipse`, `rect`, `line`, `polyline` and `polygon`. It has its own
+  list of attributes: geometry, paint, opacity, `role`, `aria-label` and
+  `aria-hidden`. It has no event, link, style, text or reference to another
+  resource. A region and a list inside a drawing hold shapes only, and no
+  template is used both inside and outside a drawing. Every attribute except
+  `role` can have a computed value.
+  - The compiler and the verifier check a literal, and the renderer checks every
+    value with the same rules. One list of examples tests both.
+  - A computed value passes the clearance check of CLIENT-62 like any other
+    attribute. If the renderer then refuses the value, it leaves out that one
+    attribute and names it. The rest of the drawing stays.
 - **CLIENT-31.** The host builds one HTML template element per template hash,
   clones it to mount an instance, and finds each hole once, by its path in
   the tree.
@@ -1804,6 +1817,7 @@ presence.
 | A view builds an image address from row data, and the browser sends it to that host when the view opens | CLIENT-92 | T-CLIENT-26 | |
 | A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-134 | T-CLIENT-39 | |
 | One instance in a list is removed or refused, and the whole page that draws the list stops arriving | CLIENT-41 | T-CLIENT-40 | |
+| A color or a path computed from row data loads another resource, or shows a value to someone who may not read it | CLIENT-137, CLIENT-62 | T-CLIENT-41 | |
 
 ## Tests
 
@@ -2258,6 +2272,12 @@ run in a native application in place of a browser.
   other, and one that shows itself, are drawn once on each way down. All of
   this holds for a page with a text editor too. Text typed into the editor of
   a shown instance is never saved in the instance around it.
+- **T-CLIENT-41. Drawings.** The verifier and the renderer accept and refuse the
+  same literals, and the renderer the same computed values. A refused value
+  removes its attribute, and the other attributes and shapes keep theirs. A
+  value that the viewer may not read is refused in a drawing as it is in a
+  style. A region or a list in a drawing that holds an HTML element, a text or a
+  child pattern is refused, and so is a shape outside a drawing.
 
 ## Interfaces to other modules
 
