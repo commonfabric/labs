@@ -3994,3 +3994,99 @@ export const App = pattern((s: PatternState<State>) => ({ content: s.content, re
         }
     }
 }
+
+const SELECTION: &str = r#"
+import { handler, pattern, UI, type Default, type PatternState, type PerSession, type PerSpace } from "@commonfabric/pattern-language";
+interface Row { name: string; why?: string }
+interface State {
+  rows: PerSpace<Default<Row[], []>>;
+  chosen?: PerSession<Row>;
+  count?: PerSession<number>;
+}
+const add = handler<void, Pick<State, "rows">>((_, s) => {
+  s.rows.push({ name: "spring", why: "" });
+});
+const listed = handler<{ row: Row }, Pick<State, "rows" | "chosen">>(({ row }, s) => {
+  if (s.rows.includes(row)) s.chosen = row;
+});
+const found = handler<{ name: string }, Pick<State, "rows" | "chosen">>(({ name }, s) => {
+  s.chosen = s.rows.find((row) => row.name === name);
+});
+const counted = handler<void, Pick<State, "rows" | "count">>((_, s) => {
+  s.count = s.rows.length;
+});
+const write = handler<void, Pick<State, "rows" | "chosen">>((_, s) => {
+  const row = s.chosen;
+  if (row === undefined) s.rows.push({ name: "nothing chosen" });
+  else row.why = "written";
+});
+const report = handler<void, Pick<State, "rows" | "count">>((_, s) => {
+  s.rows.push({ name: s.count === undefined ? "no count" : `count ${s.count}` });
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={counted(s)}>Count</button>
+    <button onClick={write(s)}>Write</button>
+    <button onClick={report(s)}>Report</button>
+    {s.rows.map((row) => <div>
+      <p>{row.name}: {row.why}{s.chosen === row ? "*" : ""}</p>
+      <button onClick={() => listed(s)({ row })}>Listed</button>
+      <button onClick={() => found(s)({ name: row.name })}>Found</button>
+    </div>)}
+  </div>,
+}));
+"#;
+
+/// CLIENT-54: the browser does not hold the list that these handlers read, so
+/// the value of the tab comes from the run on the server.
+#[tokio::test]
+async fn a_tab_value_that_depends_on_stored_rows_reaches_the_next_handler() {
+    let mut app = Harness::install(compile(SELECTION), &[1, 2]).await;
+    let rows = |view: &View| view.all("p").map(|p| p.text.clone()).collect::<Vec<_>>();
+    app.fire(0, click("Add")).await;
+    for choose in ["Listed", "Found"] {
+        let chosen = app.fire(0, click(choose)).await;
+        assert!(matches!(chosen.outcome, Some(Outcome::Committed { .. })));
+        assert_eq!(rows(app.view(0)), ["spring: *"], "{choose}");
+        assert_eq!(rows(app.view(1)), ["spring: "], "{choose}");
+        let written = app.fire(0, click("Write")).await;
+        assert!(matches!(written.outcome, Some(Outcome::Committed { .. })));
+        assert_eq!(rows(app.view(0)), ["spring: written*"], "{choose}");
+        app.shutdown().await;
+        app = Harness::install(compile(SELECTION), &[1, 2]).await;
+        app.fire(0, click("Add")).await;
+    }
+    app.fire(0, click("Count")).await;
+    // Each tab has its own value.
+    for viewer in 0..2 {
+        app.fire(viewer, click("Report")).await;
+    }
+    assert_eq!(rows(app.view(0)), ["spring: ", "count 1: ", "no count: "]);
+    app.shutdown().await;
+}
+
+/// The server also sends the identity of a row that the page does not show, so
+/// that the tab may name it in the next event.
+#[tokio::test]
+async fn a_handler_can_choose_a_row_that_the_page_does_not_show() {
+    let source = SELECTION
+        .replace(
+            "{s.rows.map((row)",
+            r#"{s.rows.filter((row) => row.why === "written").map((row)"#,
+        )
+        .replace(
+            "<button onClick={report(s)}>",
+            r#"<button onClick={() => found(s)({ name: "spring" })}>Pick</button>
+    <button onClick={report(s)}>"#,
+        );
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    app.fire(0, click("Add")).await;
+    let picked = app.fire(0, click("Pick")).await;
+    assert!(matches!(picked.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).all("p").count(), 0);
+    let written = app.fire(0, click("Write")).await;
+    assert!(matches!(written.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("p").text, "spring: written*");
+    app.shutdown().await;
+}
