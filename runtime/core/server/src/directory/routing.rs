@@ -9633,6 +9633,10 @@ export const Work = pattern((s: PatternState<State>) => {
                 let action = rng.gen_range(8);
                 let mut wakes_watched = false;
                 let mut expected_delta = 0usize;
+                // How often a change of the gate makes the rules check the space
+                // that they wait for: once in the evaluation, and once before
+                // they wait again. For the source, they check it before that too.
+                let changed = if target == 0 { 3 } else { 2 };
                 let mut source_abandoned = false;
 
                 match action {
@@ -9647,7 +9651,7 @@ export const Work = pattern((s: PatternState<State>) => {
                         trace.push(format!("step {step}: seal({target})"));
                         if target == w {
                             wakes_watched = true;
-                            expected_delta = 3;
+                            expected_delta = changed;
                         }
                     }
                     1 => {
@@ -9658,7 +9662,7 @@ export const Work = pattern((s: PatternState<State>) => {
                         trace.push(format!("step {step}: bare_forget({target})"));
                         if target == w {
                             wakes_watched = true;
-                            expected_delta = 3;
+                            expected_delta = changed;
                             if target == 0 && (was_known || model[0].is_departed()) {
                                 source_abandoned = true;
                             }
@@ -9689,7 +9693,7 @@ export const Work = pattern((s: PatternState<State>) => {
                         trace.push(format!("step {step}: set_location({target}, {loc:?})"));
                         if target == w {
                             wakes_watched = true;
-                            expected_delta = 3;
+                            expected_delta = changed;
                         }
                     }
                     5 => {
@@ -9734,7 +9738,7 @@ export const Work = pattern((s: PatternState<State>) => {
                             trace.push(format!("step {step}: set_location({target}, {loc:?})"));
                             if target == w {
                                 wakes_watched = true;
-                                expected_delta = 3;
+                                expected_delta = changed;
                             }
                         }
                     }
@@ -9763,7 +9767,7 @@ export const Work = pattern((s: PatternState<State>) => {
                             trace.push(format!("step {step}: set_location({target}, {loc:?})"));
                             if target == w {
                                 wakes_watched = true;
-                                expected_delta = 3;
+                                expected_delta = changed;
                             }
                         }
                     }

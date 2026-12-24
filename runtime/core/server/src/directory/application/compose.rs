@@ -3668,6 +3668,19 @@ export const Rooms = pattern((s:PatternState<State>)=>{
             Ok((instance, lock))
         }
 
+        if matches!(check, Check::Rule) {
+            use commonfabric_core_store::{members::Subject, schema::Role};
+            // The rule stores the title in a public field.
+            let mut turn = shared.turn(space(&note)?).await.unwrap();
+            turn.slot.update(|mut live| {
+                let mut store = live.core.into_store()?;
+                store.set_member(Subject::Everyone, Some(Role::Reader))?;
+                live.core =
+                    commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
+                Ok(live)
+            })?;
+        }
+
         let (between, _) = install_bound(
             &mut client,
             20,
@@ -3734,10 +3747,15 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
         let rename = parse_lenient(&format!("{note}/rename"), None)?;
         if matches!(check, Check::Rule) {
             assert!(has_text(&first.rows, false, "Before"));
+            // The rule runs after the wave of the new title has reached the page.
+            let all = shared.rule_runs.available_permits() as u32;
+            let permits = shared.rule_runs.acquire_many(all).await?;
             let reply = client
                 .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
                 .await?;
             assert_eq!(reply["status"], "committed", "{reply}");
+            drop(shared.turn(space(&note)?).await.unwrap());
+            drop(permits);
             loop {
                 let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
                     panic!("Expected the renamed title")
