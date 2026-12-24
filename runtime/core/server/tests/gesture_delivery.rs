@@ -4118,7 +4118,7 @@ async fn a_creation_that_names_no_reader_is_refused() {
     let joined = app.fire(1, click("Join")).await;
     assert!(matches!(joined.outcome, Some(Outcome::Committed { .. })));
     app.reload(1).await;
-    assert!(app.view(1).elements.iter().all(|el| el.tag != "section"));
+    assert_eq!(app.view(1).all("section").count(), 0);
     app.shutdown().await;
 }
 

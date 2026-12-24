@@ -689,10 +689,10 @@ ada.sends(main.open,{{text:"Late"}}){steps}"#
 // A server refuses the same creation.
 #[test]
 fn a_creation_that_names_no_reader_is_refused() {
-    let main = r#"import {handler, pattern, type Confidential, type Default, type InstanceRef, type PatternState, type Principal, type UserRole} from "@commonfabric/pattern-language";
+    let main = r#"import {handler, pattern, UI, type Confidential, type Default, type InstanceRef, type PatternState, type Principal, type UserRole} from "@commonfabric/pattern-language";
 type Letter = { readers: Principal[]; text: Confidential<string, readonly [UserRole<"readers">]> };
 type Card = { title: string };
-export const Letters = pattern((s: PatternState<Letter>) => ({ title: "Letter", text: s.text }));
+export const Letters = pattern((s: PatternState<Letter>) => ({ title: "Letter", [UI]: <p>{s.text}</p> }));
 type State = { cards: Default<{ card: InstanceRef<Card> }[], []> };
 const write = handler<{ alone: boolean }, State>(({ alone }, s, { issuer }) => {
   const card: InstanceRef<Card> = Letters({ readers: alone ? [] : [issuer], text: "Hello" });
