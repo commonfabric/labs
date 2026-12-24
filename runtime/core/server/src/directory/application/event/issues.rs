@@ -66,8 +66,13 @@ pub(in crate::directory) struct Unevaluated {
     /// Whether a turn follows that evaluates them.
     scheduled: bool,
     /// The instances with an event over its allowance: the count of changes
-    /// that the last evaluation saw, and when the allowance renews.
-    held: BTreeMap<[u8; 32], (i64, u64)>,
+    /// that the last evaluation saw, and when the allowance renews. There is no
+    /// time where this build refuses the plan. Then an upgrade of the instance
+    /// or another build has it evaluated (LIFE-98).
+    held: BTreeMap<[u8; 32], (i64, Option<u64>)>,
+    /// Whether a call or an event waits for another build. The next start of the
+    /// server then opens the space.
+    pub(in crate::directory) refused: bool,
 }
 
 /// What led to an evaluation.
@@ -210,7 +215,7 @@ impl Live {
         installed: &InstancePlan,
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
-        let plan: (&ExecutablePlan, _) = (&installed.plan, installed.hash);
+        let plan = (&**installed.plan, installed.hash);
         self.stage_issue_scan(source, scan_of(person), instance, plan, overlay)
     }
 
@@ -224,7 +229,7 @@ impl Live {
         overlay: &mut EventOverlay,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool)> {
-        let plan: (&ExecutablePlan, _) = (&installed.plan, installed.hash);
+        let plan = (&**installed.plan, installed.hash);
         let staged = if began.by_time {
             let before;
             (self, before) = self.note_due(began, (instance, installed), settings)?;
@@ -441,7 +446,11 @@ impl Live {
             // A retry keeps the limits of the session that caused the scan, also
             // after that session has ended.
             let cause = scan.retained.as_ref().map(|scan| scan.writer.clone());
-            let installed = self.installed_plan(key, hash)?;
+            let installed = match self.installed_plan(key, hash)? {
+                Delayed::Ready(installed) => Some(installed),
+                Delayed::Refused => continue,
+                Delayed::Gone => None,
+            };
             let readable = self.reads_instance(key, actor)?;
             // The events of a person need that person's access. The other
             // events of the instance run as its creator.
@@ -549,6 +558,17 @@ impl Live {
     }
 }
 
+/// When a queued rule that did not finish runs again.
+#[derive(Clone, Copy)]
+pub(in crate::directory) enum RuleRetry {
+    At(u64),
+    /// An instance of the space runs a plan that this build refuses (LIFE-98).
+    /// `pinned` says that events of the rule wait in the store of its space.
+    Reopened {
+        pinned: bool,
+    },
+}
+
 /// A change of another space, for which rules run here.
 struct Remote<'a> {
     cause: i64,
@@ -574,7 +594,7 @@ impl Live {
         current: bool,
         held: &BTreeSet<SpaceId>,
         settings: &CreationPolicy,
-    ) -> HostResult<(Self, Option<u64>, BTreeSet<SpaceId>)> {
+    ) -> HostResult<(Self, Option<RuleRetry>, BTreeSet<SpaceId>)> {
         let writer = &cause.writer;
         let actor = writer.actor;
         // The rows can hold a later change, which is not this person's.
@@ -586,6 +606,7 @@ impl Live {
             });
         let mut retry = None;
         let mut unrun = !current;
+        let mut waiting = BTreeSet::new();
         let mut busy = BTreeSet::new();
         for instance in self.core.rule_instances().collect::<Vec<_>>() {
             let id = instance.instance_id;
@@ -594,15 +615,26 @@ impl Live {
             };
             let installed = self.installed_plan(id, row.plan)?;
             let readable = self.reads_instance(id, actor)?;
-            let Some(installed) = installed else {
-                continue;
-            };
             // What was due in this space before a time in the other is not known.
             let person = (admitted && readable && !writer.by_time).then_some((actor, peer));
-            let personal = runs(&installed.plan, true, |scope| scope == Scope::PerSpace);
-            unrun |= personal && !admitted;
-            let by_person = personal && person.is_some();
-            if !by_person && !runs(&installed.plan, false, |_| true) {
+            let mut fires = |plan: &ExecutablePlan| {
+                let personal = runs(plan, true, |scope| scope == Scope::PerSpace);
+                unrun |= personal && !admitted;
+                personal && person.is_some() || runs(plan, false, |_| true)
+            };
+            let installed = match installed {
+                Delayed::Ready(installed) => installed,
+                Delayed::Refused => {
+                    let plan = self.core.executable_bytes(row.plan)?;
+                    let plan = plan.and_then(|bytes| declared(row.plan, &bytes));
+                    if plan.is_none_or(|plan| fires(&plan)) {
+                        waiting.insert(*id.as_bytes());
+                    }
+                    continue;
+                }
+                Delayed::Gone => continue,
+            };
+            if !fires(&installed.plan) {
                 continue;
             }
             let target = *id.as_bytes();
@@ -634,22 +666,32 @@ impl Live {
                 self.publish_response(target)?;
             }
         }
-        if retry.is_none() && busy.is_empty() {
-            if !self.core.store().queued_issues(cause.id)?.is_empty() {
-                let holder = Holder::Cause(cause.id);
-                restore::release_creator_issues(self.core.store().path(), holder)?;
-            }
-            // A newer projection may have withdrawn a deferred candidate.
-            let mut remaining = self.core.store().queued_issues(cause.id)?;
-            if unrun && remaining.is_empty() {
-                remaining.push(EventTarget {
-                    instance: self.instance,
-                    handler: ISSUE_SCAN,
-                    owning_row: None,
-                });
-            }
-            self = self.refuse_issues(writer, remaining, settings)?;
+        if let Some(at) = retry {
+            return Ok((self, Some(RuleRetry::At(at)), busy));
         }
+        if !busy.is_empty() {
+            return Ok((self, None, busy));
+        }
+        if !self.core.store().queued_issues(cause.id)?.is_empty() {
+            let holder = Holder::Cause(cause.id);
+            restore::release_creator_issues(self.core.store().path(), holder)?;
+        }
+        // A newer projection may have withdrawn a deferred candidate. One of
+        // an instance that did not run stays.
+        let remaining = self.core.store().queued_issues(cause.id)?.into_iter();
+        let (kept, mut withdrawn): (Vec<_>, Vec<_>) =
+            remaining.partition(|target| waiting.contains(&target.instance));
+        if unrun && kept.is_empty() && withdrawn.is_empty() {
+            withdrawn.push(EventTarget {
+                instance: self.instance,
+                handler: ISSUE_SCAN,
+                owning_row: None,
+            });
+        }
+        self = self.refuse_issues(writer, withdrawn, settings)?;
+        let retry = (!waiting.is_empty()).then_some(RuleRetry::Reopened {
+            pinned: !kept.is_empty(),
+        });
         Ok((self, retry, busy))
     }
 
@@ -757,9 +799,9 @@ impl Live {
         let held = &self.application.unevaluated.held;
         let notes = store.unevaluated_instances()?.into_iter();
         Ok(notes
-            .map(|(id, changes)| match held.get(&id) {
+            .filter_map(|(id, changes)| match held.get(&id) {
                 Some((seen, at)) if *seen == changes => *at,
-                _ => now(),
+                _ => Some(now()),
             })
             .min())
     }
@@ -796,7 +838,7 @@ impl Live {
         unevaluated.scheduled = false;
         let waits = |(id, changes): &([u8; 32], i64)| {
             let held = unevaluated.held.get(id);
-            held.is_some_and(|(seen, at)| seen == changes && *at > time)
+            held.is_some_and(|(seen, at)| seen == changes && at.is_none_or(|at| at > time))
         };
         let mut notes = self.core.store().unevaluated_instances()?;
         notes.retain(|note| !waits(note));
@@ -808,8 +850,15 @@ impl Live {
             let row = self.reader.borrow_mut().read(|s| s.instance(id))?;
             let installed = match row {
                 Some(row) => self.installed_plan(id, row.plan)?,
-                None => None,
+                None => Delayed::Gone,
             };
+            if matches!(installed, Delayed::Refused) {
+                let unevaluated = &mut self.application.unevaluated;
+                unevaluated.held.insert(instance, (changes, None));
+                unevaluated.refused = true;
+                continue;
+            }
+            let installed = installed.ready();
             let mut retry = None;
             if let Some(installed) = installed {
                 let changed;
@@ -828,7 +877,7 @@ impl Live {
             let held = &mut self.application.unevaluated.held;
             match retry {
                 Some(at) => {
-                    held.insert(instance, (changes, at));
+                    held.insert(instance, (changes, Some(at)));
                 }
                 None => {
                     held.remove(&instance);

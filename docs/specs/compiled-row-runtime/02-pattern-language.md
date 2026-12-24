@@ -988,7 +988,11 @@ ends.
   apart a value that is pending, refused, or in error (LANG-92). An offer
   that is empty reads as `undefined` where `T` includes it. That is not
   the same as an offer that cannot be read, so a view offers to make a
-  profile only where the person's home says there is none.
+  profile only where the person's home says there is none. The rest of the
+  view does not need the wish and is shown. An event whose handler uses
+  the wish is refused with a message that names it (VIEW-84), except that
+  an optional wish whose offer the caller may not read is `undefined` there
+  (DATA-93).
 - **LANG-115.** The name in a wish is a name that root patterns export.
   It has no meaning to the compiler, the core, or a host (SERVER-6), and
   this specification fixes none. Which names the root pattern of a home
@@ -1362,9 +1366,15 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   an effect's does (LANG-65): pending, then the verb's result, or an error
   that holds a refusal's reason, and a refused event is not sent again. The
   error carries the label of what the refusal depends on (LABEL-32), as the
-  result carries that of what the verb returned. A row of a list that cannot
-  be evaluated does not hold back the events of the other rows where each
-  callback reads only its own row
+  result carries that of what the verb returned. If the verb returned nothing,
+  a call that names a type for its result has neither a result nor an error,
+  and `pending` is false. A call that names no type reads `true` once its event
+  ran. That `true` carries only the label of what decided that the handler ran
+  to its end. If the result type of the verb includes a boolean, such a call
+  reads the boolean that the verb returned, no result if the verb returned
+  nothing, and `true` for any other value, with the label of what the verb
+  returned. A row of a list that cannot be evaluated does not hold back
+  the events of the other rows where each callback reads only its own row
   ([VIEW-110](07-queries-views-and-rules.md#rules)). An event that reads a
   session-scope or a presence field is a compile error (CLIENT-56). So is
   `once` in a handler, which sends a verb an event by calling it (LANG-41).

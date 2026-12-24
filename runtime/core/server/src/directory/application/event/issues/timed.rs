@@ -284,9 +284,13 @@ impl Live {
             let row = self.reader.borrow_mut().read(|s| s.instance(id))?;
             let installed = match row {
                 Some(row) => match self.installed_plan(id, row.plan)? {
-                    Some(installed) => Some(installed),
-                    // This server refuses the plan. A later one can accept it.
-                    None => continue,
+                    Delayed::Ready(installed) => Some(*installed),
+                    // A later build can accept the plan (LIFE-98).
+                    Delayed::Refused => {
+                        self.application.unevaluated.refused = true;
+                        continue;
+                    }
+                    Delayed::Gone => None,
                 },
                 None => None,
             };

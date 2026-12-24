@@ -3,7 +3,7 @@
 use super::*;
 use crate::directory::restore;
 use commonfabric_core_exec::firing;
-use commonfabric_core_ir::plan::{ExecutablePlan, RuleDef, RulePrincipal};
+use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash, RuleDef, RulePrincipal};
 use commonfabric_core_store::{binding::DueEvent, members::Subject, schema::Value};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -411,6 +411,47 @@ fn an_event_missed_while_no_server_ran_is_sent_once() {
             r.wake(AT + 86_400_000).await?;
             assert_eq!(r.told()?, ["garden a"]);
         }
+        Ok(())
+    });
+}
+
+/// A build that refuses a plan keeps its times and the instances that still have
+/// to be evaluated. The next build finds them when the server starts (LIFE-98).
+#[test]
+fn what_is_due_waits_for_a_build_that_runs_the_plan() {
+    on_worker_stack(|| async {
+        // The other tests run the plan of `REMINDERS`.
+        let mut r = Reminders::with(&REMINDERS.replace(r#"text:"a""#, r#"text:"kept""#)).await?;
+        r.call(&r.first, "add").await?;
+        let hash = PlanHash(r.space.hash);
+        let refused = &commonfabric_core_verify::REFUSED;
+        let unevaluated =
+            |r: &Reminders| -> HostResult<bool> { Ok(Store::open(r.path())?.has_unevaluated()?) };
+        for due in [false, true] {
+            refused.lock().unwrap().insert(hash);
+            if due {
+                r.wake(AT).await?;
+                assert_eq!(r.earliest()?, None);
+            } else {
+                r.set_role(&r.second, Some(Role::Reader))?;
+                r.open_space().await?;
+                assert!(unevaluated(&r)?);
+            }
+            assert!(r.told()?.is_empty());
+            let catalog = &r.directory().shared.catalog;
+            assert!(catalog.active(r.space.id)?.is_some());
+
+            refused.lock().unwrap().remove(&hash);
+            r.directory().shutdown().await;
+            r.directory = None;
+            r.directory = Some(Reminders::open(r._dir.path())?);
+            assert!(!unevaluated(&r)?);
+            assert_eq!(r.earliest()?, Some(time(AT)));
+            let catalog = &r.directory().shared.catalog;
+            assert!(catalog.active(r.space.id)?.is_none());
+        }
+        r.wake(AT).await?;
+        assert_eq!(r.told()?, ["garden kept"]);
         Ok(())
     });
 }

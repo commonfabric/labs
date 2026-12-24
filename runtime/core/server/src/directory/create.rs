@@ -225,8 +225,10 @@ impl Live {
             catalog.wake_by(self.core.space_id(), at.try_into()?)?;
         }
         // A deployment can reopen a space with its connectors disabled.
-        // Keep the recovery mark until an enabled dispatcher has settled it.
+        // Keep the recovery mark until an enabled dispatcher has settled it. A
+        // call that waits for another build keeps the mark too.
         let dirty = self.application.undelivered()
+            || self.application.unevaluated.refused
             || !self.application.issue_deadlines.is_empty()
             || commonfabric_core_store::outbox::has_pending(self.core.store())?;
         // Both the projection reader and the receipt reader must close before parking.
@@ -1909,7 +1911,9 @@ impl SpaceSlot {
                         .ok_or("Directory stopped")?
                         .resume_cut(cut, None)?;
                 }
-                let mut live = live.drain_issues(None, &directory.policy)?.0;
+                let mut live = live;
+                live.application.plans = SpacePlans::new(directory.plans.clone());
+                live = live.drain_issues(None, &directory.policy)?.0;
                 directory.prepare_live(id, &mut live, self.home(id))?;
                 directory.following.watch(&mut live)?;
                 // An event that could not be sent at its time is tried again.
@@ -2524,7 +2528,6 @@ impl Shared {
     fn prepare_live(&self, id: SpaceId, live: &mut Live, home: bool) -> HostResult<()> {
         self.clear_departed(id);
         live.application.directory = self.weak.clone();
-        live.application.plans = SpacePlans::new(self.plans.clone());
         live.application.space_id = id;
         live.application.homes = self.homes.clone();
         live.application.home = home;
@@ -2668,6 +2671,7 @@ impl Shared {
             }
         };
         let mut live = live;
+        live.application.plans = SpacePlans::new(self.plans.clone());
         let mut publish = || {
             directory.sync_all()?;
             self.catalog.mark_open(id, actor.0)?;
