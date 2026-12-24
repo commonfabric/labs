@@ -213,6 +213,10 @@ pub(super) struct Administration {
     pub(super) instances: BTreeMap<Id, InstanceView>,
     binders: BTreeMap<(Id, InputId), Vec<(u64, PrincipalId)>>,
     removed: HashMap<Id, std::ops::Range<u64>>,
+    // The instances whose plan no runtime update may loosen, by an owner's
+    // statement. Configured instances are adopted after replay, so this cannot
+    // be part of their view.
+    never_relax: BTreeSet<Id>,
     root_made: bool,
     branches: BTreeMap<u64, PrincipalId>,
 }
@@ -239,6 +243,7 @@ pub(super) enum Change {
     Bind(Id, InputId),
     Remove(Id),
     Forget(LineageId),
+    RuntimeUpdates(Id, bool),
 }
 
 #[derive(Clone, Copy)]
@@ -415,6 +420,7 @@ impl Administration {
                     .remove(&id)
                     .map_or(0, |i| i.created_at_position);
                 self.removed.insert(id, created..p.batch);
+                self.never_relax.remove(&id);
                 // Branches based before removal still need the binding history.
             }
             Change::Forget(lineage) => {
@@ -424,6 +430,12 @@ impl Administration {
                     .entry(lineage)
                     .or_default()
                     .push((p.batch, None));
+            }
+            Change::RuntimeUpdates(id, true) => {
+                self.never_relax.insert(id);
+            }
+            Change::RuntimeUpdates(id, false) => {
+                self.never_relax.remove(&id);
             }
         }
         Ok(())
@@ -553,6 +565,10 @@ impl Administration {
                 }
                 AdminChange::Remove(id) => Change::Remove(Id::from_bytes(id)),
                 AdminChange::Forget(id) => Change::Forget(LineageId(id)),
+                AdminChange::RuntimeUpdates {
+                    instance,
+                    never_relax,
+                } => Change::RuntimeUpdates(Id::from_bytes(instance), never_relax),
                 AdminChange::Branch { id, .. } => {
                     self.branches.insert(id, actor);
                     continue;
@@ -999,6 +1015,13 @@ impl SpaceInstance {
             ),
             Change::Remove(id) => (AdminChange::Remove(*id.as_bytes()), Value::Unit),
             Change::Forget(l) => (AdminChange::Forget(l.0), Value::Unit),
+            Change::RuntimeUpdates(id, never_relax) => (
+                AdminChange::RuntimeUpdates {
+                    instance: *id.as_bytes(),
+                    never_relax,
+                },
+                Value::Unit,
+            ),
             _ => return Err(INVALID.into()),
         };
         call.commit(&mut self.store, |tx| {

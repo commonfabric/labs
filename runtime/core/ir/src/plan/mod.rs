@@ -875,6 +875,9 @@ pub struct InterfaceDef {
     pub collection_reads: PlanMap<HandlerId, PlanMap<InputId, CollectionRead>>,
     pub collection_read_sites: PlanMap<SiteId, CollectionRead>,
     pub relation_work_sites: PlanMap<SiteId, WorkCounts>,
+    /// The source states that a runtime update never loosens this pattern
+    /// (LIFE-91).
+    pub never_relax: bool,
 }
 
 impl MinimumInterface {
@@ -1125,6 +1128,9 @@ impl Wire for InterfaceDef {
             writer.tag(0xf1)?;
             self.member_inputs.write(writer)?;
         }
+        if self.never_relax {
+            writer.tag(0xf0)?;
+        }
         Ok(())
     }
 
@@ -1272,6 +1278,10 @@ impl Wire for InterfaceDef {
             if interface.member_inputs.is_empty() {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
+        }
+        if reader.peek_tag() == Some(0xf0) {
+            reader.tag()?;
+            interface.never_relax = true;
         }
         Ok(interface)
     }

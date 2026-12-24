@@ -160,6 +160,7 @@ pub fn language() -> Table {
         ("PathValue", "type", &[2][..]),
         ("Pattern", "type", &[2][..]),
         ("PatternContext", "interface", &[0][..]),
+        ("PatternOptions", "interface", &[0][..]),
         ("PatternRef", "interface", &[2][..]),
         ("PatternState", "type", &[1][..]),
         ("PerRowRef", "type", &[2][..]),

@@ -29,6 +29,9 @@ pub enum Kind {
     /// Who may write a field, what a handler writes, or as whom a rule runs.
     Writers,
 
+    /// Someone can no longer write a field, and nobody else can write more.
+    WritersRemoved,
+
     /// What the plan can send: requests, events, rules and page sinks.
     Sends,
 
@@ -65,6 +68,7 @@ impl Kind {
             Self::ConfidentialityTightened => "confidentiality tightened",
             Self::IntegrityTightened => "integrity tightened",
             Self::Writers => "writers",
+            Self::WritersRemoved => "writers removed",
             Self::Sends => "sends",
             Self::Stored => "stored data",
             Self::Interface => "interface",
@@ -85,7 +89,20 @@ impl Kind {
             Self::ConfidentialityRelaxed
                 | Self::IntegrityRelaxed
                 | Self::Writers
+                | Self::WritersRemoved
                 | Self::IdentifierRetired
+                | Self::Unpaired
+        )
+    }
+
+    /// Whether it makes a plan less strict, as LIFE-91 means it. A change of
+    /// writers counts unless it only removes some.
+    pub fn loosens(self) -> bool {
+        matches!(
+            self,
+            Self::ConfidentialityRelaxed
+                | Self::IntegrityRelaxed
+                | Self::Writers
                 | Self::Unpaired
         )
     }
@@ -306,11 +323,20 @@ impl<'a> Pair<'a> {
                 self.note(kind, part, Some(at));
             }
         }
-        if old.and_then(|p| p.authorized_writers.as_ref())
-            != new.and_then(|p| p.authorized_writers.as_ref())
-        {
-            self.note(Kind::Writers, part, Some(at));
+        let writers = |policy: Option<&'a PolicyDef>| policy?.authorized_writers.as_ref();
+        if writers(old) != writers(new) {
+            let narrower = requires_writers(new, writers(old));
+            self.writers(part, at, narrower);
         }
+    }
+
+    fn writers(&mut self, part: &'static str, at: u32, narrower: bool) {
+        let kind = if narrower {
+            Kind::WritersRemoved
+        } else {
+            Kind::Writers
+        };
+        self.note(kind, part, Some(at));
     }
 
     fn policies(
@@ -764,7 +790,15 @@ impl<'a> Pair<'a> {
                 || x.creates != y.creates
                 || x.removes != y.removes
             {
-                self.note(Kind::Writers, "handler", Some(at));
+                let through = &x.writes_through_parameters;
+                let narrower = y.writes.iter().all(|field| x.writes.contains(field))
+                    && y.creates.iter().all(|id| x.creates.contains(id))
+                    && y.removes.iter().all(|id| x.removes.contains(id))
+                    && y.writes_through_parameters.iter().all(|(id, fields)| {
+                        let earlier = through.get(id);
+                        fields.iter().all(|f| earlier.is_some_and(|e| e.contains(f)))
+                    });
+                self.writers("handler", at, narrower);
             }
             if x.sends != y.sends
                 || x.effects != y.effects
@@ -1102,7 +1136,13 @@ impl<'a> Pair<'a> {
             collection_reads: _,
             collection_read_sites: _,
             relation_work_sites: _,
+            never_relax,
         } = a;
+        match (never_relax, b.never_relax) {
+            (true, false) => self.note(Kind::IntegrityRelaxed, "never relax", None),
+            (false, true) => self.note(Kind::IntegrityTightened, "never relax", None),
+            _ => {}
+        }
         let part = "output";
         for (at, x, y) in self.both(Kind::Interface, part, |id| id.0, outputs, &b.outputs) {
             let ExportOutput {

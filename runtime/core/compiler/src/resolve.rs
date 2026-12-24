@@ -432,7 +432,7 @@ impl<'a> Graph<'a, '_> {
         file: &str,
         call: &'a CallExpression<'a>,
     ) -> Result<(String, Body<'a>)> {
-        if let [arg] = call.arguments.as_slice()
+        if let [arg] | [arg, _] = call.arguments.as_slice()
             && let Some(Expression::Identifier(id)) =
                 arg.as_expression().map(Expression::get_inner_expression)
             && let Some(key) = self.target(file, id)
@@ -444,7 +444,8 @@ impl<'a> Graph<'a, '_> {
     }
 
     pub fn callback(&self, file: &str, call: &'a CallExpression<'a>) -> Result<Body<'a>> {
-        if let [arg] = call.arguments.as_slice()
+        // The second argument of `pattern` holds its options.
+        if let [arg] | [arg, _] = call.arguments.as_slice()
             && let Some(e) = arg.as_expression()
         {
             match e.get_inner_expression() {

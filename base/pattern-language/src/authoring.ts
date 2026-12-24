@@ -435,6 +435,17 @@ type PatternOutput<Output> = Output extends unknown ?
       })
   : never;
 
+/** Statements about a pattern as a whole. */
+export interface PatternOptions {
+  /**
+   * States that a runtime update never loosens a label, a writer list, a
+   * required gesture or an integrity floor of this pattern. An update that would
+   * is held back until an owner admits it. The pattern stops if the server can no
+   * longer run its installed plan before that.
+   */
+  readonly runtimeUpdates: "never-relax";
+}
+
 /**
  * Declares a pattern whose body can be evaluated for a viewer.
  * Inference checks the body's full return type. Explicit output declarations
@@ -455,6 +466,7 @@ export declare function pattern<
     & (symbol extends keyof ReturnType<Body>
       ? ReturnType<Body> extends ComputedViews ? unknown : never
       : unknown),
+  options?: PatternOptions,
 ): Pattern<Input, Output>;
 export declare function pattern<
   Input extends object,
@@ -466,6 +478,7 @@ export declare function pattern<
       context: PatternContext,
     ) => NoInfer<PatternOutput<Output>>)
     & (typeof TITLE extends keyof Explicit<Output> ? never : unknown),
+  options?: PatternOptions,
 ): Pattern<Input, Output>;
 
 const unavailableValue: unique symbol = Symbol();

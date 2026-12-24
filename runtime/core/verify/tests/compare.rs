@@ -618,6 +618,7 @@ fn a_reviewer_looks_first_at_what_weakens_a_protection_or_loses_data() {
         ConfidentialityRelaxed,
         IntegrityRelaxed,
         Writers,
+        WritersRemoved,
         IdentifierRetired,
         Unpaired,
     ];
@@ -1258,7 +1259,7 @@ fn every_kind_of_change_is_listed_at_its_number() {
         changed(writer),
         [
             (IntegrityTightened, "floor", Some(2)),
-            (Writers, "floor", Some(2))
+            (WritersRemoved, "floor", Some(2))
         ]
     );
     assert_eq!(
@@ -1267,7 +1268,7 @@ fn every_kind_of_change_is_listed_at_its_number() {
     );
     assert_eq!(
         changed(|plan| handler(plan).effects.writes_through_parameters.clear()),
-        [(Writers, "handler", Some(5))]
+        [(WritersRemoved, "handler", Some(5))]
     );
     // Another parameter bound to the same input writes one more field.
     assert_eq!(
@@ -1691,6 +1692,7 @@ fn every_kind_has_a_name_of_its_own() {
         ConfidentialityTightened,
         IntegrityTightened,
         Writers,
+        WritersRemoved,
         Sends,
         Stored,
         Interface,
