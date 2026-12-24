@@ -4305,7 +4305,6 @@ pub(super) fn list_reviewed(dir: &Path, verbs: &[([u8; 32], u32)]) {
 /// The evidence that a person pressed a listed verb without an argument. It is
 /// valid in the session of `socket`.
 pub(super) async fn pressed(
-    dir: &Path,
     socket: &mut Socket,
     signer: u8,
     (space, instance): Space,
@@ -4319,10 +4318,6 @@ pub(super) async fn pressed(
     };
     let request = request.encode_pattern(instance).unwrap();
     let challenge = Nonce::decode(&exchange(socket, request).await).unwrap();
-    // The evidence names the position at which the server issued the nonce.
-    let data = sharded_path(&dir.join("spaces/data"), space);
-    let stored = commonfabric_core_store::binding::ParkedRead::open(data.join("space.sqlite"));
-    let position = stored.unwrap().head().space_position;
     let instance = hex::encode(instance);
     let payload = serde_json::json!({
         "plan_hash": hex::encode(plan),
@@ -4330,7 +4325,7 @@ pub(super) async fn pressed(
         "action_node": "confirm",
         "instance": instance,
         "owning_row": instance,
-        "positions": {"space": position},
+        "positions": {"space": commonfabric_core_server::protocol::Positions::TOLD},
         "disclosed_digest": hex::encode(content_hash(b"[]")),
         "user_inputs": {},
         "nonce": hex::encode(challenge.nonce),
@@ -4441,7 +4436,7 @@ async fn a_reviewed_press_calls_a_verb_of_another_instance() {
 
         let without = invoke(&mut owner, call(30, None)).await;
         assert!(evidence(&without.outcomes[0].kind), "{without:?}");
-        let press = pressed(dir.path(), &mut owner, 1, app, send).await;
+        let press = pressed(&mut owner, 1, app, send).await;
         let first = invoke(&mut owner, call(31, Some(press.clone()))).await;
         let first = &first.outcomes[0].kind;
         let again = invoke(&mut owner, call(32, Some(press))).await;

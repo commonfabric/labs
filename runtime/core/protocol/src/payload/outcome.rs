@@ -10,6 +10,12 @@ use crate::{
     wire::{self, Reader, Writer},
 };
 
+/// The number in every position field that a client gets (CLIENT-15). It says
+/// nothing about the space. It is above every real position, because a page of
+/// an earlier version takes a smaller number than its last one for a restored
+/// space, and then drops what a person typed. JavaScript holds it exactly.
+pub const TOLD_POSITION: u64 = (1 << 53) - 1;
+
 /// Only a settled event owns a durable receipt. Busy and rejected responses
 /// leave the retry key available.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -76,7 +82,7 @@ impl Response {
                     Disposition::Committed { result, minted, .. } => {
                         // The log keeps the positions. The sender must not get
                         // them, or whether their own partition has one (CLIENT-15).
-                        server::positions(w, crate::space::Positions::TOLD, None)?;
+                        server::positions(w, TOLD_POSITION, None)?;
                         w.byte(u8::from(matches!(result, Shown::Value(_))))?;
                         if let Shown::Value(value) = result {
                             server::values(w, value, 0)?;

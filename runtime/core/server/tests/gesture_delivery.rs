@@ -2294,11 +2294,7 @@ async fn reviewed_commit(case: Reception) {
             Some(&files),
         )
         .unwrap();
-    let position = store
-        .reader()
-        .unwrap()
-        .read(|s| Ok(s.image_positions()?.space_position))
-        .unwrap();
+    let position = commonfabric_core_server::protocol::Positions::TOLD;
     store.park().unwrap();
     let space = installed::id(7);
     let hash = hex(&compiled.plan_hash);

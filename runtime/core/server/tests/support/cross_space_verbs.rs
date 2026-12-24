@@ -729,7 +729,7 @@ fn adding(spaces: &Spaces) -> ([u8; 32], u32) {
 /// The evidence that person 2 pressed `addOne`, which needs a review.
 async fn pressed(spaces: &mut Spaces) -> Vec<u8> {
     let (view, verb) = (spaces.view, adding(spaces));
-    super::instance_bindings::pressed(spaces.dir.path(), &mut spaces.tab, 2, view, verb).await
+    super::instance_bindings::pressed(&mut spaces.tab, 2, view, verb).await
 }
 
 /// A call of `addOne` with the evidence of a press.
