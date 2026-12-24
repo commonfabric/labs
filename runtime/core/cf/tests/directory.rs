@@ -182,8 +182,10 @@ impl Server {
         let mut stderr = BufReader::new(process.0.stderr.take().unwrap());
         let mut line = String::new();
         stderr.read_line(&mut line).unwrap();
-        // Recovery logs each space that it cannot open before the server listens.
+        // Before the server listens, it logs each space that it cannot open
+        // and each release of its own patterns that it cannot read.
         while line.starts_with("Damaged space ")
+            || line.starts_with("Proposals release ")
             || line.starts_with("Space ") && line.contains(" fenced: ")
         {
             eprint!("{line}");
@@ -4826,6 +4828,109 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
             .iter()
             .any(|e| e["fields"]["4"] == *lineage && e["fields"]["3"] == true)
     );
+}
+
+/// T-EFFECT-18. A Home that no longer follows the deployment stays on the
+/// release it has. The rules of the proposals hold there as well.
+#[test]
+fn an_earlier_release_of_the_proposals_keeps_their_rules() {
+    use commonfabric_core_server::directory::system::{PROPOSALS, PROPOSALS_SOURCE};
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let home = s.ok(&["home", "create"]);
+    let base = home["address"].as_str().unwrap();
+    let catalog = base.replace(&did(1), &did(9));
+    let lock = &PROPOSALS.compiled.updated_lock;
+    let lineage = &lock.lineage;
+    let source = PROPOSALS_SOURCE.replace("Agent proposals", "Suggestions");
+    assert_ne!(source, PROPOSALS_SOURCE);
+    fs::write(s.dir.path().join("main.tsx"), source).unwrap();
+    fs::write(s.dir.path().join("main.lock"), lock.to_json().unwrap()).unwrap();
+    let save = ["save", &catalog, "main.tsx", "--lock", "main.lock"];
+    let earlier = s.run(9, &[&save[..], &["--revision", "1"]].concat(), 0);
+    s.run(9, &["publish", &catalog, lineage, "--offer-source"], 0);
+    s.ok(&["wake-followers", &catalog, lineage]);
+    s.ok(&["unfollow", base, lineage]);
+    assert_ne!(earlier["plan_hash"], hex::encode(PROPOSALS.hash().0));
+
+    let host = s.origin.replace("ws://", "cf://");
+    let deployment = s.database(&catalog);
+    drop(s._process);
+    let mut dir = s.dir;
+    // At startup the server publishes its own plan as the next release. The
+    // Home has its own copy of the earlier plan, so it still runs after the
+    // deployment has lost the lock, and then the plan. The server then refuses
+    // every verb.
+    for (n, damage) in [
+        "",
+        "UPDATE plans SET has_files=0 WHERE hash=?",
+        "DELETE FROM plans WHERE hash=?",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if !damage.is_empty() {
+            let db = rusqlite::Connection::open(&deployment).unwrap();
+            let plan = hex::decode(earlier["plan_hash"].as_str().unwrap()).unwrap();
+            assert_eq!(db.execute(damage, [plan]).unwrap(), 1);
+        }
+        let s = Server::launch(dir, 9);
+        let local = |a: &Value| {
+            a.as_str()
+                .unwrap()
+                .replace(&host, &s.origin.replace("ws://", "cf://"))
+        };
+        let (base, inbox) = (local(&home["address"]), local(&home["proposals"]));
+        let description = s.ok(&["describe", &inbox]);
+        assert_eq!(description["plan_hash"], earlier["plan_hash"]);
+        for export in description["exports"].as_array().unwrap() {
+            let decision = ["approve", "reject", "expire"].map(Value::from);
+            let decides = n == 0 && decision.contains(&export["name"]);
+            assert_eq!(export["needs_person"], decides, "{n}");
+        }
+
+        let (expires, link) = ((now() + 50_000).to_string(), format!("link-{n}"));
+        s.ok(&[
+            "delegation",
+            "issue",
+            &base,
+            &did(2),
+            "--acts-for",
+            "--expires",
+            &expires,
+            "--out",
+            &link,
+        ]);
+        let agent = |verb: &str, args: Value, code| {
+            let verb = format!("{inbox}/{verb}");
+            let args = args.to_string();
+            s.run(2, &["call", &verb, &args, "--delegation", &link], code)
+        };
+        let offer = |delegate: u8| {
+            json!({
+                "proposalId":"order-1", "target":"bakery", "verb":"order", "args":"{}",
+                "summary":"Order", "delegate":did(delegate)
+            })
+        };
+        assert_eq!(agent("propose", offer(3), 4)["class"], "policy");
+        if n == 0 {
+            assert_eq!(agent("propose", offer(2), 0)["status"], "committed");
+        } else {
+            assert_eq!(agent("propose", offer(2), 4)["class"], "policy", "{n}");
+        }
+        let decision = json!({"proposalId":"order-1","settlement":"receipt"});
+        assert_eq!(agent("approve", decision.clone(), 4)["class"], "policy");
+        // The owner's own call has no gesture.
+        let approve = [&format!("{inbox}/approve"), &decision.to_string()];
+        let (class, code) = if n == 0 {
+            ("evidence", 27)
+        } else {
+            ("policy", 4)
+        };
+        let refused = s.run(1, &["call", approve[0], approve[1]], code);
+        assert_eq!(refused["class"], class, "{n}");
+        drop(s._process);
+        dir = s.dir;
+    }
 }
 
 /// A server in this process, for tests that need what a separate one hides.
