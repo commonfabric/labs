@@ -712,12 +712,14 @@ ends.
   `map` over the collection of groups, as
   `messages.filter((m) => m.conversation === conversation).toSorted(newest)[0]`,
   and is absent for a group with no row (LANG-153 has the case of a group of
-  `NaN`). The engine reads it from an index and sorts nothing. Where the groups
-  are the distinct values of that field (LANG-127), a `toSorted` of the result
-  by the same comparator followed by a `slice` is a window whose work is its
-  count ([VIEW-89](07-queries-views-and-rules.md#aggregates)): the newest
-  message of each of the 50 most recent conversations reads about 50
-  messages, whatever the collection holds.
+  `NaN`). In a view, over a stored list grouped by a required field that cannot
+  be null, this is a _group query_: the engine reads the row from an index and
+  sorts nothing. Where the groups are the distinct values of that field
+  (LANG-127), a `toSorted` of the result by the same comparator followed by a
+  `slice` is a window whose work is its count
+  ([VIEW-89](07-queries-views-and-rules.md#aggregates)): the newest message of
+  each of the 50 most recent conversations reads about 50 messages, whatever
+  the collection holds.
 
   ```ts
   // Shown for illustration only.

@@ -1779,8 +1779,9 @@ impl<'a> Lower<'a, '_> {
                 let character = TypeDef::Optional { value: string };
                 Ok(self.library(f, Op::StringIndex, character, vec![text, index]))
             }
-            // The first segment of a text and the first row of a group are
-            // always there.
+            // The first segment of a text is always there. So is the first row
+            // of a group, unless it is the group of `NaN`: then this read stops
+            // as `throw` does.
             Expression::ComputedMemberExpression(m)
                 if !matches!(self.graph.checked(&f.file, s)?, Ty::Optional(_)) =>
             {
