@@ -31,33 +31,40 @@ pub(super) async fn pattern(owner: &mut Socket, target: Space, source: &str, n: 
 /// Saves a pattern, with the lineage that `space_for_root` names if it is for
 /// the root.
 async fn save_as(owner: &mut Socket, target: Space, source: &str, n: u8, root: bool) -> PlanLock {
-    let (saved, _) = if root {
-        let bundle = SourceBundle {
-            entry: "main.tsx".into(),
-            modules: [("main.tsx".into(), source.into())].into(),
-            lock: Some(
-                PlanLock::new(hex::encode([42; 32]))
-                    .unwrap()
-                    .to_json()
-                    .unwrap()
-                    .into_bytes(),
-            ),
-        };
-        save_message(
-            owner,
-            SourceMessage::SavePattern {
-                request_id: 4,
-                space: target.0.to_vec(),
-                expected_plan_hash: None,
-                lock_mode: LockMode::Update,
-                bundle,
-            },
-            options(n, Condition::First),
-        )
-        .await
-    } else {
-        save(owner, target, source, None, options(n, Condition::First)).await
+    if root {
+        let lock = PlanLock::new(hex::encode([42; 32])).unwrap();
+        return save_with(owner, target, source, n, lock).await;
+    }
+    let (saved, _) = save(owner, target, source, None, options(n, Condition::First)).await;
+    accepted(saved)
+}
+
+/// Saves a pattern with a lock of the author's choice.
+pub(super) async fn save_with(
+    owner: &mut Socket,
+    target: Space,
+    source: &str,
+    n: u8,
+    lock: PlanLock,
+) -> PlanLock {
+    let bundle = SourceBundle {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: Some(lock.to_json().unwrap().into_bytes()),
     };
+    let message = SourceMessage::SavePattern {
+        request_id: 4,
+        space: target.0.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle,
+    };
+    let (saved, _) = save_message(owner, message, options(n, Condition::First)).await;
+    accepted(saved)
+}
+
+#[track_caller]
+fn accepted(saved: SaveResult) -> PlanLock {
     let SaveResult::Accepted { lock, .. } = saved else {
         panic!("{saved:?}")
     };
@@ -2807,7 +2814,7 @@ async fn three_spaces() -> (tempfile::TempDir, Server, Socket, [Space; 3]) {
     (dir, server, owner, spaces)
 }
 
-fn address(server: &Server, instance: Space) -> Value {
+pub(super) fn address(server: &Server, instance: Space) -> Value {
     text(&format!(
         "cf://{}/{}/cfrow1:{}",
         server.addr,

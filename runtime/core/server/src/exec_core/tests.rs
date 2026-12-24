@@ -289,6 +289,7 @@ fn the_server_composes_a_page_whose_part_applies_a_provider_with_a_lookup() {
 
 #[test]
 fn integrity_floors_preserve_each_required_atom() {
+    use commonfabric_core_kernel::IntegrityPattern;
     let term = |kind| IntegrityExpr::Atom {
         atom: PolicyAtom {
             kind,
@@ -355,6 +356,7 @@ fn integrity_floors_preserve_each_required_atom() {
 
 #[test]
 fn certification_floors_require_one_named_policy() {
+    use commonfabric_core_kernel::IntegrityPattern;
     let certified = |parameters| IntegrityExpr::Atom {
         atom: PolicyAtom {
             kind: commonfabric_core_compiler::POLICY_CERTIFIED,

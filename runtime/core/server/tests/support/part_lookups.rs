@@ -146,7 +146,7 @@ const SHOWN: [&str; 11] = [
 ];
 
 /// Sends an event with one or two named arguments to an exported verb.
-async fn call(
+pub(super) async fn call(
     caller: &mut Socket,
     target: Space,
     verb: &str,
@@ -360,14 +360,19 @@ impl Page {
 }
 
 /// A page in the first viewer's browser.
-struct Tab {
+pub(super) struct Tab {
     socket: Socket,
     browser: commonfabric_core_abi::Core,
 }
 
 impl Tab {
     /// Opens a page and returns what it paints first.
-    async fn open(server: &Server, page: &str, app: Space, lock: &PlanLock) -> (Self, Vec<u8>) {
+    pub(super) async fn open(
+        server: &Server,
+        page: &str,
+        app: Space,
+        lock: &PlanLock,
+    ) -> (Self, Vec<u8>) {
         let url = format!("ws://{}/ws", server.addr);
         let socket = socket::authenticate_url(url, 1).await;
         Self::show(socket, page, app, lock).await
@@ -416,7 +421,7 @@ impl Tab {
     }
 }
 
-fn paints(render: &[u8], text: &str) -> bool {
+pub(super) fn paints(render: &[u8], text: &str) -> bool {
     let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
     render.windows(text.len()).any(|part| part == text)
 }

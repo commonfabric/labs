@@ -815,7 +815,7 @@ pub(crate) fn bind_roster(
         let shape = exec_core::audience(def, &name, roles).ok()?;
         let class = store.find_class(&shape.try_into().ok()?)?;
         policy.bindings.insert(id, class);
-        let floor = exec_core::integrity_floor(&def.integrity, &name).ok()?;
+        let floor = commonfabric_core_exec::cfc::integrity_floor(&def.integrity, &name).ok()?;
         if !floor.is_empty() {
             policy.floors.insert(id, floor);
         }

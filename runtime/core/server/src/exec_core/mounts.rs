@@ -6,9 +6,13 @@ use crate::{
     directory::application::Program, exec_core::composition::projected_member, http::web_view,
 };
 use commonfabric_core_exec::{
-    Datum, Reference, VerifiedPlan, World, client::projected, eval::OutputRow,
+    Datum, Reference, VerifiedPlan, World,
+    cfc::{PartPolicies, meets_requirements},
+    client::projected,
+    eval::OutputRow,
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
+use std::collections::btree_map::Entry;
 
 /// Checked static leaves from one pass over a viewer's projection. The
 /// packed inputs carry resolved labels, including nested deadlines, across
@@ -195,6 +199,7 @@ pub(crate) fn collect<'a>(
         None => projected::owners(eval, request, display.clone(), image, labels).ok()?,
     };
     let mut audiences = BTreeMap::new();
+    let mut policies = BTreeMap::new();
     for (template, row) in owners {
         let selected = *audiences.entry(template).or_insert_with(|| {
             let path = crate::directory::application::review_path(host, request.view, template);
@@ -328,7 +333,19 @@ pub(crate) fn collect<'a>(
                         return None;
                     };
                     // A position whose child has a failed input shows nothing (LANG-92).
-                    if values.values().any(|value| value.reason().is_some()) {
+                    // A value below what the child requires is one (LABEL-92).
+                    let own = match policies.entry(hash) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            let space = request.space.as_slice().try_into().ok()?;
+                            entry.insert(
+                                PartPolicies::new(&child, eval.session, space, labels).ok()?,
+                            )
+                        }
+                    };
+                    if values.values().any(|value| value.reason().is_some())
+                        || !meets_requirements(&child, own.floors(), &values, labels)
+                    {
                         continue;
                     }
                     let open = lookups::open(&child, |id| {
@@ -336,7 +353,7 @@ pub(crate) fn collect<'a>(
                     })
                     .map(|(id, _)| id)
                     .collect::<BTreeSet<_>>();
-                    let world = application(eval, &child, row.id, (values, relations), labels);
+                    let world = application(eval, &child, row.id, (values, relations), own, labels);
                     let Some(mut world) = world else {
                         if matches!(site.target, SubPlanTarget::Reference { .. }) {
                             continue;
@@ -513,26 +530,6 @@ pub(crate) fn collect<'a>(
     Some(())
 }
 
-/// Holds each open wish of a part to the floor that the part's own plan
-/// requires.
-pub(crate) fn set_floors(
-    part: &ExecutablePlan,
-    open: &BTreeSet<InputId>,
-    viewer: &str,
-    session: &commonfabric_core_exec::cfc::Session,
-    world: &mut World,
-) -> HostResult<()> {
-    for id in open {
-        if let Some(policy) = part.inputs[id].requires_integrity {
-            let floor = integrity_floor(&part.policies[&policy].integrity, viewer)?;
-            world
-                .integrity
-                .insert(policy, session.clearance().requiring(&floor));
-        }
-    }
-    Ok(())
-}
-
 fn window(
     eval: &Evaluator,
     sub: &BrowserSubscription,
@@ -641,6 +638,7 @@ fn application(
     child: &VerifiedPlan,
     row: Id,
     (mut values, mut relations): Captured,
+    own: &PartPolicies,
     labels: &mut LabelDictionary,
 ) -> Option<World> {
     use commonfabric_core_exec::{
@@ -705,6 +703,7 @@ fn application(
     relations.retain(|id| child.relations.contains_key(id));
     crate::exec_core::demand::include_targets(child, &mut relations);
     let mut world = captured_world(eval.world, &relations);
+    own.enter(&mut world);
     world.query_parameters = parameters;
     world.member_arrays = arrays;
     for (input, source) in withheld {
@@ -720,9 +719,9 @@ fn application(
     Some(world)
 }
 
-/// A mounted child inherits the authenticated context. Copy row values and
-/// occurrence labels, and name the omitted rows, only for relations selected by
-/// its bindings.
+/// A mounted child inherits the authenticated context, but none of the policies
+/// of its parent. Copy row values and occurrence labels, and name the omitted
+/// rows, only for relations selected by its bindings.
 pub(crate) fn captured_world(
     parent: &World,
     relations: &std::collections::BTreeSet<RelationId>,
@@ -755,7 +754,7 @@ pub(crate) fn captured_world(
         inputs: Default::default(),
         embeddings: parent.embeddings.clone(),
         partitions: parent.partitions.clone(),
-        policies: parent.policies.clone(),
+        policies: Default::default(),
         rows: Default::default(),
         tombstones: parent.tombstones.clone(),
         existence: parent.existence.clone(),
@@ -769,7 +768,7 @@ pub(crate) fn captured_world(
         context: parent.context.clone(),
         reasons: parent.reasons.clone(),
         destinations: parent.destinations.clone(),
-        integrity: parent.integrity.clone(),
+        integrity: Default::default(),
     };
     for &relation in relations {
         let start = commonfabric_core_exec::RowKey {
@@ -927,8 +926,6 @@ impl Source for Windows<'_, '_> {
         labels: &mut LabelDictionary,
     ) -> Option<()> {
         let read = self.read;
-        let viewer = subject(read.actor.principal);
-        set_floors(part, open, &viewer, page.session, world).ok()?;
         let supplied = read
             .roots
             .look_up(
