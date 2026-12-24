@@ -2533,7 +2533,7 @@ impl Child {
     pub(super) fn fits(
         &self,
         store: &Store,
-        reported: &mut BTreeSet<PlanHash>,
+        reported: &mut std::collections::BTreeSet<PlanHash>,
     ) -> binding::Result<bool> {
         let changes = store.layout_changes(&self.plan)?;
         if changes.is_empty() {
@@ -2564,9 +2564,10 @@ impl Child {
     }
 
     /// Registers the child’s tables and input labels before the sequencer
-    /// opens its transaction. It fails for a child that does not fit. If the commit is then refused, the tables stay
-    /// behind empty, and a later creation uses them. A label class that stays
-    /// behind has no row, and the next equal label takes its number.
+    /// opens its transaction. It fails for a child that does not fit. If the
+    /// commit is then refused, the tables stay behind empty, and a later
+    /// creation uses them. A label class that stays behind has no row, and the
+    /// next equal label takes its number.
     /// Returns the first rows of its lists for the creating event to write,
     /// so that the event's limits, history and indexes cover them.
     pub fn prepare(
@@ -2731,7 +2732,7 @@ export const Note = pattern((s: PatternState<State>) => ({{
     let wider = format!("{ranked}; done: Default<boolean, false>");
     for (rows, view, what) in [
         (ranked, "s.lines", None),
-        (&wider, "s.lines", Some("fields")),
+        (wider.as_str(), "s.lines", Some("fields")),
         (ranked, sorted, Some("indexes")),
     ] {
         let (plan, lock) = compile(rows, view, Some(lock.clone()));
