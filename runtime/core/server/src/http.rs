@@ -58,6 +58,7 @@ use crate::{
     auth::{Auth, PROTOCOL, hex},
     compile::{CompileConfig, CompileError, CompilePool},
     directory::files::Location,
+    exec_core::lookups,
     page_policy,
     protocol::{ClientMessage, DecodeError, MAX_FRAME_BYTES},
 };
@@ -97,6 +98,8 @@ impl RetainedPlans {
 pub(crate) struct PlanAsset {
     pub(crate) bytes: Bytes,
     pub(crate) installed: InstalledPlan,
+    /// What the parts of this plan need from the host that composes them.
+    pub(crate) parts: lookups::Parts,
     executable: std::sync::OnceLock<Arc<ExecutablePlan>>,
 }
 
@@ -149,6 +152,14 @@ impl Manifest {
 }
 
 impl PlanAssets {
+    /// Describes the parts of `plan`, whose imports are here.
+    pub(crate) fn parts(&self, plan: &ExecutablePlan) -> lookups::Parts {
+        lookups::in_parts(plan, |hash| {
+            let part = self.entries.get(&hash)?;
+            Some((part.installed.verified().executable(), &part.parts))
+        })
+    }
+
     /// Loads compiled plan files, resolving imports against the supplied files.
     pub fn load(paths: &[PathBuf]) -> HostResult<Self> {
         Self::with_libraries(paths, &[])
@@ -277,6 +288,7 @@ impl PlanAssets {
                 ready,
                 &imports,
             )?;
+            let parts = assets.parts(installed.verified().executable());
             assets.order.push(ready);
             assets.entries.insert(
                 ready,
@@ -284,6 +296,7 @@ impl PlanAssets {
                     bytes: Bytes::from(bytes),
                     executable: Default::default(),
                     installed,
+                    parts,
                 },
             );
         }

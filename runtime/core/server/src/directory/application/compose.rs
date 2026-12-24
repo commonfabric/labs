@@ -9,7 +9,7 @@ use crate::{
 use commonfabric_core_exec::{Reference, Value};
 
 use crate::directory::remote::{ExportImage, ImageKey, RemoteLookup, SourceCut};
-use crate::exec_core::{PublishedSpaceHead, columns::flag_key};
+use crate::exec_core::{Handles, PublishedSpaceHead, columns::flag_key, wished_handles};
 use commonfabric_core_kernel::Label;
 use std::sync::Weak;
 
@@ -1243,11 +1243,7 @@ impl Live {
         let mut exports = PreparedExports::default();
         if external.is_some()
             && (!target.plan.interface.requires.is_empty()
-                || target.plan.inputs.values().any(|slot| {
-                    slot.wish
-                        .as_ref()
-                        .is_some_and(|wish| wish.source == WishSource::Home)
-                }))
+                || live.reads_home(target.hash, &target.plan))
         {
             for person in [Some(peer.session.principal), peer.verified.read_home()]
                 .into_iter()
@@ -1586,6 +1582,54 @@ impl Live {
         }
     }
 
+    /// Projects the instances that wishes of `reader` return into its world.
+    pub(super) fn project_wished(
+        &self,
+        peer: &Peer,
+        host: &mut Frame,
+        reader: &commonfabric_core_exec::VerifiedPlan,
+        handles: Handles,
+        labels: &mut LabelDictionary,
+        dependencies: &mut std::collections::BTreeSet<Space>,
+    ) -> Option<ProviderExpiry> {
+        let mut expires = ProviderExpiry::default();
+        for (id, edges) in handles {
+            dependencies.insert(*id.as_bytes());
+            let external = self
+                .reader
+                .borrow_mut()
+                .read(|s| s.external_instance(id))
+                .ok()?
+                .or_else(|| {
+                    self.application.homes.external(
+                        peer.session.principal,
+                        Some(&peer.verified),
+                        id,
+                    )
+                });
+            if let Some(address) = external {
+                dependencies.insert(address.space);
+            }
+            for (interface, mut mark) in edges {
+                let projected = self.project_handle(
+                    peer,
+                    host,
+                    reader,
+                    (id, interface, &mut mark),
+                    external,
+                    (&mut *labels, &mut *dependencies),
+                );
+                if let Some(expiry) = self.available(external, projected) {
+                    expires.include(expiry);
+                } else {
+                    let reason = self.absence(external);
+                    unavailable_instance(&mut host.world, reader, id, interface, mark, reason);
+                }
+            }
+        }
+        Some(expires)
+    }
+
     /// Why an instance that a view could not project has no values.
     fn absence(
         &self,
@@ -1639,25 +1683,21 @@ impl Live {
                 .ok()?;
             }
         }
-        let mut wish_targets: BTreeMap<
-            Id,
-            Vec<(InterfaceId, commonfabric_core_kernel::TimedLabel)>,
-        > = BTreeMap::new();
-        let has_wishes = !installed.plan.interface.requires.is_empty()
-            && installed.plan.inputs.iter().any(|(id, slot)| {
-                slot.wish.is_some()
-                    && !current.world.inputs.contains_key(id)
-                    && commonfabric_core_exec::instances::contains_instance_handle(
-                        &installed.plan,
-                        slot.ty,
-                    )
-            });
+        let has_wishes = installed.plan.inputs.iter().any(|(id, slot)| {
+            slot.wish.is_some()
+                && !current.world.inputs.contains_key(id)
+                && commonfabric_core_exec::instances::contains_instance_handle(
+                    &installed.plan,
+                    slot.ty,
+                )
+        });
         if targets.is_empty() && !has_wishes {
             return Some(current);
         }
         let program = Program::load(self, installed)?;
         let d = program.declaration();
         let mut host = current.frame(installed.hash)?;
+        let mut wished = Handles::new();
         if has_wishes {
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();
@@ -1669,71 +1709,22 @@ impl Live {
                 &bindings,
                 &authority,
             );
-            for (&input, slot) in &installed.plan.inputs {
-                if slot.wish.is_none()
-                    || host.world.inputs.contains_key(&input)
-                    || !commonfabric_core_exec::instances::contains_instance_handle(
-                        &installed.plan,
-                        slot.ty,
-                    )
-                {
-                    continue;
-                }
-                let Ok(datum) = eval.wish(input, &mut current.labels) else {
-                    continue;
-                };
-                let public = current.labels.public();
-                commonfabric_core_exec::instances::visit_handles(
-                    &installed.plan,
-                    slot.ty,
-                    &datum,
-                    &public,
-                    &mut current.labels,
-                    &mut |id, interface, mark| {
-                        wish_targets.entry(id).or_default().push((interface, mark));
-                    },
-                )
-                .ok()?;
-            }
+            let unbound = |id: &InputId| !host.world.inputs.contains_key(id);
+            wished_handles(&eval, &mut current.labels, unbound, &mut wished).ok()?;
         }
-        if targets.is_empty() && wish_targets.is_empty() {
+        if targets.is_empty() && wished.is_empty() {
             current.world = host.world;
             return Some(current);
         }
-        for (id, edges) in wish_targets {
-            current.dependencies.insert(*id.as_bytes());
-            let external = self
-                .reader
-                .borrow_mut()
-                .read(|s| s.external_instance(id))
-                .ok()?
-                .or_else(|| {
-                    self.application.homes.external(
-                        peer.session.principal,
-                        Some(&peer.verified),
-                        id,
-                    )
-                });
-            if let Some(address) = external {
-                current.dependencies.insert(address.space);
-            }
-            for (interface, mut mark) in edges {
-                let projected = self.project_handle(
-                    peer,
-                    &mut host,
-                    &d.plan,
-                    (id, interface, &mut mark),
-                    external,
-                    (&mut current.labels, &mut current.dependencies),
-                );
-                if let Some(expiry) = self.available(external, projected) {
-                    current.provider_expiry.include(expiry);
-                } else {
-                    let reason = self.absence(external);
-                    unavailable_instance(&mut host.world, &d.plan, id, interface, mark, reason);
-                }
-            }
-        }
+        let expiry = self.project_wished(
+            peer,
+            &mut host,
+            &d.plan,
+            wished,
+            &mut current.labels,
+            &mut current.dependencies,
+        )?;
+        current.provider_expiry.include(expiry);
         let mut counters = Default::default();
         let mut providers = BTreeMap::new();
         let mut exports = BTreeMap::new();

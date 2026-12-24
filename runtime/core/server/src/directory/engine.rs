@@ -303,6 +303,14 @@ impl Engine {
         self.paused.as_mut().expect("paused engine")
     }
 
+    /// What the parts of an installed plan look up for themselves.
+    pub(super) fn part_lookups(
+        &self,
+        hash: commonfabric_core_ir::plan::PlanHash,
+    ) -> Option<Vec<crate::exec_core::lookups::Lookup>> {
+        self.core.borrow().part_lookups(hash).map(<[_]>::to_vec)
+    }
+
     pub(super) fn plan(
         &self,
         hash: commonfabric_core_ir::plan::PlanHash,
@@ -1099,7 +1107,7 @@ pub(super) fn any_provider(
     peer: &Peer,
     instance: SpaceId,
     plan: &ExecutablePlan,
-    matches: impl Fn(&ExecutablePlan) -> bool,
+    matches: impl Fn(PlanHash, &ExecutablePlan) -> bool,
 ) -> bool {
     use commonfabric_core_ir::{
         identity::Id,
@@ -1139,7 +1147,7 @@ pub(super) fn any_provider(
             let Some(provider) = live.instance_plan(peer, edge.instance, None) else {
                 continue;
             };
-            if matches(&provider.plan) {
+            if matches(provider.hash, &provider.plan) {
                 return true;
             }
             if has_edges(&provider.plan) {

@@ -16,13 +16,16 @@ use commonfabric_core_exec::{
 use commonfabric_core_ir::{
     bundle::content_hash,
     identity::Id,
-    plan::{ExecutablePlan, LineageId, PlanHash, ViewId, WorkCounts},
+    plan::{ExecutablePlan, LineageId, PlanHash, ViewId, WishSource, WorkCounts},
 };
 use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_store::schema::Value;
 
 use super::create::Live;
-use crate::protocol::{Dictionaries, Positions, ReadOptions, SubscribeMessage, ViewWindow};
+use crate::{
+    exec_core::lookups::Lookup,
+    protocol::{Dictionaries, Positions, ReadOptions, SubscribeMessage, ViewWindow},
+};
 
 pub(super) const LINEAGE: LineageId = LineageId(*b"commonfabric-space-instance-v001");
 
@@ -539,6 +542,21 @@ impl Live {
             &decoded
         };
         (plan.header.lineage == row.lineage).then(|| inspect(row.plan, plan))
+    }
+
+    /// Whether a plan, or a part of it, looks up something in the viewer's home.
+    pub(super) fn reads_home(&self, hash: PlanHash, plan: &ExecutablePlan) -> bool {
+        plan.inputs
+            .values()
+            .filter_map(|input| input.wish.as_ref())
+            .any(|wish| wish.source == WishSource::Home)
+            || !plan.sub_plans.is_empty()
+                && self
+                    .engine
+                    .as_ref()
+                    .and_then(|engine| engine.part_lookups(hash))
+                    .or_else(|| self.application.part_lookups(hash))
+                    .is_none_or(|parts| parts.iter().any(Lookup::reads_home))
     }
 
     pub(super) fn instance_plan(

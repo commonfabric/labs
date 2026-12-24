@@ -32,7 +32,10 @@ use crate::{
     HostResult,
     auth::did,
     connectors::OutboxDispatcher,
-    exec_core::{ExecSpaceCore, Receipts},
+    exec_core::{
+        ExecSpaceCore, Receipts,
+        lookups::{Lookup, Parts},
+    },
     lifecycle::now,
     protocol::Positions,
 };
@@ -174,6 +177,8 @@ impl Sequencing {
 
 struct Executable {
     windows: BTreeMap<QueryId, commonfabric_core_exec::eval::indexed::SortedWindow>,
+    /// What the parts of the plan need from the host that composes them.
+    parts: Parts,
     checked: Option<Arc<InstalledPlan>>,
     bytes: Vec<u8>,
     plan: Arc<ExecutablePlan>,
@@ -200,12 +205,20 @@ impl Worker {
         request: &crate::protocol::SubscribeMessage,
     ) -> crate::exec_core::window::DeliveryKind {
         let cached = self.executable.borrow();
-        let windows = cached.get(&installed.hash).map(|entry| &entry.windows);
+        let entry = cached.get(&installed.hash);
         crate::exec_core::window::DeliveryKind::select(
             &installed.plan,
             request,
-            windows.unwrap_or(&BTreeMap::new()),
+            entry.map_or(&BTreeMap::new(), |entry| &entry.windows),
+            entry.map_or(&[], |entry| entry.parts.composed()),
         )
+    }
+
+    /// What the parts of a plan look up for themselves, or `None` if the plan
+    /// is not held here.
+    pub(super) fn part_lookups(&self, hash: PlanHash) -> Option<Vec<Lookup>> {
+        let cached = self.executable.borrow();
+        cached.get(&hash).map(|entry| entry.parts.lookups.clone())
     }
 
     /// Keeps verification evidence with the immutable code for hot installations.
@@ -223,6 +236,7 @@ impl Worker {
             return Some(entry.plan.clone());
         }
         let plan = decode_executable(&bytes).ok()?;
+        let mut parts = Parts::default();
         let checked = if plan.sub_plans.is_empty() {
             Some(Arc::new(
                 InstalledPlan::from_executable(plan.clone(), hash).ok()?,
@@ -231,7 +245,8 @@ impl Worker {
             if executable_hash(&plan).ok()? != hash {
                 return None;
             }
-            self.assets(store, hash).ok()?.entries.get(&hash)?;
+            let assets = self.assets(store, hash).ok()?;
+            parts.clone_from(&assets.entries.get(&hash)?.parts);
             None
         };
         let plan = Arc::new(plan);
@@ -242,6 +257,7 @@ impl Worker {
             hash,
             Executable {
                 windows: cursor::projected_windows(&plan),
+                parts,
                 checked,
                 bytes,
                 plan: plan.clone(),
@@ -811,6 +827,45 @@ impl Live {
             named,
         )?;
         self.compose_projection(peer, installed, skip, current, 0)
+    }
+}
+
+/// What the root of a space declares about one of its exports.
+#[derive(Clone, Copy)]
+enum Offer {
+    /// The space has no root.
+    NoRoot,
+    /// The root exports nothing by that name.
+    Missing(Id),
+    /// The declaration does not settle it.
+    Other,
+}
+
+impl Offer {
+    fn read(
+        snapshot: &commonfabric_core_store::binding::Snapshot,
+        core: &commonfabric_core_exec::space_instance::SpaceInstance,
+        name: &Text,
+    ) -> commonfabric_core_store::binding::Result<Self> {
+        let Some(root) = snapshot.root_instance()? else {
+            return Ok(Self::NoRoot);
+        };
+        if !core.live_instance(root.id) || snapshot.instance_label(root.id)?.unwrap_or(0) != 0 {
+            return Ok(Self::Other);
+        }
+        let bytes = snapshot.plan_bytes(root.plan)?.unwrap_or_default();
+        let plan = decode_executable(&bytes)
+            .ok()
+            .filter(|plan| executable_hash(plan).is_ok_and(|hash| hash == root.plan));
+        let missing = plan.is_some_and(|plan| {
+            let mut outputs = plan.interface.outputs.values();
+            outputs.all(|output| output.name.current != *name)
+        });
+        Ok(if missing {
+            Self::Missing(root.id)
+        } else {
+            Self::Other
+        })
     }
 }
 
@@ -1982,8 +2037,17 @@ impl Execution<'_> {
                 }
             }
             let homes = &self.application.homes;
-            let fallback = homes.attach(actor, peer.map(|p| &p.verified), plan, &mut world);
-            provider_expiry.include(fallback.expiry(plan, &policy));
+            let part_lookups = self.application.part_lookups(installed.hash);
+            let fallback = homes.attach(
+                actor,
+                peer.map(|p| &p.verified),
+                plan,
+                part_lookups.as_deref().unwrap_or_default(),
+                &mut world,
+            );
+            // A bound input does not read its wish.
+            let unbound = |id: &InputId| !policy.inputs.contains_key(id);
+            provider_expiry.include(fallback.expiry(plan, unbound, policy.time));
             if plan.inputs.iter().any(|(input, slot)| {
                 !policy.inputs.contains_key(input)
                     && slot
@@ -2029,29 +2093,17 @@ impl Execution<'_> {
                     {
                         continue;
                     }
-                    let Some(root) = reader.read(|s| s.root_instance()).ok()? else {
-                        world.wishes.no_root(live.core.space_id());
-                        continue;
+                    let offer = reader
+                        .read(|s| Offer::read(s, &live.core, &wish.name))
+                        .ok()?;
+                    let root = match offer {
+                        Offer::NoRoot => {
+                            world.wishes.no_root(live.core.space_id());
+                            continue;
+                        }
+                        Offer::Missing(root) => root,
+                        Offer::Other => continue,
                     };
-                    let Some(bytes) = reader.read(|s| s.plan_bytes(root.plan)).ok()? else {
-                        continue;
-                    };
-                    let root_plan = decode_executable(&bytes).ok()?;
-                    if executable_hash(&root_plan).ok()? != root.plan
-                        || !live.core.live_instance(root.id)
-                        || reader
-                            .read(|s| s.instance_label(root.id))
-                            .ok()?
-                            .unwrap_or(0)
-                            != 0
-                        || root_plan
-                            .interface
-                            .outputs
-                            .values()
-                            .any(|o| o.name.current == wish.name)
-                    {
-                        continue;
-                    }
                     if readable {
                         world.wishes.no_export(installed.hash, input);
                     }
@@ -2070,7 +2122,7 @@ impl Execution<'_> {
                             }
                         }
                     }
-                    dependencies.insert(*root.id.as_bytes());
+                    dependencies.insert(*root.as_bytes());
                 }
             }
             if let Some(person) = delegated.or(fallback.person) {

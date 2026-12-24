@@ -639,10 +639,12 @@ impl Subscription {
         if !dependencies.is_disjoint(&live.application.remote_dependencies.borrow()) {
             targets.extend(dependencies.iter().copied().map(Target::Handle));
         }
+        let part_lookups = live.application.part_lookups(installed.hash);
         for wish in plan
             .inputs
             .values()
             .filter_map(|input| input.wish.as_ref())
+            .chain(part_lookups.iter().flatten().map(|lookup| &lookup.wish))
             .filter(|wish| wish.source == commonfabric_core_ir::plan::WishSource::Home)
         {
             for source in [Some(peer.session.principal), peer.verified.read_home()]

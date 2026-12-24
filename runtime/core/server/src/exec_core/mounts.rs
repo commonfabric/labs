@@ -135,6 +135,16 @@ pub(crate) trait Source {
     fn assets(&mut self, hash: PlanHash) -> Option<Arc<PlanAssets>>;
     fn member(&mut self, id: Id, labels: &mut LabelDictionary, depth: usize) -> Option<Member>;
     fn program(&mut self, id: [u8; 32], site: SubPlanUseId) -> Option<([u8; 32], Program)>;
+    /// Supplies the wishes `open` of a part, which its page does not bind. One
+    /// without a value does not fail the page.
+    fn look_up(
+        &mut self,
+        part: &VerifiedPlan,
+        open: &BTreeSet<InputId>,
+        page: &Evaluator,
+        world: &mut World,
+        labels: &mut LabelDictionary,
+    ) -> Option<()>;
     fn observe(&mut self, id: [u8; 32]);
     fn membership(&mut self) {}
     /// Takes the end of the current period that `view` of a child plan reads. A
@@ -196,6 +206,7 @@ pub(crate) fn collect<'a>(
         let def = &host.templates[&template];
         for (slot, node) in projected::sites(&def.root).into_iter().enumerate() {
             let mut context = None;
+            let mut looks_up = false;
             let (hash, instance, view, world, assets) = match node {
                 TemplateNode::MemberView {
                     member,
@@ -320,13 +331,22 @@ pub(crate) fn collect<'a>(
                     if values.values().any(|value| value.reason().is_some()) {
                         continue;
                     }
+                    let open = lookups::open(&child, |id| {
+                        captures.contains_key(id) || values.contains_key(id)
+                    })
+                    .map(|(id, _)| id)
+                    .collect::<BTreeSet<_>>();
                     let world = application(eval, &child, row.id, (values, relations), labels);
-                    let Some(world) = world else {
+                    let Some(mut world) = world else {
                         if matches!(site.target, SubPlanTarget::Reference { .. }) {
                             continue;
                         }
                         return None;
                     };
+                    looks_up = !open.is_empty();
+                    if looks_up {
+                        source.look_up(&child, &open, eval, &mut world, labels)?;
+                    }
                     let view = if host.interface.ref_outputs.contains_key(sub_plan) {
                         let Some((view, _)) = host.slot_output(*sub_plan, &child) else {
                             continue;
@@ -441,7 +461,10 @@ pub(crate) fn collect<'a>(
             ) {
                 Ok(image) => image,
                 Err(commonfabric_core_exec::Refusal::Refused) if member => continue,
-                Err(_) if dynamic => continue,
+                // A failed lookup empties only the part that reads it (LANG-92).
+                // What a part looks up is another instance's to choose, so the
+                // same holds for any error of such a part.
+                Err(_) if dynamic || looks_up => continue,
                 Err(_) => return None,
             };
             if let Some(((_, next), input)) = cache {
@@ -483,6 +506,26 @@ pub(crate) fn collect<'a>(
         }
     }
     Some(())
+}
+
+/// Holds each open wish of a part to the floor that the part's own plan
+/// requires.
+pub(crate) fn set_floors(
+    part: &ExecutablePlan,
+    open: &BTreeSet<InputId>,
+    viewer: &str,
+    session: &commonfabric_core_exec::cfc::Session,
+    world: &mut World,
+) -> HostResult<()> {
+    for id in open {
+        if let Some(policy) = part.inputs[id].requires_integrity {
+            let floor = integrity_floor(&part.policies[&policy].integrity, viewer)?;
+            world
+                .integrity
+                .insert(policy, session.clearance().requiring(&floor));
+        }
+    }
+    Ok(())
 }
 
 fn window(
@@ -595,7 +638,9 @@ fn application(
     (mut values, mut relations): Captured,
     labels: &mut LabelDictionary,
 ) -> Option<World> {
-    use commonfabric_core_exec::{runtime::ArraySource, space_instance::instance_interface};
+    use commonfabric_core_exec::{
+        eval::with_presence, runtime::ArraySource, space_instance::instance_interface,
+    };
     let array_input = |id| Some(child.is_list(child.inputs.get(&id)?.ty));
     let mut arrays = BTreeMap::new();
     let mut withheld = BTreeMap::new();
@@ -643,6 +688,7 @@ fn application(
                 .entry(id)
                 .or_insert_with(|| ArraySource::Capture(row, value.clone()));
         }
+        let value = with_presence(child, child.inputs.get(&id)?.ty, value);
         for (&q, query) in &child.queries {
             for param in &query.parameters {
                 if matches!(param.source,ParameterSource::Input{input} if input==id) {
@@ -864,6 +910,60 @@ impl Source for Windows<'_, '_> {
             .lock
             .as_deref()?;
         Some((id, Program::installed(host.assets.clone(), hash, lock)?))
+    }
+
+    fn look_up(
+        &mut self,
+        part: &VerifiedPlan,
+        open: &BTreeSet<InputId>,
+        page: &Evaluator,
+        world: &mut World,
+        labels: &mut LabelDictionary,
+    ) -> Option<()> {
+        let read = self.read;
+        let viewer = subject(read.actor.principal);
+        set_floors(part, open, &viewer, page.session, world).ok()?;
+        read.roots
+            .look_up(
+                read.actor,
+                part,
+                open,
+                world,
+                page.session,
+                read.identity,
+                labels,
+                read.policy.time,
+                self.demand,
+            )
+            .ok()?;
+        let bindings = Default::default();
+        let authority = Default::default();
+        let eval = Evaluator::new(
+            part,
+            world,
+            page.session,
+            read.identity,
+            &bindings,
+            &authority,
+        );
+        let mut handles = Handles::new();
+        wished_handles(&eval, labels, |id| open.contains(id), &mut handles).ok()?;
+        provider::project_handles(
+            part,
+            world,
+            page.session,
+            labels,
+            handles,
+            &read.roots.homes,
+            read.host
+                .directory_links
+                .get(&read.actor.id)
+                .map(Arc::as_ref),
+            &|id| Ok(read.store.read(|s| s.external_instance(id))?),
+            Some((&mut self.demand.targets_read, &mut self.demand.expiry)),
+        )
+        .ok()?;
+        Some(())
     }
 
     fn observe(&mut self, id: [u8; 32]) {

@@ -6067,6 +6067,8 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
 
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/part_lookups.rs"]
+mod part_lookups;
 #[path = "support/removed_instances.rs"]
 mod removed_instances;
 

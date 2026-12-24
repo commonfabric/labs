@@ -2388,15 +2388,9 @@ impl Shared {
         if let Some(instance) = instance.and_then(|v| v.as_slice().try_into().ok())
             && let Some(live) = slot.live.as_ref()
             && instance != live.instance
-            && live.inspect_plan(peer, instance, |_, plan| {
-                let reads_home = |p: &commonfabric_core_ir::plan::ExecutablePlan| {
-                    p.inputs.values().any(|i| {
-                        i.wish.as_ref().is_some_and(|w| {
-                            w.source == commonfabric_core_ir::plan::WishSource::Home
-                        })
-                    })
-                };
-                reads_home(plan)
+            && live.inspect_plan(peer, instance, |hash, plan| {
+                let reads_home = |hash, plan: &_| live.reads_home(hash, plan);
+                reads_home(hash, plan)
                     || super::engine::any_provider(live, peer, instance, plan, reads_home)
             }) == Some(true)
         {

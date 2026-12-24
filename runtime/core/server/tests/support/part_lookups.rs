@@ -1,0 +1,548 @@
+//! A part of a page that looks up the viewer's name or profile by itself.
+
+use super::{
+    instance_bindings::{instance, open_view, pattern},
+    *,
+};
+use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_protocol::{
+    argument::{Argument, encode_arguments},
+    describe::Type,
+};
+
+const TYPES: &str = r#"
+import {pattern,handler,UI,isUnavailable,type PatternState,type Default,type Wish,type InstanceRef,type Principal,type Text,type Writable,type PerSession,type RequiresIntegrity,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type ProfileView = {profile?:{principal:Principal;displayName:string}};
+type Name = {name?:Wish<string,"home","title">};
+type Own = {profile?:Wish<InstanceRef<ProfileView>,"home","profile">};
+type Count = {count?:Wish<number,"home","title">};
+type Attested = RequiresIntegrity<string,readonly [{kind:"represents-principal";subject:CurrentPrincipal}]>;
+"#;
+
+/// Each part comes after the parts that it uses.
+const PARTS: [(&str, &str); 13] = [
+    (
+        "ByName",
+        r#"
+const ByName = pattern((s:PatternState<Name>)=>({[UI]:<p>{s.name ?? "no name"}</p>}));
+"#,
+    ),
+    (
+        "ByProfile",
+        r#"
+const ByProfile = pattern((s:PatternState<Own>)=>({[UI]:<p>{
+    s.profile===undefined ? "no profile" : isUnavailable(s.profile.profile) ? "unavailable"
+        : s.profile.profile?.displayName ?? "empty"}</p>}));
+"#,
+    ),
+    (
+        "Kept",
+        r#"
+const Kept = pattern((s:PatternState<Name & {own:PerSession<Default<string,"Kept">>}>)=>({[UI]:<p>{s.own}{s.name ?? "no name"}{
+    isUnavailable(s.name) ? "unavailable" : ""}</p>}));
+"#,
+    ),
+    (
+        "Held",
+        r#"
+const Held = pattern((s:PatternState<{name?:string;own:PerSession<Default<string,"Kept">>}>)=>({
+    [UI]:<p>{s.own}{s.name ?? "no name"}</p>}));
+"#,
+    ),
+    (
+        "Outer",
+        r#"
+const Outer = pattern((_s:PatternState<{}>)=>({[UI]:<section><ByName/><ByProfile/></section>}));
+"#,
+    ),
+    (
+        "Row",
+        r#"
+const Row = pattern((s:PatternState<{text:string}>)=>({[UI]:<li>{s.text}<ByName/><ByProfile/></li>}));
+"#,
+    ),
+    // The home offers a text.
+    (
+        "Number",
+        r#"
+const Number = pattern((s:PatternState<Count>)=>({[UI]:<p>{s.count===undefined ? "no name" : "counted"}</p>}));
+"#,
+    ),
+    (
+        "Guarded",
+        r#"
+const Guarded = pattern((s:PatternState<Count>)=>({[UI]:<p>{
+    isUnavailable(s.count) ? "unavailable" : s.count===undefined ? "no name" : "counted"}</p>}));
+"#,
+    ),
+    (
+        "Given",
+        r#"
+const Given = pattern((s:PatternState<{count?:number}>)=>({[UI]:<p>{s.count===undefined ? "no name" : "counted"}</p>}));
+"#,
+    ),
+    (
+        "Computed",
+        r#"
+const Computed = pattern((s:PatternState<{known:boolean}>)=>({[UI]:<p>{s.known ? "counted" : "no name"}</p>}));
+"#,
+    ),
+    (
+        "Passing",
+        r#"
+const Passing = pattern((s:PatternState<Count>)=>({
+    [UI]:<section><i>empty</i><Given count={s.count}/><Computed known={s.count!==undefined}/></section>
+}));
+"#,
+    ),
+    (
+        "Floor",
+        r#"
+const Floor = pattern((s:PatternState<{name?:Wish<Attested,"home","title">}>)=>({[UI]:<p>{s.name ?? "no name"}</p>}));
+"#,
+    ),
+    (
+        "Motto",
+        r#"
+const Motto = pattern((s:PatternState<{motto?:Wish<string,"space","motto">}>)=>({[UI]:<p>{s.motto ?? "no motto"}</p>}));
+"#,
+    ),
+];
+
+const HOME: &str = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Default,type Principal} from "@commonfabric/pattern-language";
+type ProfileView = {profile?:{principal:Principal;displayName:string}};
+type State = {title:Default<string,"Ada">;profiles:Default<{target:InstanceRef<ProfileView>;address:string}[],[]>};
+const addProfile = handler<{root:string;target:InstanceRef<ProfileView>},State>(
+    ({root,target},s)=>{s.profiles.push({target,address:root});});
+const rename = handler<{title:string},Pick<State,"title">>(({title},s)=>{s.title=title;});
+export const Home = pattern((s:PatternState<State>)=>({
+    addProfile:addProfile(s), rename:rename(s), title:s.title, profile:s.profiles.at(0)?.target
+}));
+"#;
+
+const PROFILE: &str = r#"
+import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State = {name:Default<string,"Grace">};
+const rename = handler<{name:string},State>(({name},s)=>{s.name=name;});
+export const Profile = pattern((s:PatternState<State>,{viewer})=>({
+    rename:rename(s), profile:{principal:viewer,displayName:s.name}
+}));
+"#;
+
+/// The text that the pages of these tests can show.
+const SHOWN: [&str; 11] = [
+    "Ada",
+    "Lovelace",
+    "Grace",
+    "Hopper",
+    "no name",
+    "no profile",
+    "empty",
+    "unavailable",
+    "Kept",
+    "no motto",
+    "counted",
+];
+
+/// Sends an event with one or two named arguments to an exported verb.
+async fn call(
+    caller: &mut Socket,
+    target: Space,
+    verb: &str,
+    n: u8,
+    arguments: Vec<(&str, Argument)>,
+) {
+    let describe = Describe {
+        request_id: 1,
+        space: target.0,
+        instance: target.1,
+    };
+    let described = Described::decode(&exchange(caller, describe.encode().unwrap()).await).unwrap();
+    let verb = described.exports.iter().find(|e| e.name == verb).unwrap();
+    let Some(Type::Record(fields)) = &verb.event else {
+        panic!("{verb:?}")
+    };
+    let arguments = arguments
+        .into_iter()
+        .map(|(name, value)| (fields.iter().find(|f| f.name == name).unwrap().id, value))
+        .collect();
+    let arguments = encode_arguments(&arguments).unwrap();
+    let mut message = event(target, n, SpaceVerbId::Leave, arguments, None);
+    message.handler = verb.id;
+    message.plan = Some(described.plan_hash.0);
+    loop {
+        let reply = invoke(caller, message.clone()).await;
+        match reply.outcomes[0].kind {
+            Outcome::Busy { retry_after_ms } => {
+                tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+            }
+            Outcome::Committed { .. } => return,
+            _ => panic!("{reply:?}"),
+        }
+    }
+}
+
+/// Installs a home for the caller and a profile in a space of its own.
+async fn home(server: &Server, caller: &mut Socket) -> [Space; 2] {
+    let mut installed = vec![];
+    for (space, source) in [(1, HOME), (11, PROFILE)] {
+        let modules = [("main.tsx", source)];
+        let (frame, _, _) =
+            install_instance(server, space, "main.tsx", &modules, |_| [].into(), true).await;
+        let Value::Bytes(root) = result(&frame) else {
+            panic!("{frame:?}")
+        };
+        installed.push((id(space), root.as_slice().try_into().unwrap()));
+    }
+    let [home, profile] = installed.try_into().unwrap();
+    let address = format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&profile.0),
+        hex::encode(profile.1)
+    );
+    let found = lookup_address(caller, address.clone()).await;
+    assert!(matches!(found, Resolved::Found { .. }), "{found:?}");
+    let target = Argument::ExternalInstance {
+        space: profile.0,
+        instance: profile.1,
+    };
+    let root = Argument::Text(address.as_str().into());
+    let arguments = vec![("root", root), ("target", target)];
+    call(caller, home, "addProfile", 90, arguments).await;
+    [home, profile]
+}
+
+/// A page, the home lookup it declares itself, and what its content shows.
+struct Page {
+    name: &'static str,
+    lookup: &'static str,
+    content: &'static str,
+    shows: &'static [&'static str],
+    without_home: &'static [&'static str],
+}
+
+const PAGES: [Page; 14] = [
+    Page {
+        name: "a name",
+        lookup: "",
+        content: "<ByName/>",
+        shows: &["Ada"],
+        without_home: &["no name"],
+    },
+    Page {
+        name: "a profile",
+        lookup: "",
+        content: "<ByProfile/>",
+        shows: &["Grace"],
+        without_home: &["no profile"],
+    },
+    // The browser composes this page, because only it has the part's field. It
+    // cannot look anything up.
+    Page {
+        name: "a name in a part that keeps a field",
+        lookup: "",
+        content: "<Kept/>",
+        shows: &["unavailable", "Kept"],
+        without_home: &["unavailable", "Kept"],
+    },
+    Page {
+        name: "both beside an editor",
+        lookup: "",
+        content: "<ByName/><ByProfile/><cf-code-editor $value={s.note} />",
+        shows: &["Ada", "Grace"],
+        without_home: &["no name", "no profile"],
+    },
+    Page {
+        name: "both in a part of a part",
+        lookup: "",
+        content: "<Outer/>",
+        shows: &["Ada", "Grace"],
+        without_home: &["no name", "no profile"],
+    },
+    Page {
+        name: "both in each row",
+        lookup: "",
+        content: "{s.rows.map(row=><Row text={row.text}/>)}",
+        shows: &["Ada", "Grace"],
+        without_home: &["no name", "no profile"],
+    },
+    Page {
+        name: "both, which the page looks up too",
+        lookup: "name?:Wish<string,\"home\",\"title\">;profile?:Wish<InstanceRef<ProfileView>,\"home\",\"profile\">;",
+        content: "<ByName/><ByProfile/><p>{s.name ?? \"no name\"}</p>",
+        shows: &["Ada", "Grace"],
+        without_home: &["no name", "no profile"],
+    },
+    Page {
+        name: "both, which the page passes on",
+        lookup: "name?:Wish<string,\"home\",\"title\">;profile?:Wish<InstanceRef<ProfileView>,\"home\",\"profile\">;",
+        content: "<ByName name={s.name}/><ByProfile profile={s.profile}/>",
+        shows: &["Ada", "Grace"],
+        without_home: &["no name", "no profile"],
+    },
+    Page {
+        name: "a name, which the page passes to a part that keeps a field",
+        lookup: "name?:Wish<string,\"home\",\"title\">;",
+        content: "<Held name={s.name}/>",
+        shows: &["Ada", "Kept"],
+        without_home: &["no name", "Kept"],
+    },
+    // A lookup without a value leaves the rest of its page as it is.
+    Page {
+        name: "a value of another type",
+        lookup: "",
+        content: "<i>Kept</i><Number/><Guarded/>",
+        shows: &["unavailable", "Kept"],
+        without_home: &["no name", "Kept"],
+    },
+    Page {
+        name: "a value of another type, passed on",
+        lookup: "",
+        content: "<i>Kept</i><Passing/>",
+        shows: &["Kept"],
+        without_home: &["no name", "empty", "Kept"],
+    },
+    Page {
+        name: "a value below the floor of the part",
+        lookup: "",
+        content: "<i>Kept</i><Floor/>",
+        shows: &["no name", "Kept"],
+        without_home: &["no name", "Kept"],
+    },
+    Page {
+        name: "a profile beside failed lookups",
+        lookup: "",
+        content: "<i>Kept</i><ByProfile/><Passing/>",
+        shows: &["Grace", "Kept"],
+        without_home: &["no name", "no profile", "empty", "Kept"],
+    },
+    Page {
+        name: "a profile beside a space without a root",
+        lookup: "",
+        content: "<ByProfile/><Motto/>",
+        shows: &["Grace", "no motto"],
+        without_home: &["no profile", "no motto"],
+    },
+];
+
+impl Page {
+    /// Includes only the parts that the content uses. An unused pattern would
+    /// be a second candidate for the entry.
+    fn source(&self) -> String {
+        let mut parts = String::new();
+        for (name, source) in PARTS.iter().rev() {
+            let used = format!("<{name}");
+            if self.content.contains(&used) || parts.contains(&used) {
+                parts.insert_str(0, source);
+            }
+        }
+        format!(
+            "{TYPES}{parts}export const Page = pattern((s:PatternState<{{\
+             note:Default<Text,\"\">;rows:Default<{{text:string}}[],[{{text:\"Row\"}}]>;{}}}>)=>({{\
+             [UI]:<div>{}</div>}}));",
+            self.lookup, self.content
+        )
+    }
+}
+
+/// A page in the first viewer's browser.
+struct Tab {
+    socket: Socket,
+    browser: commonfabric_core_abi::Core,
+}
+
+impl Tab {
+    /// Opens a page and returns what it paints first.
+    async fn open(server: &Server, page: &str, app: Space, lock: &PlanLock) -> (Self, Vec<u8>) {
+        let url = format!("ws://{}/ws", server.addr);
+        let mut tab = Self {
+            socket: socket::authenticate_url(url, 1).await,
+            browser: Default::default(),
+        };
+        let view = lock.views.active["entry#Page.[UI]"];
+        let reply = open_view(&mut tab.socket, subscription(app.0, app.1, view)).await;
+        assert!(
+            matches!(reply, ServerMessage::First(_)),
+            "{page}: {reply:?}"
+        );
+        let render = tab.paint(&reply.encode().unwrap());
+        (tab, render)
+    }
+
+    fn paint(&mut self, message: &[u8]) -> Vec<u8> {
+        let reply = self.browser.deliver(message);
+        assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
+        let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+        let render = self.browser.tick(&clock);
+        assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
+        render
+    }
+
+    /// Waits until the open page has painted each text.
+    async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
+        while !texts.is_empty() {
+            let update = self.socket.next();
+            let Ok(message) = timeout(std::time::Duration::from_secs(20), update).await else {
+                panic!("{page}: no view with {texts:?}")
+            };
+            let message = match message {
+                Some(Ok(Message::Binary(message))) => message,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                other => panic!("{page}: {other:?} before a view with {texts:?}"),
+            };
+            let render = self.paint(&message);
+            texts.retain(|text| !paints(&render, text));
+        }
+    }
+}
+
+fn paints(render: &[u8], text: &str) -> bool {
+    let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    render.windows(text.len()).any(|part| part == text)
+}
+
+/// The painted texts that say what the lookups of a page found.
+fn shown(render: &[u8]) -> Vec<&'static str> {
+    let mut shown = SHOWN.to_vec();
+    shown.retain(|text| paints(render, text));
+    shown
+}
+
+/// Installs each page. An installation ends the open sessions of the space, so
+/// it comes before the first tab.
+async fn installed(owner: &mut Socket, space: Space) -> Vec<(&'static Page, Space, PlanLock)> {
+    let mut pages = vec![];
+    for (n, page) in PAGES.iter().enumerate() {
+        let n = 2 * n as u8 + 1;
+        let lock = pattern(owner, space, &page.source(), n).await;
+        let app = instance(owner, space, &lock, n + 1, &[]).await;
+        pages.push((page, app, lock));
+    }
+    pages
+}
+
+#[tokio::test]
+async fn a_part_finds_what_the_viewers_home_offers() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let [home, profile] = home(&server, &mut owner).await;
+    let mut tabs = vec![];
+    for (page, app, lock) in installed(&mut owner, space).await {
+        let (tab, first) = Tab::open(&server, page.name, app, &lock).await;
+        assert_eq!(shown(&first), page.shows, "{}", page.name);
+        tabs.push((page, tab));
+    }
+    // Every open view follows a change of what the home offers.
+    let text = |s: &str| Argument::Text(s.into());
+    let title = vec![("title", text("Lovelace"))];
+    call(&mut owner, home, "rename", 91, title).await;
+    let name = vec![("name", text("Hopper"))];
+    call(&mut owner, profile, "rename", 92, name).await;
+    for (page, mut tab) in tabs {
+        let renamed = [("Ada", "Lovelace"), ("Grace", "Hopper")].into_iter();
+        let texts = renamed.filter(|(old, _)| page.shows.contains(old));
+        tab.follow(page.name, texts.map(|(_, new)| new).collect())
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn a_part_finds_nothing_for_a_viewer_without_a_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    for (page, app, lock) in installed(&mut owner, space).await {
+        let (_, first) = Tab::open(&server, page.name, app, &lock).await;
+        assert_eq!(shown(&first), page.without_home, "{}", page.name);
+    }
+}
+
+const ROOT: &str = r#"
+import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State = {motto:Default<string,"Festina lente">};
+const rename = handler<{motto:string},State>(({motto},s)=>{s.motto=motto;});
+export const Root = pattern((s:PatternState<State>)=>({rename:rename(s), motto:s.motto}));
+"#;
+
+/// What each page and its parts look up. The root of the space offers a motto
+/// but no banner.
+const MOTTO_TYPES: &str = r#"
+import {pattern,UI,isUnavailable,type PatternState,type Wish,type InstanceRef} from "@commonfabric/pattern-language";
+type Lookups = {motto?:Wish<string,"space","motto">; banner?:Wish<string,"space","banner">};
+type Own = {profile?:Wish<InstanceRef<{displayName:string}>,"home","profile">};
+"#;
+const MOTTO_PARTS: [(&str, &str); 2] = [
+    (
+        "<Lines/>",
+        r#"
+const Lines = pattern((s:PatternState<Lookups>)=>({
+    [UI]:<p>{isUnavailable(s.motto) ? "unavailable" : s.motto ?? "no motto"}<i>{s.banner ?? "no banner"}</i></p>
+}));
+"#,
+    ),
+    (
+        "<ByProfile/>",
+        r#"
+const ByProfile = pattern((s:PatternState<Own>)=>({[UI]:<p>{s.profile?.displayName ?? "no profile"}</p>}));
+"#,
+    ),
+];
+/// The content of each page, and the texts that it shows.
+const MOTTOS: [(&str, [&str; 2]); 3] = [
+    (
+        r#"{s.motto ?? "no motto"}<i>{s.banner ?? "no banner"}</i>"#,
+        ["Festina lente", "no banner"],
+    ),
+    ("<Lines/>", ["Festina lente", "no banner"]),
+    // A page that shows an instance has no value of the root.
+    ("<ByProfile/><Lines/>", ["unavailable", "no banner"]),
+];
+
+#[tokio::test]
+async fn a_part_finds_what_the_root_of_the_space_offers() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let modules = [("main.tsx", ROOT)];
+    let (frame, _, space) =
+        install_instance(&server, 12, "main.tsx", &modules, |_| [].into(), true).await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let root = (space.0, root.as_slice().try_into().unwrap());
+    let mut pages = vec![];
+    for (n, (content, shows)) in MOTTOS.iter().enumerate() {
+        let n = 2 * n as u8 + 20;
+        let parts = MOTTO_PARTS
+            .iter()
+            .filter(|(used, _)| content.contains(used));
+        let parts: String = parts.map(|(_, source)| *source).collect();
+        let source = format!(
+            "{MOTTO_TYPES}{parts}export const Page = pattern((s:PatternState<Lookups>)=>({{\
+             [UI]:<main>{content}</main>}}));"
+        );
+        let lock = pattern(&mut owner, space, &source, n).await;
+        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+        pages.push((content, shows, app, lock));
+    }
+    let mut tabs = vec![];
+    for (content, shows, app, lock) in pages {
+        let (tab, first) = Tab::open(&server, content, app, &lock).await;
+        let texts = ["Festina lente", "unavailable", "no motto", "no banner"];
+        let shown = texts.into_iter().filter(|text| paints(&first, text));
+        assert_eq!(shown.collect::<Vec<_>>(), shows, "{content}");
+        if shows.contains(&"Festina lente") {
+            tabs.push((content, tab));
+        }
+    }
+    let motto = Argument::Text("Carpe diem".into());
+    call(&mut owner, root, "rename", 91, vec![("motto", motto)]).await;
+    for (content, mut tab) in tabs {
+        tab.follow(content, vec!["Carpe diem"]).await;
+    }
+}
