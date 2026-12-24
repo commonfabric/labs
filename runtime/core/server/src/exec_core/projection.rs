@@ -490,10 +490,15 @@ impl Read<'_> {
         }
         self.roots
             .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
-        self.host
-            .bind_local_roles(plan, self.policy, self.session, projection, |id| {
-                crate::describe::visible(self.store, self.actor.principal, self.labels, id)
-            })?;
+        self.host.bind_local_roles(
+            plan,
+            self.policy,
+            self.session,
+            projection,
+            self.labels,
+            columns::Source::Store(self.store),
+            |id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+        )?;
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
         let dictionary = &mut projection.dictionary;
@@ -522,7 +527,7 @@ impl Read<'_> {
                 row.fields.insert(field.field, value);
             }
             let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
-            homes.bind_selected(
+            let supplied = homes.bind_selected(
                 verified,
                 world,
                 &session,
@@ -550,8 +555,13 @@ impl Read<'_> {
                 .clone()
                 .map(|host| host as std::rc::Rc<dyn commonfabric_core_exec::requests::Host>);
             let before_handles = demand.targets_read.len();
+            // A page with a text editor stays here even if one of its parts
+            // reads an instance. Any other page here needs only the instances
+            // that its own views look up.
+            let has_editor = !plan.interface.text_editors.is_empty();
             let externals = provider::resolve_external_handles(
                 verified,
+                &supplied,
                 world,
                 &session,
                 self.identity,
@@ -562,6 +572,7 @@ impl Read<'_> {
                     .get(&self.actor.id)
                     .map(Arc::as_ref),
                 &|id| Ok(self.store.read(|s| s.external_instance(id))?),
+                &|wish| has_editor || demand.wishes.contains(&wish),
                 Some((&mut demand.targets_read, &mut demand.expiry)),
             )?;
             if !externals.is_empty() || demand.targets_read.len() > before_handles {
@@ -981,7 +992,7 @@ impl Read<'_> {
                     demand,
                     worlds,
                     applied: &mut applied,
-                    mounts: vec![],
+                    places: Default::default(),
                 };
                 mounts::collect(
                     &mut children,
@@ -990,13 +1001,11 @@ impl Read<'_> {
                     &display,
                     &result,
                     dictionary,
-                    0,
-                    0,
                     audience,
                     &with_members,
                 )
                 .ok_or("Child projection unavailable")?;
-                Some(children.mounts)
+                Some(children.places)
             } else {
                 views::check(evaluator, request, display, &result, dictionary)
                     .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
@@ -1075,14 +1084,14 @@ pub(super) fn indexed(
     session: &BrowserSession,
     identity: &SpaceIdentity,
     root: &image::Root,
-    actor: ActingSession,
+    viewer: columns::Viewer,
 ) -> HostResult<bool> {
     let plan = verified.executable();
     if collaborative::enabled(plan) {
         return Ok(false);
     }
     let mut worlds = Worlds::default();
-    let projection = &mut *worlds.project(verified, actor.principal, policy, labels, root, None)?;
+    let projection = &mut *worlds.project(verified, viewer, policy, labels, root, None)?;
     projection.classes.insert(0, projection.dictionary.public());
     let (reader, _) = checked(policy.session(session, 0, &projection.dictionary))?;
     let bindings = BTreeMap::new();
@@ -1337,13 +1346,15 @@ impl ExecSpaceCore {
             &mut Worlds::default(),
             ProjectionMode::Historical,
         )?;
-        policy.mounts = mounts;
+        mounts::Places::deliver(mounts, &mut policy);
         let inputs = policy.inputs.clone();
-        let mut rows = world::rows(
+        let mut rows = host.reader_rows(
             old.sequenced(),
             plan,
-            host.reader(actor.principal, policy.instance),
-            demand.relations.iter().copied(),
+            &policy,
+            actor.principal,
+            read.labels,
+            &demand.relations,
         )?;
         rows.extend(demand.prediction_rows(
             Release {
@@ -1352,7 +1363,7 @@ impl ExecSpaceCore {
                 session: &peer.session,
             },
             old.sequenced(),
-            host.reader(actor.principal, policy.instance),
+            &host.viewer(actor, policy.instance, columns::Source::Store(read.store())),
             read.labels,
             &views,
         )?);
@@ -1422,11 +1433,13 @@ impl ExecSpaceCore {
         }
         policy.inputs = inputs;
         let root = host.root.as_ref().ok_or("Missing current image")?;
-        let mut rows = world::rows(
+        let mut rows = host.reader_rows(
             root,
             plan,
-            host.reader(actor.principal, policy.instance),
-            current.relations.iter().copied(),
+            &policy,
+            actor.principal,
+            read.labels,
+            &current.relations,
         )?;
         rows.extend(current.prediction_rows(
             Release {
@@ -1435,7 +1448,7 @@ impl ExecSpaceCore {
                 session: &peer.session,
             },
             root,
-            host.reader(actor.principal, policy.instance),
+            &host.viewer(actor, policy.instance, columns::Source::Store(read.store())),
             read.labels,
             next_views,
         )?);
@@ -1469,12 +1482,9 @@ impl ExecSpaceCore {
                 id: row.row.id,
             });
         }
-        policy.mounts = peer
-            .recipient
-            .policy(sub)
-            .ok_or("Missing current policy")?
-            .mounts
-            .clone();
+        let shown = peer.recipient.policy(sub).ok_or("Missing current policy")?;
+        policy.mounts = shown.mounts.clone();
+        policy.undrawn = shown.undrawn.clone();
         host.bind_slots(&mut policy, current, &current.applied, &rows)?;
         let release = Release {
             plan: &verified,
@@ -1485,6 +1495,7 @@ impl ExecSpaceCore {
         let frame = client::Frame {
             sequence: 1,
             deltas: vec![client::ConfirmedDelta {
+                session: vec![],
                 subscription: sub,
                 request_id: None,
                 window: None,

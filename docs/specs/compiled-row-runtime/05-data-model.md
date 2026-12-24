@@ -254,6 +254,25 @@ A relation is in one of three scopes, as
 - **DATA-23.** A space-scope relation has one partition. A user-scope
   relation has one partition per user. A session-scope relation has one
   partition per session.
+  A person's fields in the user scope read as their declared defaults, or as
+  the values bound to their inputs (LIFE-11), until a handler of that person
+  writes one of them (LANG-14). That holds for
+  everyone who may read the instance, also for a person who is let in while
+  the server holds the space open. Reading them stores nothing.
+  A shared row can have fields in the user or the session scope. The row stores
+  the declared default of such a field. A person or a session without a value of
+  its own reads the default, whatever the row holds, or an absent field if none
+  is declared. So when an update gives a shared field such a scope, nobody reads
+  its shared value any more. An assignment to such a field does not change the
+  shared row, even if the field is a `Text`. An anchor in such a field does not
+  move with the text (DATA-84). An input cannot be linked to such a field,
+  because a link gives every reader one value. For the same reason, an update is
+  refused if it gives such a scope to a linked field (LIFE-12). It is also
+  refused if it changes the scope of a field of a list that a handler passed to
+  an instance it created, because that instance reads the list as its own pattern
+  declares it. A read of the row by its address (READ-13) gives the principal of
+  the session their own value of a field in the user scope, and the default of a
+  field in the session scope.
 - **DATA-24.** Session-scope rows are held by the client and are not written
   to the server's durable store.
 - **DATA-96.** A presence-scope relation has one partition per session, as a
@@ -667,7 +686,8 @@ they typed.
 - **DATA-84.** An _anchor_ is a value that names a text field of a row, an
   offset in it, and a side. It is stored in a field typed `Anchor`, in any
   row. In the transaction that commits an edit, the core moves every
-  anchor of that field through the edit: text inserted before an anchor
+  anchor of that field through the edit, except one in a scoped field of a
+  shared row (DATA-23): text inserted before an anchor
   moves it, text inserted at an anchor goes on the anchor's side, an anchor
   inside an already-committed orphan child slice that relocates when its
   parent `span_token` commits (DATA-82) translates by that child slice's
@@ -815,6 +835,9 @@ they typed.
 - **T-DATA-13. Scopes.** Two tabs of one user and a second user: a draft
   stays in its session, a preference follows its user across a reopen, and a
   shared change reaches both users.
+  Several people who have written nothing open the page one after another,
+  before and after a restart. Each sees the defaults, and no row is stored
+  for them.
 - **T-DATA-14. Presence and nullability.** Round-trip the three records
   in [Values and absence](#values-and-absence) through a plan, the
   wire, SQLite and replay. Check their keys, lookup results and lazy
@@ -894,15 +917,18 @@ they typed.
   reads the input as unavailable, with a reason a guard tells apart from
   an empty offer, and the third's becomes available when their home gets
   a root. The same plan applied with the input bound reads the binding
-  and reads no home. A wish from `space` reads the root of the instance's
-  own space, and is unavailable until an owner makes that root. One
-  home offers a reference to an instance in a third space, and a
-  handler stores that reference in a shared row. A second person whom
-  the third space lets read one field sees that field and a refusal for
-  the others, and a person it lets read nothing sees a refusal, which a
-  guard tells apart from an empty value. After the run, neither space
-  holds a binding row for a wish. The suite runs with every space on one
-  server and with the homes on a second server.
+  and reads no home. A view that applies the plan with the input unbound,
+  as an element, for each row, or inside another applied pattern, shows in
+  that part what the plan shows on its own, and the part changes with the
+  home. A wish from `space` reads the root of the instance's own space,
+  and is unavailable until an owner makes that root. One home offers a
+  reference to an instance in a third space, and a handler stores that
+  reference in a shared row. A second person whom the third space lets
+  read one field sees that field and a refusal for the others, and a
+  person it lets read nothing sees a refusal, which a guard tells apart
+  from an empty value. After the run, neither space holds a binding row
+  for a wish. The suite runs with every space on one server and with the
+  homes on a second server.
 
 ## Interfaces to other modules
 
@@ -950,9 +976,12 @@ they typed.
   member's plan reads and writes there, is looked at if the copy's cost shows
   in M5.10's figures.
 - **Many plans in one process.** A board with a plan per topic can touch
-  thousands of plans over a day. The process keeps verified plans by hash
-  in a cache bounded in bytes, and what a first use of a plan costs after
-  it was evicted is not measured.
+  thousands of plans over a day. Each space verifies a plan before its first
+  use of it and keeps the verified plan by hash. In the whole process, the
+  plans that no session or request uses are bounded by an estimate of their
+  memory, about 16 times the stored bytes and 24 KiB for each plan. How many
+  plans such a board uses at once, and so whether the bound of 256 MiB is
+  enough for it, is not measured.
 - **The hash function for minting.** HMAC-SHA-256 is proposed. A measurement
   of minting cost in the burst workload decides whether another function is
   needed.

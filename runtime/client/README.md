@@ -472,8 +472,10 @@ buffers changes.
 During IME composition the renderer suppresses editing and submit events,
 including `cf-submit`, `keydown`, `keypress`, `cf-keydown`, and `cf-keypress`.
 It keeps the latest core value write for each composing control's destination
-and applies it on `compositionend`. The optional `onDeferredIssue` callback
-receives sink violations from these deferred writes.
+and applies it on `compositionend`. A value from the server also waits while the
+server has yet to answer an edit of the same text control, because it can be
+older than the text that the control shows. The optional `onDeferredIssue`
+callback receives sink violations from these deferred writes.
 
 `ComponentBindingRegistry` can bind component properties and supply handles and
 scalar payload fields. Its optional `readPayload` receives the detail field name

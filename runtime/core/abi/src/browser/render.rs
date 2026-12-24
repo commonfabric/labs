@@ -205,6 +205,12 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
             }
             Ok(())
         }
+        Change::Threw { text } => {
+            write.byte(11)?;
+            write.text(&text.to_utf16())
+        }
+        Change::Outdated => write.byte(12),
+        Change::Baseline => write.byte(13),
     }
 }
 
@@ -508,6 +514,18 @@ fn arguments<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_handler_message_follows_its_command_tag() {
+        let text = Text::from("Pick a day");
+        let mut output = Writer::payload();
+        change(&mut output, &Change::Threw { text: text.clone() }).unwrap();
+
+        let mut expected = Writer::payload();
+        expected.byte(11).unwrap();
+        expected.text(&text.to_utf16()).unwrap();
+        assert_eq!(output.finish(), expected.finish());
+    }
 
     #[test]
     fn a_registration_carries_the_names_of_literal_cases() {

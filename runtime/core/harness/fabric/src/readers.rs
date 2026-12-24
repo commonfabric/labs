@@ -36,6 +36,7 @@ fn of_space(clause: &Clause, space: Id) -> bool {
 pub fn floor(label: &Label, target: &Address) -> Result<Label> {
     let space = space_id(target)?;
     let mut floor = Label::default();
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/166
     for clause in &label.0.confidentiality {
         if !of_space(clause, space) && !floor.0.confidentiality.contains(clause) {
             floor.0.confidentiality.push(clause.clone());

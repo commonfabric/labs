@@ -522,14 +522,22 @@ async fn instantiate(s: &mut Socket, space: Space, n: u8, root: bool) -> Space {
 }
 
 fn export(desc: &Described, name: &str) -> u32 {
-    desc.exports.iter().find(|e| e.name == name).unwrap().id
+    let names = || desc.exports.iter().map(|e| &e.name).collect::<Vec<_>>();
+    let found = desc.exports.iter().find(|e| e.name == name);
+    found
+        .unwrap_or_else(|| panic!("{name} is not among {:?}", names()))
+        .id
 }
 
 fn add(app: Space, desc: &Described, n: u8) -> EventMessage {
+    call(app, desc, n, "add")
+}
+
+fn call(app: Space, desc: &Described, n: u8, name: &str) -> EventMessage {
     EventMessage {
         space: app.0.to_vec(),
         instance: app.1.to_vec(),
-        handler: export(desc, "add"),
+        handler: export(desc, name),
         plan: Some(desc.plan_hash.0),
         client_event_id: vec![n; 32],
         created_at_ms: now() as f64,
@@ -640,7 +648,16 @@ async fn t_addr_9_root_address_survives_a_real_upgrade() {
 }
 
 async fn search_view(server: &Deployment, app: Space, desc: &Described) -> (Socket, FirstMessage) {
-    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    search_view_of(server, app, desc, 1).await
+}
+
+async fn search_view_of(
+    server: &Deployment,
+    app: Space,
+    desc: &Described,
+    person: u8,
+) -> (Socket, FirstMessage) {
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), person).await;
     socket::subscription(
         browser,
         app.0.to_vec(),
@@ -771,10 +788,16 @@ async fn t_search_5_empty_index_tracks_directory_writes_across_restarts_and_upgr
     assert!(shows_result(&search_view(&server, app, &desc).await.1.rows));
     // The first site now searches only bodies. A second site searches
     // titles and displays the matching row's body.
-    let source = LIST.replace("[r.title,r.body],weights:[2,1]", "[r.body]").replace(
-        "</div>",
-        "{searchText(s.items,s.needle,{fields:r=>[r.title]}).slice(0,10).map(hit=><p>{hit.row.body}</p>)}</div>",
-    );
+    let source = LIST
+        .replace("[r.title,r.body],weights:[2,1]", "[r.body]")
+        .replace(
+            "=>({\n",
+            "=>{const titles=searchText(s.items,s.needle,{fields:r=>[r.title]}).slice(0,10);return {\n",
+        )
+        .replace(
+            "</div>\n}));",
+            "{titles.map(hit=><p>{hit.row.body}</p>)}</div>\n};});",
+        );
     let (_, hash) = save_source(&mut owner, app.0, lock, 2, source).await;
     let upgraded = describe(&mut owner, app).await;
     assert_eq!(upgraded.plan_hash.0, hash);
@@ -873,12 +896,6 @@ async fn check_hits(
 }
 
 /// Invokes a handler of the list with no arguments.
-fn call(app: Space, desc: &Described, n: u8, name: &str) -> EventMessage {
-    let mut m = add(app, desc, n);
-    m.handler = export(desc, name);
-    m
-}
-
 fn one(bytes: &[u8]) -> Vec<u8> {
     arguments(&[(1, Value::Bytes(bytes.to_vec()))].into()).unwrap()
 }
@@ -910,6 +927,170 @@ async fn t_search_5_searches_match_the_rows_after_an_undo() {
         check_indexes(&db, &[1, 1], &[1, 1]);
         check_hits(&server, &mut owner, app, &desc, 1).await;
     }
+}
+
+const NOTES: &str = r#"
+import {pattern,handler,UI,searchText,type Confidential,type CurrentPrincipal,type PatternState,type Default} from '@commonfabric/pattern-language';
+type Mine = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+interface Note {title:Confidential<string,Mine>;body:string;room:string;done:boolean}
+interface State {needle:Default<string,"alpha">; room:Default<string,"attic">; notes:Default<Note[],[]>}
+const add=handler<{},State>((_,s)=>{
+    for(const note of [
+        {title:"alpha one",body:"first",room:"attic",done:false},
+        {title:"alpha two",body:"second",room:"cellar",done:false},
+        {title:"alpha three",body:"third",room:"attic",done:true}
+    ])s.notes.push(note);
+});
+const move=handler<{},State>((_,s)=>{
+    const note=s.notes.find(n=>n.body==="first");
+    if(note!==undefined)note.room="cellar";
+});
+const finish=handler<{},State>((_,s)=>{
+    const note=s.notes.find(n=>n.body==="second");
+    if(note!==undefined)note.done=true;
+});
+const enter=handler<{},State>((_,s)=>{ s.room="cellar"; });
+export const List=pattern((s:PatternState<State>)=>({
+    add:add(s), move:move(s), finish:finish(s), enter:enter(s),
+    hits:searchText(s.notes.filter(n=>!n.done&&n.room===s.room).map(n=>({text:`${n.title} ${n.body}`})),s.needle,{
+        fields:r=>[r.text]
+    }).map(hit=>hit.row.text),
+    [UI]:<div>{searchText(s.notes.filter(n=>n.room===s.room),s.needle,{
+        fields:r=>[r.title]
+    }).slice(0,10).map(hit=><p>{hit.row.title}</p>)}</div>
+}));
+"#;
+
+/// Reads the exported search through the directory and the displayed one
+/// through the browser engine. Each lists the notes it shows.
+async fn notes_found(
+    server: &Deployment,
+    s: &mut Socket,
+    app: Space,
+    desc: &Described,
+) -> [Vec<&'static str>; 2] {
+    notes_found_by(server, (s, 1), app, desc).await
+}
+
+async fn notes_found_by(
+    server: &Deployment,
+    (s, person): (&mut Socket, u8),
+    app: Space,
+    desc: &Described,
+) -> [Vec<&'static str>; 2] {
+    let ServerMessage::First(first) = read(s, app, export(desc, "hits")).await else {
+        panic!("no first message")
+    };
+    let (_, shown) = search_view_of(server, app, desc, person).await;
+    [first.rows, shown.rows].map(|rows| {
+        let mut titles = vec!["one", "two", "three"];
+        titles.retain(|title| {
+            let title = format!("alpha {title}");
+            let text: Vec<u8> = title.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            rows.windows(text.len()).any(|bytes| bytes == text)
+        });
+        titles
+    })
+}
+
+/// SEARCH-38, SEARCH-39. The parts of a filter follow every way a row changes.
+#[cfg(unix)]
+#[tokio::test]
+async fn t_search_15_a_filtered_search_follows_its_rows_and_its_parameter() {
+    const NONE: [&str; 0] = [];
+    let dir = tempfile::tempdir().unwrap();
+    let server = Deployment::launch(dir.path(), false);
+    let mut owner = server.connect(1).await;
+    let (space, app, desc, lock) = list_source(&mut owner, 10, NOTES.into()).await;
+    let db = sharded_path(&dir.path().join("spaces/data"), app.0).join("space.sqlite");
+    let undo = |n, target| event(space, n, SpaceVerbId::Undo, one(&[target; 32]), None);
+    assert_eq!(
+        notes_found(&server, &mut owner, app, &desc).await,
+        [NONE, NONE]
+    );
+
+    receipt(&invoke(&mut owner, call(app, &desc, 20, "add")).await);
+    let found = notes_found(&server, &mut owner, app, &desc).await;
+    assert_eq!(found, [vec!["one"], vec!["one", "three"]]);
+    // Both layouts hold each note, also one that no search finds.
+    check_indexes(&db, &[3, 3], &[3, 3]);
+
+    receipt(&invoke(&mut owner, call(app, &desc, 21, "move")).await);
+    let found = notes_found(&server, &mut owner, app, &desc).await;
+    assert_eq!(found, [vec![], vec!["three"]]);
+    receipt(&invoke(&mut owner, undo(22, 21)).await);
+    check_indexes(&db, &[3, 3], &[3, 3]);
+    let found = notes_found(&server, &mut owner, app, &desc).await;
+    assert_eq!(found, [vec!["one"], vec!["one", "three"]]);
+
+    receipt(&invoke(&mut owner, call(app, &desc, 23, "enter")).await);
+    let found = notes_found(&server, &mut owner, app, &desc).await;
+    assert_eq!(found, [["two"], ["two"]]);
+    server.shutdown();
+
+    // The writer has only the durable site catalog until a browser connects.
+    let server = Deployment::launch(dir.path(), true);
+    let mut owner = server.connect(1).await;
+    let desc = describe(&mut owner, app).await;
+    receipt(&invoke(&mut owner, call(app, &desc, 24, "finish")).await);
+    check_indexes(&db, &[3, 3], &[3, 3]);
+    server.crash();
+    let server = Deployment::launch(dir.path(), false);
+    let mut owner = server.connect(1).await;
+    let found = notes_found(&server, &mut owner, app, &desc).await;
+    assert_eq!(found, [vec![], vec!["two"]]);
+
+    // Another filter divides the same rows in another way.
+    let source = NOTES.replace("!n.done&&n.room===s.room", "n.done&&n.room===s.room");
+    let (_, hash) = save_source(&mut owner, app.0, lock, 2, source).await;
+    let upgraded = describe(&mut owner, app).await;
+    assert_eq!(upgraded.plan_hash.0, hash);
+    let found = notes_found(&server, &mut owner, app, &upgraded).await;
+    assert_eq!(found, [["two"], ["two"]]);
+    // The engine builds only the index that the open view reads.
+    check_indexes(&db, &[3], &[3, 3]);
+}
+
+const OWN_NOTES: &str = r#"
+import {pattern,handler,UI,searchText,type PatternState,type Default,type Principal} from '@commonfabric/pattern-language';
+interface Note {title:string;by:Principal}
+interface State {needle:Default<string,"alpha">; notes:Default<Note[],[]>}
+const one=handler<{},State>((_,s,{issuer})=>{ s.notes.push({title:"alpha one",by:issuer}); });
+const two=handler<{},State>((_,s,{issuer})=>{ s.notes.push({title:"alpha two",by:issuer}); });
+export const List=pattern((s:PatternState<State>,{viewer})=>({
+    one:one(s), two:two(s),
+    hits:searchText(s.notes.filter(n=>n.by===viewer),s.needle,{
+        fields:n=>[n.title]
+    }).map(hit=>hit.row.title),
+    [UI]:<div>{searchText(s.notes.filter(n=>viewer===n.by),s.needle,{
+        fields:n=>[n.title]
+    }).slice(0,10).map(hit=><p>{hit.row.title}</p>)}</div>
+}));
+"#;
+
+/// SEARCH-39. Two people search one index at the same time.
+#[tokio::test]
+async fn t_search_15_a_search_compared_with_the_viewer_differs_between_people() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Deployment::launch(dir.path(), false);
+    let mut owner = server.connect(1).await;
+    let (space, app, desc, _) = list_source(&mut owner, 10, OWN_NOTES.into()).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, space, 4, grant).await;
+    let mut other = server.connect(2).await;
+    receipt(&invoke(&mut owner, call(app, &desc, 20, "one")).await);
+    let theirs = describe(&mut other, app).await;
+    receipt(&invoke(&mut other, call(app, &theirs, 21, "two")).await);
+    for _ in 0..2 {
+        let found = notes_found_by(&server, (&mut owner, 1), app, &desc).await;
+        assert_eq!(found, [["one"], ["one"]]);
+        let found = notes_found_by(&server, (&mut other, 2), app, &theirs).await;
+        assert_eq!(found, [["two"], ["two"]]);
+    }
+    let db = sharded_path(&dir.path().join("spaces/data"), app.0).join("space.sqlite");
+    // The engine builds only the index that the open view reads. Both people's
+    // notes are in it.
+    check_indexes(&db, &[2], &[2, 2]);
 }
 
 /// SEARCH-17. Recovery restores a changed title and removes later rows.

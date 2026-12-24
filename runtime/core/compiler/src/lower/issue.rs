@@ -18,18 +18,32 @@ impl<'a> Lower<'a, '_> {
         }
 
         for id in self.plan.rules.keys().copied().collect::<Vec<_>>() {
-            let RulePrincipal::Writer { scope, .. } = self.plan.rules[&id].principal else {
+            let RulePrincipal::Writer { scope, agent, .. } = self.plan.rules[&id].principal else {
                 continue;
             };
-            let (&query, q) = self
-                .plan
-                .queries
-                .iter()
-                .rev()
-                .find(|(_, q)| q.issues(&self.plan, id))
-                .ok_or_else(|| {
-                    Error::error("", "PLAN-105", "Use the issued value in a projection")
-                })?;
+            // The verifier refuses such a rule without naming its place in the
+            // source. Exports are known only once all are lowered.
+            if !agent
+                && self.plan.handlers[&self.plan.rules[&id].handler]
+                    .exported_verb
+                    .is_none()
+            {
+                let message = "Return the verb that `once` calls from the pattern";
+                return Err(match self.issue_site(id) {
+                    Some((file, span)) => self.graph.error(&file, span, "LANG-136", message),
+                    None => Error::error("", "LANG-136", message),
+                });
+            }
+            // A rule runs its query without arguments.
+            let mut queries = self.plan.queries.iter().rev().filter(|(query, q)| {
+                let own = self.own_queries.get(query);
+                own.is_none_or(|rules| rules.contains(&id)) && q.issues(&self.plan, id)
+            });
+            let usable = queries.clone().find(|(_, q)| !q.takes_arguments());
+            let silent = usable.is_none();
+            let (&query, q) = usable.or_else(|| queries.next()).ok_or_else(|| {
+                Error::error("", "PLAN-105", "Use the issued value in a projection")
+            })?;
             if !self.plan.issue_scope_allows(q, scope) {
                 return Err(Error::error(
                     "",
@@ -38,27 +52,95 @@ impl<'a> Lower<'a, '_> {
                 ));
             }
             self.plan.rules.get_mut(&id).unwrap().query = query;
+            if let Some((file, span)) = self.issue_site(id).filter(|_| silent) {
+                let message = "This request is never sent, because only a function with a \
+                               parameter reads it. Read it in an output without a parameter.";
+                self.notice(&file, span, "LANG-136", message);
+            }
         }
         Ok(())
     }
 
-    /// Slice each issue out of the UI frame before unrelated holes add
-    /// session inputs and presence reads to the rendering query.
-    pub(super) fn ui_issues(
+    /// Where the request of `rule` is in the source.
+    fn issue_site(&self, rule: RuleId) -> Option<(String, Span)> {
+        let active = &self.lock.relations.active;
+        let mut sites = self.sites.iter();
+        let ((file, start), _) = sites.find(|(_, path)| active.get(*path) == Some(&rule.0))?;
+        Some((file.clone(), Span::new(*start, *start)))
+    }
+
+    /// Gives a request a query where only functions with a parameter read it.
+    /// The rule of a request has no arguments for such a function.
+    pub(super) fn serve_silent_issues(
         &mut self,
         frame: &Frame,
+        lists: (Span, &Map<InputId, RelationId>),
         parameters: &[Parameter],
         inputs: &Set<ViewInput>,
+        guard_slots: &Map<InputId, ValueId>,
     ) -> Result<()> {
+        let silent = self.plan.rules.keys().copied().filter(|&rule| {
+            let queries = self.plan.queries.values();
+            let mut queries = queries.filter(|q| q.issues(&self.plan, rule)).peekable();
+            queries.peek().is_some() && queries.all(QueryDef::takes_arguments)
+        });
+        let silent: Set<RuleId> = silent.collect();
+        if silent.is_empty() {
+            return Ok(());
+        }
+        let issue =
+            |op: &Operation| matches!(op, Operation::Issue { rule, .. } if silent.contains(rule));
+        let holds = |op: &Operation| {
+            let mut blocks = vec![];
+            op.push_blocks(&mut blocks);
+            issue(op) || blocks.iter().any(|block| block.contains_op(issue))
+        };
+        let added = self.issue_queries(frame, holds, lists, parameters, inputs, guard_slots)?;
+        let own = added.into_iter().map(|query| (query, silent.clone()));
+        self.own_queries.extend(own);
+        Ok(())
+    }
+
+    /// Gives each request of a page a query of its own. The page's query has
+    /// them too, but its other holes add session inputs and presence reads.
+    pub(super) fn page_issues(
+        &mut self,
+        frame: &Frame,
+        lists: (Span, &Map<InputId, RelationId>),
+        parameters: &[Parameter],
+        inputs: &Set<ViewInput>,
+        guard_slots: &Map<InputId, ValueId>,
+    ) -> Result<()> {
+        let issue = |op: &Operation| matches!(op, Operation::Issue { .. });
+        let holds = |op: &Operation| {
+            issue(op)
+                || matches!(op, Operation::If { yes, no, .. }
+                    if yes.body.contains_op(issue) || no.body.contains_op(issue))
+        };
+        self.issue_queries(frame, holds, lists, parameters, inputs, guard_slots)?;
+        Ok(())
+    }
+
+    /// Adds a query for each instruction of `frame` with a result that `holds`
+    /// a request. The query computes this result and what it depends on.
+    /// `span` is the pattern's body, where a scan of one of the `collections`
+    /// is reported.
+    fn issue_queries(
+        &mut self,
+        frame: &Frame,
+        holds: impl Fn(&Operation) -> bool,
+        (span, collections): (Span, &Map<InputId, RelationId>),
+        parameters: &[Parameter],
+        inputs: &Set<ViewInput>,
+        guard_slots: &Map<InputId, ValueId>,
+    ) -> Result<Vec<QueryId>> {
+        let mut added = vec![];
         let mut next = frame.block.parameters.len() as u32;
         for ins in &frame.block.instructions {
             let Some(ty) = ins.result else { continue };
             let value = ValueId(next);
             next += 1;
-            let issue = |op: &Operation| matches!(op, Operation::Issue { .. });
-            if !issue(&ins.operation)
-                && !matches!(&ins.operation,Operation::If{yes,no,..} if yes.body.contains_op(issue)||no.body.contains_op(issue))
-            {
+            if !holds(&ins.operation) {
                 continue;
             }
             let mut f = frame.clone_with_budget(self.graph.budget)?;
@@ -86,26 +168,30 @@ impl<'a> Lower<'a, '_> {
             };
             let mut parameters = parameters.to_vec();
             let mut inputs = inputs.clone();
-            view::compact(
+            let live = view::compact(
                 &self.plan.functions,
                 &mut f.block,
                 &mut inputs,
                 &mut parameters,
             )?;
+            self.wishes_guarded(frame, collections, &parameters, guard_slots, &live)?;
             let function = self.finish(f, result, false)?;
-            let reads = &self.plan.functions[function.0 as usize].effects.reads;
-            inputs.extend(
-                reads
-                    .relations
-                    .iter()
-                    .map(|&relation| ViewInput::Relation { relation }),
-            );
+            self.count_reads(function, &mut inputs);
             let query = (0..=u32::MAX)
                 .rev()
                 .map(QueryId)
                 .find(|id| !self.plan.queries.contains_key(id))
                 .unwrap();
-            let node = NodeId(0);
+            let (mut nodes, mut sources) = (vec![], vec![]);
+            let scans = self.scan_collections(
+                query,
+                collections,
+                &mut parameters,
+                &mut nodes,
+                &mut sources,
+            );
+            self.count_scans(&frame.file, span, &scans, &mut inputs);
+            let node = NodeId(nodes.len() as u32);
             let site = self
                 .plan
                 .rules
@@ -121,28 +207,27 @@ impl<'a> Lower<'a, '_> {
                     _ => None,
                 })
                 .ok_or_else(|| frame.fail("Missing issue site"))?;
-            let arguments = parameters
-                .iter()
-                .map(|p| QueryArgument::Parameter { id: p.id })
-                .collect();
+            let (arguments, guards) =
+                view::query_arguments(&parameters, guard_slots, &live, function, &mut inputs);
             let operator = Operator::ApplyWithArguments {
-                sources: vec![],
+                sources,
                 arguments,
                 function,
                 site,
             };
+            nodes.push(QueryNode { operator, row_type });
             self.plan.queries.insert(
                 query,
                 QueryDef {
                     parameters,
-                    nodes: vec![QueryNode { operator, row_type }],
+                    nodes,
                     output: QueryEdge { node, row_type },
                     viewer_dependent: inputs.contains(&ViewInput::Viewer),
                     inputs,
                     identity: ElementIdentity::Untraced,
                     row_set_mode: RowSetMode::Strict,
                     evaluation: Evaluation::Recompute,
-                    guards: vec![],
+                    guards,
                 },
             );
             for target in [
@@ -156,8 +241,9 @@ impl<'a> Lower<'a, '_> {
             ] {
                 self.plan.labels.insert(target, LabelExpr::Dynamic);
             }
+            added.push(query);
         }
-        Ok(())
+        Ok(added)
     }
 
     pub(super) fn issue_value(
@@ -207,14 +293,15 @@ impl<'a> Lower<'a, '_> {
                 &test.alternate
             };
             let cond = self.expr(f, &test.test)?;
-            Some((self.truthy(f, cond)?, yes))
+            Some((self.truthy(f, cond)?, yes, &test.test))
         } else {
             None
         };
         let mut branch;
-        let frame = if let Some((cond, yes)) = &guard {
+        let frame = if let Some((cond, yes, test)) = &guard {
             branch = self.branch_frame(f, u32::from(!yes))?;
             branch.branch.extend(cond.trace.clone());
+            self.narrow_wish(&mut branch, test, *yes)?;
             &mut branch
         } else {
             &mut *f
@@ -355,7 +442,7 @@ impl<'a> Lower<'a, '_> {
             },
             event.trace.into_iter().chain(key.trace).collect(),
         );
-        if let Some((cond, yes)) = guard {
+        if let Some((cond, yes, _)) = guard {
             let active = frame
                 .clone_with_budget(self.graph.budget)?
                 .arm(output, Some(result.id));

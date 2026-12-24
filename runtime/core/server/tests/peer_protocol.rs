@@ -38,7 +38,7 @@ use commonfabric_core_server::{
     http::serve_directory,
     interconnect::{
         self, GateRefusal, GateTable, Interconnect, InterconnectGate, SessionBinding,
-        SessionDelegation, SpaceControl, WritePermit, read_frame, write_frame,
+        SessionDelegation, SpaceControl, SpaceLocation, WritePermit, read_frame, write_frame,
     },
     lifecycle::{
         SessionConfig,
@@ -184,12 +184,22 @@ impl Revocations for Records {
 struct Gate {
     table: GateTable,
     seen: std::sync::Mutex<BTreeSet<String>>,
+    /// The spaces that have moved to another server.
+    moved: std::sync::Mutex<BTreeSet<String>>,
 }
 
 impl std::ops::Deref for Gate {
     type Target = GateTable;
     fn deref(&self) -> &GateTable {
         &self.table
+    }
+}
+
+impl Gate {
+    /// Forgets `space`, which has moved to another server.
+    fn depart(&self, space: &str) {
+        self.moved.lock().unwrap().insert(space.to_owned());
+        self.table.forget(space);
     }
 }
 
@@ -215,6 +225,14 @@ impl InterconnectGate for Gate {
 
     fn drained<'a>(&'a self, space: &str) -> BoxFuture<'a, ()> {
         self.table.drained(space)
+    }
+
+    fn space_location(&self, space: &str) -> SpaceLocation {
+        if self.moved.lock().unwrap().contains(space) {
+            SpaceLocation::Elsewhere
+        } else {
+            SpaceLocation::Unknown
+        }
     }
 }
 
@@ -347,7 +365,7 @@ impl Host {
             auth,
             dir.path().join("directory"),
             CreationPolicy {
-                creators: [(did(&id(OWNER)), 4)].into(),
+                creators: [(did(&id(OWNER)), 5)].into(),
                 ..Default::default()
             },
             commonfabric_core_server::compile::CompileConfig {
@@ -873,6 +891,10 @@ async fn t_xspace_21_a_closed_gate_ends_the_stream_instead_of_renewing() {
     renewing.ended(EndReason::Moving).await;
     idle.ended(EndReason::Moving).await;
 
+    let mut late = host.open(OWNER, profile.space()).await;
+    late.ended(EndReason::Moving).await;
+    // The answer stays the same once the gate has forgotten the moved space.
+    host.gate.depart(profile.name());
     let mut late = host.open(OWNER, profile.space()).await;
     late.ended(EndReason::Moving).await;
     // Evidence comes first, so the gate tells a stranger nothing it can use.
