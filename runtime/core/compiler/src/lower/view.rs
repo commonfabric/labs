@@ -2669,7 +2669,7 @@ impl<'a> Lower<'a, '_> {
                 }
                 let root = self.template_root(&mut f, &mut projection, Some(e))?;
                 let lists = (body.body.span, &collections);
-                self.ui_issues(&f, lists, &parameters, &inputs, &guard_slots)?;
+                self.page_issues(&f, lists, &parameters, &inputs, &guard_slots)?;
                 let tid = TemplateId(self.lock.templates.active[&path]);
                 template = Some(tid);
                 self.install_template(Some(&f), tid, root, &mut projection)?;
@@ -3142,7 +3142,8 @@ impl<'a> Lower<'a, '_> {
             }
             self.plan.functions.pop();
         }
-        Ok(())
+        let lists = (body.body.span, &collections);
+        self.serve_silent_issues(&base, lists, &parameters, &inputs, &guard_slots)
     }
 }
 
