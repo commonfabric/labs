@@ -20,6 +20,7 @@ import {pattern,handler,type PatternState,type Default,type Principal,type Requi
 type State = {n:Default<number,0>;last?:Principal};
 const add = handler<{by:number},State>(({by},s,{issuer})=>{
     if (by===13) throw new Error("Thirteen is not allowed.");
+    if (by===14) s.n=Number(by.toFixed(200));
     s.n=s.n+by;
     s.last=issuer;
 });
@@ -719,14 +720,8 @@ fn adding(spaces: &Spaces) -> ([u8; 32], u32) {
 
 /// The evidence that person 2 pressed `addOne`, which needs a review.
 async fn pressed(spaces: &mut Spaces) -> Vec<u8> {
-    let saved = export(&spaces.view_shape, "saved").id;
-    let mut reader = spaces.server.as_ref().unwrap().connect(1).await;
-    let position = subscribe(&mut reader, spaces.view, saved)
-        .await
-        .positions
-        .space;
     let (view, verb) = (spaces.view, adding(spaces));
-    super::instance_bindings::pressed(&mut spaces.tab, 2, view, verb, position).await
+    super::instance_bindings::pressed(spaces.dir.path(), &mut spaces.tab, 2, view, verb).await
 }
 
 /// A call of `addOne` with the evidence of a press.
@@ -766,6 +761,29 @@ async fn a_reviewed_press_calls_another_space_once() {
     let called = reply(&mut spaces.tab, event).await;
     assert_eq!(refused(&called), Some(ReasonClass::Evidence), "{called:?}");
     spaces.count(1.0).await;
+    spaces.stop().await;
+}
+
+// LABEL-77. A fault in the board's verb commits nothing, so the same evidence
+// causes the same fault again.
+#[tokio::test]
+async fn a_fault_of_the_board_does_not_use_up_the_review() {
+    let view = VIEW.replacen("board.add({by:1});", "board.add({by:14});", 1);
+    let mut spaces = Spaces::new(&view).await;
+    let list = |s: &Spaces| {
+        super::instance_bindings::list_reviewed(s.dir.path(), &[adding(s)]);
+    };
+    spaces.restart(list).await;
+    let press = pressed(&mut spaces).await;
+    for _ in 0..2 {
+        let event = confirmed(&mut spaces, &press);
+        let called = reply(&mut spaces.tab, event).await;
+        assert!(
+            matches!(&called, Outcome::Receipt(receipt) if receipt.disposition == Disposition::Fault),
+            "{called:?}"
+        );
+    }
+    spaces.count(0.0).await;
     spaces.stop().await;
 }
 

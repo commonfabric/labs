@@ -3419,14 +3419,14 @@ pub(super) fn list_reviewed(dir: &Path, verbs: &[([u8; 32], u32)]) {
     fs::write(&settings, policy.to_string()).unwrap();
 }
 
-/// The evidence that a person pressed a listed verb without an argument, when
-/// its space was at `position`. It is valid in the session of `socket`.
+/// The evidence that a person pressed a listed verb without an argument. It is
+/// valid in the session of `socket`.
 pub(super) async fn pressed(
+    dir: &Path,
     socket: &mut Socket,
     signer: u8,
     (space, instance): Space,
     (plan, verb): ([u8; 32], u32),
-    position: u64,
 ) -> Vec<u8> {
     use commonfabric_core_kernel::trusted::SignedGesture;
     let request = Review {
@@ -3436,6 +3436,10 @@ pub(super) async fn pressed(
     };
     let request = request.encode_pattern(instance).unwrap();
     let challenge = Nonce::decode(&exchange(socket, request).await).unwrap();
+    // The evidence names the position at which the server issued the nonce.
+    let data = sharded_path(&dir.join("spaces/data"), space);
+    let stored = commonfabric_core_store::binding::ParkedRead::open(data.join("space.sqlite"));
+    let position = stored.unwrap().head().space_position;
     let instance = hex::encode(instance);
     let payload = serde_json::json!({
         "plan_hash": hex::encode(plan),
@@ -3520,11 +3524,11 @@ async fn a_reviewed_press_calls_a_verb_of_another_instance() {
     // The deployment lists the verb of the first board, the second board has a
     // field that only a reviewed press may write, and the third has neither.
     let cases = [
-        (SENDER, SIGNED, true, None),
+        (SENDER, SIGNED, true, Some(ReasonClass::Evidence)),
         (&reviewed, CONFIRMED, false, Some(ReasonClass::Policy)),
         (SENDER, SIGNED, false, None),
     ];
-    for (sender, board, listed, other) in cases {
+    for (sender, board, listed, expected) in cases {
         let (dir, server, mut owner, [space, ..]) = three_spaces().await;
         let lock = pattern(&mut owner, space, board, 1).await;
         let last = lock.views.active["entry#Page.last"];
@@ -3554,23 +3558,22 @@ async fn a_reviewed_press_calls_a_verb_of_another_instance() {
 
         let without = invoke(&mut owner, call(30, None)).await;
         assert!(evidence(&without.outcomes[0].kind), "{without:?}");
-        let name = lock.views.active["entry#Page.name"];
-        let mut reader = server.connect(1).await;
-        let position = subscribe(&mut reader, app, name).await.positions.space;
-        let press = pressed(&mut owner, 1, app, send, position).await;
+        let press = pressed(dir.path(), &mut owner, 1, app, send).await;
         let first = invoke(&mut owner, call(31, Some(press.clone()))).await;
         let first = &first.outcomes[0].kind;
-        let signed = if listed || other.is_some() {
-            let class = other.unwrap_or(ReasonClass::Evidence);
-            assert!(
-                matches!(first, Outcome::Refused { reason } if reason.class() == class),
-                "{first:?}"
-            );
+        let again = invoke(&mut owner, call(32, Some(press))).await;
+        let again = &again.outcomes[0].kind;
+        let signed = if let Some(class) = expected {
+            for refused in [first, again] {
+                assert!(
+                    matches!(refused, Outcome::Refused { reason } if reason.class() == class),
+                    "{refused:?}"
+                );
+            }
             "none"
         } else {
             assert!(matches!(first, Outcome::Committed { .. }), "{first:?}");
-            let again = invoke(&mut owner, call(32, Some(press))).await;
-            assert!(evidence(&again.outcomes[0].kind), "{again:?}");
+            assert!(evidence(again), "{again:?}");
             "view"
         };
         let stored = rows(&mut owner, board, last, None).await;
