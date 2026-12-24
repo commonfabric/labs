@@ -297,9 +297,13 @@ plan 5 lands first, `exec_core.rs` drops out.
     server answers. The evidence of a press rests on the last delivery, which
     still has the old name. For a press with a pointer or the space bar, the
     browser then gives no evidence (`bindings` with `confirmed` in
-    `client/src/trusted/interaction.ts`). For the others it does, and the server
-    refuses it (`signed_slice` in `server/src/directory/gesture.rs`). So the
-    press fails for one round trip, although Ana chose the name.
+    `client/src/trusted/interaction.ts`). For the others it signs the new name
+    with the labels of that delivery, and the server refuses it (`signed_slice`
+    in `server/src/directory/gesture.rs`). Probably the rename changed the label
+    of the name. So the press fails for one round trip, although Ana chose the
+    name.
+    - _First,_ a server test that prints the signed and the stored label of such
+      a press shows whether the label is the only difference.
     - _Browser:_ the evidence states the value that the page shows, and marks it
       if a pending event of this page wrote it. The press depends on that event,
       as any event does that read what it wrote (CLIENT-44). A row that the
