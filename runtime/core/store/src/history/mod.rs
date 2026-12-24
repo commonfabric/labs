@@ -215,7 +215,7 @@ fn commit(
         },
         options,
     )?;
-    Ok(report.durable.batch)
+    Ok(report.require_accepted()?.durable.batch)
 }
 
 /// Includes the policy dictionary in the same writer turn as the released report.
@@ -241,6 +241,7 @@ fn commit_event(
             ..Default::default()
         },
         |_| Ok(result),
-    )?;
+    )?
+    .require_accepted()?;
     Ok(())
 }
