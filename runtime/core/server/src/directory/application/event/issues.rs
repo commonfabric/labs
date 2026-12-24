@@ -380,6 +380,8 @@ impl Live {
 /// A change of another space, for which rules run here.
 struct Remote<'a> {
     cause: i64,
+    /// The space that has changed.
+    source: SpaceId,
     /// The spaces whose turns this evaluation has.
     held: &'a BTreeSet<SpaceId>,
     /// The other spaces that the rules have to read and that had no turn to
@@ -446,6 +448,7 @@ impl Live {
                     None,
                     Some(Remote {
                         cause: cause.id,
+                        source: cause.cut.source,
                         held,
                         busy: &mut busy,
                     }),
@@ -458,6 +461,7 @@ impl Live {
             }
         }
         if retry.is_none() {
+            // Any later evaluation can also send an event that waits for a space.
             if !self.core.store().queued_issues(cause.id)?.is_empty() {
                 let holder = Holder::Cause(cause.id);
                 restore::release_creator_issues(self.core.store().path(), holder)?;
@@ -478,14 +482,18 @@ impl Live {
         Ok((self, retry, busy))
     }
 
-    /// Whether an evaluation has to wait for one of the `busy` spaces. A space
-    /// that the gate refuses is unavailable for it.
+    /// Whether an evaluation has to wait for one of the `busy` spaces. If the
+    /// gate refuses the space that has changed, the evaluation waits until the
+    /// gate admits it. Any other space that the gate refuses is unavailable.
     fn waits(&self, remote: &mut Remote<'_>, busy: &BTreeSet<SpaceId>) -> bool {
         let Some(directory) = self.application.directory.upgrade() else {
             return false;
         };
         let mut waits = busy.clone();
-        waits.retain(|space| !remote.held.contains(space) && directory.admit_local(*space).is_ok());
+        waits.retain(|space| {
+            !remote.held.contains(space)
+                && (*space == remote.source || directory.admit_local(*space).is_ok())
+        });
         let waiting = !waits.is_empty();
         remote.busy.append(&mut waits);
         waiting

@@ -3354,6 +3354,7 @@ impl Shared {
         let directory = self.clone();
         let mut held = spaces.clone();
         held.insert(id);
+        let source = cause.as_ref().map(|turn| turn.cause.cut.source);
         let upstream = ancestors.as_deref().unwrap_or(&homes);
         let acquire = async {
             let mut turns = BTreeMap::new();
@@ -3365,14 +3366,20 @@ impl Shared {
                 let changed = directory.gate_changed(space);
                 match directory.admit_local(space) {
                     Ok(permit) => turn.permit = permit,
-                    // A rule runs without another space that the gate refuses.
-                    Err(_) if space != id && cause.is_some() => continue,
+                    // A rule needs its own space and the one that has changed. It
+                    // runs without any other space that the gate refuses.
+                    Err(_) if source.is_some() && space != id && source != Some(space) => {
+                        continue;
+                    }
                     Err(refusal) => {
                         let closed_unknown = matches!(
                             refusal,
                             crate::interconnect::GateRefusal::GateClosed { current: None }
                         );
-                        if closed_unknown && directory.has_departed(space) {
+                        // The wave itself handles a changed space that has
+                        // left.
+                        if closed_unknown && source != Some(space) && directory.has_departed(space)
+                        {
                             return Err(Departed);
                         }
                         let was_known = !closed_unknown;
@@ -14770,6 +14777,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         HandlerReads,
         /// As above. The space of the rules is sealed for a while.
         HandlerReadsAndSeal,
+        /// The board is sealed for a while.
+        BoardSeal,
         /// The space of the rules also refers to a space, which leaves the server.
         Departure,
         /// The space of the rules also refers to a space, which is sealed for a
@@ -14851,7 +14860,7 @@ export const Watcher=pattern((s:PatternState<State>)=>{
                     Some(("append", &other))
                 }
                 Meanwhile::Departure | Meanwhile::Seal => Some(("refer", &other)),
-                Meanwhile::Nothing | Meanwhile::Change => None,
+                Meanwhile::Nothing | Meanwhile::Change | Meanwhile::BoardSeal => None,
             },
         ];
         for (n, (verb, to)) in (1..).zip(links.into_iter().flatten()) {
@@ -14911,6 +14920,7 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         match case {
             Meanwhile::Change => wave = change(&mut turn, 8, &first)?,
             Meanwhile::HandlerReadsAndSeal => gate.table.seal(&crate::auth::did(&watcher.id)),
+            Meanwhile::BoardSeal => gate.table.seal(&crate::auth::did(&board.id)),
             Meanwhile::Departure | Meanwhile::Seal => {
                 let name = crate::auth::did(&other.id);
                 gate.table.seal(&name);
@@ -14923,9 +14933,14 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         }
         drop(turn);
         wave.cancelled().await;
-        if case == Meanwhile::HandlerReadsAndSeal {
+        let sealed = match case {
+            Meanwhile::HandlerReadsAndSeal => Some(&watcher),
+            Meanwhile::BoardSeal => Some(&board),
+            _ => None,
+        };
+        if let Some(space) = sealed {
             assert_eq!(runs()?, before);
-            gate.table.open(&crate::auth::did(&watcher.id), 2);
+            gate.table.open(&crate::auth::did(&space.id), 2);
         }
         shared.tasks.close();
         shared.tasks.wait().await;
@@ -14971,6 +14986,11 @@ export const Watcher=pattern((s:PatternState<State>)=>{
     #[tokio::test]
     async fn an_event_that_waited_is_sent_after_its_space_was_sealed() -> HostResult<()> {
         check_occupied_space(Meanwhile::HandlerReadsAndSeal).await
+    }
+
+    #[tokio::test]
+    async fn a_rule_waits_while_the_space_that_has_changed_is_sealed() -> HostResult<()> {
+        check_occupied_space(Meanwhile::BoardSeal).await
     }
 
     #[tokio::test]

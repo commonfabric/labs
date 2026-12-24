@@ -1314,20 +1314,22 @@ impl Live {
                 Effects::default(),
             ),
         };
-        if role == Some(Role::Sender) {
+        if self.core.role(actor) == Some(Role::Sender) {
             overlay.sender_limits = Some(settings.sender_limits());
         }
         effects.writer = call.provenance.clone();
         effects.creator_delegate = call.delegate;
+        let mut marked = effects.destination.as_ref().map(|(id, _)| *id);
         if let Some(id) = notice {
-            self.stage_notice(&queued, target, id, &mut overlay, &mut effects)?;
+            marked = self.stage_notice(&queued, target, id, &mut overlay, &mut effects)?;
         }
-        let marked = effects.destination.as_ref().map(|(id, _)| *id);
         let person = (actor, maker.as_deref());
         let mut issues = false;
         if role.is_some_and(Role::can_write) {
             issues = self.stage_issues(&queued, person, call.instance, &installed, &mut overlay)?;
-            if let Some((target, plan)) = &effects.destination {
+            if let Some((target, plan)) = &effects.destination
+                && *target != call.instance
+            {
                 issues |= self.stage_issues(&queued, person, *target, plan, &mut overlay)?;
             }
             issues |= self.stage_created_issues(&queued, person, &effects, &mut overlay)?;
