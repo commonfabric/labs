@@ -1,0 +1,213 @@
+//! What an instance input may name, checked in a real SQLite file.
+
+#![cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use commonfabric_core_ir::{
+    identity::Id,
+    plan::{InputId, LineageId, PlanHash},
+};
+use commonfabric_core_store::{
+    binding::{Error, Result, Store},
+    instances::{Binding, ExternalInstance, Instance, InstanceSource, Source, VerbSource},
+};
+
+const INPUT: InputId = InputId(1);
+const PROVIDER: PlanHash = PlanHash([2; 32]);
+
+fn instance(id: u8, plan: PlanHash, owner: Option<Id>) -> Instance {
+    Instance {
+        id: Id::from_bytes([id; 32]),
+        plan,
+        owner,
+        lineage: LineageId(plan.0),
+    }
+}
+
+fn consumer() -> Instance {
+    instance(10, PlanHash([1; 32]), None)
+}
+
+fn provider() -> Instance {
+    instance(20, PROVIDER, None)
+}
+
+/// The consumer's input, naming `target` as an instance of the provider's plan.
+fn edge(target: Id) -> InstanceSource {
+    InstanceSource {
+        instance: *target.as_bytes(),
+        provider: PROVIDER.0,
+        consumer: consumer().plan.0,
+        input: INPUT.0,
+        interface: 0,
+        label: 0,
+    }
+}
+
+fn binding(source: Source) -> BTreeMap<InputId, Binding> {
+    let binding = Binding {
+        source,
+        fields: Default::default(),
+        allow_skip: false,
+    };
+    [(INPUT, binding)].into()
+}
+
+fn space() -> (tempfile::TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    store.prepare_instances().unwrap();
+    (dir, store)
+}
+
+fn create(store: &mut Store, child: Instance, source: Source) -> Result<()> {
+    store.write(|w| w.create_instance(child, &binding(source)))
+}
+
+fn refused<T: std::fmt::Debug>(result: Result<T>, reason: &str) {
+    assert!(
+        matches!(&result, Err(Error::Format(text)) if *text == reason),
+        "{result:?}, expected {reason}"
+    );
+}
+
+#[test]
+fn an_input_names_an_instance_of_another_space_by_its_recorded_address() {
+    let (dir, mut store) = space();
+    let board = ExternalInstance {
+        space: [5; 32],
+        instance: provider().id,
+    };
+    let source = Source::Instance(edge(board.handle()));
+    refused(
+        create(&mut store, consumer(), source.clone()),
+        "Invalid instance binding",
+    );
+
+    store.write(|w| w.bind_external_instance(board)).unwrap();
+    create(&mut store, consumer(), source.clone()).unwrap();
+    let stored = |store: &Store| store.read(|s| s.authenticated_bindings(consumer()));
+    assert_eq!(stored(&store).unwrap(), binding(source));
+
+    // The binding names the plan and the input that it is for.
+    let mut other_input = edge(board.handle());
+    other_input.input += 1;
+    let mut other_plan = edge(board.handle());
+    other_plan.consumer = [9; 32];
+    for (id, edge) in [(11, other_input), (12, other_plan)] {
+        let child = instance(id, consumer().plan, None);
+        refused(
+            create(&mut store, child, Source::Instance(edge)),
+            "Invalid instance binding",
+        );
+    }
+
+    // The handle is a digest, so without the address nothing says which
+    // instance the stored input means.
+    rusqlite::Connection::open(dir.path().join("space"))
+        .unwrap()
+        .execute("DELETE FROM external_instances", [])
+        .unwrap();
+    refused(stored(&store), "Invalid instance binding");
+}
+
+#[test]
+fn an_input_names_an_instance_of_its_own_space_only_with_the_plan_it_runs() {
+    let (_dir, mut store) = space();
+    let source = Source::Instance(edge(provider().id));
+    refused(
+        create(&mut store, consumer(), source.clone()),
+        "Invalid instance binding",
+    );
+    store
+        .write(|w| w.create_instance(provider(), &BTreeMap::new()))
+        .unwrap();
+    let mut other = edge(provider().id);
+    other.provider = [9; 32];
+    refused(
+        create(&mut store, consumer(), Source::Instance(other)),
+        "Invalid instance binding",
+    );
+    refused(
+        create(
+            &mut store,
+            consumer(),
+            Source::Instance(edge(consumer().id)),
+        ),
+        "Invalid instance binding",
+    );
+    create(&mut store, consumer(), source.clone()).unwrap();
+    assert_eq!(
+        store
+            .read(|s| s.authenticated_bindings(consumer()))
+            .unwrap(),
+        binding(source)
+    );
+    let mut stale = consumer();
+    stale.plan = PlanHash([9; 32]);
+    refused(
+        store.read(|s| s.authenticated_bindings(stale)),
+        "Stale consumer",
+    );
+}
+
+#[test]
+fn a_captured_verb_belongs_to_its_statement_and_is_published_once() {
+    let (_dir, mut store) = space();
+    store
+        .write(|w| w.create_instance(provider(), &BTreeMap::new()))
+        .unwrap();
+    let statement = Id::from_bytes([30; 32]);
+    let child = instance(10, consumer().plan, Some(statement));
+    let verb = VerbSource {
+        target: edge(provider().id),
+        handle: [31; 32],
+        handler: 3,
+        captured_input: 4,
+        relation: 5,
+        statement: *statement.as_bytes(),
+        principal: "alice".into(),
+        session: b"tab".into(),
+    };
+    let captured = |verb: &VerbSource| Source::Verb(Box::new(verb.clone()));
+
+    let elsewhere = VerbSource {
+        statement: [32; 32],
+        ..verb.clone()
+    };
+    let nobody = VerbSource {
+        principal: String::new(),
+        ..verb.clone()
+    };
+    let no_session = VerbSource {
+        session: vec![],
+        ..verb.clone()
+    };
+    for invalid in [elsewhere, nobody, no_session] {
+        refused(
+            create(&mut store, child, captured(&invalid)),
+            "Invalid verb owner",
+        );
+    }
+
+    create(&mut store, child, captured(&verb)).unwrap();
+    assert_eq!(
+        store.read(|s| s.authenticated_bindings(child)).unwrap(),
+        binding(captured(&verb))
+    );
+    let claim = |store: &mut Store, principal: &str, session: &[u8]| {
+        store.write(|w| w.claim_verb(child.id, &verb, principal, session))
+    };
+    refused(claim(&mut store, "bob", b"tab"), "Wrong publishing session");
+    refused(
+        claim(&mut store, "alice", b"other tab"),
+        "Wrong publishing session",
+    );
+    claim(&mut store, "alice", b"tab").unwrap();
+    refused(
+        claim(&mut store, "alice", b"tab"),
+        "Stale or consumed capture",
+    );
+}
