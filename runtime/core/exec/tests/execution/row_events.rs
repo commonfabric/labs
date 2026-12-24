@@ -91,6 +91,49 @@ fn a_private_row_leaves_the_events_of_the_other_rows_public() {
     }
 }
 
+/// A new key is what sends an event, so the event is as private as each value
+/// in its key, also where the event itself says nothing (LABEL-119).
+#[test]
+fn an_event_has_the_labels_of_the_values_in_its_key() {
+    for (key, hidden) in [
+        ("t.text", 1),
+        ("{ text: t.text }", 1),
+        ("{ rank: t.rank, text: t.text }", 1),
+        // These keys do not read the private text beside them.
+        ("t.rank", 0),
+        ("{ rank: t.rank }", 0),
+        ("t", 0),
+        ("{ task: t }", 0),
+    ] {
+        let list = format!(
+            r#"{{ send, list: s.tasks.map((t) => once(send, {{ note: "x" }}, {key}).pending) }}"#
+        );
+        let mut tasks = with_secret(&list, "a");
+        let sent = send(&mut tasks).unwrap();
+        assert!(sent.failed.is_empty(), "{key}");
+        let (shown, private) = public_events(&mut tasks, &sent);
+        assert_eq!((shown.len(), private), (4 - hidden, hidden), "{key}");
+    }
+    // The same holds for one call outside a list.
+    for key in ["s.prompt", "{ text: s.prompt }"] {
+        let list = format!(r#"{{ send, sent: once(send, {{ note: "x" }}, {key}).pending }}"#);
+        let mut tasks = Tasks::new(&list);
+        let query = tasks.plan.rules.values().next().unwrap().query;
+        let parameter = tasks.plan.queries[&query].parameters[0].id;
+        for label in [PUBLIC, private()] {
+            let label = tasks.labels.intern(label).unwrap();
+            let prompt = Datum::new(Value::Text("b".into()), label.clone());
+            let parameters = &mut tasks.world.query_parameters;
+            parameters.insert((query, parameter), prompt);
+            let sent = send(&mut tasks).unwrap();
+            let [event] = sent.events.as_slice() else {
+                panic!("expected one event: {key}")
+            };
+            assert_eq!(event.value.label, label, "{key}");
+        }
+    }
+}
+
 #[test]
 fn a_row_the_writer_may_not_read_stops_only_its_own_event() {
     let mut tasks = Tasks::new(EACH);
