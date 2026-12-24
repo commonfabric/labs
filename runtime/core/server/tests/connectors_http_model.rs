@@ -120,6 +120,7 @@ impl Effect {
             site: SiteId([5; 32]),
             ordinal: 0,
             payload_bytes: payload,
+            replay_key: vec![],
             request_label: 1,
             branch_label: 0,
             grant: GRANT,

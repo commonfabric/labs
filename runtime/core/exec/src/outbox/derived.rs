@@ -451,6 +451,19 @@ impl DerivedRequests {
         now_ms: u64,
     ) {
         let digest = request_digest(self.binding.sink_id, &self.binding.parameters, &payload);
+        self.demand_answer(demand, viewer, (class, digest), payload, now_ms);
+    }
+
+    /// As [`Self::demand`], with a digest that can also cover a key that the
+    /// destination does not get.
+    pub fn demand_answer(
+        &mut self,
+        demand: Demand,
+        viewer: PrincipalId,
+        (class, digest): (LabelClassId, [u8; 32]),
+        payload: Vec<u8>,
+        now_ms: u64,
+    ) {
         let fuel = 1 + payload.len() as u64;
         self.track(
             demand,
@@ -745,6 +758,8 @@ impl DerivedRequests {
                         site: key.call_site,
                         ordinal,
                         payload_bytes: input.payload.clone(),
+                        // The row's key has the digest, which covers it.
+                        replay_key: Vec::new(),
                         request_label: input.class,
                         branch_label: input.class,
                         grant: binding.grant,

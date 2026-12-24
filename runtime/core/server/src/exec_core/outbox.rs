@@ -140,6 +140,7 @@ impl Edits {
                     site: binding.site,
                     ordinal: *ordinal,
                     payload_bytes: bytes,
+                    replay_key: Vec::new(),
                     request_label: class(&payload.label)?,
                     branch_label: class(&entry.label)?,
                     grant: binding.grant,

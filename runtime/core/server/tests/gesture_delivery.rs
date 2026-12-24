@@ -2886,6 +2886,8 @@ async fn answer_prompts(
             let start = request.iter().position(|&b| b == b'{').unwrap();
             let body: serde_json::Value = serde_json::from_slice(&request[start..]).unwrap();
             let prompt = body["prompt"].as_str().unwrap().to_owned();
+            // The author's key stays in the server.
+            assert_eq!(body["key"], json!(null), "{body}");
             prompts.lock().unwrap().push(prompt.clone());
             if prompt == "slow" {
                 release.notified().await;
@@ -3189,6 +3191,47 @@ async fn a_rule_stores_an_answer_for_each_row_with_no_viewer() {
     assert_eq!(prompts.len(), COUNT + 1);
     assert_eq!(prompts.iter().collect::<BTreeSet<_>>().len(), COUNT + 1);
     assert_eq!(request_commits(dir.path(), &site), [4, 2, 1]);
+}
+
+/// EFFECT-84. All rows ask with the same prompt, so only the keys tell their
+/// requests apart.
+#[tokio::test]
+async fn a_changed_key_asks_again_for_its_own_row_only() {
+    use commonfabric_core_server::launch;
+
+    let texts = ["slow", "same", "same"].map(String::from);
+    let keyed = STORE_TOPICS.replace(
+        "{prompt: review.text}",
+        r#"{prompt: "topic", key: review.text}"#,
+    );
+    let source = reviews(&texts, &keyed);
+    let compiled = compile(&source);
+    let dir = tempfile::tempdir().unwrap();
+    let DemandServer {
+        ready,
+        task,
+        service,
+        site,
+        ..
+    } = serve_demand(dir.path(), &source, &compiled, "model", model()).await;
+    let launch::Ready {
+        address: addr,
+        stop,
+        ..
+    } = ready;
+    let prompts = std::sync::Arc::<std::sync::Mutex<Vec<String>>>::default();
+    let service = tokio::spawn(answer_prompts(service, prompts.clone(), Default::default()));
+    // Two rows share a key. Then one key changes, and then a row is added.
+    for (nonce, verb, count) in [(1, "fill", 2), (2, "edit", 3), (3, "fill", 4)] {
+        run_verb(addr, &compiled, verb, nonce).await;
+        wait_for_prompts(&prompts, count).await;
+        wait_for_texts(addr, &compiled, &["<topic>".into()]).await;
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    service.abort();
+    assert_eq!(*prompts.lock().unwrap(), ["topic"; 4]);
+    assert_eq!(request_commits(dir.path(), &site), [2, 1, 1]);
 }
 
 #[tokio::test]

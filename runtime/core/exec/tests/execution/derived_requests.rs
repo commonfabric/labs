@@ -172,7 +172,7 @@ impl Host for Requests {
         Ok(DerivedRequestKey {
             instance: [0; 32],
             call_site: SiteId([rule.0 as u8; 32]),
-            digest: request_digest([0; 32], &[], &request.bytes),
+            digest: request_digest([0; 32], &request.key, &request.bytes),
             label_class: (request.label != labels.public()).into(),
             freshness_bucket: 0,
         })
@@ -269,6 +269,45 @@ fn an_answer_and_its_event_have_the_label_of_their_own_row() {
             );
         }
     }
+}
+
+/// EFFECT-84. The key names the answer, also where the prompts are equal, and
+/// its label is part of the request's label.
+#[test]
+fn a_request_with_another_key_has_an_answer_of_its_own() {
+    for (key, texts, shared) in [
+        ("task.text", ["1", "2", "1"], true),
+        ("{ of: task.text, more: 1 }", ["1", "2", "1"], true),
+        ("Number(task.text)", ["1", "2", "1.0"], true),
+        ("task", ["1", "1", "1"], false),
+    ] {
+        let source = CLASSIFY.replace(
+            "{prompt: task.text}",
+            &format!("{{prompt: \"topic\", key: {key}}}"),
+        );
+        let mut tasks = Tasks::new(&source);
+        let public = tasks.labels.public();
+        for (id, text) in (1..).zip(texts) {
+            tasks.insert(id, &public, &[("text", text)]);
+        }
+        let (asked, _) = answered(&mut tasks);
+        let [one, two, three] = [0, 1, 2].map(|at| asked[at].response);
+        assert_ne!(one, two, "{key}");
+        assert_eq!(one == three, shared, "{key}");
+    }
+    let source = CLASSIFY.replace("{prompt: task.text}", "{prompt: \"topic\", key: task.text}");
+    let mut tasks = Tasks::new(&source);
+    let private = Label {
+        confidentiality: vec![vec![Atom::User("alice".into())]],
+        ..Default::default()
+    };
+    let private = tasks.labels.intern(private).unwrap();
+    let public = tasks.labels.public();
+    tasks.insert(1, &private, &[("text", "same")]);
+    tasks.insert(2, &public, &[("text", "same")]);
+    let (asked, _) = answered(&mut tasks);
+    let labels: Vec<_> = asked.iter().map(|asked| &asked.label).collect();
+    assert_eq!(labels, [&private, &public]);
 }
 
 /// Runs `evaluate` and returns the requests that it makes.

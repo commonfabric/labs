@@ -231,6 +231,7 @@ fn request() -> OutboxRequest {
         site: SITE,
         ordinal: 0,
         payload_bytes: b"/value".to_vec(),
+        replay_key: vec![],
         request_label: 2,
         branch_label: 0,
         grant: GRANT,

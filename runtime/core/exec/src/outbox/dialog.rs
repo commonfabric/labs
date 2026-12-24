@@ -781,6 +781,7 @@ impl Turn<'_, '_> {
             site: dest.site,
             ordinal: 0,
             payload_bytes: payload,
+            replay_key: Vec::new(),
             request_label: class,
             branch_label: class,
             grant: dest.grant,

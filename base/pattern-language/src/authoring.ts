@@ -719,6 +719,11 @@ interface Generation extends DemandOptions {
 
   /** Generation limit. */
   maxTokens?: number;
+
+  /**
+   * A new value asks again, also with the same prompt. The model does not get it.
+   */
+  key?: IssueKey;
 }
 
 /** Requests the text field of a model response. */

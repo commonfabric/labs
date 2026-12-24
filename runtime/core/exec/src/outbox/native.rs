@@ -7,8 +7,8 @@ use super::{
     DerivedRequestKey, SinkId,
     derived::{Site, request_digest},
 };
-use crate::{Datum, Row, Value, World, client, requests::Reply};
-use commonfabric_core_ir::plan::*;
+use crate::{Datum, Row, Value, World, client, eval::order::Key, requests::Reply};
+use commonfabric_core_ir::{identity::key_bytes, plan::*};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::collections::{MAX_DEPTH, MAX_ELEMENTS, MAX_VALUE_BYTES};
 use serde_json::{Value as Json, json};
@@ -61,6 +61,9 @@ pub fn direct_event_input(
 
 pub struct Request {
     pub bytes: Vec<u8>,
+    /// The author's key in its canonical form (EFFECT-84). It names the answer
+    /// together with the bytes, and the destination does not get it.
+    pub key: Vec<u8>,
     pub label: TimedLabel,
     schema: Shape,
 }
@@ -163,7 +166,7 @@ impl Request {
     }
 
     /// HTTP requests require a public payload, including all nested fields.
-    pub fn public(payload: &Datum, labels: &LabelDictionary, demand: bool) -> Option<Vec<u8>> {
+    pub fn public(payload: &Datum, labels: &LabelDictionary, demand: bool) -> Option<Self> {
         if !crate::cfc::is_public(payload, labels) || (demand && Self::idle(payload)) {
             return None;
         }
@@ -188,23 +191,23 @@ impl Request {
         } else if !demand {
             return None;
         }
-        Some(Self::encode_fields(fields, labels.public())?.bytes)
+        Self::encode_fields(fields, labels.public())
     }
 
     pub fn is_generation(payload: &Datum) -> bool {
-        matches!(present(payload), Value::Record(fields) if matches!(fields.len(), 5 | 7))
+        matches!(present(payload), Value::Record(fields) if matches!(fields.len(), 5..=8))
     }
 
     /// Authenticated demand may carry a labeled model prompt. HTTP
     /// requests continue to use the public method and path checks.
-    pub fn generation(payload: &Datum) -> Option<Vec<u8>> {
+    pub fn generation(payload: &Datum) -> Option<Self> {
         let Value::Record(fields) = present(payload) else {
             return None;
         };
         if !Self::is_generation(payload) || Self::idle(payload) {
             return None;
         }
-        Some(Self::encode_fields(fields, payload.label.clone())?.bytes)
+        Self::encode_fields(fields, payload.label.clone())
     }
 
     pub fn encode(payload: &Datum, labels: &mut LabelDictionary) -> Option<Self> {
@@ -222,7 +225,17 @@ impl Request {
             Value::Text(s) => String::from_utf16(&s.to_utf16()).ok(),
             _ => None,
         };
-        let (bytes, schema) = match fields.len() {
+        // A model request with a key has one field more, after the others.
+        let count = fields.len();
+        let key = match count {
+            6 | 8 => {
+                let key = fields.get(&(count as u32 - 1))?;
+                let key = Key::new(&key.value).ok()?;
+                key.with(|key| key_bytes(&key))
+            }
+            _ => Vec::new(),
+        };
+        let (bytes, schema) = match count {
             3 | 4 => {
                 let path = text(0)?;
                 if !path.starts_with('/') || path.starts_with("//") || path.contains(['\r', '\n']) {
@@ -249,8 +262,8 @@ impl Request {
                 bytes.extend(text(2)?.as_bytes());
                 (bytes, shape)
             }
-            5 | 7 => {
-                let mut obj = if fields.len() == 7 {
+            5..=8 => {
+                let mut obj = if count >= 7 {
                     // Keep author data in the user prompt. Canonical JSON
                     // separates it from instructions and preserves structure.
                     let context =
@@ -285,6 +298,7 @@ impl Request {
         };
         Some(Self {
             bytes,
+            key,
             label,
             schema,
         })
@@ -294,7 +308,7 @@ impl Request {
         DerivedRequestKey {
             instance: site.instance,
             call_site: site.call_site,
-            digest: request_digest(sink, &[], &self.bytes),
+            digest: request_digest(sink, &self.key, &self.bytes),
             label_class: class,
             freshness_bucket: site.freshness_bucket(time),
         }

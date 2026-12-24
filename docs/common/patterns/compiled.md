@@ -916,9 +916,17 @@ export default pattern((s: PatternState<State>) => {
 - Editing the text sends a new request. The third argument of `once` lets the
   new answer replace the stored topic. Without it, only the first answer is
   stored. An answer to the old text that arrives later is not stored.
-- A failed request is sent again only when the text changes, when the time in
-  `freshness_interval_ms` has passed if you set it, or after the server has
-  removed the stored answer. Store `answer.error` in the same way to show it.
+- A failed request is sent again only when the text or its `key` changes, when
+  the time in `freshness_interval_ms` has passed if you set it, or after the
+  server has removed the stored answer. Store `answer.error` in the same way to
+  show it.
+- To ask again with the same text, pass a `key` and change it:
+  `generateText({ prompt: review.text, key: review.attempt })`, where the handler
+  of a "Try again" button adds one to `review.attempt`. Only that review asks
+  again. Pass the attempt also in the third argument of `once`, as
+  `` `${review.attempt} ${review.text}` ``, so that the new answer is stored. The
+  key can be a text, a number, a boolean, a person, a row or a record of these.
+  The model does not get it.
 - Each call site sends at most 64 requests per second for rows with the same
   readers, or `maxRequests` if you set it. The rest follow in the next
   seconds. Nothing limits the number of requests per day, so importing 5,000

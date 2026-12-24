@@ -466,8 +466,9 @@ impl Runner<'_> {
                     // An earlier projection can have left it over the rate.
                     requests.release(demand(key));
                 } else {
-                    let (class, payload) = (key.label_class, request.payload.clone());
-                    requests.demand(demand(key), viewer, class, payload, now);
+                    let answer = (key.label_class, key.digest);
+                    let payload = request.payload.clone();
+                    requests.demand_answer(demand(key), viewer, answer, payload, now);
                 }
             }
             if released {
@@ -488,7 +489,8 @@ impl Runner<'_> {
             let site = &projected.sites[&id].0;
             let requests = self.effects.requests.get_mut(&(index, id));
             let requests = requests.ok_or("missing request site")?;
-            requests.demand(demand(key), viewer, class, request.payload.clone(), now);
+            let payload = request.payload.clone();
+            requests.demand_answer(demand(key), viewer, (class, key.digest), payload, now);
             self.effects
                 .fire(&mut self.store, self.time, plan.hash().0, (index, id), site)?;
             let requests = self.effects.requests.get_mut(&(index, id));

@@ -422,12 +422,13 @@ impl Activation {
         }
     }
 
-    /// Checks the request tuple against the bound sink and freshness.
+    /// Checks the request tuple against the bound sink and freshness. Returns
+    /// the bytes to send and the author's key.
     pub(super) fn payload(
         &self,
         payload: &Datum,
         labels: &LabelDictionary,
-    ) -> Result<Vec<u8>, ReasonClass> {
+    ) -> Result<(Vec<u8>, Vec<u8>), ReasonClass> {
         let Value::Record(fields) = &*payload.value else {
             return Err(ReasonClass::Invalid);
         };
@@ -443,10 +444,13 @@ impl Activation {
                 return Err(ReasonClass::Policy);
             }
             let data = fields.get(&0).ok_or(ReasonClass::Invalid)?;
-            if payload.label != labels.public() {
-                return native::Request::generation(data).ok_or(ReasonClass::Policy);
-            }
-            return native::Request::public(data, labels, true).ok_or(ReasonClass::Policy);
+            let request = if payload.label != labels.public() {
+                native::Request::generation(data)
+            } else {
+                native::Request::public(data, labels, true)
+            };
+            let request = request.ok_or(ReasonClass::Policy)?;
+            return Ok((request.bytes, request.key));
         }
         let bytes = match field(0)? {
             Value::Text(v) => v.index_key().to_vec(),
@@ -463,7 +467,7 @@ impl Activation {
         {
             return Err(ReasonClass::Policy);
         }
-        Ok(bytes)
+        Ok((bytes, Vec::new()))
     }
 }
 
@@ -656,10 +660,12 @@ impl Live {
             let mut derived = DerivedRequests::new(call.site.clone(), call.binding.clone());
             let mut unanswered = BTreeSet::new();
             for request in requests {
+                let bytes = &request.payload_bytes;
+                let digest = request_digest(call.binding.sink_id, &request.replay_key, bytes);
                 let key = DerivedRequestKey {
                     instance: target.instance,
                     call_site: call.site.call_site,
-                    digest: request_digest(call.binding.sink_id, &[], &request.payload_bytes),
+                    digest,
                     label_class: request.request_label,
                     freshness_bucket: call.site.freshness_bucket(time as u64),
                 };
@@ -674,13 +680,13 @@ impl Live {
                     continue;
                 }
                 unanswered.insert(row);
-                derived.demand(
+                derived.demand_answer(
                     Demand {
                         consumer: reader.consumer,
                         row,
                     },
                     reader.actor,
-                    request.request_label,
+                    (request.request_label, digest),
                     request.payload_bytes,
                     time as u64,
                 );
