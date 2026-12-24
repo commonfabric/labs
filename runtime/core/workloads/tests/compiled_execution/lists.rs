@@ -6,7 +6,7 @@ use commonfabric_core_exec::{
     eval::{EvalCounters, QueryOutput},
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{Atom, FactoredLabel, Label, TimedLabel};
+use commonfabric_core_kernel::{Atom, FactoredLabel, IntegrityAtom, Label, TimedLabel};
 
 fn board(statement: &str, list: &str) -> Survey {
     Survey::source(&format!(
@@ -105,17 +105,25 @@ fn a_query_has_the_same_rows_and_labels_beside_a_value_that_it_does_not_use() {
         "s.items.map((i,n)=>`${n} ${i.text}`)",
         "s.items.filter(i=>{const at=i.at;return at>1;}).map(i=>i.text)",
     ];
+    let private = Label {
+        confidentiality: vec![vec![Atom::User("alice".into())]],
+        integrity: vec![],
+    };
+    let signed = Label {
+        confidentiality: vec![],
+        integrity: vec![IntegrityAtom::AuthoredBy {
+            sender: "alice".into(),
+            message_id: None,
+        }],
+    };
     // An ordered count is a function beside such a value.
     for list in lists.into_iter().chain(COUNTS[..3].iter().copied()) {
-        let read = |statement: &str| {
+        // One item of three carries the label.
+        let read = |statement: &str, label: &Label| {
             let mut app = board(statement, list);
-            let private = Label {
-                confidentiality: vec![vec![Atom::User("alice".into())]],
-                integrity: vec![],
-            };
-            let private = app.labels.intern(private).unwrap();
+            let label = app.labels.intern(label.clone()).unwrap();
             app.item(1, "one", 1., "a");
-            app.labeled_item(2, "two", 2., "a", private);
+            app.labeled_item(2, "two", 2., "a", label);
             app.item(3, "three", 3., "b");
             let output = app.query_output(app.list(), &mut EvalCounters::default());
             let rows = output.rows.iter();
@@ -123,10 +131,22 @@ fn a_query_has_the_same_rows_and_labels_beside_a_value_that_it_does_not_use() {
             let existence = app.labels.resolve(&output.existence).unwrap().clone();
             (existence, rows.collect::<Vec<_>>())
         };
-        let alone = read("");
-        let mut labels = alone.1.iter().flat_map(|(_, parts)| parts).map(|(_, l)| l);
-        assert!(labels.any(|l| !l.confidentiality().is_empty()), "{list}");
-        assert_eq!(read("const other=s.tags.length;"), alone, "{list}");
+        for label in [&private, &signed] {
+            let alone = read("", label);
+            let parts = alone.1.iter().flat_map(|(_, parts)| parts);
+            let labels = Vec::from_iter(parts.map(|(_, label)| label));
+            if label == &private {
+                assert!(
+                    labels.iter().any(|l| !l.confidentiality().is_empty()),
+                    "{list}"
+                );
+            } else {
+                // A count reads every item, so the witness of one is not enough.
+                let kept = labels.iter().any(|l| !l.integrity().is_empty());
+                assert_eq!(kept, !COUNTS.contains(&list), "{list}");
+            }
+            assert_eq!(read("const other=s.tags.length;", label), alone, "{list}");
+        }
     }
 }
 
