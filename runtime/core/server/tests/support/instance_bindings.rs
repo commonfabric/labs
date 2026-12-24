@@ -1353,7 +1353,7 @@ type Person<P> = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subj
 type State = {guest: Principal; items: ITEMS};
 const write = handler<{title: string}, State>(({title}, s) => { s.items.push({title}); });
 export const Page = pattern((s: PatternState<State>) => ({
-    write: write(s), items: s.items.map(i => ({title: i.title})), [UI]: <p>{s.items.length}</p>
+    write: write(s), [UI]: <p>{s.items.map(i => <b>{i.title}</b>)}</p>
 }));
 "#;
 
@@ -1520,8 +1520,9 @@ async fn a_linked_field_has_the_readers_that_its_pattern_declares() {
 async fn a_session_reads_a_linked_field_for_the_person_who_may_read_it() {
     let items = r#"Default<{title: Confidential<string, Person<"OWNER">>}[], []>"#;
     let mut test = linked_page(items, false).await;
-    let view = test.reader.views.active["entry#Page.[UI]"];
-    let list = test.page.views.active["entry#Page.items"];
+    let ui = "entry#Page.[UI]";
+    let view = test.reader.views.active[ui];
+    let list = test.page.views.active[ui];
     let grants = [
         (None, false),
         (Some(super::observations::read_grant(10, true)), false),
