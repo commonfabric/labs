@@ -18,6 +18,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A private field can be exported under its own name.",
     "`isSyncing` accepts a member of a referenced instance.",
     "Dates are read and written by a module that also holds `Temporal`.",
+    "A lock keeps its number for the input of a response.",
     "A handler takes no state field that it does not use.",
 ];
 
