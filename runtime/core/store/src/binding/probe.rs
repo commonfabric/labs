@@ -144,6 +144,8 @@ pub enum FullSyncFailure {
     SyncedRecord = 4,
     /// The commit is synced and recorded, and SQLite does not publish it.
     Publication = 5,
+    /// The disk refuses a portion of a large write. Only Linux writes portions.
+    Portion = 6,
 }
 
 #[cfg(all(

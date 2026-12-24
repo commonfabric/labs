@@ -709,6 +709,22 @@ A _position_ is a point in a space's order of commits.
   a stated size and when the space parks. Automatic checkpointing is off, so
   no commit pays for a checkpoint. The log's size has a stated bound, and a
   test holds it across 100,000 commits.
+- **STORE-92.** All spaces of a server share a disk, and a disk serves a
+  limited number of requests a second. A large write goes to it in portions,
+  so that a commit waits for one portion and not for the whole write. This
+  holds for two writes:
+  - Copying the log into the database file. A portion is at most 32 places in
+    the file and at most 1 MiB. At most one such portion of the whole server
+    is being written at a time.
+  - The log of a commit that is larger than 1 MiB. A portion is 1 MiB.
+
+  Before each portion the writer waits for the commits of up to 1 MiB, in any
+  space, that wait for their sync at that moment. It does not wait for later
+  ones, and for 50 milliseconds at most. A portion that the disk refuses fails
+  the copy or the commit, because the system reports such an error only once.
+  Writing in portions makes nothing durable and replaces no sync. It needs
+  `sync_file_range()`. On other systems than Linux the disk gets a large write
+  all at once.
 - **STORE-53.** Every connection sets a busy timeout. A read transaction
   lasts for one request, so no reader holds the log back indefinitely.
 - **STORE-54.** The binding counts rows read, rows written, pages read,
@@ -892,6 +908,7 @@ Every table that only grows has a rule that shortens it.
 | The space-partition rows and the user-partition rows of one event commit in separate transactions, and the user-partition changes never reach the views | STORE-26, VIEW-21 | T-STORE-3 | C-107 |
 | A commit called durable syncs without flushing the drive's cache, and two stores are compared with different sync calls | STORE-50, STORE-51, TGT-10 | T-STORE-7 | C-108, A-014, A-067 |
 | The write-ahead log is never checkpointed and grows to hundreds of megabytes, and no busy timeout is set | STORE-52, STORE-53 | T-STORE-8 | C-109 |
+| One space imports, the disk gets a thousand page writes at once, and a commit in another space waits behind them | STORE-92 | T-STORE-32 | |
 | One row write touches five tables and stores the row's bytes several times, in a history table, in each index, and in a postings table | STORE-7, STORE-26, STORE-33 | T-STORE-2 | C-110, A-026 |
 | History, postings, and log tables grow without bound | STORE-64 to STORE-68 | T-STORE-15 | C-111 |
 | A table called a log holds counts and cannot rebuild what it logged | STORE-31, STORE-32 | T-STORE-14 | C-112 |
@@ -1104,6 +1121,12 @@ after the database is closed and reopened.
   stays at 0 syncs and unchanged writer epoch while $B$ promotes to writer
   mode once to commit its updated `interface_relation` and
   `upstream_watermarks` rows, which survive a close and reopen.
+- **T-STORE-32. Portions.** A commit with a log above 1 MiB, and a copy of
+  the log into more than 32 places, fail if the disk refuses a portion, and
+  the earlier state stays. Without the fault both succeed, and the database
+  file alone then holds the rows. A portion waits for a commit that waits for
+  its sync, for no later one, and not longer than 50 milliseconds. The
+  portions of several copies do not overlap.
 
 ## Interfaces to other modules
 

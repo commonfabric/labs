@@ -11,6 +11,8 @@ mod origins;
 pub(crate) use origins::EFFECT_ORIGINS;
 pub use origins::EngineIntent;
 mod parked;
+#[cfg(target_os = "linux")]
+mod portions;
 pub(crate) mod probe;
 #[cfg(all(
     feature = "test-support",
@@ -3258,6 +3260,72 @@ mod tests {
         std::fs::remove_file(dir.path().join("failed-fullfsync-shm")).unwrap();
         let reopened = Store::open(&path).unwrap();
         assert_eq!(read(&reopened.db), ["before"]);
+    }
+
+    /// The kernel reports a failed write once. A portion that passed over the
+    /// error would let the next sync succeed without the data.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t_store_32_a_large_write_fails_if_the_disk_refuses_a_portion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("portions");
+        let mut store = Store::open_locked(&path, None, true).unwrap();
+        store
+            .db
+            .batch("CREATE TABLE scattered (n INTEGER PRIMARY KEY, v BLOB)")
+            .unwrap();
+        let fill = |store: &mut Store, step: u32, byte: u8| {
+            store.transact_bounded(COMMIT_PAGES, |db, _| {
+                db.execute(
+                    "INSERT OR REPLACE INTO scattered
+                     WITH RECURSIVE k(n) AS (VALUES (0) UNION ALL SELECT n + ? FROM k WHERE n < 800)
+                     SELECT n, CAST(zeroblob(3000) || char(?) AS BLOB) FROM k WHERE n < 800",
+                    params![step, byte],
+                )
+            })
+        };
+        let count = |store: &Store, byte: u8| {
+            store
+                .db
+                .query(
+                    "SELECT count(*) FROM scattered WHERE substr(v, 3001) = CAST(char(?) AS BLOB)",
+                    [byte],
+                    |row| row.get::<_, u32>(0),
+                )
+                .unwrap()
+        };
+        let refused = |write: &mut dyn FnMut() -> Result<()>| {
+            let error =
+                probe::with_failed_fullfsync(probe::FullSyncFailure::Portion, write).unwrap_err();
+            assert!(
+                matches!(&error, Error::Sqlite(rusqlite::Error::SqliteFailure(error, _))
+                if error.extended_code == rusqlite::ffi::SQLITE_IOERR_WRITE),
+                "{error:?}"
+            );
+        };
+        // 800 rows need more than one portion of the log.
+        refused(&mut || fill(&mut store, 1, b'a').map(|_| ()));
+        assert_eq!(count(&store, b'a'), 0);
+        fill(&mut store, 1, b'a').unwrap();
+        store.checkpointer().unwrap().backfill().unwrap();
+        // 100 rows fit in one, but lie in more than 32 places of the store.
+        probe::with_failed_fullfsync(probe::FullSyncFailure::Portion, || {
+            fill(&mut store, 8, b'b')
+        })
+        .unwrap();
+        refused(&mut || store.checkpointer().unwrap().backfill());
+        store.checkpointer().unwrap().backfill().unwrap();
+        drop(store);
+        for suffix in ["-wal", "-shm"] {
+            let log = lock::sidecar(&path, suffix);
+            if log.exists() {
+                std::fs::remove_file(log).unwrap();
+            }
+        }
+        std::fs::remove_file(lock::sidecar(&path, "-synced")).unwrap();
+        // The database file alone holds both writes after the second copy.
+        let store = Store::open(&path).unwrap();
+        assert_eq!([count(&store, b'a'), count(&store, b'b')], [700, 100]);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
