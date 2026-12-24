@@ -2419,14 +2419,15 @@ fn an_event_is_sent_once_for_each_row() {
 }
 
 /// A call that names no type for its result reads `true` once its event ran, or
-/// the boolean that the handler returns.
+/// the boolean that the handler returns, if it returns one.
 #[test]
 fn a_call_can_leave_out_the_type_of_a_result() {
     for (returned, result) in [
-        ("s.copies.length", "true"),
-        ("name", "true"),
-        ("false", "false"),
-        ("s.copies.length > 0 ? false : undefined", "false"),
+        ("s.copies.length", ", result: true"),
+        ("name", ", result: true"),
+        ("false", ", result: false"),
+        ("s.copies.length > 0 ? false : undefined", ", result: false"),
+        ("s.copies.length > 1 ? false : undefined", ""),
     ] {
         let handlers = format!(
             r#"const copy = handler<{{ name: string }}, State>(({{ name }}, s) => {{ s.copies.push({{ name }}); return {returned}; }});"#
@@ -2434,7 +2435,7 @@ fn a_call_can_leave_out_the_type_of_a_result() {
         let steps = format!(
             r#"ada.sends(app.addItem, {{ name: "fig" }}),
     ada.sees(app.copies, [{{ name: "fig" }}]),
-    ada.sees(app.sent, [{{ pending: false, result: {result} }}])"#
+    ada.sees(app.sent, [{{ pending: false{result} }}])"#
         );
         let report = rule_test(
             &handlers,
@@ -2511,6 +2512,17 @@ const finish = handler<{ name: string }, State>(({ name }, s) => { s.done.push({
     ada.sends(app.addItem, { name: "plum" }),
     ada.sees(app.copies, [{ name: "fig" }, { name: "plum" }]),
     ada.sees(app.sent, [{ pending: false }, { pending: false, result: "plum" }])"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+
+    // A handler that never returns a value.
+    let report = rule_test(
+        r#"const copy = handler<{ name: string }, State>(({ name }, s) => { s.copies.push({ name }); });"#,
+        r#"const copyItem = copy(s);
+  return { addItem, copyItem, copies: s.copies, sent: s.items.map(item => once<string>(copyItem, { name: item.name })) };"#,
+        r#"ada.sends(app.addItem, { name: "fig" }),
+    ada.sees(app.copies, [{ name: "fig" }]),
+    ada.sees(app.sent, [{ pending: false }])"#,
     );
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }

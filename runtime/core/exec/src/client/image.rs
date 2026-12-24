@@ -55,13 +55,18 @@ pub fn encode_field(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<
 }
 
 /// Encodes what a handler returned. A result that is absent has the form of the
-/// result of a handler that returns nothing.
+/// result of a handler that returns nothing. A present one can lack the wrapper
+/// that `encode_field` expects.
 pub fn encode_result(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<Stored, Refusal> {
-    let optional = matches!(plan.types[ty.0 as usize], TypeDef::Optional { .. });
+    let optional = matches!(
+        plan.types.get(ty.0 as usize),
+        Some(TypeDef::Optional { .. })
+    );
     if optional && matches!(*datum.value, Value::Undefined) {
         return Ok(Stored::Unit);
     }
-    encode_field(plan, ty, datum)
+    let wrapped = crate::eval::types::wrapped(plan, ty, datum, 0);
+    encode_field(plan, ty, wrapped.as_ref().unwrap_or(datum))
 }
 
 // An absent optional has no storage tag. Its parent carries the absence as
@@ -73,7 +78,6 @@ fn stored(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<Option<Sto
         (TypeDef::Unit, Value::Undefined) | (TypeDef::Null, Value::Null) => Stored::Unit,
         (TypeDef::Optional { .. }, Value::Undefined) => return Ok(None),
         (TypeDef::Optional { value }, Value::Some(inner)) => return child(*value, inner),
-        (TypeDef::Optional { value }, _) => return child(*value, datum),
         (TypeDef::Bool, Value::Bool(v)) => Stored::Bool(*v),
         (TypeDef::Int, Value::Int(v))
         | (TypeDef::Time, Value::Time(v))

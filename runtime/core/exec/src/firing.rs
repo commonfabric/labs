@@ -367,8 +367,8 @@ impl Marker {
 }
 
 /// The value and label that a `once` call reads after its handler ran. The value
-/// is absent if the handler returned `undefined` for a type that includes it. An
-/// agent run has neither until its response arrives.
+/// is absent if the handler returned none. An agent run has neither until its
+/// response arrives.
 pub fn returned(
     plan: &ExecutablePlan,
     rule: RuleId,
@@ -397,12 +397,9 @@ pub fn returned(
         (Some(Stored::Bool(true)), labels.public())
     } else {
         let label = native::disclosure(value, labels).ok_or(Refusal::Refused)?;
-        let optional = matches!(
-            plan.types[handler.result.0 as usize],
-            TypeDef::Optional { .. }
-        );
-        let absent = optional && matches!(*value.value, Value::Undefined);
-        let stored = (!absent).then(|| crate::client::encode_field(plan, ty, value));
+        let unit = matches!(plan.types[ty.0 as usize], TypeDef::Unit);
+        let absent = !unit && matches!(*value.value, Value::Undefined);
+        let stored = (!absent).then(|| crate::client::encode_result(plan, ty, value));
         (stored.transpose()?, label)
     };
     let label = labels
