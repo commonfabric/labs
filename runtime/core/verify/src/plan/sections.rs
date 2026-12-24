@@ -2842,7 +2842,7 @@ pub(super) fn instruction_site<'a>(
 
 /// Accepts a finite CSS number. A browser ignores one with a dot that no digit
 /// follows.
-fn is_svg_number(text: &str) -> bool {
+pub(crate) fn is_svg_number(text: &str) -> bool {
     let digit_follows = |(_, after): (&str, &str)| after.starts_with(|c: char| c.is_ascii_digit());
     is_finite_decimal(text) && text.split_once('.').is_none_or(digit_follows)
 }
@@ -2904,24 +2904,22 @@ fn constant_sink(tag: &Text, name: &Text, value: &Literal, native: bool) -> bool
     }
 }
 
-/// Accepts up to eight calls in the notation of SVG, whose numbers have no unit.
+/// Accepts calls in the notation of SVG, whose numbers have no unit.
 fn drawing_transform(text: &str) -> bool {
     let separator = |c: char| c.is_ascii_whitespace() || c == ',';
-    let mut calls: Vec<_> = text.split(')').collect();
-    calls.pop().is_some_and(|end| end.chars().all(separator))
-        && (1..=8).contains(&calls.len())
-        && calls.iter().all(|call| {
-            let Some((name, values)) = call.trim_start_matches(separator).split_once('(') else {
-                return false;
-            };
-            let mut values = values.split(separator).filter(|v| !v.is_empty());
-            let count = values.clone().count();
-            (match name {
+    crate::css::calls(text, separator, |name, values| {
+        let mut count = 0;
+        values
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|v| !v.is_empty())
+            .inspect(|_| count += 1)
+            .all(is_svg_number)
+            && match name {
                 "translate" | "scale" => matches!(count, 1 | 2),
                 "rotate" => matches!(count, 1 | 3),
                 _ => false,
-            }) && values.all(is_svg_number)
-        })
+            }
+    })
 }
 
 /// Whether an element belongs to a drawing. None of them is an HTML element.

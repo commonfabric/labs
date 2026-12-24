@@ -1,5 +1,7 @@
 //! Validates style declarations against the row renderer’s CSS subset.
 
+use crate::plan::is_svg_number;
+
 fn property(name: &str) -> bool {
     const PROPERTIES: &[&str] = &[
         "align-items",
@@ -152,26 +154,17 @@ fn arithmetic(mut s: &str) -> bool {
     }
 }
 
-/// Accepts a finite CSS number. A browser ignores one that ends in a dot.
-pub(crate) fn finite(s: &str) -> bool {
-    let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
-    let mantissa = match unsigned.split_once(['e', 'E']) {
-        Some((mantissa, power)) if digits(power.strip_prefix(['+', '-']).unwrap_or(power)) => {
-            mantissa
-        }
-        Some(_) => return false,
-        None => unsigned,
-    };
-    number(mantissa) && s.parse::<f64>().is_ok_and(f64::is_finite)
-}
-
 /// Accepts a number with one of the units. Zero needs no unit.
 fn quantity(s: &str, units: &[&str]) -> bool {
-    let lower = s.to_ascii_lowercase();
-    units
-        .iter()
-        .any(|unit| lower.strip_suffix(unit).is_some_and(finite))
-        || finite(s) && s.parse() == Ok(0f64)
+    let unit = |unit: &&str| {
+        let (number, end) = s.split_at_checked(s.len().wrapping_sub(unit.len()))?;
+        (end.eq_ignore_ascii_case(unit) && is_svg_number(number)).then_some(())
+    };
+    units.iter().find_map(unit).is_some()
+        || is_svg_number(s)
+            && s.split(['e', 'E'])
+                .next()
+                .is_some_and(|digits| !digits.contains(|c: char| matches!(c, '1'..='9')))
 }
 
 fn length(s: &str) -> bool {
@@ -189,45 +182,55 @@ fn distance(s: &str) -> bool {
             && reduce(s, false, false, 0).as_deref() == Some("1")
 }
 
-/// Accepts up to eight calls in the plane. Each call takes one argument, or two
-/// where the axes differ.
-fn transform(s: &str) -> bool {
-    if s == "none" {
-        return true;
-    }
-    let mut rest = s;
-    for count in 0.. {
-        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
-        if rest.is_empty() {
+/// Whether `text` is one to eight calls that `accepts` knows by the name and
+/// the text of the arguments.
+pub(crate) fn calls(
+    mut text: &str,
+    separator: fn(char) -> bool,
+    accepts: fn(&str, &str) -> bool,
+) -> bool {
+    for count in 0..=8 {
+        text = text.trim_start_matches(separator);
+        if text.is_empty() {
             return count > 0;
         }
-        let Some((name, tail)) = rest.split_once('(') else {
+        let Some((name, rest)) = text.split_once('(') else {
             return false;
         };
         let mut nesting = 1;
-        let end = tail.bytes().position(|b| {
+        let Some(end) = rest.bytes().position(|b| {
             nesting += i32::from(b == b'(') - i32::from(b == b')');
             nesting == 0
-        });
-        let Some(end) = end else { return false };
-        let (two, accepts): (bool, fn(&str) -> bool) = match name {
-            "translate" => (true, distance),
-            "translateX" | "translateY" => (false, distance),
-            "scale" => (true, finite),
-            "scaleX" | "scaleY" => (false, finite),
-            "rotate" => (false, |s| quantity(s, &["deg", "turn", "rad"])),
-            _ => return false,
+        }) else {
+            return false;
         };
-        let mut arguments = tail[..end]
-            .split(',')
-            .map(|s| s.trim_matches(|c: char| c.is_ascii_whitespace()));
-        if count == 8 || arguments.clone().count() > 1 + usize::from(two) || !arguments.all(accepts)
-        {
+        if !accepts(name, &rest[..end]) {
             return false;
         }
-        rest = &tail[end + 1..];
+        text = &rest[end + 1..];
     }
     false
+}
+
+fn space(c: char) -> bool {
+    c.is_ascii_whitespace()
+}
+
+/// Accepts moving, scaling and turning in the plane.
+fn transform(s: &str) -> bool {
+    s == "none"
+        || calls(s, space, |name, arguments| {
+            let (most, accepts): (_, fn(&str) -> bool) = match name {
+                "translate" => (2, distance),
+                "translateX" | "translateY" => (1, distance),
+                "scale" => (2, is_svg_number),
+                "scaleX" | "scaleY" => (1, is_svg_number),
+                "rotate" => (1, |s| quantity(s, &["deg", "turn", "rad"])),
+                _ => return false,
+            };
+            let mut arguments = arguments.split(',').map(|s| s.trim_matches(space));
+            arguments.by_ref().take(most).all(accepts) && arguments.next().is_none()
+        })
 }
 
 /// Accepts one or two places. A keyword names the axis it belongs to.
