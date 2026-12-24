@@ -162,6 +162,7 @@ impl Note {
             contribution: 0,
             equality: &[],
             fields: &self.fields,
+            tested: &[],
         }
     }
 

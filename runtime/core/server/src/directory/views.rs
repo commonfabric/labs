@@ -16,12 +16,13 @@ use commonfabric_core_exec::{
 use commonfabric_core_ir::{
     bundle::content_hash,
     identity::Id,
-    plan::{ExecutablePlan, LineageId, PlanHash, ViewId, WorkCounts},
+    plan::{ExecutablePlan, LineageId, PlanHash, SubPlanTarget, ViewId, WorkCounts},
 };
 use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_store::schema::Value;
 
 use super::create::Live;
+use crate::plans::verified::PlanAsset;
 use crate::protocol::{Dictionaries, Positions, ReadOptions, SubscribeMessage, ViewWindow};
 
 pub(super) const LINEAGE: LineageId = LineageId(*b"commonfabric-space-instance-v001");
@@ -388,7 +389,7 @@ pub(super) struct InstancePlan {
     pub existence: commonfabric_core_kernel::Label,
     pub ui: Option<super::application::Ui>,
     pub hash: PlanHash,
-    pub plan: std::sync::Arc<ExecutablePlan>,
+    pub plan: std::sync::Arc<PlanAsset>,
     pub lock: Option<Vec<u8>>,
     pub branch: Option<(
         commonfabric_core_exec::space_instance::BranchView,
@@ -397,6 +398,18 @@ pub(super) struct InstancePlan {
 }
 
 impl InstancePlan {
+    /// Returns the plan if it can run by itself. A plan that links another one
+    /// runs with the imports of its installation, and a private branch has
+    /// none.
+    pub(super) fn checked(&self) -> Option<std::sync::Arc<PlanAsset>> {
+        let linked = self
+            .plan
+            .sub_plans
+            .values()
+            .any(|sub| matches!(sub.target, SubPlanTarget::Plan { .. }));
+        (!linked).then(|| self.plan.clone())
+    }
+
     pub fn describe(
         &self,
         m: &crate::protocol::Describe,
@@ -417,7 +430,7 @@ impl InstancePlan {
             if export.callable.is_some()
                 && (!super::follow::permits(
                     Some(core),
-                    peer,
+                    &peer.verified,
                     &self.plan,
                     commonfabric_core_ir::plan::VerbId(export.id),
                 ))
@@ -452,7 +465,7 @@ impl Live {
     }
 
     /// Checks current authority and existence labels on a retained instance.
-    fn readable_instance(
+    pub(super) fn readable_instance(
         &self,
         peer: &super::Peer,
         id: Id,
@@ -496,18 +509,21 @@ impl Live {
         &self,
         peer: &super::Peer,
         member: commonfabric_core_exec::members::Member,
-        asset: &crate::http::PlanAsset,
+        asset: &std::sync::Arc<PlanAsset>,
     ) -> Option<InstancePlan> {
         let (row, existence) = self.readable_instance(peer, member.instance, None)?;
-        let plan = asset.executable(&self.core.executable_bytes(member.plan).ok()??)?;
-        if plan.header.lineage != row.lineage || asset.installed.verified().hash() != member.plan {
+        let bytes = self.core.executable_bytes(member.plan).ok()??;
+        if asset.bytes != bytes
+            || asset.header.lineage != row.lineage
+            || asset.verified().hash() != member.plan
+        {
             return None;
         }
         Some(InstancePlan {
             existence,
             ui: None,
             hash: member.plan,
-            plan,
+            plan: asset.clone(),
             lock: None,
             branch: None,
         })
@@ -525,17 +541,19 @@ impl Live {
         let bytes = self.core.executable_bytes(row.plan).ok()??;
         let decoded;
         let retained;
-        let plan = if let Some(plan) = self
+        let plan: &ExecutablePlan = if let Some(plan) = self
             .engine
             .as_ref()
             .and_then(|engine| engine.plan(row.plan, &bytes))
         {
             retained = plan;
-            &*retained
+            &retained
         } else {
             decoded = self
                 .application
-                .executable(self.core.store(), row.plan, bytes)?;
+                .plans
+                .plan(self.core.store(), row.plan, &bytes)
+                .ok()??;
             &decoded
         };
         (plan.header.lineage == row.lineage).then(|| inspect(row.plan, plan))
@@ -557,7 +575,7 @@ impl Live {
         peer: &super::Peer,
         id: [u8; 32],
         branch: Option<u64>,
-        asset: impl FnOnce(PlanHash) -> Option<&'a crate::http::PlanAsset>,
+        asset: impl FnOnce(PlanHash) -> Option<&'a std::sync::Arc<PlanAsset>>,
     ) -> Option<InstancePlan> {
         let id = Id::from_bytes(id);
         let (row, existence) = if branch.is_some() {
@@ -584,13 +602,15 @@ impl Live {
         }
         let bytes = bytes.or_else(|| self.core.executable_bytes(hash).ok().flatten())?;
         let plan = if let Some(asset) = asset(hash) {
-            if hash != asset.installed.verified().hash() {
+            if hash != asset.verified().hash() || asset.bytes != bytes {
                 return None;
             }
-            asset.executable(&bytes)?
+            asset.clone()
         } else {
             self.application
-                .executable(self.core.store(), hash, bytes)?
+                .plans
+                .plan(self.core.store(), hash, &bytes)
+                .ok()??
         };
         if plan.header.lineage != row.lineage {
             return None;

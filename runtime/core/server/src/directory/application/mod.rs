@@ -12,6 +12,7 @@ pub(crate) mod inputs;
 mod pattern;
 pub(super) use context::Edit;
 mod event;
+pub(super) use event::calls::{Answer, Delivered, Delivery};
 pub(crate) mod exports;
 mod member;
 pub(super) use member::Members;
@@ -34,9 +35,10 @@ use crate::{
     connectors::OutboxDispatcher,
     exec_core::{ExecSpaceCore, Receipts},
     lifecycle::now,
+    plans::verified::{PlanAsset, SpacePlans},
     protocol::Positions,
 };
-pub(crate) use bindings::Controls;
+pub(crate) use bindings::{Controls, Waiting};
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     World,
@@ -54,7 +56,7 @@ use commonfabric_core_store::{
     labels::LabelStore,
     schema::RelationKey,
 };
-use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
+use commonfabric_core_verify::VerifiedPlan;
 pub(super) use event::Setter;
 use std::{
     cell::RefCell,
@@ -102,9 +104,7 @@ pub(super) struct Worker {
     pub(super) supplied: Arc<super::system::Supplied>,
     // Only a contiguous row batch can carry a destination check forward.
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
-    assets: RefCell<Option<crate::http::RetainedPlans>>,
-    asset_position: std::cell::Cell<Option<(u64, u64, i64)>>,
-    executable: RefCell<BTreeMap<PlanHash, Executable>>,
+    pub(super) plans: SpacePlans,
     mounts: RefCell<bindings::Mounts>,
     pub home: bool,
     pub directory: std::sync::Weak<super::create::Shared>,
@@ -136,6 +136,7 @@ pub(super) struct Worker {
     pub effects: std::sync::Arc<crate::connectors::Registry>,
     pub receipts: Receipts,
     pub pending: bool,
+    pub(super) calls: event::calls::Calls,
     pub(super) refresh_demand: std::collections::BTreeSet<(super::SpaceId, u32)>,
     /// Subscriptions with a request over the rate, and when it can be sent.
     held_demand: BTreeMap<(super::SpaceId, u32), u64>,
@@ -151,6 +152,8 @@ struct Sequencing {
     /// The first free position among the rows one owner holds in a relation.
     /// A commit that does anything but append to the relation drops it.
     positions: BTreeMap<(RelationKey, [u8; 32]), u64>,
+    /// The plans of recent commits that index rows by functions of them.
+    checked: crate::exec_core::Checked,
 }
 
 impl Sequencing {
@@ -172,16 +175,9 @@ impl Sequencing {
     }
 }
 
-struct Executable {
-    windows: BTreeMap<QueryId, commonfabric_core_exec::eval::indexed::SortedWindow>,
-    checked: Option<Arc<InstalledPlan>>,
-    bytes: Vec<u8>,
-    plan: Arc<ExecutablePlan>,
-}
-
 impl Worker {
     pub(super) fn clear_page(&mut self) {
-        self.asset_position.set(None);
+        self.plans.forget_roots();
         self.pages.get_mut().page.lock().expect("index page").take();
         self.changed = None;
     }
@@ -199,80 +195,23 @@ impl Worker {
         installed: &InstancePlan,
         request: &crate::protocol::SubscribeMessage,
     ) -> crate::exec_core::window::DeliveryKind {
-        let cached = self.executable.borrow();
-        let windows = cached.get(&installed.hash).map(|entry| &entry.windows);
         crate::exec_core::window::DeliveryKind::select(
             &installed.plan,
             request,
-            windows.unwrap_or(&BTreeMap::new()),
+            installed.plan.windows(),
         )
     }
 
-    /// Keeps verification evidence with the immutable code for hot installations.
-    /// The byte comparison also covers a replacement under a stale store key.
-    pub(super) fn executable(
-        &self,
-        store: &Store,
-        hash: PlanHash,
-        bytes: Vec<u8>,
-    ) -> Option<Arc<ExecutablePlan>> {
-        let mut cached = self.executable.borrow_mut();
-        if let Some(entry) = cached.get(&hash)
-            && entry.bytes == bytes
-        {
-            return Some(entry.plan.clone());
-        }
-        let plan = decode_executable(&bytes).ok()?;
-        let checked = if plan.sub_plans.is_empty() {
-            Some(Arc::new(
-                InstalledPlan::from_executable(plan.clone(), hash).ok()?,
-            ))
-        } else {
-            if executable_hash(&plan).ok()? != hash {
-                return None;
-            }
-            self.assets(store, hash).ok()?.entries.get(&hash)?;
-            None
-        };
-        let plan = Arc::new(plan);
-        // A live subscription pins its plan. Reclaim cold installations
-        // together on a miss so interleaved views never displace one another.
-        cached.retain(|_, entry| Arc::strong_count(&entry.plan) > 1);
-        cached.insert(
-            hash,
-            Executable {
-                windows: cursor::projected_windows(&plan),
-                checked,
-                bytes,
-                plan: plan.clone(),
-            },
-        );
-        Some(plan)
-    }
-
-    /// A nested provider can evict the root while it is being projected.
-    fn checked(&self, installed: &InstancePlan) -> Option<Arc<InstalledPlan>> {
-        if let Some(entry) = self.executable.borrow().get(&installed.hash)
-            && Arc::ptr_eq(&entry.plan, &installed.plan)
-            && let Some(checked) = &entry.checked
-        {
-            return Some(checked.clone());
-        }
-        Some(Arc::new(
-            InstalledPlan::from_executable((*installed.plan).clone(), installed.hash).ok()?,
-        ))
-    }
-
-    /// Calls `read` with the checked plan of `installed`. A plan that uses
-    /// other plans is checked together with them, from `store`.
+    /// Calls `read` with the checked plan of `installed`. A plan that links
+    /// another one is read with the imports of its installation, from `store`.
     pub(super) fn verified<T>(
         &self,
         store: Option<&Store>,
         installed: &InstancePlan,
         read: impl FnOnce(&VerifiedPlan<'_>) -> Option<T>,
     ) -> Option<T> {
-        if installed.plan.sub_plans.is_empty() {
-            return read(&self.checked(installed)?.verified());
+        if let Some(plan) = installed.checked() {
+            return read(&plan.verified());
         }
         let assets = self.assets(store?, installed.hash).ok()?;
         read(&assets.root(installed.hash)?.installed.verified())
@@ -283,20 +222,7 @@ impl Worker {
         store: &Store,
         hash: PlanHash,
     ) -> HostResult<Arc<crate::http::PlanAssets>> {
-        let position = store.plan_cache_position()?;
-        if self.asset_position.get() == Some(position)
-            && let Some(assets) = self
-                .assets
-                .borrow()
-                .as_ref()
-                .and_then(|entry| entry.for_root(hash))
-        {
-            return Ok(assets);
-        }
-        let assets =
-            crate::http::PlanAssets::load_retained(store, hash, &mut self.assets.borrow_mut())?;
-        self.asset_position.set(Some(position));
-        Ok(assets)
+        self.plans.imports(store, hash)
     }
 
     pub(super) fn writer_turn(
@@ -467,9 +393,7 @@ impl Worker {
             issue_time: None,
             changed: None,
 
-            assets: Default::default(),
-            asset_position: Default::default(),
-            executable: Default::default(),
+            plans: Default::default(),
             mounts: Default::default(),
             home: false,
             directory: Default::default(),
@@ -489,6 +413,7 @@ impl Worker {
             identity: Arc::new(store.space_identity()?),
             receipts,
             pending: false,
+            calls: Default::default(),
             refresh_demand: Default::default(),
             held_demand: Default::default(),
             composition: policy.composition,
@@ -505,7 +430,6 @@ impl Worker {
 struct TextRead {
     query: QueryId,
     site: commonfabric_core_exec::eval::postings::Site,
-    classes: BTreeMap<u32, commonfabric_core_kernel::TimedLabel>,
 }
 
 #[derive(Default)]
@@ -646,7 +570,7 @@ struct Execution<'a> {
     /// What the handler of a rule's event used, for the label of its refusal.
     used: commonfabric_core_exec::firing::Used,
     render_positions: Option<Positions>,
-    member_asset: Option<&'a crate::http::PlanAsset>,
+    member_asset: Option<&'a Arc<PlanAsset>>,
     windows: Option<&'a std::collections::BTreeSet<RelationId>>,
     capture: Option<Capture>,
     request: Option<crate::connectors::RequestWrite>,
@@ -687,7 +611,12 @@ impl Live {
         })?;
         if missing_site {
             let mut store = self.core.into_store()?;
-            ExecSpaceCore::ensure_directory_text(&mut store, &plan.plan, plan.hash)?;
+            ExecSpaceCore::ensure_directory_text(
+                &mut store,
+                &plan.plan,
+                plan.hash,
+                &mut self.application.sequencing.checked,
+            )?;
             self.core = commonfabric_core_exec::space_instance::SpaceInstance::open(
                 store,
                 settings.sender_role,
@@ -1513,7 +1442,6 @@ impl Execution<'_> {
             .keys()
             .map(|id| policy.inputs.get(id).cloned())
             .collect::<Option<std::collections::BTreeSet<_>>>()?;
-        let mut search_classes = std::collections::BTreeSet::new();
         if !seeks.is_empty() || pending_search.is_some() {
             let peer = peer?;
             let viewer = cursor::Viewer {
@@ -1538,16 +1466,6 @@ impl Execution<'_> {
                     .ok()?
                 {
                     return None;
-                }
-            }
-            if let Some((_, site)) = &pending_search
-                && !site.scan_only
-            {
-                for (_, components) in reader
-                    .read(|s| s.text_classes_for(site.index, &instance))
-                    .ok()?
-                {
-                    search_classes.extend(components);
                 }
             }
         }
@@ -1699,7 +1617,6 @@ impl Execution<'_> {
         for &id in policy
             .bindings
             .values()
-            .chain(&search_classes)
             .chain(withheld_membership.iter().map(|(_, id)| id))
         {
             let shape = cursor::resolved_class(&store, id)?;
@@ -1770,7 +1687,7 @@ impl Execution<'_> {
         let patterns = if let Some(live) = self.live
             && installed.branch.is_none()
         {
-            pattern::extract(live.core.store(), plan, &mut rows)?
+            pattern::extract(live.core.store(), &live.application.plans, plan, &mut rows)?
         } else {
             vec![]
         };
@@ -2036,9 +1953,11 @@ impl Execution<'_> {
                     let Some(bytes) = reader.read(|s| s.plan_bytes(root.plan)).ok()? else {
                         continue;
                     };
-                    let root_plan = decode_executable(&bytes).ok()?;
-                    if executable_hash(&root_plan).ok()? != root.plan
-                        || !live.core.live_instance(root.id)
+                    let root_plan =
+                        live.application
+                            .plans
+                            .declared(live.core.store(), root.plan, &bytes)?;
+                    if !live.core.live_instance(root.id)
                         || reader
                             .read(|s| s.instance_label(root.id))
                             .ok()?
@@ -2099,11 +2018,7 @@ impl Execution<'_> {
             (None, world, origins, home_inputs)
         };
         if !mounted.sites.is_empty() {
-            mounted.classes = if pending_search.is_some() {
-                classes.clone()
-            } else {
-                std::mem::take(&mut classes)
-            };
+            mounted.classes = classes;
         }
         Some(Projection {
             requests,
@@ -2118,11 +2033,7 @@ impl Execution<'_> {
             pins,
             handles,
             mounted,
-            search: pending_search.map(|(query, site)| TextRead {
-                query,
-                site,
-                classes,
-            }),
+            search: pending_search.map(|(query, site)| TextRead { query, site }),
             seeks,
             configured,
             origins,
@@ -2417,29 +2328,21 @@ fn repeated_reads_keep_verification_bound_to_the_installation() {
     let hash = executable_hash(&plan).unwrap();
     let bytes = encode_executable(&plan).unwrap();
     let installed = InstancePlan {
-        plan: worker.executable(&store, hash, bytes.clone()).unwrap(),
+        plan: worker.plans.plan(&store, hash, &bytes).unwrap().unwrap(),
         hash,
         ui: None,
         branch: None,
         lock: None,
         existence: Default::default(),
     };
-    let checked = worker.checked(&installed).unwrap();
+    let checked = installed.checked().unwrap();
     plan.views.clear();
     let replacement = encode_executable(&plan).unwrap();
-    assert!(
-        worker
-            .executable(&store, hash, replacement.clone())
-            .is_none()
-    );
-    assert!(
-        worker
-            .executable(&store, executable_hash(&plan).unwrap(), replacement)
-            .is_none()
-    );
-    assert!(Arc::ptr_eq(
-        &installed.plan,
-        &worker.executable(&store, hash, bytes).unwrap()
-    ));
-    assert!(Arc::ptr_eq(&checked, &worker.checked(&installed).unwrap()));
+    let verified = |hash| worker.plans.plan(&store, hash, &replacement).unwrap();
+    assert!(verified(hash).is_none());
+    let replaced = executable_hash(&plan).unwrap();
+    assert!(verified(replaced).is_none());
+    let again = worker.plans.plan(&store, hash, &bytes).unwrap().unwrap();
+    assert!(Arc::ptr_eq(&installed.plan, &again));
+    assert!(Arc::ptr_eq(&checked, &again));
 }
