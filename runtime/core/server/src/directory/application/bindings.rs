@@ -3675,7 +3675,7 @@ export const Links=pattern((s:PatternState<State>)=>({
             outcomes: vec![],
             replies: vec![],
         };
-        let mut policies = vec![0..0];
+        let mut policies = Vec::from_iter([Default::default()]);
         combine_deliveries(&mut batch, Some(engine), row, &mut policies).unwrap();
         let [none, own, rows] = &policies[..] else {
             panic!("{policies:?}")
