@@ -29,9 +29,9 @@ import { action, element } from "./controls.ts";
 import { committed, reviewRows } from "./members.ts";
 import {
   type ProposalText,
-  reviewTarget,
   targetBusy,
   type TargetReview,
+  targetSession,
   unread,
 } from "./proposal-target.ts";
 
@@ -39,10 +39,7 @@ const lineage =
   "51e241fe1c433173f66345bc3cb36b86a3e9ae292d673ada08ac82734337d415";
 const subscription = 0x7fff_fff0;
 
-/**
- * How many targets are read at a time. The server ends a session that has more
- * than 32 requests waiting.
- */
+/** How many targets are read at a time, each on a session of its own. */
 const readsAtOnce = 4;
 
 /** The decisions that the panel offers, with the labels of their buttons. */
@@ -73,6 +70,9 @@ interface Card {
 
   /** What the card shows about the target. */
   review: TargetReview;
+
+  /** Shows another review, and keeps what the card offers. */
+  show(review: TargetReview): void;
 
   /** Shows another review, and offers what it allows. */
   draw(review: TargetReview, note?: string): void;
@@ -234,21 +234,70 @@ export async function proposalEvent(
   });
 }
 
-/** Keeps the inbox optional for personal spaces created without Home setup. */
+/**
+ * Keeps the inbox optional for personal spaces created without Home setup.
+ * `open` opens a further session of this device, on which targets are read.
+ */
 export async function proposalsPanel(
   parent: HTMLElement,
   device: DeviceIdentity,
   connection: DeviceConnection,
+  open: () => Promise<DeviceConnection>,
 ) {
   const panel = element("section");
   const { driver } = connection;
   let cards = new Map<string, Card>();
-  // Cards whose target is still to be read, and those being read now.
-  let waiting: Card[] = [];
-  const reading = new Set<Card>();
+  // Cards whose target is still to be read, and those being read now with a
+  // function that gives up their place.
+  const waiting = new Set<Card>();
+  const reading = new Map<Card, () => void>();
+  let readers = 0;
+
+  /** Reads the waiting targets one after another on one session. */
+  const reader = async () => {
+    readers++;
+    let session: ReturnType<typeof targetSession> | undefined;
+    for (const card of waiting) {
+      waiting.delete(card);
+      if (!session) {
+        session = targetSession(open);
+        // The next session opens after this one, so that a session for another
+        // part of the page waits for one handshake at most.
+        session.opened(read);
+      }
+      const left = Promise.withResolvers<undefined>();
+      reading.set(card, () => left.resolve(undefined));
+      const review = await Promise.race([
+        session.read(card.proposal),
+        left.promise,
+      ]);
+      reading.delete(card);
+      if (review) card.draw(review);
+      if (!review || review.retry) {
+        // The server ended the session, or still works on the last request.
+        session.close();
+        session = undefined;
+      }
+    }
+    session?.close();
+    readers--;
+  };
+  const read = () => {
+    if (waiting.size && readers < readsAtOnce) reader();
+  };
+
+  /** Keeps these cards, and reads no target of another. */
+  const keep = (kept: typeof cards) => {
+    const remaining = new Set(kept.values());
+    for (const card of cards.values()) {
+      if (remaining.has(card)) continue;
+      waiting.delete(card);
+      reading.get(card)?.();
+    }
+    cards = kept;
+  };
   const clear = (...shown: HTMLElement[]) => {
-    cards = new Map();
-    waiting = [];
+    keep(new Map());
     panel.replaceChildren(...shown);
   };
   const unavailable = () => clear(element("p", "Proposals unavailable"));
@@ -304,18 +353,23 @@ export async function proposalsPanel(
     };
 
     const decide = async (verb: VerbExport, title: string, card: Card) => {
-      const { proposal, review } = card;
+      const { proposal } = card;
       // The approval holds for the plan that the target has now.
       if (verb.name === "approve") {
-        const now = await reviewTarget(connection, proposal);
+        const session = targetSession(open);
+        const now = await session.read(proposal);
+        session.close();
         if (now.retry) throw new Error(targetBusy);
-        if (JSON.stringify(now) !== JSON.stringify(review)) {
+        if (now.action !== card.review.action) {
           return card.draw(
             now,
             "The target changed. Review the proposal again.",
           );
         }
+        // Another title does not change the action, and the person sees it.
+        card.show(now);
       }
+      const { review } = card;
       const fresh = await current(proposal);
       // The server does not run an event again that has the ID of an earlier one.
       const id = crypto.getRandomValues(new Uint8Array(32)).toHex();
@@ -336,20 +390,6 @@ export async function proposalsPanel(
         view!.id,
       );
       committed(await driver.invoke(event));
-    };
-
-    /** Reads the waiting targets, a few at a time. */
-    const read = () => {
-      while (reading.size < readsAtOnce) {
-        const card = waiting.shift();
-        if (!card) return;
-        reading.add(card);
-        reviewTarget(connection, card.proposal).then((review) => {
-          reading.delete(card);
-          card.draw(review);
-          read();
-        });
-      }
     };
 
     /** Draws a proposal, which can be refused before its target is read. */
@@ -378,16 +418,21 @@ export async function proposalsPanel(
         proposal,
         item,
         review: unread(proposal),
-        draw(review, note) {
+        show(review) {
           card.review = review;
           about.replaceChildren(reviewList(review.details));
+        },
+        draw(review, note) {
+          card.show(review);
           later.replaceChildren();
           if (note) later.append(element("p", note));
           if (review.retry) {
             action(later, "Read the target again", () => {
-              card.draw(unread(proposal));
-              waiting.push(card);
-              read();
+              if (!waiting.has(card) && !reading.has(card)) {
+                card.draw(unread(proposal));
+                waiting.add(card);
+                read();
+              }
               return Promise.resolve();
             });
           }
@@ -415,12 +460,14 @@ export async function proposalsPanel(
         ...(cancel ? having("approved") : []),
       ];
       // A card of an unchanged proposal keeps what it read about the target.
-      cards = new Map(rows.map((row) => {
-        const key = JSON.stringify(row);
-        return [key, cards.get(key) ?? newCard(row)];
-      }));
-      waiting = [...cards.values()].filter((card) =>
-        card.review.plan === undefined && !reading.has(card)
+      keep(
+        new Map(rows.map((row) => {
+          const key = JSON.stringify(row);
+          const known = cards.get(key);
+          const card = known ?? newCard(row);
+          if (!known) waiting.add(card);
+          return [key, card];
+        })),
       );
       panel.replaceChildren(
         ...(rows.length ? [element("h2", "Proposals of your agents")] : []),
@@ -453,7 +500,8 @@ export async function proposalsPanel(
     });
     connection.socket.addEventListener("close", () => {
       release();
-      waiting = [];
+      waiting.clear();
+      for (const leave of reading.values()) leave();
     }, { once: true });
   } catch {
     unavailable();

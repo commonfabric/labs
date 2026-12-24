@@ -14,6 +14,7 @@ import {
   describeSettled,
   type DeviceConnection,
   resolveSettled,
+  RowDisconnected,
 } from "@commonfabric/lib-shell/row";
 
 import {
@@ -41,12 +42,15 @@ export interface TargetReview {
    */
   readonly plan?: string;
 
+  /** Identifies the action and all its details except the released titles. */
+  readonly action?: string;
+
   /** Reading the target again can give another answer. */
   readonly retry?: true;
 }
 
 /** What `describeTarget()` found, before the agent's own text is added. */
-type Found = Pick<TargetReview, "details" | "plan">;
+type Found = Pick<TargetReview, "details" | "plan" | "action">;
 
 /** Says why a target cannot be read now. */
 export const targetBusy = "The target cannot be read now.";
@@ -73,8 +77,15 @@ const json = JSON as unknown as {
     text: string,
     read: (key: string, value: unknown, token: { source: string }) => unknown,
   ): unknown;
-  rawJSON(text: string): unknown;
+  rawJSON?(text: string): unknown;
 };
+
+/** Tells whether this browser gives the text of a number that it parses. */
+function readsNumbers() {
+  let text: string | undefined;
+  json.parse("0", (_, __, token?) => text = token?.source);
+  return text === "0" && json.rawJSON !== undefined;
+}
 
 /**
  * Writes each proposed argument, and each optional one that is missing, or
@@ -87,7 +98,7 @@ function argumentLines(fields: readonly InterfaceField[], text: string) {
     args = json.parse(
       text,
       (_, value, { source }) =>
-        typeof value === "number" ? json.rawJSON(source) : value,
+        typeof value === "number" ? json.rawJSON!(source) : value,
     );
   } catch {
     return;
@@ -104,13 +115,15 @@ function argumentLines(fields: readonly InterfaceField[], text: string) {
   );
 }
 
-/** Returns the title, or nothing where none is released to this person. */
-async function quoted(title: Promise<string | undefined>) {
+/** Reads a title, or nothing where none is released to this person. */
+async function quoted(title: () => Promise<string | undefined>) {
   try {
-    const text = await title;
+    const text = await title();
     return text?.trim() ? [shown(text)] : [];
   } catch (error) {
-    if (error instanceof DirectoryBusy) throw error;
+    if (error instanceof DirectoryBusy || error instanceof RowDisconnected) {
+      throw error;
+    }
     return [];
   }
 }
@@ -120,6 +133,9 @@ async function describeTarget(
   { driver }: DeviceConnection,
   { args, target, verb: name }: ProposalText,
 ): Promise<Found | string> {
+  if (!readsNumbers()) {
+    return "This browser cannot show the proposed values exactly. Update it to approve the action.";
+  }
   let address;
   try {
     address = parseAddressLenient(target);
@@ -148,44 +164,62 @@ async function describeTarget(
   const lines = verb.event.kind === "record" &&
     argumentLines(verb.event.fields, args);
   if (!lines) return "The action does not take the proposed values.";
-  // One request at a time, because the caller limits how many it starts.
-  const spaceTitle = await quoted(rootTitle(driver, space));
-  const title = await quoted(
-    instanceTitle(driver, found.space, found.entity, api),
+  const { origin } = verb;
+  const runsOn = origin
+    ? formatAddress({
+      ...address,
+      entity: { kind: "row", id: Uint8Array.fromHex(origin.instance) },
+      tokens: [],
+    })
+    : found.canonical;
+  const entries = (
+    titles: { space?: string[]; target?: string[]; runsOn?: string[] },
+  ): ReviewEntry[] => [
+    { label: "Space", values: [...titles.space ?? [], space] },
+    // An inherited action runs on another instance than the proposal names.
+    ...(origin
+      ? [{
+        label: "Target",
+        values: [...titles.target ?? [], found.canonical],
+      }]
+      : []),
+    { label: "Runs on", values: [...titles.runsOn ?? [], runsOn] },
+    { label: "Action", values: [shown(verb.name)] },
+    ...(verb.description
+      ? [{
+        label: "What the pattern says about the action",
+        values: [shown(verb.description)],
+      }]
+      : []),
+    ...(lines.length ? [{ label: "Values", values: lines }] : []),
+  ];
+  // One request at a time, so that a session has one unanswered at most.
+  const spaceTitle = await quoted(() => rootTitle(driver, space));
+  const targetTitle = await quoted(() =>
+    instanceTitle(driver, found.space, found.entity, api)
   );
+  const providerTitle = origin && await quoted(async () =>
+    await instanceTitle(
+      driver,
+      found.space,
+      origin.instance,
+      await driver.describe(origin.instance, { space: found.space }),
+    )
+  );
+  const plan = origin?.planHash ?? api.planHash;
   return {
-    details: [
-      { label: "Space", values: [...spaceTitle, space] },
-      { label: "Runs on", values: [...title, found.canonical] },
-      // An inherited action runs on the instance that provides it.
-      ...(verb.origin
-        ? [{
-          label: "Provided by",
-          values: [formatAddress({
-            ...address,
-            entity: {
-              kind: "row",
-              id: Uint8Array.fromHex(verb.origin.instance),
-            },
-            tokens: [],
-          })],
-        }]
-        : []),
-      { label: "Action", values: [shown(verb.name)] },
-      ...(verb.description
-        ? [{
-          label: "What the pattern says about the action",
-          values: [shown(verb.description)],
-        }]
-        : []),
-      ...(lines.length ? [{ label: "Values", values: lines }] : []),
-    ],
-    plan: verb.origin?.planHash ?? api.planHash,
+    details: entries({
+      space: spaceTitle,
+      target: targetTitle,
+      runsOn: providerTitle ?? targetTitle,
+    }),
+    plan,
+    action: JSON.stringify([plan, entries({})]),
   };
 }
 
 /** The entries that repeat what the proposal says about itself. */
-function origin({ delegate, summary }: ProposalText) {
+function own({ delegate, summary }: ProposalText) {
   return [
     { label: "Proposed by the agent", values: [shown(delegate)] },
     { label: "Summary in the proposal", values: [shown(summary)] },
@@ -203,24 +237,46 @@ export function unread(
       { label: "Proposed target", values: [shown(proposal.target)] },
       { label: "Proposed action", values: [shown(proposal.verb)] },
       { label: "Proposed values", values: [shown(proposal.args)] },
-      ...origin(proposal),
+      ...own(proposal),
     ],
   };
 }
 
 /** Describes what an agent proposes in the words of the target's server. */
-export async function reviewTarget(
-  connection: DeviceConnection,
+async function reviewTarget(
+  opening: Promise<DeviceConnection>,
   proposal: ProposalText,
 ): Promise<TargetReview> {
   try {
-    const found = await describeTarget(connection, proposal);
+    const found = await describeTarget(await opening, proposal);
     return typeof found === "string"
       ? unread(proposal, found)
-      : { ...found, details: [...found.details, ...origin(proposal)] };
+      : { ...found, details: [...found.details, ...own(proposal)] };
   } catch (error) {
     return error instanceof RowUnavailable
       ? unread(proposal, "You cannot open the target.")
       : { ...unread(proposal, targetBusy), retry: true };
   }
+}
+
+/**
+ * Opens a session that only reads targets. The server answers the requests of
+ * one session in order, and ends the session of a request for a space that it
+ * cannot open. The session that shows and decides proposals is not affected.
+ */
+export function targetSession(open: () => Promise<DeviceConnection>) {
+  const opening = open();
+  return {
+    read: (proposal: ProposalText) => reviewTarget(opening, proposal),
+
+    /** Calls `next` once the session is open. It never opens after a failure. */
+    opened(next: () => void) {
+      opening.then(next, () => {});
+    },
+
+    /** Ends the session, also one that is still opening. */
+    close() {
+      opening.then(({ socket }) => socket.close(), () => {});
+    },
+  };
 }

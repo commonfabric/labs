@@ -1,6 +1,7 @@
 /** Routes canonical locations to the authenticated directory and space views. */
 
 import {
+  type DeviceConnection,
   type DeviceIdentity,
   didFromDigest,
   interfaceView,
@@ -312,6 +313,7 @@ export async function displayPanels(
   device: DeviceIdentity,
   session: RowSession,
   connect: Connect,
+  openFurther: () => Promise<DeviceConnection>,
   mount?: Mount,
   identitiesControl?: IdentityControls,
   mountInline?: MountInline,
@@ -449,7 +451,7 @@ export async function displayPanels(
     location.assign(href);
   }
   if (!state.embed && did === principal) {
-    await proposalsPanel(notices, device, connection);
+    await proposalsPanel(notices, device, connection, openFurther);
   }
 
   /** Returns whether recovery could have changed access to this address. */

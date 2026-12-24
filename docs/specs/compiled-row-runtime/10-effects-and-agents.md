@@ -556,25 +556,38 @@ declared input and result types.
   starts, logs this, and refuses every verb of that release.
 
   The shell shows each pending proposal at once, with the text that the agent
-  filed and a rejection. It reads the targets' descriptions in the person's
-  session, a few at a time, so one target that does not answer delays only
-  its own approval. It then shows the title and address of the space and
-  of the instance that the address resolves to, the instance that provides an
-  inherited verb, the verb with its description, and each argument under the
-  name of the field that takes it, with the optional ones that are missing.
+  filed and a rejection. It reads the targets' descriptions on up to four
+  further sessions of the person, one target at a time on each. A server
+  answers the requests of one session in order, and it ends the session of a
+  request for a space that it cannot open. The session that lists and decides
+  the proposals makes no such request. A target that does not answer keeps one
+  of the four sessions until its proposal is rejected, and it delays the other
+  approvals only once four such targets do so. Where a session ends, the shell
+  says that its target cannot be read now, and reads it again only when the
+  person asks for that.
+
+  The shell then shows the title and address of the space and of the instance
+  that the address resolves to, and those of the instance that runs an
+  inherited verb. The verb with its description and each argument under the
+  name of the field that takes it come next, with the optional arguments that
+  are missing.
   The agent's principal and the proposal's summary follow. Text that others
   wrote is quoted, and each such text has an indented element of its own.
   Characters that leave no mark are escaped, and so are repeated spaces.
   A number is shown as it is stored.
 
   The shell offers an approval only where the person can open the target, it
-  has the verb, the person's role allows the verb, and the arguments have the
-  names that the verb takes. Otherwise it says which of these is missing. It
+  has the verb, the person's role allows the verb, the arguments have the
+  names that the verb takes, and the browser can show each number as it is
+  stored. Otherwise it says which of these is missing. It
   offers none for a target on another server either, because a page has a
   session with its own server only. That is a limit of the page and not a rule
   about servers. The plan in an approval is the one in the description. The
-  shell reads the target again when the person chooses to approve, and shows
-  the proposal again if anything that it showed differs. An approval can be
+  shell reads the target again when the person chooses to approve. It shows
+  the proposal again if the plan, an address, the verb, its description, the
+  person's role or an argument differs. A title can change with the data of
+  the instance, so another title alone does not count, and the confirmation
+  shows the title that was read last. An approval can be
   canceled for as long as the proposal is `approved`, and the shell says when
   the target has another plan than the approved one.
 
@@ -902,7 +915,11 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   the plan of that release. A signed decision that names no argument is refused
   as well. With forty proposals, one of which has a target that never answers,
   the shell shows all of them with a rejection, has at most four unanswered
-  requests about targets, and offers the other 39 approvals.
+  requests about targets, and offers the other 39 approvals. The same holds
+  if that target ends the session that asks for it. The shell asks for it
+  again only when the person does. Once four targets that never answer keep
+  all sessions, the rejection of one proposal lets the shell read the next
+  target.
 - **T-EFFECT-19. Harness delivery.** A handler enqueues a person's prompt.
   Check the local row's sink and authorship integrity, with no outgoing
   connection. Two worker clients race to claim it. Only the winner

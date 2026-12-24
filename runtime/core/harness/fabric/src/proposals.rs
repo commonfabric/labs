@@ -27,6 +27,17 @@ fn fields(proposals: Option<&Export>) -> Result<BTreeMap<&str, u32>> {
     Err("Unknown proposals view".into())
 }
 
+/// The target or its verb is gone, or the session can no longer see it.
+fn gone(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .downcast_ref::<client::Failure>()
+        .is_some_and(|f| match f.0["status"].as_str() {
+            Some("not-found") => true,
+            Some("refused") => f.0["reason"].is_null(),
+            _ => false,
+        })
+}
+
 fn decision(
     delivery: &TypedDelivery,
     names: &BTreeMap<&str, u32>,
@@ -90,6 +101,23 @@ impl Engine {
         Ok((address, d.plan_hash.0))
     }
 
+    /// Finds the event target and the result type of the proposed verb.
+    async fn proposed(&mut self, base: &Address, offer: &Value) -> Result<(Id, Option<Type>)> {
+        let resolved = self.client.resolve(base).await?;
+        let instance = client::fixed(resolved["entity"].as_str().ok_or("Missing target ID")?)?;
+        let d = self.client.describe_labeled(base).await?;
+        let e = d
+            .exports
+            .iter()
+            .find(|e| e.kind == ExportKind::Verb && e.name == offer["verb"])
+            .ok_or_else(|| client::Failure(json!({"status":"not-found"})))?;
+        let owner = d.origin(&e.name).map_or(instance, |o| o.instance);
+        Ok((
+            EventMessage::target_for(owner, e.id, None),
+            e.result.clone(),
+        ))
+    }
+
     /// Follows the proposal that the call journaled at `created` filed.
     pub async fn decision(
         &mut self,
@@ -117,16 +145,12 @@ impl Engine {
             }
         };
         let base = parse_lenient(offer["target"].as_str().ok_or("Missing target")?, None)?;
-        let resolved = self.client.resolve(&base).await?;
-        let instance = client::fixed(resolved["entity"].as_str().ok_or("Missing target ID")?)?;
-        let d = self.client.describe_labeled(&base).await?;
-        let e = d
-            .exports
-            .iter()
-            .find(|e| e.kind == ExportKind::Verb && e.name == offer["verb"])
-            .ok_or("Missing proposal verb")?;
-        let owner = d.origin(&e.name).map_or(instance, |o| o.instance);
-        let target = EventMessage::target_for(owner, e.id, None);
+        let unknown = |bound| events::failed(Class::unknown_effect(), false, bound);
+        let (target, result) = match self.proposed(&base, offer).await {
+            // The approved action can have run before that.
+            Err(e) if gone(&*e) => return Ok(unknown(&self.ceiling)),
+            found => found?,
+        };
         // Approval may arrive while the person's event is still admitted.
         // A missing record cannot authorize a new event by the agent.
         let reply = loop {
@@ -136,19 +160,14 @@ impl Engine {
                 // action did not run.
                 Some("not-recorded")
                     if canceled
+                        && reply.json["journal_gap_gen"].is_null()
                         && reply.json["trimmed_before_ms"]
                             .as_u64()
                             .is_some_and(|t| t <= created) =>
                 {
                     return Ok(declined(&self.ceiling));
                 }
-                Some("not-recorded") => {
-                    return Ok(events::failed(
-                        Class::unknown_effect(),
-                        false,
-                        &self.ceiling,
-                    ));
-                }
+                Some("not-recorded") => return Ok(unknown(&self.ceiling)),
                 Some("admitted") if !wait => {
                     return Ok(events::pending(PendingOn::Provider, &self.ceiling));
                 }
@@ -156,7 +175,7 @@ impl Engine {
                 _ => break reply,
             }
         };
-        let mut out = events::outcome(reply, &self.ceiling, false, e.result.as_ref())?;
+        let mut out = events::outcome(reply, &self.ceiling, false, result.as_ref())?;
         out.label = Some(views::join(
             out.label.as_ref().unwrap_or(&self.ceiling),
             &self.ceiling,

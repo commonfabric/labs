@@ -580,6 +580,9 @@ async function browserRuntime(
           device,
           session,
           connect,
+          // The end of a further session leaves the tab's session open.
+          () =>
+            connectDevice(server, device, principal, () => Promise.resolve()),
           async (root, sub, showTitle, history) => {
             const active = await mountPattern(
               root,

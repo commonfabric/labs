@@ -4,6 +4,7 @@
  */
 
 import { expect } from "@std/expect";
+import { stub } from "@std/testing/mock";
 import { FakeTime } from "@std/testing/time";
 
 import { formatAddress } from "@commonfabric/client/address";
@@ -11,6 +12,7 @@ import {
   type DeviceConnection,
   type DeviceIdentity,
   didFromDigest,
+  RowDisconnected,
   spaceDigest,
 } from "@commonfabric/lib-shell/row";
 import {
@@ -225,8 +227,11 @@ function shop() {
 
 /** How the bakery's server answers. */
 interface Targets {
-  /** Answers instead of a resolved instance. */
-  resolve?: (address: string) => unknown;
+  /** Delays or refuses a further session. */
+  open?: () => Promise<void>;
+
+  /** Answers instead of a resolved instance, or ends the session. */
+  resolve?: (address: string, end: () => void) => unknown;
   shop?: (instance: string) => object;
 
   /** Gives the title of the space, if its root has one. */
@@ -255,17 +260,8 @@ async function show(
   const sent: EventMessage[] = [];
   const frames = new Set<(frame: object) => void>();
   const requests = { open: 0, most: 0, resolved: [] as string[] };
+  const sessions = { open: 0, opening: 0, mostOpening: 0, all: 0 };
   let list = complete(rows);
-  /** Counts a request about a target until it is answered. */
-  async function counted(answer: () => unknown) {
-    requests.most = Math.max(requests.most, ++requests.open);
-    try {
-      await Promise.resolve();
-      return await answer();
-    } finally {
-      requests.open--;
-    }
-  }
   const find = (instance?: string) => {
     const found = installed.find((item) => item.instance === instance);
     if (!found) throw new Error("Unknown instance");
@@ -306,25 +302,52 @@ async function show(
     instance === "root"
       ? { exports: [titled(targets.title!())] }
       : (targets.shop ?? shop)(instance);
-  const driver = {
-    spaceInstance: () => Promise.resolve("space"),
-    resolve: (address: string) =>
-      counted(() => {
-        if (address.endsWith("/~root")) {
-          return targets.title === undefined
-            ? { kind: "notFound" }
-            : { ...found("root"), space: spaceDigest(bakery) };
-        }
-        requests.resolved.push(address);
-        return targets.resolve ? targets.resolve(address) : found();
-      }),
-    describe: async (instance: string, { space }: { space?: string } = {}) =>
-      await (space !== undefined
-        ? counted(() => describeTarget(instance))
-        : Promise.resolve(instance === "space" ? {} : describeHome(instance))),
-    read: (id: number, _: unknown, api: object) =>
-      id === 20
-        ? counted(() => {
+  /** Opens a session that answers one request about a target at a time. */
+  async function open() {
+    sessions.mostOpening = Math.max(sessions.mostOpening, ++sessions.opening);
+    try {
+      await (targets.open?.() ?? Promise.resolve());
+    } finally {
+      sessions.opening--;
+    }
+    sessions.all++;
+    sessions.open++;
+    const ended = Promise.withResolvers<never>();
+    ended.promise.catch(() => {});
+    let live = true;
+    const close = () => {
+      if (live) sessions.open--;
+      live = false;
+      ended.reject(new RowDisconnected("Row session closed"));
+    };
+    let asking = false;
+    /** Counts the request until it is answered or the session ends. */
+    async function counted(answer: () => unknown) {
+      if (asking) throw new Error("Another request is not answered yet");
+      asking = true;
+      requests.most = Math.max(requests.most, ++requests.open);
+      try {
+        await Promise.resolve();
+        return await Promise.race([ended.promise, live && answer()]);
+      } finally {
+        requests.open--;
+        asking = false;
+      }
+    }
+    const driver = {
+      resolve: (address: string) =>
+        counted(() => {
+          if (address.endsWith("/~root")) {
+            return targets.title === undefined
+              ? { kind: "notFound" }
+              : { ...found("root"), space: spaceDigest(bakery) };
+          }
+          requests.resolved.push(address);
+          return targets.resolve ? targets.resolve(address, close) : found();
+        }),
+      describe: (instance: string) => counted(() => describeTarget(instance)),
+      read: (id: number, _: unknown, api: object) =>
+        counted(() => {
           const { exports } = api as { exports: ReturnType<typeof titled>[] };
           const { name } = exports.find((e) => e.id === id)!;
           const value = { kind: "text", value: name };
@@ -334,19 +357,28 @@ async function show(
               { kind: "place", id: "r", at: 0 },
             ],
           };
-        })
-        : Promise.resolve({
-          edits: installed.map((item) => ({
-            kind: "update",
-            id: item.instance,
-            fields: new Map(
-              [item.instance, item.lineage ?? lineage].map((hex, i) => [
-                i + 1,
-                { value: { kind: "bytes", value: Uint8Array.fromHex(hex) } },
-              ]),
-            ),
-          })),
         }),
+    };
+    return { driver, socket: { close } } as unknown as DeviceConnection;
+  }
+  // This session is never asked about a target, whose server can end it.
+  const driver = {
+    spaceInstance: () => Promise.resolve("space"),
+    describe: async (instance: string) =>
+      await (instance === "space" ? {} : describeHome(instance)),
+    read: () =>
+      Promise.resolve({
+        edits: installed.map((item) => ({
+          kind: "update",
+          id: item.instance,
+          fields: new Map(
+            [item.instance, item.lineage ?? lineage].map((hex, i) => [
+              i + 1,
+              { value: { kind: "bytes", value: Uint8Array.fromHex(hex) } },
+            ]),
+          ),
+        })),
+      }),
     subscribe: (subId: number, _: unknown, options: { instance: string }) =>
       Promise.resolve(delivery(subId, find(options.instance), list)),
     onFrame(listener: (frame: object) => void) {
@@ -397,6 +429,7 @@ async function show(
     page as unknown as HTMLElement,
     device as unknown as DeviceIdentity,
     { driver, socket } as unknown as DeviceConnection,
+    open,
   );
   const texts = (within = page) =>
     within.all().map((node) => node.textContent).filter(Boolean);
@@ -407,6 +440,7 @@ async function show(
     page,
     requests,
     sent,
+    sessions,
     signed,
     socket,
     texts: () => texts(),
@@ -579,9 +613,11 @@ describe("proposalsPanel()", () => {
       },
     });
     const texts = page.texts();
-    expect(texts[texts.indexOf("Provided by") + 1]).toBe(
-      shopAddress("host", provider),
-    );
+    const address = texts.indexOf("Target") + 1;
+    expect(texts.slice(address, address + 3)).toEqual([
+      shopAddress("host"),
+      ...["Runs on", shopAddress("host", provider)],
+    ]);
     await page.press("Approve");
     expect(page.signed).toMatchObject([{ user_inputs: { plan: hash("c5") } }]);
   });
@@ -648,6 +684,34 @@ describe("proposalsPanel()", () => {
       expect(page.texts()).toContain(shopAddress("host", id));
     });
 
+    it("shows another title in the confirmation", async () => {
+      let title = "Bakery";
+      using page = await showRead([supplied], {}, { title: () => title });
+      title = "Closed bakery";
+      await page.press("Approve");
+      expect(page.sent.length).toBe(1);
+      expect(page.confirmed[0]).toContain('"Closed bakery"');
+      expect(page.texts()).toContain('"Closed bakery"');
+      expect(page.texts()).not.toContain('"Bakery"');
+    });
+
+    it("sends nothing when the target ends the session", async () => {
+      let ends = false;
+      using page = await showRead([supplied], {}, {
+        resolve(_, end) {
+          if (ends) end();
+          return found();
+        },
+      });
+      ends = true;
+      await page.press("Approve", cannotRead);
+      expect(page.sent).toEqual([]);
+      ends = false;
+      await page.press("Approve");
+      expect(page.sent.length).toBe(1);
+      expect(page.sessions.open).toBe(0);
+    });
+
     it("keeps the approval available while the server is busy", async () => {
       using time = new FakeTime();
       let busy = false;
@@ -689,7 +753,7 @@ describe("proposalsPanel()", () => {
 
     it("reads four targets at a time and waits for none", async () => {
       const answer = Promise.withResolvers<void>();
-      using page = await show([supplied], many, {
+      using page = await showRead([supplied], many, {
         async resolve(address) {
           await (address === slow ? new Promise(() => {}) : answer.promise);
           return found();
@@ -706,15 +770,88 @@ describe("proposalsPanel()", () => {
       answer.resolve();
       await settled();
       expect(page.requests).toMatchObject({ open: 1, most: 4 });
+      expect(page.sessions).toMatchObject({ open: 1, all: 4, mostOpening: 1 });
       const unread = page.cards().filter((card) => !card.includes("Approve"));
       expect(unread.length).toBe(1);
       expect(unread[0]).toContain('"Order 1"');
       expect(unread[0]).toContain("Reject");
     });
 
+    it("reads the others when a target ends its session", async () => {
+      using page = await showRead([supplied], many, {
+        resolve(address, end) {
+          if (address === slow) end();
+          return found();
+        },
+      });
+      expect(page.cards().filter((c) => c.includes("Approve")).length).toBe(39);
+      const times = () =>
+        page.requests.resolved.filter((address) => address === slow).length;
+      expect(page.cards()[1]).toContain(cannotRead);
+      expect(page.cards()[1]).toContain("Reject");
+      // Only the person asks for the target again.
+      page.deliver();
+      await settled();
+      expect(times()).toBe(1);
+      await page.press("Read the target again");
+      await settled();
+      expect(times()).toBe(2);
+      expect(page.cards()[1]).toContain(cannotRead);
+      expect(page.sessions.open).toBe(0);
+      await page.press("Reject");
+      expect(page.sent).toMatchObject([{ handler: 12 }]);
+    });
+
+    it("reads the next target once a waiting proposal is gone", async () => {
+      const rows = many.slice(0, 5).map((row, i) => ({
+        ...row,
+        target: i < 4 ? slow : proposal.target,
+      }));
+      using page = await showRead([supplied], rows, {
+        resolve: (address) =>
+          address === slow ? new Promise(() => {}) : found(),
+      });
+      expect(page.cards()[4]).toContain(notRead);
+      page.change(rows.slice(1));
+      page.deliver();
+      await settled();
+      expect(page.cards()[3]).toContain("Approve");
+      expect(page.requests.open).toBe(3);
+      expect(page.sessions.open).toBe(3);
+      page.change([]);
+      page.deliver();
+      await settled();
+      expect(page.sessions.open).toBe(0);
+    });
+
+    it("ends a session that opens after its proposal is gone", async () => {
+      const opened = Promise.withResolvers<void>();
+      using page = await showRead([supplied], {}, {
+        open: () => opened.promise,
+      });
+      page.change([]);
+      page.deliver();
+      opened.resolve();
+      await settled();
+      expect(page.sessions).toMatchObject({ open: 0, all: 1 });
+      expect(page.requests.open).toBe(0);
+    });
+
+    it("tries each target once while no session can open", async () => {
+      let opens = 0;
+      using page = await showRead([supplied], many, {
+        open() {
+          opens++;
+          return Promise.reject(new Error("Session ended (restart)"));
+        },
+      });
+      expect(opens).toBe(40);
+      for (const card of page.cards()) expect(card).toContain(cannotRead);
+    });
+
     it("reads only the targets of the latest delivery", async () => {
       const answers: (() => void)[] = [];
-      using page = await show([supplied], many, {
+      using page = await showRead([supplied], many, {
         resolve: (address) =>
           new Promise((resolve) => answers.push(() => resolve(found()))).then(
             () => found("shop", address),
@@ -728,13 +865,13 @@ describe("proposalsPanel()", () => {
       page.change([many[0], ...others]);
       page.deliver();
       await settled();
-      expect(page.requests).toMatchObject({ open: 4, most: 4 });
+      expect(page.requests.open).toBe(3);
+      expect(page.sessions.open).toBe(3);
       expect(page.cards().length).toBe(3);
       while (answers.length) {
         answers.splice(0).forEach((answer) => answer());
         await settled();
       }
-      expect(page.requests.most).toBe(4);
       expect(page.requests.resolved.slice(4)).toEqual(
         others.map(({ target }) => target),
       );
@@ -754,10 +891,12 @@ describe("proposalsPanel()", () => {
 
     it("starts no read after the connection has closed", async () => {
       const answer = Promise.withResolvers<void>();
-      using page = await show([supplied], many, {
+      using page = await showRead([supplied], many, {
         resolve: () => answer.promise.then(() => found()),
       });
       page.socket.dispatchEvent(new Event("close"));
+      await settled();
+      expect(page.sessions.open).toBe(0);
       answer.resolve();
       await settled();
       expect(page.requests.resolved.length).toBe(4);
@@ -799,20 +938,79 @@ describe("proposalsPanel()", () => {
     expect(page.texts()).toContain("Approve");
   });
 
-  it("does not take a busy server for a space without a title", async () => {
-    let busy = true;
+  for (
+    const [state, Reason] of [
+      ["a busy server", DirectoryBusy],
+      ["an ended session", RowDisconnected],
+    ] as const
+  ) {
+    it(`does not take ${state} for a space without a title`, async () => {
+      let fails = true;
+      using page = await showRead([supplied], {}, {
+        title() {
+          if (fails) throw new Reason();
+          return "Bakery";
+        },
+      });
+      expect(page.texts()).toContain(cannotRead);
+      fails = false;
+      await page.press("Read the target again");
+      await settled();
+      expect(page.texts()).toContain('"Bakery"');
+      expect(page.texts()).toContain("Approve");
+    });
+  }
+
+  it("reads a target once for two presses", async () => {
+    let fails = true;
     using page = await showRead([supplied], {}, {
-      title() {
-        if (busy) throw new DirectoryBusy();
-        return "Bakery";
+      resolve() {
+        if (fails) throw new RowDisconnected();
+        return found();
       },
     });
-    expect(page.texts()).toContain(cannotRead);
-    busy = false;
-    await page.press("Read the target again");
+    const again = page.page.all().find((node) =>
+      node.textContent === "Read the target again"
+    )!;
+    fails = false;
+    await again.onclick!({ isTrusted: true });
+    await again.onclick!({ isTrusted: true });
     await settled();
-    expect(page.texts()).toContain('"Bakery"');
-    expect(page.texts()).toContain("Approve");
+    expect(page.requests.resolved.length).toBe(2);
+  });
+
+  describe("in a browser that cannot show numbers exactly", () => {
+    const reason =
+      "This browser cannot show the proposed values exactly. Update it to approve the action.";
+
+    /** Checks the panel while `JSON` lacks a part. */
+    async function expectReason() {
+      using page = await showRead([supplied]);
+      expect(page.texts()).toContain(reason);
+      expect(page.texts()).toContain("Reject");
+      expect(page.texts()).not.toContain("Approve");
+    }
+
+    it("names the browser when it cannot write a number's text", async () => {
+      const rawJSON = Object.getOwnPropertyDescriptor(JSON, "rawJSON")!;
+      Reflect.deleteProperty(JSON, "rawJSON");
+      try {
+        await expectReason();
+      } finally {
+        Object.defineProperty(JSON, "rawJSON", rawJSON);
+      }
+    });
+
+    it("names the browser when it does not give a number's text", async () => {
+      const parse = JSON.parse;
+      using _ = stub(
+        JSON,
+        "parse",
+        (text, reviver) =>
+          parse(text, reviver && ((key, value) => reviver(key, value))),
+      );
+      await expectReason();
+    });
   });
 
   const cannotOpen = "You cannot open the target.";
