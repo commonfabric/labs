@@ -6132,7 +6132,8 @@ async fn reads_and_follows(source: String, rooted: bool, elsewhere: bool) {
     follows(&mut early, "second").await;
     follows(&mut reader, "second").await;
     drop((early, reader));
-    shows(front.restarted(dir.path(), 2).await, "second");
+    let [page] = front.restarted(dir.path(), [2]).await;
+    shows(page, "second");
 }
 
 // The page's own positions do not move when the other instance changes.
