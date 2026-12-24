@@ -14,7 +14,7 @@ use super::{DIRECTORY_BASE, Document, Index, fts5, sqlite_version};
 /// texts and parts of a filtered or mapped row: raise it when a change to the
 /// engine, or to its Unicode or time zone data, gives another result for the
 /// same plan and row.
-pub const FORMAT: i64 = 4;
+pub const FORMAT: i64 = 5;
 
 const USER_MERGE: u64 = 16;
 pub(crate) const SEGMENT_PRESSURE: u64 = 128;
