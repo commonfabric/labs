@@ -756,7 +756,11 @@ enum Offer {
 }
 
 impl Offer {
-    fn read(reader: &mut binding::Reader, live: &Live, name: &Text) -> Option<Self> {
+    fn read(
+        reader: &mut commonfabric_core_store::binding::Reader,
+        live: &Live,
+        name: &Text,
+    ) -> Option<Self> {
         let Some(root) = reader.read(|s| s.root_instance()).ok()? else {
             return Some(Self::NoRoot);
         };

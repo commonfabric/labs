@@ -16,7 +16,7 @@ use commonfabric_core_exec::{
 use commonfabric_core_ir::{
     bundle::content_hash,
     identity::Id,
-    plan::{ExecutablePlan, LineageId, PlanHash, SubPlanTarget, ViewId, WorkCounts},
+    plan::{LineageId, PlanHash, SubPlanTarget, ViewId, WorkCounts},
 };
 use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_store::schema::Value;
