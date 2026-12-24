@@ -6,8 +6,8 @@ import {
   type Described,
   type EventOutcome,
   FrameWriter,
+  type ReadableExport,
   type ResultValue,
-  type RowDelivery,
 } from "@commonfabric/client/protocol";
 
 import type { Membership } from "./leave.ts";
@@ -34,8 +34,8 @@ export interface DirectoryPort {
   /** Root exports of this installation. */
   description: Described;
 
-  /** Reads one complete projected list. */
-  read(view: number, field: number, provider?: string): Promise<RowDelivery>;
+  /** Reads every item of a projected list. */
+  list(view: ReadableExport): Promise<readonly (ResultValue | undefined)[]>;
 
   /** Invokes a named verb on the same executable. */
   invoke(name: string, args: Bytes, eventId?: string): Promise<EventOutcome>;
@@ -103,25 +103,11 @@ function senderDid(value: ResultValue | undefined): string {
 /** Routes each list read and completion verb to the instance that declares it. */
 export function personalDirectory(port: DirectoryPort) {
   async function list(name: string) {
-    const view = port.description.exports.find((e) =>
+    const view = port.description.exports.find((e): e is ReadableExport =>
       e.kind !== "verb" && e.name === name
     );
-    if (
-      !view || view.kind === "verb" || view.rows.kind !== "record" ||
-      view.rows.fields.length !== 1
-    ) throw new Error("Missing directory view " + name);
-    const key = view.rows.fields[0].id;
-    const rows = await port.read(view.id, key, view.origin?.instance);
-    const placed = rows.edits.filter((e) => e.kind === "place");
-    const updates = rows.edits.filter((e) => e.kind === "update");
-    const value = updates[0]?.fields.get(key)?.value;
-    if (
-      rows.hasMore || placed.length !== 1 || updates.length !== 1 ||
-      placed[0].id !== updates[0].id || value?.kind !== "array"
-    ) {
-      throw new Error("Incomplete directory view");
-    }
-    return value.items.map((item) => {
+    if (!view) throw new Error("Missing directory view " + name);
+    return (await port.list(view)).map((item) => {
       if (item?.kind !== "record") throw new Error("Incomplete directory row");
       return item.fields;
     });
