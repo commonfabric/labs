@@ -788,7 +788,8 @@ impl BrowserBindings {
     /// Loads the state of this space's instances that references of these
     /// pages can lead to. A projection reads an ordinary list from the store,
     /// but only the image completes inputs and personal or collaborative
-    /// fields. An instance of any accepted pattern can be the next target.
+    /// fields. An instance of any accepted pattern can be the next target, if
+    /// its plan is the one that this engine holds for its lineage.
     pub(super) fn promote_neighbors<'a>(
         &self,
         image: &mut MemoryImage,
@@ -815,9 +816,12 @@ impl BrowserBindings {
                 relations.extend(state.inputs.values().map(|f| f.relation));
             }
         }
-        let mut visited = BTreeSet::new();
+        // A page can show another instance of its own pattern, so its plan is
+        // looked at as a reader and loaded as a provider.
+        let mut readers = BTreeSet::new();
+        let mut providers = BTreeSet::new();
         while let Some(hash) = pending.pop_first() {
-            if !visited.insert(hash) {
+            if !readers.insert(hash) {
                 continue;
             }
             let reader = self.assets.entries[&hash].installed.verified();
@@ -830,7 +834,7 @@ impl BrowserBindings {
                     continue;
                 };
                 let plan = asset.installed.verified();
-                if visited.contains(&provider)
+                if providers.contains(&provider)
                     || plan.interface.delegate.is_none()
                         && !slots.clone().any(|&slot| reader.accepts_slot(slot, &plan))
                 {
@@ -849,6 +853,7 @@ impl BrowserBindings {
                     &plan,
                     relations,
                 )?;
+                providers.insert(provider);
                 pending.insert(provider);
             }
         }
@@ -953,8 +958,8 @@ impl BrowserBindings {
     }
 
     /// Projects a provider under its own policies, with the instances that it
-    /// reads itself. Returns nothing if the actor may not read the provider or
-    /// if one of its wishes is refused.
+    /// reads itself. Returns nothing if the actor may not read the provider, if
+    /// one of its wishes is refused, or if the image lacks some of its state.
     ///
     /// The image holds the rows of every provider that a declared input names.
     /// `read` loads the rows of any other provider from the store.
@@ -1019,7 +1024,9 @@ impl BrowserBindings {
                 let inputs = &self.installations[&instance].inputs;
                 let input = |r| inputs.values().any(|f| f.relation == r);
                 if missing.iter().any(|&r| !loads_alone(plan, r, input(r))) {
-                    return Err("Missing provider state".into());
+                    let error = Box::<dyn std::error::Error + Send + Sync>::from;
+                    diagnostics::provider(&*error("Missing provider state"));
+                    return Ok(None);
                 }
                 guard.activate(read, missing)?;
             }
@@ -1312,9 +1319,7 @@ impl BrowserBindings {
                 // A query may run after this projection returns. Its dictionary
                 // must stay paired with the owned world until the final call.
                 let mut owned;
-                let dictionary = if site.methods(&consumer).next().is_some()
-                    || site.windows(&consumer).next().is_some()
-                {
+                let dictionary = if site.asks(&consumer) {
                     owned = guard.into_parts().1;
                     &mut owned
                 } else {
@@ -1467,9 +1472,9 @@ impl<'a, 'r> Neighbors<'a, 'r> {
         }
     }
 
-    /// Leaves out the wished instances whose existence has a label of its own,
-    /// except those that a row names too. A public handle must never reveal
-    /// that label.
+    /// Leaves out the wished instances whose existence has a label of its own.
+    /// A public handle must never reveal that label. A row that names the same
+    /// instance under the same contract supplies its own label for the read.
     pub fn withhold(
         &self,
         reader: &VerifiedPlan,
@@ -1478,10 +1483,14 @@ impl<'a, 'r> Neighbors<'a, 'r> {
         stored: &Handles,
     ) -> HostResult<()> {
         for id in wished.keys().copied().collect::<Vec<_>>() {
-            if stored.contains_key(&id) || !self.read.protected(id)? {
+            if !self.read.protected(id)? {
                 continue;
             }
+            let named = stored.get(&id).map_or(&[][..], Vec::as_slice);
             for (interface, mark) in wished.remove(&id).unwrap_or_default() {
+                if named.iter().any(|(named, _)| *named == interface) {
+                    continue;
+                }
                 crate::directory::application::unavailable_instance(
                     world,
                     reader,
@@ -1496,8 +1505,10 @@ impl<'a, 'r> Neighbors<'a, 'r> {
     }
 
     /// Projects an instance of this space once for each contract that names it.
-    /// Returns false if the space has no such instance or the page shows no
-    /// value of another instance.
+    /// A contract that leads back to itself is unavailable where it repeats.
+    /// Returns false if the page shows no value of another instance or if this
+    /// engine does not hold the instance: the space has none, or it runs another
+    /// plan of its lineage, such as a pattern from the page's own source.
     fn project(
         &mut self,
         reader: &VerifiedPlan,
@@ -1528,12 +1539,18 @@ impl<'a, 'r> Neighbors<'a, 'r> {
             {
                 continue;
             }
-            let projected = self
-                .exports(reader, world, session, labels, id, *interface, mark)
-                .unwrap_or_else(|error| {
-                    diagnostics::provider(&*error);
-                    false
-                });
+            let step = (id, reader.hash(), *interface);
+            let projected = !self.demand.path.contains(&step) && {
+                self.demand.path.push(step);
+                let projected = self
+                    .exports(reader, world, session, labels, id, *interface, mark)
+                    .unwrap_or_else(|error| {
+                        diagnostics::provider(&*error);
+                        false
+                    });
+                self.demand.path.pop();
+                projected
+            };
             if !projected {
                 crate::directory::application::unavailable_instance(
                     world,
@@ -1618,9 +1635,16 @@ impl<'a, 'r> Neighbors<'a, 'r> {
         } else {
             return Err("Mismatched instance".into());
         };
+        // An instance that passes on another one must not reveal its label.
+        let hidden = |owner: &commonfabric_core_store::instances::InstanceSource| {
+            if owner.instance == instance {
+                return Ok(false);
+            }
+            read.protected(Id::from_bytes(owner.instance))
+        };
         world.member_queries.remove(&(id, interface));
         for (owner, members) in owners {
-            if owner.instance != instance && read.protected(Id::from_bytes(owner.instance))? {
+            if hidden(owner)? {
                 return Ok(false);
             }
             let provider = program(&PlanHash(owner.provider)).ok_or("Missing provider")?;
@@ -1682,9 +1706,11 @@ impl<'a, 'r> Neighbors<'a, 'r> {
             );
         }
         let shown = if plan.interface.delegate.is_some() {
-            host.field_provider(&edge, "[UI]", &visible)?
-                .and_then(|owner| program(&PlanHash(owner.provider)))
-                .map(|p| crate::http::web_view(&p.declaration().plan).is_some())
+            match host.field_provider(&edge, "[UI]", &visible)? {
+                Some(owner) if !hidden(owner)? => program(&PlanHash(owner.provider))
+                    .map(|p| crate::http::web_view(&p.declaration().plan).is_some()),
+                _ => None,
+            }
         } else {
             Some(crate::http::web_view(&plan).is_some())
         };
@@ -1694,7 +1720,8 @@ impl<'a, 'r> Neighbors<'a, 'r> {
 }
 
 /// Projects the `InstanceRef` handles stored in rows or returned by the wishes
-/// for which `is_read` holds. Only a projection with `neighbors` reads the instances of its own space.
+/// for which `is_read` holds. Only a projection with `neighbors` reads the
+/// instances of its own space.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_external_handles(
     verified: &VerifiedPlan,

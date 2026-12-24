@@ -45,6 +45,9 @@ pub(super) struct Demand {
     pub reads_members: bool,
     /// How many instances the last projection read for the ones that it shows.
     pub nested: usize,
+    /// The contracts that the current projection is reading, outermost first,
+    /// each with its instance and the plan of its reader.
+    pub path: Vec<(Id, PlanHash, InterfaceId)>,
     /// The last second for which the time inputs and the rows of the last
     /// projection are current.
     pub expiry: ProviderExpiry,
@@ -65,6 +68,7 @@ impl Demand {
     pub(super) fn begin(&mut self, time: u64) {
         self.targets_read.clear();
         self.nested = 0;
+        self.path.clear();
         if std::mem::take(&mut self.expiry).passed(time as i64) {
             self.cache.park();
         }
@@ -470,6 +474,7 @@ impl Demand {
                 }
             }
         }
+        let applied = children_plans.clone();
         // A child has its own view and template IDs. Resolve its imports
         // without adding its slots to the parent's view namespace.
         let mut pending = children_plans.iter().copied().collect::<Vec<_>>();
@@ -569,31 +574,21 @@ impl Demand {
         let looks_up_in_parts =
             page.is_some_and(|page| !page.lookups.is_empty()) || parts().any(looks_up);
         let part = |hash: &PlanHash| assets.entries[hash].installed.verified().executable();
+        // A pattern that only a handler makes is no part of the page.
+        let drawn = drawn_parts(assets, applied)?;
         // A session draws no instance of its own space that a row names. A page
         // that reads such an instance and also draws one is refused, so that it
         // does not open with an empty place.
         let draws_members = !member_interfaces.is_empty()
-            || children_plans.iter().map(part).any(|part| {
-                let mut templates = part.templates.values();
-                templates.any(|template| {
-                    let sites = client::projected::sites(&template.root);
-                    let mut sites = sites.into_iter();
-                    sites.any(|node| matches!(node, TemplateNode::MemberView { .. }))
-                })
+            || drawn.iter().any(|(hash, views)| {
+                sites(part(hash), views).any(|node| matches!(node, TemplateNode::MemberView { .. }))
             });
         let keeps_field = page.is_some_and(|page| page.keep_field) || parts().any(keeps_field);
         let reads_in_parts = !draws_members
             && !keeps_field
-            && children_plans.iter().map(part).any(|part| {
-                let views = crate::http::root_view(part).and_then(|root| {
-                    let (mut views, _) = cursor::mounted(part, root, false)?;
-                    views.insert(root);
-                    Some(views)
-                });
-                part.shows_member_exports(
-                    views.unwrap_or_else(|| part.views.keys().copied().collect()),
-                )
-            });
+            && drawn
+                .iter()
+                .any(|(hash, views)| part(hash).shows_member_exports(views.iter().copied()));
         let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
             || looks_up_in_parts && !keeps_field
             || reads_in_parts
@@ -705,6 +700,7 @@ impl Demand {
             targets_read: Default::default(),
             reads_members,
             nested: 0,
+            path: Vec::new(),
             expiry: Default::default(),
             leaves: Default::default(),
             cache: commonfabric_core_exec::demand::Views::new(0, 0),
@@ -719,6 +715,58 @@ impl Demand {
             },
         })
     }
+}
+
+/// The parts that a page draws and the parts that those draw, each with the
+/// views that its own page can show.
+fn drawn_parts(
+    assets: &PlanAssets,
+    applied: BTreeSet<PlanHash>,
+) -> HostResult<BTreeMap<PlanHash, BTreeSet<ViewId>>> {
+    let mut drawn = BTreeMap::new();
+    let mut pending = applied.into_iter().collect::<Vec<_>>();
+    while let Some(hash) = pending.pop() {
+        if drawn.contains_key(&hash) {
+            continue;
+        }
+        let asset = assets.entries.get(&hash).ok_or("Missing child plan")?;
+        let plan = asset.installed.verified().executable();
+        let views = crate::http::root_view(plan).and_then(|root| {
+            let (mut views, _) = cursor::mounted(plan, root, false)?;
+            views.insert(root);
+            Some(views)
+        });
+        let views = views.unwrap_or_else(|| plan.views.keys().copied().collect());
+        for node in sites(plan, &views) {
+            let TemplateNode::Application { sub_plan, .. } = node else {
+                continue;
+            };
+            // A value in a row chooses among all the patterns of such a site.
+            let chosen = plan.interface.ref_sites.contains_key(sub_plan);
+            for (id, sub) in &plan.sub_plans {
+                if !chosen && id != sub_plan {
+                    continue;
+                }
+                pending.extend(match sub.target {
+                    SubPlanTarget::Plan { hash } => Some(hash),
+                    SubPlanTarget::Reference { interface } => assets.provider(interface),
+                });
+            }
+        }
+        drawn.insert(hash, views);
+    }
+    Ok(drawn)
+}
+
+/// The places in the templates of `views` that apply a part or draw an instance.
+fn sites<'a>(
+    plan: &'a ExecutablePlan,
+    views: &'a BTreeSet<ViewId>,
+) -> impl Iterator<Item = &'a TemplateNode> {
+    let templates = plan.templates.values();
+    templates
+        .filter(|template| views.contains(&template.view))
+        .flat_map(|template| client::projected::sites(&template.root))
 }
 
 // Row references can be nested in a compound value. Their targets must arrive

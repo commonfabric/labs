@@ -6269,8 +6269,14 @@ async fn a_root_shows_what_changed_while_its_reader_was_away() {
 
 /// The page tests each field before it shows it.
 fn guarded_front() -> String {
-    FRONT
+    guarded(FRONT.into())
+}
+
+/// The same page with a value of its own, which tests the title that it shows.
+fn guarded(front: String) -> String {
+    let source = front
         .replace("InstanceRef,", "Default,type InstanceRef,")
+        .replace("type Default,type Text,", "type Text,")
         .replace("{handler,", "{handler,isUnavailable,")
         .replace(
             "type State = {",
@@ -6280,7 +6286,9 @@ fn guarded_front() -> String {
         .replace(
             "<p>{s.shown.title}</p>",
             r#"<p>{isUnavailable(s.shown.title)?"gone":s.shown.title}</p>"#,
-        )
+        );
+    assert_eq!(source.matches("type Default,").count(), 1);
+    source
 }
 
 // LABEL-40 does not depend on how the page was installed: the export's label
@@ -6526,11 +6534,13 @@ async fn a_page_that_draws_an_instance_does_not_open_without_it() {
     }
 }
 
+// A handler makes an instance of a pattern from the page's own source. An engine
+// that keeps one plan of each lineage does not hold that instance.
 #[tokio::test]
 async fn a_root_stays_open_when_it_reads_an_instance_that_it_made() {
     each_case("text editor", |rooted, editing| async move {
         let dir = tempfile::tempdir().unwrap();
-        let source = front_page(editing)
+        let source = guarded(front_page(editing))
             .replace("show:show(s),", "show:show(s), make:make(s),")
             .replace(
                 "export const Page",
@@ -6542,13 +6552,99 @@ const make = handler<{title:string},State>(({title},s)=>{
 export const Page"#,
             );
         let mut front = Front::new(dir.path(), &source, NOTE, rooted, false).await;
+        let (mut reader, _) = front.read(2).await;
         front
             .call(front.app, "make", serde_json::json!({ "title": "made" }), 20)
             .await;
-        for viewer in [1, 2] {
-            let page = front.open(viewer).await;
-            assert!(matches!(page, ServerMessage::First(_)), "{page:?}");
+        let expected = if rooted || editing { "gone" } else { "made" };
+        follows(&mut reader, expected).await;
+        drop(reader);
+        for page in front.restarted(dir.path(), [1, 2]).await {
+            assert_value(&shows(page, "mine").rows, text(expected));
         }
+    })
+    .await;
+}
+
+// The page and the instance that it shows have the same plan, and only the
+// title reads the tags.
+#[tokio::test]
+async fn a_root_reads_another_instance_of_its_own_pattern() {
+    each_case("text editor", |rooted, editing| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let source = front_page(editing)
+            .replace("{handler,", "{handler,type Default,type PerUser,")
+            .replace("type Default,type Text,", "type Text,")
+            .replace(
+                "type State = {",
+                "type State = {tags:Default<{name:string;mine:PerUser<Default<string,\"plain\">>}[],[]>,",
+            )
+            .replace(r#"title:"front""#, r#"title:"tagged "+s.tags.map(t=>t.name+" "+t.mine).join(","), tag:tag(s)"#)
+            .replace(
+                "export const Page",
+                r#"const tag = handler<{text:string},State>(({text},s)=>{
+    s.tags.push({name:text});
+    for (const tag of s.tags) tag.mine = "marked";
+});
+export const Page"#,
+            );
+        let mut front = Front::new(dir.path(), &source, NOTE, rooted, false).await;
+        let mut owner = front.server.connect(1).await;
+        let twin = instance(&mut owner, front.spaces[0], &front.page, 30, &[]).await;
+        drop(owner);
+        let args = |text: &str| serde_json::json!({ "text": text });
+        front.call(twin, "tag", args("one"), 31).await;
+        front.show(front.app, twin, 20).await;
+        let (mut reader, first) = front.read(1).await;
+        assert_value(&first.rows, text("tagged one marked"));
+        front.call(twin, "tag", args("two"), 32).await;
+        follows(&mut reader, "tagged one marked,two marked").await;
+        drop(reader);
+        let [mine, theirs] = front.restarted(dir.path(), [1, 2]).await;
+        shows(mine, "tagged one marked,two marked");
+        shows(theirs, "tagged one plain,two plain");
+    })
+    .await;
+}
+
+// The page opens while the note's own input leads nowhere. The next one that the
+// owner binds has rows that no open page has read.
+#[tokio::test]
+async fn a_root_shows_what_an_instance_reads_after_it_is_bound_again() {
+    each_case("text editor", |rooted, editing| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let source = guarded(front_page(editing));
+        let mut front = Front::new(dir.path(), &source, NOTE, rooted, false).await;
+        let reading = r#"
+import {isUnavailable,pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
+    title:isUnavailable(s.card.title)?"nothing":s.card.title
+}));
+"#;
+        let list = r#"
+import {pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
+type State = {title:string;tags:Default<{name:string}[],[{name:"kept"}]>};
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.title+" "+s.tags.map(t=>t.name).join(",")
+}));
+"#;
+        let mut owner = front.server.connect(1).await;
+        let place = front.spaces[0];
+        let list = pattern(&mut owner, place, list, 30).await;
+        let next = instance(&mut owner, place, &list, 31, &[("title", text("next"))]).await;
+        let lock = pattern(&mut owner, place, reading, 32).await;
+        let card = [("card", Value::Ref(front.note.1))];
+        let bound = instance(&mut owner, place, &lock, 33, &card).await;
+        front.show(front.app, bound, 20).await;
+        let remove = event(place, 34, SpaceVerbId::Remove, one(front.note.1), None);
+        assert_eq!(result(&invoke(&mut owner, remove).await), &Value::Unit);
+        let (mut reader, first) = front.read(2).await;
+        for expected in ["mine", "nothing"] {
+            assert_value(&first.rows, text(expected));
+        }
+        let input = lock.exports.active["input:entry#Page.card"];
+        bind_input(&mut owner, place, bound.1, input, 35, Value::Ref(next.1)).await;
+        follows(&mut reader, "next kept").await;
     })
     .await;
 }
@@ -6728,49 +6824,51 @@ async fn an_input_of_a_page_with_a_text_editor_reads_through_another_instance() 
     local.run_until(read).await;
 }
 
-// Each note's title names all the notes, so that a full title has no end.
+// Each note's title reads the titles of other notes, and all of them lead back to
+// every note.
 #[tokio::test]
-async fn a_root_stays_open_when_the_instances_that_it_reads_lead_to_each_other() {
+async fn a_root_shows_a_note_when_the_notes_lead_back_to_each_other() {
     let local = tokio::task::LocalSet::new();
     let read = async {
+        let names = ["a", "b", "c", "d", "e"];
+        let parts = names.map(|name| {
+            format!(
+                r#"(s.{name} === undefined ? "" : isUnavailable(s.{name}.title) ? "gone" : " and")"#
+            )
+        });
         let note = r#"
-import {handler,isUnavailable,pattern,type Default,type InstanceRef,type PatternState,type RequiresOwner} from "@commonfabric/pattern-language";
-type Titled = {title:string};
-type State = {title:string;others:Default<{shown:InstanceRef<Titled>}[],[]>};
-type Note = InstanceRef<Titled>;
+import {handler,isUnavailable,pattern,type InstanceRef,type PatternState,type RequiresOwner} from "@commonfabric/pattern-language";
+type Note = InstanceRef<{title:string}>;
+type State = {title:string;a?:Note;b?:Note;c?:Note;d?:Note;e?:Note};
 const link = handler<RequiresOwner<{a:Note;b:Note;c:Note;d:Note;e:Note}>,State>(({a,b,c,d,e},s)=>{
-    s.others.push({shown:a});
-    s.others.push({shown:b});
-    s.others.push({shown:c});
-    s.others.push({shown:d});
-    s.others.push({shown:e});
+    s.a=a; s.b=b; s.c=c; s.d=d; s.e=e;
 });
-export const Page = pattern((s:PatternState<State>)=>({
-    title:s.others.length === 0 ? s.title
-        : s.others.map(o=>isUnavailable(o.shown.title)?"gone":"other").join(" "),
-    link:link(s)
-}));
-"#;
+export const Page = pattern((s:PatternState<State>)=>({title:s.title+PARTS, link:link(s)}));
+"#
+        .replace("PARTS", &parts.join("+"));
         let dir = tempfile::tempdir().unwrap();
-        let mut front = Front::new(dir.path(), &guarded_front(), note, true, false).await;
+        let mut front = Front::new(dir.path(), &guarded_front(), &note, true, false).await;
         let mut notes = vec![front.note];
         for n in 0..4 {
             notes.push(front.another("other", 40 + n).await);
         }
         front.show_note(20).await;
-        // Every note names all of them. A note that already leads back to itself
-        // cannot be called, so each one is called once.
-        let names = ["a", "b", "c", "d", "e"].into_iter().zip(&notes);
-        let args = names.map(|(name, &note)| {
-            let address = front.at(note, &[]).to_string();
-            (name.to_string(), address.into())
-        });
-        let args = serde_json::Value::Object(args.collect());
-        for (n, &note) in (100..).zip(&notes) {
-            front.call(note, "link", args.clone(), n).await;
+        // A note that leads back to itself can be neither called nor passed on,
+        // so the last call closes all the circles.
+        for (n, ahead) in [(3, vec![4]), (2, vec![3, 4]), (1, vec![2, 3, 4])]
+            .into_iter()
+            .chain([(0, vec![1, 2, 3, 4]), (4, vec![0, 1, 2, 3])])
+        {
+            let args = names.iter().zip(ahead.iter().cycle()).map(|(name, &to)| {
+                let address = front.at(notes[to], &[]).to_string();
+                (name.to_string(), address.into())
+            });
+            let args = serde_json::Value::Object(args.collect());
+            front.call(notes[n], "link", args, 100 + n as u8).await;
         }
         let start = std::time::Instant::now();
-        assert_value(&shows(front.open(2).await, "mine").rows, text("mine"));
+        let page = shows(front.open(2).await, "first and and and and and");
+        assert_value(&page.rows, text("mine"));
         eprintln!("EXPLORE opened in {:?}", start.elapsed());
     };
     local.run_until(read).await;
