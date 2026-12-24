@@ -40,7 +40,7 @@ success the sender may not observe, and retrieval.
   | Client event identifier | The client | The retry key of STORE-15. At least 16 bytes that the client chose so that no other action of its principal on the same target has them. |
   | Target | The client | An instance and a handler, which is an exported verb or a bound handler ([CORE-108](04-core-execution.md)), and the owning row where the handler belongs to a sub-pattern applied per row (STORE-14). The handler is named by its permanent identifier (PLAN-8). An address designates an exported verb and no bound handler, so a client that holds no template calls exported verbs. |
   | Arguments | The client | One value of the verb's event type (PLAN-51), in the encoding of the `abi` crate |
-  | Created time | The client | Used for the refusal of STORE-17 and for nothing else |
+  | Created time | The client | Used as STORE-17 says and for nothing else |
 | Plan | The client | The hash of the plan the client formed the event against. Used to decide `plan-changed` (CALL-8) and for nothing else |
   | Dependencies, session-scope values | A predicting client | As CLIENT-44 and CLIENT-53 define |
   | Optional ordering predecessor (`after_burst_id`) | A client recovering a rotated micro-frame burst standalone | Names an earlier rotated burst on the same `(principal, target)` that must settle first without `CLIENT-47` cancellation if refused (STORE-89, CLIENT-116) |
@@ -230,14 +230,14 @@ enum Shown<T> { Value(T), Withheld }
   | --- | --- | --- | --- |
   | `invalid` | The arguments do not decode against the event type, a `micro` or `seal` names a branch (LIFE-70), or a space-instance verb carries `sealed_burst` (SPACE-25) | The position in the event type | `rejected` |
   | `not-found` | The target or a reference names nothing this session may name: a missing row, a removed one and one the principal may not read are the same (DATA-61). A session that may not read the space also gets it for every verb that it may not send | None | `rejected` |
-  | `expired` | The created time is outside the retry window (STORE-17) | The window | `rejected` |
+  | `expired` | The created time is outside the retry window (STORE-17), or further ahead of the server's clock than CALL-6 allows | The window | `rejected` |
   | `expired-burst` | A standalone `seal` or an `event` carrying `LiveBurst` names a burst whose seal deadline passed or whose live slot is no longer open on this session, leaving `burst_id` and `client_event_id` unconsumed for recovery (CLIENT-116) | The `burst_id` | `rejected` |
   | `dependency` | An event this one depends on was refused, or is not known (CLIENT-47) | The identifier of that event | Refused |
   | `handler` | The handler refused with `throw` (LANG-40) | The handler's text | Refused |
   | `policy` | A commit check refused a write or a flow | The record of LABEL-88 | Refused |
   | `guard` | A guard on a row version failed (STORE-22) | The row | Refused |
   | `evidence` | A trusted action's evidence is absent or does not verify (CLIENT-66), or the event names a predicted row that the server's run did not create in the predicted place (CLIENT-46) | Which covered field, for a trusted action | Refused |
-  | `stale-render` | A reviewed action's `render_seq` delivery age exceeds `render_validity_ms` (`commit_time_ms - rendered_at_ms > render_validity_ms`, with no separate `history_floor` check on the base batch), so the render is outside the validity window and the shell must refresh and ask for a fresh gesture (CLIENT-68) | None | Refused |
+  | `stale-render` | A reviewed action's `render_seq` delivery age exceeds `render_validity_ms` (`commit_time_ms - rendered_at_ms > render_validity_ms`, with no separate `history_floor` check on the base batch), so the render is outside the validity window and the shell must refresh and ask for a fresh gesture (CLIENT-68). An act on a space is created more than `render_validity_ms` ago (SPACE-25) | None | Refused |
   | `budget` | The handler used its fuel, the event passed the hop bound (SERVER-27), a run or its commit reached another bound of the server, or the message (or `sealed_burst` pair) is larger than one event or one batch may be | The bound and its value (CALL-29) | Refused, and `rejected` for a message or pair rejected before admission |
   | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34), or the server cannot run the plan of the target, of the instance to create or of the instance that made a call (LIFE-98) | None | Refused, and `rejected` for an event to an instance whose plan cannot run |
   | `role` | The act needs a role that the person does not have, and the session may read the space | The role | `rejected`, and Refused for a verb of the space instance or a role lost before the commit |
