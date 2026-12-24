@@ -678,6 +678,34 @@ fn request_projection_rejects_retained_session_inputs() {
     );
 }
 
+#[test]
+fn a_request_and_an_event_can_depend_on_the_start_of_a_period() {
+    let source = r#"import {pattern,handler,once,generateText,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={due:number;sent:Default<string,"">};
+const remind=handler<{text:string},State>(({text},s)=>{s.sent=text;});
+export const App=pattern((s:PatternState<State>,{time})=>{
+    const send=remind(s);
+    const greeting=generateText({prompt:`Greet a visitor. The time is ${time({hours:1})}.`});
+    return {
+        send, waiting:greeting.pending,
+        reminded:once(send,s.due<=time({minutes:1})?{text:"It is due."}:undefined).pending,
+    };
+});"#;
+    let compiled = accepted(source);
+    let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
+    let mut periods: Vec<_> = plan
+        .rules
+        .values()
+        .flat_map(|rule| &plan.queries[&rule.query].inputs)
+        .filter_map(|input| match input {
+            ViewInput::TimeBucket { seconds } => Some(*seconds),
+            _ => None,
+        })
+        .collect();
+    periods.sort();
+    assert_eq!(periods, [60, 3600]);
+}
+
 const REVIEWS: &str = r#"import {pattern,handler,once,generateObject,type PatternState} from "@commonfabric/pattern-language";
 interface Review { text:string; topic?:string }
 interface State { reviews:Review[] }
