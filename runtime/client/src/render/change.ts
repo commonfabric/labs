@@ -43,12 +43,6 @@ export type Change =
     readonly parent: MountParent;
   }
   | {
-    readonly kind: "SlotError";
-    readonly instance: InstanceRef;
-    readonly slot: number;
-    readonly reason: "error";
-  }
-  | {
     readonly kind: "Minimum";
     readonly instance: InstanceRef;
     readonly slot: number;

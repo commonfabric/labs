@@ -5,7 +5,7 @@
 use std::cell::OnceCell;
 
 use super::*;
-use crate::render::{ChildKey, Command, Parent, SlotRef, replaced};
+use crate::render::{ChildKey, Command, Parent, SlotRef, UNAVAILABLE, failed_part, replaced};
 
 #[cfg(not(target_arch = "wasm32"))]
 fn scalar(value: &Datum) -> bool {
@@ -125,6 +125,18 @@ pub fn member(value: &Datum) -> Option<Id> {
         Value::Reference(crate::Reference::Handle(id)) => Some(*id),
         _ => None,
     }
+}
+
+/// Whether a field names an instance or a pattern.
+fn refers(value: &Datum) -> bool {
+    let value = match &*value.value {
+        Value::Some(inner) => inner,
+        _ => value,
+    };
+    matches!(
+        *value.value,
+        Value::Reference(crate::Reference::Handle(_) | crate::Reference::Pattern { .. })
+    )
 }
 
 /// Read the selected export under the same display ceiling as a text hole.
@@ -339,9 +351,6 @@ fn hidden_region(
     }
     Ok(false)
 }
-
-/// Shown where a member cannot be drawn.
-const UNAVAILABLE: &str = "This item is not available.";
 
 #[derive(Clone)]
 struct Entry {
@@ -763,12 +772,28 @@ impl Windows {
                 .get(&place.template)
                 .ok_or(Refusal::Missing)?;
             let slots = sites(&definition.root);
-            let Some(TemplateNode::MemberView { member: hole, .. }) =
-                slots.get(place.slot as usize)
-            else {
-                return Err(Refusal::InvalidInput);
+            // The reference that chooses what the place shows, if a row has one.
+            let (field, text) = match slots.get(place.slot as usize) {
+                Some(TemplateNode::MemberView { member, .. }) => {
+                    (Some(definition.holes[member].field), UNAVAILABLE)
+                }
+                Some(TemplateNode::Application { sub_plan, bindings }) => {
+                    let site = &host.sub_plans[sub_plan];
+                    let part = match site.target {
+                        SubPlanTarget::Plan { hash } => plans.get(&hash),
+                        SubPlanTarget::Reference { .. } => None,
+                    };
+                    let part = part.map(|part| part.verified());
+                    let text = failed_part(part.as_deref(), |input| {
+                        site.bindings.contains_key(input) || bindings.contains_key(input)
+                    });
+                    match host.interface.ref_sites.get(sub_plan) {
+                        Some(Binding::Column { field }) => (Some(*field), text),
+                        _ => (None, text),
+                    }
+                }
+                _ => return Err(Refusal::InvalidInput),
             };
-            let field = definition.holes[hole].field;
             let owner = self.addresses.iter().find(|(p, addr)| {
                 let node = if parent == 0 {
                     nodes.get(addr).copied()
@@ -783,8 +808,10 @@ impl Windows {
                             && node.row.as_ref().is_some_and(|row| {
                                 // A pending gesture can have cleared the reference.
                                 row.id == place.row
-                                    && row.fields().is_ok_and(|fields| {
-                                        fields.get(&field.0).and_then(member).is_some()
+                                    && field.is_none_or(|field| {
+                                        row.fields().is_ok_and(|fields| {
+                                            fields.get(&field.0).is_some_and(refers)
+                                        })
                                     })
                             })
                     })
@@ -802,7 +829,7 @@ impl Windows {
             if !old_texts.contains(&slot) || !self.retained(&slot, subscriptions, id, &regions) {
                 output.push(Command::Minimum {
                     parent: slot.clone(),
-                    text: Some(Datum::new(Value::Text(UNAVAILABLE.into()), labels.public())),
+                    text: Some(Datum::new(Value::Text(text.into()), labels.public())),
                 });
             }
             self.texts.push(slot);

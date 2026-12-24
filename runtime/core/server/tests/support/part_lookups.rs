@@ -131,7 +131,7 @@ export const Profile = pattern((s:PatternState<State>,{viewer})=>({
 "#;
 
 /// The text that the pages of these tests can show.
-const SHOWN: [&str; 12] = [
+const SHOWN: [&str; 14] = [
     "Ada",
     "Second",
     "Lovelace",
@@ -144,6 +144,8 @@ const SHOWN: [&str; 12] = [
     "Kept",
     "no motto",
     "counted",
+    "not available",
+    "not supported",
 ];
 
 /// Sends an event with named arguments to an exported verb.
@@ -416,8 +418,10 @@ impl Tab {
         render
     }
 
-    /// Waits until the open page has painted each text.
-    async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
+    /// Waits until the open page has painted each text, and returns what it
+    /// painted last.
+    pub(super) async fn follow(&mut self, page: &str, mut texts: Vec<&str>) -> Vec<u8> {
+        let mut render = vec![];
         while !texts.is_empty() {
             let update = self.socket.next();
             let Ok(message) = timeout(std::time::Duration::from_secs(20), update).await else {
@@ -428,9 +432,10 @@ impl Tab {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 other => panic!("{page}: {other:?} before a view with {texts:?}"),
             };
-            let render = self.paint(&message);
+            render = self.paint(&message);
             texts.retain(|text| !paints(&render, text));
         }
+        render
     }
 }
 

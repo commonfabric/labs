@@ -102,11 +102,6 @@ pub(super) fn commands(
                 instance(write, &parent.instance)?;
                 write.u32(parent.slot)?;
             }
-            Command::SlotError { parent } => {
-                write.byte(10)?;
-                instance(write, &parent.instance)?;
-                write.u32(parent.slot)?;
-            }
             Command::Minimum { parent, text } => {
                 write.byte(9)?;
                 instance(write, &parent.instance)?;

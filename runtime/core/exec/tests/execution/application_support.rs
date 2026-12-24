@@ -583,7 +583,7 @@ fn nested_computed_capture_accepts_a_present_optional_reference_in_a_local_row()
     assert!(children.iter().any(|c| matches!(c,Command::Render(Change::SetHole{instance,value,..}) if *instance==InstanceRef::Explicit(inner) && *value.value==Value::Int(81))));
 }
 
-/// The position of a child whose input failed stays empty, without an error
+/// The position of a child whose input failed stays empty, without a text
 /// and without an effect on the child around it.
 #[test]
 fn a_child_whose_computed_input_fails_is_not_mounted() {
@@ -596,6 +596,6 @@ fn a_child_whose_computed_input_fails_is_not_mounted() {
         .iter()
         .filter(|command| matches!(command, Command::MountSlot { .. }));
     assert_eq!(mounts.count() * 2, working.count());
-    let failed = |command: &Command| matches!(command, Command::SlotError { .. });
+    let failed = |command: &Command| matches!(command, Command::Minimum { .. });
     assert!(!children.iter().any(failed), "{children:?}");
 }

@@ -239,8 +239,8 @@ fn has_slots(plan: &ExecutablePlan) -> bool {
     templates.any(|template| !projected::sites(&template.root).is_empty())
 }
 
-/// Collects the windows of every slot on the page. A member that cannot be
-/// drawn leaves its own slot without one. Any other failure ends the page.
+/// Collects the windows of every slot on the page. An instance or a sub-pattern
+/// that cannot be drawn leaves its own slot without one.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect<'a>(
     source: &mut impl Source,
@@ -320,13 +320,14 @@ fn walk<'a>(
             if drawn.is_some() {
                 continue;
             }
-            let TemplateNode::MemberView { .. } = node else {
-                return None;
-            };
             let places = source.places();
             places.mounts.truncate(mounts);
             places.undrawn.truncate(undrawn);
-            if undrawn < MAX_WINDOWS {
+            // An output that the page reads as a value shows nothing, as any
+            // value that is not available (LANG-92).
+            let value = matches!(node, TemplateNode::Application { sub_plan, .. }
+                if host.interface.ref_outputs.contains_key(sub_plan));
+            if !value && undrawn < MAX_WINDOWS {
                 places.undrawn.push(views::Undrawn {
                     parent,
                     template,
@@ -417,24 +418,18 @@ fn mount<'a>(
                     let Value::Reference(Reference::Pattern { use_id, .. }) = &*value.value else {
                         return Some(());
                     };
-                    let Some((origin, program)) =
-                        source.program(request.instance.as_slice().try_into().ok()?, *use_id)
-                    else {
-                        return Some(());
-                    };
+                    let (origin, program) =
+                        source.program(request.instance.as_slice().try_into().ok()?, *use_id)?;
                     let d = program.declaration();
                     let Some(SubPlanTarget::Plan { hash }) =
                         d.plan.sub_plans.get(use_id).map(|s| &s.target)
                     else {
-                        return Some(());
+                        return None;
                     };
                     let assets = source.assets(d.plan.hash())?;
-                    let Some(asset) = assets.entries.get(hash) else {
-                        return Some(());
-                    };
-                    let provider = asset.installed.verified();
+                    let provider = assets.entries.get(hash)?.installed.verified();
                     if !host.accepts_slot(interface, &provider) {
-                        return Some(());
+                        return None;
                     }
                     let mut mapped = BTreeMap::new();
                     for (id, binding) in &captures {
@@ -457,7 +452,7 @@ fn mount<'a>(
                         mapped.insert(input, binding.clone());
                     }
                     if mapped.len() != captures.len() {
-                        return Some(());
+                        return None;
                     }
                     captures = mapped;
                     if let Some(v) = eval.world.configured.get(&(interface, *use_id))
@@ -475,14 +470,7 @@ fn mount<'a>(
                 hash
             })?;
             let child = assets.entries.get(&hash)?.installed.verified();
-            let Some((values, relations)) =
-                captured(eval, &child, row, &captures, configured, labels)
-            else {
-                if matches!(site.target, SubPlanTarget::Reference { .. }) {
-                    return Some(());
-                }
-                return None;
-            };
+            let (values, relations) = captured(eval, &child, row, &captures, configured, labels)?;
             // A position whose child has a failed input shows nothing (LANG-92).
             if values.values().any(|value| value.reason().is_some()) {
                 return Some(());
@@ -534,23 +522,14 @@ fn mount<'a>(
             };
             looks_up = !matches!(part.found, Found::Nothing);
             let captured = (values, relations);
-            let world = application(eval, &part.found, &child, row.id, captured, labels);
-            let Some(world) = world else {
-                if matches!(site.target, SubPlanTarget::Reference { .. }) {
-                    return Some(());
-                }
-                return None;
-            };
+            let world = application(eval, &part.found, &child, row.id, captured, labels)?;
             // A lookup that fails empties only its own part (LANG-92).
             if matches!(part.found, Found::Failed) {
                 return Some(());
             }
             nested = &mut part.parts;
             let view = if host.interface.ref_outputs.contains_key(sub_plan) {
-                let Some((view, _)) = host.slot_output(*sub_plan, &child) else {
-                    return Some(());
-                };
-                view
+                host.slot_output(*sub_plan, &child)?.0
             } else {
                 let Some(view) = web_view(&child).or(child.interface.delegate_mount) else {
                     return Some(());
@@ -662,7 +641,7 @@ fn mount<'a>(
         // A failed lookup empties only the part that reads it (LANG-92).
         // What a part looks up is another instance's to choose, so the
         // same holds for any error of such a part.
-        Err(_) if dynamic || looks_up => return Some(()),
+        Err(_) if looks_up => return Some(()),
         Err(_) => return None,
     };
     if let Some(((_, next), input)) = cache {
@@ -834,9 +813,9 @@ fn captured(
             }
             Capture::Constant { constant } => eval.constant(constant, labels).ok()?,
             Capture::Compute { function } => {
-                eval.computed_capture(function, Some(row), labels, 16_777_216)
+                let mut counters = Default::default();
+                eval.computed_capture(function, Some(row), labels, &mut counters, 16_777_216)
                     .ok()?
-                    .0
             }
             Capture::Collection { relation } => {
                 relations.insert(relation);

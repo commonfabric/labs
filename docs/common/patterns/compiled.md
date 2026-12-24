@@ -1147,6 +1147,21 @@ stored reference. If a person types a draft there, the text does not appear, and
 the instance's handlers do not save it. Keep the draft in a `PerUser` field if
 other pages show the instance.
 
+**Limitation for stored fields in a part.**
+A pattern that a page applies as an element, such as
+`<Rating recipe={recipe} />`, cannot store data there yet. This covers a
+`PerUser` or shared field that the part declares and the page does not pass. It
+also covers a handler of the part that writes such a field after the page passed
+it, as `<Rating stars={state.stars} />`. The place of the part then shows "This
+part stores data, which is not supported here yet." and the rest of the page
+works. A part can show a stored field that the page passes. Keep the field in the
+page, and put the control that writes it there too. A page can also show an
+[instance](#show-another-instances-view) of the pattern, which stores its own
+fields.
+
+If a part fails for another reason, its place shows "This item is not
+available."
+
 **Browser limitation for wishes in a part.**
 A part that a page applies can declare a
 [wish](../../specs/compiled-row-runtime/02-pattern-language.md#composition)

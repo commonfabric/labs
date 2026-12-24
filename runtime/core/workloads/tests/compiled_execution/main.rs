@@ -4533,14 +4533,19 @@ fn t_lang_24_browser_switches_the_slot_and_restores_only_its_own_session_flag() 
             .collect::<Vec<_>>();
         if n == 3 {
             assert!(mounts.is_empty());
-            assert_eq!(
-                batch
-                    .children
-                    .iter()
-                    .filter(|c| matches!(c, Command::SlotError { .. }))
-                    .count(),
-                3
-            );
+            // Both views show the text. The title is a value, and one that is
+            // not available shows nothing.
+            let failed = text("This item is not available.");
+            let texts = batch.children.iter().filter_map(|c| match c {
+                Command::Minimum { text, .. } => text.as_ref(),
+                _ => None,
+            });
+            assert_eq!(texts.filter(|text| *text.value == failed).count(), 2);
+            let titles = batch.children.iter().filter(|c| {
+                matches!(c, Command::Minimum { text: Some(title), .. }
+                    if matches!(&*title.value, Value::Text(t) if t.to_string().starts_with("Editor")))
+            });
+            assert_eq!(titles.count(), 0);
             continue;
         }
         assert_eq!(mounts.len(), 2);

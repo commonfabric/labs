@@ -290,13 +290,6 @@ function change(read: FrameReader): Change {
         slot: read.u32(),
         text: optional(read, () => read.text()),
       };
-    case 10:
-      return {
-        kind: "SlotError",
-        instance: instance(read),
-        slot: read.u32(),
-        reason: "error",
-      };
     case 11:
       return {
         kind: "Refused",

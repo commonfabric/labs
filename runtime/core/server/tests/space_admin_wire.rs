@@ -6127,6 +6127,8 @@ mod cross_space_verbs;
 
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/failed_parts.rs"]
+mod failed_parts;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
 #[path = "support/plan_loads.rs"]
