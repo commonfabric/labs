@@ -34,7 +34,10 @@ These also raise a warning: a label that became looser, other writers of a
 field, a lock number that is no longer used, a pattern that one of the
 compilers refuses, and an earlier plan that the verifier now refuses. `code`
 stands for a difference that the comparison did not look into. The task fails
-only where it cannot compare.
+where it cannot compare. It also fails where a plan differs, or a pattern or an
+earlier plan is refused, and the change adds no line to the list in
+`runtime/core/compiler/src/version.rs`. It fails as well where a line that the
+base has is missing, changed or moved.
 
 Each of these gates fails CI on its own, and none of them run as part of
 `deno task check`:

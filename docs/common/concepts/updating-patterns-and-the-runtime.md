@@ -223,8 +223,10 @@ they exist:
   anyone intending it. `deno task compare-row-plans` lists them for the
   patterns in this repository.
 - Add a line to the list in `runtime/core/compiler/src/version.rs` in every
-  change after which the compiler can give another plan for the same source.
-  No automatic check does this yet.
+  change after which the compiler can give another plan for the same source, or
+  the verifier can refuse an installed plan. `deno task compare-row-plans`
+  fails where a pattern in this repository shows such a change and no line was
+  added.
 - Do not build a stricter rule as a stand-in for the missing parts.
 
 Before the server can recompile on its own, these questions need an answer:
