@@ -4393,10 +4393,6 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
         return Ok(());
     }
     if matches!(check, Check::Freshness { .. }) {
-        let hash = client.describe_labeled(&note).await?.plan_hash;
-        let Some(Entity::Row(id)) = note.entity() else {
-            panic!()
-        };
         let mut turn = shared.turn(space(&note)?).await.unwrap();
         let live = turn.slot.live.as_mut().unwrap();
         live.application.effects = Arc::new(model_registry(vec![])?);

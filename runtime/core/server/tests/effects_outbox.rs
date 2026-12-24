@@ -801,7 +801,9 @@ async fn a_turn_without_time_sends_one_request_and_records_one_response() {
         if registered {
             let mut sink = TestSink::new(dir.path(), true);
             sink.mode = Mode::Arrived;
-            registry.register(spec(true), sink, vec![]).unwrap();
+            registry
+                .register("service", Duration::from_secs(60), spec(true), sink)
+                .unwrap();
         }
         let woken = Arc::new(Woken::default());
         let waker = Waker::from(woken.clone());
@@ -825,7 +827,9 @@ async fn a_timeout_does_not_take_the_turn_of_a_waiting_request() {
     let mut sink = TestSink::new(dir.path(), true);
     sink.mode = Mode::Deferred;
     let mut registry = Registry::default();
-    registry.register(spec(true), sink, vec![]).unwrap();
+    registry
+        .register("service", Duration::from_secs(60), spec(true), sink)
+        .unwrap();
     for (ingress, now) in [(1, 1010), (2, DEADLINE)] {
         let request = OutboxRequest {
             expires_at_ms: DEADLINE + 1000 * (ingress as i64 - 1),

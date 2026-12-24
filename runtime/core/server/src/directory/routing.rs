@@ -17304,7 +17304,6 @@ export const Letter=pattern((s:PatternState<State>)=>({{send:send(s),sent:s.sent
         };
         let next = plan::decode_executable(&compiled.plan_bytes)?;
         let (&old, _) = space.plan.effects.iter().next().unwrap();
-        let (&added, _) = next.effects.iter().find(|(id, _)| **id != old).unwrap();
         assert!(next.effects.contains_key(&old));
 
         let (sent, mut requests) = mpsc::unbounded_channel();
@@ -19216,6 +19215,11 @@ export const Work=pattern((s:PatternState<State>)=>{
                 .unwrap()
                 .events
                 .remove(0);
+            let runner = if personal {
+                peer.session.principal.0
+            } else {
+                consumer
+            };
             assert_eq!(event.principal, runner);
             if personal && !role.can_write() || matches!(case, AuthorityCase::Revoked) {
                 assert!(matches!(

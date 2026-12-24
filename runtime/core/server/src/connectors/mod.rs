@@ -18,8 +18,7 @@ use std::{
 };
 
 use commonfabric_core_exec::outbox::{
-    Failure, OutboxCheck, OutboxResponse, Recipient, RequestId, SinkId, SinkSpec, State,
-    can_resume, recover,
+    Failure, OutboxCheck, OutboxResponse, RequestId, SinkId, SinkSpec, State, can_resume, recover,
 };
 use commonfabric_core_kernel::IntegrityAtom;
 use commonfabric_core_store::{
@@ -234,7 +233,7 @@ pub(crate) fn test_service(id: u8, repeatable: bool) -> SinkSpec {
         idempotent: true,
         max_retries: 0,
         max_response_bytes: 4096,
-        recipient: Recipient::Deployment,
+        recipient: commonfabric_core_exec::outbox::Recipient::Deployment,
     }
 }
 

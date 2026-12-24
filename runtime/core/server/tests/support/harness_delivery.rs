@@ -568,7 +568,7 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
         .read(|s| s.get(key, &id))
         .unwrap()
         .unwrap();
-    let labels = LabelStore::open(&store).unwrap();
+    let labels = commonfabric_core_store::labels::LabelStore::open(&store).unwrap();
     let columns = &REQUESTS.compiled.updated_lock.fields[&key.relation.0].active;
     assert_eq!(row.fields[&columns["requester"]], principal_value(1));
     assert_eq!(row.fields[&columns["claimant"]], principal_value(successor));
