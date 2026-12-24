@@ -16015,16 +16015,27 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             turn: &mut Turn,
             edit: impl FnOnce(&mut Store) -> HostResult<()>,
         ) -> HostResult<()> {
-            turn.slot.update(|mut live| {
-                let mut store = live.core.into_store()?;
-                edit(&mut store)?;
-                live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
-                shared.policy.configure(&mut live.core);
-                live.application.clear_page();
-                live.with_space_engine(|engine| engine.open_directory(live.core.store(), self.id))?;
-                Ok(live)
-            })
+            assert_eq!(turn.id, self.id);
+            edit_space(shared, turn, edit)
         }
+    }
+
+    /// Changes the store of the open space that `turn` is for.
+    pub(crate) fn edit_space(
+        shared: &Shared,
+        turn: &mut Turn,
+        edit: impl FnOnce(&mut Store) -> HostResult<()>,
+    ) -> HostResult<()> {
+        let id = turn.id;
+        turn.slot.update(|mut live| {
+            let mut store = live.core.into_store()?;
+            edit(&mut store)?;
+            live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
+            shared.policy.configure(&mut live.core);
+            live.application.clear_page();
+            live.with_space_engine(|engine| engine.open_directory(live.core.store(), id))?;
+            Ok(live)
+        })
     }
 
     #[tokio::test]

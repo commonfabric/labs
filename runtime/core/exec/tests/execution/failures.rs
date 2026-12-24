@@ -550,7 +550,11 @@ export const Reader = pattern((s: PatternState<{ left: Note; right: Note }>) => 
                     commonfabric_core_exec::cfc::readable(gap, viewer.clearance(), &mut labels);
                 assert_eq!(shown.unwrap(), !private, "{case}");
             }
-            (Err(unavailable), None) => assert_eq!(unavailable.reason, Reason::Refused, "{case}"),
+            // A view that depends on a reason that its reader may not know is
+            // refused without it.
+            (Err(unavailable), expected) if private || expected.is_none() => {
+                assert_eq!(unavailable.reason, Reason::Refused, "{case}");
+            }
             (outcome, _) => panic!("{case}: {:?}", outcome.map(|output| output.rows.len())),
         }
     }

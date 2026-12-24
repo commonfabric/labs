@@ -1485,6 +1485,7 @@ async fn an_export_that_needs_a_third_server_is_waited_for() -> HostResult<()> {
 #[tokio::test]
 async fn an_export_from_a_space_that_does_not_open_can_still_arrive() -> HostResult<()> {
     use crate::directory::application::exports::Missing;
+    use commonfabric_core_store::members::Subject;
     let mut host = Host::with(SHELF, RemoteLookup::Refused).await?;
     let mut client = host.connect();
     let shelf = host.open(&client, 4, PROFILE).await?;
@@ -1495,6 +1496,12 @@ async fn an_export_from_a_space_that_does_not_open_can_still_arrive() -> HostRes
     }
     let shared = &host.directory.shared;
     let mut turn = shared.source_turn(host.home).await.unwrap();
+    // Somebody else can read the shelf, but not what its owner keeps there.
+    turn.slot.wake(shared, host.home)?;
+    tests::edit_space(shared, &mut turn, |store| {
+        store.set_member(Subject::Principal(PrincipalId([9; 32])), Some(Role::Reader))?;
+        Ok(())
+    })?;
     let names = ["kind", "name", "mine"].map(str::to_owned).into();
     let mut read = || -> HostResult<_> {
         forget(&turn);
