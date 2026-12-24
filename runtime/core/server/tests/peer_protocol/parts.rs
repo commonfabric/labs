@@ -2,7 +2,7 @@
 //! each instance that it shows, and opens the instance itself.
 
 use super::{
-    two_servers::{BLANK, DRAWING, DRAWN, Pair, WRITING, show},
+    two_servers::{BLANK, DRAWING, DRAWN, Pair, show},
     *,
 };
 use commonfabric_core_abi::resolve::mount_delivery;
@@ -12,16 +12,16 @@ use commonfabric_core_protocol::session::PARTS;
 use commonfabric_core_server::protocol::{
     Choice, FirstMessage, ReadOptions, Refusal, ServerMessage, SubscribeMessage, ViewWindow,
 };
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt, future::join_all};
 use tokio_tungstenite::tungstenite::Message;
 
 /// A board with a private list.
 const PRIVATE: &str = r#"
 import {pattern, handler, UI, type PatternState, type InstanceRef, type Default,
-    type Confidential, type CurrentPrincipal} from "@commonfabric/pattern-language";
+    type PerUser, type Confidential, type CurrentPrincipal} from "@commonfabric/pattern-language";
 type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
 type Entry = {profile: InstanceRef<{name: string}>};
-type State = {profiles: Confidential<Default<Entry[], []>, Own>; note: Default<string, "none">};
+type State = {profiles: PerUser<Confidential<Default<Entry[], []>, Own>>; note: Default<string, "none">};
 const add = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
 export const Home = pattern((s: PatternState<State>)=>({
     add: add(s), note: s.note, name: s.note,
@@ -32,11 +32,11 @@ export const Home = pattern((s: PatternState<State>)=>({
 /// A board with a public list that it shows if a private value is true.
 const GUARDED: &str = r#"
 import {pattern, handler, UI, type PatternState, type InstanceRef, type Default,
-    type Confidential, type CurrentPrincipal} from "@commonfabric/pattern-language";
+    type PerUser, type Confidential, type CurrentPrincipal} from "@commonfabric/pattern-language";
 type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
 type Entry = {profile: InstanceRef<{name: string}>};
 type State = {profiles: Default<Entry[], []>; note: Default<string, "none">;
-    open: Confidential<Default<boolean, true>, Own>};
+    open: PerUser<Confidential<Default<boolean, true>, Own>>};
 const add = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
 export const Home = pattern((s: PatternState<State>)=>({
     add: add(s), note: s.note, name: s.note,
@@ -88,9 +88,37 @@ import {pattern, UI, type PatternState, type InstanceRef, type Default, type Wis
 type State = {note: Default<string, "none">;
     profile?: Wish<InstanceRef<{name: string}>, "home", "profile">};
 export const Home = pattern((s: PatternState<State>)=>({
-    note: s.note, name: s.note, [UI]: <main><p>{s.note}</p><section>{s.profile}</section></main>
+    note: s.note, name: s.note,
+    [UI]: <main><p>{s.note}</p>{s.profile && <section>{s.profile}</section>}</main>
 }));
 "#;
+
+/// A board that everybody sees, with references that only the owner may read.
+const HIDDEN: &str = r#"
+import {pattern, handler, UI, type PatternState, type InstanceRef, type Default,
+    type Confidential} from "@commonfabric/pattern-language";
+type Only = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
+type Added = {profile: InstanceRef<{name: string}>};
+type Entry = {profile: Confidential<InstanceRef<{name: string}>, Only>};
+type State = {profiles: Default<Entry[], []>; note: Default<string, "none">};
+const add = handler<Added,State>(({profile},s)=>{s.profiles.push({profile});});
+export const Home = pattern((s: PatternState<State>)=>({
+    add: add(s), note: s.note, name: s.note,
+    [UI]: <main><p>{s.note}</p>{s.profiles.map(row=><section>{row.profile}</section>)}</main>
+}));
+"#;
+
+/// Adds a public text editor to a page. A second engine prepares such pages.
+fn editing(source: &str) -> String {
+    source
+        .replacen("type InstanceRef,", "type InstanceRef, type Text,", 1)
+        .replacen(
+            "type State = {",
+            "type State = {draft: Default<Text, \"\">; ",
+            1,
+        )
+        .replacen("<main>", "<main><cf-code-editor $value={s.draft}/>", 1)
+}
 
 /// One tab of `viewer` on `host`.
 async fn tab(host: &Host, viewer: u8, features: &[&str]) -> socket::Socket {
@@ -212,11 +240,6 @@ impl Pair {
         assert_eq!(drawn.windows.len(), if applies { parts.len() } else { 0 });
         parts
     }
-
-    async fn replace_home(&mut self, owner: &mut Client, n: u8, source: &str) {
-        self.home = self.consumer.install(owner, n, source).await;
-        self.plan = two_servers::plan_of(&self.consumer, &self.home).await;
-    }
 }
 
 fn marked<const N: usize>(parts: [(Opening, &Address); N]) -> Vec<Part> {
@@ -233,32 +256,35 @@ fn opened(instances: &[&Address]) -> Vec<Part> {
 /// another pattern, name instances of every place.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_gets_the_addresses_of_the_instances_it_shows() {
+    let edited = editing(DRAWING);
+    join_all([DRAWING, &edited, NESTED].map(addresses)).await;
+}
+
+async fn addresses(source: &str) {
     let mut pair = Pair::start_with("source", DRAWING, DRAWN).await;
     let mut owner = pair.consumer.client(OWNER).await;
-    for (source, n) in [(DRAWING, 40), (WRITING, 70), (NESTED, 100)] {
-        pair.replace_home(&mut owner, n, source).await;
-        assert_eq!(pair.parts(OWNER).await, []);
-        let home = pair.home.instance.clone();
-        let near = pair.neighbor(&mut owner, n + 4, DRAWN).await;
-        let far = pair.consumer.install(&mut owner, n + 6, DRAWN).await;
-        // The page says nothing about an instance that shows no view.
-        let blank = pair.neighbor(&mut owner, n + 10, BLANK).await;
-        show(&mut owner, &home, &near, n + 12).await;
-        show(&mut owner, &home, &far.instance, n + 13).await;
-        show(&mut owner, &home, &blank, n + 14).await;
-        // A page can show itself. The page that opens it stops at a cycle.
-        show(&mut owner, &home, &home, n + 15).await;
-        let mut session = pair.session(OWNER).await;
-        pair.add(&mut session, n + 16).await;
-        let all = [&near, &far.instance, &blank, &home, &pair.profile.instance];
-        assert_eq!(pair.parts(OWNER).await, opened(&all), "{source}");
+    pair.replace_home(&mut owner, 40, source).await;
+    assert_eq!(pair.parts(OWNER).await, []);
+    let home = pair.home.instance.clone();
+    let near = pair.neighbor(&mut owner, 44, DRAWN).await;
+    let far = pair.consumer.install(&mut owner, 46, DRAWN).await;
+    // The page says nothing about an instance that shows no view.
+    let blank = pair.neighbor(&mut owner, 50, BLANK).await;
+    show(&mut owner, &home, &near, 52).await;
+    show(&mut owner, &home, &far.instance, 53).await;
+    show(&mut owner, &home, &blank, 54).await;
+    // A page can show itself. The page that opens it stops at a cycle.
+    show(&mut owner, &home, &home, 55).await;
+    let mut session = pair.session(OWNER).await;
+    pair.add(&mut session, 56).await;
+    let all = [&near, &far.instance, &blank, &home, &pair.profile.instance];
+    assert_eq!(pair.parts(OWNER).await, opened(&all), "{source}");
 
-        // A deleted instance keeps its address. Its own server refuses it.
-        let args = json!({"instance": hex::encode(row(&near))});
-        let remove = format!("{}/remove", pair.home.base);
-        call(&mut owner, &remove, args, n + 17).await;
-        assert_eq!(pair.parts(OWNER).await, opened(&all), "{source}");
-    }
+    // A deleted instance keeps its address. Its own server refuses it.
+    let args = json!({"instance": hex::encode(row(&near))});
+    let remove = format!("{}/remove", pair.home.base);
+    call(&mut owner, &remove, args, 57).await;
+    assert_eq!(pair.parts(OWNER).await, opened(&all), "{source}");
     drop(owner);
     pair.stop().await;
 }
@@ -269,12 +295,16 @@ async fn a_page_gets_the_addresses_of_the_instances_it_shows() {
 async fn an_instance_that_a_viewer_cannot_read_keeps_its_address() {
     let mut pair = Pair::start_with("source", DRAWING, DRAWN).await;
     let mut owner = pair.consumer.client(OWNER).await;
-    for (source, n) in [(DRAWING, 40), (WRITING, 60)] {
+    for (source, n) in [(DRAWING, 40), (&editing(DRAWING), 60)] {
         pair.replace_home(&mut owner, n, source).await;
         grant(&mut owner, &pair.home, READER, n + 3).await;
         let far = pair.consumer.install(&mut owner, n + 4, DRAWN).await;
         show(&mut owner, &pair.home.instance, &far.instance, n + 7).await;
-        assert_eq!(pair.parts(READER).await, opened(&[&far.instance]));
+        assert_eq!(
+            pair.parts(READER).await,
+            opened(&[&far.instance]),
+            "{source}"
+        );
         let mut tab = tab(&pair.consumer, READER, &["base", PARTS]).await;
         let at = (far.space(), far.row());
         let reply = subscribe(&mut tab, at, Err(Choice::Public)).await;
@@ -289,19 +319,6 @@ async fn an_instance_that_a_viewer_cannot_read_keeps_its_address() {
 /// nobody.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_private_choice_does_not_open_a_room_by_itself() {
-    use Opening::{Asks, Private};
-    let mut pair = Pair::start_with("source", DRAWING, DRAWN).await;
-    let mut owner = pair.consumer.client(OWNER).await;
-    // The second engine prepares the page of a pattern with a text editor.
-    let editor = |source: &str| {
-        source
-            .replace("type Confidential,", "type Confidential, type Text,")
-            .replace(
-                "type State = {",
-                "type State = {draft: Default<Text, \"\">; ",
-            )
-            .replace("<main>", "<main><cf-code-editor $value={s.draft}/>")
-    };
     // The private list also reaches the pattern that shows each entry.
     let nested = PRIVATE
         .replace(
@@ -311,37 +328,88 @@ async fn a_private_choice_does_not_open_a_room_by_itself() {
         .replace("<section>{row.profile}</section>", "<Frame profile={row.profile}/>");
     let sources = [
         PRIVATE.to_owned(),
-        editor(PRIVATE),
+        editing(PRIVATE),
         GUARDED.to_owned(),
-        editor(GUARDED),
+        editing(GUARDED),
         nested,
     ];
-    for (source, n) in sources.iter().zip((40..).step_by(30)) {
+    let pages = sources.iter().map(|source| private_choice(source));
+    join_all(pages).await;
+}
+
+async fn private_choice(source: &str) {
+    use Opening::{Asks, Private};
+    let mut pair = Pair::start_with("source", DRAWING, DRAWN).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    pair.replace_home(&mut owner, 40, source).await;
+    let home = pair.home.instance.clone();
+    let quiet = pair.neighbor(&mut owner, 44, DRAWN).await;
+    let room = pair.consumer.install(&mut owner, 46, ROOM).await;
+    let near = pair.neighbor(&mut owner, 50, ROOM).await;
+    for (shown, n) in [&quiet, &room.instance, &near].into_iter().zip(52..) {
+        show(&mut owner, &home, shown, n).await;
+    }
+    // Only the owner reads the two spaces, and the choice is the owner's.
+    let (quiet, far, near) = (&quiet, &room.instance, &near);
+    let expected = marked([(Private, quiet), (Private, far), (Private, near)]);
+    assert_eq!(pair.parts(OWNER).await, expected, "{source}");
+
+    grant(&mut owner, &room, READER, 60).await;
+    let expected = marked([(Private, quiet), (Asks, far), (Private, near)]);
+    assert_eq!(pair.parts(OWNER).await, expected, "{source}");
+
+    grant(&mut owner, &pair.home, READER, 61).await;
+    let expected = marked([(Private, quiet), (Asks, far), (Asks, near)]);
+    assert_eq!(pair.parts(OWNER).await, expected, "{source}");
+    // A reader of the board does not see the private list.
+    if source.contains("profiles: PerUser") {
+        assert_eq!(pair.parts(READER).await, [], "{source}");
+    }
+    drop(owner);
+    pair.stop().await;
+}
+
+/// A viewer who may not read a reference sees the rest of the page, also in a
+/// session without the feature.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_reference_leaves_its_place_empty() {
+    let mut pair = Pair::start_with("source", DRAWING, DRAWN).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    for (source, n) in [(HIDDEN, 40), (&editing(HIDDEN), 60)] {
         pair.replace_home(&mut owner, n, source).await;
-        let home = pair.home.instance.clone();
-        let quiet = pair.neighbor(&mut owner, n + 4, DRAWN).await;
-        let room = pair.consumer.install(&mut owner, n + 6, ROOM).await;
-        let near = pair.neighbor(&mut owner, n + 10, ROOM).await;
-        for (shown, n) in [&quiet, &room.instance, &near].into_iter().zip(n + 12..) {
-            show(&mut owner, &home, shown, n).await;
-        }
-        // Only the owner reads the two spaces, and the choice is the owner's.
-        let (quiet, far, near) = (&quiet, &room.instance, &near);
-        let expected = marked([(Private, quiet), (Private, far), (Private, near)]);
+        grant(&mut owner, &pair.home, READER, n + 3).await;
+        let near = pair.neighbor(&mut owner, n + 4, DRAWN).await;
+        show(&mut owner, &pair.home.instance, &near, n + 6).await;
+        let expected = marked([(Opening::Private, &near)]);
         assert_eq!(pair.parts(OWNER).await, expected, "{source}");
-
-        grant(&mut owner, &room, READER, n + 20).await;
-        let expected = marked([(Private, quiet), (Asks, far), (Private, near)]);
-        assert_eq!(pair.parts(OWNER).await, expected, "{source}");
-
-        grant(&mut owner, &pair.home, READER, n + 21).await;
-        let expected = marked([(Private, quiet), (Asks, far), (Asks, near)]);
-        assert_eq!(pair.parts(OWNER).await, expected, "{source}");
-        // A reader of the board does not see the private list.
-        if source.contains("profiles: Confidential") {
-            assert_eq!(pair.parts(READER).await, [], "{source}");
+        assert_eq!(pair.parts(READER).await, [], "{source}");
+        for (viewer, windows, undrawn) in [(OWNER, 1, 0), (READER, 0, 1)] {
+            let mut tab = tab(&pair.consumer, viewer, &["base"]).await;
+            let at = (pair.home.space(), pair.home.row());
+            let first = first(subscribe(&mut tab, at, Ok(pair.page())).await);
+            let ids = &first.dictionaries.identifiers;
+            let drawn = mount_delivery(ids, false).unwrap();
+            assert_eq!(drawn.windows.len(), windows, "{viewer} {source}");
+            // The list of the empty places starts with a mark.
+            let mark = (u32::MAX - 3).to_le_bytes();
+            let at = ids.windows(4).position(|bytes| bytes == mark);
+            let places = at.map_or(0, |at| ids[at + 4]);
+            assert_eq!(places, undrawn, "{viewer} {source}");
         }
     }
+    drop(owner);
+    pair.stop().await;
+}
+
+/// The server draws an instance for the person who may read the reference to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_reference_is_drawn_for_its_reader() {
+    let mut pair = Pair::start_with("source", DRAWING, DRAWN).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    pair.replace_home(&mut owner, 40, PRIVATE).await;
+    let near = pair.neighbor(&mut owner, 44, DRAWN).await;
+    show(&mut owner, &pair.home.instance, &near, 46).await;
+    pair.draws(&[&near]).await;
     drop(owner);
     pair.stop().await;
 }
@@ -352,7 +420,7 @@ async fn a_private_choice_does_not_open_a_room_by_itself() {
 async fn a_private_choice_reaches_the_rooms_inside_a_part() {
     let mut pair = Pair::start_with("source", DRAWING, DRAWN).await;
     let mut owner = pair.consumer.client(OWNER).await;
-    for (source, n) in [(DRAWING, 40), (WRITING, 70)] {
+    for (source, n) in [(DRAWING, 40), (&editing(DRAWING), 70)] {
         pair.replace_home(&mut owner, n, source).await;
         grant(&mut owner, &pair.home, READER, n + 3).await;
         let quiet = pair.neighbor(&mut owner, n + 4, DRAWN).await;
@@ -382,17 +450,22 @@ async fn a_private_choice_reaches_the_rooms_inside_a_part() {
 async fn an_open_page_gets_the_address_of_a_new_instance() {
     let mut pair = Pair::start_with("source", DRAWING, DRAWN).await;
     let mut owner = pair.consumer.client(OWNER).await;
-    for (source, n) in [(DRAWING, 40), (WRITING, 70)] {
+    for (source, n) in [(DRAWING, 40), (&editing(DRAWING), 70)] {
         pair.replace_home(&mut owner, n, source).await;
+        // The space closes the sessions of its editors when it gets a pattern.
+        let near = pair.neighbor(&mut owner, n + 4, DRAWN).await;
         let mut tab = tab(&pair.consumer, OWNER, &["base", PARTS]).await;
         let at = (pair.home.space(), pair.home.row());
         first(subscribe(&mut tab, at, Ok(pair.page())).await);
-        let near = pair.neighbor(&mut owner, n + 4, DRAWN).await;
         show(&mut owner, &pair.home.instance, &near, n + 6).await;
         let wanted = path(&near.to_string());
         let arrived = async {
             loop {
-                let ServerMessage::Frame(frame) = socket::receive(&mut tab).await else {
+                let Message::Binary(bytes) = tab.next().await.unwrap().unwrap() else {
+                    continue;
+                };
+                // The tab also hears of its instances, which it did not ask for.
+                let Ok(ServerMessage::Frame(frame)) = ServerMessage::decode(&bytes) else {
                     continue;
                 };
                 let mut deltas = frame.deltas.iter();
@@ -418,13 +491,7 @@ async fn a_page_gets_the_address_of_an_instance_from_the_home() {
     let home = pair.install_root(&mut owner, 40, OFFERING, true).await;
     let far = pair.consumer.install(&mut owner, 50, DRAWN).await;
     show(&mut owner, &home.instance, &far.instance, 53).await;
-    let editor = WISHING
-        .replace("type Wish}", "type Wish, type Text}")
-        .replace(
-            "type State = {",
-            "type State = {draft: Default<Text, \"\">; ",
-        )
-        .replace("<main>", "<main><cf-code-editor $value={s.draft}/>");
+    let editor = editing(WISHING);
     for (source, n) in [(WISHING, 60), (&editor, 70)] {
         pair.replace_home(&mut owner, n, source).await;
         let parts = pair.parts(OWNER).await;
@@ -446,7 +513,8 @@ async fn a_subscription_to_the_page_of_an_instance_gets_its_view() {
     let at = (pair.home.space(), pair.home.row());
     assert_ne!(pair.page(), ViewId(0));
     let by_name = first(subscribe(&mut tab, at, Err(Choice::Public)).await);
-    let by_view = first(subscribe(&mut tab, at, Ok(pair.page())).await);
+    let mut other = self::tab(&pair.consumer, OWNER, &["base", PARTS]).await;
+    let by_view = first(subscribe(&mut other, at, Ok(pair.page())).await);
     assert_eq!(by_name.rows, by_view.rows);
     // `first` states the view after the plan that it belongs to.
     let ids = by_name.dictionaries.identifiers;

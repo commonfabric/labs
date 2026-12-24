@@ -85,7 +85,7 @@ export const Home = pattern((s: PatternState<State>)=>({
 
 /// A board with a public text and a private one of its own. Another engine
 /// prepares the page of a pattern with a text editor.
-pub(super) const WRITING: &str = r#"
+const WRITING: &str = r#"
 import {pattern, handler, UI, type PatternState, type InstanceRef, type Default, type Text,
     type Confidential, type CurrentPrincipal} from "@commonfabric/pattern-language";
 type Entry = {profile: InstanceRef<{name: string}>};
@@ -275,7 +275,20 @@ pub(super) async fn plan_of(host: &Host, installed: &Installed) -> (ExecutablePl
     (decode_executable(&bytes).unwrap(), hash)
 }
 
+/// The key of a space, which the client that created the space keeps.
+fn kept_key(host: &Host, installed: &Installed) -> Vec<u8> {
+    let kept = format!("journal-{OWNER}/{}.space", hex::encode(installed.space()));
+    std::fs::read(host.dir.path().join(kept)).unwrap()
+}
+
 impl Pair {
+    /// Makes an instance of `source` the home, in a new space on the consumer.
+    pub(super) async fn replace_home(&mut self, owner: &mut Client, n: u8, source: &str) {
+        self.home = self.consumer.install(owner, n, source).await;
+        self.space_key = kept_key(&self.consumer, &self.home);
+        self.plan = plan_of(&self.consumer, &self.home).await;
+    }
+
     /// Starts with the profile on the source.
     async fn start() -> Self {
         Self::start_with("source", HOME, PROFILE).await
@@ -307,9 +320,7 @@ impl Pair {
         let mut local = consumer.client(OWNER).await;
         let home = consumer.install(&mut local, 10, home).await;
         grant(&mut local, &home, READER, 13).await;
-        // The client that created the space keeps its key.
-        let kept = format!("journal-{OWNER}/{}.space", hex::encode(home.space()));
-        let space_key = std::fs::read(consumer.dir.path().join(kept)).unwrap();
+        let space_key = kept_key(&consumer, &home);
         let plan = plan_of(&consumer, &home).await;
         Self {
             cluster,
@@ -522,7 +533,7 @@ impl Pair {
 
     /// Opens the home's page as a browser does, and expects the views of
     /// `instances`, and no other, in its first screen.
-    async fn draws(&self, instances: &[&Address]) {
+    pub(super) async fn draws(&self, instances: &[&Address]) {
         let mut session = self.open_page().await;
         loop {
             let message = session.receive().await;

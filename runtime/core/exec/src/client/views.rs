@@ -2444,6 +2444,38 @@ mod tests {
     }
 
     #[test]
+    fn the_address_of_a_part_replaces_only_its_reference() {
+        let (view, column) = (ViewId(1), 0);
+        let mut image = window(2);
+        for row in &mut image.get_mut(&(view, 0)).unwrap().rows {
+            let reference = Field {
+                value: Some(Stored::Ref(row.id)),
+                labels: vec![Label::default()],
+                ..withheld()
+            };
+            row.fields.insert(column, reference);
+        }
+        let before = image.clone();
+        let id = image[&(view, 0)].rows[1].id;
+        for opening in [Opening::Asks, Opening::Public, Opening::Private] {
+            let part = PartAddress {
+                opening,
+                address: "cf://host/did:key:z/cfrow1:00".into(),
+            };
+            let parts = [((view, id, FieldId(column)), part.clone())];
+            release_parts(&mut image, &parts.into_iter().collect());
+            let rows = &image[&(view, 0)].rows;
+            assert_eq!(rows[0], before[&(view, 0)].rows[0]);
+            let Some(Stored::Opaque(bytes)) = &rows[1].fields[&column].value else {
+                panic!("No address")
+            };
+            assert_eq!(PartAddress::decode(bytes), Some(part));
+        }
+        assert_eq!(PartAddress::decode(&[]), None);
+        assert_eq!(PartAddress::decode(b"\x03cf://host"), None);
+    }
+
+    #[test]
     fn edits_preserve_moves_labels_and_empty_results() {
         let mut image = window(5);
         let mut next = window(4);
