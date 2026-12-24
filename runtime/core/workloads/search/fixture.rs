@@ -129,6 +129,7 @@ impl Space {
             idempotent: true,
             max_retries: 0,
             max_response_bytes: FIRST.dimension * 4,
+            recipient: Default::default(),
         };
         let policy = Binding {
             sink_id: FIRST.sink_id,

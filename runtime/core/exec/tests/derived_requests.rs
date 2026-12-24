@@ -158,6 +158,7 @@ impl Fixture {
                 idempotent: true,
                 max_retries: 0,
                 max_response_bytes: 1024,
+                recipient: Default::default(),
             },
         )]);
         let binding = Binding {

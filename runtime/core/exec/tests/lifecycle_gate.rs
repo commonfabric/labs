@@ -1629,6 +1629,7 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
         idempotent: true,
         max_retries: 0,
         max_response_bytes: 1024,
+        recipient: Default::default(),
     };
     let check = OutboxCheck {
         sinks: &[(sink_id, sink)].into(),

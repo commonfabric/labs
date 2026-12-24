@@ -181,6 +181,7 @@ fn spec(idempotent: bool) -> SinkSpec {
         idempotent,
         max_retries: 0,
         max_response_bytes: 4096,
+        recipient: Default::default(),
     }
 }
 

@@ -431,22 +431,31 @@ struct Reply {
     calls: Vec<(Call, String)>,
 }
 
+fn object(text: &str) -> Option<Vec<(Vec<u16>, Data)>> {
+    let units = text.encode_utf16().collect::<Vec<_>>();
+    match parse_json(&units, &mut Fuel::new(128 << 20), |_, _| Ok(true)).ok()? {
+        Data::Record(fields) => Some(fields),
+        _ => None,
+    }
+}
+
 fn decode(
     bytes: &[u8],
     pending: &Message,
     ingress: u64,
     tools: &BTreeMap<String, Tool<'_>>,
 ) -> Option<Reply> {
-    let units = std::str::from_utf8(bytes)
-        .ok()?
-        .encode_utf16()
-        .collect::<Vec<_>>();
-    let Data::Record(fields) =
-        parse_json(&units, &mut Fuel::new(128 << 20), |_, _| Ok(true)).ok()?
-    else {
-        return None;
-    };
-    let text = string(field(&fields, "text")?)?;
+    let mut fields = object(std::str::from_utf8(bytes).ok()?)?;
+    let mut text = string(field(&fields, "text")?)?;
+    // A service passes on everything that the model wrote as one text. The
+    // prompt asks the model to write such an object.
+    if fields.len() == 1
+        && let Some(written) = object(&text)
+        && let Some(inner) = field(&written, "text")
+    {
+        text = string(inner)?;
+        fields = written;
+    }
     let calls = match field(&fields, "calls") {
         None if fields.len() == 1 => vec![],
         Some(Data::Array(items)) if fields.len() == 2 => {

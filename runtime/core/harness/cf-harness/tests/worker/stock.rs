@@ -15,7 +15,7 @@ use commonfabric_core_kernel::IntegrityAtom;
 use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_server::{
     auth::Auth,
-    connectors::{Harness, Registry, SinkBinding},
+    connectors::{Harness, Registry},
     directory::Directory,
     http::serve,
 };
@@ -393,7 +393,6 @@ export const Work=pattern((s:PatternState<State>)=>{
         enforcer: None,
     };
     let spec = SinkSpec {
-        repeatable: false,
         integrity: vec![stamp.clone()],
         ceiling: readers
             .iter()
@@ -402,24 +401,14 @@ export const Work=pattern((s:PatternState<State>)=>{
         ..spec()
     };
     let mut registry = Registry::default();
+    let queue = Harness {
+        instance,
+        workers: [installed::id(2), installed::id(3)].into(),
+        max_lease_ms: 45_000,
+    };
+    let lifetime = std::time::Duration::from_secs(120);
     registry
-        .register_harness(
-            spec.clone(),
-            Harness {
-                instance,
-                workers: [installed::id(2), installed::id(3)].into(),
-                max_lease_ms: 45_000,
-            },
-            vec![SinkBinding {
-                plan: executable_hash(&plan).unwrap(),
-                effect: *plan.effects.keys().next().unwrap(),
-                name: "harness".into(),
-                site: SITE,
-                grant: GRANT,
-                lifetime: std::time::Duration::from_secs(120),
-                demand_installer: None,
-            }],
-        )
+        .register_harness("harness", lifetime, spec.clone(), queue)
         .unwrap();
     let mut policy = commonfabric_core_server::directory::CreationPolicy {
         record_delegate_authors: scenario == Scenario::Recorded,
@@ -959,11 +948,10 @@ export const Work=pattern((s:PatternState<State>)=>{
             other = outsider.read(&run, Read::default()).await.unwrap();
         }
         if !public {
-            // Only the owner has a grant to send to the harness (LANG-136).
-            assert_eq!(fields(&other)["0"], "policy", "{other}");
-            assert_eq!(fields(&other)["1"], false, "{other}");
+            // The request of this person waits for a harness of their own.
+            assert_eq!(fields(&other)["1"], true, "{other}");
             let queue = worker.read(&requests, Read::default()).await.unwrap();
-            assert_eq!(queue["rows"].as_array().unwrap().len(), 1, "{queue}");
+            assert_eq!(queue["rows"].as_array().unwrap().len(), 2, "{queue}");
         }
     }
     drop(outsider);

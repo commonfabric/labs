@@ -8,7 +8,7 @@ use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
     auth::did,
-    connectors::{OutboxDispatcher, Registry},
+    connectors::{OutboxDispatcher, Registry, Service},
     describe::verb_role,
     directory::{
         CreationPolicy, SpaceId,
@@ -26,10 +26,14 @@ use commonfabric_core_exec::{
     client::{self, BrowserSession},
     eval::{Evaluator, EventOrigin},
     outbox::{OutboxCheck, OutboxRequest, OutboxResponse, ResponseEvent},
+    roles::SpaceRoles,
     runtime::{Change, Destination, Run, WritePolicy, apply_rows, setter_field},
     space_instance::{AdminError, PrincipalId, Role, SpaceInstance},
 };
-use commonfabric_core_ir::{identity::Id, plan::*};
+use commonfabric_core_ir::{
+    identity::{Id, SiteId},
+    plan::*,
+};
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::{Admission, EventTarget, pending_internal},
@@ -649,7 +653,6 @@ impl Live {
             let mut overlays = overlays.into_iter();
             let check = OutboxCheck {
                 sinks: self.application.effects.specs(),
-                subject: did,
             };
             let engine = self
                 .engine
@@ -889,8 +892,8 @@ impl Live {
                 .iter()
                 .any(|&id| {
                     registry
-                        .binding(installed.hash, id, &installed.plan.effects[&id].sink)
-                        .is_some_and(|(sink, _)| registry.is_harness(&sink.sink_id))
+                        .service(&installed.plan.effects[&id].sink)
+                        .is_some_and(|service| registry.is_harness(&service.spec.sink_id))
                 });
         let mut argument_class = self.application.public;
         let mut capture_class = None;
@@ -2265,7 +2268,34 @@ fn verb_access(
     Some((handler, required))
 }
 
+/// Tells requests of one event apart when an effect of another instance, which
+/// can run the same pattern, enqueues them in the same event.
+fn handler_site(instance: [u8; 32], effect: EffectId) -> SiteId {
+    let mut bytes = b"cf.handler-site.v1\0".to_vec();
+    bytes.extend(instance);
+    bytes.extend(effect.0.to_be_bytes());
+    SiteId(commonfabric_core_ir::bundle::content_hash(&bytes))
+}
+
 impl Execution<'_> {
+    /// The service with this name, if it takes requests from this space.
+    fn service<'a>(&self, registry: &'a Registry, name: &Text) -> Result<Service<'a>, ReasonClass> {
+        let roles = self
+            .core
+            .map(|core| SpaceRoles::new(core.store().members()));
+        let reason = match registry.service(name) {
+            Some(service) if roles.is_some_and(|roles| service.spec.serves(&roles)) => {
+                return Ok(service);
+            }
+            Some(_) => "it takes requests only from a space that everybody may read",
+            None => "the server has no service with this name",
+        };
+        // No reason of an event says either of these, so the log does.
+        let name = String::from_utf8_lossy(name.index_key());
+        eprintln!("Refused a request to the service {name:?}: {reason}");
+        Err(ReasonClass::Policy)
+    }
+
     pub(super) fn run(
         &self,
         input: Input<'_>,
@@ -2543,18 +2573,13 @@ impl Execution<'_> {
                 &mut labels,
             )?;
         }
-        let binding = |id: EffectId| {
-            registry
-                .binding(installed.hash, id, &plan.effects[&id].sink)
-                .or_else(|| crate::directory::follow::sink(self.core?, registry, plan, id))
-        };
         for (&id, effect) in &plan.effects {
-            if let Some((sink, _)) = binding(id)
-                && (!effect.repeatable || sink.repeatable)
+            if let Some(service) = registry.service(&effect.sink)
+                && (!effect.repeatable || service.spec.repeatable)
             {
                 let ceiling = labels
                     .intern(commonfabric_core_kernel::Label {
-                        confidentiality: sink.ceiling.clone(),
+                        confidentiality: service.spec.ceiling.clone(),
                         ..Default::default()
                     })
                     .map_err(|_| ReasonClass::Policy)?;
@@ -3621,11 +3646,12 @@ impl Execution<'_> {
                 }
                 Change::Enqueue(id, payload) => {
                     let effect = &plan.effects[id];
-                    let (sink, binding) = binding(*id).ok_or(ReasonClass::Policy)?;
+                    let service = self.service(registry, &effect.sink)?;
+                    let sink = service.spec;
                     let ordinal = ordinals.entry(*id).or_default();
                     requests.push(OutboxRequest {
                         sink_id: sink.sink_id,
-                        site: binding.site,
+                        site: handler_site(instance, *id),
                         ordinal: *ordinal,
                         payload_bytes: if registry.is_harness(&sink.sink_id) {
                             if let Input::Issue(_, rule, ..) = input
@@ -3726,12 +3752,11 @@ impl Execution<'_> {
                             class(&payload.label)?
                         },
                         branch_label: class(&entry.label)?,
-                        grant: binding.grant,
                         // Connectors compare this with the clock.
                         expires_at_ms: event
                             .admitted_at_ms
                             .min(now() as i64)
-                            .checked_add(binding.lifetime.as_millis() as i64)
+                            .checked_add(service.lifetime.as_millis() as i64)
                             .ok_or(ReasonClass::Invalid)?,
                         response_target: EventTarget {
                             instance,
@@ -4126,18 +4151,6 @@ impl Execution<'_> {
                 let label = classes
                     .class_id(joined.class_id())
                     .ok_or(ReasonClass::Policy)?;
-                if !classes.grant(&request.grant).is_some_and(|grant| {
-                    grant.kind == "send"
-                        && grant.resource == request.sink_id
-                        && grant.grantee == commonfabric_core_kernel::Atom::User(did(&actor.0))
-                        && grant.deadline.is_none_or(|end| {
-                            u64::try_from(event.admitted_at_ms).is_ok_and(|t| t < end.millis())
-                        })
-                }) {
-                    return declined(Disposition::Refused {
-                        reason: call::Reason::new(ReasonClass::Policy),
-                    });
-                }
                 overlay
                     .outbox
                     .push(commonfabric_core_store::sequencer::OutboxEntry {
@@ -4285,14 +4298,11 @@ impl Response {
         let Some(installed) = live.installation(id, actor, hash)? else {
             return Ok(None);
         };
-        if !installed.plan.effects.iter().any(|(&id, effect)| {
+        if !installed.plan.effects.values().any(|effect| {
             effect.receiver.0 == self.target.handler
                 && registry
-                    .binding(hash, id, &effect.sink)
-                    .is_some_and(|(sink, binding)| {
-                        sink.sink_id == self.request.sink_id
-                            && binding.grant == self.request.binding.grant
-                    })
+                    .service(&effect.sink)
+                    .is_some_and(|service| service.spec.sink_id == self.request.sink_id)
         }) {
             return Ok(None);
         }
@@ -4703,7 +4713,6 @@ impl Live {
                     .filter(|(site, installer, binding)| {
                         site.receiver == reply.target.handler
                             && *installer == reply.request.principal
-                            && binding.grant == reply.request.binding.grant
                             && binding.sink_id == reply.request.sink_id
                     })
                 })
@@ -5117,7 +5126,6 @@ fn commit_batch(
     let mut prepared = Some((overlay, requests));
     let check = OutboxCheck {
         sinks: registry.specs(),
-        subject: did,
     };
     // A new device grant can start within this coarse execution tick.
     // Check its actual validity at commit, including any durable clock floor.

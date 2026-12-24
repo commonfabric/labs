@@ -19,7 +19,6 @@ use commonfabric_core_store::{
     schema::{RelationKey, Value},
     sequencer::{BatchOptions, EventOverlay, OverlayView, Sequencer},
 };
-use std::collections::BTreeSet;
 
 /// The destination is a local instance of the bundled requests plan.
 /// Workers sign requests on behalf of the originating person.
@@ -234,12 +233,14 @@ impl RequestWrite {
 }
 
 impl Registry {
-    /// Binds a non-repeatable effect to a recoverable, single-insert queue.
+    /// Delivers the agent requests of the effects with this `name` to the queue
+    /// of an instance, instead of keeping them until somebody takes them.
     pub fn register_harness(
         &mut self,
+        name: &str,
+        lifetime: Duration,
         spec: SinkSpec,
         target: Harness,
-        bindings: Vec<SinkBinding>,
     ) -> HostResult<()> {
         if spec.repeatable
             || !spec.idempotent
@@ -252,7 +253,10 @@ impl Registry {
             return Err("Invalid harness binding".into());
         }
         let id = spec.sink_id;
-        self.register_sites(spec, bindings)?;
+        if let Some((queue, _)) = self.names.remove(name) {
+            self.specs.remove(&queue);
+        }
+        self.name(name, lifetime, spec)?;
         self.harnesses.insert(id, target);
         Ok(())
     }
@@ -346,10 +350,7 @@ impl Registry {
         {
             return Ok(Err(ReasonClass::Policy));
         }
-        let check = OutboxCheck {
-            sinks: &self.specs,
-            subject: did,
-        };
+        let check = OutboxCheck { sinks: &self.specs };
         if own {
             // `harness` inserts a missing row while its request is reserved,
             // and the response reads the result's label from this row.
@@ -383,12 +384,14 @@ impl Registry {
 
     pub(crate) fn is_harness(&self, sink: &SinkId) -> bool {
         self.harnesses.contains_key(sink)
+            || self.names.get(AGENTS).is_some_and(|(id, _)| id == sink)
     }
 }
 
 impl OutboxDispatcher {
-    /// A reserved row waits for a worker event. Holding the space writer
-    /// across that wait would prevent the worker from submitting its result.
+    /// Whether each request that is left waits for a worker: a reserved row for
+    /// its event, and a pending request for somebody who takes it. Holding the
+    /// space writer across that wait would keep the worker from doing so.
     pub(crate) fn waiting_for_workers(
         &self,
         registry: &Registry,
@@ -399,11 +402,24 @@ impl OutboxDispatcher {
             let Some(r) = self.outbox.request(id)? else {
                 return Ok(false);
             };
-            if r.state != State::Reserved || !registry.is_harness(&r.sink_id) {
+            if r.state != State::Reserved && registry.harness_queue(&r.sink_id).is_some()
+                || !registry.is_harness(&r.sink_id)
+            {
                 return Ok(false);
             }
             *deadline = Some(deadline.map_or(r.expires_at_ms, |d| d.min(r.expires_at_ms)));
         }
+        Ok(true)
+    }
+
+    /// Ends an agent request that nobody took in time, or whose person may not
+    /// ask any more. Returns `false` while it waits.
+    pub(super) fn waits_for_a_worker(&mut self, request: &Request, now: i64) -> HostResult<bool> {
+        let check = OutboxCheck { sinks: &self.sinks };
+        let Err(reason) = check.verify(self.outbox.store(), request, now) else {
+            return Ok(false);
+        };
+        self.outbox.settle(request, OutboxResponse::Error(reason))?;
         Ok(true)
     }
 
@@ -462,10 +478,7 @@ impl OutboxDispatcher {
         mut request: Request,
         now: i64,
     ) -> HostResult<bool> {
-        let check = OutboxCheck {
-            sinks: &self.sinks,
-            subject: did,
-        };
+        let check = OutboxCheck { sinks: &self.sinks };
         if let Err(reason) = check.verify(self.outbox.store(), &request, now) {
             self.outbox
                 .settle(&request, OutboxResponse::Error(reason))?;

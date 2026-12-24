@@ -2595,7 +2595,7 @@ export const Page = pattern((s: PatternState<State>) => {
         let mut reader = server.connect(1).await;
         let rows = rows(&mut reader, app, view, scope).await;
         // No payer is configured for the model.
-        assert_value(&rows, Value::Text("MissingPayer".into()));
+        assert_value(&rows, Value::Text("MissingService".into()));
     }
     server.stop().await;
 }

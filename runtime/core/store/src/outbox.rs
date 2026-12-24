@@ -393,9 +393,9 @@ pub fn ended(store: &Store, id: RequestId) -> Result<Option<[i64; 2]>> {
     Ok(found.into_iter().next())
 }
 
-/// Whether a dispatcher has installed its tables. A space that never sent a
-/// request can be without them.
-fn dispatches(store: &Store) -> Result<bool> {
+/// Whether the space has the tables for its attempts. The first request
+/// installs them, and so does the first dispatcher.
+pub fn dispatches(store: &Store) -> Result<bool> {
     let tables = store.db().query(
         "SELECT 1 FROM sqlite_schema WHERE type='table'
             AND name IN ('outbox_attempts','outbox_egress')",

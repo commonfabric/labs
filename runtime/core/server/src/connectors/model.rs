@@ -1,16 +1,17 @@
-//! JSON model requests to one configured POST endpoint. A settled response is
-//! a compact JSON object. A stream settles to an object with a single text field.
+//! Model requests in the chat completions format, to one address. An answer
+//! settles as a compact JSON object: the one that the schema of the request asks
+//! for, or `{"text": …}`.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
-use axum::http::{Request, header::CONTENT_TYPE};
+use axum::http::{HeaderName, Request, header::CONTENT_TYPE};
 use commonfabric_core_exec::outbox::{Failure, SinkId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
     Connector, Delivery, Reply,
-    http::{Endpoint, ExchangeFailure, HttpConfig, Response},
+    http::{Endpoint, ExchangeFailure, HttpConfig, Response, reserved},
 };
 
 /// A text turn in a model dialog.
@@ -21,8 +22,8 @@ pub struct Message {
     pub role: String,
 }
 
-/// Serialize with compact serde_json. Supply either a prompt or a dialog.
-/// The optional schema describes a structured output.
+/// The payload of a model effect. Serialize with compact serde_json. Supply
+/// either a prompt or a dialog. The optional schema describes the answer.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ModelRequest {
@@ -42,40 +43,104 @@ pub struct ModelRequest {
     pub system: Option<String>,
 }
 
-/// A provider endpoint and its host-authorized model names.
+impl ModelRequest {
+    /// The body of the chat completions request.
+    fn body(&self) -> Value {
+        let turn = |role: &str, content: &str| json!({ "role": role, "content": content });
+        let system = self.system.iter().map(|text| turn("system", text));
+        let dialog = self.messages.iter().map(|m| turn(&m.role, &m.content));
+        let prompt = self.prompt.iter().map(|text| turn("user", text));
+        let messages: Vec<_> = system.chain(dialog).chain(prompt).collect();
+        let mut body = json!({ "model": self.model, "messages": messages });
+        if let Some(limit) = self.max_tokens {
+            body["max_tokens"] = json!(limit);
+        }
+        if let Some(schema) = &self.schema {
+            let schema = Value::Object(schema.clone());
+            let strict = requires_every_property(&schema);
+            body["response_format"] = json!({
+                "type": "json_schema",
+                "json_schema": { "name": "answer", "schema": schema, "strict": strict },
+            });
+        }
+        if self.stream {
+            body["stream"] = json!(true);
+        }
+        body
+    }
+}
+
+/// Whether a provider can hold the answer to the schema. Providers refuse that
+/// for an object with an optional property.
+fn requires_every_property(schema: &Value) -> bool {
+    let required = schema["required"].as_array().map_or(0, Vec::len);
+    let here = match schema["properties"].as_object() {
+        Some(properties) => properties.len() == required,
+        None => true,
+    };
+    here && match schema {
+        Value::Object(fields) => fields.values().all(requires_every_property),
+        Value::Array(items) => items.iter().all(requires_every_property),
+        _ => true,
+    }
+}
+
+/// An address and the names of the models that a pattern may choose there.
 pub struct ModelConnector {
     endpoint: Arc<Endpoint>,
-    default: String,
-    allowed: BTreeSet<String>,
+
+    /// The first one answers a request that names none.
+    models: Vec<String>,
+
+    /// A header that repeats the name of the model.
+    header: Option<HeaderName>,
 }
 
 impl ModelConnector {
-    /// The default must be a member of the allowed set.
+    /// Needs at least one model.
     pub fn new(
         config: HttpConfig,
-        default: String,
-        allowed: BTreeSet<String>,
+        models: Vec<String>,
+        header: Option<HeaderName>,
     ) -> Result<Self, Failure> {
-        if !allowed.contains(&default)
-            || allowed.iter().any(|s| s.trim().is_empty())
+        let taken = |name: &HeaderName| {
+            name == CONTENT_TYPE
+                || *name == config.idempotency_header
+                || config.headers.contains_key(name)
+                || reserved(name)
+        };
+        if models.is_empty()
+            || models.iter().any(|name| name.trim().is_empty())
             || config.headers.contains_key(CONTENT_TYPE)
+            || header.as_ref().is_some_and(taken)
         {
             return Err(Failure::Destination);
         }
         Ok(Self {
             endpoint: Endpoint::new(config)?,
-            default,
-            allowed,
+            models,
+            header,
         })
     }
 
+    /// Reads a payload that names a model of this service or none.
     fn parse(&self, bytes: &[u8]) -> Option<ModelRequest> {
         let mut input: ModelRequest = serde_json::from_slice(bytes).ok()?;
         if input.prompt.is_some() != input.messages.is_empty() {
             return None;
         }
-        let name = input.model.get_or_insert_with(|| self.default.clone());
-        self.allowed.contains(name).then_some(input)
+        let name = input.model.get_or_insert_with(|| self.models[0].clone());
+        self.models.contains(name).then_some(input)
+    }
+
+    fn request(&self, input: &ModelRequest) -> Option<Request<Vec<u8>>> {
+        let mut request =
+            Request::post(self.endpoint.config.url.path()).header(CONTENT_TYPE, "application/json");
+        if let Some(name) = &self.header {
+            request = request.header(name, input.model.as_deref()?);
+        }
+        let body = serde_json::to_vec(&input.body()).ok()?;
+        request.body(body).ok()
     }
 }
 
@@ -89,13 +154,12 @@ impl Connector for ModelConnector {
     }
 
     fn send(&mut self, delivery: Delivery<'_>) -> Reply {
-        let request = self.parse(delivery.bytes).and_then(|input| {
-            Request::post(self.endpoint.config.url.path())
-                .header(CONTENT_TYPE, "application/json")
-                .body(serde_json::to_vec(&input).ok()?)
-                .ok()
-        });
-        self.endpoint.send(delivery, request, generate)
+        let input = self.parse(delivery.bytes);
+        let structured = input.as_ref().is_some_and(|input| input.schema.is_some());
+        let request = input.and_then(|input| self.request(&input));
+        self.endpoint.send(delivery, request, move |response| {
+            generate(response, structured)
+        })
     }
 
     fn decodes(&self, bytes: &[u8]) -> bool {
@@ -107,15 +171,39 @@ impl Connector for ModelConnector {
     }
 }
 
+/// Encodes an object without spaces.
 fn object(bytes: &[u8]) -> Result<Vec<u8>, ExchangeFailure> {
     let value: Value = serde_json::from_slice(bytes).map_err(|_| ExchangeFailure::DecodeError)?;
-    if !value.is_object() || value.get("error").is_some() {
+    if !value.is_object() {
         return Err(ExchangeFailure::DecodeError);
     }
     serde_json::to_vec(&value).map_err(|_| ExchangeFailure::DecodeError)
 }
 
-async fn generate(mut response: Response) -> Result<Vec<u8>, ExchangeFailure> {
+/// Encodes what the model wrote. An answer to a schema is itself an object.
+fn settled(content: &str, structured: bool) -> Result<Vec<u8>, ExchangeFailure> {
+    if structured {
+        return object(content.as_bytes());
+    }
+    serde_json::to_vec(&json!({ "text": content })).map_err(|_| ExchangeFailure::DecodeError)
+}
+
+/// The text of a chat completion.
+fn completion(bytes: &[u8]) -> Result<String, ExchangeFailure> {
+    let mut value: Value =
+        serde_json::from_slice(bytes).map_err(|_| ExchangeFailure::DecodeError)?;
+    let content = value
+        .pointer_mut("/choices/0/message/content")
+        .map(Value::take);
+    match content {
+        Some(Value::String(content)) if value.get("error").is_none_or(Value::is_null) => {
+            Ok(content)
+        }
+        _ => Err(ExchangeFailure::DecodeError),
+    }
+}
+
+async fn generate(mut response: Response, structured: bool) -> Result<Vec<u8>, ExchangeFailure> {
     if !response.status.is_success() {
         return Err(ExchangeFailure::Transport);
     }
@@ -133,19 +221,17 @@ async fn generate(mut response: Response) -> Result<Vec<u8>, ExchangeFailure> {
             while let Some(part) = response.read().await? {
                 bytes.extend(part);
             }
-            object(&bytes)
+            settled(&completion(&bytes)?, structured)
         }
-        "text/event-stream" | "application/x-ndjson" | "application/ndjson" => {
-            stream(response, mime == "text/event-stream").await
-        }
+        "text/event-stream" => stream(response, structured).await,
         _ => Err(ExchangeFailure::DecodeError),
     }
 }
 
-/// SSE events may span several data lines. Some providers send one bare JSON
-/// record per line with the event-stream media type.
+/// The parts of a streamed completion, each a server-sent event.
 #[derive(Default)]
 struct Stream {
+    /// The data lines of the current event.
     data: String,
     text: Vec<u8>,
     done: bool,
@@ -153,45 +239,30 @@ struct Stream {
 }
 
 impl Stream {
-    async fn line(
-        &mut self,
-        response: &mut Response,
-        line: &[u8],
-        sse: bool,
-    ) -> Result<(), ExchangeFailure> {
+    async fn line(&mut self, response: &mut Response, line: &[u8]) -> Result<(), ExchangeFailure> {
         let line = std::str::from_utf8(line)
             .map_err(|_| ExchangeFailure::DecodeError)?
             .trim_end_matches('\r');
         if line.is_empty() {
             if !self.data.is_empty() {
                 let data = std::mem::take(&mut self.data);
-                self.record(response, &data).await?;
+                self.event(response, &data).await?;
             }
-        } else if sse && let Some(data) = line.strip_prefix("data:") {
+        } else if let Some(data) = line.strip_prefix("data:") {
             if !self.data.is_empty() {
                 self.data.push('\n');
             }
             self.data.push_str(data.strip_prefix(' ').unwrap_or(data));
-        } else if sse
-            && [":", "id:", "event:", "retry:"]
-                .iter()
-                .any(|p| line.starts_with(p))
+        } else if ![":", "id:", "event:", "retry:"]
+            .iter()
+            .any(|field| line.starts_with(field))
         {
-            if line
-                .strip_prefix("event:")
-                .is_some_and(|kind| kind.trim() == "error")
-            {
-                return Err(ExchangeFailure::DecodeError);
-            }
-        } else if self.data.is_empty() {
-            self.record(response, line).await?;
-        } else {
             return Err(ExchangeFailure::DecodeError);
         }
         Ok(())
     }
 
-    async fn record(&mut self, response: &mut Response, data: &str) -> Result<(), ExchangeFailure> {
+    async fn event(&mut self, response: &mut Response, data: &str) -> Result<(), ExchangeFailure> {
         if self.done {
             return Err(ExchangeFailure::DecodeError);
         }
@@ -200,55 +271,37 @@ impl Stream {
             return Ok(());
         }
         let event: Value = serde_json::from_str(data).map_err(|_| ExchangeFailure::DecodeError)?;
-        if event.get("error").is_some() || event["type"] == "error" {
+        if !event["error"].is_null() || !event["choices"].is_array() {
             return Err(ExchangeFailure::DecodeError);
         }
-        let delta = event["textDelta"]
-            .as_str()
-            .or_else(|| event["delta"].as_str())
-            .or_else(|| event["delta"]["text"].as_str())
-            .or_else(|| event["token"].as_str())
-            .or_else(|| event["text"].as_str())
-            .or_else(|| {
-                event
-                    .pointer("/choices/0/delta/content")
-                    .and_then(Value::as_str)
-            });
-        if let Some(delta) = delta {
+        if let Some(part) = event["choices"][0]["delta"]["content"].as_str() {
             self.received = true;
-            response.publish(&mut self.text, delta.as_bytes()).await?;
-        } else if event["type"] != "finish"
-            && !event["choices"][0]["delta"]["role"].is_string()
-            && !event["choices"][0]["finish_reason"].is_string()
-            && !event["usage"].is_object()
-            && event["done"] != true
-        {
-            return Err(ExchangeFailure::DecodeError);
+            response.publish(&mut self.text, part.as_bytes()).await?;
         }
         Ok(())
     }
 }
 
-async fn stream(mut response: Response, sse: bool) -> Result<Vec<u8>, ExchangeFailure> {
+async fn stream(mut response: Response, structured: bool) -> Result<Vec<u8>, ExchangeFailure> {
     let mut stream = Stream::default();
     let mut pending = Vec::new();
     while let Some(part) = response.read().await? {
         for piece in part.split_inclusive(|b| *b == b'\n') {
             if let Some(tail) = piece.strip_suffix(b"\n") {
                 pending.extend_from_slice(tail);
-                stream.line(&mut response, &pending, sse).await?;
+                stream.line(&mut response, &pending).await?;
                 pending.clear();
             } else {
                 pending.extend_from_slice(piece);
             }
         }
     }
-    stream.line(&mut response, &pending, sse).await?;
-    stream.line(&mut response, b"", sse).await?;
+    stream.line(&mut response, &pending).await?;
+    stream.line(&mut response, b"").await?;
     if !stream.received {
         return Err(ExchangeFailure::DecodeError);
     }
     response.flush(&stream.text).await?;
     let text = String::from_utf8(stream.text).map_err(|_| ExchangeFailure::DecodeError)?;
-    serde_json::to_vec(&json!({ "text": text })).map_err(|_| ExchangeFailure::DecodeError)
+    settled(&text, structured)
 }

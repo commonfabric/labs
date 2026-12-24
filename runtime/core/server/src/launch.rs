@@ -1,6 +1,6 @@
 //! Loads an operator deployment and runs its listener until shutdown.
 
-mod sinks;
+mod services;
 
 use crate::{
     HostResult,
@@ -12,9 +12,11 @@ use crate::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
+    collections::BTreeMap,
     env, fs,
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tokio::{net::TcpListener, signal, sync::oneshot};
 
@@ -64,7 +66,10 @@ struct Config {
     creation_file: Option<PathBuf>,
     creation: Option<CreationPolicy>,
     #[serde(default)]
-    sinks: Vec<sinks::Sink>,
+    services: BTreeMap<String, services::Service>,
+
+    /// Ignored. `services` takes its place.
+    sinks: Option<serde_json::Value>,
     #[serde(default)]
     release_by_gesture: bool,
     #[serde(default)]
@@ -281,7 +286,10 @@ pub async fn serve(
         release_by_gesture: config.release_by_gesture,
         skip_for_integrity: config.skip_for_integrity,
     };
-    let sinks = sinks::registries(config.sinks, base, &public)?;
+    if config.sinks.is_some() {
+        eprintln!("The field \"sinks\" of the configuration has no effect. Use \"services\".");
+    }
+    let services = Arc::new(services::registry(config.services, base, &public)?);
     let shutdown = shutdown_signal()?;
     let reload = reload_features(path, auth.sessions())?;
     let signer = auth.deployment.key.clone();
@@ -292,7 +300,7 @@ pub async fn serve(
             .entry(signer.did().to_string())
             .or_insert(policy.default.unwrap_or_default());
         *limit = limit.saturating_add(1);
-        let directory = Directory::with_space_effects(&spaces, policy, sinks)?;
+        let directory = Directory::with_effects(&spaces, policy, services)?;
         crate::directory::system::publish(&directory, &signer)?;
         HostResult::Ok(directory)
     })

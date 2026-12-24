@@ -120,10 +120,10 @@ placeholders that
   an argument, and its components are not read by index. A component that
   is not finite is a fault where the vector is made. A vector value also
   holds its _origin_: for a vector from a sink, the digest of the model and
-  the dimension the sink's binding names (SEARCH-30), and for one from
-  `toVector`, its dimension. The type cannot name these, because a sink is
-  bound after the pattern is compiled, and a vector stored in a field under
-  one binding is still there under the next. Two vectors are compared only
+  the dimension the sink's service names (SEARCH-30), and for one from
+  `toVector`, its dimension. The type cannot name these, because a
+  deployment can change its service after the pattern is compiled, and a
+  vector stored in a field under one service is still there under the next. Two vectors are compared only
   when their origins are equal (SEARCH-23).
 
 ### Tokens
@@ -395,8 +395,8 @@ CREATE VIRTUAL TABLE vectors_2b81 USING vec0(
 - **SEARCH-30.** `embed({ sink, text })` is a request from a derived value
   ([Effects and agents](10-effects-and-agents.md#requests-from-derived-values)).
   Its sink is declared repeatable, and its response type is
-  `Vector<sink>`. The sink's binding names the model and the dimension, and
-  both are part of the request's digest, so binding the sink to another
+  `Vector<sink>`. The sink's service names the model and the dimension, and
+  both are part of the request's digest, so a service with another
   model requests new embeddings and no vector from one model is compared
   with a vector from another.
 - **SEARCH-31.** The per-row derived relation that holds a call site's keys

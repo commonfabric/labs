@@ -540,7 +540,11 @@ impl Read<'_> {
                     self.labels,
                     &session,
                     &self.host.effects,
-                    &|installer| role(installer, &self.roots.roles).is_some_and(Role::can_write),
+                    self.host.installations[&self.policy.instance]
+                        .selection
+                        .directory
+                        .as_ref()
+                        .map(|directory| (self.roots.roles.clone(), directory.creator)),
                 ))
             });
             if let Some(requests) = &requests {

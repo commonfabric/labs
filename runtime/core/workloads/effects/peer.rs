@@ -54,17 +54,26 @@ impl Model {
 
     fn generate(&mut self, request: &Value) -> (String, String) {
         assert_eq!(request["model"], "small");
-        let json_reply = |v: Value| ("application/json".into(), v.to_string());
-        if request.get("schema").is_some() {
-            assert_eq!(request, &super::generate::input());
+        // The model writes its answer as text.
+        let json_reply = |answer: Value| {
+            let message = json!({"role":"assistant","content":answer.to_string()});
+            let body = json!({"choices":[{"message":message}]});
+            ("application/json".into(), body.to_string())
+        };
+        let [system, prompt] = [0, 1].map(|n| request["messages"][n]["content"].as_str().unwrap());
+        if let Some(format) = request.get("response_format") {
+            let input = super::generate::input();
+            assert_eq!(format["json_schema"]["schema"], input["schema"]);
+            assert_eq!(
+                [system, prompt],
+                ["system", "prompt"].map(|key| input[key].as_str().unwrap())
+            );
             self.titles += 1;
             return json_reply(json!({"title":"Monday Plumbing"}));
         }
         self.turns += 1;
-        let rows: Vec<Value> = serde_json::from_str(request["prompt"].as_str().unwrap()).unwrap();
-        let context: Value =
-            serde_json::from_str(request["system"].as_str().unwrap().lines().nth(1).unwrap())
-                .unwrap();
+        let rows: Vec<Value> = serde_json::from_str(prompt).unwrap();
+        let context: Value = serde_json::from_str(system.lines().nth(1).unwrap()).unwrap();
         let handle = context["handles"][0].as_str().unwrap();
         let last = rows.last().unwrap();
         let call = |name: &str| json!({"name":name,"input":"Capture Log","handle":handle});
@@ -79,7 +88,8 @@ impl Model {
                 }
                 let mut body = String::new();
                 for i in 0..CHUNKS {
-                    body.push_str(&format!("data: {}\n\n", json!({"textDelta": part(i)})));
+                    let event = json!({"choices":[{"delta":{"content":part(i)}}]});
+                    body.push_str(&format!("data: {event}\n\n"));
                 }
                 body.push_str("data: [DONE]\n\n");
                 ("text/event-stream".into(), body)
@@ -101,7 +111,7 @@ impl Model {
         assert_eq!(original, &request);
         // Lose the first generation after carrying it out. Only a retry with
         // the same key can obtain this result without paying a second time.
-        if fresh && self.titles == 1 && request.get("schema").is_some() {
+        if fresh && self.titles == 1 && request.get("response_format").is_some() {
             return;
         }
         let header = format!(

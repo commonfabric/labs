@@ -54,6 +54,7 @@ pub fn sinks() -> BTreeMap<Id, SinkSpec> {
             idempotent: true,
             max_retries: 1,
             max_response_bytes: LIMIT,
+            recipient: Default::default(),
         },
     )]
     .into()

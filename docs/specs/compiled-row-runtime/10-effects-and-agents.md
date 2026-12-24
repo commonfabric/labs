@@ -34,8 +34,9 @@ A _sink_ is a named destination outside the engine. A _connector_ is the
 code that reaches it: it holds a credential or waits on a network. Connectors
 are outside the core. The language-model service
 ([provider boundary](../../features/llm-provider-boundary.md)), the fetch
-service ([connector timeouts](../../development/cf.md#bind-a-space-to-a-connector)), and
-the blob service are connectors.
+service, and the blob service are connectors. The operator of a deployment
+[configures](../../development/cf.md#configure-services) its sinks as
+_services_, each under a name.
 
 A sink's declaration holds:
 
@@ -43,18 +44,26 @@ A sink's declaration holds:
 | --- | --- |
 | Name and connector | Which connector handles a request |
 | Request and response types | What the core encodes and decodes at the boundary |
-| Ceiling | The most confidential label a request to this sink may carry. The integrity of a request, such as who typed a text in it, does not count |
+| Recipient | Who learns what the sink receives: the service of the deployment alone, or everyone |
+| Ceiling | The most confidential label a request to this sink may carry. A service has the empty one, which admits a request whose label names no readers. The integrity of a request, such as who typed a text in it, does not count |
 | Response label | The integrity and the confidentiality a response carries, beyond what the request carried |
 | Repeatable | Whether issuing a request again changes nothing outside |
 | Idempotency | Whether the sink honors an idempotency key |
 | Budget class and deadline | What a request is charged to, and when it is abandoned |
 | Largest response | The number of bytes above which a response fails its request |
 
-- **EFFECT-1.** A plan declares each sink it uses by name and types. Which
-  concrete sink a name is bound to in a space is a binding that the
-  installing principal makes, and it is a row like any other binding.
-- **EFFECT-2.** A sink's ceiling is a property of the sink, checked at the
-  boundary. It is not interned as a label class (LABEL-8).
+- **EFFECT-1.** A plan declares each sink it uses by name and types. The name
+  alone finds the service of the deployment, in every space, for every
+  pattern and version. No space, pattern or person needs a grant or a
+  binding of its own. A request whose name has no service is not sent, and
+  its value reads as an error. The identity of a sink is a digest of the
+  service's name, its kind and the response headers it may return, so stored
+  responses stay with the service when its address changes.
+- **EFFECT-2.** A sink's ceiling and its recipient are properties of the sink,
+  checked at the boundary. The ceiling is not interned as a label class
+  (LABEL-8). Data without declared readers has no label that names the readers
+  of its space. So a sink whose recipient is everyone takes requests only from
+  a space that everybody may read, at the commit and again at each attempt.
 - **EFFECT-3.** The core holds no credential. The server host adds the
   credential to a request after the commit that enqueued it is durable.
 - **EFFECT-4.** A response is decoded against the sink's response type where
@@ -104,9 +113,9 @@ firings with no session-event ancestor).
   1. **Commit.** The request row is durable with the batch that wrote it.
   2. **Verify again.** At dispatch the dispatcher checks, against current
      state, that the payload matches its digest, that the payload's label
-     still flows to the sink's ceiling, that the principal's authority and
-     grants still hold, and that the request has not expired or been
-     canceled.
+     still flows to the sink's ceiling, that the sink's recipient may still
+     have requests of this space, that the principal may still write in it,
+     and that the request has not expired or been canceled.
   3. **Reserve.** An attempt record is written and synced (and journaled in
      [SERVER-48](11-server-host.md#configuration-deployment-and-backup)
      before step 4). It binds the endpoint, the payload digest, the
@@ -218,9 +227,10 @@ declares one.
 - **EFFECT-20.** A request value with a consumer and no response row reads
   as pending. The author's expression never observes the difference between
   "not yet issued" and "issued and waiting".
-- **EFFECT-21.** A sink used in a derived value is declared repeatable, and
-  its binding says that requests triggered by demand may be sent to it
-  (D14).
+- **EFFECT-21.** A sink used in a derived value is declared repeatable (D14).
+  A service for models is repeatable, and so is one for web requests that
+  allows `GET`, for the `GET` requests of a page. A service that takes a body
+  at one address is not.
   The compiler rejects a derived value that requests from any other sink,
   and the plan verifier rejects a plan that does. An effect that changes the
   outside world is enqueued by a handler: from a person's event, from a
@@ -300,14 +310,15 @@ declares one.
     same way, and gives `undefined` for a header that the response did not
     have. The values of a repeated header are joined by a comma and a space.
     The compiler refuses any other name.
-  - The sink's binding lists the headers that it may return. A request that
-    lists another one is refused before it is sent, and reads as an error. The
+  - The service lists the headers that it may return. A request that lists
+    another one is refused before it is sent, and reads as an error. The
     connector stores only the headers that the request lists. A response or a
-    refusal that is stored stays as it is, so another list needs a new sink ID.
+    refusal that is stored stays as it is. The list is part of the sink's
+    identity, so another list starts without them (EFFECT-1).
   - Cookies and the headers of HTTP authentication can be in neither list, nor
     can any name that contains `cookie`, `authenticat` or `authoriz`. The
     compiler refuses the request, and the server does not start with such a
-    binding.
+    service.
   - Each byte of a header is the character with the same number, as in the
     `Headers` of the Fetch standard.
   - The status and the headers have the label of the body.
@@ -748,10 +759,11 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   times out, and one that closes its socket: each attempt has a recorded
   outcome, retries follow the sink's policy, and no request is left without a
   state in the database.
-- **T-EFFECT-4. Authority at dispatch.** Between commit and dispatch: a
-  grant is revoked, the principal loses its role, the request is canceled,
-  and the request expires. In each of the four cases nothing is sent and the
-  response is an error.
+- **T-EFFECT-4. Authority at dispatch.** Between commit and dispatch: the
+  space of a request to a sink whose recipient is everyone becomes private,
+  the principal loses its role, the request is canceled, and the request
+  expires. In each of the four cases nothing is sent and the response is an
+  error.
 - **T-EFFECT-5. Demand.** With no consumer, zero requests. A consumer
   appears: one request. A second consumer of the same label class: still
   one. A consumer of another label class: a second request. The consumer
@@ -814,9 +826,9 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   refused, and the dialog shows the refusal.
 - **T-EFFECT-14. Decoding.** A response that does not match the declared
   type yields a response of kind `error` and no value of that type. A header
-  that the request and the binding list arrives, with the values of a repeated
+  that the request and the service list arrives, with the values of a repeated
   one joined. One that the request does not list and `Set-Cookie` do not. A
-  request for a header that the binding does not list is not sent.
+  request for a header that the service does not list is not sent.
 - **T-EFFECT-15. Once.** A generated image: the view is closed and reopened
   during generation, the event that started it is delivered again, and the
   server restarts. The connector records one generation, and the row holds a
@@ -858,7 +870,7 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   request that waits. With `PerUser` around the result type, Ana and Ben each
   get a run on their own harness when each first opens the view, each result
   is in its owner's partition and is shown to its owner alone, and Cy, who
-  never opens it, has none. Dee, who has no grant to send to the harness,
+  never opens it, has none. Dee, who may read the space and not write in it,
   reads the call as pending and then as an error with the refusal's reason,
   and no request row is written for Dee.
 - **T-EFFECT-17. End to end.** For each connector the product ships, one
@@ -960,11 +972,8 @@ supplier's integrity counted.
   looked at again once the workloads run.
 - **What the sink learns.** A sink sees that a request was made and when.
   For a request per viewer it may also learn who looked. Issuing on demand
-  is permitted only for a sink whose binding allows it (EFFECT-21). The
-  default is that a binding states two things, both off unless set: that
-  requests triggered by demand may be sent, and that a request made for
-  one viewer may be sent. What more a binding has to state is looked at
-  again once connectors exist.
+  is permitted only for a repeatable sink (EFFECT-21). Whether a service has
+  to state more is looked at again once connectors exist.
 - **The freshness bucket.** Whether buckets are aligned across call sites or
   offset per call site changes how many requests leave at a boundary, and
   what their timing reveals.
@@ -984,6 +993,6 @@ supplier's integrity counted.
 - **The size of one file, and uploads that resume.** The size bound is
   configuration with no default, and EFFECT-57 sends a file in one
   request.
-- **Binding a sink.** EFFECT-1 makes the binding a row. What a person sees
-  when a pattern asks for a sink the space has not bound is a product
-  decision.
+- **A name without a service.** What a person sees when a pattern asks for a
+  service that the deployment does not have is a product decision. The value
+  reads as an error (EFFECT-1).

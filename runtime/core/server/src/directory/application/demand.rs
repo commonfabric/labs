@@ -1,9 +1,10 @@
-//! Compiled demand uses the subscriber's query context and the installer's
-//! durable send authority. The request row owns coalescing across restarts.
+//! Compiled demand uses the subscriber's query context. The creator of the
+//! instance asks, or an owner of the space. The request row owns coalescing
+//! across restarts.
 
 use super::{BrowserPolicy, Execution, InstancePlan, Live, Peer, ProviderExpiry, Subscription};
 use crate::{
-    HostResult, auth::did, connectors::Registry, directory::CreationPolicy, lifecycle::now,
+    HostResult, connectors::Registry, directory::CreationPolicy, lifecycle::now,
     protocol::ReasonClass, queue::journal,
 };
 use commonfabric_core_exec::{
@@ -17,6 +18,7 @@ use commonfabric_core_exec::{
         native,
     },
     requests::{Asked, Classes, Host},
+    roles::SpaceRoles,
     space_instance::{PrincipalId, SpaceInstance},
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
@@ -98,7 +100,12 @@ pub(super) fn resolve(
 ) -> Option<(Site, PrincipalId, Binding)> {
     let application = &live.application;
     application.verified(Some(live.core.store()), installed, |verified| {
-        resolve_site(verified, instance, id, &application.effects, time)
+        let creator = live.core.instance_creator(Id::from_bytes(instance))?;
+        let roles = SpaceRoles::new(live.core.store().members());
+        let asks = roles.asks_for_pages(creator)?;
+        let (site, binding) =
+            resolve_site(verified, instance, id, &application.effects, asks, time)?;
+        Some((site, asks, binding))
     })
 }
 
@@ -107,32 +114,30 @@ fn resolve_site(
     instance: [u8; 32],
     id: RuleId,
     registry: &Registry,
+    asks: PrincipalId,
     time: i64,
-) -> Option<(Site, PrincipalId, Binding)> {
+) -> Option<(Site, Binding)> {
     let plan = verified.executable();
     let rule = plan.rules.get(&id)?;
     let effect = EffectId(id.0);
     let def = plan.effects.get(&effect)?;
-    let (sink, binding) = registry.binding(verified.hash(), effect, &def.sink)?;
-    let installer = binding.demand_installer?;
-    let site = Site::from_plan(verified, instance, id, &binding.name).ok()?;
+    let service = registry.service(&def.sink)?;
+    let name = std::str::from_utf8(def.sink.index_key()).ok()?;
+    let site = Site::from_plan(verified, instance, id, name).ok()?;
     if !matches!(rule.principal, RulePrincipal::InstalledBy)
-        || !sink.repeatable
-        || site.call_site != binding.site
+        || !service.spec.repeatable
         || plan.relations[&site.relation.relation].scope != Scope::PerSpace
     {
         return None;
     }
     Some((
         site,
-        installer,
         Binding {
-            sink_id: sink.sink_id,
+            sink_id: service.spec.sink_id,
             parameters: vec![],
             allow_demand: true,
-            payer: Some(PayerConfig::Installer(installer)),
-            grant: binding.grant,
-            expires_at_ms: time.checked_add(binding.lifetime.as_millis().try_into().ok()?)?,
+            payer: Some(PayerConfig::Installer(asks)),
+            expires_at_ms: time.checked_add(service.lifetime.as_millis().try_into().ok()?)?,
             debounce_ms: 0,
             max_requests: rule.budget.effects,
             charge_per_request: 0,
@@ -157,11 +162,8 @@ impl Subscription {
         if installed.plan.reply(id).is_some() {
             return None;
         }
-        let (site, installer, binding) = resolve(live, installed, self.instance(), id, time)?;
-        live.core
-            .role(installer)?
-            .can_write()
-            .then_some((id, site, installer, binding))
+        let (site, asks, binding) = resolve(live, installed, self.instance(), id, time)?;
+        Some((id, site, asks, binding))
     }
 
     pub(in crate::directory) fn activation(
@@ -210,9 +212,6 @@ impl Subscription {
             else {
                 continue;
             };
-            if !live.core.role(installer).is_some_and(|r| r.can_write()) {
-                continue;
-            }
             calls.push(Activation {
                 id,
                 site,
@@ -356,12 +355,10 @@ impl Activation {
             &viewer.classes,
             &session,
             &execution.application.effects,
-            &|installer| {
-                execution
-                    .core
-                    .and_then(|core| core.role(installer))
-                    .is_some_and(|role| role.can_write())
-            },
+            execution.core.and_then(|core| {
+                let creator = core.instance_creator(Id::from_bytes(self.site.instance))?;
+                Some((SpaceRoles::new(core.store().members()), creator))
+            }),
         );
         self.waits.set(false);
         let mut arguments = vec![];
@@ -685,7 +682,6 @@ impl Live {
                 let mut outbox = outbox(store)?;
                 let check = OutboxCheck {
                     sinks: self.application.effects.specs(),
-                    subject: did,
                 };
                 if reader.reads() {
                     let report = derived.fire(&mut outbox, &check, queued)?;
@@ -735,7 +731,8 @@ struct Sponsor {
     site: Site,
     sink: SinkSpec,
     installer: Clearance,
-    can_write: bool,
+    /// Whether the service takes requests from this space.
+    served: bool,
     budget: RuleBudget,
     /// The end of the date or period that the request reads. A view that shows
     /// the response does not declare that input.
@@ -764,8 +761,9 @@ impl Requests {
         classes: &commonfabric_core_store::labels::LabelStore,
         caller: &commonfabric_core_exec::cfc::Session,
         effects: &Registry,
-        can_write: &dyn Fn(PrincipalId) -> bool,
+        space: Option<(SpaceRoles, PrincipalId)>,
     ) -> Self {
+        let asks = space.and_then(|(roles, creator)| Some((roles.asks_for_pages(creator)?, roles)));
         let plan = verified.executable();
         let time = (policy.time * 1000) as i64;
         let sponsors = plan
@@ -775,15 +773,17 @@ impl Requests {
                 plan.reply(id).is_some() && !session_binding(plan, policy, rule.query)
             })
             .filter_map(|(&id, rule)| {
-                let (site, installer, binding) =
-                    resolve_site(verified, policy.instance, id, effects, time)?;
+                let (asks, roles) = asks.as_ref()?;
+                let (site, binding) =
+                    resolve_site(verified, policy.instance, id, effects, *asks, time)?;
+                let sink = effects.specs().get(&binding.sink_id)?.clone();
                 Some((
                     id,
                     Sponsor {
                         site,
-                        sink: effects.specs().get(&binding.sink_id)?.clone(),
-                        installer: crate::describe::clearance_at(installer, classes, policy.time),
-                        can_write: can_write(installer),
+                        served: sink.serves(roles),
+                        sink,
+                        installer: crate::describe::clearance_at(*asks, classes, policy.time),
                         budget: rule.budget.clone(),
                         clock: ProviderExpiry::clock(
                             &plan.queries.get(&rule.query)?.inputs,
@@ -848,7 +848,7 @@ impl Requests {
         key: &DerivedRequestKey,
         world: &World,
     ) -> Result<(), &'static str> {
-        let sponsor = self.sponsors.get(&rule).ok_or("MissingPayer")?;
+        let sponsor = self.sponsors.get(&rule).ok_or("MissingService")?;
         let mut counts = self.sent.borrow_mut();
         let count = counts
             .entry(rule)
@@ -872,10 +872,12 @@ impl Host for Requests {
         request: &native::Request,
         labels: &LabelDictionary,
     ) -> Result<DerivedRequestKey, &'static str> {
-        let sponsor = self.sponsors.get(&rule).ok_or("MissingPayer")?;
+        let sponsor = self.sponsors.get(&rule).ok_or("MissingService")?;
+        if !sponsor.served {
+            return Err("Unsupported");
+        }
         let shape = labels.resolve(&request.label).map_err(|_| "Denied")?;
-        if !sponsor.can_write
-            || !self.viewer.allows(shape)
+        if !self.viewer.allows(shape)
             || !sponsor.installer.allows(shape)
             || !super::bindings::portable(shape).is_some_and(|label| sponsor.sink.fits(&label))
         {
@@ -905,7 +907,7 @@ impl Host for Requests {
             .and_then(super::bindings::portable)
             .ok_or("Denied")?;
         let admitted = self.reserve(asked.rule, &asked.key, world);
-        let budget = &self.sponsors.get(&asked.rule).ok_or("MissingPayer")?.budget;
+        let budget = &self.sponsors.get(&asked.rule).ok_or("MissingService")?.budget;
         if budget.effects == 0 {
             return admitted;
         }

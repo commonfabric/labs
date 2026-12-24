@@ -10,7 +10,7 @@ pub mod http;
 pub mod model;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Mutex,
     task::{Context, Poll, Waker},
@@ -18,8 +18,10 @@ use std::{
 };
 
 use commonfabric_core_exec::outbox::{
-    Failure, OutboxCheck, OutboxResponse, RequestId, SinkId, SinkSpec, State, can_resume, recover,
+    Failure, OutboxCheck, OutboxResponse, Recipient, RequestId, SinkId, SinkSpec, State,
+    can_resume, recover,
 };
+use commonfabric_core_kernel::IntegrityAtom;
 use commonfabric_core_store::{
     binding::Store,
     events::{AdmissionConfig, EventAdmission, PrincipalId},
@@ -102,108 +104,146 @@ pub trait Connector {
     }
 }
 
-/// Links a verified plan's effect site to a space-local destination.
-/// A demand rule also needs an explicit sponsor with a live send grant.
-pub struct SinkBinding {
-    pub plan: commonfabric_core_ir::plan::PlanHash,
-    pub effect: commonfabric_core_ir::plan::EffectId,
-    pub name: String,
-    pub site: commonfabric_core_ir::identity::SiteId,
-    pub grant: commonfabric_core_store::labels::GrantId,
-    pub lifetime: Duration,
-    pub demand_installer: Option<PrincipalId>,
+/// Identifies a service in the stored requests of a space. The address is not a
+/// part, so a request that waits goes to the new one after the operator changes
+/// it, and one that was answered is not sent again. A service that is not the
+/// same any more needs another name.
+pub fn service_id(name: &str, kind: &str, response_headers: &BTreeSet<String>) -> SinkId {
+    let parts = (name, kind, response_headers);
+    let bytes = serde_json::to_vec(&parts).expect("the parts of a service are text");
+    commonfabric_core_ir::bundle::content_hash(&[b"service\0".as_slice(), &bytes].concat())
 }
 
-/// Trusted connector bindings for one space. A parked space retains only
-/// configuration. Requests and attempts always come from its own store.
-#[derive(Default)]
+/// The name that the effect of an `agent` call states.
+pub const AGENTS: &str = "harness";
+
+/// What an answer states as its source: the name of the service, and nothing
+/// about who wrote it.
+pub fn answered_by(service: &str) -> IntegrityAtom {
+    IntegrityAtom::PolicyCertified {
+        policy_id: service.into(),
+        enforcer: None,
+    }
+}
+
+/// What a request needs to know about the service that receives it.
+#[derive(Clone, Copy)]
+pub struct Service<'a> {
+    pub spec: &'a SinkSpec,
+
+    /// How long a request may take, including the time that it waits in the
+    /// server.
+    pub lifetime: Duration,
+}
+
+/// The services that the operator configured. Every pattern in every space
+/// reaches them by the name that its effect states. Requests and attempts always
+/// come from the space's own store.
 pub struct Registry {
     harnesses: BTreeMap<SinkId, Harness>,
     specs: BTreeMap<SinkId, SinkSpec>,
     connectors: BTreeMap<SinkId, Mutex<Box<dyn Connector + Send>>>,
-    bindings: BTreeMap<
-        (
-            commonfabric_core_ir::plan::PlanHash,
-            commonfabric_core_ir::plan::EffectId,
-        ),
-        (SinkId, SinkBinding),
-    >,
+    names: BTreeMap<String, (SinkId, Duration)>,
 }
 
+impl Default for Registry {
+    /// The queue of agent requests exists without configuration. A request waits
+    /// there until somebody takes it.
+    fn default() -> Self {
+        let id = service_id(AGENTS, "agent", &BTreeSet::new());
+        let spec = SinkSpec {
+            sink_id: id,
+            ceiling: vec![],
+            integrity: vec![answered_by(AGENTS)],
+            response_confidentiality: vec![],
+            repeatable: false,
+            idempotent: true,
+            max_retries: 0,
+            max_response_bytes: largest_response(),
+            recipient: Recipient::Deployment,
+        };
+        Self {
+            harnesses: BTreeMap::new(),
+            specs: [(id, spec)].into(),
+            connectors: BTreeMap::new(),
+            names: [(AGENTS.into(), (id, AGENT_LIFETIME))].into(),
+        }
+    }
+}
+
+/// How long an agent request waits for somebody who takes it.
+const AGENT_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+
 impl Registry {
-    /// Registers the immutable sink once, with the sites allowed to use it.
+    /// Adds a service under the `name` that effects state.
     pub fn register(
         &mut self,
+        name: &str,
+        lifetime: Duration,
         spec: SinkSpec,
         connector: impl Connector + Send + 'static,
-        bindings: Vec<SinkBinding>,
     ) -> HostResult<()> {
         let id = spec.sink_id;
         if id != connector.sink_id() {
             return Err("Mismatched connector".into());
         }
-        self.register_sites(spec, bindings)?;
+        self.name(name, lifetime, spec)?;
         self.connectors.insert(id, Mutex::new(Box::new(connector)));
         Ok(())
     }
 
-    fn register_sites(&mut self, spec: SinkSpec, bindings: Vec<SinkBinding>) -> HostResult<()> {
+    fn name(&mut self, name: &str, lifetime: Duration, spec: SinkSpec) -> HostResult<()> {
         let id = spec.sink_id;
-        if self.specs.contains_key(&id) || spec.max_response_bytes == 0 {
-            return Err("Invalid or duplicate connector".into());
+        if name.is_empty() || self.names.contains_key(name) || self.specs.contains_key(&id) {
+            return Err(format!("The service {name:?} is configured twice or has no name").into());
+        }
+        if !(1..=i64::MAX as u128).contains(&lifetime.as_millis()) {
+            return Err(format!("The service {name:?} has no valid time limit").into());
         }
         let largest = largest_response();
-        if spec.max_response_bytes > largest {
+        if !(1..=largest).contains(&spec.max_response_bytes) {
             return Err(format!(
-                "`max_response_bytes` of the sink {} is {}, but no response above {largest} \
-                 bytes can be delivered",
-                crate::auth::hex(&id),
+                "The service {name:?} limits an answer to {} bytes. The limit can be from 1 to \
+                 {largest} bytes, because no larger answer can be delivered",
                 spec.max_response_bytes
             )
             .into());
         }
-        let mut sites = self
-            .bindings
-            .values()
-            .map(|(_, b)| b.site)
-            .collect::<std::collections::BTreeSet<_>>();
-        let mut keys = self
-            .bindings
-            .keys()
-            .copied()
-            .collect::<std::collections::BTreeSet<_>>();
-        for binding in &bindings {
-            if binding.name.is_empty()
-                || !keys.insert((binding.plan, binding.effect))
-                || !sites.insert(binding.site)
-                || !(1..=i64::MAX as u128).contains(&binding.lifetime.as_millis())
-                || (binding.demand_installer.is_some() && !spec.repeatable)
-            {
-                return Err("Invalid effect binding".into());
-            }
-        }
         self.specs.insert(id, spec);
-        for binding in bindings {
-            self.bindings
-                .insert((binding.plan, binding.effect), (id, binding));
-        }
+        self.names.insert(name.into(), (id, lifetime));
         Ok(())
     }
 
-    /// Resolves only the installed plan version and declared sink name.
-    pub fn binding(
-        &self,
-        plan: commonfabric_core_ir::plan::PlanHash,
-        effect: commonfabric_core_ir::plan::EffectId,
-        name: &commonfabric_core_ir::plan::Text,
-    ) -> Option<(&SinkSpec, &SinkBinding)> {
-        let (id, binding) = self.bindings.get(&(plan, effect))?;
-        (binding.name.as_bytes() == name.index_key()).then(|| (&self.specs[id], binding))
+    /// Finds the service that an effect names.
+    pub fn service(&self, name: &commonfabric_core_ir::plan::Text) -> Option<Service<'_>> {
+        let (id, lifetime) = self
+            .names
+            .get(std::str::from_utf8(name.index_key()).ok()?)?;
+        Some(Service {
+            spec: &self.specs[id],
+            lifetime: *lifetime,
+        })
     }
 
     /// Exposes the core's policy inputs without exposing credentials.
     pub fn specs(&self) -> &BTreeMap<SinkId, SinkSpec> {
         &self.specs
+    }
+}
+
+/// A service for tests, whose identifier repeats one byte.
+#[cfg(test)]
+pub(crate) fn test_service(id: u8, repeatable: bool) -> SinkSpec {
+    SinkSpec {
+        sink_id: [id; 32],
+        ceiling: vec![],
+        integrity: vec![],
+        response_confidentiality: vec![],
+        repeatable,
+        idempotent: true,
+        max_retries: 0,
+        max_response_bytes: 4096,
+        recipient: Recipient::Deployment,
     }
 }
 
@@ -358,10 +398,7 @@ impl OutboxDispatcher {
             let Some(mut request) = recover(&mut self.outbox, id, &self.sinks)? else {
                 continue;
             };
-            let check = OutboxCheck {
-                sinks: &self.sinks,
-                subject: did,
-            };
+            let check = OutboxCheck { sinks: &self.sinks };
             let verified = check
                 .verify(self.outbox.store(), &request, now)
                 .and_then(|_| {
@@ -577,6 +614,7 @@ impl OutboxDispatcher {
             advanced |= match recover(&mut self.outbox, id, &self.sinks)? {
                 Some(request) => match registry.harnesses.get(&sink) {
                     Some(target) => self.harness(target, request, now)?,
+                    None if registry.is_harness(&sink) => self.waits_for_a_worker(&request, now)?,
                     None => {
                         self.outbox
                             .settle(&request, OutboxResponse::Error(Failure::Destination))?;

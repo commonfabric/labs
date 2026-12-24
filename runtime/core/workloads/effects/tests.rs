@@ -27,8 +27,8 @@ async fn worker(addr: SocketAddr, root: &Path) {
             timeout: Duration::from_secs(30),
             max_response_bytes: LIMIT,
         },
-        "small".into(),
-        ["small".into()].into(),
+        vec!["small".into()],
+        None,
     )
     .unwrap();
     let mut approved = vec![];

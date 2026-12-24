@@ -308,7 +308,7 @@ pub(super) struct Endpoint {
     secrets: Vec<Vec<u8>>,
 }
 
-fn reserved(name: &HeaderName) -> bool {
+pub(super) fn reserved(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
         "host"

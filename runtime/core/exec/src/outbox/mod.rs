@@ -45,9 +45,29 @@ pub struct SinkSpec {
     /// Maximum size of the encoded response. Chunks that only preview it have
     /// the same limit of their own.
     pub max_response_bytes: usize,
+    pub recipient: Recipient,
+}
+
+/// Who learns what a service receives.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Recipient {
+    /// The service alone. An answer depends on nothing that another request sent.
+    #[default]
+    Deployment,
+    /// Others can see what arrives, or read it back later.
+    Everyone,
 }
 
 impl SinkSpec {
+    /// Whether a request may leave a space with these `roles`. Data without
+    /// declared readers has no label that names the readers of its space. So a
+    /// service whose recipient is everyone takes requests only from a space that
+    /// everybody may read.
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/166
+    pub fn serves(&self, roles: &SpaceRoles) -> bool {
+        self.recipient == Recipient::Deployment || roles.everyone_reads()
+    }
+
     pub fn fits(&self, source: &Label) -> bool {
         let ceiling = Label {
             confidentiality: self.ceiling.clone(),
@@ -207,6 +227,7 @@ impl OutboxCheck<'_> {
                 };
                 if sink.sink_id != request.sink_id
                     || !sink.fits(&source)
+                    || !sink.serves(&roles)
                     || !authorized(&roles, PrincipalId(event.principal))
                 {
                     invalid.set(true);
@@ -299,12 +320,14 @@ impl OutboxCheck<'_> {
             .ok_or(Failure::Destination)?;
         let labels = current_labels(store).map_err(|_| Failure::Denied)?;
         let source = source_label(&labels, request.request_label).ok_or(Failure::Denied)?;
+        let roles = SpaceRoles::new(store.members());
         if sink.sink_id != request.sink_id
             || sink.idempotent != request.binding.idempotent
             || sink.repeatable != request.repeatable
             || !sink.fits(&source)
             || sink.stamp(&source) != request.binding.response_label
-            || !authorized(&SpaceRoles::new(store.members()), request.principal)
+            || !sink.serves(&roles)
+            || !authorized(&roles, request.principal)
         {
             return Err(Failure::Denied);
         }

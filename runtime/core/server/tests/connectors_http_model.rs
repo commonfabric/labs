@@ -12,7 +12,8 @@ use std::{
 
 use axum::http::{HeaderMap, HeaderValue, Method, header::AUTHORIZATION};
 use commonfabric_core_exec::outbox::{
-    Failure, OutboxCheck, OutboxRequest, OutboxResponse, RequestId, SinkId, SinkSpec, State,
+    Failure, OutboxCheck, OutboxRequest, OutboxResponse, Recipient, RequestId, SinkId, SinkSpec,
+    State,
 };
 use commonfabric_core_ir::identity::SiteId;
 use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
@@ -67,6 +68,7 @@ fn sinks() -> BTreeMap<SinkId, SinkSpec> {
             idempotent: true,
             max_retries: 0,
             max_response_bytes: 4096,
+            recipient: Default::default(),
         },
     )])
 }
@@ -255,8 +257,8 @@ impl Peer {
     fn model(&self) -> ModelConnector {
         ModelConnector::new(
             self.config("/generate"),
-            "small".into(),
-            BTreeSet::from(["small".into(), "large".into()]),
+            vec!["small".into(), "large".into()],
+            None,
         )
         .unwrap()
     }
@@ -318,7 +320,19 @@ fn generate() -> Vec<u8> {
     br#"{"prompt":"test"}"#.to_vec()
 }
 
-const MODEL_BODY: &[u8] = br#"{"model":"small","prompt":"test"}"#;
+const MODEL_BODY: &[u8] = br#"{"messages":[{"content":"test","role":"user"}],"model":"small"}"#;
+
+/// The event of a stream with this part of the text.
+fn part(text: &str) -> String {
+    let choice = json!({ "delta": { "content": text }, "index": 0 });
+    format!("data: {}\n\n", json!({ "choices": [choice] }))
+}
+
+/// The complete answer of a model.
+fn completion(text: &str) -> String {
+    let message = json!({ "content": text, "role": "assistant" });
+    json!({ "choices": [{ "finish_reason": "stop", "message": message }] }).to_string()
+}
 
 async fn chunk(socket: &mut TcpStream, bytes: &[u8]) {
     socket
@@ -409,19 +423,38 @@ async fn fetch_commits_one_encoded_response_after_a_deduplicated_restart() {
 async fn model_reuses_the_key_on_retry_and_commits_a_canonical_object() {
     let peer = Peer::bind().await;
     let mut connector = peer.model();
-    let mut effect = Effect::commit(generate());
+    let closed = json!({
+        "type": "object", "required": ["a"], "properties": { "a": { "type": "boolean" } },
+    });
+    let payload =
+        json!({ "maxTokens": 9, "prompt": "test", "schema": closed, "system": "Be short" });
+    let expected = json!({
+        "max_tokens": 9,
+        "messages": [
+            { "content": "Be short", "role": "system" },
+            { "content": "test", "role": "user" },
+        ],
+        "model": "small",
+        "response_format": {
+            "json_schema": { "name": "answer", "schema": closed, "strict": true },
+            "type": "json_schema",
+        },
+    });
+    let expected = expected.to_string();
+    let expected = expected.as_bytes();
+    let mut effect = Effect::commit(payload.to_string().into_bytes());
     effect.d.sinks_mut().get_mut(&SINK).unwrap().max_retries = 1;
     effect.dispatch(&mut connector);
-    let (socket, first) = peer.receive(effect.id, "/generate", MODEL_BODY).await;
+    let (socket, first) = peer.receive(effect.id, "/generate", expected).await;
     drop(socket);
     assert_eq!(effect.next(&connector).await, Progress::End);
     let attempt = effect.d.outbox().egress(effect.id, 1).unwrap().unwrap();
     assert_eq!(attempt.response, OutboxResponse::Error(Failure::Closed));
     assert!(attempt.retry);
     effect.dispatch(&mut connector);
-    let (mut socket, second) = peer.receive(effect.id, "/generate", MODEL_BODY).await;
+    let (mut socket, second) = peer.receive(effect.id, "/generate", expected).await;
     assert_eq!(first, second);
-    let body = r#"{ "z": [2], "a": true }"#;
+    let body = completion(r#"{ "z": [2], "a": true }"#);
     socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
     assert_eq!(effect.next(&connector).await, Progress::End);
     assert_eq!(
@@ -432,50 +465,68 @@ async fn model_reuses_the_key_on_retry_and_commits_a_canonical_object() {
 
 #[tokio::test]
 async fn model_streams_labeled_deltas_before_the_next_event_and_settles_once() {
-    for (mime, first, second) in [
-        (
-            "text/event-stream",
-            ": keepalive\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"Hé\"}}]}\r\n\r\n",
-            "data: {\"delta\":\"llo\"}\n\ndata: [DONE]\n\n",
-        ),
-        (
-            "application/x-ndjson",
-            "{\"token\":\"Hé\"}\n",
-            "{\"token\":\"llo\"}\n",
-        ),
-        (
-            "text/event-stream",
-            "{\"type\":\"text-delta\",\"textDelta\":\"Hé\"}\n",
-            "{\"textDelta\":\"llo\"}\n{\"type\":\"finish\"}\n",
-        ),
-    ] {
-        let peer = Peer::bind().await;
-        let mut connector = peer.model();
-        let payload =
-            br#"{"messages":[{"content":"hi","role":"user"}],"model":"large","stream":true}"#;
-        let mut effect = Effect::commit(payload.to_vec());
-        effect.dispatch(&mut connector);
-        let (mut socket, _) = peer.receive(effect.id, "/generate", payload).await;
-        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n").as_bytes()).await.unwrap();
-        let (left, right) = first.as_bytes().split_at(first.find('é').unwrap() + 1);
-        chunk(&mut socket, left).await;
-        chunk(&mut socket, right).await;
-        assert_eq!(
-            effect.next(&connector).await,
-            Progress::Chunk("Hé".as_bytes().to_vec(), label())
-        );
-        chunk(&mut socket, second.as_bytes()).await;
-        assert_eq!(
-            effect.next(&connector).await,
-            Progress::Chunk(b"llo".to_vec(), label())
-        );
-        chunk(&mut socket, b"").await;
-        let bytes = effect.finish(&connector).await;
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).unwrap(),
-            json!({"text":"Héllo"})
-        );
+    let peer = Peer::bind().await;
+    let mut connector = peer.model();
+    let payload = br#"{"messages":[{"content":"hi","role":"user"}],"model":"large","stream":true}"#;
+    let mut effect = Effect::commit(payload.to_vec());
+    effect.dispatch(&mut connector);
+    let (mut socket, _) = peer.receive(effect.id, "/generate", payload).await;
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n";
+    socket.write_all(head.as_bytes()).await.unwrap();
+    let role = r#"data: {"choices":[{"delta":{"role":"assistant"}}]}"#;
+    let first = format!(": keepalive\r\n{role}\r\n\r\n{}", part("Hé"));
+    let (left, right) = first.as_bytes().split_at(first.find('é').unwrap() + 1);
+    chunk(&mut socket, left).await;
+    chunk(&mut socket, right).await;
+    assert_eq!(
+        effect.next(&connector).await,
+        Progress::Chunk("Hé".as_bytes().to_vec(), label())
+    );
+    let usage = r#"data: {"choices":[],"usage":{"total_tokens":2}}"#;
+    let second = format!("{}{usage}\n\ndata: [DONE]\n\n", part("llo"));
+    chunk(&mut socket, second.as_bytes()).await;
+    assert_eq!(
+        effect.next(&connector).await,
+        Progress::Chunk(b"llo".to_vec(), label())
+    );
+    chunk(&mut socket, b"").await;
+    let bytes = effect.finish(&connector).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        json!({"text":"Héllo"})
+    );
+}
+
+/// A gateway can choose the provider by a header.
+#[tokio::test]
+async fn a_header_repeats_the_model_and_an_optional_property_is_not_strict() {
+    let peer = Peer::bind().await;
+    let header = Some("x-model".parse().unwrap());
+    let models = vec!["small".into()];
+    let mut connector = ModelConnector::new(peer.config("/generate"), models, header).unwrap();
+    let schema = json!({ "type": "object", "properties": { "a": { "type": "string" } } });
+    let payload = json!({ "prompt": "test", "schema": schema }).to_string();
+    let mut effect = Effect::commit(payload.into_bytes());
+    effect.dispatch(&mut connector);
+    let (socket, _) = peer.0.accept().await.unwrap();
+    let mut lines = BufReader::new(socket).lines();
+    let mut head = vec![];
+    while let Some(line) = lines
+        .next_line()
+        .await
+        .unwrap()
+        .filter(|line| !line.is_empty())
+    {
+        head.push(line);
     }
+    assert!(head.contains(&"x-model: small".into()), "{head:?}");
+    let length = head
+        .iter()
+        .find_map(|line| line.strip_prefix("Content-Length: "));
+    let mut body = vec![0; length.unwrap().parse().unwrap()];
+    lines.get_mut().read_exact(&mut body).await.unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["response_format"]["json_schema"]["strict"], false);
 }
 
 fn refused(connector: &mut dyn Connector, payload: Vec<u8>, reason: Failure) {
@@ -495,6 +546,25 @@ fn refused(connector: &mut dyn Connector, payload: Vec<u8>, reason: Failure) {
         0
     );
     assert_eq!(effect.outcome(), OutboxResponse::Error(reason));
+}
+
+/// Everybody could read the space when the request was made.
+#[tokio::test]
+async fn a_service_of_everyone_gets_nothing_from_a_space_that_became_private() {
+    let peer = Peer::bind().await;
+    let mut http = peer.http();
+    for reader in [Some(Role::Reader), None] {
+        let mut effect = Effect::commit(fetch());
+        effect.d.sinks_mut().get_mut(&SINK).unwrap().recipient = Recipient::Everyone;
+        let store = effect.d.store_mut();
+        store.set_member(Subject::Everyone, reader).unwrap();
+        effect.dispatch(&mut http);
+        let request = effect.d.outbox().request(effect.id).unwrap().unwrap();
+        assert_eq!(request.attempt > 0, reader.is_some());
+        if reader.is_none() {
+            assert_eq!(effect.outcome(), OutboxResponse::Error(Failure::Denied));
+        }
+    }
 }
 
 #[tokio::test]
@@ -576,12 +646,9 @@ async fn cancellation_closes_an_in_flight_model_stream_and_records_no_partial_re
     let mut effect = Effect::commit(generate());
     effect.dispatch(&mut connector);
     let (mut socket, _) = peer.receive(effect.id, "/generate", MODEL_BODY).await;
-    socket
-        .write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\r\n{\"delta\":\"abc\"}\n",
-        )
-        .await
-        .unwrap();
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+    let response = format!("{head}{}", part("abc"));
+    socket.write_all(response.as_bytes()).await.unwrap();
     assert_eq!(
         effect.next(&connector).await,
         Progress::Chunk(b"abc".to_vec(), label())
@@ -642,16 +709,15 @@ async fn an_http_response_can_be_as_large_as_the_limit() {
 async fn a_streamed_model_response_can_be_as_large_as_the_limit() {
     let peer = Peer::bind().await;
     let mut connector = peer.model();
-    let event = |text: &str| format!("{{\"token\":\"{text}\"}}\n");
-    let around = 2 * event("").len();
+    let around = 2 * part("").len();
     for (size, whole) in [(3072, true), (4096 - around, true), (4097 - around, false)] {
         let mut effect = Effect::commit(generate());
         effect.dispatch(&mut connector);
         let (mut socket, _) = peer.receive(effect.id, "/generate", MODEL_BODY).await;
         let text = "a".repeat(size);
         let (first, second) = text.split_at(size / 2);
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close";
-        let response = format!("{head}\r\n\r\n{}{}", event(first), event(second));
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close";
+        let response = format!("{head}\r\n\r\n{}{}", part(first), part(second));
         socket.write_all(response.as_bytes()).await.unwrap();
         drop(socket);
         while let Progress::Chunk(..) = effect.next(&connector).await {}
@@ -698,17 +764,27 @@ async fn model_rejects_invalid_json_malformed_events_and_reflected_tokens_withou
     let mut connector = peer.model();
     assert!(!connector.decodes(b"[]"));
     assert!(!connector.decodes(br#"{"text":"host-only-token"}"#));
+    let echo = completion("host-only-token");
+    let split = format!("{}{}", part("host-"), part("only-token"));
+    let error = format!(
+        "data: {}\n\n",
+        json!({ "choices": [], "error": "Bearer host-only-token" })
+    );
     for (mime, body) in [
         ("application/json", "broken"),
         ("application/json", "[1,2]"),
-        ("application/json", "{\"error\":\"Bearer host-only-token\"}"),
-        ("application/json", "{\"answer\":\"host-only-token\"}"),
-        ("text/event-stream", "data: {broken}\n\n"),
+        ("application/json", r#"{"error":"Bearer host-only-token"}"#),
         (
-            "application/x-ndjson",
-            "{\"delta\":\"host-\"}\n{\"delta\":\"only-token\"}\n",
+            "application/json",
+            r#"{"choices":[{"message":{"content":null}}]}"#,
         ),
-        ("application/x-ndjson", "{\"unexpected\":true}\n"),
+        ("application/json", &echo),
+        ("text/event-stream", "data: {broken}\n\n"),
+        ("text/event-stream", r#"{"choices":[]}"#),
+        ("text/event-stream", "data: [DONE]\n\n"),
+        ("text/event-stream", &error),
+        ("text/event-stream", &split),
+        ("application/x-ndjson", r#"{"choices":[]}"#),
     ] {
         let mut effect = Effect::commit(generate());
         effect.dispatch(&mut connector);
@@ -764,33 +840,32 @@ fn invalid_bindings_fail_before_connecting() {
     let mut bound = config(url);
     bound.idempotency_header = AUTHORIZATION;
     assert!(HttpConnector::new(bound, vec![Method::GET]).is_err());
-    assert!(
-        ModelConnector::new(
-            config(url),
-            "other".into(),
-            BTreeSet::from(["allowed".into()])
-        )
-        .is_err()
-    );
+    let header = |name: &str| Some(name.parse().unwrap());
+    let one = vec!["small".into()];
+    assert!(ModelConnector::new(config(url), vec![], None).is_err());
+    assert!(ModelConnector::new(config(url), vec![" ".into()], None).is_err());
+    for name in ["authorization", "x-request-key", "content-type", "host"] {
+        assert!(ModelConnector::new(config(url), one.clone(), header(name)).is_err());
+    }
+    assert!(ModelConnector::new(config(url), one, header("x-model")).is_ok());
 }
 
 #[tokio::test]
 async fn a_model_stream_above_the_wire_budget_discards_the_preview() {
     let peer = Peer::bind().await;
     let mut config = peer.config("/generate");
-    config.max_response_bytes = 25;
-    let mut connector =
-        ModelConnector::new(config, "small".into(), BTreeSet::from(["small".into()])).unwrap();
+    config.max_response_bytes = 2 * part("a").len() - 1;
+    let mut connector = ModelConnector::new(config, vec!["small".into()], None).unwrap();
     let mut effect = Effect::commit(generate());
     effect.dispatch(&mut connector);
     let (mut socket, _) = peer.receive(effect.id, "/generate", MODEL_BODY).await;
-    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
-    chunk(&mut socket, b"{\"token\":\"a\"}\n").await;
+    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+    chunk(&mut socket, part("a").as_bytes()).await;
     assert_eq!(
         effect.next(&connector).await,
         Progress::Chunk(b"a".to_vec(), label())
     );
-    chunk(&mut socket, b"{\"token\":\"b\"}\n").await;
+    chunk(&mut socket, part("b").as_bytes()).await;
     assert_eq!(effect.next(&connector).await, Progress::End);
     assert_eq!(effect.outcome(), OutboxResponse::Error(Failure::Decode));
 }

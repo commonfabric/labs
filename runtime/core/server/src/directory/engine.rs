@@ -1909,7 +1909,7 @@ impl Engine {
         }
         core.require_reviews(policy.reviewed_verbs());
         // Recovery also opens a new engine to replay admitted events.
-        core.bind_effects(directory.effects_for(id));
+        core.bind_effects(directory.effects.clone());
         core.bind_columns(directory.columns.clone());
         core.opening_actor(actor);
         core.bind_directory_instances(&space)?;
@@ -3077,7 +3077,9 @@ mod recovery {
         single_response: bool,
     ) -> HostResult<Vec<(usize, usize)>> {
         use super::super::routing::tests::{connect, create_space};
-        use crate::connectors::{Connector, Delivery, Frame, OutboxDispatcher, Registry, Reply};
+        use crate::connectors::{
+            Connector, Delivery, Frame, OutboxDispatcher, Registry, Reply, test_service,
+        };
         use commonfabric_core_exec::outbox::SinkSpec;
         use commonfabric_core_store::events::pending_internal;
 
@@ -3103,16 +3105,16 @@ mod recovery {
         let sent = Silent::default();
         let mut registry = Registry::default();
         let spec = SinkSpec {
-            sink_id: sent.sink_id(),
-            ceiling: vec![],
-            integrity: vec![],
-            response_confidentiality: vec![],
-            repeatable: false,
             idempotent: false,
-            max_retries: 0,
             max_response_bytes: 1,
+            ..test_service(5, false)
         };
-        registry.register(spec, sent.clone(), vec![])?;
+        registry.register(
+            "silent",
+            std::time::Duration::from_secs(60),
+            spec,
+            sent.clone(),
+        )?;
 
         let host =
             crate::lifecycle::Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;

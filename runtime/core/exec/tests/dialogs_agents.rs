@@ -226,6 +226,7 @@ impl Fixture {
                             idempotent: false,
                             max_retries: 0,
                             max_response_bytes: 8192,
+                            recipient: Default::default(),
                         },
                     );
                 }
@@ -624,6 +625,25 @@ fn an_export_with_an_unexpired_deadline_is_refused_and_leaves_a_readable_label()
     assert_eq!(result.text, "Tool refused");
     let labels = LabelStore::open(f.queue().store()).unwrap();
     assert!(labels.label(result.label).is_some());
+}
+
+/// A service that passes on what a model wrote returns one text.
+#[test]
+fn a_dialog_reads_the_calls_in_the_text_that_a_model_wrote() {
+    let call = json!({"name":"send","input":"task"});
+    for (written, shown, calls) in [
+        (json!({"text":"Sent","calls":[call]}), "Sent", 1),
+        (json!({"text":"Sent"}), "Sent", 0),
+        (json!({"note":"Sent"}), r#"{"note":"Sent"}"#, 0),
+    ] {
+        let mut f = Fixture::new();
+        f.start();
+        let id = f.reply(json!({"text":written.to_string()}));
+        let shows = f.rows().iter().filter(|row| row.text == shown).count();
+        assert_eq!(shows, 1, "{written}");
+        let sent = f.run(Action::Dispatch(id)).map_or(0, |r| r.outbox.len());
+        assert_eq!(sent, calls, "{written}");
+    }
 }
 
 #[test]

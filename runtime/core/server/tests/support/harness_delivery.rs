@@ -3,12 +3,15 @@
 
 use super::*;
 use commonfabric_core_client::{Address, Client, Credentials, Entity, Journal, Read};
-use commonfabric_core_exec::space_instance::{Session, SpaceInstance};
+use commonfabric_core_exec::{
+    outbox::SinkSpec,
+    space_instance::{Session, SpaceInstance},
+};
 use commonfabric_core_identity::{Delegation, Kind, Scope};
-use commonfabric_core_kernel::IntegrityAtom;
+use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
 use commonfabric_core_server::{
     auth::Auth,
-    connectors::{Harness, Registry, SinkBinding},
+    connectors::{Harness, Registry},
     directory::{
         Directory,
         system::{REQUESTS, REQUESTS_SOURCE},
@@ -18,6 +21,8 @@ use commonfabric_core_server::{
 use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
 use serde_json::Value as Json;
 use std::sync::Arc;
+
+const SINK: [u8; 32] = [8; 32];
 
 fn origin(readers: &[u8]) -> ExecutablePlan {
     use fixture::*;
@@ -121,7 +126,6 @@ fn origin(readers: &[u8]) -> ExecutablePlan {
 fn install(dir: &Path, plan: &ExecutablePlan) -> ([u8; 32], [u8; 32]) {
     let root = installed::root(dir, 10, &key(1), plan);
     let mut store = Store::open(installed::path(dir, 10)).unwrap();
-    install_grant(&mut store, true);
     let files = SourceFiles {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), REQUESTS_SOURCE.as_bytes().to_vec())].into(),
@@ -299,33 +303,28 @@ async fn listen(dir: &Path, readers: &[u8]) -> Listening {
         enforcer: None,
     };
     let spec = SinkSpec {
-        repeatable: false,
+        sink_id: SINK,
+        ceiling: vec![],
         integrity: vec![stamp.clone()],
         response_confidentiality: readers
             .iter()
             .map(|&n| vec![Atom::User(key(n).did().to_string())])
             .collect(),
-        ..spec()
+        repeatable: false,
+        idempotent: true,
+        max_retries: 0,
+        max_response_bytes: 4096,
+        recipient: Default::default(),
     };
     let mut registry = Registry::default();
+    let queue = Harness {
+        instance,
+        workers: [installed::id(2), installed::id(3)].into(),
+        max_lease_ms: 45_000,
+    };
+    let lifetime = std::time::Duration::from_secs(120);
     registry
-        .register_harness(
-            spec.clone(),
-            Harness {
-                instance,
-                workers: [installed::id(2), installed::id(3)].into(),
-                max_lease_ms: 45_000,
-            },
-            vec![SinkBinding {
-                plan: executable_hash(&plan).unwrap(),
-                effect: EffectId(1),
-                name: "harness".into(),
-                site: SITE,
-                grant: GRANT,
-                lifetime: std::time::Duration::from_secs(120),
-                demand_installer: None,
-            }],
-        )
+        .register_harness("harness", lifetime, spec.clone(), queue)
         .unwrap();
     let directory =
         Directory::with_effects(&dir.join("spaces"), Default::default(), Arc::new(registry))
