@@ -784,13 +784,17 @@ fn a_nested_element_decides_whether_a_value_is_too_deep() {
         (1..=levels).fold(first, |all, i| format!("{all} const a{i} = [a{}];", i - 1))
     };
     // Each has a text of one character 33 levels deep, or an empty array 32. In
-    // the second, `pop` takes the text away, but its depth still counts.
+    // the second, `pop` takes the text away, but its depth still counts. The
+    // length of a list that no method changes would be private in any case.
     let bodies = [
-        format!("{} return a32.length;", nested(r#"text.split("")"#, 32)),
+        format!(
+            "{} const own = [a31]; own.push(a31); return own.length;",
+            nested(r#"text.split("")"#, 31)
+        ),
         format!(
             r#"const none: string[] = []; const own = [none, text.split("")]; own.pop();
-            {} return a31.length;"#,
-            nested("own", 31)
+            {} const all = [a30]; all.push(a30); return all.length;"#,
+            nested("own", 30)
         ),
     ];
     for (body, text, fits) in [
@@ -820,7 +824,7 @@ fn a_nested_element_decides_whether_a_value_is_too_deep() {
         };
         if fits {
             let result = result.as_ref().unwrap();
-            assert_eq!(*result.value, Value::Number(Number::new(1.)), "{body}");
+            assert_eq!(*result.value, Value::Number(Number::new(2.)), "{body}");
             assert_eq!(result.label, app.labels.public(), "{body}");
         } else {
             let fault = commonfabric_core_exec::runtime::FaultObservation {

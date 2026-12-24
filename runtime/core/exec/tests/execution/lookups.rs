@@ -218,7 +218,7 @@ impl Lookup {
             world: &world,
             clearance: alice.clearance(),
             reader: None,
-            library: &BTreeMap::new(),
+            library: &oracle_library(),
             identity: &identity,
             ingress: 1,
         };
