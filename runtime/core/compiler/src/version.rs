@@ -46,6 +46,7 @@ const PLAN_CHANGES: &[&str] = &[
     "Local arrays are changed in place, and arrays and records are read by index and with a rest.",
     "Names in a contract's shape are quoted as JSON.",
     "Casing follows Unicode 18.",
+    "A name in the lock keeps every character of an identifier.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.
