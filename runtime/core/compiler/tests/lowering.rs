@@ -9589,9 +9589,11 @@ export default pattern((s:PatternState<State>)=>({run:run(s)}));
         matches!(&response, CompileResponse::Analyzed { diagnostics, .. } if diagnostics.is_empty()),
         "{response:?}"
     );
+    // An index on the field would not find the rows that lack it.
     let response = compile("note='x'");
     assert!(
-        matches!(&response, CompileResponse::Rejected(errors) if errors[0].rule == "PLAN-61"),
+        matches!(&response, CompileResponse::Analyzed { executable: Some(_), diagnostics, .. }
+            if diagnostics.len() == 1 && diagnostics[0].message.contains("reads every row")),
         "{response:?}"
     );
 }

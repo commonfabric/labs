@@ -898,6 +898,13 @@ impl<'a> Checker<'a, '_> {
     /// is local only when the name always holds the literal record it was
     /// declared with.
     fn assigned(&self, target: &SimpleAssignmentTarget) -> Effect {
+        if let SimpleAssignmentTarget::ComputedMemberExpression(m) = target {
+            let object = m.object.get_inner_expression().span();
+            let place = (self.file.clone(), object.start, object.end);
+            if let Some(T::Array(..)) = self.facts.expressions.get(&place) {
+                return self.changed_array(&m.object);
+            }
+        }
         let (id, member) = match target {
             SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => (&**id, false),
             _ => match target

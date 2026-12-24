@@ -137,6 +137,7 @@ pub(super) fn allocates_collection(op: &Operation) -> bool {
         Operation::ArrayNew { .. }
             | Operation::ArrayConcat { .. }
             | Operation::ArraySlice { .. }
+            | Operation::ArraySplice { .. }
             | Operation::SetValues { .. }
             | Operation::MapEntries { .. }
             | Operation::SetNew { .. }
@@ -1122,6 +1123,7 @@ impl<'a> Lower<'a, '_> {
                     days.trace,
                 ))
             }
+            Binding::Event => self.whole_event(f, s),
             Binding::EventField(name) => self.event_field(f, &name, s),
             Binding::ProtectedComparatorCapture => Err(f.fail(
                 "A comparator in an `Array.from` mapper cannot capture the source `Map` or `Set`.",
@@ -1501,6 +1503,29 @@ impl<'a> Lower<'a, '_> {
             Operation::RowGet { row, field },
             [self.influence(f, name, span, None, true)].into(),
         ))
+    }
+
+    /// The event as a record, for a use that is not a read of one field.
+    fn whole_event(&mut self, f: &mut Frame, span: Span) -> Result<Value> {
+        let checked = self.graph.checked(&f.file, span)?.clone();
+        let ty = self.scalar(&checked)?;
+        let (TypeDef::Record { fields: declared }, Some(given)) =
+            (self.plan.types[ty.0 as usize].clone(), checked.fields())
+        else {
+            return Err(f.fail("read a field of the event"));
+        };
+        let names = self.names[&ty].clone();
+        self.graph.budget.charge(&f.file, 64 * names.len())?;
+        let mut fields = vec![];
+        for (index, name) in (0..).zip(names.iter()) {
+            let value = self.event_field(f, name, span)?;
+            let want = self.read_type(&declared[&index]);
+            let value = self
+                .convert_checked_value(f, value, want, given.get(name).map(|field| &field.ty))
+                .map_err(|error| self.locate(&f.file, span, error))?;
+            fields.push((index, value));
+        }
+        Ok(self.record_of(f, ty, fields))
     }
 
     fn expression(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {

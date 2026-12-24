@@ -624,48 +624,47 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
   "an optional chain in a condition": admitted(
     `type R = { p?: { t: string } | null; b: number };
     type Shape = { kind: "a"; x: string } | { kind: "b"; y: string } | { kind: "c"; z: string };
-    type Pair = [string | undefined, number];
-    function tests(r: R | null, l?: number[], u?: Shape | null, t?: Pair) {
+    function tests(r: R | null, u: Shape | null | undefined) {
       let found = "";
       if (r?.p?.t === "k") found += "a" + r.p.t + String(r.b);
       if (r?.p?.t) found += "b" + r.p.t;
       if (r?.p === null) found += "c" + String(r.b);
       if (r?.p !== undefined) found += "d" + String(r.b);
-      if (l?.length) found += "e" + String(l.length);
       if (u) found += "f" + u.kind;
       if (u?.kind === "a") found += "g" + u.x;
       if (u?.kind === "a" || u?.kind === "b") found += "h";
       else found += u ? "i" + u.z : "j";
-      if (t?.[0]) found += "k" + t[0] + String(t.length);
-      if (!t?.[0] || t[1] > 1) found += "l";
-      return found + (r?.p?.t === "k" ? "yes" : "no") + String(t?.[1] ?? 0) + String(t?.length ?? 0);
+      return found + (r?.p?.t === "k" ? "yes" : "no");
+    }
+    function inside(l: number[] | undefined, t: [string | undefined, number] | undefined) {
+      let found = "";
+      if (l?.length) found += "a" + String(l.length);
+      if (t?.[0]) found += "b" + t[0] + String(t.length);
+      if (!t?.[0] || t[1] > 1) found += "c";
+      return found + String(t?.[1] ?? 0) + String(t?.length ?? 0);
     }
     export function probe() {
       const found = "b".match(/(a)?b/), none = "x".match(/(a)?b/), all = "ab".match(/(a)?b/);
       const groups = [found, none, all].map((m) => !m?.[1] ? m?.[0] ?? "none" : m[1] + m[0]);
       const rows: R[] = [{ b: 1 }, { p: { t: "k" }, b: 2 }];
       const wanted = rows.find((row) => row.b === 3);
+      const given: [R | null, Shape | null][] = [
+        [null, null], [{ b: 1 }, null], [{ p: null, b: 2 }, { kind: "c", z: "z" }],
+        [{ p: { t: "k" }, b: 3 }, { kind: "a", x: "x" }], [{ p: { t: "" }, b: 4 }, { kind: "b", y: "y" }],
+      ];
       return {
         groups, wanted: wanted?.p?.t === "k" ? "yes" : "no",
         rows: rows.map((row) => row.p?.t === "k" ? "yes" : "no"),
-        tests: [
-          tests(null, undefined, undefined, undefined), tests({ b: 1 }, [], null, [undefined, 1]), tests({ p: null, b: 2 }, [1], { kind: "c", z: "z" }, undefined),
-          tests({ p: { t: "k" }, b: 3 }, [1, 2], { kind: "a", x: "x" }, ["t", 2]),
-          tests({ p: { t: "" }, b: 4 }, undefined, { kind: "b", y: "y" }, ["", 5]),
-        ],
+        tests: given.map(([r, u]) => tests(r, u)),
+        lists: [inside([1, 2], ["t", 2]), inside([], ["", 5]), inside(undefined, undefined)],
       };
     }`,
     {
       groups: ["b", "none", "aab"],
       wanted: "no",
       rows: ["no", "yes"],
-      tests: [
-        "jlno00",
-        "jlno12",
-        "c2d2e1fcizlno00",
-        "ak3bkd3e2fagxhkt2lyes22",
-        "d4fbhlno52",
-      ],
+      tests: ["jno", "jno", "c2d2fcizno", "ak3bkd3fagxhyes", "d4fbhno"],
+      lists: ["a2bt2c22", "c52", "c00"],
     },
   ),
   "a tagged union after a test for another tag": admitted(

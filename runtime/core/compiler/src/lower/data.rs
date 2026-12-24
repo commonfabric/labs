@@ -939,18 +939,10 @@ impl<'a> Lower<'a, '_> {
             }
             BindingPattern::ObjectPattern(o) => {
                 for prop in &o.properties {
-                    let name = prop
-                        .key
-                        .static_name()
-                        .filter(|_| !prop.computed)
-                        .ok_or_else(|| {
-                            self.graph.error(
-                                &f.file,
-                                prop.span,
-                                "PLAN-61",
-                                "expected a named property",
-                            )
-                        })?;
+                    let name = prop.key.static_name().ok_or_else(|| {
+                        self.graph
+                            .error(&f.file, prop.span, "PLAN-61", "expected a named property")
+                    })?;
                     let value = self.member(f, v.clone(), &name, prop.span)?;
                     self.bind_value(f, &prop.value, value)?;
                 }
@@ -1193,7 +1185,6 @@ impl<'a> Lower<'a, '_> {
                     let name = p
                         .key
                         .static_name()
-                        .filter(|_| !p.computed)
                         .ok_or_else(|| f.fail("expected a named property"))?;
                     let Some(index) = self.names[&ty].iter().position(|n| n == &name) else {
                         if self.undefined(f, &p.value) {
