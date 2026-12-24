@@ -204,7 +204,8 @@ impl super::CreationPolicy {
         self.surface(plan, verb.0, None).is_some()
     }
 
-    /// The exported verbs for which the deployment configured a surface.
+    /// The exported verbs for which the deployment configured a surface. The
+    /// decisions on agent proposals, which `reviews` includes, are not in it.
     pub(super) fn reviewed_verbs(&self) -> BTreeSet<(PlanHash, VerbId)> {
         let verbs = self.reviewed_actions.iter();
         let verbs = verbs.filter(|surface| surface.kind == SurfaceKind::Verb);

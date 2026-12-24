@@ -161,6 +161,9 @@ async fn exercise(kind: Call) {
     };
     let policy = serde_json::json!({ "reviewed_actions": reviewed });
     let policy = serde_json::from_value(policy).unwrap();
+    fs::create_dir_all(dir.path().join("spaces")).unwrap();
+    let parking = r#"{"idle_ms":0,"sweep_ms":10}"#;
+    fs::write(dir.path().join("spaces/parking.json"), parking).unwrap();
     let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
     let (mut sender, first) = connect_root(addr, parent, 1).await;
     let mut expected = 1u32.to_le_bytes().to_vec();

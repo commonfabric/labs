@@ -3467,9 +3467,9 @@ export const Page=pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-// LABEL-38. A field that only a reviewed press may write keeps its value when a
-// page in the same space calls the verb that writes it. A call that writes
-// nothing needs no review.
+// T-LABEL-38. A field that only a reviewed press may write keeps its value when
+// a page in the same space calls the verb that writes it. A call that does not
+// write that field commits.
 #[tokio::test]
 async fn a_button_does_not_write_a_field_that_needs_a_reviewed_press() {
     let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
@@ -3483,7 +3483,10 @@ async fn a_button_does_not_write_a_field_that_needs_a_reviewed_press() {
     let signer = Signer::with(&source, &mut owner, space, board).await;
     let mut page = signer.page(&server, 1).await;
     let pressed = signer.press(&mut page, board, 31).await;
-    assert!(matches!(pressed, Outcome::Refused { .. }), "{pressed:?}");
+    assert!(
+        matches!(&pressed, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+        "{pressed:?}"
+    );
     let last = lock.views.active["entry#Page.last"];
     let unsigned = rows(&mut owner, board, last, None).await;
     assert_value(&unsigned, text("none"));
