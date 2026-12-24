@@ -2904,6 +2904,26 @@ fn constant_sink(tag: &Text, name: &Text, value: &Literal, native: bool) -> bool
     }
 }
 
+/// Accepts up to eight calls in the notation of SVG, whose numbers have no unit.
+fn drawing_transform(text: &str) -> bool {
+    let separator = |c: char| c.is_ascii_whitespace() || c == ',';
+    let mut calls: Vec<_> = text.split(')').collect();
+    calls.pop().is_some_and(|end| end.chars().all(separator))
+        && (1..=8).contains(&calls.len())
+        && calls.iter().all(|call| {
+            let Some((name, values)) = call.trim_start_matches(separator).split_once('(') else {
+                return false;
+            };
+            let mut values = values.split(separator).filter(|v| !v.is_empty());
+            let count = values.clone().count();
+            (match name {
+                "translate" | "scale" => matches!(count, 1 | 2),
+                "rotate" => matches!(count, 1 | 3),
+                _ => false,
+            }) && values.all(is_svg_number)
+        })
+}
+
 /// Whether an element belongs to a drawing. None of them is an HTML element.
 pub fn drawing_element(tag: &Text) -> bool {
     matches!(
@@ -2962,6 +2982,7 @@ pub fn drawing_attribute(name: &Text, value: &Literal) -> Option<bool> {
                 n > 0 && n.is_multiple_of(2)
             }) && values.all(is_svg_number)
         }
+        b"transform" => drawing_transform(text),
         b"d" => {
             text.starts_with(['M', 'm'])
                 && text.bytes().all(|b| {

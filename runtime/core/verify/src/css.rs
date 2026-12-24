@@ -74,6 +74,8 @@ fn property(name: &str) -> bool {
         "text-overflow",
         "text-transform",
         "top",
+        "transform",
+        "transform-origin",
         "transition",
         "user-select",
         "vertical-align",
@@ -147,6 +149,98 @@ fn arithmetic(mut s: &str) -> bool {
             _ => return false,
         }
         s = &s[1..];
+    }
+}
+
+/// Accepts a finite CSS number. A browser ignores one that ends in a dot.
+pub(crate) fn finite(s: &str) -> bool {
+    let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let mantissa = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, power)) if digits(power.strip_prefix(['+', '-']).unwrap_or(power)) => {
+            mantissa
+        }
+        Some(_) => return false,
+        None => unsigned,
+    };
+    number(mantissa) && s.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+/// Accepts a number with one of the units. Zero needs no unit.
+fn quantity(s: &str, units: &[&str]) -> bool {
+    let lower = s.to_ascii_lowercase();
+    units
+        .iter()
+        .any(|unit| lower.strip_suffix(unit).is_some_and(finite))
+        || finite(s) && s.parse() == Ok(0f64)
+}
+
+fn length(s: &str) -> bool {
+    const UNITS: &[&str] = &[
+        "%", "px", "em", "rem", "ch", "ex", "vw", "vh", "vmin", "vmax", "dvh", "dvw", "pt",
+    ];
+    quantity(s, UNITS)
+}
+
+/// Accepts a length or a calculation of one.
+fn distance(s: &str) -> bool {
+    length(s)
+        || s.starts_with("calc(")
+            && !s.contains("var(")
+            && reduce(s, false, false, 0).as_deref() == Some("1")
+}
+
+/// Accepts up to eight calls in the plane. Each call takes one argument, or two
+/// where the axes differ.
+fn transform(s: &str) -> bool {
+    if s == "none" {
+        return true;
+    }
+    let mut rest = s;
+    for count in 0.. {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if rest.is_empty() {
+            return count > 0;
+        }
+        let Some((name, tail)) = rest.split_once('(') else {
+            return false;
+        };
+        let mut nesting = 1;
+        let end = tail.bytes().position(|b| {
+            nesting += i32::from(b == b'(') - i32::from(b == b')');
+            nesting == 0
+        });
+        let Some(end) = end else { return false };
+        let (two, accepts): (bool, fn(&str) -> bool) = match name {
+            "translate" => (true, distance),
+            "translateX" | "translateY" => (false, distance),
+            "scale" => (true, finite),
+            "scaleX" | "scaleY" => (false, finite),
+            "rotate" => (false, |s| quantity(s, &["deg", "turn", "rad"])),
+            _ => return false,
+        };
+        let mut arguments = tail[..end]
+            .split(',')
+            .map(|s| s.trim_matches(|c: char| c.is_ascii_whitespace()));
+        if count == 8 || arguments.clone().count() > 1 + usize::from(two) || !arguments.all(accepts)
+        {
+            return false;
+        }
+        rest = &tail[end + 1..];
+    }
+    false
+}
+
+/// Accepts one or two places. A keyword names the axis it belongs to.
+fn transform_origin(s: &str) -> bool {
+    let across = |s: &str| matches!(s, "left" | "center" | "right");
+    let down = |s: &str| matches!(s, "top" | "center" | "bottom");
+    let mut words = s.split_ascii_whitespace();
+    match (words.next(), words.next(), words.next()) {
+        (Some(one), None, None) => across(one) || down(one) || length(one),
+        (Some(a), Some(b), None) => {
+            (across(a) || length(a)) && (down(b) || length(b)) || down(a) && across(b)
+        }
+        _ => false,
     }
 }
 
@@ -297,6 +391,8 @@ fn safe_value(name: &str, value: &str) -> bool {
             return digits(magnitude) && magnitude.parse::<u16>().is_ok_and(|n| n <= 1000);
         }
         "transition" => return transition(value),
+        "transform" => return transform(value),
+        "transform-origin" => return transform_origin(value),
         "cursor" => {
             return matches!(
                 value,
@@ -409,4 +505,24 @@ fn literal_color(value: &str) -> bool {
     ) || value.strip_prefix('#').is_some_and(|hex| {
         matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_style;
+
+    #[test]
+    fn transforms_have_the_values_that_the_renderer_accepts() {
+        // The client's test reads the same list.
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../vectors/css.json")).unwrap();
+        for (property, values) in vectors.as_object().unwrap() {
+            for (key, valid) in [("accepted", true), ("refused", false)] {
+                for value in values[key].as_array().unwrap() {
+                    let style = format!("{property}: {}", value.as_str().unwrap());
+                    assert_eq!(safe_style(&style), valid, "{style:?}");
+                }
+            }
+        }
+    }
 }
