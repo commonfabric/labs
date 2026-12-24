@@ -1,6 +1,6 @@
 //! Admission of immutable delivery batches at the server release boundary.
 use super::*;
-use crate::{VerifiedPlan, cfc};
+use crate::{RowKey, VerifiedPlan, cfc};
 use commonfabric_core_kernel::Label;
 use std::collections::BTreeSet;
 use std::sync::Arc;
