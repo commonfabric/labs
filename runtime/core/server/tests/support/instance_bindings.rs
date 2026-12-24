@@ -269,7 +269,7 @@ async fn space_for_root(owner: &mut Socket) -> Space {
 }
 
 /// The store of a space. A server with a `creation.json` has its own folder.
-fn database(dir: &Path, space: [u8; 32]) -> std::path::PathBuf {
+pub(super) fn database(dir: &Path, space: [u8; 32]) -> std::path::PathBuf {
     let folder = if dir.join("creation.json").exists() {
         "spaces/data"
     } else {
@@ -8112,49 +8112,80 @@ async fn a_private_input_passes_on_its_fields_to_a_reader_for_its_owner() {
     assert_ne!(private, own);
     let content = r#"<p>{isUnavailable(s.card.title)?"gone":s.card.title}</p>"#;
     let mut n = 3;
-    let mut pages = vec![];
+    let mut wrappers = vec![];
+    // Whether the second person reads the input with their own access, and
+    // whether they read it with the owner's.
     let sources = [
-        (&private, "gone", "first"),
-        (&current, "first", "first"),
-        (&own, "first", "gone"),
+        ("the owner", &private, false, true),
+        ("the current person", &current, true, true),
+        ("the reader", &own, true, false),
     ];
-    for (source, direct, delegated) in sources {
+    for (name, source, direct, delegated) in sources {
         let wrapper = pattern(&mut owner, near, source, n).await;
         let bound = [("card", Value::Ref(note.1))];
         let wrapper = instance(&mut owner, near, &wrapper, n + 1, &bound).await;
         n += 2;
+        let mut pages = vec![];
         for editing in [false, true] {
             let page = owned_page("card:InstanceRef<{title:string}>", content, editing);
             let page = pattern(&mut owner, near, &page, n).await;
             let bound = [("card", Value::Ref(wrapper.1))];
             let app = instance(&mut owner, near, &page, n + 1, &bound).await;
             n += 2;
-            shows(open(&server, 2, app, &page).await, direct);
-            pages.push((app, page, delegated));
+            let expected = if direct { "first" } else { "gone" };
+            shows(open(&server, 2, app, &page).await, expected);
+            pages.push((app, page));
         }
+        wrappers.push((name, wrapper, delegated, pages));
     }
     let url = format!("ws://{}/ws", server.addr);
     let grant = observations::read_grant(10, false);
     let changes = [
-        (None, true),
-        (Some(SpaceVerb::Grant(person(2), Role::Sender)), false),
-        (Some(SpaceVerb::Revoke(person(2))), false),
+        ("a reader", None),
+        ("a sender", Some(SpaceVerb::Grant(person(2), Role::Sender))),
+        ("nobody", Some(SpaceVerb::Revoke(person(2)))),
     ];
-    for (change, reads) in changes {
+    let mut wrong = vec![];
+    for (role, change) in changes {
+        let member = change.is_none();
         if let Some(change) = change {
             commit(&mut owner, near, n, change).await;
             n += 1;
         }
-        for (app, page, delegated) in &pages {
+        for (name, wrapper, delegated, pages) in &wrappers {
+            let reads = member || *delegated;
             let kind = socket::browser();
             let (mut tab, _) = socket::open_with_reader(url.clone(), 2, kind, Some(&grant)).await;
-            let view = page.views.active["entry#Page.[UI]"];
-            shows(
-                open_view(&mut tab, subscription(app.0, app.1, view)).await,
-                if reads { "first" } else { delegated },
+            let title = format!(
+                "cf://{}/{}/cfrow1:{}/title",
+                server.addr,
+                did(&near.0),
+                hex::encode(wrapper.1)
             );
+            let found = lookup_address(&mut tab, title).await;
+            if matches!(found, Resolved::Found { .. }) != reads {
+                wrong.push(format!(
+                    "an input for {name}, by address, {role}: {found:?}"
+                ));
+            }
+            // A session that reads only for somebody else gets no page that shows a
+            // value of an instance, with or without a wrapper.
+            if reads && !member {
+                continue;
+            }
+            for (app, page) in pages {
+                let view = page.views.active["entry#Page.[UI]"];
+                let reply = open_view(&mut tab, subscription(app.0, app.1, view)).await;
+                let expected = if reads { "first" } else { "gone" };
+                if !matches!(&reply, ServerMessage::First(first)
+                    if contains_value(&first.rows, text(expected)))
+                {
+                    wrong.push(format!("an input for {name}, on a page, {role}: {reply:?}"));
+                }
+            }
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
 }
 

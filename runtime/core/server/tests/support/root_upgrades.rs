@@ -877,8 +877,7 @@ async fn check_link(card: &str, public: bool) {
 pub(super) fn label_link(dir: &Path, app: Space, lock: &PlanLock, class: u32) {
     use commonfabric_core_ir::plan::{InputId, RelationId};
     use commonfabric_core_store::{binding::Store, instances::Source, schema::RelationKey};
-    let database = sharded_path(&dir.join("directory/data"), app.0).join("space.sqlite");
-    let mut store = Store::open(database).unwrap();
+    let mut store = Store::open(super::instance_bindings::database(dir, app.0)).unwrap();
     let (root, slot) = (Id::from_bytes(app.1), InputId(input(lock, "card")));
     let relation = RelationId(lock.relations.active["entry#Page/PerSpace"]);
     let (mut bindings, rows) = store
