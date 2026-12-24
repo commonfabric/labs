@@ -85,6 +85,10 @@ pub enum Change {
     Refused {
         event: Option<Vec<u8>>,
     },
+    /// A handler refused its gesture in the browser with this message.
+    Threw {
+        text: Text,
+    },
 }
 
 /// Templates are registered before the DOM changes in the same batch.

@@ -602,6 +602,26 @@ describe("DATA-89", () => {
   });
 });
 
+describe("browserCoreCodec.decodeSubmit", () => {
+  it("gives the message of a handler that refused in the browser", () => {
+    const write = new FrameWriter("payload");
+    write.u32(0);
+    write.u32(1);
+    write.u8(11);
+    write.text("The list is full.");
+    write.u8(0);
+    const { changes, event } = abi.browserCoreCodec.decodeSubmit(
+      write.finish(),
+    );
+    expect(event).toBeUndefined();
+    expect(changes).toEqual([{
+      kind: "Refused",
+      event: undefined,
+      reason: { class: "handler", detail: "The list is full." },
+    }]);
+  });
+});
+
 describe("browserCoreCodec.encodeGesture", () => {
   const gesture = (payload: Record<string, unknown>) =>
     ({
