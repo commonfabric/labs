@@ -546,6 +546,27 @@ impl Frame {
         });
     }
 
+    /// What a pattern `{ name }` for `b` binds.
+    fn part(&self, b: &Binding, name: &str) -> Result<Binding> {
+        Ok(match b {
+            Binding::Dialog(m) => m
+                .get(name)
+                .cloned()
+                .ok_or_else(|| self.fail("unknown dialog output"))?,
+            Binding::State => Binding::Field(name.into()),
+            Binding::Row(rel, row) => Binding::Column(*rel, *row, name.into()),
+            Binding::Context => Binding::ContextField(name.into()),
+            Binding::Event => Binding::EventField(name.into()),
+            Binding::EventField(root) => Binding::EventPath(root.clone(), vec![name.into()]),
+            Binding::EventPath(root, path) => {
+                let mut path = path.clone();
+                path.push(name.into());
+                Binding::EventPath(root.clone(), path)
+            }
+            _ => return Err(self.fail("destructure the event or state parameter")),
+        })
+    }
+
     pub fn bind(&mut self, p: &BindingPattern, b: Binding) -> Result<()> {
         match p {
             BindingPattern::BindingIdentifier(id) => {
@@ -554,34 +575,6 @@ impl Frame {
                     .get()
                     .ok_or_else(|| self.fail("missing lexical binding"))?;
                 self.env.insert((self.file.clone(), s), b);
-            }
-            BindingPattern::ObjectPattern(o) if o.rest.is_none() => {
-                for prop in &o.properties {
-                    let name = prop
-                        .key
-                        .static_name()
-                        .filter(|_| !prop.computed)
-                        .ok_or_else(|| self.fail("use a named binding"))?
-                        .into_owned();
-                    let field = match &b {
-                        Binding::Dialog(m) => m
-                            .get(&name)
-                            .cloned()
-                            .ok_or_else(|| self.fail("unknown dialog output"))?,
-                        Binding::State => Binding::Field(name),
-                        Binding::Row(rel, row) => Binding::Column(*rel, *row, name),
-                        Binding::Context => Binding::ContextField(name),
-                        Binding::Event => Binding::EventField(name),
-                        Binding::EventField(root) => Binding::EventPath(root.clone(), vec![name]),
-                        Binding::EventPath(root, path) => {
-                            let mut path = path.clone();
-                            path.push(name);
-                            Binding::EventPath(root.clone(), path)
-                        }
-                        _ => return Err(self.fail("destructure the event or state parameter")),
-                    };
-                    self.bind(&prop.value, field)?;
-                }
             }
             _ => return Err(self.fail("use a fixed binding")),
         }
@@ -837,9 +830,9 @@ impl<'a> Lower<'a, '_> {
             }
             match i {
                 0 if args[0].fields().is_none() && !event.is_empty() => {
-                    f.bind(&p.pattern, Binding::EventField("value".into()))?
+                    self.bind_fields(&mut f, &p.pattern, Binding::EventField("value".into()))?
                 }
-                0 => f.bind(&p.pattern, Binding::Event)?,
+                0 => self.bind_fields(&mut f, &p.pattern, Binding::Event)?,
                 1 => {
                     for name in args[1]
                         .fields()
@@ -938,10 +931,10 @@ impl<'a> Lower<'a, '_> {
                             }
                         }
                     }
-                    f.bind(&p.pattern, Binding::State)?;
+                    self.bind_fields(&mut f, &p.pattern, Binding::State)?;
                     self.snapshot(&mut f, p.span)?;
                 }
-                2 => f.bind(&p.pattern, Binding::Context)?,
+                2 => self.bind_fields(&mut f, &p.pattern, Binding::Context)?,
                 _ => return Err(f.fail("unsupported handler context")),
             }
         }
@@ -1011,6 +1004,186 @@ impl<'a> Lower<'a, '_> {
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    /// Reads the value that a name stands for.
+    fn read_binding(&mut self, f: &mut Frame, b: Binding, s: Span) -> Result<Value> {
+        match b {
+            Binding::Field(name) => self.read(f, &name, s),
+            Binding::Local(v) => Ok(Rc::unwrap_or_clone(v)),
+            Binding::Mutable(local, v, _) => Ok(f
+                .push(v.ty, Operation::LocalGet { local }, v.trace.clone())
+                .with_allocations(v.allocations.clone())),
+            Binding::EventPath(name, path) => {
+                let (field, ty) = f.events[&name];
+                let row = f.event.as_ref().ok_or_else(|| f.fail("missing event"))?.id;
+                let mut value = f.push(
+                    ty,
+                    Operation::RowGet { row, field },
+                    [self.influence(f, &name, s, None, true)].into(),
+                );
+                for name in path {
+                    value = self.member(f, value, &name, s)?
+                }
+                Ok(value)
+            }
+            Binding::Column(relation, row, name) => {
+                let field = FieldId(
+                    *self.lock.fields[&relation.0]
+                        .active
+                        .get(&name)
+                        .ok_or_else(|| f.fail("unknown row column"))?,
+                );
+                let def = &self.plan.relations[&relation].fields[&field];
+                let trace =
+                    [self.influence(f, &name, s, def.floor, def.write_ceiling.is_some())].into();
+                Ok(f.push(
+                    self.read_type(&def.ty.clone()),
+                    Operation::RowGet { row, field },
+                    trace,
+                ))
+            }
+            Binding::ContextField(name) if f.pure => {
+                let mut value = f
+                    .context
+                    .get(&name)
+                    .cloned()
+                    .ok_or_else(|| f.fail("unbound pattern context"))?;
+                value
+                    .trace
+                    .insert(self.influence(f, &name, s, None, name == "viewer"));
+                if name == "utcDay" {
+                    return Ok(f.push(
+                        self.ty(TypeDef::Number),
+                        Operation::ContextNumber { value: value.id },
+                        value.trace,
+                    ));
+                }
+                Ok(value)
+            }
+            Binding::ContextField(name) => {
+                let trace = Trace::from([self.influence(f, &name, s, None, true)]);
+                if matches!(name.as_str(), "issuer" | "sessionKey") {
+                    let ty = self.ty(TypeDef::Principal);
+                    return Ok(f.push(
+                        ty,
+                        Operation::Context {
+                            value: if name == "sessionKey" {
+                                ContextValue::SessionKey
+                            } else {
+                                ContextValue::Principal
+                            },
+                        },
+                        trace,
+                    ));
+                }
+                if !matches!(name.as_str(), "time" | "utcDay") {
+                    return Err(self.graph.error(
+                        &f.file,
+                        s,
+                        "PLAN-61",
+                        "unsupported handler context member",
+                    ));
+                }
+                let ty = self.ty(TypeDef::Time);
+                let time = f.push(
+                    ty,
+                    Operation::Context {
+                        value: ContextValue::Time,
+                    },
+                    trace,
+                );
+                let number = self.ty(TypeDef::Number);
+                let seconds = f.push(
+                    number,
+                    Operation::ContextNumber { value: time.id },
+                    time.trace,
+                );
+                if name == "time" {
+                    return Ok(seconds);
+                }
+                let day = self.literal(
+                    f,
+                    TypeDef::Number,
+                    Literal::Number {
+                        value: Number::new(86400.),
+                    },
+                );
+                let days = self.binary(f, seconds, "/", day)?;
+                let floor = commonfabric_core_oplib::profile::BootstrapLibraryOp::MathFloor;
+                Ok(f.push(
+                    number,
+                    Operation::Library {
+                        op: LibraryOpId(floor as u32),
+                        arguments: vec![days.id],
+                        regex: None,
+                    },
+                    days.trace,
+                ))
+            }
+            Binding::EventField(name) => self.event_field(f, &name, s),
+            Binding::ProtectedComparatorCapture => Err(f.fail(
+                "A comparator in an `Array.from` mapper cannot capture the source `Map` or `Set`.",
+            )),
+            _ => Err(f.fail("read a named scalar field")),
+        }
+    }
+
+    /// Binds the names of a parameter that stands for an event, a stored row,
+    /// the state or the context. A name without a default reads its field where
+    /// it is used. Other patterns read the field here.
+    pub(super) fn bind_fields(
+        &mut self,
+        f: &mut Frame,
+        p: &'a BindingPattern<'a>,
+        b: Binding,
+    ) -> Result<()> {
+        let whole = matches!(
+            b,
+            Binding::Event | Binding::Row(..) | Binding::State | Binding::Context
+        );
+        let parts = whole
+            || matches!(
+                b,
+                Binding::Dialog(_) | Binding::EventField(_) | Binding::EventPath(..)
+            );
+        match p {
+            BindingPattern::BindingIdentifier(_) => f.bind(p, b),
+            BindingPattern::ObjectPattern(o) if o.rest.is_none() && parts => {
+                for prop in &o.properties {
+                    let name = prop
+                        .key
+                        .static_name()
+                        .filter(|_| !prop.computed)
+                        .ok_or_else(|| {
+                            let message = "Name the field to read, as in `{ title }`.";
+                            self.graph.error(&f.file, prop.span, "PLAN-61", message)
+                        })?;
+                    let field = f.part(&b, &name)?;
+                    self.bind_fields(f, &prop.value, field)?;
+                }
+                Ok(())
+            }
+            _ if whole => Err(self.graph.error(
+                &f.file,
+                p.span(),
+                "PLAN-61",
+                "Name each field of this parameter, as in `{ title, done }`, or give the \
+                 parameter one name.",
+            )),
+            _ if matches!(b, Binding::Field(_)) => Err(self.graph.error(
+                &f.file,
+                p.span(),
+                "PLAN-61",
+                "A pattern for a state field cannot give a default or take the field apart. \
+                 Declare the default in the state type, as in `count: Default<number, 0>`, and \
+                 take the field apart in a `const`.",
+            )),
+            _ => {
+                let value = self.read_binding(f, b, p.span())?;
+                self.bind_value(f, p, value)
+            }
         }
     }
 
@@ -1338,126 +1511,7 @@ impl<'a> Lower<'a, '_> {
             if let Some(value) = b.value() {
                 self.graph.budget.charge(&f.file, value.fact_work())?;
             }
-            return match b {
-                Binding::Field(name) => self.read(f, &name, s),
-                Binding::Local(v) => Ok(Rc::unwrap_or_clone(v)),
-                Binding::Mutable(local, v, _) => Ok(f
-                    .push(v.ty, Operation::LocalGet { local }, v.trace.clone())
-                    .with_allocations(v.allocations.clone())),
-                Binding::EventPath(name, path) => {
-                    let (field, ty) = f.events[&name];
-                    let row = f.event.as_ref().ok_or_else(|| f.fail("missing event"))?.id;
-                    let mut value = f.push(
-                        ty,
-                        Operation::RowGet { row, field },
-                        [self.influence(f, &name, s, None, true)].into(),
-                    );
-                    for name in path {
-                        value = self.member(f, value, &name, s)?
-                    }
-                    Ok(value)
-                }
-                Binding::Column(relation, row, name) => {
-                    let field = FieldId(
-                        *self.lock.fields[&relation.0]
-                            .active
-                            .get(&name)
-                            .ok_or_else(|| f.fail("unknown row column"))?,
-                    );
-                    let def = &self.plan.relations[&relation].fields[&field];
-                    let trace =
-                        [self.influence(f, &name, s, def.floor, def.write_ceiling.is_some())]
-                            .into();
-                    Ok(f.push(
-                        self.read_type(&def.ty.clone()),
-                        Operation::RowGet { row, field },
-                        trace,
-                    ))
-                }
-                Binding::ContextField(name) if f.pure => {
-                    let mut value = f
-                        .context
-                        .get(&name)
-                        .cloned()
-                        .ok_or_else(|| f.fail("unbound pattern context"))?;
-                    value
-                        .trace
-                        .insert(self.influence(f, &name, s, None, name == "viewer"));
-                    if name == "utcDay" {
-                        return Ok(f.push(
-                            self.ty(TypeDef::Number),
-                            Operation::ContextNumber { value: value.id },
-                            value.trace,
-                        ));
-                    }
-                    Ok(value)
-                }
-                Binding::ContextField(name) => {
-                    let trace = Trace::from([self.influence(f, &name, s, None, true)]);
-                    if matches!(name.as_str(), "issuer" | "sessionKey") {
-                        let ty = self.ty(TypeDef::Principal);
-                        return Ok(f.push(
-                            ty,
-                            Operation::Context {
-                                value: if name == "sessionKey" {
-                                    ContextValue::SessionKey
-                                } else {
-                                    ContextValue::Principal
-                                },
-                            },
-                            trace,
-                        ));
-                    }
-                    if !matches!(name.as_str(), "time" | "utcDay") {
-                        return Err(self.graph.error(
-                            &f.file,
-                            s,
-                            "PLAN-61",
-                            "unsupported handler context member",
-                        ));
-                    }
-                    let ty = self.ty(TypeDef::Time);
-                    let time = f.push(
-                        ty,
-                        Operation::Context {
-                            value: ContextValue::Time,
-                        },
-                        trace,
-                    );
-                    let number = self.ty(TypeDef::Number);
-                    let seconds = f.push(
-                        number,
-                        Operation::ContextNumber { value: time.id },
-                        time.trace,
-                    );
-                    if name == "time" {
-                        return Ok(seconds);
-                    }
-                    let day = self.literal(
-                        f,
-                        TypeDef::Number,
-                        Literal::Number {
-                            value: Number::new(86400.),
-                        },
-                    );
-                    let days = self.binary(f, seconds, "/", day)?;
-                    let floor = commonfabric_core_oplib::profile::BootstrapLibraryOp::MathFloor;
-                    Ok(f.push(
-                        number,
-                        Operation::Library {
-                            op: LibraryOpId(floor as u32),
-                            arguments: vec![days.id],
-                            regex: None,
-                        },
-                        days.trace,
-                    ))
-                }
-                Binding::EventField(name) => self.event_field(f, &name, s),
-                Binding::ProtectedComparatorCapture => Err(f.fail(
-                    "A comparator in an `Array.from` mapper cannot capture the source `Map` or `Set`.",
-                )),
-                _ => Err(f.fail("read a named scalar field")),
-            };
+            return self.read_binding(f, b, s);
         }
         match e {
             Expression::ObjectExpression(_) | Expression::ArrayExpression(_) => {
@@ -2828,7 +2882,7 @@ impl<'a> Lower<'a, '_> {
             let value = match (binding, declared) {
                 (Some(Binding::Local(v)), _) => Some(Rc::unwrap_or_clone(v)),
                 (Some(binding), _) => {
-                    inner.bind(&p.pattern, binding)?;
+                    self.bind_fields(&mut inner, &p.pattern, binding)?;
                     continue;
                 }
                 (None, Some(declared)) if p.initializer.is_none() => {
@@ -3227,7 +3281,7 @@ impl<'a> Lower<'a, '_> {
             {
                 if n == "llmDialog" {
                     let dialog = self.dialog(f, c)?;
-                    f.bind(&decl.id, dialog)?;
+                    self.bind_fields(f, &decl.id, dialog)?;
                 } else {
                     let value = self.expr(f, e)?;
                     self.bind_value(f, &decl.id, value)?;
@@ -3322,7 +3376,7 @@ impl<'a> Lower<'a, '_> {
                 self.bind_value(f, &decl.id, Rc::unwrap_or_clone(value))?;
                 continue;
             }
-            f.bind(&decl.id, binding)?;
+            self.bind_fields(f, &decl.id, binding)?;
             if matches!(decl.id, BindingPattern::ObjectPattern(_)) {
                 self.snapshot(f, decl.span)?
             }

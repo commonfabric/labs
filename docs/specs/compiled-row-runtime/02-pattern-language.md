@@ -548,8 +548,11 @@ ends.
   optional, as in `note?: string`, or have a default value, as in `width = 3`.
   A call can leave out the last arguments whose types admit `undefined`. A
   default value stands for `undefined` and not for `null`. Each call that needs
-  it computes it, from the parameters before it. The parameters of a handler
-  and of a callback have no default value.
+  it computes it, from the parameters before it. A field that a
+  handler takes from its event, or that a callback takes from a row, can have a
+  default value too, as in `({ title, size = 1 }) => ...`. The event and the row
+  themselves have none, and a state field declares its default in the state type
+  (LANG-19).
 - **LANG-36.** A handler that holds a row writes a field by assignment
   through the row: `mine.mark = mark`, or `state.count += 1` for a pattern's
   own count. Assigning to a binding that was destructured from a row would
