@@ -571,6 +571,25 @@ describe("protocol", () => {
   });
 });
 
+describe("CLIENT-7", () => {
+  it("subscribes with the values of the tab", () => {
+    const message = {
+      kind: "subscribe" as const,
+      subId: 1,
+      requestId: 2,
+      space: "0100",
+      instance: "0080",
+      view: 0,
+      parameters: new Uint8Array(),
+      window: { cursor: new Uint8Array(), count: 10 },
+      heldPlanHashes: [],
+      includeChanges: false,
+      sessionValues: Uint8Array.of(0, 0xff),
+    };
+    expect(decodeClientMessage(encodeMessage(message))).toEqual(message);
+  });
+});
+
 describe("CLIENT-88", () => {
   it("subscribes to a space without naming an instance", () => {
     const message = {
@@ -651,9 +670,10 @@ describe("browserCoreCodec.encodeGesture", () => {
     }
   });
 
-  it("sorts record Map entries in ascending field order", () => {
+  it("sorts record Map entries and appends the number of new baselines", () => {
     const encoded = abi.browserCoreCodec.encodeGesture(
       gesture({ rec: new Map([[3, "b"], [1, "a"]]) }),
+      2,
     );
     const reader = new FrameReader(encoded);
     expect(reader.u8()).toBe(0);
@@ -667,6 +687,7 @@ describe("browserCoreCodec.encodeGesture", () => {
     expect(reader.u32()).toBe(2);
     expect([reader.u32(), reader.u8(), reader.text()]).toEqual([1, 4, "a"]);
     expect([reader.u32(), reader.u8(), reader.text()]).toEqual([3, 4, "b"]);
+    expect(reader.u32()).toBe(2);
     reader.end();
   });
 });

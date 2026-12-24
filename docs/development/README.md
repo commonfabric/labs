@@ -28,6 +28,10 @@ in [`../README.md`](../README.md).
   documents
 - [Debugging](debugging/README.md) — isolate a compiler, state, session
   or rendering failure
+- [`runtime-layers.md`](runtime-layers.md) — which part of the runtime decides
+  what, which statements always hold, and how to change a check, a refusal or a
+  label rule. Read it before you treat another space, another server, an agent
+  or one particular pattern differently
 - [`cfc-spec-correspondence.md`](cfc-spec-correspondence.md) — changing
   Contextual Flow Control: where the specification lives, how to classify a
   change, when the specification moves first, and what a pending ruling permits

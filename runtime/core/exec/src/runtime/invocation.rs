@@ -150,14 +150,15 @@ impl Evaluator<'_> {
                 && plan.relations[&key.relation].scope != Scope::PerSession
                 && labels.can_access_id(viewer, &row.existence) == Ok(true)
             {
-                let &(site, ordinal) = run
+                let created = run
                     .observations
                     .allocations
                     .get(&key.id)
                     .ok_or(Disposition::Fault)?;
                 minted.push(Minted {
-                    site: site.0,
-                    ordinal,
+                    site: created.site.0,
+                    ordinal: created.ordinal,
+                    place: created.place,
                     id: *key.id.as_bytes(),
                 });
             }
@@ -168,7 +169,7 @@ impl Evaluator<'_> {
                 .map_or(definition.result, |id| plan.interface.verbs[&id].result);
             let result = if cfc::readable(result, viewer, labels) == Ok(true) {
                 Shown::Value(
-                    client::encode_field(plan, ty, result).map_err(|_| Disposition::Fault)?,
+                    client::encode_result(plan, ty, result).map_err(|_| Disposition::Fault)?,
                 )
             } else {
                 Shown::Withheld

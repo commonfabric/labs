@@ -260,7 +260,7 @@ impl Schema<'_> {
                     self.view(*view)?;
                     // A consumer selects the stored rows a prompt is made
                     // from. It cannot supply any part of the prompt itself.
-                    if self.plan.reply(id).is_some() {
+                    if !self.predecessor && self.plan.reply(id).is_some() {
                         for parameter in &query.parameters {
                             require(
                                 parameter.source != ParameterSource::Caller
@@ -361,7 +361,7 @@ impl Schema<'_> {
     }
 
     pub fn effect_summary(&self, effects: &EffectSummary, params: &[TypeId], pure: bool) -> Check {
-        self.limit(params.len() <= 64)?;
+        self.limit(params.len() <= MAX_PARAMETERS)?;
         if pure {
             require(
                 effects.writes.is_empty()
@@ -562,9 +562,9 @@ pub(super) fn parameter_type(types: &[TypeId], param: ParameterId) -> Check<Type
         .ok_or(UnknownParameter(param))
 }
 
-pub(super) const UNBOUND: u128 = 1 << 64;
+pub(super) const UNBOUND: u128 = 1 << MAX_PARAMETERS;
 
-pub(super) const LOCAL: u128 = 1 << 65;
+pub(super) const LOCAL: u128 = UNBOUND << 1;
 
 pub(super) fn origins(bits: u128) -> impl Iterator<Item = ParameterId> {
     let mut pending = bits & (UNBOUND - 1);

@@ -67,7 +67,7 @@ fn a_browser_decodes_only_the_sorted_window() {
         .collect();
     let checked = std::env::var_os("CF_CHECK_LOADS").is_some();
     assert_eq!(records.len(), 12);
-    for (size, requests) in [1_000, 10_000].into_iter().zip(records.chunks_exact(6)) {
+    for (size, requests) in [1_000, 10_000].into_iter().zip(records.as_chunks::<6>().0) {
         for (tab, request) in requests[..4].iter().enumerate() {
             assert_eq!(request["request"], "subscribe");
             assert_eq!(
@@ -348,6 +348,7 @@ async fn subscribe(
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     });
     tab.send(Message::Binary(request.encode().unwrap().into()))
         .await
