@@ -9,6 +9,7 @@ import { didFromDigest } from "@commonfabric/lib-shell/row";
 
 import {
   decodeServerMessage,
+  encodeControl,
   FrameReader,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -19,7 +20,10 @@ import {
   instantiate,
 } from "../../client/integration/directory.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
-import { commitGesture } from "../../client/scripts/browser-transfers.ts";
+import {
+  commitGesture,
+  sentEvent,
+} from "../../client/scripts/browser-transfers.ts";
 import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/mod.ts";
 import {
@@ -393,6 +397,79 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
+  for (const received of [false, true]) {
+    const lost = received ? "answer to an action" : "action";
+    it(`keeps an unanswered action when the server ends the session, and commits it once after Reconnect, where the ${lost} is lost (T-CONN-10)`, async () => {
+      await exerciseInstance(
+        new URL("./session-list.fixture.tsx", import.meta.url),
+        async (page) => {
+          const input = page.locator("cf-input input");
+          await input.waitFor();
+          let events: string[] = [];
+          let withheld: PromiseWithResolvers<() => void> | undefined;
+          const instance = page.url().split("cfrow1:")[1];
+          const socket = new URL("/ws", page.url());
+          socket.protocol = "ws:";
+          await page.routeWebSocket(socket.href, (route) => {
+            const server = route.connectToServer();
+            const end = () => {
+              route.send(Buffer.from(
+                encodeControl({ kind: "closing", reason: "authority" }),
+              ));
+              route.close();
+              server.close();
+            };
+            let sent: string | undefined;
+            route.onMessage((message) => {
+              // The page also sends events to the person's home space.
+              const event = sentEvent(message);
+              const id = event?.instance === instance ? event?.id : undefined;
+              if (id) events.push(id);
+              if (withheld && id) {
+                sent = id;
+                if (!received) {
+                  withheld.resolve(end);
+                  return;
+                }
+              }
+              server.send(message);
+            });
+            server.onMessage((message) => {
+              if (withheld && sent && typeof message !== "string") {
+                const answer = decodeServerMessage(new Uint8Array(message));
+                if (
+                  answer.kind === "frame" &&
+                  answer.outcomes.some((o) => o.clientEventId === sent)
+                ) withheld.resolve(end);
+                return;
+              }
+              route.send(message);
+            });
+          });
+          await page.reload();
+          await input.pressSequentially("Milk");
+          await page.locator('span:text-is("Milk")').waitFor();
+
+          events = [];
+          withheld = Promise.withResolvers();
+          await page.getByRole("button", { name: "Add item" }).click();
+          const end = await withheld.promise;
+          withheld = undefined;
+          end();
+          await page.getByText("Session ended (authority).").waitFor();
+          await page.getByRole("button", { name: "Reconnect" }).click();
+          const item = page.locator('p:text-is("Milk")');
+          await item.waitFor();
+          expect(await item.count()).toBe(1);
+          const [id] = events;
+          expect(events).toEqual(received ? [id] : [id, id]);
+          await page.reload();
+          await item.waitFor();
+          expect(await item.count()).toBe(1);
+        },
+      );
+    });
+  }
   it("opens and reloads a link without the deployment, and shortens one that names it (ADDR-21)", async () => {
     await exerciseInstance(
       new URL("./session-list.fixture.tsx", import.meta.url),

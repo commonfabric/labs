@@ -379,6 +379,7 @@ async function browserRuntime(
         }
       }
     } catch {
+      await session.save();
       document.body.append(
         element(
           "p",
@@ -529,7 +530,10 @@ async function browserRuntime(
             document.body.replaceChildren(
               element("p", "Connection interrupted. Reconnecting…"),
             );
-            reconnect().catch(report);
+            reconnect().catch(async (error) => {
+              if (!ending && !stopped) await session.save();
+              report(error);
+            });
           }
         }, { once: true });
       },

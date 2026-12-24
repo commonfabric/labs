@@ -66,10 +66,14 @@ module, which starts the shell only on the shell's own page.
 statement the host has signed for it, which names the server's identity and
 opens a session on that server alone, and `mountAddress` draws an address in an
 element of the host's document. The server lists the host's origin in
-`host_origins`. The device's seed is in that origin's storage, so the host
-serves nothing untrusted from it. `mountAddress` embeds a guest frame in the
-host's page directly, so the host sets its own policy, which the guest also runs
-under. State `frame-src 'none'`, and admit inline scripts: a `script-src`, or a
-`default-src` where the policy has no `script-src`, otherwise refuses the
-guest's script. The [host browser test](test/row-host-browser.test.ts) runs a
-host page on another origin than the server.
+`host_origins`. When a mount ends without the host closing it, `ended` carries
+the `journal` its unconfirmed actions are saved under, and `unconfirmed` lists
+those that could not be saved. The host passes that `journal` to the next mount
+of the address, which settles them. The device's seed is in that origin's
+storage, so the host serves nothing untrusted from it. `mountAddress` embeds a
+guest frame in the host's page directly, so the host sets its own policy, which
+the guest also runs under. State `frame-src 'none'`, and admit inline scripts: a
+`script-src`, or a `default-src` where the policy has no `script-src`, otherwise
+refuses the guest's script. The
+[host browser test](test/row-host-browser.test.ts) runs a host page on another
+origin than the server.

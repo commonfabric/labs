@@ -41,23 +41,33 @@ export async function transfers(page: Page) {
   return { resources, total };
 }
 
+/** Reads the ID and the instance of the event a page sends in `payload`. */
+export function sentEvent(payload: string | Uint8Array) {
+  if (typeof payload === "string") return;
+  const bytes = new Uint8Array(payload);
+  if (payload[5] === 41) {
+    const signed = decodeSigned(bytes);
+    if (signed.kind !== "event") return;
+    return {
+      id: signed.clientEventId.toHex(),
+      instance: signed.target.instance.toHex(),
+    };
+  }
+  const message = decodeClientMessage(bytes);
+  if (message.kind !== "event") return;
+  return { id: message.clientEventId, instance: message.instance };
+}
+
 /** Waits for the receipt of the event sent by one gesture. */
 export async function commitGesture(
   socket: WebSocket,
   act: () => Promise<void>,
 ) {
   let id: string | undefined;
-  const sent = socket.waitForEvent("framesent", ({ payload }) => {
-    if (typeof payload === "string") return false;
-    const message = payload[5] === 41
-      ? decodeSigned(new Uint8Array(payload))
-      : decodeClientMessage(new Uint8Array(payload));
-    if (message.kind !== "event") return false;
-    id = typeof message.clientEventId === "string"
-      ? message.clientEventId
-      : message.clientEventId.toHex();
-    return true;
-  });
+  const sent = socket.waitForEvent(
+    "framesent",
+    ({ payload }) => (id = sentEvent(payload)?.id) !== undefined,
+  );
   const committed = socket.waitForEvent("framereceived", ({ payload }) => {
     if (!id || typeof payload === "string") return false;
     const message = decodeServerMessage(new Uint8Array(payload));

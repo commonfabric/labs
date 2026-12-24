@@ -179,7 +179,7 @@ export interface RecoveryPeer {
   /** Installs only the resources in the supplied verified build. */
   replace(build: VerifiedBuild): void;
 
-  /** Shows every unsaved action before offering an explicit reload. */
+  /** Shows every unsaved action, and proceeds once the person has seen them. */
   warn(actions: readonly UnconfirmedAction[], proceed: () => void): void;
 }
 
@@ -275,9 +275,7 @@ export class RowSession {
     } catch (error) {
       this.#report(error);
     }
-    this.#paused = true;
-    this.#store.stopRecovery();
-    clearTimeout(this.#retry);
+    this.#pause();
     for (const receipt of this.#receipts.values()) {
       receipt.reject(new Error("Session closed"));
     }
@@ -408,17 +406,23 @@ export class RowSession {
     return true;
   }
 
-  /** Freezes submissions until replacement or a failed verification. */
+  /**
+   * Freezes submissions when the server ends the session. An update returns
+   * true and replaces the page, or fails when the build cannot be verified and
+   * resumes submissions. Any other end returns false after `save`, and the
+   * caller shows why the session ended.
+   */
   async end(message: EndSession) {
+    if (this.#paused) return false;
     if (
-      this.#paused ||
-      (message.kind === "closing"
+      message.kind === "closing"
         ? message.reason !== "features"
-        : message.reason !== "update-required")
-    ) return false;
-    this.#paused = true;
-    this.#store.stopRecovery();
-    clearTimeout(this.#retry);
+        : message.reason !== "update-required"
+    ) {
+      await this.save();
+      return false;
+    }
+    this.#pause();
     try {
       const build = await verifiedBuild(
         this.#deployment,
@@ -434,6 +438,28 @@ export class RowSession {
       this.#paused = false;
       throw error;
     }
+  }
+
+  /**
+   * Freezes submissions and stores the unsettled actions. The next session of
+   * the same principal and tab asks for the outcome of each before it sends
+   * one again. Where storage fails, this waits until the peer has shown the
+   * actions that would be lost.
+   */
+  async save() {
+    this.#pause();
+    const result = await this.#store.persist();
+    if (!result.saved && result.actions.length) {
+      await new Promise<void>((proceed) =>
+        this.#peer.warn(result.actions, proceed)
+      );
+    }
+  }
+
+  #pause() {
+    this.#paused = true;
+    this.#store.stopRecovery();
+    clearTimeout(this.#retry);
   }
 
   #notify(outcome: EventOutcome, problem?: string) {
