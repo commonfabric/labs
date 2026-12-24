@@ -1155,6 +1155,12 @@ any other expression that uses it shows nothing. The rest of the page is shown.
 Declare the wish on the page and pass its value to the part to avoid this
 limitation.
 
+In a long list, also pass a plain value such as the viewer's name to the part of
+each row. If the part declares the wish itself, the server composes the part of
+every row and sends all of them again after each change to the list. For a value
+that is an instance, such as the viewer's profile, the server does this in both
+cases.
+
 Scope decides which state is selected. A confidentiality label limits who can
 read a value and follows it into derived results. Put the scope wrapper
 outside `Confidential` and `Default` innermost. For a private note use
