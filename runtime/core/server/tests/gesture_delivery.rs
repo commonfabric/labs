@@ -4509,8 +4509,22 @@ async fn a_tab_value_that_the_browser_failed_to_predict_reaches_the_next_handler
   </div>"#,
         );
     assert_ne!(answers, COPIED_DRAFT);
-    for source in [COPIED_DRAFT, &answers] {
-        let mut app = Harness::install(compile(source), &[1]).await;
+    // The third page lists two instances, and one of them is the draft.
+    let (_, draft) = COPIED_DRAFT.split_once("interface State").unwrap();
+    let (state, view) = draft.split_once("export default pattern(").unwrap();
+    let view = view.replacen("({", "({ title: \"Note\", toggle: save(s),", 1);
+    let (before, rest) = MEMBERS.split_once("export const Note").unwrap();
+    let (_, after) = rest.split_once("export const Poll").unwrap();
+    let before = before.replace("type PerUser,", "type PerUser, type PerSession,");
+    let listed = format!(
+        "{before}interface State{state}export const Note = pattern({view}export const Poll{after}"
+    );
+    let apps = [
+        Harness::install(compile(COPIED_DRAFT), &[1]).await,
+        Harness::install(compile(&answers), &[1]).await,
+        Harness::members(compile(&listed), &[1, 2], None).await,
+    ];
+    for mut app in apps {
         let mut saved = "";
         for text in ["Bread", "Rolls"] {
             let started = app.fire(0, click("Start")).await;
