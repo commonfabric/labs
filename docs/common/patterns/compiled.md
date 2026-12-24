@@ -63,6 +63,12 @@ A loop, search or lookup table above a list runs once for the list, however many
 rows use its result, and not at all for a list without rows. Work that depends on the row, such as a `.find()` that
 compares with the row, runs for each row.
 
+A function, a handler, a row's callback and a page each use at most 64 separate
+values from outside them, such as state fields and parameters. The compiler
+refuses more at the line of that code. An object counts as one value. Results
+that a row takes from work above the list, or from its own work that is the same
+for every row, do not count.
+
 To hide a child, use a conditional such as
 `{state.ready ? <p>Ready</p> : null}`. The literal `null` can go on either
 side. When that side is selected, the child and its controls are absent.

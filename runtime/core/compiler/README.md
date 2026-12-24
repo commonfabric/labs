@@ -150,6 +150,27 @@ These stay with the row:
   the row.
 - A new array that the callback passes to a function that changes it.
 - All work, when the pattern's body asks for an embedding or files an issue.
+- All work, when the results do not fit into the parameters of the row's
+  function, as described below.
+- All work of the lists that come after the compiler looked at 262,144
+  instructions for sharing. This allowance is separate from the work budget, so
+  sharing cannot refuse a pattern that compiles without it.
+
+A function has at most 64 parameters, because the verifier keeps the parameters
+that a value comes from as the bits of one number. When the rows use more shared
+values, the last parameter before the row is a record that holds the others, and
+each row takes them out again. Single values and texts go into the record before
+lists, maps and objects do, and values that are calculated late before early
+ones. A value in the record takes on the label of the shared work after it, as
+the row's own values do. Two kinds of value cannot go into it:
+
+- A list of rows. It can be longer than an array value, which is all that a
+  record holds.
+- A value from before a step that can throw. The record is made after that step,
+  so the value would lose its authorship.
+
+If the values that must stay outside the record need more than the parameters,
+each row does all the work itself.
 
 Each `filter`, `map` and rendered list shares its own values. A value that two
 of them use is calculated once for each.

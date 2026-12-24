@@ -1980,6 +1980,15 @@ fn replace(
             None => Ok(()),
         };
     };
+    // The rows receive in one record what exceeds their parameters.
+    if let Operation::RecordGet { record, field } = operation
+        && producer(body, *record).is_none()
+        && let Some(&(body, record)) = drafts.shared.get(record)
+        && let Some((_, Operation::RecordNew { fields })) = producer(body, record)
+        && let Some(entry) = fields.iter().find(|entry| entry.field == *field)
+    {
+        return replace(drafts, body, entry.value, datum, labels);
+    }
     match (operation, Rc::make_mut(&mut datum.value)) {
         (Operation::RecordGet { record, field }, Value::Array(items)) if !items.is_empty() => {
             // A conditional region can capture an array of records in a
@@ -2115,22 +2124,34 @@ mod tests {
         let list = Operation::ArrayNew {
             elements: vec![ValueId(0)],
         };
-        let fields = vec![entry(0, 1)];
+        let fields = vec![entry(0, 1), entry(1, 3)];
+        let packed = vec![entry(0, 2)];
         let once = block(
             1,
             vec![
                 (false, assign.clone()),
+                (true, list.clone()),
                 (true, list),
+                (true, Operation::RecordNew { fields: packed }),
                 (true, Operation::RecordNew { fields }),
             ],
-            2,
+            4,
         );
-        // The parameters are the draft, the shared list and the row.
-        let fields = vec![entry(0, 0), entry(1, 1), entry(2, 2)];
+        // The parameters are the draft, a shared list, a record with another
+        // shared list, and the row.
+        let fields = vec![entry(0, 0), entry(1, 1), entry(2, 3), entry(3, 4)];
+        let get = Operation::RecordGet {
+            record: ValueId(2),
+            field: 0,
+        };
         let row = block(
-            3,
-            vec![(false, assign), (true, Operation::RecordNew { fields })],
-            3,
+            4,
+            vec![
+                (false, assign),
+                (true, get),
+                (true, Operation::RecordNew { fields }),
+            ],
+            5,
         );
 
         let mut labels = LabelDictionary::new();
@@ -2138,16 +2159,24 @@ mod tests {
         let text = |value: &str| Datum::new(Value::Text(value.into()), public.clone());
         let output = |draft: &str| {
             let list = Datum::new(Value::Array(vec![text(draft)]), public.clone());
-            let fields = [(0, text(draft)), (1, list), (2, text("row"))];
+            let fields = [
+                (0, text(draft)),
+                (1, list.clone()),
+                (2, text("row")),
+                (3, list),
+            ];
             Datum::new(Value::Record(fields.into_iter().collect()), public.clone())
         };
         let drafts = Drafts {
             constants: &[],
             copies: PlanMap::from([(ValueId(0), text("new"))]),
-            shared: PlanMap::from([(ValueId(1), (&once, ValueId(1)))]),
+            shared: PlanMap::from([
+                (ValueId(1), (&once, ValueId(1))),
+                (ValueId(2), (&once, ValueId(3))),
+            ]),
         };
         let mut datum = output("old");
-        replace(&drafts, &row, ValueId(3), &mut datum, &mut labels).unwrap();
+        replace(&drafts, &row, ValueId(5), &mut datum, &mut labels).unwrap();
         assert_eq!(datum, output("new"));
     }
 

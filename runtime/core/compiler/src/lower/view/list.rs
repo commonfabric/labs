@@ -2471,7 +2471,10 @@ impl<'a> Lower<'a, '_> {
                 }
             }
         }
-        let function = self.finish(f, value.ty, false)?;
+        let file = f.file.clone();
+        let function = self
+            .finish(f, value.ty, false)
+            .map_err(|error| self.locate(&file, arg.span(), error))?;
         let ty = if filter { from.row_type } else { value.ty };
         if item.is_none() && sources.is_empty() && arguments.is_empty() && !filter {
             return Ok(pipe.add(
