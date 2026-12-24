@@ -18,7 +18,10 @@ import {
   type Review,
   type SignedGesture,
 } from "../trusted/review.ts";
-import { CollaborativeEditor } from "../bindings/collaborative.ts";
+import {
+  CollaborativeEditor,
+  embeddedEditor,
+} from "../bindings/collaborative.ts";
 import {
   type Bytes,
   decodeMessage,
@@ -1018,10 +1021,12 @@ export class RowClientHost {
     planHash: string,
     view: number,
     hole: number,
+    embedded: boolean,
   ) {
     if (
       typeof HTMLElement === "undefined" || !(element instanceof HTMLElement)
     ) return;
+    if (embedded) return embeddedEditor(element);
     const candidates = [...this.#subscriptions.values()].filter((s) =>
       s.view.view === view
     );
