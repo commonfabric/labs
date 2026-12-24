@@ -17,6 +17,7 @@ use std::{
     rc::Rc,
 };
 
+mod arrays;
 mod bytes;
 mod composition;
 mod data;
@@ -31,6 +32,7 @@ mod json;
 mod null;
 mod period;
 mod query;
+mod records;
 mod removal;
 mod schema;
 mod sites;

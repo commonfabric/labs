@@ -222,10 +222,10 @@ export const authoringMatrix: readonly AuthoringCase[] = [
         const rows: Row[] = [{ text: "pear", position: toVector([1]) }, { text: "plum", position: toVector([4]) }];
         const fields: TextSearchOptions<Row> = { fields: (row) => [row.text] };
         const exact: TextSearchResult<Row>[] = searchText(rows, "plum", fields);
-        const span: SearchSpan = exact[0].spans[0];
+        const span: SearchSpan | undefined = exact[0]?.spans[0];
         const options: NearestOptions = { metric: "euclidean" };
         const rank: NearestResult<Row>[] = nearest(rows, (row) => row.position, toVector([3]), options);
-        return { match: exact[0].row.text, end: span.end, ordered: rank.map(({ row }) => row.text) };
+        return { match: exact[0]?.row.text ?? "", end: span?.end ?? 0, ordered: rank.map(({ row }) => row.text) };
       }
     `,
       { match: "plum", end: 4, ordered: ["plum", "pear"] },

@@ -53,7 +53,7 @@ their plan starts.
 
 | | Pull request | What it has to say | Carried out by |
 | --- | --- | --- | --- |
-| 1 | L, small | Following a link is the person's act (text in plan 14) | 14.1 for private bookmarks, 14.3 |
+| 1 | L, small: specs#172 | Following a link is the person's act (CFC §8.10.8) | 14.1 for private bookmarks, 14.3 |
 | 2 | specs#161, one option to choose | Only the person concerned may read the answer that they may not read a value | 1.5 for `isRefused` |
 | 3 | specs#157, as it is | A release removes a clause only if it covers every alternative | 3.2 |
 | 4 | specs#158, amended | A press on a declared control publishes what the control showed, without an endorsement. The audience of a field without readers is the members of its space, and one of them may lift `Space(X)` (texts in plan 3) | 3.2, 3.4 |
