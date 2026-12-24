@@ -1712,7 +1712,7 @@ A handler that calls another space makes that one call and can change
 `PerSession` state, such as clearing a draft. It cannot write anything else
 yet.
 
-[XSPACE-67 to XSPACE-70](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md#writes-across-spaces)
+[XSPACE-67 to XSPACE-70](../../specs/runtime/12-across-spaces-and-servers.md#writes-across-spaces)
 say how labels cross and which calls the runtime does not support yet, such as
 several calls in one handler and calls to a space on another server.
 
