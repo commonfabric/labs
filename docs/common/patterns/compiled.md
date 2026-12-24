@@ -1146,7 +1146,7 @@ other pages show the instance.
 
 **Browser limitation for wishes in a part.**
 A part that a page applies can declare a
-[wish](../../specs/compiled-row-runtime/02-pattern-language.md#composition)
+[wish](../../specs/runtime/02-pattern-language.md#composition)
 itself. The server resolves it and composes the page. A wish does not make the
 server compose a page that has, at any depth, a part with a field of its own.
 Such a field is `PerSession` or `PerUser` or has a default, and the page does
