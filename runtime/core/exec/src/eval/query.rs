@@ -1483,7 +1483,10 @@ impl Read<'_, '_> {
                                 .get(&(*handle, *interface, Some(*field)))
                                 .ok_or(Refusal::Refused)?;
                             let mut value = array.clone();
-                            value.label = self.labels.observe(&array.label, mark)?;
+                            value.label = self
+                                .labels
+                                .observe(&array.label, mark)
+                                .map_err(|_| Refusal::Refused)?;
                             named = value;
                             (*handle, &named, true)
                         }

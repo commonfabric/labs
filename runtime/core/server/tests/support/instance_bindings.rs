@@ -6504,3 +6504,57 @@ async fn a_private_input_keeps_the_fields_of_its_instance_private() {
     assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
 }
+
+// LABEL-32. A wish returns a handle that does not say who may know of the
+// instance. What the wish reads keeps the label of the instance's existence, and
+// is the same whether or not a private field names the instance too.
+#[tokio::test]
+async fn a_wish_keeps_the_label_of_an_instance_that_a_private_field_names() {
+    let board = r#"
+import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{shown:InstanceRef<{title:string}>}>)=>({shown:s.shown}));
+"#;
+    let state = "mine?:Confidential<InstanceRef<Titled>,Owner>;shown?:Wish<InstanceRef<Titled>,\"space\",\"shown\">";
+    let content = "{s.shown===undefined?null:<p>{s.shown.title}</p>}";
+    // A page with a text editor reads an instance of its space only through an input.
+    for (editing, named) in [(false, false), (false, true), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        let place = space_for_root(&mut owner).await;
+        let reader = SpaceVerb::Grant(person(2), Role::Reader);
+        commit(&mut owner, place, 10, reader).await;
+        let lock = pattern(&mut owner, place, TITLED, 11).await;
+        let note = instance(&mut owner, place, &lock, 12, &[("title", text("first"))]).await;
+        let lock = save_as(&mut owner, place, board, 13, true).await;
+        let shown = [("shown", Value::Ref(note.1))];
+        let root = instance(&mut owner, place, &lock, 14, &shown).await;
+        designate(&mut owner, root).await;
+        let source = owned_page(state, content, editing)
+            .replace("{handler,", "{handler,type Wish,")
+            .replace("\"none\"", "s.shown===undefined?\"none\":s.shown.title");
+        let page = pattern(&mut owner, place, &source, 15).await;
+        let mine = [("mine", Value::Ref(note.1))];
+        let bound = if named { &mine[..] } else { &[] };
+        let app = instance(&mut owner, place, &page, 16, bound).await;
+        drop(owner);
+        server.stop().await;
+        let class = intern(dir.path(), place.0, alice());
+        let data = sharded_path(&dir.path().join("directory/data"), place.0);
+        let mut store = Store::open(data.join("space.sqlite")).unwrap();
+        let id = Id::from_bytes(note.1);
+        store.write(|w| w.label_instance(id, class)).unwrap();
+        drop(store);
+
+        let server = Server::start(dir.path(), 99).await;
+        shows(open(&server, 1, app, &page).await, "first");
+        let mut owner = server.connect(1).await;
+        let copy = unit_event(&mut owner, app, "copy", 20).await;
+        let reply = invoke(&mut owner, copy).await;
+        assert!(
+            !matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
+            "{editing} {named}"
+        );
+        server.stop().await;
+    }
+}

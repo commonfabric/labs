@@ -980,6 +980,9 @@ impl BrowserBindings {
                 )?;
                 continue;
             };
+            if visible(id) {
+                audience = instance_existence(source, labels, id, &mut parent.dictionary)?;
+            }
             let contract = &consumer.interface.requires[&interface];
             let delegated = self
                 .programs
@@ -1170,6 +1173,21 @@ impl BrowserBindings {
         }
         Ok(arguments)
     }
+}
+
+/// The label of an instance's existence. The values of the instance carry it,
+/// because a handle whose label does not tell of the instance can name it too.
+fn instance_existence(
+    source: columns::Source,
+    classes: &LabelStore,
+    id: Id,
+    labels: &mut LabelDictionary,
+) -> HostResult<TimedLabel> {
+    let class = match source {
+        columns::Source::Store(store) => store.read(|s| s.instance_label(id))?,
+        columns::Source::Overlay(view) => view.durable_snapshot().instance_label(id)?,
+    };
+    Ok(labels.intern(portable_class(classes, class.unwrap_or(0))?)?)
 }
 
 /// The contracts that a reader has for each instance.

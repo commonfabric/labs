@@ -1228,7 +1228,7 @@ impl Live {
         }
         // SPACE-10 is implicit only inside the source. Guard availability
         // before checking the instance, including absent optional exports.
-        let audience = if external.is_some() {
+        let mut audience = if external.is_some() {
             let readers = super::super::views::members_label(live);
             if readers.confidentiality.iter().any(Vec::is_empty) {
                 return None;
@@ -1240,9 +1240,13 @@ impl Live {
             labels.public()
         };
         let target = live.instance_plan(peer, *id.as_bytes(), None)?;
-        // A public handle must never reveal a protected existence label.
+        // The handle may not tell of a protected instance. The label of its
+        // existence is this space's, and another space does not take it over.
         if target.existence != Default::default() {
-            return None;
+            if external.is_some() {
+                return None;
+            }
+            audience = labels.intern(target.existence.clone()).ok()?;
         }
         let provider = Program::load(live, &target)?;
         let pd = provider.declaration();
@@ -1824,11 +1828,13 @@ impl Live {
             )?;
             let frame = nested.frame(target.hash)?;
             current.labels = nested.labels;
+            // A handle whose label does not tell of a protected instance can name
+            // it too, so its values carry the label of its existence.
+            let existence = current.labels.intern(target.existence.clone()).ok()?;
             current.provider_expiry.include(nested.provider_expiry);
             current.dependencies.extend(nested.dependencies);
             for (row, field, interface) in edges {
                 let contract = d.plan.interface.requires.get(&interface)?;
-                let public = current.labels.public();
                 let input = host.world.inputs.iter().find_map(|(i, (k, f))| {
                     (*k == row && *f == field)
                         .then(|| program.input_name(*i))
@@ -1876,7 +1882,7 @@ impl Live {
                                 slot,
                                 commonfabric_core_exec::Datum::new(
                                     Value::Bool(true),
-                                    public.clone(),
+                                    existence.clone(),
                                 ),
                             );
                             continue;
@@ -1898,7 +1904,7 @@ impl Live {
                             crate::http::web_view(&installed.plan).is_some()
                         },
                     );
-                    Frame::project_view(&mut host.world, id, interface, &public, available);
+                    Frame::project_view(&mut host.world, id, interface, &existence, available);
                     for (owner, (installed, fields)) in groups {
                         current.dependencies.insert(owner);
                         let selected = Program::load(self, &installed)?;
@@ -1961,7 +1967,7 @@ impl Live {
                                     selected: Some(fields),
                                     handle: id,
                                     interface,
-                                    audience: public.clone(),
+                                    audience: existence.clone(),
                                     role: peer.access(self)?,
                                 },
                                 &declaration,
@@ -2007,7 +2013,7 @@ impl Live {
                         selected: None,
                         handle: id,
                         interface,
-                        audience: public,
+                        audience: existence.clone(),
                         role: peer.access(self)?,
                     };
                     frame
@@ -2040,7 +2046,7 @@ impl Live {
                                     selected: None,
                                     handle: id,
                                     interface,
-                                    audience: public,
+                                    audience: existence.clone(),
                                     role: current.policy.viewer_role?,
                                 },
                                 &provider,
@@ -2056,7 +2062,8 @@ impl Live {
                     continue;
                 }
                 let has_view = crate::http::web_view(&target.plan).is_some();
-                let flag = |b| commonfabric_core_exec::Datum::new(Value::Bool(b), public.clone());
+                let flag =
+                    |b| commonfabric_core_exec::Datum::new(Value::Bool(b), existence.clone());
                 host.world
                     .member_unavailable
                     .insert((id, interface, None), flag(false));
@@ -2068,7 +2075,7 @@ impl Live {
                         } else {
                             Value::Undefined
                         },
-                        public.clone(),
+                        existence.clone(),
                     ),
                 );
                 for (&export, required) in &contract.outputs {
@@ -2076,7 +2083,7 @@ impl Live {
                         let slot = (id, interface, Some(export));
                         host.world.member_values.insert(
                             slot,
-                            commonfabric_core_exec::Datum::new(Value::Undefined, public.clone()),
+                            commonfabric_core_exec::Datum::new(Value::Undefined, existence.clone()),
                         );
                         host.world.member_unavailable.insert(slot, flag(false));
                         continue;
