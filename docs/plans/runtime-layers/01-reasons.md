@@ -230,6 +230,36 @@ place, and its fixed text goes. *Removed:* the option `onUnavailable` in
 removing the private row changes the mark and nothing else; a member's `PerUser`
 row leaves the list of another member whole. +600 −300. Depends on 5.
 
+**7. An undo looks up the version that each row uses.** `Policy::load` in
+`store/src/history/policy.rs` collects the declarations of every pattern in the
+space, by lineage, for each undo, merge, event on a branch and restore. For a
+pattern that is not installed by itself, such as a card that a list creates, no
+version is marked as the current one, so it reads every version that the space
+keeps. If two of them declare a relation differently, it fails with
+`AmbiguousPlan`, and nothing in the space can be undone. After labs#11040, it is
+also refused as `unavailable` if one version can no longer be read. Instead, a
+row uses the declarations of the plan that its own instance runs, and `load`
+reads only the plans of the instances that the undo touches. This comes from
+reading the code. *Tests,* `store/tests/`: first the failing one, with a list
+that creates cards and an update that adds a field to the card; then an undo of
+a card and one of an unrelated row, with an old version that cannot be read; two
+cards on two versions in one undo; a change that a declaration of the row's own
+version forbids is still refused. *A person notices:* after an update of the
+cards, "Undo" still works. +200 −60. Depends on labs#11040.
+
+**8. Later: a version that cannot be read takes only its own pattern from a
+branch.** Opening a branch replays its events in order. If one of them saved a
+version that the server can no longer read (`decode_branch_installation` in
+`exec/src/space_instance/admin.rs`), the whole branch is unavailable. The branch
+marks that pattern instead. It leaves out the events that ran on that version,
+and each later event that read a row which one of these wrote, and lists what it
+left out. A merge of the branch waits until a build of the server reads the
+version. *Tests:* another pattern on the branch opens and takes an event; an
+event that read a left-out row is on the list; with a build that reads the
+version, all events are back in their order. *A person notices:* on a branch
+where they tried a change, the other pages still open. +350. Depends on
+labs#11040.
+
 Plan 2 needs 5 before it stores a private field in a shared row.
 
 ## Stored data and running clients

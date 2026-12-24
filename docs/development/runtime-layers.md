@@ -166,9 +166,8 @@ rest of the page, the list and the event continue. A row that a person may not
 know about is a different case: the pattern declares whether such rows are left
 out (CFC §8.17.2). The declaration stands once, on the collection. Without it,
 the place of the list says that it is not shown, and the rest of the page stays.
-A total never leaves rows out by itself. The same holds for an agent: the result
-of a tool has a label for each row and each field, and not one for the whole
-result.
+A total never leaves rows out by itself. The same rule holds for what an agent reads: in the result of a tool, each row
+and each field keeps its own label.
 
 A field that declares no readers stores a value whatever limits it has, and the
 value keeps them. A field that declares its readers refuses a value that they
@@ -193,11 +192,10 @@ may not read, unless a declared release covers it.
   the whole server. A label may ask for a guarantee that a server states.
   Nothing else distinguishes servers.
 - *`PerUser` and `PerSession`* give each person or each tab a value of their
-  own. They make nothing private, and often that is the purpose. A handler
-  copies something that the whole space may read into a `PerUser` field, the
-  person changes it in a view of their own, and another handler writes it back
-  for everybody. No release is needed, because the value has kept the readers of
-  the space. Private data is private because of its label.
+  own. They make nothing private, and often that is the purpose. A handler copies something that every member of the space may read into a
+  `PerUser` field, the person changes it in a view of their own, and another
+  handler writes it back for the members. No release is needed, because the
+  value has kept its readers. Private data is private because of its label.
 - *Home*, the space of a person's identity, has one reader by convention. Its
   pattern offers no way to add another, and what a person shares goes into a
   space of its own. The runtime has no case for it.

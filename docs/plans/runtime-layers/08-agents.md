@@ -180,16 +180,18 @@ for its parts:
 
 ```rust
 struct Part {
-    at: Place,   // a pointer into `fields`, or a position in `text`
+        at: Place,   // a pointer into `fields`, or a position in `text`
     label: u32,  // into the list of labels of this result
+    origin: Option<StatedOrigin>, // where this part comes from, if it differs
 }
 ```
 
-A part also has the limits of the parts around it. The outer label covers what
-has no label of its own, and the fact that each part is there: how many rows a
-list has, and their order. A tool leaves out a part whose existence the agent
-may not know, as the server does with `AllowListingSkip`. If the agent may not
-read the outer label, all of the result is withheld, as today.
+A part also has the limits of the parts around it. First the tool leaves out
+every part whose existence the agent may not know, as the server does with
+`AllowListingSkip`, and counts only what is left. The outer label covers what
+has no label of its own, and which parts are left, how many and in which order.
+If the agent may not read the outer label, all of the result is withheld, as
+today.
 
 The harness decides for each part. In place of a part that the agent may not
 read, the model sees "withheld" and a handle for that part alone, which it can
@@ -400,24 +402,25 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
 
 11. **Each part of a result has its own label.** `ToolOutcome` gets `labels` and
     `parts`, and `label` is the outer one. `assign` gives every part the label
-    that the trust kind of its provider allows, and `mediate` decides for each
-    part, before `cut` shortens the view. A decision names the part, and
-    `audit/src/{replay,outcomes}.rs` replay it. `projection` states the parts
-    instead of joining them. A result without `parts` works as today, so other
-    tools and endpoints follow one by one, first those that answer several
-    requests at once. _Tests,_ `loop/tests/turn.rs` and `fabric/tests/`: of
-    three rows the agent may not read one, so the model sees two and "withheld"
-    with a handle, and the conversation has no limit of the third; the same for
-    one field of a row; the handle passes the row to a verb with that row's
-    label; a row that may not be known about does not appear, nor in a count;
-    the list of a recipe with public and private notes, read in full, has the
-    limits of both; an endpoint without parts gives the same decision as before;
-    a result that is cut in the middle of a part shows nothing of a withheld
-    one; a command and a quote in one result keep their roles. _A person
-    notices:_ Ana's agent may read what the family reads. It plans the week from
-    the family's list, although one entry has a private note of Ana's. In a chat
-    that it reads, it knows who wrote which message. +500 −100. Depends on
-    labs#11075. Change 7 edits `loop/src/calls.rs` after it.
+    that the trust kind of its provider allows, from the origin of the part if
+    it states one, and `mediate` decides for each part, before `cut` shortens
+    the view. A decision names the part, and `audit/src/{replay,outcomes}.rs`
+    replay it. `projection` states the parts instead of joining them. A result
+    without `parts` works as today, so other tools and endpoints follow one by
+    one, first those that answer several requests at once. _Tests,_
+    `loop/tests/turn.rs` and `fabric/tests/`: of three rows the agent may not
+    read one, so the model sees two and "withheld" with a handle, and the
+    conversation has no limit of the third; the same for one field of a row; the
+    handle passes the row to a verb with that row's label; a row that may not be
+    known about does not appear, nor in a count; the list of a recipe with
+    public and private notes, read in full, has the limits of both; an endpoint
+    without parts gives the same decision as before; a result that is cut in the
+    middle of a part shows nothing of a withheld one; a command and a quote in
+    one result keep their roles. _A person notices:_ Ana's agent may read what
+    the family reads. It plans the week from the family's list, although one
+    entry has a private note of Ana's. In a chat that it reads, it knows who
+    wrote which message. +500 −100. Depends on labs#11075. Change 7 edits
+    `loop/src/calls.rs` after it.
 
 **Later.**
 
@@ -459,8 +462,9 @@ An agent with a page costs what a browser tab costs: measure server memory with
 ## Specification
 
 - TOOL-6, TOOL-8 and AGENT-27: an outcome states a label for each part of its
-  view, and the harness decides for each part. CFC §18.3 already joins the label
-  of every value that the model observes, so this needs no ruling.
+  view, and an origin where it differs, and the harness decides for each part.
+  CFC §18.3 already joins the label of every value that the model observes, so
+  this needs no ruling.
 - §18.3.1.1 (specs#169) lets a stored text keep the claim. State that a
   declaration in the pattern's own plan suffices. §13.13.19.7 has standing
   instructions for browsing: extend them to every act outside.

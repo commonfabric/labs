@@ -131,6 +131,7 @@ One after the other, because they edit the same file: `views.rs` and `links.rs`:
 | 5.1 | A role belongs to a write | 1.1 |  | A reader's act sends no request until 6.2a. The test of labs#11113 stays green |
 | 12.1 | A press names where the control was drawn | 3.3 |  |  |
 | 1.2 | A page says why it did not open | 1.1 |  |  |
+| 1.7 | An undo looks up the version that each row uses | [labs#11040](https://github.com/commonfabric/labs/pull/11040) |  | First a test that shows whether an update of a created pattern stops every undo in its space |
 | 1.3 | Only the kernel says `label` | 1.1, 1.3a |  | Watch the count of faults in the log |
 | 6.2a | The label decides; requests count per person | 6.1, 1.3a | specs#166 | Removes the field `sinks`, after `commonfabric/infra` has added `services` for every host |
 | 6.7 | The agent queue is the outbox | 6.1 |  | Look for stored requests in deployed `HarnessRequests` first |
@@ -150,7 +151,7 @@ One after the other, because they edit the same file: `views.rs` and `links.rs`:
 | 8.6 | No setting names who may give a command | 8.5, 3.3 | specs#169 | Fields that it removes stop a harness from starting, with their names |
 
 One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
-8.2. `protocol/src/interaction.rs`: 12.1, 8.2, 10.2. 
+8.2. `protocol/src/interaction.rs`: 12.1, 8.2, 10.2.
 
 ### Step 3
 
@@ -249,6 +250,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3, 9.4.
 
 | Change | Needed when |
 | --- | --- |
+| 1.8 A branch with a version that the server cannot read | A new server no longer reads a stored plan |
 | 3.8 A release through a call | A pattern has a composer in another instance |
 | 5.10 The front page is an instance | No older server has to open a space any more. It rewrites the record of every Home |
 | 5.11 `cf test` uses the server | The trial of step 0 succeeds, and `cf test patterns/` takes at most 20% longer |

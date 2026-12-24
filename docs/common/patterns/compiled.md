@@ -950,9 +950,10 @@ send `null` yet.
 | `PerSession<T>` | A draft or selection local to one tab. It lasts until the page closes or reloads, also when the connection is lost. After a lost connection, a confidential value or a selected row can start with its default again, and so can what the server computes from a value in an embedded pattern. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
 
-`PerUser` and `PerSession` do not make a value private. If a handler copies text
-that the space may read into a `PerUser` draft, the draft keeps those readers,
-and another handler can write it back for everybody without a release. To keep a
+`PerUser` and `PerSession` do not make a value private. A value keeps the readers that it has. If a handler copies text that every
+member of the space may read into a `PerUser` draft, another handler can write
+the draft back for the members without a release. Text that only some members
+may read keeps that limit in the draft too. To keep a
 value from others, declare its readers with `Confidential`.
 
 A `PerUser` field that a person has not written yet reads as its default, and
