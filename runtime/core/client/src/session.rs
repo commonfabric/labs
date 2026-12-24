@@ -507,10 +507,11 @@ impl Client {
     /// Sends every later write on `writer`, a session of the same principal
     /// with its own bound on reads, and none where it is `None`. This session
     /// goes on reading, and looks up an outcome that the server does not
-    /// disclose to `writer`. The two share one journal.
+    /// disclose to `writer`. The two share one journal. A `writer` of another
+    /// principal, deployment or branch is refused and changes nothing.
     pub fn submit_through(&mut self, writer: Option<Self>) -> Result<()> {
-        self.writer = None;
         let Some(mut writer) = writer else {
+            self.writer = None;
             return Ok(());
         };
         if writer.principal != self.principal
@@ -523,6 +524,8 @@ impl Client {
         writer.writer = None;
         writer.journal = self.journal.clone();
         writer.space_keys = self.space_keys.clone();
+        // An outcome is looked up here, by the generation known at the send.
+        writer.generations = self.generations.clone();
         self.writer = Some(Box::new(writer));
         Ok(())
     }
@@ -550,12 +553,13 @@ impl Client {
         next.busy_retry = self.busy_retry;
         next.busy_hook.clone_from(&self.busy_hook);
         if let Some(writer) = &self.writer {
-            let writer = next
+            let mut writer = next
                 .open_further_session_with_grant(
                     writer.credentials.clone(),
                     writer.reads_for.clone(),
                 )
                 .await?;
+            writer.branch = self.branch;
             next.submit_through(Some(writer))?;
         }
         Ok(next)

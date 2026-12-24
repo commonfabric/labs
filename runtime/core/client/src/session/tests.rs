@@ -1021,6 +1021,22 @@ async fn handle_call_and_replay_report_a_lost_lease_without_rediscovery() -> Res
     Ok(())
 }
 
+#[tokio::test]
+async fn a_refused_writing_session_leaves_the_previous_one() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    let (mut client, _peer) = journal_session(journal.clone()).await?;
+    let (writer, _writer_peer) = journal_session(journal.clone()).await?;
+    client.submit_through(Some(writer))?;
+    let (mut other, _other_peer) = journal_session(journal).await?;
+    other.branch = Some(1);
+    assert!(client.submit_through(Some(other)).is_err());
+    assert!(client.writer.is_some());
+    client.submit_through(None)?;
+    assert!(client.writer.is_none());
+    Ok(())
+}
+
 /// Journals a call whose connection ends before the server answers it.
 async fn cut_off_call(journal: &Journal, id: Id) -> Result<()> {
     let (mut client, mut peer) = journal_session(journal.clone()).await?;

@@ -14,10 +14,12 @@ use commonfabric_core_server::{
         system::{REQUESTS, REQUESTS_SOURCE},
     },
     http::serve,
+    session::lifecycle::SessionConfig,
 };
 use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
 use serde_json::Value as Json;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use tokio::{net::TcpStream, task::JoinSet};
 
 fn origin(readers: &[u8]) -> ExecutablePlan {
     use fixture::*;
@@ -286,6 +288,72 @@ async fn t_effect_19_private_response_accepts_the_matching_write_floor() {
     delivery(&[1], &[1, 4]).await;
 }
 
+/// Forwards the connections `listener` accepts to `addr` until they are
+/// dropped.
+fn forward(listener: TcpListener, addr: SocketAddr) -> Arc<Mutex<JoinSet<()>>> {
+    let links = Arc::new(Mutex::new(JoinSet::new()));
+    let held = links.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut near, _) = listener.accept().await.unwrap();
+            held.lock().unwrap().spawn(async move {
+                let mut far = TcpStream::connect(addr).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+            });
+        }
+    });
+    links
+}
+
+/// The session that sends a client's writes is opened again with the one that
+/// reads, and the call goes on.
+#[tokio::test]
+async fn a_call_through_a_writing_session_survives_a_lost_connection() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front = listener.local_addr().unwrap();
+    let Listening {
+        root,
+        instance,
+        addr,
+        stop,
+        task,
+        ..
+    } = listen_as(dir, &[], Some(front.to_string())).await;
+    let links = forward(listener, addr);
+    let mut owner = connect(dir, front, 1, 1, &[]).await;
+    let added = call(
+        &mut owner,
+        address(front, root, "add"),
+        json!({"0":"rye"}),
+        50,
+    )
+    .await;
+    assert_eq!(added["status"], "committed", "{added}");
+    let requests = address(front, instance, "requests");
+    let pending = owner.read(&requests, Read::default()).await.unwrap();
+    let id = fields(&pending)
+        .values()
+        .filter_map(Json::as_str)
+        .find(|v| v.len() == 64)
+        .unwrap();
+
+    let mut worker = connect(dir, front, 2, 1, &[]).await;
+    let claim = address(front, instance, "claim");
+    let claimed = call(&mut worker, claim, json!({"requestId":id}), 51).await;
+    assert_eq!(claimed["status"], "committed", "{claimed}");
+    links.lock().unwrap().abort_all();
+    let record = address(front, instance, "recordResult");
+    let args = json!({"requestId":id,"result":"done"});
+    let recorded = call(&mut worker, record, args, 52).await;
+    assert_eq!(recorded["status"], "committed", "{recorded}");
+
+    drop((owner, worker));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 /// A deployment that serves the origin pattern and its request queue.
 struct Listening {
     plan: ExecutablePlan,
@@ -299,6 +367,11 @@ struct Listening {
 }
 
 async fn listen(dir: &Path, readers: &[u8]) -> Listening {
+    listen_as(dir, readers, None).await
+}
+
+/// Starts the deployment under `authority`, or under its own address.
+async fn listen_as(dir: &Path, readers: &[u8], authority: Option<String>) -> Listening {
     fs::create_dir(dir.join("public")).unwrap();
     let plan = origin(readers);
     // Both issuers need a local home so the directory can check revocations.
@@ -345,11 +418,15 @@ async fn listen(dir: &Path, readers: &[u8]) -> Listening {
             .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let config = SessionConfig {
+        authority,
+        ..Default::default()
+    };
     let (stop, done) = oneshot::channel::<()>();
     let task = tokio::spawn(serve(
         listener,
         dir.join("public"),
-        Auth::new(key(99), Default::default()).unwrap(),
+        Auth::new(key(99), config).unwrap(),
         directory,
         Default::default(),
         async {

@@ -180,19 +180,20 @@ impl Engine {
         Ok(out)
     }
 
-    /// Selects the session that sends the call `name` makes. A call that asks
-    /// a person is written into that person's home.
-    async fn aim_at(&mut self, call: Call<'_>, name: &str) -> Result<()> {
-        let subject = match name {
+    /// Selects the session that sends the call `name` makes to a verb of the
+    /// space, or sends the journaled event `id` again. A call that asked a
+    /// person went to that person's home, so its target is in the journal.
+    async fn aim_at(&mut self, call: Call<'_>, name: &str, id: Id) -> Result<()> {
+        let target = match name {
             "fabric_save" | "fabric_instantiate" => return self.aim_at_space(None).await,
             "fabric_name" => return self.aim_at_space(Some(instance(call, "entity")?)).await,
             "fabric_bind" | "fabric_remove" => {
                 return self.aim_at_space(Some(instance(call, "instance")?)).await;
             }
-            "fabric_call" => instance(call, "instance")?,
-            _ => self.catalog.address.clone(),
+            _ => self.client.journaled_target(id)?,
         };
-        self.aim(call, &subject).await
+        self.aim(call, &target.ok_or("Missing journaled call")?)
+            .await
     }
 
     pub async fn changed(&mut self, call: Call<'_>) -> Result<ToolOutcome> {
@@ -235,7 +236,7 @@ impl Engine {
         self.client.submit_through(None)?;
         if entry.is_some() {
             // The call was sent before. A second time, it goes as it went.
-            self.aim_at(call, name).await?;
+            self.aim_at(call, name, id).await?;
         }
         let result = if let Some((_, verb, args)) = entry {
             if verb == "propose" && args["proposalId"] == hex::encode(id) {
@@ -244,7 +245,7 @@ impl Engine {
             None
         } else if name == "fabric_save" {
             let base = space(&self.target)?;
-            self.aim_at(call, name).await?;
+            self.aim_at(call, name, id).await?;
             Some(
                 self.client
                     .send_save(&base, save(call.input, id)?)
@@ -307,7 +308,7 @@ impl Engine {
             if matches!(verb, "instantiate" | "bind") {
                 bindings(call, verb, &mut args)?;
             }
-            self.aim_at(call, name).await?;
+            self.aim_at(call, name, id).await?;
             Some(
                 self.client
                     .call_pinned(&export(&base, verb)?, args, id, self.catalog.space_plan)

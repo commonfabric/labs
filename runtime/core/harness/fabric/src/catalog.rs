@@ -12,6 +12,9 @@ pub(super) struct Catalog {
     pub plan: Id,
     pub origins: Option<BTreeMap<String, commonfabric_core_protocol::describe::ExportOrigin>>,
     pub space_plan: Id,
+    /// The label of the target instance and of what its space governs, as of
+    /// the last description.
+    pub label: Label,
 }
 
 pub(super) fn effect(e: &Export) -> ToolEffect {
@@ -260,6 +263,9 @@ pub(super) fn other_tools(d: &Described, scope: &Scope) -> Vec<Value> {
     items
 }
 
+/// The exports of a space that are offered as tools.
+const SPACE_TOOLS: [&str; 5] = ["instantiate", "bind", "name", "remove", "instances"];
+
 impl Catalog {
     /// `governed` labels what the target's space governs, such as which verbs
     /// the space offers here.
@@ -278,6 +284,7 @@ impl Catalog {
             address: target.clone(),
             plan: [0; 32],
             space_plan: admin.plan_hash.0,
+            label: Label::default(),
         };
         let window = client.retry_window_ms;
         for (name, text, props, required, effect, reference) in [
@@ -343,12 +350,7 @@ impl Catalog {
             catalog.tools.insert("fabric_save".into(), save);
         }
         for e in &admin.exports {
-            if !allowed(e, &admin, scope)
-                || !matches!(
-                    e.name.as_str(),
-                    "instantiate" | "bind" | "name" | "remove" | "instances"
-                )
-            {
+            if !allowed(e, &admin, scope) || !SPACE_TOOLS.contains(&e.name.as_str()) {
                 continue;
             }
             let name = format!("fabric_{}", e.name);
@@ -420,6 +422,14 @@ impl Catalog {
         self.address = address;
         self.plan = d.plan_hash.0;
         let mut changed = vec![];
+        for verb in SPACE_TOOLS {
+            if let Some(item) = self.tools.get_mut(&format!("fabric_{verb}"))
+                && item.label.as_ref() != Some(governed)
+            {
+                item.label = Some(governed.clone());
+                changed.push(item.clone());
+            }
+        }
         let mut exports = BTreeMap::new();
         for e in &d.exports {
             if !allowed(e, &d, scope) {
@@ -442,6 +452,7 @@ impl Catalog {
             self.tools.insert(name, item.clone());
             changed.push(item);
         }
+        self.label = label;
         self.origins = d.origins;
         self.exports = exports;
         Ok(changed)

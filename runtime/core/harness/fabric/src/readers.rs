@@ -55,8 +55,12 @@ pub(super) fn reads(label: &Label) -> Result<Vec<MlDsa65Did>> {
             Atom::SpaceReader { principal, .. } => Some(principal),
             _ => None,
         });
+        let readers = clause
+            .iter()
+            .all(|atom| matches!(atom, Atom::User(_) | Atom::SpaceReader { .. }));
         let user = match (person, clause.as_slice()) {
-            (Some(person), _) | (None, [Atom::User(person)]) => person,
+            (Some(person), _) if readers => person,
+            (None, [Atom::User(person)]) => person,
             _ => return Err("The ceiling is not an engine read bound".into()),
         };
         bound.push(user.parse()?);
@@ -179,6 +183,24 @@ pub(super) async fn label_of(
 }
 
 impl Engine {
+    /// The label of what `reference` stands for.
+    fn label(&self, reference: &Reference) -> Label {
+        let label = reference.referent.label.as_ref().unwrap_or(&self.ceiling);
+        match &reference.held {
+            Some(held) => views::join(label, &held.label),
+            None => label.clone(),
+        }
+    }
+
+    /// The label of what is known of `call` before it asks the server: of the
+    /// target the session opened on, and of what the call refers to.
+    pub(super) fn known(&self, call: Call<'_>) -> Label {
+        let referents = call.references.iter().map(|r| self.label(r));
+        referents.fold(self.catalog.label.clone(), |all, one| {
+            views::join(&all, &one)
+        })
+    }
+
     pub(super) async fn space_label(&mut self, address: &Address) -> Result<Label> {
         label_of(&mut self.client, &self.bound, address, &self.issuer).await
     }
@@ -220,15 +242,12 @@ impl Engine {
         }
         let mut read = views::join(&call.context.conversation, &own);
         for reference in call.references {
-            let label = reference.referent.label.as_ref().unwrap_or(&self.ceiling);
-            read = views::join(&read, label);
+            read = views::join(&read, &self.label(reference));
             // A held value is no reference to a row. Of the others, only the
             // one that names the called instance is no argument.
             let target = call.tool.as_str() == "fabric_call" && reference.pointer == "/instance";
-            match &reference.held {
-                Some(held) => read = views::join(&read, &held.label),
-                None if target => {}
-                None => return Ok(()),
+            if reference.held.is_none() && !target {
+                return Ok(());
             }
         }
         if !floor(&read, instance)?.0.confidentiality.is_empty() {
@@ -241,5 +260,34 @@ impl Engine {
         self.client.submit_through(Some(writer.clone()))?;
         self.writer = Some(writer);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t_ident_17_a_bound_states_only_clauses_of_people() {
+        let person = commonfabric_core_identity::SigningKey::from_seed(&[1; 32])
+            .did()
+            .clone();
+        let reader = Atom::SpaceReader {
+            space: [7; 32],
+            principal: person.to_string(),
+        };
+        let bound = |clause: Vec<Atom>| {
+            let mut label = Label::default();
+            label.0.confidentiality.push(clause);
+            reads(&label)
+        };
+        let user = |name: &str| Atom::User(name.into());
+        assert_eq!(
+            bound(vec![user("did:ben"), reader.clone()]).unwrap(),
+            [person]
+        );
+        let opaque = Atom::Service("bakery".into());
+        assert!(bound(vec![opaque, reader]).is_err());
+        assert!(bound(vec![user("did:ada"), user("did:ben")]).is_err());
     }
 }

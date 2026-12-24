@@ -169,10 +169,10 @@ impl Fabric {
             }
             engine.run = Some(call.context.run.clone());
         }
-        let pending = engine.governed.clone();
+        engine.governed = engine.known(call);
         let result = tokio::select! {
             result = engine.execute(call, phase) => result,
-            () = call.canceled.canceled(), if phase == Phase::Invoke => return Ok(Some(events::pending(PendingOn::Provider, &pending))),
+            () = call.canceled.canceled(), if phase == Phase::Invoke => return Ok(Some(events::pending(PendingOn::Provider, &engine.governed))),
         };
         match result {
             Ok(out) => Ok(out),

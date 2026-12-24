@@ -217,7 +217,7 @@ pub(super) fn members_label(live: &Live) -> Label {
 /// A viewer who is no reader, such as a `sender`, is told only that it may
 /// see what it is shown (SHARE-15).
 pub(super) fn space_label(live: &Live, peer: &super::Peer) -> Label {
-    if peer.direct_read(live).is_some_and(Role::can_read) {
+    if peer.read_access(live).is_some_and(Role::can_read) {
         return members_label(live);
     }
     Label {
@@ -231,6 +231,9 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
     let home = peer.session.principal.0 == space
         && !peer.session.acts_for
         && peer.verified.owner_metadata();
+    // A read delegation alone covers rows, and of the space's own views only
+    // `row` and the two that need no role.
+    let direct = peer.direct_read(live).is_some();
     let mut exports = Vec::new();
     for (index, name) in SPACE_VIEWS.iter().enumerate() {
         let id = index as u32 + 1;
@@ -238,6 +241,7 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
             continue;
         };
         if id == 14 && !home
+            || !direct && !matches!(id, 5 | 13 | 16)
             || !role.can_read() && !matches!(id, 1 | 13)
             || (id == 3 && !peer.verified.admits_label(&members_label(live)))
             || (matches!(id, 4 | 6..=11) && (!role.is_owner() || !peer.verified.owner_metadata()))

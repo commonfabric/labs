@@ -528,7 +528,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         assert_eq!(fields(&copies)["0"], expected, "{copies}");
     } else if matches!(scenario, Scenario::Delegated | Scenario::Recorded) {
         // The harness's tools send events through a session like this one.
-        let mut agent = connect(dir, addr, 2, 1, &[]).await;
+        let mut agent = writes_openly(dir, addr, 2, 1).await;
         let added = call(&mut agent, view("add"), json!({"text":"first"}), 20).await;
         assert_eq!(added["status"], "committed", "{added}");
     } else {
