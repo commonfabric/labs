@@ -12,8 +12,9 @@
 /// `deno task compare-row-plans` asks for a line where a pattern in this
 /// repository shows the change. That their plans stay the same does not show
 /// that every plan does, so when in doubt, add a line. Where a pattern shows a
-/// looser label, other writers, a retired number or a refusal, the line names
-/// these effects at its end, as in `[integrity relaxed, writers]`.
+/// looser label, other writers, a retired number, a refusal or a plan that only
+/// one compiler makes, the line names these effects at its end, as in
+/// `[integrity relaxed, writers]`.
 const PLAN_CHANGES: &[&str] = &[
     "The compiler has a version.",
     "A tuple has a type of its own beside a record with the same types.",

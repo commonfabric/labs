@@ -9,7 +9,6 @@ import {
   type Compared,
   compareRowPlans,
   type Difference,
-  NAMED,
   planChanges,
   report,
   versionFault,
@@ -116,6 +115,14 @@ const compared = (
   ...more,
 });
 
+const WRITERS = { kind: "writers", urgent: true, part: "handler" };
+
+const looser = (part: string) => ({
+  kind: "confidentiality relaxed",
+  urgent: true,
+  part,
+});
+
 describe("compare-row-plans", () => {
   describe("compareRowPlans()", () => {
     it("finds nothing between a compiler and itself", async () => {
@@ -205,7 +212,7 @@ describe("compare-row-plans", () => {
         const kinds = shelf.differences.filter(({ urgent }) => urgent)
           .map(({ kind }) => kind);
         expect(kinds).toContain("identifier retired");
-        const names = "[integrity relaxed, identifier retired, refused]";
+        const names = "[identifier retired, integrity relaxed, refused]";
         expect(versionFault([], ["One."], [shelf])).toContain(
           `"One. ${names}"`,
         );
@@ -424,15 +431,6 @@ describe("compare-row-plans", () => {
     });
   });
 
-  describe("NAMED", () => {
-    it("holds kinds that the compiler reports", async () => {
-      const source = await Deno.readTextFile(
-        join(REPO_ROOT, "runtime/core/verify/src/upgrade/compare.rs"),
-      );
-      for (const name of NAMED) expect(source).toContain(` => "${name}",`);
-    });
-  });
-
   describe("versionFault()", () => {
     const differ = [compared("a/main.ts", [{}]), compared("b/main.ts", [])];
     const same = [compared("a/main.ts", [])];
@@ -453,40 +451,72 @@ describe("compare-row-plans", () => {
     });
 
     it("asks for each effect that the new line does not name", () => {
-      const relaxed = { kind: "confidentiality relaxed" };
       const entries = [
-        compared("a/main.ts", [relaxed, { kind: "writers" }]),
-        compared("b/main.ts", [relaxed], { failure: "[LANG-1] refused" }),
+        compared("a/main.ts", [looser("floor"), WRITERS]),
+        compared("b/main.ts", [looser("floor")], { failure: "refused" }),
       ];
-      const all = "[confidentiality relaxed, writers, refused]";
+      const all = "[confidentiality relaxed, refused, writers]";
       expect(versionFault([], ["One."], entries)?.split("\n").slice(1)).toEqual(
         [
           "- confidentiality relaxed: a/main.ts, b/main.ts",
-          "- writers: a/main.ts",
           "- refused: b/main.ts",
-          expect.stringContaining("If that is not intended"),
+          "- writers: a/main.ts",
+          expect.stringContaining("use this as the last line"),
           `    "One. ${all}",`,
-          expect.stringContaining("This change loosens a label."),
+          expect.stringContaining("loosens a label of stored data"),
         ],
       );
-      const some = versionFault([], ["One. [writers]"], entries);
-      expect(some).not.toContain("- writers");
-      expect(some).toContain(`    "One. ${all}",`);
-      expect(versionFault([], [], entries)).toContain(
-        `    "<What changes.> ${all}",`,
-      );
+      const partly = versionFault([], ["One. [writers]"], entries);
+      expect(partly).not.toContain("- writers");
+      expect(partly).toContain(`    "One. ${all}",`);
+      const none = versionFault([], [], entries);
+      expect(none).toContain("add this as the last line");
+      expect(none).toContain(`    "<What changes.> ${all}",`);
       expect(versionFault([], [`One. ${all}`], entries)).toBeUndefined();
     });
 
-    it("reads the effects of every line that the change adds", () => {
-      const entries = [
-        compared("a/main.ts", [{ kind: "writers" }], { relocked: "refused" }),
-      ];
+    it("reads the effects at the end of every line that is added", () => {
+      const entries = [compared("a/main.ts", [WRITERS], { relocked: "no" })];
       const lines = ["One. [writers]", "Two. [refused]"];
       expect(versionFault([], lines, entries)).toBeUndefined();
-      const fault = versionFault(lines, [...lines, "Three."], entries);
-      expect(fault).toContain("- writers: a/main.ts");
-      expect(fault).not.toContain("loosens a label");
+      expect(versionFault([], ["One. [writers]", "Two."], entries)).toContain(
+        '    "Two. [refused]",',
+      );
+      for (
+        const line of ["Other writers, not refused.", "[writers, refused] One."]
+      ) {
+        expect(versionFault([], [line], entries)).toContain("- writers");
+      }
+      const later = versionFault(lines, [...lines, "Three."], entries);
+      expect(later).toContain('    "Three. [refused, writers]",');
+    });
+
+    it("asks to name a plan that only one compiler makes", () => {
+      const entry = compared("a/main.ts", [
+        { kind: "only on one side", urgent: true, part: "linked plan" },
+      ]);
+      expect(versionFault([], ["One."], [entry])).toContain(
+        '    "One. [only on one side]",',
+      );
+    });
+
+    it("lists the first five patterns of an effect", () => {
+      const entries = [1, 2, 3, 4, 5, 6, 7].map((n) =>
+        compared(`${n}.ts`, [WRITERS])
+      );
+      expect(versionFault([], ["One."], entries)).toContain(
+        "- writers: 1.ts, 2.ts, 3.ts, 4.ts, 5.ts and 2 more\n",
+      );
+    });
+
+    it("advises to wait only where a stored label is looser", () => {
+      const integrity = { ...looser("floor"), kind: "integrity relaxed" };
+      for (const difference of [looser("view"), integrity, WRITERS]) {
+        const entry = compared("a/main.ts", [difference]);
+        const fault = versionFault([], ["One."], [entry]);
+        expect(fault).toContain("does not name");
+        expect(fault).not.toContain("Do not merge");
+      }
     });
 
     it("asks for no name of a stricter label", () => {

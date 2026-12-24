@@ -6,10 +6,10 @@
  * A difference fails nothing by itself. A compiler change may relax a label,
  * and a reviewer has to see that it does. The task fails where it cannot
  * compare, where the comparison finds something and the compiler has no higher
- * version, where the line of the new version does not name an effect in `NAMED`
- * or a refusal, and where an earlier version no longer has its line. Only the
- * version tells whether an installed plan comes from an earlier compiler, also
- * where the change is in the verifier.
+ * version, where it finds an urgent kind or a refusal that the line of the new
+ * version does not name, and where an earlier version no longer has its line.
+ * Only the version tells whether an installed plan comes from an earlier
+ * compiler, also where the change is in the verifier.
  *
  *   deno task compare-row-plans [BASE]
  *
@@ -81,26 +81,22 @@ export interface Compilers {
 /** The list whose length is the compiler's version. */
 const VERSIONS = "runtime/core/compiler/src/version.rs";
 
-/**
- * The kinds of difference that a change has to name at the end of its line in
- * the version list. A refusal is named too, as `REFUSED`.
- */
-export const NAMED = [
-  "confidentiality relaxed",
-  "integrity relaxed",
-  "writers",
-  "identifier retired",
-];
+/** The name of a refusal in a line of the version list. */
 const REFUSED = "refused";
 
 /**
- * Said beside a looser label. It can go when a handler that reads a value and
- * writes it back is no longer refused because of the label that the value was
- * stored with.
+ * Said where a label of stored data became looser.
+ *
+ * TODO(seefeldb): Remove this once a handler that reads a value and writes it
+ * back is no longer refused because of the label that the value was stored
+ * with.
  */
 const LOOSER =
-  "This change loosens a label. Do not merge it before handlers can write " +
-  "back values stored under the old label.";
+  "This change loosens a label of stored data. Do not merge it before " +
+  "handlers can write back values stored under the old label.";
+
+/** The parts of a plan whose labels are stored with the data. */
+const STORED = ["existence", "field type", "floor", "scope", "write ceiling"];
 
 /** The kind of a difference that the comparison did not look into. */
 const CODE = "code";
@@ -312,8 +308,8 @@ export function report(
   return lines.join("\n") + "\n";
 }
 
-/** Returns `files` as a list that names the first few. */
-function some(files: Iterable<string>): string {
+/** Returns a list that names the first five of `files`. */
+function firstFew(files: Iterable<string>): string {
   const all = [...files];
   return all.slice(0, 5).join(", ") +
     (all.length > 5 ? ` and ${all.length - 5} more` : "");
@@ -325,22 +321,25 @@ export function warnings(compared: Compared[]): string[] {
     .filter(({ urgent }) => urgent)
     .map(({ kind, part, files }) =>
       `${kind}${part === "" ? "" : ` (${part})`} in ${files.size} unchanged ` +
-      `${files.size === 1 ? "pattern" : "patterns"}: ${some(files.keys())}`
+      `${files.size === 1 ? "pattern" : "patterns"}: ${firstFew(files.keys())}`
     );
 }
 
-/** Returns the effects that a change has to name, with the patterns of each. */
-function effects(compared: Compared[]): Map<string, string[]> {
-  const has = (name: string, entry: Compared) =>
-    name === REFUSED
-      ? isRefused(entry)
-      : entry.differences.some(({ kind }) => kind === name);
-  const found = new Map<string, string[]>();
-  for (const name of [...NAMED, REFUSED]) {
-    const entries = compared.filter((entry) => has(name, entry));
-    if (entries.length > 0) found.set(name, entries.map(({ file }) => file));
+/**
+ * Returns the effects that a change has to name, by name, with the patterns of
+ * each: the kinds of difference to look at first, and a refusal.
+ */
+function effects(compared: Compared[]): Map<string, Set<string>> {
+  const found = new Map<string, Set<string>>();
+  const add = (name: string, file: string) =>
+    found.getOrInsertComputed(name, () => new Set()).add(file);
+  for (const entry of compared) {
+    for (const { kind, urgent } of entry.differences) {
+      if (urgent) add(kind, entry.file);
+    }
+    if (isRefused(entry)) add(REFUSED, entry.file);
   }
-  return found;
+  return new Map([...found].sort(([a], [b]) => a.localeCompare(b)));
 }
 
 /** Whether the changed compiler or its verifier refuses the entry. */
@@ -394,25 +393,32 @@ export function versionFault(
     entry.differences.length > 0 || isRefused(entry)
   );
   const added = after.slice(before.length);
-  const names = / \[([^\]]*)\]$/;
-  const named = added.flatMap((line) => line.match(names)?.[1].split(", "));
   const all = effects(compared);
-  const missing = [...all].filter(([name]) => !named.includes(name));
+  const names = / \[([^\]]*)\]$/;
+  const named = (lines: string[]) =>
+    new Set(lines.flatMap((line) => line.match(names)?.[1].split(", ") ?? []));
+  const missing = [...all].filter(([name]) => !named(added).has(name));
   if (!found || added.length > 0 && missing.length === 0) return;
+  const others = named(added.slice(0, -1));
+  const own = [...all.keys()].filter((name) => !others.has(name));
   const line = (added.at(-1) ?? "<What changes.>").replace(names, "") +
-    (all.size === 0 ? "" : ` [${[...all.keys()].join(", ")}]`);
+    (own.length === 0 ? "" : ` [${own.join(", ")}]`);
+  const looser = compared.some(({ differences }) =>
+    differences.some(({ kind, part }) =>
+      kind === "confidentiality relaxed" && STORED.includes(part)
+    )
+  );
+  const [fault, act] = added.length === 0
+    ? ["the compiler has no new version.", "add"]
+    : ["its line in the version list does not name:", "use"];
   return [
     "This change gives other plans for unchanged patterns, or refuses them, " +
-    `and ${
-      added.length === 0
-        ? "the compiler has no new version."
-        : "its line in the version list does not name:"
-    }`,
-    ...missing.map(([name, files]) => `- ${name}: ${some(files)}`),
-    "If that is not intended, correct the compiler. If it is, this has to be " +
+    `and ${fault}`,
+    ...missing.map(([name, files]) => `- ${name}: ${firstFew(files)}`),
+    `If that is not intended, correct the compiler. If it is, ${act} this as ` +
     `the last line of \`PLAN_CHANGES\` in \`${VERSIONS}\`:`,
     `    "${line}",`,
-    ...(all.has("confidentiality relaxed") ? [LOOSER] : []),
+    ...(looser ? [LOOSER] : []),
   ].join("\n");
 }
 

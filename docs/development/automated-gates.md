@@ -42,10 +42,14 @@ base has is missing, changed or moved.
 
 The new line has to name these effects at its end where an unchanged pattern
 shows them: `confidentiality relaxed`, `integrity relaxed`, `writers`,
-`identifier retired` and `refused`. An example is
-`"A list keeps its order. [writers, refused]"`. Naming an effect is enough. It
+`identifier retired`, `refused`, and `only on one side`. The last one stands for
+a plan that only one of the compilers makes, so its labels and writers were
+compared with nothing. An example is
+`"A list keeps its order. [refused, writers]"`. Naming an effect is enough. It
 records that the effect is intended, and nobody has to approve it. The task
-prints the patterns and the line to use.
+prints the patterns and the line to use. Where a label of stored data becomes
+looser, it also advises to wait with the merge, because a handler can be refused
+when it writes back a value stored under the old label.
 
 The task covers pull requests and local branches. On `main` it compares nothing,
 because the base is then the commit itself.
