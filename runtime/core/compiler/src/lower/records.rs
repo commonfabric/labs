@@ -166,7 +166,6 @@ impl<'a> Lower<'a, '_> {
                         let name = p
                             .key
                             .static_name()
-                            .filter(|_| !p.computed)
                             .ok_or_else(|| f.fail("expected a named property"))?
                             .to_string();
                         let ty = self.target_type(f, &target, (&name, p.span))?;

@@ -91,7 +91,12 @@ export default pattern(({{ rows, others }}: PatternState<State>) => {{
         let CompileResponse::Rejected(found) = compile(groups, &first) else {
             panic!("compiled: {groups} {first}");
         };
-        assert_eq!(found[0].line, 7, "{groups} {first}: {found:?}");
+        assert!(
+            found[0]
+                .message
+                .contains("requires a value for each element"),
+            "{groups} {first}: {found:?}"
+        );
     }
 }
 
