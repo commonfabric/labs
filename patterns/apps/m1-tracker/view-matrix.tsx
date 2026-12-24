@@ -23,8 +23,6 @@ import type { MilestoneStepRow, RunScorecardRow } from "./types.ts";
 import { editorWrapStyle, matchesStep, stepMetaText } from "./view-helpers.ts";
 
 export interface MatrixViewInput {
-  evalRunStoreLive: boolean;
-  liveEvalRunsMarkdown: string;
   steps: MilestoneStepRow[];
   runScorecards: RunScorecardRow[];
   canEdit: boolean;
@@ -40,21 +38,6 @@ export const MatrixView = pattern((s: PatternState<MatrixViewInput>) => {
   return {
     [UI]: (
       <cf-vstack gap="4">
-        <div style={editorWrapStyle(s.evalRunStoreLive)}>
-          <cf-card>
-            <cf-vstack gap="2" style="padding:14px;">
-              <cf-hstack justify="between" align="center" gap="2">
-                <cf-heading level={2} noMargin>
-                  Live EvalRunStore (Latest Per Suite)
-                </cf-heading>
-                <span style={semanticPillStyle("green")}>
-                  Live EvalRunStore bound
-                </span>
-              </cf-hstack>
-              <cf-markdown content={s.liveEvalRunsMarkdown} />
-            </cf-vstack>
-          </cf-card>
-        </div>
         <div style={editorWrapStyle(s.runScorecards.length > 0)}>
           <cf-vstack gap="3">
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;">

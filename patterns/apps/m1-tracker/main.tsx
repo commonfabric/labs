@@ -462,11 +462,26 @@ export const M1Tracker = pattern(
               </div>
 
               <div style={editorWrapStyle(state.activeView === "matrix")}>
+                <div
+                  role="region"
+                  aria-label="Live EvalRunStore banner"
+                  style={editorWrapStyle(evalRunStoreLive)}
+                >
+                  <cf-card style="margin-bottom:14px;">
+                    <cf-vstack gap="2" style="padding:14px;">
+                      <cf-hstack justify="between" align="center" gap="2">
+                        <cf-heading level={2} noMargin>
+                          Live EvalRunStore (Latest Per Suite)
+                        </cf-heading>
+                        <span style={PILL_GREEN}>Live EvalRunStore bound</span>
+                      </cf-hstack>
+                      <cf-markdown
+                        content={readEvalRunSummaryMarkdown(state.evalRunStore)}
+                      />
+                    </cf-vstack>
+                  </cf-card>
+                </div>
                 <MatrixView
-                  evalRunStoreLive={evalRunStoreLive}
-                  liveEvalRunsMarkdown={readEvalRunSummaryMarkdown(
-                    state.evalRunStore,
-                  )}
                   steps={state.steps}
                   runScorecards={state.runScorecards}
                   canEdit={myRole() === "owner" || myRole() === "writer"}
