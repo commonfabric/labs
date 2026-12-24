@@ -22,7 +22,11 @@ import {
 } from "./fixtures.ts";
 
 /** Mounts a compiled event binding with separate host and editor values. */
-function textField(tag: string, edit?: "cf-input" | "cf-change") {
+function textField(
+  tag: string,
+  edit?: "cf-input" | "cf-change",
+  properties: readonly string[] = edit ? ["value"] : [],
+) {
   const events: RenderEvent[] = [];
   const { document, root, renderer } = fixture({
     components: componentBindings,
@@ -43,11 +47,11 @@ function textField(tag: string, edit?: "cf-input" | "cf-change") {
       kind: "Component",
       component: tag,
       children: [],
-      properties: edit
-        ? new Map([["value", { kind: "Hole", hole: 0 }]])
-        : new Map(),
+      properties: new Map(
+        properties.map((name, hole) => [name, { kind: "Hole", hole }]),
+      ),
       events: bindings,
-    }, edit ? [{ kind: "ComponentProperty", property: "value" }] : []),
+    }, properties.map((property) => ({ kind: "ComponentProperty", property }))),
   );
   expect(renderer.apply([mount(1, 1)])).toEqual([]);
   const [host] = root.elements(tag);
@@ -310,6 +314,64 @@ describe("events", () => {
         edits.settle(() => false);
         expect(inner.value).toBe("waiting");
         show("elsewhere");
+        expect(inner.value).toBe("elsewhere");
+      });
+
+      it("keeps a buffered edit when another property changes", () => {
+        const { renderer, host, inner, events } = textField(tag, "cf-change", [
+          "value",
+          "placeholder",
+        ]);
+        const edits = renderer.pendingEdits;
+        inner.value = "Mil";
+        host.dispatch(
+          new CustomEvent("cf-change", { detail: { value: "Mil" } }),
+        );
+        edits.start(events[0]);
+        edits.sent(events[0], "first");
+        inner.value = "Milk";
+        host.dispatch(new Event("input"));
+        renderer.apply([setHole(1, 0, "Mil"), setHole(1, 1, "Saved")]);
+        edits.settle(() => false);
+        expect(inner.value).toBe("Milk");
+      });
+
+      it("sends composed text when the previous word's reply comes meanwhile", () => {
+        const { renderer, host, inner, events } = textField(tag, "cf-input");
+        const edits = renderer.pendingEdits;
+        const type = (value: string) => {
+          inner.value = value;
+          host.dispatch(new CustomEvent("cf-input", { detail: { value } }));
+          if (events.length) edits.start(events.at(-1)!);
+        };
+        type("한");
+        host.dispatch(new Event("compositionstart", { bubbles: true }));
+        type("한글");
+        edits.sent(events[0], "first");
+        renderer.apply([setHole(1, 0, "한")], events[0]);
+        host.addEventListener("compositionend", () => type(inner.value));
+        host.dispatch(new Event("compositionend", { bubbles: true }));
+        expect(events.map(({ payload }) => payload?.value))
+          .toEqual(["한", "한글"]);
+        expect(inner.value).toBe("한글");
+      });
+
+      it("shows later values after a composed change was reported", () => {
+        const { renderer, host, inner, events } = textField(tag, "cf-change");
+        const edits = renderer.pendingEdits;
+        inner.value = "日本";
+        host.dispatch(
+          new CustomEvent("cf-change", { detail: { value: "日本" } }),
+        );
+        edits.start(events[0]);
+        edits.sent(events[0], "first");
+        // The binding repeats the input event on the component itself.
+        const repeated = new Event("input", { bubbles: true, composed: true });
+        repeated.composedPath = () => [host as unknown as EventTarget];
+        host.dispatch(repeated);
+        renderer.apply([setHole(1, 0, "日本")]);
+        edits.settle(() => false);
+        renderer.apply([setHole(1, 0, "elsewhere")]);
         expect(inner.value).toBe("elsewhere");
       });
 

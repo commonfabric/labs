@@ -798,7 +798,7 @@ export class RowClientHost {
     edits.start(event);
     const submit = () => {
       const { core, codec } = this.#options;
-      if (signal?.aborted) return edits.finish(event);
+      if (this.#closing || signal?.aborted) return edits.finish(event);
       let bytes: Bytes;
       try {
         bytes = codec.encodeGesture(event);
@@ -873,7 +873,8 @@ export class RowClientHost {
           }
           submitted?.(result);
           if (result.event) edits.sent(event, result.event.clientEventId);
-          this.#apply(result, event);
+          // During a recovery the reply still contains what is not painted.
+          this.#apply(result, this.#dirty && edits.open ? undefined : event);
           edits.finish(event);
           if (!preview || !dispatched) this.#flushEvents();
         },
@@ -2265,10 +2266,6 @@ export class RowClientHost {
       }, Math.max(0, batch.deadlineMs - this.#clock.now()));
     }
     this.#apply(batch);
-    // This tick painted every answer that the core received before it.
-    this.#renderer.pendingEdits.settle((id) =>
-      this.#pending.hasTransmission(id)
-    );
     this.#options.onTick?.(batch.changes.length);
   }
 
@@ -2369,6 +2366,7 @@ export class RowClientHost {
           this.#inFlight = result;
           result.catch((error) => this.#fail(error)).then(() => {
             this.#inFlight = undefined;
+            this.#settleEdits();
             this.#drain();
           });
           return;
@@ -2376,10 +2374,21 @@ export class RowClientHost {
       } catch (error) {
         this.#fail(error);
       }
+      this.#settleEdits();
     }
     this.#running = false;
     this.#prepareIfIdle();
     this.#checkSettlement();
+  }
+
+  /**
+   * Ends the wait of a text field for each gesture that has its answer, or
+   * that was canceled, once the core has nothing left to paint.
+   */
+  #settleEdits(): void {
+    const edits = this.#renderer.pendingEdits;
+    if (this.#dirty || !edits.open) return;
+    edits.settle((id) => this.#pending.hasTransmission(id));
   }
 
   /** Checks the same work queues on both sides of a quiet animation frame. */

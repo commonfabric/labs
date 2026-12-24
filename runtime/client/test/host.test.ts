@@ -720,6 +720,21 @@ describe("host", () => {
       });
     }
 
+    it("keeps a letter typed while the view waits for a new baseline", () => {
+      const f = answers();
+      for (const value of ["M", "Mi"]) {
+        f.type(value, { event: event(value), changes: [] });
+      }
+      f.deliver("M", committed("M"));
+      // The missing message starts a recovery, which paints nothing.
+      f.transport.receive(frame(5n));
+      f.type("Mil", { event: event("Mil"), changes: [] });
+      expect(f.typed()).toBe("Mil");
+      f.scheduler.paint();
+      expect(f.typed()).toBe("Mil");
+      expect(f.errors).toEqual([]);
+    });
+
     it("keeps a field empty that a later gesture cleared", () => {
       const f = answers();
       f.type("Milk", typed("Milk"));
@@ -729,6 +744,37 @@ describe("host", () => {
       expect(f.typed()).toBe("");
       f.answer("", committed("save"));
       expect(f.typed()).toBe("");
+    });
+
+    it("keeps the text when the server refuses or changes earlier letters", () => {
+      const f = answers();
+      for (const value of ["Milk", "Mik", "Mi", "Mint"]) {
+        f.type(value, typed(value));
+      }
+      f.answer("Milk", committed("Milk"));
+      expect(f.typed()).toBe("Mint");
+      const refusal = {
+        kind: "refused" as const,
+        generation: 1n,
+        reason: { class: "policy" as const },
+      };
+      f.answer("Milk", { ...refusal, clientEventId: id("Mik") });
+      f.answer("theirs", committed("Mi"));
+      expect(f.typed()).toBe("Mint");
+      f.answer("Mint", committed("Mint"));
+      expect(f.typed()).toBe("Mint");
+    });
+
+    it("stops waiting when a gesture's reply refuses an earlier edit", () => {
+      const f = answers();
+      f.type("mine", typed("mine"));
+      f.answer("theirs");
+      expect(f.typed()).toBe("mine");
+      f.submit({
+        changes: [{ ...refused("mine", { class: "handler" }) }],
+      });
+      expect(f.typed()).toBe("theirs");
+      expect(f.errors).toEqual([]);
     });
 
     it("shows the latest other value after the last answer", () => {

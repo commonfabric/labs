@@ -14,7 +14,7 @@ interface Gesture {
   /** Identifier of the event that the server answers. */
   id?: string;
 
-  /** Whether the core finished the gesture without an event. */
+  /** Whether the gesture made no event, or has the answer to its event. */
   finished?: boolean;
 }
 
@@ -68,7 +68,10 @@ export class PendingEdits {
     if (eventType === "cf-input") return;
     // The component can report a change later than it shows it, or never
     // when the person restores the text. Leaving the control ends the wait.
-    const edited = () => {
+    const edited = (event: Event) => {
+      // The binding repeats the event for composed text that it reported.
+      const source: unknown = event.composedPath()[0];
+      if (source === element) return;
       control.edited = ++this.#order;
       control.buffered = true;
     };
@@ -82,6 +85,13 @@ export class PendingEdits {
       element.removeEventListener("input", edited, true);
       element.removeEventListener("focusout", left);
     });
+  }
+
+  /** Records that a person starts to compose text in `target`. */
+  compose(target: DomNode): void {
+    for (const [node, control] of this.#controls) {
+      if (node.contains(target)) control.edited = ++this.#order;
+    }
   }
 
   /** Records a gesture and the control whose text it reports, if any. */
@@ -118,10 +128,10 @@ export class PendingEdits {
   settle(unanswered: (id: string) => boolean): void {
     for (const { open } of this.#controls.values()) {
       for (const gesture of open) {
-        if (
-          gesture.finished ||
-          (gesture.id !== undefined && !unanswered(gesture.id))
-        ) open.delete(gesture);
+        if (gesture.id !== undefined && !unanswered(gesture.id)) {
+          gesture.finished = true;
+        }
+        if (gesture.finished) open.delete(gesture);
       }
     }
     this.#release();
@@ -150,6 +160,8 @@ export class PendingEdits {
     control.buffered = false;
     // The answer to this gesture can bring a text older than the next edit.
     const gesture = event && this.#gestures.get(event);
-    if (gesture?.id !== undefined) control.open.add(gesture);
+    if (gesture?.id !== undefined && !gesture.finished) {
+      control.open.add(gesture);
+    }
   }
 }

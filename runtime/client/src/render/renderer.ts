@@ -383,6 +383,7 @@ export class Renderer {
     }
     this.#startComposition = (event) => {
       this.#composing = event.target as DomNode | null;
+      if (this.#composing) this.#pendingEdits.compose(this.#composing);
     };
     this.#endComposition = (event) => {
       if (event.target !== this.#composing) return;
@@ -1141,7 +1142,7 @@ export class Renderer {
     let accepted = true;
     let declaration: string | undefined;
     for (const writer of writers) {
-      const { node, refused } = writer;
+      const { node, editingValue, refused } = writer;
       const older = this.#isOlder(writer, gesture);
       // Other destinations of this hole still show the value.
       if (older || this.#isComposing(writer)) {
@@ -1158,7 +1159,7 @@ export class Renderer {
         accepted = false;
         declaration ??= refused?.(value, false);
       }
-      this.#pendingEdits.written(node, gesture);
+      if (editingValue) this.#pendingEdits.written(node, gesture);
     }
     if (!accepted) report({ ...issue, ...naming(declaration) });
     // A review discloses the name that the component received.
