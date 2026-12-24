@@ -75,6 +75,7 @@ import type {
 } from "../worker/mod.ts";
 import type { HostCoreCodec, RenderBatch } from "./core-codec.ts";
 import {
+  EVENT_WINDOW,
   PendingEvents,
   type RecoveryProblem,
   recoveryRejection,
@@ -2183,9 +2184,14 @@ export class RowClientHost {
       this.#restoringConnection
     ) return;
     const now = this.#clock.now();
-    const retryAt = this.#pending.flush(now, this.#reloadingSpaces, (bytes) => {
-      return this.#options.transport.send(bytes);
-    });
+    // A journal holds the backlog itself and paces it on the wire.
+    const limit = this.#options.recoverEvents ? Infinity : EVENT_WINDOW;
+    const retryAt = this.#pending.flush(
+      now,
+      this.#reloadingSpaces,
+      (bytes) => this.#options.transport.send(bytes),
+      { limit },
+    );
     if (retryAt !== undefined) {
       this.#cancelEventRetry = this.#scheduler.delay(() => {
         this.#enqueue(() => this.#flushEvents());
