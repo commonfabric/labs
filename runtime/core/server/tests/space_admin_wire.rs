@@ -6135,6 +6135,8 @@ mod instance_bindings;
 mod part_lookups;
 #[path = "support/plan_loads.rs"]
 mod plan_loads;
+#[path = "support/refused_plans.rs"]
+mod refused_plans;
 #[path = "support/removed_instances.rs"]
 mod removed_instances;
 #[path = "support/root_upgrades.rs"]
