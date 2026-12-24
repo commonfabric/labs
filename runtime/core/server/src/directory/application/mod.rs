@@ -1476,13 +1476,13 @@ impl Execution<'_> {
                         })
                     })
                     .ok()??;
-                if !reference.readable(&admits, policy.time) {
+                if !reference.readable(admits, policy.time) {
                     return None;
                 }
                 dependencies.insert(edge.instance);
                 references.insert(input, reference);
             } else {
-                inputs::readable(binding, &store, &admits)?;
+                inputs::readable(binding, &store, admits)?;
             }
         }
         let uses_roles = !configured && inputs::uses_roles(plan);
