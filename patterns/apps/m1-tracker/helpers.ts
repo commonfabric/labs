@@ -292,13 +292,11 @@ function isScorecardStrictlyNewer(
   other: RunScorecardRow,
   candidate: RunScorecardRow,
 ): boolean {
+  // Strict total order on (isoDateKey, updatedAt, id): valid ISO dates always
+  // sort ahead of free-form dates (""), preventing cycles when formats mix.
   const otherDate = isoDateKey(other.date);
   const candidateDate = isoDateKey(candidate.date);
-  if (
-    otherDate !== "" &&
-    candidateDate !== "" &&
-    otherDate !== candidateDate
-  ) {
+  if (otherDate !== candidateDate) {
     return otherDate > candidateDate;
   }
   if (other.updatedAt !== candidate.updatedAt) {
