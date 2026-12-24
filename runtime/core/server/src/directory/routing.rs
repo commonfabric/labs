@@ -13983,6 +13983,34 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         created: u64,
     }
 
+    type CompiledRules = (
+        commonfabric_core_compiler::CompileRequest,
+        Box<commonfabric_core_compiler::CompiledPlan>,
+    );
+
+    fn compile_rules(code: &str) -> CompiledRules {
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        let request = CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), code.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        };
+        let response = compile_in_process(&request);
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = response
+        else {
+            panic!("{response:?}")
+        };
+        (request, compiled)
+    }
+
     impl RuleSpace {
         async fn install(
             directory: &super::super::Directory,
@@ -14000,27 +14028,18 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             code: &str,
             edit: impl FnOnce(&mut commonfabric_core_ir::plan::ExecutablePlan),
         ) -> HostResult<Self> {
-            use commonfabric_core_compiler::{
-                CompileRequest, CompileResponse, LockMode, compile_in_process,
-            };
+            Self::install_compiled(directory, peer, seed, compile_rules(code), edit).await
+        }
+
+        async fn install_compiled(
+            directory: &super::super::Directory,
+            peer: &Arc<Peer>,
+            seed: u8,
+            (request, mut compiled): CompiledRules,
+            edit: impl FnOnce(&mut commonfabric_core_ir::plan::ExecutablePlan),
+        ) -> HostResult<Self> {
             use commonfabric_core_ir::plan;
             let (id, _) = create_seeded(directory, peer, seed)?;
-            let request = CompileRequest {
-                entry: "main.tsx".into(),
-                modules: [("main.tsx".into(), code.into())].into(),
-                lock: None,
-                edits: Default::default(),
-                lock_mode: LockMode::Init,
-                limits: Default::default(),
-            };
-            let response = compile_in_process(&request);
-            let CompileResponse::Analyzed {
-                executable: Some(mut compiled),
-                ..
-            } = response
-            else {
-                panic!("{response:?}")
-            };
             let mut plan = plan::decode_executable(&compiled.plan_bytes)?;
             edit(&mut plan);
             let mut full = plan::decode_plan(&compiled.with_debug())?;
@@ -14825,7 +14844,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Nothing,
         /// Another person changes the board that the rules watch.
         Change,
-        /// The board is free. The handler of the `once` call reads another space.
+        /// The board is free. Two handlers of `once` calls read another space.
         /// That of the `agent` call loads all rows of its instance, so it needs
         /// that space too.
         HandlerReads,
@@ -14834,10 +14853,12 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         /// As above. Another person changes the board while the space of the rules
         /// is sealed.
         HandlerReadsThenChange,
+        /// These two handlers read the board too.
+        HandlersReadBoard,
         /// The board is sealed for a while.
         BoardSeal,
-        /// As above, and the board is free. Only the handler of the `once` call
-        /// needs another space, which a list of the creator's own refers to.
+        /// As above, and the board is free. Only the handlers that run as the
+        /// creator read another space, which a list of their own refers to.
         CreatorReadsAndBoardSeal,
         /// The space of the rules also refers to a space, which leaves the server.
         Departure,
@@ -14854,15 +14875,39 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// needs. Returns what ran before that turn was free, and after.
     async fn rules_over_occupied_space(case: Meanwhile) -> HostResult<[Runs; 2]> {
         use super::super::catalog::EdgeKind;
+        use crate::connectors::{Connector, Delivery, Harness, Registry, Reply, SinkBinding};
+        use commonfabric_core_exec::outbox::SinkSpec;
         use commonfabric_core_protocol::argument::Argument;
-        use commonfabric_core_store::{binding::ParkedRead, members::Subject, schema::Value};
+        use commonfabric_core_store::{
+            binding::ParkedRead,
+            labels::{Grant, LabelStore},
+            members::Subject,
+            schema::Value,
+        };
+        /// Reports the first byte of its identifier for each request.
+        struct Receiver([u8; 32], tokio::sync::mpsc::UnboundedSender<u8>);
+        impl Connector for Receiver {
+            fn sink_id(&self) -> [u8; 32] {
+                self.0
+            }
+            fn accepts(&self, _: &[u8]) -> bool {
+                true
+            }
+            fn decodes(&self, _: &[u8]) -> bool {
+                true
+            }
+            fn send(&mut self, _: Delivery<'_>) -> Reply {
+                self.1.send(self.0[0]).unwrap();
+                Reply::Immediate(Ok(vec![]))
+            }
+        }
         let board = r#"
 import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
 interface State {n:Default<number,0>}
 const add=handler<void,State>((_,s)=>{s.n+=1;});
 export const Board=pattern((s:PatternState<State>)=>({n:s.n,add:add(s)}));"#;
         let watcher = r#"
-import {pattern,handler,once,agent,type PatternState,type Default,type InstanceRef,type PerUser} from "@commonfabric/pattern-language";
+import {pattern,handler,once,agent,fetch,type PatternState,type Default,type InstanceRef,type PerUser} from "@commonfabric/pattern-language";
 type Board=InstanceRef<{n:number}>;
 interface State {board?:Board; other?:Board; list:Default<{to:Board}[],[]>; own:PerUser<Default<{to:Board}[],[]>>}
 const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
@@ -14871,14 +14916,20 @@ const append=handler<{board:Board},State>(({board},s)=>{s.list.push({to:board});
 const keep=handler<{board:Board},State>(({board},s)=>{s.own.push({to:board});});
 const note=handler<{n:number},State>((_,s)=>{
  const to=s.list.at(0)?.to??s.own.at(0)?.to;
- return to===undefined||to.n===0;
+ return to===undefined||to.n>=0;
+});
+const tell=handler<{n:number},State>(()=>{
+ fetch({method:"POST",url:"/told",body:"changed",sink:"save"});
+ return true;
 });
 export const Watcher=pattern((s:PatternState<State>)=>{
  const {board}=s;
- const send=note(s);
+ const send=note(s), telling=tell(s);
  const changed=board!==undefined&&board.n>0;
- return {connect:connect(s),refer:refer(s),append:append(s),keep:keep(s),send,
+ return {connect:connect(s),refer:refer(s),append:append(s),keep:keep(s),send,telling,
  noted:once(send,changed?{n:1}:undefined,"changed").pending,
+ again:once(send,changed?{n:2}:undefined,"changed").pending,
+ told:once(telling,changed?{n:3}:undefined,"changed").pending,
  asked:agent<string>(changed?{prompt:"Look",key:"changed"}:undefined).pending};
 });"#;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
@@ -14894,9 +14945,68 @@ export const Watcher=pattern((s:PatternState<State>)=>{
             default: Some(4),
             ..Default::default()
         };
-        let directory = super::super::Directory::gated(dir.path(), policy, Some(gate.clone()))?;
+        // The agent works only for the person who made the last change.
+        let last = match case {
+            Meanwhile::Change | Meanwhile::HandlerReadsThenChange => &first,
+            _ => &second,
+        };
+        let watcher = compile_rules(watcher);
+        let plan = commonfabric_core_ir::plan::decode_executable(&watcher.1.plan_bytes)?;
+        let (sender, mut deliveries) = tokio::sync::mpsc::unbounded_channel();
+        let mut registry = Registry::default();
+        let mut grants = vec![];
+        // The harness has no queue in this space, so the server answers what an
+        // agent asks for with an error.
+        for (n, name, person) in [(7, "harness", last), (8, "save", &first)] {
+            let (&effect, _) = (plan.effects.iter())
+                .find(|(_, effect)| effect.sink == name.into())
+                .unwrap();
+            let spec = SinkSpec {
+                sink_id: [n; 32],
+                ceiling: vec![],
+                integrity: vec![commonfabric_core_kernel::IntegrityAtom::PolicyCertified {
+                    policy_id: name.into(),
+                    enforcer: None,
+                }],
+                response_confidentiality: vec![],
+                repeatable: false,
+                idempotent: true,
+                max_retries: 0,
+                max_response_bytes: 4096,
+            };
+            let bindings = vec![SinkBinding {
+                plan: commonfabric_core_ir::plan::executable_hash(&plan)?,
+                effect,
+                name: name.into(),
+                site: commonfabric_core_ir::identity::SiteId([n; 32]),
+                grant: [n; 32],
+                lifetime: std::time::Duration::from_secs(60),
+                demand_installer: None,
+            }];
+            if name == "harness" {
+                let harness = Harness::new([6; 32], [[5; 32]].into());
+                registry.register_harness(spec, harness, bindings)?;
+            } else {
+                registry.register(spec, Receiver([n; 32], sender.clone()), bindings)?;
+            }
+            grants.push(Grant {
+                id: [n; 32],
+                kind: "send".into(),
+                resource: [n; 32],
+                grantee: commonfabric_core_kernel::Atom::User(crate::auth::did(
+                    &person.session.principal.0,
+                )),
+                deadline: None,
+            });
+        }
+        let directory = super::super::Directory::gated_with_effects(
+            dir.path(),
+            policy,
+            gate.clone(),
+            registry,
+        )?;
         let shared = &directory.shared;
-        let watcher = RuleSpace::install_seeded(&directory, &first, 3, watcher, |_| {}).await?;
+        let watcher = RuleSpace::install_compiled(&directory, &first, 3, watcher, |_| {}).await?;
         let other = RuleSpace::install_seeded(&directory, &first, 10, board, |_| {}).await?;
         let board = RuleSpace::install_seeded(&directory, &first, 9, board, |_| {}).await?;
         // A wave takes turns in this order. While it waits for the first one, the
@@ -14910,6 +15020,14 @@ export const Watcher=pattern((s:PatternState<State>)=>{
             let mut store = Store::open(file(space))?;
             let person = Subject::Principal(second.session.principal);
             store.set_member(person, Some(Role::Writer))?;
+            if space.id == watcher.id {
+                LabelStore::open(&store)?.write(&mut store, |tx| {
+                    (grants.drain(..)).try_for_each(|grant| tx.record_grant(grant))
+                })?;
+            } else {
+                // The rules may send what everybody can read.
+                store.set_member(Subject::Everyone, Some(Role::Reader))?;
+            }
             store.park()?;
         }
         let mut turn = shared.turn(watcher.id).await.unwrap();
@@ -14921,6 +15039,7 @@ export const Watcher=pattern((s:PatternState<State>)=>{
                 | Meanwhile::HandlerReadsAndSeal
                 | Meanwhile::HandlerReadsThenChange => Some(("append", &other)),
                 Meanwhile::CreatorReadsAndBoardSeal => Some(("keep", &other)),
+                Meanwhile::HandlersReadBoard => Some(("append", &board)),
                 Meanwhile::Departure | Meanwhile::Seal => Some(("refer", &other)),
                 Meanwhile::Nothing | Meanwhile::Change | Meanwhile::BoardSeal => None,
             },
@@ -14939,11 +15058,11 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         shared.catalog.replace_views(watcher.id, &watches)?;
         let markers = [false, true].map(|agent| {
             let personal = commonfabric_core_exec::firing::personal;
-            let mut rules = watcher.plan.rules.iter();
-            let (rule, _) = rules
-                .find(|(_, rule)| personal(&rule.principal) == agent)
-                .unwrap();
-            watcher.key(rule.0)
+            let rules = watcher.plan.rules.iter();
+            let rules = rules.filter(|(_, rule)| personal(&rule.principal) == agent);
+            rules
+                .map(|(rule, _)| watcher.key(rule.0))
+                .collect::<Vec<_>>()
         });
         let people = [(&first, "first"), (&second, "second")]
             .map(|(peer, name)| (Value::Bytes(peer.session.principal.0.to_vec()), name));
@@ -14951,10 +15070,14 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         let runs = || -> HostResult<Runs> {
             let read = ParkedRead::open(file(&watcher))?;
             let mut runs = Runs::default();
-            for (agent, (runs, marker)) in runs.iter_mut().zip(markers).enumerate() {
-                for row in read.snapshot().scan_relation(marker)? {
-                    // The handler of an agent makes a request, and the other
-                    // one returns what it has read.
+            for (agent, (runs, markers)) in runs.iter_mut().zip(&markers).enumerate() {
+                let mut rows = Vec::new();
+                for marker in markers {
+                    rows.extend(read.snapshot().scan_relation(*marker)?);
+                }
+                for row in rows {
+                    // The handler of an agent makes a request, and the others
+                    // return a value.
                     let ran = match (&row.fields[&5], &row.fields[&11]) {
                         (Value::Bytes(request), _) if agent == 1 => !request.is_empty(),
                         (_, Value::Record(output)) => output.get(&2) == Some(&Value::Bool(true)),
@@ -14977,7 +15100,7 @@ export const Watcher=pattern((s:PatternState<State>)=>{
             Ok(shared.waves.lock().unwrap().reserved[&watcher.id].clone())
         };
         let mut wave = change(&mut turn, 7, &second)?;
-        let board_is_free = links[1].is_some();
+        let board_is_free = links[1].is_some_and(|(_, to)| to.id == other.id);
         if board_is_free {
             std::mem::swap(&mut turn, &mut occupied);
         }
@@ -15003,7 +15126,7 @@ export const Watcher=pattern((s:PatternState<State>)=>{
                     gate.set_location(&name, crate::interconnect::SpaceLocation::Elsewhere);
                 }
             }
-            Meanwhile::Nothing | Meanwhile::HandlerReads => (),
+            Meanwhile::Nothing | Meanwhile::HandlerReads | Meanwhile::HandlersReadBoard => (),
         }
         drop(turn);
         wave.cancelled().await;
@@ -15020,16 +15143,10 @@ export const Watcher=pattern((s:PatternState<State>)=>{
             Meanwhile::BoardSeal | Meanwhile::CreatorReadsAndBoardSeal => Some(&board),
             _ => None,
         };
+        let mut delivered = vec![];
         if case == Meanwhile::CreatorReadsAndBoardSeal {
-            // The request of the agent does not wait for the board.
-            loop {
-                let turn = shared.turn(watcher.id).await.unwrap();
-                if !turn.slot.live.as_ref().unwrap().application.pending {
-                    break;
-                }
-                drop(turn);
-                tokio::task::yield_now().await;
-            }
+            // What a rule has sent does not wait for the board.
+            delivered.extend(deliveries.recv().await);
         }
         if let Some(space) = sealed {
             assert_eq!(runs()?, before);
@@ -15045,6 +15162,8 @@ export const Watcher=pattern((s:PatternState<State>)=>{
             let rows: i64 = store.query_row(&count, [], |row| row.get(0))?;
             assert_eq!(rows, 0, "{table}");
         }
+        delivered.extend(std::iter::from_fn(|| deliveries.try_recv().ok()));
+        assert_eq!(delivered, [8]);
         Ok([before, after])
     }
 
@@ -15058,11 +15177,15 @@ export const Watcher=pattern((s:PatternState<State>)=>{
             Meanwhile::Change | Meanwhile::HandlerReadsThenChange => "first",
             _ => "second",
         };
+        // A handler that reads no other space does not wait for one.
         let before = match case {
-            Meanwhile::CreatorReadsAndBoardSeal => vec!["second"],
-            _ => vec![],
+            Meanwhile::HandlerReads
+            | Meanwhile::HandlerReadsAndSeal
+            | Meanwhile::HandlerReadsThenChange => [vec!["first"], vec![]],
+            Meanwhile::CreatorReadsAndBoardSeal => [vec!["first"], vec!["second"]],
+            _ => [vec![], vec![]],
         };
-        assert_eq!(runs, [[vec![], before], [vec!["first"], vec![last]]]);
+        assert_eq!(runs, [before, [vec!["first"; 3], vec![last]]]);
         Ok(())
     }
 
@@ -15074,6 +15197,11 @@ export const Watcher=pattern((s:PatternState<State>)=>{
     #[tokio::test]
     async fn a_rule_waits_for_the_turn_of_a_space_that_its_handler_reads() -> HostResult<()> {
         check_occupied_space(Meanwhile::HandlerReads).await
+    }
+
+    #[tokio::test]
+    async fn two_rules_run_whose_handlers_read_the_space_that_has_changed() -> HostResult<()> {
+        check_occupied_space(Meanwhile::HandlersReadBoard).await
     }
 
     #[tokio::test]

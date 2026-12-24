@@ -1113,6 +1113,21 @@ impl Directory {
         Self::open_with(path, policy, effects, gate, Arc::new(NoRemoteView))
     }
 
+    /// As `gated`, with connectors for the effects of every space.
+    #[cfg(test)]
+    pub(super) fn gated_with_effects(
+        path: &Path,
+        policy: CreationPolicy,
+        gate: Arc<dyn InterconnectGate>,
+        effects: Effects,
+    ) -> HostResult<Self> {
+        let effects = Registries {
+            shared: Arc::new(effects),
+            spaces: BTreeMap::new(),
+        };
+        Self::open_with(path, policy, effects, Some(gate), Arc::new(NoRemoteView))
+    }
+
     /// Opens a directory that reads the spaces `gate` has no view of from
     /// `remote`.
     pub fn with_remote_view(
