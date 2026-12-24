@@ -493,8 +493,13 @@ impl Live {
         peer: &'a super::Peer,
         branch: Option<u64>,
     ) -> crate::resolve::PathReader<'a> {
+        // A policy that names the current person means the one whose access this
+        // read uses. A session without its own access reads for another person.
+        let own = peer.access(self).is_some_and(|role| role.can_read());
+        let reader = || peer.reader(self).filter(|_| branch.is_none());
+        let person = (!own).then(reader).flatten();
         crate::resolve::PathReader::new(
-            crate::auth::did(&peer.session.principal.0),
+            crate::auth::did(&person.unwrap_or(peer.session.principal).0),
             Box::new(move |label, labels| {
                 label
                     .clone()

@@ -324,10 +324,10 @@ impl SourceRead<'_> {
     }
 
     /// Finds the instance and plan that declare the first of `names` that any
-    /// plan does, and the label of the inputs that lead to the first name. A
-    /// delegating instance inherits exports from others, and one read covers one
-    /// plan and one such label. A name with another label is separate, whether or
-    /// not a plan declares it.
+    /// plan does, and the label of the inputs that lead to the first name whose
+    /// lookup succeeds. A delegating instance inherits exports from others, and
+    /// one read covers one plan and one such label. A name with another label is
+    /// separate, whether or not a plan declares it.
     fn declaring(
         &self,
         instance: [u8; 32],
@@ -349,9 +349,12 @@ impl SourceRead<'_> {
             let name_of = export_name(name);
             let passed = self
                 .live
-                .member_owner(self.peer, &person, instance, &name_of)
-                .ok();
-            let (owner, path) = passed.map(|p| (p.owner, p.label)).unwrap_or_default();
+                .member_owner(self.peer, &person, instance, &name_of);
+            let Ok(passed) = passed else {
+                missing.insert(name.clone(), Missing::Unavailable);
+                continue;
+            };
+            let (owner, path) = (passed.owner, passed.label);
             if *label.get_or_insert_with(|| path.clone()) != path {
                 missing.insert(name.clone(), Missing::Separate);
                 continue;

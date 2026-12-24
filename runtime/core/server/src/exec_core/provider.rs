@@ -920,10 +920,11 @@ impl BrowserBindings {
                         .is_ok()
             })
         };
+        let person = subject(self.roots.current_person(actor));
         Reach {
             visible,
             protected: Box::new(protected),
-            reader: crate::resolve::PathReader::new(subject(actor.principal), Box::new(admits)),
+            reader: crate::resolve::PathReader::new(person, Box::new(admits)),
             labels,
             time,
         }
