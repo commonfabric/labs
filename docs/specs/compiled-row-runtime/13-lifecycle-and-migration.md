@@ -47,8 +47,11 @@ permanent identifiers, and a reader and a writer agree by identifier
 - **LIFE-4.** A site, which is an allocation, an application of a
   sub-pattern, or a call that issues an effect, is identified by the
   identifier of its enclosing declaration and a name the lock records.
-  Moving or reformatting code does not change a site's identifier. Changing
-  an identifier's spelling in the source does not either.
+  Moving or reformatting code does not change a site's identifier, and
+  neither does another spelling of an identifier in the source. The exception
+  is a change to what the recorded name contains, as the name of a request
+  contains the constant that holds the request (PLAN-12). The compiler then
+  asks for the decision of LIFE-3, and a rename keeps the site's identifier.
 - **LIFE-5.** A compiler change never renumbers an unchanged pattern. A
   repository check compiles every pattern and compares against its
   lock.
@@ -69,7 +72,9 @@ permanent identifiers, and a reader and a writer agree by identifier
 - **LIFE-7.** A _migration function_ is a pure function in the function
   representation, checked by the plan verifier and subject to the same label
   derivation as any computation. It cannot produce a row with a label lower
-  than its inputs' or with integrity its inputs lacked.
+  than its inputs' or with integrity its inputs lacked. Whoever may know that
+  the new row exists may know the same of each row it came from, by the
+  rules of those rows' relations too.
 - **LIFE-8.** A migration runs as logged batches in background turns of
   about one millisecond
   ([SERVER-4](11-server-host.md#the-process)), followed by one cutover
@@ -309,6 +314,12 @@ that space's queue.
   new site starts from its defaults. State owned through a site that the new
   plan lacks is kept for the retention period, is counted in the upgrade's
   report, and is read by nothing.
+  The space's root follows the same rule: the values it was made with stay
+  in its rows, and its relations and columns are those of the installed
+  plan and its lock, whether a save or a release installed them. A value
+  can be bound to an input before any row holds the input's field. The
+  first stored row then includes the value, and reads before that return
+  it.
 - **LIFE-12.** An upgrade is refused, and changes nothing, when:
   - an identifier is used with an incompatible type and no migration
     function is given;
@@ -857,8 +868,10 @@ an outcome, a retry key, and a place in the batch log
 
 ## Tests
 
-- **T-LIFE-1. Baselines.** Renaming every identifier and reordering every
-  declaration of a pattern leaves its lock unchanged. Removing a
+- **T-LIFE-1. Baselines.** Renaming every identifier that no name in the lock
+  contains, and reordering every declaration of a pattern, leaves its lock
+  unchanged. A new name for the constant that holds a request fails until the
+  author decides, and as a rename it keeps the request's identifiers. Removing a
   lock entry fails the repository check. A removed field's identifier is
   not given to a new field. A compiler change that would renumber an
   unchanged pattern fails the check.
@@ -882,6 +895,23 @@ an outcome, a retry key, and a place in the batch log
   command upgrades one of them alone (LIFE-15). Saving the first version's
   source again, with a lock that extends the second version's, is accepted
   as the third revision and keeps every row (LIFE-17).
+  An owner adds a list and a field to the pattern of a space's root, then
+  removes them, and the server restarts after each save. Every read and event
+  of the root is answered, and its earlier rows are kept. The same holds where
+  a release added the list, and where the server stopped between the save's
+  commit and its first read (LIFE-11). Another space's wish for a value of the
+  root is answered before anything writes the new field. A branch made before
+  that write shows the field's default (LIFE-21). A revision adds a
+  confidentiality policy to an export of a home whose page nobody opens
+  afterwards. A person whom the policy admits reads the export in the home and
+  through a wish, also after a restart, and for everyone else the wish finds
+  nothing. If an owner binds another value to an input of a home that nobody
+  has open, an open page that reads the input through a wish shows the new
+  value. A save adds an optional input for an instance to a root, and an owner
+  binds an instance to it before the root's page opens. Reads, the page, and
+  the next revision's page all have that instance. If each person has the
+  input, everyone without a row of their own has the instance too, also a
+  person who comes later and one whose page was open.
 - **T-LIFE-5. A new deployment.** A deployment that `cf init` makes holds
   only what `cf init` provisions: no space, no member, and no row of the
   Cell runtime (LIFE-26, LIFE-27).

@@ -8,7 +8,6 @@ pub(super) struct Demand {
     pub join_responses: bool,
     pub missing_requests: Vec<crate::directory::application::Missing>,
     pub parameters: Vec<u8>,
-    pub caller_digest: Option<[u8; 32]>,
     pub relations: BTreeSet<RelationId>,
     pub targets: BTreeSet<RelationId>,
     pub mounted: BTreeSet<ViewId>,
@@ -32,6 +31,7 @@ pub(super) struct Demand {
     pub withdrawn: Option<Box<FirstMessage>>,
     pub remote: BTreeSet<ViewId>,
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
+    pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
     pub viewer_role: Option<Role>,
     pub role_revision: u64,
@@ -102,6 +102,32 @@ fn checked_destinations(plan: &ExecutablePlan) -> bool {
         })
 }
 
+/// Returns whether `plan` shows an instance that a row of its own names. Such an
+/// instance can have any plan, and the browser does not get it. The plans of the
+/// items of a `Members` input are installed with the page, so the browser draws
+/// those items itself.
+///
+/// `window::mounts_instances` asks a wider question: whether the page can mount
+/// any instance. It also counts these items and a pattern that a value chooses,
+/// whose plans the browser does get.
+fn shows_members(plan: &ExecutablePlan) -> bool {
+    let installed = |view| {
+        let inputs = dependencies(plan, [ViewInput::View { view }]);
+        inputs.iter().any(|input| {
+            let ViewInput::Members { collection, .. } = input else {
+                return false;
+            };
+            matches!(collection, CollectionSource::Binding { .. })
+        })
+    };
+    plan.templates.values().any(|template| {
+        client::projected::sites(&template.root)
+            .into_iter()
+            .any(|site| matches!(site, TemplateNode::MemberView { .. }))
+            && !installed(template.view)
+    })
+}
+
 /// Returns whether a page that mounts `plans` needs the server to compose its
 /// children, because one of them receives a stored collection. The browser
 /// composes a child from values in its parent's rows, and a collection is not
@@ -128,22 +154,9 @@ pub(crate) fn passes_collection<'a>(
                     .any(|binding| matches!(binding, Binding::Collection { .. }));
                 if let SubPlanTarget::Plan { hash } = site.target
                     && let Some(child) = assets.entries.get(&hash)
-                    && child
-                        .installed
-                        .verified()
-                        .executable()
-                        .inputs
-                        .iter()
-                        .any(|(id, input)| {
-                            !site.bindings.contains_key(id)
-                                && !bindings.contains_key(id)
-                                && (input.default.is_some()
-                                    || input.wish.is_some()
-                                    || matches!(
-                                        input.scope,
-                                        Some(Scope::PerUser | Scope::PerSession)
-                                    ))
-                        })
+                    && lookups::keeps_field(&child.installed.verified(), |id| {
+                        site.bindings.contains_key(id) || bindings.contains_key(id)
+                    })
                 {
                     return false;
                 }
@@ -192,8 +205,15 @@ impl Demand {
             .collect()
     }
 
-    pub fn commit_controls(&mut self, batch: u64, edits: &crate::directory::application::Controls) {
+    /// Writes the values of `call`, or of an event or a refresh.
+    pub fn commit_controls(
+        &mut self,
+        batch: u64,
+        edits: &crate::directory::application::Controls,
+        call: Option<u64>,
+    ) {
         self.cache.park();
+        self.waiting.overwrite(edits, call);
         for (key, value) in edits {
             self.controls.insert(key.clone(), (batch, value.clone()));
         }
@@ -334,6 +354,8 @@ impl Demand {
             .installed
             .verified();
         let mut children_plans = BTreeSet::new();
+        // The patterns that a value in a row chooses.
+        let mut chosen = BTreeSet::new();
         let mut captures = BTreeSet::new();
         let mut templates = view.template.into_iter().collect::<Vec<_>>();
         let mut visited = BTreeSet::new();
@@ -439,7 +461,11 @@ impl Demand {
                             children_plans.insert(match sub.target {
                                 SubPlanTarget::Plan { hash } => hash,
                                 SubPlanTarget::Reference { interface } => {
-                                    assets.provider(interface).ok_or("Unresolved application")?
+                                    let hash = assets
+                                        .provider(interface)
+                                        .ok_or("Unresolved application")?;
+                                    chosen.insert(hash);
+                                    hash
                                 }
                             });
                         }
@@ -477,7 +503,11 @@ impl Demand {
             for sub in child.sub_plans.values() {
                 let dependency = match sub.target {
                     SubPlanTarget::Plan { hash } => Some(hash),
-                    SubPlanTarget::Reference { interface } => assets.provider(interface),
+                    SubPlanTarget::Reference { interface } => {
+                        let provider = assets.provider(interface);
+                        chosen.extend(provider);
+                        provider
+                    }
                 };
                 if let Some(dependency) = dependency
                     && children_plans.insert(dependency)
@@ -536,8 +566,33 @@ impl Demand {
                     .then_some(hash)
             }))?
         };
+        // Only the server can resolve a wish that the page leaves to a part, or
+        // has the plan of an instance that a reference names. Only the browser
+        // has the fields that a part keeps.
+        let parts = || children_plans.iter().chain(&providers);
+        let keeps_field = |hash: &PlanHash| {
+            let asset = &assets.entries[hash];
+            asset.parts.keep_field
+                || chosen.contains(hash)
+                    && lookups::keeps_field(&asset.installed.verified(), |_| false)
+        };
+        let looks_up = |hash: &PlanHash| {
+            let asset = &assets.entries[hash];
+            !asset.parts.lookups.is_empty()
+                || chosen.contains(hash)
+                    && lookups::open(&asset.installed.verified(), |_| false)
+                        .next()
+                        .is_some()
+        };
+        let page = assets.entries.get(&subscription.plan).map(|a| &a.parts);
+        let looks_up_in_parts =
+            page.is_some_and(|page| !page.lookups.is_empty()) || parts().any(looks_up);
+        let keeps_field = page.is_some_and(|page| page.keep_field) || parts().any(keeps_field);
+        let shows_members = shows_members(plan)
+            || parts().any(|hash| shows_members(&assets.entries[hash].installed.verified()));
         let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
-            || children_plans.iter().chain(&providers).any(|hash| {
+            || (looks_up_in_parts || shows_members) && !keeps_field
+            || parts().any(|hash| {
                 let child = assets.entries[hash].installed.verified();
                 needs_mounted_window(&child) || !child.interface.opened_handlers.is_empty()
             })
@@ -633,6 +688,7 @@ impl Demand {
             },
             withdrawn: None,
             controls: Default::default(),
+            waiting: Default::default(),
             position: policy.position,
             viewer_role: policy.viewer_role,
             role_revision: 0,
@@ -642,7 +698,6 @@ impl Demand {
             expiry: Default::default(),
             leaves: Default::default(),
             cache: commonfabric_core_exec::demand::Views::new(0, 0),
-            caller_digest: None,
             subscription,
             request_id: 0,
             parameters: Vec::new(),
@@ -840,7 +895,7 @@ pub(crate) fn collections(
 
 /// A nested view carries its own wish and clock dependencies. Its consumer
 /// must advance on changes to those inputs even without a local batch.
-pub(super) fn dependencies(
+pub(crate) fn dependencies(
     plan: &ExecutablePlan,
     inputs: impl IntoIterator<Item = ViewInput>,
 ) -> BTreeSet<ViewInput> {

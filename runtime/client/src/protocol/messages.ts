@@ -40,6 +40,11 @@ export interface SubscribeMessage extends Session {
   readonly rows?: boolean;
   /** Permanent field identifiers of the exported row. */
   readonly projection?: readonly number[];
+  /**
+   * The tab's values of the fields that the view reads, encoded as in an event.
+   * A new session starts without them (CLIENT-7).
+   */
+  readonly sessionValues?: Bytes;
 }
 
 /** Moves a subscription's window. */

@@ -62,11 +62,11 @@ export const Files=pattern((s:PatternState<State>)=>{
 });
 "#;
 
-/// A pattern installed as the root of a space of the running server.
+/// An instance in a space of the running server.
 struct Page {
     addr: SocketAddr,
     space: u8,
-    root: [u8; 32],
+    instance: [u8; 32],
     administrative: [u8; 32],
     shared: u32,
     view: u32,
@@ -124,6 +124,8 @@ fn seed(path: &std::path::Path, space: u8, compiled: &CompiledPlan) {
         },
     );
     let mut store = Store::open(installed::path(path, space)).unwrap();
+    // Another space can read the root only with the lock of its pattern.
+    install_source(&mut store, compiled, "");
     store
         .set_member(
             Subject::Principal(PrincipalId(installed::id(3))),
@@ -158,11 +160,19 @@ fn install_source(store: &mut Store, compiled: &CompiledPlan, source: &str) {
 /// Adds an instance of `source` beside the root of `space`. Returns its
 /// identifier.
 fn add_instance(path: &std::path::Path, space: u8, source: &str) -> [u8; 32] {
+    add_compiled(path, space, source, &gesture::compile(source))
+}
+
+fn add_compiled(
+    path: &std::path::Path,
+    space: u8,
+    source: &str,
+    compiled: &CompiledPlan,
+) -> [u8; 32] {
     use commonfabric_core_exec::space_instance::{Session, SpaceInstance};
-    let compiled = gesture::compile(source);
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
     let mut store = Store::open(installed::path(path, space)).unwrap();
-    install_source(&mut store, &compiled, source);
+    install_source(&mut store, compiled, source);
     let principal = PrincipalId(installed::id(1));
     let session = Session {
         principal,
@@ -238,13 +248,32 @@ impl Site {
     }
 }
 
+impl Site {
+    /// Serves a [`BOOKS`] whose shared view shows the picture of its cover.
+    async fn shelf(path: &std::path::Path) -> Self {
+        Self::shelf_of(path, BOOKS).await
+    }
+
+    /// Serves an instance of `source` with its shared view.
+    async fn shelf_of(path: &std::path::Path, source: &str) -> Self {
+        let mut site = Self::install(path, 60_000, &gesture::compile(HOME)).await;
+        site.page = Page::beside_root(path, site.addr, 7, source);
+        site.view = site.shared;
+        site
+    }
+
+    /// Stops the server and returns the page that it served.
+    async fn stop(self) -> Page {
+        self.stop.send(()).unwrap();
+        self.task.await.unwrap().unwrap();
+        self.page
+    }
+}
+
 impl Page {
     /// Reads the installed root while no server holds the store.
     fn new(path: &std::path::Path, addr: SocketAddr, space: u8, compiled: &CompiledPlan) -> Self {
         let store = Store::open(installed::path(path, space)).unwrap();
-        let administrative = *commonfabric_core_server::resolve::space_instance(&store)
-            .unwrap()
-            .as_bytes();
         let root = *store
             .reader()
             .unwrap()
@@ -252,6 +281,30 @@ impl Page {
             .unwrap()
             .unwrap()
             .id
+            .as_bytes();
+        store.park().unwrap();
+        Self::of(path, addr, space, root, compiled)
+    }
+
+    /// Adds an instance of `source` beside a root that has nothing to do with
+    /// it. The view of a root cannot read another instance.
+    fn beside_root(path: &std::path::Path, addr: SocketAddr, space: u8, source: &str) -> Self {
+        seed(path, space, &gesture::compile(HOME));
+        let compiled = gesture::compile(source);
+        let instance = add_compiled(path, space, source, &compiled);
+        Self::of(path, addr, space, instance, &compiled)
+    }
+
+    fn of(
+        path: &std::path::Path,
+        addr: SocketAddr,
+        space: u8,
+        instance: [u8; 32],
+        compiled: &CompiledPlan,
+    ) -> Self {
+        let store = Store::open(installed::path(path, space)).unwrap();
+        let administrative = *commonfabric_core_server::resolve::space_instance(&store)
+            .unwrap()
             .as_bytes();
         store.park().unwrap();
         let views = &compiled.updated_lock.views.active;
@@ -265,7 +318,7 @@ impl Page {
         Self {
             addr,
             space,
-            root,
+            instance,
             administrative,
             shared: views[&format!("{}.shared", compiled.root)],
             view: views[&format!("{}.[UI]", compiled.root)],
@@ -294,7 +347,7 @@ impl Page {
                             }
                             _ => continue,
                         };
-                        locations.push(json!({"space":hex(&installed::id(self.space)),"instance":hex(&self.root),"view":view.0,"row":hex(id.as_bytes()),"column":column,"path":path}));
+                        locations.push(json!({"space":hex(&installed::id(self.space)),"instance":hex(&self.instance),"view":view.0,"row":hex(id.as_bytes()),"column":column,"path":path}));
                     }
                 }
             }
@@ -307,7 +360,7 @@ impl Page {
         let (socket, first) = socket::subscription(
             socket,
             installed::id(self.space).to_vec(),
-            self.root.to_vec(),
+            self.instance.to_vec(),
             false,
             self.view,
         )
@@ -403,6 +456,38 @@ impl Page {
             };
             if let Some(item) = frame.outcomes.into_iter().find(|o| o.client_event_id == id) {
                 return item.kind;
+            }
+        }
+    }
+
+    /// Gives up the signer's own role in the space of this page.
+    async fn leave(&self, socket: &mut Socket) {
+        use commonfabric_core_exec::space_instance::SpaceVerb;
+        let id = vec![11; 32];
+        let leave = ClientMessage::Event(commonfabric_core_server::protocol::EventMessage {
+            space: installed::id(self.space).to_vec(),
+            instance: self.administrative.to_vec(),
+            handler: SpaceVerb::Leave.id() as u32,
+            created_at_ms: socket::browser_event(socket, self.space, self.hash, &id).created_at,
+            client_event_id: id.clone(),
+            plan: None,
+            arguments: SpaceVerb::Leave.arguments(),
+            evidence: None,
+            session_values: vec![],
+            owning_row: None,
+            dependencies: vec![],
+        });
+        socket
+            .send(Message::Binary(leave.encode().unwrap().into()))
+            .await
+            .unwrap();
+        loop {
+            let ServerMessage::Frame(frame) = socket::receive(socket).await else {
+                panic!()
+            };
+            if let Some(item) = frame.outcomes.iter().find(|o| o.client_event_id == id) {
+                assert!(matches!(item.kind, Outcome::Committed { .. }), "{item:?}");
+                return;
             }
         }
     }
@@ -525,28 +610,7 @@ async fn t_effect_20_upload_and_recheck_each_fetch() {
         404
     );
     // Revoke this session's access without replacing the connection or its token.
-    use commonfabric_core_exec::space_instance::SpaceVerb;
-    let leave = ClientMessage::Event(commonfabric_core_server::protocol::EventMessage {
-        space: file.space.to_vec(),
-        instance: site.administrative.to_vec(),
-        handler: SpaceVerb::Leave.id() as u32,
-        client_event_id: vec![11; 32],
-        plan: None,
-        created_at_ms: socket::browser_event(&viewer, 7, site.hash, &[11; 32]).created_at,
-        arguments: SpaceVerb::Leave.arguments(),
-        evidence: None,
-        session_values: vec![],
-        owning_row: None,
-        dependencies: vec![],
-    });
-    viewer
-        .send(Message::Binary(leave.encode().unwrap().into()))
-        .await
-        .unwrap();
-    let ServerMessage::Frame(frame) = socket::receive(&mut viewer).await else {
-        panic!()
-    };
-    assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
+    site.leave(&mut viewer).await;
     refused(&site, view_token, &locations[0]).await;
     for remaining in [1, 0] {
         assert!(matches!(
@@ -604,6 +668,31 @@ async fn t_effect_20_upload_and_recheck_each_fetch() {
             .is_some_and(|v| v > 0)
     );
 }
+
+const COVER: &str = r#"
+import { type BlobRef, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type State={ picture?:BlobRef };
+const choose=handler<{file:BlobRef},State>(({file},s)=>{s.picture=file;});
+const clear=handler<void,State>((_,s)=>{s.picture=undefined;});
+export const Cover=pattern((s:PatternState<State>)=>({picture:s.picture, shared:s.picture, choose:choose(s), clear:clear(s), [UI]:<p>Cover</p>}));
+"#;
+
+const BOOKS: &str = r#"
+import { type AdmitsSender, type BlobRef, type Default, handler, type InstanceRef, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Cover={ picture?:BlobRef };
+type State={ books:Default<{cover:InstanceRef<Cover>}[],[]> };
+const add=handler<AdmitsSender<{cover:InstanceRef<Cover>}>,State>(({cover},s)=>{s.books.push({cover});});
+export const Shelf=pattern((s:PatternState<State>)=>({add:add(s), shared:s.books.find(()=>true)?.cover.picture, [UI]:<p>Shelf</p>}));
+"#;
+
+/// A cover that takes its picture from another cover.
+const COPIES: &str = r#"
+import { type AdmitsSender, type BlobRef, type Default, handler, type InstanceRef, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Cover={ picture?:BlobRef };
+type State={ covers:Default<{cover:InstanceRef<Cover>}[],[]> };
+const add=handler<AdmitsSender<{cover:InstanceRef<Cover>}>,State>(({cover},s)=>{s.covers.push({cover});});
+export const Copies=pattern((s:PatternState<State>)=>({add:add(s), picture:s.covers.find(()=>true)?.cover.picture, shared:s.covers.find(()=>true)?.cover.picture, [UI]:<p>Copies</p>}));
+"#;
 
 const HOME: &str = r#"
 import { type BlobRef, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
@@ -727,6 +816,232 @@ async fn resolve(page: &Page, socket: &mut Socket, space: u8, instance: &[u8; 32
     assert!(matches!(resolved, Resolved::Found { .. }), "{resolved:?}");
 }
 
+/// Calls the page's `add` with the root of `other`.
+async fn add_link(page: &Page, socket: &mut Socket, other: &Page) {
+    resolve(page, socket, other.space, &other.instance).await;
+    let instance = Argument::ExternalInstance {
+        space: installed::id(other.space),
+        instance: other.instance,
+    };
+    let outcome = page.invoke(socket, "add", Some(instance)).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn t_effect_20_a_file_can_come_through_a_third_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let cover = gesture::compile(COVER);
+    seed(dir.path(), 8, &cover);
+    let site = Site::shelf(dir.path()).await;
+    let cover = Page::new(dir.path(), site.addr, 8, &cover);
+    let album = Page::beside_root(dir.path(), site.addr, 9, COPIES);
+    let (author, _) = add_picture(&cover, 1, "choose").await;
+    let (mut editor, ..) = album.connect(1).await;
+    add_link(&album, &mut editor, &cover).await;
+    let (mut owner, ..) = site.connect(1).await;
+    add_link(&site, &mut owner, &album).await;
+
+    let (mut viewer, token, rows) = site.connect(3).await;
+    let locations = site.locations(&rows);
+    assert_eq!(locations.len(), 1);
+    let at = locations[0].to_string();
+    let (status, _, body) = site.post(token, "fetch", at.as_bytes(), "").await;
+    assert_eq!((status, body.as_slice()), (200, b"picture".as_slice()));
+    cover.leave(&mut viewer).await;
+    refused(&site, token, &locations[0]).await;
+    drop((author, editor, owner, viewer));
+    site.stop.send(()).unwrap();
+    site.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn t_effect_20_a_file_of_another_space_needs_a_role_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let cover = gesture::compile(COVER);
+    seed(dir.path(), 8, &cover);
+    let mut store = Store::open(installed::path(dir.path(), 8)).unwrap();
+    store
+        .set_member(Subject::Principal(PrincipalId(installed::id(2))), None)
+        .unwrap();
+    store.park().unwrap();
+    let site = Site::shelf(dir.path()).await;
+    let cover = Page::new(dir.path(), site.addr, 8, &cover);
+    let (mut author, _) = add_picture(&cover, 1, "choose").await;
+
+    let (mut owner, owner_token, _) = site.connect(1).await;
+    add_link(&site, &mut owner, &cover).await;
+
+    let (mut viewer, token, rows) = site.connect(3).await;
+    let locations = site.locations(&rows);
+    assert_eq!(locations.len(), 1);
+    let at = locations[0].to_string();
+    let requests = (0..16).map(|_| site.post(token, "fetch", at.as_bytes(), ""));
+    for (status, _, body) in futures_util::future::join_all(requests).await {
+        assert_eq!((status, body.as_slice()), (200, b"picture".as_slice()));
+    }
+    let range = "Range: bytes=1-3\r\n";
+    let (status, _, body) = site.post(token, "fetch", at.as_bytes(), range).await;
+    assert_eq!((status, body.as_slice()), (206, b"ict".as_slice()));
+
+    denied(&site, 2, &locations[0]).await;
+
+    cover.leave(&mut viewer).await;
+    refused(&site, token, &locations[0]).await;
+
+    let (_owner, second, rows) = site.connect(1).await;
+    assert_eq!(site.locations(&rows), locations);
+    assert_eq!(site.post(second, "fetch", at.as_bytes(), "").await.0, 200);
+    let outcome = cover.invoke(&mut author, "clear", None).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    refused(&site, second, &locations[0]).await;
+    refused(&site, owner_token, &locations[0]).await;
+    drop((author, owner, viewer));
+    site.stop.send(()).unwrap();
+    site.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn t_effect_20_a_list_shows_the_files_of_the_instances_that_have_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = "s.books.find(()=>true)?.cover.picture";
+    assert!(BOOKS.contains(first));
+    let all = BOOKS.replace(first, "s.books.map(b=>({file:b.cover.picture}))");
+    let cover = gesture::compile(COVER);
+    for space in [8, 9] {
+        seed(dir.path(), space, &cover);
+    }
+    let site = Site::shelf_of(dir.path(), &all).await;
+    let empty = Page::new(dir.path(), site.addr, 9, &cover);
+    let cover = Page::new(dir.path(), site.addr, 8, &cover);
+    let (author, _) = add_picture(&cover, 1, "choose").await;
+    let (mut owner, ..) = site.connect(1).await;
+    for book in [&empty, &cover] {
+        add_link(&site, &mut owner, book).await;
+    }
+
+    let (mut viewer, token, rows) = site.connect(3).await;
+    let locations = site.locations(&rows);
+    assert_eq!(locations.len(), 1, "{locations:?}");
+    let at = locations[0].to_string();
+    let (status, _, body) = site.post(token, "fetch", at.as_bytes(), "").await;
+    assert_eq!((status, body.as_slice()), (200, b"picture".as_slice()));
+    cover.leave(&mut viewer).await;
+    refused(&site, token, &locations[0]).await;
+    drop((author, owner, viewer));
+    site.stop().await;
+}
+
+#[tokio::test]
+async fn t_effect_20_two_spaces_show_each_others_files_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let cover = gesture::compile(COVER);
+    seed(dir.path(), 8, &cover);
+    let site = Site::shelf(dir.path()).await;
+    let cover = Page::new(dir.path(), site.addr, 8, &cover);
+    let home = Page::new(dir.path(), site.addr, 7, &gesture::compile(HOME));
+    let mut other = Page::beside_root(dir.path(), site.addr, 8, BOOKS);
+    other.view = other.shared;
+    let mut open = Vec::new();
+    let mut readers = Vec::new();
+    for (page, picture) in [(&*site, &cover), (&other, &home)] {
+        open.push(add_picture(picture, 1, "choose").await.0);
+        let (mut owner, ..) = page.connect(1).await;
+        add_link(page, &mut owner, picture).await;
+        let (viewer, token, rows) = page.connect(3).await;
+        let locations = page.locations(&rows);
+        assert_eq!(locations.len(), 1);
+        open.extend([owner, viewer]);
+        readers.push((page, token, locations[0].to_string()));
+    }
+    // Each read starts with the space in which the other one ends.
+    let requests = (0..16).map(|n| {
+        let (page, token, at) = &readers[n % 2];
+        page.post(*token, "fetch", at.as_bytes(), "")
+    });
+    for (status, _, body) in futures_util::future::join_all(requests).await {
+        assert_eq!((status, body.as_slice()), (200, b"picture".as_slice()));
+    }
+    drop(open);
+    site.stop().await;
+}
+
+/// Changes the stored references to files of `space` into references to files
+/// of `other`. The store refuses such a write, so it takes the identity of
+/// `other` while it makes this one.
+fn move_file(path: &std::path::Path, space: u8, other: u8) {
+    let open = |space| rusqlite::Connection::open(installed::path(path, space)).unwrap();
+    let genesis = |space| -> Vec<u8> {
+        open(space)
+            .query_row("SELECT v FROM meta WHERE k='space_genesis'", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let become_space = |genesis: &[u8]| {
+        let changed = open(space)
+            .execute("UPDATE meta SET v=? WHERE k='space_genesis'", [genesis])
+            .unwrap();
+        assert_eq!(changed, 1);
+    };
+    let own = genesis(space);
+    become_space(&genesis(other));
+    let mut store = Store::open(installed::path(path, space)).unwrap();
+    let mut moved = 0;
+    for relation in store.read(|s| Ok(s.relations())).unwrap() {
+        for mut row in store.read(|s| s.scan_relation(relation)).unwrap() {
+            let mut found = false;
+            for value in row.fields.values_mut() {
+                if let Value::Blob(file) = value {
+                    file.space = installed::id(other);
+                    found = true;
+                }
+            }
+            if found {
+                store.write(|w| w.upsert(relation, &row)).unwrap();
+                moved += 1;
+            }
+        }
+    }
+    store.park().unwrap();
+    become_space(&own);
+    assert_eq!(moved, 1);
+}
+
+#[tokio::test]
+async fn t_effect_20_a_reference_gives_no_right_to_a_file_of_another_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let cover = gesture::compile(COVER);
+    seed(dir.path(), 8, &cover);
+    let mut store = Store::open(installed::path(dir.path(), 8)).unwrap();
+    store
+        .set_member(Subject::Principal(PrincipalId(installed::id(2))), None)
+        .unwrap();
+    store.park().unwrap();
+    let site = Site::start(dir.path()).await;
+    let cover = Page::new(dir.path(), site.addr, 8, &cover);
+    drop(add_picture(&cover, 1, "choose").await);
+    drop(add_picture(&site, 1, "append").await);
+    site.stop.send(()).unwrap();
+    site.task.await.unwrap().unwrap();
+    move_file(dir.path(), 7, 8);
+
+    let site = Site::start(dir.path()).await;
+    for (signer, role) in [(1, true), (2, false), (3, true)] {
+        let (_socket, token, rows) = site.connect(signer).await;
+        let locations = site.locations(&rows);
+        assert_eq!(locations.len(), 1);
+        if role {
+            let at = locations[0].to_string();
+            let (status, _, body) = site.post(token, "fetch", at.as_bytes(), "").await;
+            assert_eq!((status, body.as_slice()), (200, b"picture".as_slice()));
+        } else {
+            refused(&site, token, &locations[0]).await;
+        }
+    }
+    site.stop.send(()).unwrap();
+    site.task.await.unwrap().unwrap();
+}
+
 /// Keeps the files and the calls it receives.
 const SHELF: &str = r#"
 import { type BlobRef, type Default, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
@@ -760,9 +1075,6 @@ async fn t_effect_20_a_call_to_another_instance_cannot_store_a_foreign_file() {
     let relay = gesture::compile(RELAY);
     seed(dir.path(), 1, &home);
     seed(dir.path(), 7, &relay);
-    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
-    install_source(&mut store, &relay, RELAY);
-    store.park().unwrap();
     let shelf = add_instance(dir.path(), 7, SHELF);
     let site = Site::install(dir.path(), 60_000, &relay).await;
     let home = Page::new(dir.path(), site.addr, 1, &home);
@@ -848,10 +1160,40 @@ async fn t_effect_20_a_button_cannot_pass_a_foreign_file_to_another_instance() {
     app.shutdown().await;
 }
 
-fn restrict(path: &std::path::Path, readers: &[u8]) {
+#[tokio::test]
+async fn t_effect_20_a_files_label_keeps_its_page_and_bytes_from_other_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let cover = gesture::compile(COVER);
+    seed(dir.path(), 8, &cover);
+    let site = Site::shelf(dir.path()).await;
+    let page = Page::new(dir.path(), site.addr, 8, &cover);
+    drop(add_picture(&page, 1, "choose").await);
+    let (mut owner, ..) = site.connect(1).await;
+    add_link(&site, &mut owner, &page).await;
+    drop(owner);
+    let shelf = site.stop().await;
+    assert_eq!(restrict(dir.path(), 8, &[1, 2]), 1);
+
+    let mut site = Site::install(dir.path(), 60_000, &gesture::compile(HOME)).await;
+    site.page = Page {
+        addr: site.addr,
+        ..shelf
+    };
+    let (_owner, token, rows) = site.connect(1).await;
+    let locations = site.locations(&rows);
+    assert_eq!(locations.len(), 1);
+    let at = locations[0].to_string();
+    assert_eq!(site.post(token, "fetch", at.as_bytes(), "").await.0, 200);
+    denied(&site, 3, &locations[0]).await;
+    site.stop.send(()).unwrap();
+    site.task.await.unwrap().unwrap();
+}
+
+/// Lets only `readers` read the files of `space`. Returns how many it holds.
+fn restrict(path: &std::path::Path, space: u8, readers: &[u8]) -> usize {
     use commonfabric_core_kernel::{Atom, Label};
     use commonfabric_core_store::labels::LabelStore;
-    let mut store = Store::open(installed::path(path, 7)).unwrap();
+    let mut store = Store::open(installed::path(path, space)).unwrap();
     let mut labels = LabelStore::open(&store).unwrap();
     let mut files = Vec::new();
     for relation in store.read(|s| Ok(s.relations())).unwrap() {
@@ -874,12 +1216,12 @@ fn restrict(path: &std::path::Path, readers: &[u8]) {
             }
         }
     }
-    assert_eq!(files.len(), 2);
+    let count = files.len();
     let (relation, mut row, field, _) = files[0].clone();
     let Value::Blob(file) = row.fields.get_mut(&field).unwrap() else {
         panic!()
     };
-    file.space = installed::id(8);
+    file.space = installed::id(space + 1);
     assert!(store.write(|w| w.upsert(relation, &row)).is_err());
     labels
         .write(&mut store, |tx| {
@@ -900,9 +1242,39 @@ fn restrict(path: &std::path::Path, readers: &[u8]) {
         })
         .unwrap();
     store.park().unwrap();
+    count
 }
 
-async fn refused(site: &Site, token: [u8; 32], at: &Json) {
+/// Checks that the server refuses the signer the page and the file at `at`.
+async fn denied(page: &Page, signer: u8, at: &Json) {
+    use commonfabric_core_server::protocol::{SubscribeMessage, ViewWindow};
+    let (mut socket, token) = socket::open_engine(format!("ws://{}/ws", page.addr), signer).await;
+    let subscribe = ClientMessage::Subscribe(SubscribeMessage {
+        sub_id: 1,
+        request_id: 42,
+        space: installed::id(page.space).to_vec(),
+        instance: page.instance.to_vec(),
+        view: page.view,
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![],
+            count: 10,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+        session_values: vec![],
+    });
+    socket
+        .send(Message::Binary(subscribe.encode().unwrap().into()))
+        .await
+        .unwrap();
+    let reply = socket::receive(&mut socket).await;
+    assert!(matches!(reply, ServerMessage::Refusal(_)), "{reply:?}");
+    refused(page, token, at).await;
+}
+
+async fn refused(site: &Page, token: [u8; 32], at: &Json) {
     let mut missing = at.clone();
     missing["row"] = json!(hex(&[222; 32]));
     let (status, _, body) = site
@@ -1251,7 +1623,7 @@ async fn t_label_40_copied_evidence_and_tighter_field_release() {
 
     let mut known = None;
     for readers in [&[1, 2][..], &[1]] {
-        restrict(dir.path(), readers);
+        assert_eq!(restrict(dir.path(), 7, readers), 2);
         let site = Site::start(dir.path()).await;
         for signer in 1..=3 {
             if readers.contains(&signer) {
@@ -1268,33 +1640,7 @@ async fn t_label_40_copied_evidence_and_tighter_field_release() {
                     known = Some(at);
                 }
             } else {
-                let (mut socket, token) =
-                    socket::open_engine(format!("ws://{}/ws", site.addr), signer).await;
-                use commonfabric_core_server::protocol::{SubscribeMessage, ViewWindow};
-                let subscribe = ClientMessage::Subscribe(SubscribeMessage {
-                    sub_id: 1,
-                    request_id: 42,
-                    space: installed::id(7).to_vec(),
-                    instance: site.root.to_vec(),
-                    view: site.view,
-                    parameters: vec![],
-                    window: ViewWindow {
-                        cursor: vec![],
-                        count: 10,
-                    },
-                    held_plan_hashes: vec![],
-                    positions: None,
-                    include_changes: false,
-                });
-                socket
-                    .send(Message::Binary(subscribe.encode().unwrap().into()))
-                    .await
-                    .unwrap();
-                assert!(matches!(
-                    socket::receive(&mut socket).await,
-                    ServerMessage::Refusal(_)
-                ));
-                refused(&site, token, known.as_ref().unwrap()).await;
+                denied(&site, signer, known.as_ref().unwrap()).await;
             }
         }
         site.stop.send(()).unwrap();

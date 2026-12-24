@@ -54,8 +54,10 @@ import {
   deviceChannel,
   DeviceHandshakeInterrupted,
   DeviceIdentity,
+  DirectoryBusy,
   exchangeGenesis,
   guestChannel,
+  hostChannel,
   interfaceView,
   type RecoveryPeer,
   RowSession,
@@ -684,6 +686,45 @@ describe("Compiled-row shell", () => {
     expect(socket.readyState).toBe(WebSocket.CLOSED);
   });
 
+  it("refuses a host port's message that is no canonical navigation or proof", async () => {
+    const device = await DeviceIdentity.link(
+      disk(),
+      () => Promise.resolve(new SigningKey()),
+      new SigningKey().did,
+      BigInt(Date.now() + 60_000),
+      () => Promise.resolve(),
+    );
+    const went: string[] = [];
+    const bindings = {
+      navigate: (address: string) => void went.push(address),
+      device,
+      prompt: () => Promise.reject(new Error("no prompt")),
+      record: () => Promise.resolve(),
+      lifetimeMs: 1000n,
+    };
+    // An origin is exact: a path or a trailing slash names something else.
+    expect(() => hostChannel("https://host.invalid/embed", bindings)).toThrow(
+      "Invalid embedding origin",
+    );
+    const port = hostChannel("https://host.invalid", bindings);
+    expect(port.challenge).not.toBe(
+      hostChannel("https://host.invalid", bindings).challenge,
+    );
+    for (
+      const message of [
+        undefined,
+        "navigate",
+        { kind: "open" },
+        { kind: "navigate" },
+        { kind: "navigate", address: 7 },
+        { kind: "navigate", address: "not an address" },
+        { kind: "navigate", address: "not an address", extra: true },
+        { kind: "delegate", space: "did:key:z6MkSpace" },
+      ]
+    ) expect(await port.receive(message)).toEqual({ kind: "refused" });
+    expect(went).toEqual([]);
+  });
+
   it("locates a guest holder on the page's origin only where one is named", () => {
     const assets = { worker: "/worker.js", wasm: "/core.wasm" };
     const original = Object.getOwnPropertyDescriptor(globalThis, "location");
@@ -921,6 +962,35 @@ describe("Compiled-row shell", () => {
       expect(queries).toEqual(["e1"]);
       expect(sent).toHaveLength(1);
       expect(original.pending).toEqual([]);
+    } finally {
+      original.close();
+    }
+  });
+
+  it("gives a recovered result to every view that moved at the same time", async () => {
+    const { original, peer, events } = run(disk());
+    peer.queryOutcome = ({ clientEventId }) =>
+      Promise.resolve({
+        kind: "found",
+        outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+      });
+    try {
+      await original.boot();
+      const recovered: string[] = [];
+      const view = (name: string) => (outcome: { clientEventId: string }) =>
+        void recovered.push(name + " " + outcome.clientEventId);
+      const [first, second] = [view("first"), view("second")];
+      original.submit(events[0], "Edit");
+      await Promise.all([
+        original.reconnected(first),
+        original.reconnected(second),
+      ]);
+      expect(recovered).toEqual(["first e1", "second e1"]);
+
+      original.releaseRecovered(first);
+      original.submit(events[1], "Edit");
+      await original.reconnected(second);
+      expect(recovered.slice(2)).toEqual(["second e2"]);
     } finally {
       original.close();
     }
@@ -1558,7 +1628,7 @@ describe("T-SHARE-14 room creation", () => {
           undefined,
           { maxWaitMs: 35 },
         ),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow(DirectoryBusy);
       expect(attempts).toBeGreaterThanOrEqual(2);
     }
   });

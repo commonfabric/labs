@@ -293,3 +293,44 @@ fn accepts_only_the_new_exact_text_form() {
         assert_eq!(invalid.parse::<Id>(), Err(InvalidId), "{invalid}");
     }
 }
+
+#[test]
+fn the_bytes_of_a_key_begin_with_those_of_no_other_key() {
+    let (a, ab) = ([97], [97, 98]);
+    let bytes = [97, 98];
+    let one = [IdentityKey::String(&a)];
+    let two = [IdentityKey::String(&a), IdentityKey::Boolean(true)];
+    let nested = [IdentityKey::Tuple(&one)];
+    let keys = [
+        IdentityKey::Absent,
+        IdentityKey::Boolean(false),
+        IdentityKey::Boolean(true),
+        IdentityKey::Integer(1),
+        IdentityKey::Number(1.),
+        IdentityKey::Time(1),
+        IdentityKey::Date(1),
+        IdentityKey::Decimal {
+            coefficient: 1,
+            scale: 0,
+        },
+        IdentityKey::String(&[]),
+        IdentityKey::String(&a),
+        IdentityKey::String(&ab),
+        IdentityKey::Principal(&a),
+        IdentityKey::Bytes(&[]),
+        IdentityKey::Bytes(&bytes),
+        IdentityKey::Tuple(&[]),
+        IdentityKey::Tuple(&one),
+        IdentityKey::Tuple(&two),
+        IdentityKey::Tuple(&nested),
+    ];
+    for (i, left) in keys.iter().map(key_bytes).enumerate() {
+        for (j, right) in keys.iter().map(key_bytes).enumerate() {
+            assert_eq!(left.starts_with(&right), i == j, "{i} and {j}");
+        }
+    }
+    assert_eq!(
+        key_bytes(&IdentityKey::Number(0.)),
+        key_bytes(&IdentityKey::Number(-0.))
+    );
+}

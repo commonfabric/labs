@@ -1,6 +1,7 @@
 //! Structured single-assignment bodies and their declared observations.
 
 use super::*;
+use std::collections::BTreeSet;
 
 identifiers!(u32;
     /// A block-local slot. Parameters precede instruction results.
@@ -10,6 +11,10 @@ identifiers!(u32;
     /// An operation in the execution profile's library table.
     LibraryOpId,
 );
+
+/// The most parameters that a function can have. The verifier keeps the
+/// parameters a value comes from as the bits of one number.
+pub const MAX_PARAMETERS: usize = 64;
 
 record! {
     Function {
@@ -74,6 +79,80 @@ impl Operation {
         )
     }
 
+    /// Reports whether the result follows from the operands and the function's
+    /// variables alone. Control flow and calls depend on what they run, so
+    /// they do not count.
+    pub fn uses_operands_only(&self) -> bool {
+        use Operation::*;
+        match self {
+            // The host answers the operations with the highest numbers.
+            Library { op, .. } => {
+                op.0 < 0xf000_0000
+                    || matches!(*op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_STRINGIFY)
+            }
+            Constant { .. }
+            | Null
+            | Not { .. }
+            | BoolEq { .. }
+            | EnumEq { .. }
+            | RefEq { .. }
+            | Convert { .. }
+            | ContextNumber { .. }
+            | NumberArithmetic { .. }
+            | NumberCompare { .. }
+            | NumberNegate { .. }
+            | IntArithmetic { .. }
+            | IntCompare { .. }
+            | IntNegate { .. }
+            | DecimalArithmetic { .. }
+            | DecimalCompare { .. }
+            | DecimalNegate { .. }
+            | RecordNew { .. }
+            | RecordGet { .. }
+            | RecordWith { .. }
+            | OptionalNone
+            | OptionalSome { .. }
+            | OptionalIsSome { .. }
+            | OptionalGet { .. }
+            | UnionNew { .. }
+            | UnionTag { .. }
+            | UnionGet { .. }
+            | ArrayNew { .. }
+            | ArrayLen { .. }
+            | ArrayGet { .. }
+            | ArrayPush { .. }
+            | ArrayPop { .. }
+            | ArrayShift { .. }
+            | ArraySet { .. }
+            | ArraySlice { .. }
+            | ArraySplice { .. }
+            | ArrayConcat { .. }
+            | ArrayReverse { .. }
+            | ArrayFill { .. }
+            | MapNew { .. }
+            | MapGet { .. }
+            | MapSet { .. }
+            | MapHas { .. }
+            | MapDelete { .. }
+            | MapSize { .. }
+            | MapEntries { .. }
+            | MapClear { .. }
+            | SetNew { .. }
+            | SetAdd { .. }
+            | SetHas { .. }
+            | SetDelete { .. }
+            | SetSize { .. }
+            | SetValues { .. }
+            | SetClear { .. }
+            | ToVector { .. }
+            | Distance { .. }
+            | Copy { .. }
+            | LocalGet { .. }
+            | LocalSet { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Reports whether reaching the next instruction depends on avoiding a
     /// function exit. A yield or a local branch stays inside the function.
     pub fn may_exit_function(&self) -> bool {
@@ -91,6 +170,317 @@ impl Operation {
             }
         }
         false
+    }
+
+    /// Visits the values an operation takes from its own block. These include
+    /// the arguments of nested blocks, but not what those blocks use.
+    pub fn visit_operands(&mut self, mut visit: impl FnMut(&mut ValueId)) {
+        use Operation::*;
+        match self {
+            RowSeek { values, .. } => values.iter_mut().for_each(visit),
+            Constant { .. } | RowScan { .. } | OptionalNone | LocalGet { .. } => {}
+            Block { arm } => arm.arguments.iter_mut().for_each(visit),
+            If { condition, yes, no } => {
+                visit(condition);
+                yes.arguments
+                    .iter_mut()
+                    .chain(&mut no.arguments)
+                    .for_each(visit)
+            }
+            Switch {
+                value,
+                arms,
+                default,
+            } => {
+                visit(value);
+                for a in arms.values_mut().chain(default.as_deref_mut()) {
+                    a.arguments.iter_mut().for_each(&mut visit)
+                }
+            }
+            Loop { initial, .. } => initial.iter_mut().for_each(visit),
+            RequireIntegrity {
+                value: left,
+                meets: right,
+            }
+            | NumberArithmetic { left, right, .. }
+            | NumberCompare { left, right, .. }
+            | IntCompare { left, right, .. }
+            | IntArithmetic { left, right, .. }
+            | EnumEq { left, right }
+            | BoolEq { left, right }
+            | BlobEq { left, right }
+            | RefEq { left, right }
+            | ArrayPush {
+                array: left,
+                value: right,
+            }
+            | ArrayGet {
+                array: left,
+                index: right,
+                ..
+            }
+            | MapGet {
+                map: left,
+                key: right,
+            }
+            | MapHas {
+                map: left,
+                key: right,
+            }
+            | MapDelete {
+                map: left,
+                key: right,
+            }
+            | SetDelete {
+                set: left,
+                value: right,
+            }
+            | SetHas {
+                set: left,
+                value: right,
+            }
+            | SetAdd {
+                set: left,
+                value: right,
+            }
+            | SearchRanks {
+                keys: left,
+                target: right,
+                ..
+            } => {
+                visit(left);
+                visit(right)
+            }
+            LabelMeets { value, .. }
+            | FieldGet { reference: value }
+            | ToVector { numbers: value }
+            | ContextNumber { value }
+            | ReasonIs { value, .. }
+            | OptionalIsSome { value }
+            | OptionalSome { value }
+            | OptionalGet { value }
+            | Not { value }
+            | BlobType { value }
+            | BlobSize { value }
+            | NumberNegate { value }
+            | ArrayLen { array: value }
+            | Convert { value, .. }
+            | RowProbe { row: value, .. }
+            | RowResolve { row: value, .. }
+            | RowGet { row: value, .. }
+            | RecordGet { record: value, .. }
+            | SetValues { set: value }
+            | MapEntries { map: value }
+            | SetSize { set: value }
+            | SetClear { set: value }
+            | MapClear { map: value }
+            | ArrayPop { array: value }
+            | ArrayShift { array: value }
+            | Embedding { text: value, .. }
+            | LocalSet { value, .. }
+            | UnionGet { union: value, .. }
+            | UnionNew { value, .. }
+            | ArrayReverse { array: value } => visit(value),
+            Request {
+                arguments, owner, ..
+            } => {
+                arguments.iter_mut().for_each(&mut visit);
+                if let Some(owner) = owner {
+                    visit(owner);
+                }
+            }
+            Issue {
+                event, key, owner, ..
+            } => {
+                visit(event);
+                visit(key);
+                if let Some(owner) = owner {
+                    visit(owner);
+                }
+            }
+            MyRole { viewer, reference } => {
+                visit(viewer);
+                if let Some(reference) = reference {
+                    visit(reference);
+                }
+            }
+            PrincipalOf {
+                values: elements, ..
+            }
+            | ArrayNew { elements }
+            | ArrayConcat { arrays: elements }
+            | Library {
+                arguments: elements,
+                ..
+            }
+            | Query {
+                arguments: elements,
+                ..
+            }
+            | Call {
+                arguments: elements,
+                ..
+            }
+            | SetNew { values: elements } => elements.iter_mut().for_each(visit),
+            RecordNew { fields } => fields.iter_mut().for_each(|field| visit(&mut field.value)),
+            ArraySort {
+                array, captures, ..
+            } => {
+                visit(array);
+                captures.iter_mut().for_each(visit)
+            }
+            ArraySet {
+                array,
+                index,
+                value,
+            } => {
+                visit(array);
+                visit(index);
+                visit(value)
+            }
+            ArraySplice {
+                array,
+                start,
+                delete,
+                insert,
+            } => {
+                visit(array);
+                visit(start);
+                visit(delete);
+                insert.iter_mut().for_each(visit)
+            }
+            ArrayFill {
+                array,
+                value,
+                start,
+                end,
+            } => {
+                visit(array);
+                visit(value);
+                visit(start);
+                end.iter_mut().for_each(visit)
+            }
+            ArraySlice { array, start, end } => {
+                visit(array);
+                visit(start);
+                end.iter_mut().for_each(visit)
+            }
+            MapNew { entries } => {
+                for e in entries {
+                    visit(&mut e.key);
+                    visit(&mut e.value)
+                }
+            }
+            MapSet { map, key, value } => {
+                visit(map);
+                visit(key);
+                visit(value)
+            }
+            Context { .. } | PatternRef { .. } => {}
+            RowCreate { record: value, .. }
+            | RowRemove { row: value }
+            | Enqueue { request: value, .. }
+            | Send { event: value, .. }
+            | Copy { value } => visit(value),
+            FieldSet {
+                reference: left,
+                value: right,
+            }
+            | RowSet {
+                row: left,
+                value: right,
+                ..
+            }
+            | RowMoveAfter {
+                row: left,
+                previous: right,
+            }
+            | SendVerb {
+                reference: left,
+                event: right,
+            }
+            | SendMember {
+                member: left,
+                event: right,
+                ..
+            }
+            | Distance { left, right, .. } => {
+                visit(left);
+                visit(right)
+            }
+            InstanceCreate { bindings, .. } => bindings.values_mut().for_each(visit),
+            InstanceCreateRef {
+                reference,
+                bindings,
+                ..
+            }
+            | PatternBind {
+                reference,
+                bindings,
+            } => {
+                visit(reference);
+                bindings.values_mut().for_each(visit)
+            }
+            ReasonOf { .. } => {}
+            Null => {}
+            IntNegate { value }
+            | DecimalNegate { value }
+            | UnionTag { value }
+            | MapSize { map: value }
+            | RowExists { row: value }
+            | CollectionRead { collection: value }
+            | OutputRead { output: value, .. } => visit(value),
+            DecimalArithmetic { left, right, .. }
+            | DecimalCompare { left, right, .. }
+            | CollectionAppend {
+                collection: left,
+                value: right,
+            }
+            | CollectionRemove {
+                collection: left,
+                occurrence: right,
+            }
+            | CollectionPointRead {
+                collection: left,
+                reference: right,
+            } => {
+                visit(left);
+                visit(right)
+            }
+            RecordWith { record, fields } => {
+                visit(record);
+                fields.iter_mut().for_each(|field| visit(&mut field.value))
+            }
+            CollectionInsert {
+                collection,
+                value,
+                before,
+            } => {
+                visit(collection);
+                visit(value);
+                visit(before)
+            }
+            CollectionMove {
+                collection,
+                occurrence,
+                before,
+            } => {
+                visit(collection);
+                visit(occurrence);
+                before.iter_mut().for_each(visit)
+            }
+            TextSearch { arguments, .. } | Nearest { arguments, .. } => {
+                arguments.iter_mut().for_each(visit)
+            }
+            QueryRef {
+                reference,
+                arguments,
+                ..
+            } => {
+                visit(reference);
+                arguments.iter_mut().for_each(visit)
+            }
+        }
     }
 
     /// Reports whether a block of this instruction can end one that encloses
@@ -213,6 +603,60 @@ impl Block {
                     }
                 ) && !role
         })
+    }
+
+    /// The values of this block that a computation, a condition or a result
+    /// needs. A value that nested blocks only receive is not used. Every value
+    /// that a loop passes to its next turn is.
+    pub fn used_values(&self) -> BTreeSet<ValueId> {
+        let mut used = BTreeSet::new();
+        for instruction in &self.instructions {
+            let mut nested = |arguments: &[ValueId], body: &Block| {
+                let inner = body.used_values();
+                used.extend(
+                    (0..)
+                        .map(ValueId)
+                        .zip(arguments)
+                        .filter(|(parameter, _)| inner.contains(parameter))
+                        .map(|(_, &argument)| argument),
+                );
+            };
+            match &instruction.operation {
+                Operation::Block { arm } => nested(&arm.arguments, &arm.body),
+                Operation::Loop { initial, body } => nested(initial, body),
+                Operation::If { condition, yes, no } => {
+                    nested(&yes.arguments, &yes.body);
+                    nested(&no.arguments, &no.body);
+                    used.insert(*condition);
+                }
+                Operation::Switch {
+                    value,
+                    arms,
+                    default,
+                } => {
+                    for arm in arms.values().chain(default.as_deref()) {
+                        nested(&arm.arguments, &arm.body);
+                    }
+                    used.insert(*value);
+                }
+                operation => operation.clone().visit_operands(|id| {
+                    used.insert(*id);
+                }),
+            }
+        }
+        match &self.exit {
+            Exit::Yield { value } | Exit::Return { value } => used.extend(value),
+            Exit::Fault { reason } => {
+                used.insert(*reason);
+            }
+            Exit::Branch { target } => used.extend(&target.arguments),
+            Exit::BranchIf { condition, yes, no } => {
+                used.insert(*condition);
+                used.extend(yes.arguments.iter().chain(&no.arguments));
+            }
+            Exit::InvalidValue => {}
+        }
+        used
     }
 
     pub fn contains_op(&self, mut test: impl FnMut(&Operation) -> bool) -> bool {

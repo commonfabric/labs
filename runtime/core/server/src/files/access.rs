@@ -79,6 +79,7 @@ pub(super) fn current_delivery(live: &Live, peer: &Peer, hash: PlanHash) -> bool
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         };
         let mut tables = Dictionaries::default();
         let released = Demand::new(

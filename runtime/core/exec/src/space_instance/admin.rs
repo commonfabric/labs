@@ -214,6 +214,7 @@ pub(super) struct Administration {
     binders: BTreeMap<(Id, InputId), Vec<(u64, PrincipalId)>>,
     removed: HashMap<Id, std::ops::Range<u64>>,
     root_made: bool,
+    root: Option<Id>,
     branches: BTreeMap<u64, PrincipalId>,
 }
 
@@ -384,6 +385,9 @@ impl Administration {
                     return Err(INVALID);
                 }
                 self.root_made |= is_root;
+                if is_root {
+                    self.root = Some(instance_id);
+                }
                 self.instances.insert(
                     instance_id,
                     InstanceView {
@@ -668,12 +672,10 @@ impl SpaceInstance {
         self.store.prepare_instances()?;
         // Adopt a store populated before its first administration turn.
         let mut held = BTreeMap::new();
-        for plan in self.store.retained_plans()? {
-            let lineage = plan.header.lineage;
+        for (hash, lineage) in self.store.retained_lineages()? {
             if self.admin.versions.contains_key(&lineage) {
                 continue;
             }
-            let hash = executable_hash(&plan)?;
             let active = self.store.active_plan(lineage)?;
             if active.is_some_and(|head| head != hash) {
                 continue;
@@ -721,6 +723,7 @@ impl SpaceInstance {
             if let Some(existing) = self.admin.instances.get_mut(&root.id) {
                 existing.is_root = true;
                 self.admin.root_made = true;
+                self.admin.root = Some(root.id);
             }
             instances.push(root);
         }
@@ -752,6 +755,17 @@ impl SpaceInstance {
     /// top-level instance through a retained physical record.
     pub fn live_instance(&self, id: Id) -> bool {
         !self.fenced && !self.deleted() && self.admin.instances.contains_key(&id)
+    }
+
+    /// Whether the space has ever made its root. It makes one at most.
+    pub fn root_made(&self) -> bool {
+        self.admin.root_made
+    }
+
+    /// The root that the space made, also after its removal. A removed root
+    /// that was designated after its creation is unknown after a restart.
+    pub fn made_root(&self) -> Option<Id> {
+        self.admin.root
     }
 
     /// Whether an event removed this top-level instance. An instance that is
@@ -1086,17 +1100,24 @@ impl SpaceInstance {
             return Err(ReasonClass::NotFound.into());
         }
         let saved = self.admin.current(lineage).ok_or(INVALID)?;
-        // A release and a later save can run one plan from different sources.
-        let current = |b: &StoredSourceBundle| Some(b.bundle_hash) == saved.bundle_id;
-        let source = match self.installed_source(saved.plan_hash)?.filter(current) {
-            Some(source) => source,
-            None => self
-                .store
-                .source_bundle(saved.plan_hash)?
-                .filter(current)
-                .ok_or(INVALID)?,
-        };
+        let bundle = saved.bundle_id.ok_or(INVALID)?;
+        let source = self.saved_source(saved.plan_hash, bundle)?.ok_or(INVALID)?;
         Ok((saved, source))
+    }
+
+    /// The source from which `plan` was saved as the bundle `id`, if the space
+    /// still has it. A release and a later save can run one plan from different
+    /// sources. The caller checks who may read it.
+    pub fn saved_source(
+        &self,
+        plan: PlanHash,
+        id: Hash,
+    ) -> binding::Result<Option<StoredSourceBundle>> {
+        let saved = |b: &StoredSourceBundle| b.bundle_hash == id;
+        Ok(match self.installed_source(plan)?.filter(saved) {
+            Some(source) => Some(source),
+            None => self.store.source_bundle(plan)?.filter(saved),
+        })
     }
 
     /// Enumerates handler destinations for a host-triggered change.
@@ -2357,6 +2378,7 @@ impl SpaceInstance {
         if accepted {
             self.admin.instances.get_mut(&id).unwrap().is_root = true;
             self.admin.root_made = true;
+            self.admin.root = Some(id);
         }
         Ok(accepted)
     }

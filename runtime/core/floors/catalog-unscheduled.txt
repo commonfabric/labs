@@ -74,6 +74,10 @@ T-ADDR-11
 # no viewer. Run by server/tests/gesture_delivery.rs.
 T-EFFECT-23
 
+# Effects and agents: other events run between the responses that arrived. Run by
+# server/src/directory/engine.rs and server/tests/effects_outbox.rs.
+T-EFFECT-24
+
 # Core execution: a core with later data versions (CORE-113).
 T-CORE-20
 
@@ -86,3 +90,5 @@ T-LIFE-27
 # server/src/follow/compare/tests.rs and
 # exec/src/space_instance/following/cutover.rs.
 T-LIFE-28
+# Which slots of a page stay without a view, and what stands there.
+T-CLIENT-40

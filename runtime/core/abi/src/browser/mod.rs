@@ -6,11 +6,13 @@ use commonfabric_core_exec::{
     Datum, Refusal, Value,
     client::{
         Allocation, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedDelta,
-        ConfirmedRow, Event, First, Frame, Gesture, Outcome, PlanBytes, RowEdit, Settlement,
+        ConfirmedRow, Event, First, Frame, Gesture, GestureMode, Outcome, PlanBytes, RowEdit,
+        SessionFields, Settlement,
     },
     subs::ViewWindow,
 };
 use commonfabric_core_ir::plan::*;
+use commonfabric_core_protocol::MAX_SESSION_VALUES;
 use commonfabric_core_store::image;
 
 use crate::{
@@ -74,10 +76,16 @@ impl Core {
                 handles: handles(&mut read)?,
                 payload: named_values(&mut read)?,
             };
+            let behind = read.u32()?;
             read.finish()?;
+            let mode = if preview {
+                GestureMode::Preview
+            } else {
+                GestureMode::Commit { behind }
+            };
             let mut output = self
                 .browser
-                .gesture_with(gesture, now_ms, preview, |result| {
+                .gesture_with(gesture, now_ms, mode, |result| {
                     encode_reply(|| {
                         let mut output = Writer::success();
                         render::commands(&mut output, &result.render, &result.children)?;
@@ -173,8 +181,20 @@ impl Core {
         }
         if fragment == 0x47 {
             read.finish()?;
+            let mut edits = Vec::new();
+            for (sub, values) in self.browser.resume_session() {
+                edits.push((sub, resumed_values(values)?));
+            }
             self.browser.reconnect();
-            return Ok(Writer::success());
+            let mut output = Writer::success();
+            if !edits.is_empty() {
+                count(&mut output, edits.len())?;
+                for (sub, values) in &edits {
+                    output.u32(*sub)?;
+                    blob_out(&mut output, values)?;
+                }
+            }
+            return Ok(output);
         }
         let tag = match fragment {
             4..=7 | 0x14 | 0x25 | 0x36 | 0x44 | 0x55 => fragment & 15,
@@ -310,6 +330,7 @@ impl Core {
                     let (space_position, user_position) = positions(read)?;
                     let bytes = blob(read)?;
                     let mut window = None;
+                    let mut session = Vec::new();
                     // The host reads exported projections separately. Only
                     // browser subscriptions have a snapshot in this core.
                     let edits = if bytes.is_empty() || bindings.contains_key(&subscription) {
@@ -322,6 +343,10 @@ impl Core {
                             edits.push(match read.byte()? {
                                 3 => {
                                     projected.push((subscription, views::read(read)?));
+                                    continue;
+                                }
+                                4 => {
+                                    session.push(views::read_session(read)?);
                                     continue;
                                 }
                                 0 => RowEdit::Put(Box::new(row(read)?)),
@@ -353,6 +378,7 @@ impl Core {
                         edits
                     };
                     Ok(ConfirmedDelta {
+                        session,
                         window,
                         policy: policies.get_mut(&subscription).and_then(Option::take),
                         request_id: (request != 0).then_some(request),
@@ -651,6 +677,19 @@ fn read_policy(
     } else {
         vec![]
     };
+    let undrawn = if read.remaining().starts_with(&(u32::MAX - 3).to_le_bytes()) {
+        read.u32()?;
+        list(read, |r| {
+            Ok(commonfabric_core_exec::client::views::Undrawn {
+                parent: r.u32()?,
+                template: TemplateId(r.u32()?),
+                row: id_from_bytes(&r.fixed()?),
+                slot: r.u32()?,
+            })
+        })?
+    } else {
+        vec![]
+    };
     let mounts = if read.remaining().starts_with(&u32::MAX.to_le_bytes()) {
         read.u32()?;
         record(read.remaining().len());
@@ -687,6 +726,7 @@ fn read_policy(
     let inputs = policy_inputs(read)?;
     Ok(BrowserPolicy {
         mounts,
+        undrawn,
         space_members,
         viewer_role,
         inputs,
@@ -965,16 +1005,10 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
         output_record(&mut args, &event.arguments, &event.causes)?;
     }
     blob_out(&mut output, &args.finish())?;
-    let mut session = Writer::payload();
-    if !event.session_values.is_empty() {
-        count(&mut session, event.session_values.len())?;
-        for ((row, field), value) in &event.session_values {
-            row_target(&mut session, row, &event.causes)?;
-            session.u32(field.0)?;
-            encode_value(&mut session, &value.value, 0, &event.causes, true)?;
-        }
-    }
-    blob_out(&mut output, &session.finish())?;
+    blob_out(
+        &mut output,
+        &session_values(&event.session_values, &event.causes)?,
+    )?;
     count(&mut output, event.dependencies.len())?;
     for dependency in &event.dependencies {
         blob_out(&mut output, dependency)?;
@@ -989,6 +1023,38 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     let length = (bytes.len() - body) as u32;
     bytes[body - 4..body].copy_from_slice(&length.to_le_bytes());
     Ok(bytes)
+}
+
+/// Encodes the values that a new session gets. One that the message cannot hold
+/// stays in this tab alone.
+fn resumed_values(values: SessionFields) -> Result<Vec<u8>> {
+    let encode = |values: &SessionFields| session_values(values, &Default::default());
+    let mut room = MAX_SESSION_VALUES;
+    let mut kept = SessionFields::new();
+    for (slot, value) in values {
+        let one = SessionFields::from([(slot.clone(), value.clone())]);
+        if let Ok(bytes) = encode(&one)
+            && bytes.len() <= room
+        {
+            // Counts the length of the list once for each value.
+            room -= bytes.len();
+            kept.insert(slot, value);
+        }
+    }
+    encode(&kept)
+}
+
+fn session_values(values: &SessionFields, causes: &Causes) -> Result<Vec<u8>> {
+    let mut output = Writer::payload();
+    if !values.is_empty() {
+        count(&mut output, values.len())?;
+        for ((row, field), value) in values {
+            row_target(&mut output, row, causes)?;
+            output.u32(field.0)?;
+            encode_value(&mut output, &value.value, 0, causes, true)?;
+        }
+    }
+    Ok(output.finish())
 }
 
 fn output_record(

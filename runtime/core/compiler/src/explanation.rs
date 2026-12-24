@@ -21,7 +21,7 @@ use serde::Serialize;
 pub use crate::checked::{Call, Exit, Input, Origin, Read, Residual, SourceRange};
 use crate::{
     Diagnostic,
-    checked::{self, Block, Failure, Op, Place, Step, Summary, unsupported},
+    checked::{self, Block, Failure, MAX_PATHS, Op, Place, Step, Summary, unsupported},
     flow::{Decision, DeclaredLabel},
     limits::Budget,
     places::{Allocations, Heap},

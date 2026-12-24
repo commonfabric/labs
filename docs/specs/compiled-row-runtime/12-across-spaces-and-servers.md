@@ -121,7 +121,8 @@ cross-space queries (D51).
   `MAX_DERIVATION_HOPS`, fixed at `16`. Adding or retargeting a derived
   dependency edge that creates a cycle or exceeds `16` hops marks that
   foreign input `Unavailable` with reason `Error` (VIEW-79, VIEW-80) at
-  once, without recursion or waiting.
+  once, without recursion or waiting. A reference or a wish that closes a
+  cycle inside one space is unavailable to its reader in the same way.
 - **XSPACE-60.** Parked spaces with only non-rule-backed `DerivedExport`
   edges stay parked when an upstream space commits (SERVER-62). When a
   parked consumer $A$ wakes at the head of a cold chain $C \to B \to A$,
@@ -336,10 +337,113 @@ over authenticated peer connections as follows:
   space, the source generation (STORE-70), the source position, and an
   ordinal, so a redelivery within the same generation returns the recorded
   outcome while a space restored to a higher generation delivers a fresh
-  action. The source records the outcome when it arrives.
+  action. A call that already waits when its space is restored keeps the
+  generation it was recorded in, so it is still the same action. The source
+  records the outcome when it arrives.
 - **XSPACE-11.** A rule for who may write is implemented once, in the
   kernel, and every path calls it. What an empty list of writers means is
   stated by the specification and not by a caller.
+- **XSPACE-67.** A handler or a control calls a verb of an instance in
+  another space as it calls one in its own space. The view holds a
+  reference to the instance and an interface that names the verb. The same
+  event can change the person's own session state. The runtime does not
+  support a write, an effect, or a second call in it yet.
+  1. The event passes the checks of the calling space. A control needs only a
+     person who can read the page if its handler can change nothing there except
+     session state and does not require the owner (SHARE-22). The event's record
+     holds the call and no outcome, so the client sees the event as admitted
+     (CALL-18).
+  2. The called space finds the verb through the caller's interface, as a
+     reference in one space does, and checks the acting person's current role
+     and access. The person who made the pattern gives the call no authority.
+     The call counts against the rate of SERVER-24 there. One over it waits for
+     the next second, and is refused as `budget` if that has no room either. A
+     call whose verb reads a third space waits while that space is in use.
+  3. The calling space records the outcome in the batch that removes the
+     call, and answers the sessions that wait for it.
+
+  One person's calls from one space to another run in the order they were
+  made. They do not wait for the calls of another person or to another space,
+  except while a space that failed is opened again.
+- **XSPACE-68.** Labels go with a call, and the rules of one space apply to
+  them in the other.
+  1. Data of the calling space goes with its label. Data that has none gets the
+     label of its space (SPACE-10). The label of a session's own input is the
+     one that its event gives it. The event of a page holds values without
+     their origin, so the server reads the origin from the verified plan. A
+     value that a control, or a field of the session, can take from stored data
+     has the label of the calling space. So has one that it can take from
+     another instance than the called one, because which instance a view names
+     is data of its space. A form that the server does not model counts as
+     stored data. An event names its handler and not the control that sent it,
+     so the plan's answer covers all controls that send to the handler. A
+     constant has no label, also if stored data decides which control the page
+     shows. A constant that a handler stores in the session can have one,
+     because it tells what decided that the handler stores it. Where this also
+     decided whether the handler made a call, the call has already shown it to
+     the called instance. So neither which instance that is nor what it exports
+     adds a label then. A session can keep what it copied from an instance
+     after the view names another one. So such a copy counts as stored data if
+     a handler of the view, or an instance around it, can change which instance
+     that is.
+
+     The label that a stored value or an export declares does not reach the
+     event of a page that shows it. That is so for every event of a page, and
+     also inside one space. Nor does the event of a page say which instance a
+     value came from if the view has named another one since the page showed
+     it, or if somebody has replaced it with `bind`. The runtime does not support
+     this yet.
+  2. The field that receives a value decides whether it admits the label, as
+     for any other write. A field without declared confidentiality admits
+     public data. Data of a space that everyone can read is public.
+  3. What the calling handler read before it made the call labels the call,
+     and so labels everything that the called handler writes.
+  4. A value that the called instance exports has the label of the called
+     space while the view holds it. It returns without that label, because the
+     called space gives it the same one. A label that the export declares
+     stays.
+  5. The reference that names the called instance adds no label. Whether
+     another reference is set, and which instance it names, is data of the
+     calling space.
+
+  No other clause is removed because a call crosses. That takes a declared
+  release, as within one space. Integrity crosses too (XSPACE-42).
+- **XSPACE-69.** The called space learns who acted, with which session key,
+  when, which verb, and the argument. Its retry key is a digest that includes
+  a random value, so it does not name the calling space or its position. The
+  caller learns whether the call committed, or the class of the refusal. The
+  called space's refusal text stays there. The label of the result goes to the
+  calling space only if the called space shows the person the result. The
+  called space keeps its retry record for the retry window (STORE-17). It
+  looks for that record before it looks for the verb, so a call that committed
+  is reported as committed after its instance was upgraded or removed. A call
+  that arrives after the window, or after the called space was deleted, is
+  refused as `expired`. The class then says that the outcome is not known,
+  because an earlier delivery can have run.
+- **XSPACE-70.** The called space checks a delegated or narrowed session as it
+  checks one that calls the verb directly: which spaces, role and verbs its
+  grant covers, and whether the grant still holds. The runtime does not store
+  the grant. If the session ends, the server restarts, or the calling space is
+  opened again after a failure, before the call runs, the call is refused as
+  `unavailable`. What the call changed can make an event of a rule due, in the
+  called space or in another one. An event that runs as the creator of its
+  instance does not depend on that session (VIEW-90). An event that has the
+  principal of the person, as that of an `agent` call has, has the limits of the
+  same session. As after a direct call, it runs only while that session is open
+  if its rule reads the exports of another instance, or if the session has a
+  delegation chain and was still open when the call ran. The runtime does not
+  support such an event without the session yet. A session that has all of the
+  person's access adds no limit to a call. The call then depends on the person's
+  access when it runs, and not on that session or its key.
+
+  The runtime does not support these calls yet, and refuses them with a class
+  the person is shown: one from a rule, a response, a branch or a replayed
+  event, or from an event with a paired edit; one that is not its handler's
+  only change; an argument that holds a reference, a file, an opaque value, a
+  vector, or reviewed text; a verb that needs a reviewed gesture, or that
+  calls another instance or reads its exports; and a space that this server
+  does not hold. A call waits without an outcome while the called space cannot
+  run it, or if that space leaves this server after the call is recorded.
 
 ### Two commits
 
@@ -356,7 +460,8 @@ commits, and they run one after the other.
   another space, or another server, before the batch is durable.
 - **XSPACE-13.** A crash between the two commits leaves A's row for the
   event with no recorded outcome. When A is opened it delivers the event
-  again under the same retry key, and B runs it once (XSPACE-10).
+  again under the same retry key, and B runs it once (XSPACE-10). A delivery
+  that stopped because B could not be opened starts again when B is opened.
 - **XSPACE-14.** No batch reads state of another space that is not
   durable, and no batch depends on a batch that is not durable. Recovery
   therefore never discards a durable batch, and a space is recovered from
@@ -414,6 +519,12 @@ agreement between the two clocks, and a slow answer only shortens the time. All
 images on one stream take the cut of its latest confirmation. A lapsed or
 refused image is removed, and the views that used it are computed again. Only
 display uses an image. No commit depends on one, so these reads need no fence.
+
+A view follows a space that moves. When a server gives up a space or opens one,
+it computes the views that read the space again, through an image or in place.
+While the space is closed for a move, those views keep what they show. A view
+that wishes for its viewer's home keeps its value while the home is on another
+server, because a wish reads the home only in place.
 
 ### Mirrors and leases
 
@@ -677,8 +788,11 @@ Label identifiers are local to a space
 - **T-XSPACE-6. One commit path.** A cross-space event is refused when the same
   write sent by a session in the target space would be refused. After a
   kill between the source's commit and delivery, the event is delivered
-  once and has one outcome. A cycle of rules between two spaces stops at
-  the hop bound with an outcome.
+  once and has one outcome. The same holds for a call that a person's button
+  makes, and for a failure in either space at each step. Data stored
+  beside the view crosses with its label, and a field that does not admit the
+  label refuses the call. A cycle of rules between two spaces stops at the hop
+  bound with an outcome.
 - **T-XSPACE-7. Leases.** A lease request by a server for a principal other
   than the grant's grantee, for an export the grant does not name, and with
   a ceiling wider than the grant's, are each refused, and the reading server
