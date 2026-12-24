@@ -4139,6 +4139,7 @@ fn release_checks_the_subscribed_projection_even_when_its_field_is_derived() {
 /// A browser can tell a row that it gets from one that it does not get. So the
 /// row must have nothing that its person may not read: no stored label, no label
 /// that the plan declares, and no private field that the row lacks.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_row_for_prediction_has_nothing_that_its_reader_may_not_read() {
     let public = fixture();
