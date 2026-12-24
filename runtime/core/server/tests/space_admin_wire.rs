@@ -6471,9 +6471,12 @@ export const Heading = pattern((s:PatternState<{item:Item}>)=>({[UI]:<h1>{s.item
     );
 }
 
+#[allow(dead_code)]
 #[path = "support/bundle.rs"]
 mod bundle;
+#[allow(dead_code)]
 #[path = "support/gesture.rs"]
 mod gesture;
+#[allow(dead_code)]
 #[path = "support/installed.rs"]
 mod installed;

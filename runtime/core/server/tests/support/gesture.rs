@@ -345,6 +345,9 @@ impl Viewer {
     }
 }
 
+/// An instance with its space, the view to open and the number of the person.
+pub type Address = (([u8; 32], [u8; 32]), u32, u8);
+
 /// A single installed space with independently authenticated viewers in caller order.
 pub struct Harness {
     pub(super) addr: SocketAddr,
@@ -667,7 +670,7 @@ impl Harness {
 
     /// Opens one viewer for each address of a server that another fixture runs.
     #[allow(dead_code)]
-    pub(super) async fn visit(addr: SocketAddr, pages: &[(([u8; 32], [u8; 32]), u32, u8)]) -> Self {
+    pub(super) async fn visit(addr: SocketAddr, pages: &[Address]) -> Self {
         let mut viewers = vec![];
         for &((space, instance), view, signer) in pages {
             let socket = authenticate_url(format!("ws://{addr}/ws"), signer).await;
