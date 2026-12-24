@@ -149,11 +149,20 @@ impl DirectoryInputs {
         &self,
         snapshot: &binding::Snapshot<'_>,
         labels: &mut LabelStore,
+        assets: &PlanAssets,
         live: impl Fn(Id) -> bool,
     ) -> binding::Result<Option<inputs::References>> {
+        let plan = |hash| {
+            Ok(match assets.installed_plan(hash) {
+                Some(asset) => Some(Declared::Verified(asset.clone())),
+                None => snapshot
+                    .plan_bytes(hash)?
+                    .and_then(|bytes| declared(hash, &bytes)),
+            })
+        };
         let mut references = inputs::References::new();
         for (&input, binding) in self.external() {
-            let Some(reference) = inputs::reference(snapshot, labels, binding, &live)? else {
+            let Some(reference) = inputs::reference(snapshot, labels, binding, plan, &live)? else {
                 return Ok(None);
             };
             references.insert(input, reference);
@@ -613,8 +622,9 @@ impl BrowserBindings {
                     Some(labels) => labels,
                     None => labels.insert(LabelStore::open(store)?),
                 };
-                directory.references =
-                    store.read(|s| directory.resolve(s, labels, |id| space.live_instance(id)))?;
+                directory.references = store.read(|s| {
+                    directory.resolve(s, labels, &self.assets, |id| space.live_instance(id))
+                })?;
                 for (_, binding) in directory.external() {
                     if let Source::Reference(edge) = &binding.source {
                         self.reference_consumers
@@ -695,7 +705,7 @@ impl BrowserBindings {
                 .as_mut()
                 .ok_or("Missing directory inputs")?;
             directory.references = store.read(|s| {
-                directory.resolve(s, labels, |id| {
+                directory.resolve(s, labels, &self.assets, |id| {
                     self.directory_instances
                         .as_ref()
                         .is_some_and(|live| live.contains(&id))
