@@ -15205,20 +15205,46 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// allowance, and nothing lends them its authority any more (XSPACE-70).
     #[tokio::test]
     async fn a_held_run_of_an_agent_is_refused_after_its_session_has_ended() -> HostResult<()> {
-        check_refused_run(false).await
+        check_refused_run(Held::Ended).await
     }
 
     /// A change of another space asked for the runs, and a later change there took
     /// its place while one of them waited (VIEW-95).
     #[tokio::test]
     async fn a_held_run_of_an_agent_is_refused_after_a_later_change() -> HostResult<()> {
-        check_refused_run(true).await
+        check_refused_run(Held::Overtaken).await
+    }
+
+    /// The later change is there before the retry of the one that it replaces.
+    #[tokio::test]
+    async fn a_held_run_of_an_agent_is_refused_with_the_change_it_waited_for() -> HostResult<()> {
+        check_refused_run(Held::Replaced).await
+    }
+
+    /// Evaluates the first commit whose events wait for their allowance, when that
+    /// renews and without the session that made the commit.
+    fn retry_held(shared: &Shared, turn: &mut Turn) -> HostResult<()> {
+        turn.slot.update(|mut live| {
+            let deadlines = &live.application.issue_deadlines;
+            let (&ingress, &at) = deadlines.first_key_value().unwrap();
+            live.application.issue_time = Some(at);
+            let retried = live.drain_issue_scan(Some(ingress), None, &shared.policy)?;
+            Ok(retried.0)
+        })
+    }
+
+    /// Why a run that waits for its allowance does not start.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Held {
+        Ended,
+        Overtaken,
+        Replaced,
     }
 
     /// Two of three runs start, or one if they all belong to one commit. The other
     /// ones read as errors, and the calls of the creator that wait for them see
     /// that.
-    async fn check_refused_run(replaced: bool) -> HostResult<()> {
+    async fn check_refused_run(held: Held) -> HostResult<()> {
         use super::super::catalog::PendingRule;
         use commonfabric_core_store::{members::Subject, schema::Value};
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
@@ -15284,12 +15310,12 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         // The server has no agent, so a run that starts ends at once.
         let [started, refused] =
             ["policy", "unavailable"].map(|reason| Value::text(&reason.into()));
-        if replaced {
+        if held != Held::Ended {
             space.submit(shared, &mut turn, 1, &limited, "one")?;
             space.copies(shared, &mut turn, space.relation("text"), 0..2, true)?;
-            let cause = PendingRule {
-                id: 7,
-                consumer: id,
+            let cause = |id| PendingRule {
+                id,
+                consumer: space.id,
                 cut: RuleCut {
                     source: [9; 32],
                     generation: 0,
@@ -15298,46 +15324,64 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 writer: RuleWriter::new(limited.session.principal, Some(&limited)),
                 depth: 0,
             };
-            let held = [cause.cut.source].into();
-            for (current, errors) in [
-                (true, vec![&started, &started]),
-                (false, vec![&started, &started, &refused]),
-            ] {
+            let turns = [[9; 32]].into();
+            let fire = |turn: &mut Turn, id, current: bool| {
                 turn.slot.update(|mut live| {
                     live.application.issue_time = Some(start + 2_000);
                     let peer = Some(&*limited);
-                    let live =
-                        live.fire_space_issues(&cause, peer, current, &held, &shared.policy)?;
-                    assert_eq!(live.1.is_some(), current);
-                    Ok(live.0)
-                })?;
-                let (read, told) = read(&turn)?;
-                assert_eq!(Vec::from_iter(&read), errors);
-                assert_eq!(told, errors.len());
+                    let (live, waits, _) =
+                        live.fire_space_issues(&cause(id), peer, current, &turns, &shared.policy)?;
+                    assert_eq!(waits.is_some(), id == 7 && current);
+                    Ok(live)
+                })
+            };
+            fire(&mut turn, 7, true)?;
+            assert_eq!(read(&turn)?, (vec![started.clone(); 2], 2));
+            let errors = vec![started.clone(), started, refused];
+            if held == Held::Overtaken {
+                fire(&mut turn, 7, false)?;
+            } else {
+                let replace = |live: Live| live.replace_causes(&[cause(7)], &shared.policy);
+                turn.slot.update(replace)?;
+                assert_eq!(read(&turn)?.0, errors);
+                fire(&mut turn, 8, true)?;
             }
+            assert_eq!(read(&turn)?, (errors, 3));
             return Ok(());
         }
         space.submit(shared, &mut turn, 1, &limited, "all")?;
         assert_eq!(read(&turn)?, (vec![started.clone()], 1));
 
         drop(lease);
-        turn.slot.update(|mut live| {
-            let deadlines = &live.application.issue_deadlines;
-            let (&ingress, &at) = deadlines.first_key_value().unwrap();
-            live.application.issue_time = Some(at);
-            Ok(live
-                .drain_issue_scan(Some(ingress), None, &shared.policy)?
-                .0)
-        })?;
-        let errors = vec![started, refused.clone(), refused];
-        assert_eq!(read(&turn)?, (errors, 3));
+        // A refusal uses the allowance as a run does, so each one waits for an
+        // interval of its own.
+        let mut errors = vec![started];
+        while errors.len() < 3 {
+            retry_held(shared, &mut turn)?;
+            errors.push(refused.clone());
+            assert_eq!(read(&turn)?, (errors.clone(), errors.len()));
+        }
+        let live = turn.slot.live.as_ref().unwrap();
+        assert!(live.application.issue_deadlines.is_empty());
         Ok(())
     }
 
-    /// The first read is that of a session with limits, which ends while one event
-    /// waits for its allowance. The next read of the same person sends it.
+    /// The first read is that of a session with limits. One event waits for its
+    /// allowance, and another session of the same person leaves it to the first
+    /// one while that is open. The next read after it has ended sends the event.
     #[tokio::test]
     async fn a_read_sends_the_event_that_an_ended_session_left() -> HostResult<()> {
+        check_left_event(false).await
+    }
+
+    /// A read can send the event of a call in the user scope, so it is not refused
+    /// when the session ends whose commit caused it.
+    #[tokio::test]
+    async fn a_read_sends_the_event_that_the_commit_of_an_ended_session_left() -> HostResult<()> {
+        check_left_event(true).await
+    }
+
+    async fn check_left_event(committed: bool) -> HostResult<()> {
         use commonfabric_core_store::members::Subject;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, first, _out_a) = connect(&host);
@@ -15373,7 +15417,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         turn.slot.wake(shared, id)?;
         let start = crate::lifecycle::now();
         turn.slot.live.as_mut().unwrap().application.issue_time = Some(start);
-        space.submit(shared, &mut turn, 1, &first, "add")?;
+        let adds = if committed { &limited } else { &first };
+        space.submit(shared, &mut turn, 1, adds, "add")?;
         let seen = |turn: &Turn| -> HostResult<usize> {
             let store = turn.slot.live.as_ref().unwrap().core.store();
             Ok(store
@@ -15383,21 +15428,36 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         // The person who added the rows sees one of them, and waits for the other.
         let before = seen(&turn)?;
         let views = space.plan.views.keys();
-        let read = |turn: &mut Turn, peer: &Peer, at: u64| {
-            turn.slot.update(|mut live| {
-                live.application.issue_time = Some(at);
-                let installed = live.instance_plan(peer, space.instance, None).unwrap();
-                let mut views = views.clone();
-                let view = *views.find(|view| installed.sends_on_read(**view)).unwrap();
-                let read = (space.instance, &installed, view);
-                Ok(live.fire_read_issues(peer, read, &shared.policy)?.0)
-            })
+        let read = |turn: &mut Turn, peer: &Arc<Peer>, at: u64| -> HostResult<()> {
+            let live = turn.slot.live.as_mut().unwrap();
+            live.application.issue_time = Some(at);
+            let installed = live.instance_plan(peer, space.instance, None);
+            let mut views = views.clone();
+            let view = *views
+                .find(|view| installed.as_ref().unwrap().sends_on_read(**view))
+                .unwrap();
+            let held = shared.fire_read(&mut turn.slot, peer, space.instance, view)?;
+            if let Some(at) = held {
+                shared.schedule_read(id, peer, (space.instance, view), at);
+            }
+            Ok(())
         };
-        read(&mut turn, &limited, start + 2_000)?;
-        assert_eq!(seen(&turn)?, before + 1);
+        let sent = if committed {
+            before
+        } else {
+            read(&mut turn, &limited, start + 2_000)?;
+            assert_eq!(seen(&turn)?, before + 1);
+            read(&mut turn, &person, start + 4_000)?;
+            before + 1
+        };
+        assert_eq!(seen(&turn)?, sent);
         drop(lease);
-        read(&mut turn, &person, start + 4_000)?;
-        assert_eq!(seen(&turn)?, before + 2);
+        if committed {
+            retry_held(shared, &mut turn)?;
+            assert_eq!(seen(&turn)?, sent);
+        }
+        read(&mut turn, &person, start + 6_000)?;
+        assert_eq!(seen(&turn)?, sent + 1);
         Ok(())
     }
 
@@ -19223,9 +19283,14 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             let sent = 1 + usize::from(ended);
             assert_eq!(before.len(), sent, "Only the seed should have fired");
             submit(&mut turn, 3, &second, "y")?;
-            if matches!((case, call), (LocalRetry::ExhaustFuel, Call::Once)) {
-                // The other member's commit finds the held event and its own.
-                // One of the two waits for the next interval.
+            let both = matches!((case, call), (LocalRetry::ExhaustFuel, Call::Once));
+            if ended || both {
+                // The other member's commit finds its own event, and the held one
+                // if that runs as the creator. The refusal or the first of the
+                // two events has used the allowance of this interval.
+                let live = turn.slot.live.as_ref().unwrap();
+                let rows = live.core.store().read(|s| s.scan_relation(markers))?;
+                assert_eq!(rows.len(), 2);
                 turn.slot.update(|mut live| {
                     live.application.issue_time = Some(at + 2_000);
                     let held = live.application.issue_deadlines.keys().copied();
@@ -19236,6 +19301,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                     }
                     Ok(live)
                 })?;
+            }
+            if both {
                 let live = turn.slot.live.as_ref().unwrap();
                 let rows = live.core.store().read(|s| s.scan_relation(markers))?;
                 assert_eq!(rows.len(), 3);

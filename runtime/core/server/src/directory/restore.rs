@@ -2278,6 +2278,30 @@ mod tests {
         Ok(())
     }
 
+    /// The scan can have ended to which a server pinned an event of the creator,
+    /// also where the creator caused it.
+    #[test]
+    fn an_event_of_the_creator_leaves_the_scan_of_an_older_server() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("space.sqlite");
+        let mut store = binding::Store::open(&path)?;
+        store.install_origins()?;
+        let creator = commonfabric_core_store::events::PrincipalId([1; 32]);
+        let writer = super::super::routing::RuleWriter::new(creator, None);
+        let target = EventTarget {
+            instance: [3; 32],
+            handler: 4,
+            owning_row: Some([5; 32]),
+        };
+        for (batch, depth, creator) in [(10, 3, false), (20, 6, true)] {
+            let pin = (&writer, depth, creator);
+            let pins = issue_writers(&path, Some(batch), None, pin, [(target, None)])?;
+            assert!(pins[0].1, "{batch}");
+            assert_eq!(pins[0].0.depth, 3);
+        }
+        Ok(())
+    }
+
     #[test]
     fn deferred_markers_inherit_only_their_first_scan_across_writers() -> HostResult<()> {
         let temp = tempfile::tempdir()?;
