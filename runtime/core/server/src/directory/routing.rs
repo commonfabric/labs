@@ -15635,51 +15635,49 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    #[tokio::test]
-    async fn a_rule_waits_for_the_turn_of_a_space_that_it_reads() -> HostResult<()> {
-        check_occupied_space(Meanwhile::Nothing).await
+    #[test]
+    fn a_rule_waits_for_the_turn_of_a_space_that_it_reads() {
+        on_worker_stack(|| check_occupied_space(Meanwhile::Nothing));
     }
 
-    #[tokio::test]
-    async fn a_rule_waits_for_the_turn_of_a_space_that_its_handler_reads() -> HostResult<()> {
-        check_occupied_space(Meanwhile::HandlerReads).await
+    #[test]
+    fn a_rule_waits_for_the_turn_of_a_space_that_its_handler_reads() {
+        on_worker_stack(|| check_occupied_space(Meanwhile::HandlerReads));
     }
 
-    #[tokio::test]
-    async fn two_rules_run_whose_handlers_read_the_space_that_has_changed() -> HostResult<()> {
-        check_occupied_space(Meanwhile::HandlersReadBoard).await
+    #[test]
+    fn two_rules_run_whose_handlers_read_the_space_that_has_changed() {
+        on_worker_stack(|| check_occupied_space(Meanwhile::HandlersReadBoard));
     }
 
-    #[tokio::test]
-    async fn an_agent_that_waited_works_for_the_person_who_made_the_last_change() -> HostResult<()>
-    {
-        check_occupied_space(Meanwhile::Change).await
+    #[test]
+    fn an_agent_that_waited_works_for_the_person_who_made_the_last_change() {
+        on_worker_stack(|| check_occupied_space(Meanwhile::Change));
     }
 
-    #[tokio::test]
-    async fn an_agent_whose_event_waited_works_for_the_person_who_made_the_last_change()
-    -> HostResult<()> {
-        check_occupied_space(Meanwhile::HandlerReadsThenChange).await
+    #[test]
+    fn an_agent_whose_event_waited_works_for_the_person_who_made_the_last_change() {
+        on_worker_stack(|| check_occupied_space(Meanwhile::HandlerReadsThenChange));
     }
 
-    #[tokio::test]
-    async fn an_event_that_waited_is_sent_after_its_space_was_sealed() -> HostResult<()> {
-        check_occupied_space(Meanwhile::HandlerReadsAndSeal).await
+    #[test]
+    fn an_event_that_waited_is_sent_after_its_space_was_sealed() {
+        on_worker_stack(|| check_occupied_space(Meanwhile::HandlerReadsAndSeal));
     }
 
-    #[tokio::test]
-    async fn a_rule_waits_while_the_space_that_has_changed_is_sealed() -> HostResult<()> {
-        check_occupied_space(Meanwhile::BoardSeal).await
+    #[test]
+    fn a_rule_waits_while_the_space_that_has_changed_is_sealed() {
+        on_worker_stack(|| check_occupied_space(Meanwhile::BoardSeal));
     }
 
-    #[tokio::test]
-    async fn a_rule_runs_when_a_space_that_it_waited_for_has_left() -> HostResult<()> {
-        check_occupied_space(Meanwhile::Departure).await
+    #[test]
+    fn a_rule_runs_when_a_space_that_it_waited_for_has_left() {
+        on_worker_stack(|| check_occupied_space(Meanwhile::Departure));
     }
 
-    #[tokio::test]
-    async fn a_rule_runs_when_a_space_that_it_waited_for_is_sealed() -> HostResult<()> {
-        check_occupied_space(Meanwhile::Seal).await
+    #[test]
+    fn a_rule_runs_when_a_space_that_it_waited_for_is_sealed() {
+        on_worker_stack(|| check_occupied_space(Meanwhile::Seal));
     }
 
     /// Another member caused the events with a change in another space, and may
