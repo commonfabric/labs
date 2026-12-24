@@ -3118,7 +3118,8 @@ export const Links=pattern((s:PatternState<State>)=>({
             actual.sort();
             // Code composed the last two. It chose `selected` between a typed
             // address and its own.
-            let selected = channel == "person" && by.from_view;
+            let selected =
+                channel == "person" && by.from_view && by.reader != Some("another person");
             let mut expected = vec![
                 "https://example.org/".to_owned(),
                 "mailto:team@example.org".to_owned(),
