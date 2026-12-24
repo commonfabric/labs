@@ -3746,15 +3746,33 @@ export const Page=pattern((s:PatternState<State>)=>({
                 return Ok(());
             }
 
-            let held = shared.turn(space(&note)?).await.unwrap();
-            // The page waits for the busy space of the title. Run the presses
-            // here, so that nothing else runs in the space of the page meanwhile.
+            let leaf = space(&note)?;
+            let Some(Entity::Row(title)) = note.entity() else {
+                panic!()
+            };
+            let description = client.describe_labeled(&note).await?;
+            let mut verbs = description.exports.iter();
+            let rename = verbs.find(|export| export.name == "rename").unwrap();
+            let mut rename = Some(event(leaf, *title, rename.id, description.plan_hash, 60));
+            let mut held = None;
+            // Run the presses here, so that nothing else runs in the space of the
+            // page meanwhile.
             let mut run = |message: &crate::protocol::EventMessage| {
-                consumer.slot.update(|live| {
+                consumer.slot.update(|mut live| {
                     use crate::directory::routing::Publication;
+                    let source = held.take().map(|turn| (leaf, turn));
+                    live.application.sources.get_mut().extend(source);
                     let effects = live.application.effects.clone();
                     let (mut live, kind, publication) =
                         live.application_event(&peer, message, &shared.policy, &effects, None)?;
+                    // The title changes before the page gets the first outcome, and
+                    // its space is in use again. The page has to wait for the title.
+                    if let Some(rename) = rename.take() {
+                        shared.finish_sources(&mut live)?;
+                        advance_source(&live.application, &peer, rename)?;
+                        held = shared.available(leaf).ok();
+                        assert!(held.is_some());
+                    }
                     let reply = crate::protocol::EventOutcome {
                         client_event_id: message.client_event_id.clone(),
                         kind: kind.expect("an outcome"),
@@ -3780,6 +3798,7 @@ export const Page=pattern((s:PatternState<State>)=>({
             };
             assert!(holds(&delta.delta, &press.client_event_id));
             assert!(holds(&delta.delta, &text("0 rows")));
+            assert!(!holds(&delta.delta, &text("After")));
 
             // The next press sends that value under the tab's own row, while
             // the rows of the page still wait, and its handler stores it.
@@ -3816,13 +3835,9 @@ export const Page=pattern((s:PatternState<State>)=>({
                 "{disposition:?}"
             );
 
-            drop((held, consumer));
-            let rename = parse_lenient(&format!("{note}/rename"), None)?;
-            let reply = client
-                .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
-                .await?;
-            assert_eq!(reply["status"], "committed", "{reply}");
-            // The page's own row can come with the second outcome.
+            drop(consumer);
+            shared.invalidate_from(leaf, None)?;
+            // The rows can come with the second outcome.
             let mut missing = vec!["After", "Kept 0 rows"];
             let mut update = settled;
             loop {
