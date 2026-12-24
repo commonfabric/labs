@@ -47,12 +47,21 @@ struct Match {
 
 type Matches = BTreeMap<(PlanHash, PlanHash, InputId), Result<Match, Unavailable>>;
 
+/// What a space offers to the wishes of a reader.
+#[derive(Clone)]
+enum Offers {
+    Nothing,
+    /// The reader may not read the space.
+    Unread,
+    From(Arc<dyn Root>),
+}
+
 /// Sources are attached by the authenticated host. No source identifier comes
 /// from a plan parameter. Only the shape comparison survives a snapshot change.
 #[derive(Clone, Default)]
 pub struct Sources {
     local: Option<[u8; 32]>,
-    roots: BTreeMap<[u8; 32], Option<Arc<dyn Root>>>,
+    roots: BTreeMap<[u8; 32], Offers>,
     absent: BTreeSet<(PlanHash, InputId)>,
     matches: Rc<RefCell<Matches>>,
     /// The wishes found to ask for another type than the one on offer, until
@@ -74,16 +83,16 @@ impl Sources {
     }
 
     pub fn no_root(&mut self, space: [u8; 32]) {
-        self.roots.insert(space, None);
+        self.roots.insert(space, Offers::Nothing);
     }
 
     /// Leaves open what `space` offers, because the reader may not read it.
     pub fn unread(&mut self, space: [u8; 32]) {
-        self.roots.remove(&space);
+        self.roots.insert(space, Offers::Unread);
     }
 
     pub fn designate(&mut self, space: [u8; 32], root: Arc<dyn Root>) {
-        self.roots.insert(space, Some(root));
+        self.roots.insert(space, Offers::From(root));
     }
 
     /// The plan and the name of each misfit found since the last call. Inputs
@@ -153,15 +162,15 @@ impl Evaluator<'_> {
             WishSource::Space => sources.local.ok_or(Unavailable::Space)?,
             WishSource::Home => self.session.home_space(),
         };
-        let Some(root) = sources.roots.get(&space) else {
-            let absent = sources.absent.contains(&(self.plan.hash(), id));
-            return Err(if absent {
-                Unavailable::Export
-            } else {
-                Unavailable::Space
-            });
+        let root = match sources.roots.get(&space) {
+            Some(Offers::From(root)) => root,
+            Some(Offers::Nothing) => return Err(Unavailable::Root),
+            Some(Offers::Unread) => return Err(Unavailable::Refused),
+            None if sources.absent.contains(&(self.plan.hash(), id)) => {
+                return Err(Unavailable::Export);
+            }
+            None => return Err(Unavailable::Space),
         };
-        let root = root.as_ref().ok_or(Unavailable::Root)?;
         if root.refused(&spec.name) {
             return Err(Unavailable::Refused);
         }

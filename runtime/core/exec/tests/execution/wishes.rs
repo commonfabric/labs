@@ -1,5 +1,5 @@
 use super::*;
-use commonfabric_core_exec::wish::{Root, Unavailable, home_space};
+use commonfabric_core_exec::wish::{Root, Sources, Unavailable, home_space};
 use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern};
 use std::sync::Arc;
 
@@ -589,6 +589,20 @@ fn a_refused_wish_fails_a_rule_that_also_reads_an_unmatched_one() {
 /// that each page shows, or nothing for a page that is refused as a whole.
 #[cfg(not(target_arch = "wasm32"))]
 fn pages(wish: &str, body: &str, roots: &[Option<Arc<Source>>]) -> Vec<Option<Vec<String>>> {
+    let attach = |root: &Option<Arc<Source>>, sources: &mut Sources| match root {
+        Some(root) => sources.designate([7; 32], root.clone()),
+        None => sources.no_root([7; 32]),
+    };
+    pages_from(wish, body, roots, attach)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pages_from<T>(
+    wish: &str,
+    body: &str,
+    sources: &[T],
+    attach: impl Fn(&T, &mut Sources),
+) -> Vec<Option<Vec<String>>> {
     let compiled = compile_pattern(&format!(
         r#"
 import {{ isRefused, isUnavailable, pattern, type Default, type PatternState, UI, type Wish }} from "@commonfabric/pattern-language";
@@ -603,7 +617,7 @@ export const Page = pattern((s: PatternState<State>) => ({{ [UI]: {body} }}));
     let viewer = session(&labels, "Bob", 2);
     let identity = SpaceIdentity::new(&[7; 32]);
     let (bindings, authority) = Default::default();
-    let render = |root: &Option<Arc<Source>>| {
+    let render = |source: &T| {
         let mut data = world(&labels);
         for (&relation, definition) in &plan.relations {
             data.existence.insert(relation, labels.public());
@@ -626,10 +640,7 @@ export const Page = pattern((s: PatternState<State>) => ({{ [UI]: {body} }}));
             }
         }
         data.wishes.reset([7; 32]);
-        match root {
-            Some(root) => data.wishes.designate([7; 32], root.clone()),
-            None => data.wishes.no_root([7; 32]),
-        }
+        attach(source, &mut data.wishes);
         let evaluator = Evaluator::new(&verified, &data, &viewer, &identity, &bindings, &authority);
         let mut counts = EvalCounters::default();
         let output = evaluator
@@ -649,7 +660,7 @@ export const Page = pattern((s: PatternState<State>) => ({{ [UI]: {body} }}));
         };
         Some(fields.values().map(shown).collect())
     };
-    roots.iter().map(render).collect()
+    sources.iter().map(render).collect()
 }
 
 /// A home that offers nothing, an offer of another type, one that Bob may not
@@ -700,6 +711,29 @@ fn an_offer_that_cannot_be_read_leaves_the_rest_of_a_page() {
             page(["1", "Hello"]),
         ]
     );
+}
+
+/// The host leaves a source open if this session may not read it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_source_that_cannot_be_read_leaves_the_rest_of_a_page() {
+    let unguarded = "<main><i>{s.saved.length}</i><b>{s.offer}</b></main>";
+    let guarded =
+        r#"<main><i>{s.saved.length}</i><b>{isRefused(s.offer) ? "refused" : "read"}</b></main>"#;
+    for wish in [
+        r#"offer: Wish<string, "space", "profile">"#,
+        r#"offer?: Wish<string, "space", "profile">"#,
+    ] {
+        for (body, offer) in [(unguarded, "Error"), (guarded, "refused")] {
+            let unread = |(): &(), sources: &mut Sources| sources.unread([7; 32]);
+            let shown = pages_from(wish, body, &[()], unread);
+            assert_eq!(
+                shown,
+                [Some(vec!["1".into(), offer.into()])],
+                "{wish}: {body}"
+            );
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

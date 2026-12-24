@@ -816,13 +816,14 @@ reading it stores nothing. So people can open a page that they have not used
 before, also after others have stored values. An optional wish for something in
 the home of a person without a home reads as `undefined`.
 
-A wish reads as `undefined` only if the home or the space offers nothing under
-that name. If it offers something of another type, or something that this person
-may not read, the wish is unavailable. An expression that uses it then shows
-nothing, and the rest of the page stays. That also holds for a comparison with
-`undefined`. To show something else, ask `isUnavailable` first, and offer to make
-a profile only where the wish reads as `undefined`. If the page shows a list whose
-`filter` uses the wish, the whole page is refused. Show such a list only where
+An optional wish reads as `undefined` only if the home or the space offers
+nothing under that name. A required wish refuses the whole page then. If there
+is an offer of another type, or one that this person may not read, either wish
+is unavailable. An expression that uses it then shows nothing, and the rest of
+the page stays. That also holds for a comparison with `undefined`. To show
+something else, ask `isUnavailable` first, and offer to make a profile only
+where the wish reads as `undefined`. If the page shows a list whose `filter`
+uses the wish, the whole page is refused. Show such a list only where
 `isUnavailable` is false:
 
 ```tsx
