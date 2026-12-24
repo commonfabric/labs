@@ -1147,20 +1147,22 @@ impl BrowserBindings {
                 );
                 match projected {
                     Ok(projected) => arguments.extend(projected),
-                    Err(error) if error.is::<composition::Unfit>() => {
+                    Err(error) => {
+                        let Some(unfit) = error.downcast_ref() else {
+                            return Err(error);
+                        };
                         // The other providers of a spread do not count then.
-                        diagnostics::unfit(consumer.hash(), plan.hash());
+                        diagnostics::unfit(unfit);
                         crate::directory::application::unavailable_instance(
                             &mut parent.world,
                             &consumer,
                             id,
                             interface,
                             mark.clone(),
-                            UnavailableReason::Refused,
+                            UnavailableReason::Error,
                         );
                         break;
                     }
-                    Err(error) => return Err(error),
                 }
             }
             // Members withheld above still need their reasons.

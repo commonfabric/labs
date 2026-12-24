@@ -111,8 +111,8 @@ pub(crate) fn provider(error: &(dyn Error + 'static)) {
 
 /// Reports an instance that lacks what its reader requires (VIEW-80). The page
 /// shows only a gap.
-pub(crate) fn unfit(reader: PlanHash, provider: PlanHash) {
-    eprintln!("{}", unfit_line(reader, provider));
+pub(crate) fn unfit(error: &super::composition::Unfit) {
+    eprintln!("{}", unfit_line(error.reader, error.provider));
 }
 
 fn unfit_line(reader: PlanHash, provider: PlanHash) -> String {

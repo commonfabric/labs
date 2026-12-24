@@ -320,17 +320,18 @@ exported value and none for the fields inside it, so `--rename` cannot name
 such a field. `cf check` and `cf save` refuse such an update when a reader in
 the same space was bound with `instantiate` or `cf bind`. They do not see a
 reader in another space, or one whose reference a handler stored. Once the
-field is gone, the whole provider is unavailable to that reader, with all its
-fields and queries, until the provider has the field again. Test what you read
-with `isUnavailable` to keep the rest of the page. When the reader declares the
-exported value as optional, it reads `undefined` instead. Tuples and the
-members of a tagged union are matched whole, so adding a field to one member
-stops its readers in the same way. A wish also matches whole records. Keep the
-order and the tags of a union's members when you change it: a reader tells the
-members apart by their order. No check finds a new tag, or a swap of members
-whose fields have the same types. When a field of an exported record cannot be
-computed, a reader on the same server still gets the other fields. A reader on
-another server gets no part of the record.
+field is gone, that reader gets none of the provider's fields and queries until
+the provider has the field again. What shows them stays empty, and the rest of
+the page stays. Use `isUnavailable` to show something else there. A handler
+that reads one of them is refused, and the message names the field. When the
+reader declares the exported value as optional, it reads `undefined` instead.
+Tuples and the members of a tagged union are matched whole, so adding a field
+to one member stops its readers in the same way. A wish also matches whole
+records. Keep the order and the tags of a union's members when you change it: a
+reader tells the members apart by their order. No check finds a new tag, or a
+swap of members whose fields have the same types. When a field of an exported
+record cannot be computed, a reader on the same server still gets the other
+fields. A reader on another server gets no part of the record.
 
 To publish records from a stored collection, select their
 fields, for example with `state.items.map(item => ({ title: item.title }))`.

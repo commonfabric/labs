@@ -123,9 +123,22 @@ impl ReferenceSite {
 }
 
 /// The provider lacks something that its reader requires, or has it with
-/// another type. It is then unavailable to that reader (VIEW-80).
+/// another type. It is then unavailable to that reader (VIEW-80), with the
+/// reason `error`: no label decides it, and waiting does not change it.
 #[derive(Debug)]
-pub(crate) struct Unfit;
+pub(crate) struct Unfit {
+    pub reader: PlanHash,
+    pub provider: PlanHash,
+}
+
+impl Unfit {
+    pub fn new(reader: &VerifiedPlan, provider: &VerifiedPlan) -> Self {
+        Self {
+            reader: reader.hash(),
+            provider: provider.hash(),
+        }
+    }
+}
 
 impl std::fmt::Display for Unfit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -308,13 +321,13 @@ impl Frame {
         let mut queries = Vec::new();
         for (id, contract) in site.methods(reader) {
             if site.selected.is_some() && reader.member_query(contract, &provider.plan).is_none() {
-                return Err(Unfit.into());
+                return Err(Unfit::new(reader, &provider.plan).into());
             }
             queries.push(Member::Method(id));
         }
         for (id, field) in site.windows(reader) {
             if reader.array_result(field, &provider.plan).is_none() {
-                return Err(Unfit.into());
+                return Err(Unfit::new(reader, &provider.plan).into());
             }
             queries.push(Member::Window(id));
         }
@@ -396,11 +409,11 @@ impl Frame {
             audience,
             label,
         } = site;
-        if selected.is_none() && !reader.accepts_slot(interface, provider) {
-            return Err(Unfit.into());
-        }
         if !role.can_read() {
             return Err("Unavailable instance".into());
+        }
+        if selected.is_none() && !reader.accepts_slot(interface, provider) {
+            return Err(Unfit::new(reader, provider).into());
         }
         let mut projected = Vec::new();
         let mut windows = Vec::new();
@@ -490,12 +503,12 @@ impl Frame {
                 } else if is_optional {
                     Ok(Datum::new(Value::Undefined, label.clone()))
                 } else {
-                    return Err(Unfit.into());
+                    return Err(Unfit::new(reader, provider).into());
                 }
             } else if is_optional {
                 Ok(Datum::new(Value::Undefined, label.clone()))
             } else {
-                return Err(Unfit.into());
+                return Err(Unfit::new(reader, provider).into());
             };
             let value = match value {
                 Ok(datum)

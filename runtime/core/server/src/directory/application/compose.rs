@@ -11,6 +11,7 @@ use crate::{
 use commonfabric_core_exec::{Reference, Value};
 
 use crate::directory::remote::{ExportImage, ImageKey, RemoteLookup, SourceCut};
+use crate::exec_core::composition::Unfit;
 use crate::exec_core::{Handles, PublishedSpaceHead, columns::flag_key, wished_handles};
 use commonfabric_core_kernel::Label;
 use std::sync::Weak;
@@ -808,17 +809,15 @@ impl Live {
                 return Some(Ok(source.expiry));
             }
             if elsewhere {
-                return self
-                    .project_remote(
-                        &directory,
-                        peer,
-                        host,
-                        reader,
-                        (handle, interface, label),
-                        address,
-                        labels,
-                    )
-                    .map(Ok);
+                return self.project_remote(
+                    &directory,
+                    peer,
+                    host,
+                    reader,
+                    (handle, interface, label),
+                    address,
+                    labels,
+                );
             }
             let remote = self.acquire_source(address.space)?;
             let live = remote.slot.live.as_deref()?;
@@ -942,12 +941,12 @@ impl Live {
         (handle, interface, label): (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         address: commonfabric_core_store::instances::ExternalInstance,
         labels: &mut LabelDictionary,
-    ) -> Option<ProviderExpiry> {
+    ) -> Option<HostResult<ProviderExpiry>> {
         let worker = &self.application;
         if !worker.remote.borrow().display {
             worker.remote.borrow_mut().touched.insert(address.space);
             host.world.withheld.instance(handle, address.space);
-            return Some(ProviderExpiry(None));
+            return Some(Ok(ProviderExpiry(None)));
         }
         let key = ImageKey::new(peer, address, reader, interface, self.remote_path())?;
         let lookup = worker
@@ -980,7 +979,7 @@ impl Live {
         }
         worker.rise(image.hops);
         worker.record_image(address.space, &image)?;
-        image.project(
+        let projected = image.project(
             peer,
             reader,
             &mut host.world,
@@ -988,7 +987,7 @@ impl Live {
             (handle, interface, label),
             labels,
         )?;
-        Some(ProviderExpiry(None))
+        Some(projected.map(|()| ProviderExpiry(None)))
     }
 
     // A wrapper keeps its handle while each field is evaluated by the
@@ -1146,7 +1145,7 @@ impl Live {
         let provider = Program::load(self, &target)?;
         let pd = provider.declaration();
         if target.plan.interface.delegate.is_none() && !reader.accepts_slot(interface, &pd.plan) {
-            return None;
+            return Some(Err(Unfit::new(reader, &pd.plan).into()));
         }
         let mut execution = self.execution();
         execution.capture = Some(Capture::Provider);
@@ -1262,7 +1261,7 @@ impl Live {
         let provider = Program::load(live, &target)?;
         let pd = provider.declaration();
         if target.plan.interface.delegate.is_none() && !reader.accepts_slot(interface, &pd.plan) {
-            return None;
+            return Some(Err(Unfit::new(reader, &pd.plan).into()));
         }
         let trail = if external.is_some() {
             trail.leave(*id.as_bytes())?
@@ -1721,7 +1720,7 @@ pub(crate) fn unavailable_instance(
     reason: UnavailableReason,
 ) {
     let missing = match reason {
-        UnavailableReason::Syncing => Value::Reason(reason),
+        UnavailableReason::Syncing | UnavailableReason::Error => Value::Reason(reason),
         _ => Value::Bool(true),
     };
     let missing = commonfabric_core_exec::Datum::new(missing, mark);
@@ -1742,22 +1741,28 @@ pub(crate) fn unavailable_instance(
 
 impl Live {
     /// A provider that fails is unavailable to its reader (VIEW-80). The next
-    /// read tries it again, because the failure can belong to the host.
+    /// read tries it again, because the failure can belong to the host. One
+    /// that does not fit its reader stays unavailable until either changes.
     fn available<T>(
         &self,
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
         projected: Option<HostResult<T>>,
-    ) -> Option<T> {
-        match projected? {
-            Ok(value) => Some(value),
-            Err(error) => {
+    ) -> Result<T, UnavailableReason> {
+        match projected {
+            Some(Ok(value)) => return Ok(value),
+            Some(Err(error)) => {
+                if let Some(unfit) = error.downcast_ref() {
+                    crate::exec_core::diagnostics::unfit(unfit);
+                    return Err(UnavailableReason::Error);
+                }
                 crate::exec_core::diagnostics::provider(&*error);
                 if let Some(address) = external {
                     self.application.cuts.borrow_mut().insert(address.space);
                 }
-                None
             }
+            None => {}
         }
+        Err(self.absence(external))
     }
 
     /// Projects the instances that wishes of `reader` return into its world.
@@ -1800,11 +1805,11 @@ impl Live {
                     (&mut *labels, &mut *dependencies),
                     trail,
                 );
-                if let Some(expiry) = self.available(external, projected) {
-                    expires.include(expiry);
-                } else {
-                    let reason = self.absence(external);
-                    unavailable_instance(&mut host.world, reader, id, interface, mark, reason);
+                match self.available(external, projected) {
+                    Ok(expiry) => expires.include(expiry),
+                    Err(reason) => {
+                        unavailable_instance(&mut host.world, reader, id, interface, mark, reason);
+                    }
                 }
             }
         }
@@ -1945,11 +1950,12 @@ impl Live {
                         (&mut current.labels, &mut current.dependencies),
                         trail,
                     );
-                    if let Some(expiry) = self.available(external, projected) {
-                        current.provider_expiry.include(expiry);
-                    } else {
-                        let reason = self.absence(external);
-                        unavailable_instance(&mut host.world, &d.plan, id, interface, mark, reason);
+                    match self.available(external, projected) {
+                        Ok(expiry) => current.provider_expiry.include(expiry),
+                        Err(reason) => {
+                            let world = &mut host.world;
+                            unavailable_instance(world, &d.plan, id, interface, mark, reason);
+                        }
                     }
                     current.home_inputs.extend(
                         program
@@ -2002,8 +2008,8 @@ impl Live {
                     delegated || d.plan.accepts_slot(*interface, &pd.plan)
                 });
             for (_, _, interface, mark) in unfit {
-                crate::exec_core::diagnostics::unfit(d.plan.hash(), target.hash);
-                let reason = UnavailableReason::Refused;
+                crate::exec_core::diagnostics::unfit(&Unfit::new(&d.plan, &pd.plan));
+                let reason = UnavailableReason::Error;
                 unavailable_instance(&mut host.world, &d.plan, id, interface, mark, reason);
                 program
                     .external_arguments(id, interface, &mut host.world)
@@ -2171,18 +2177,17 @@ impl Live {
                         );
                         match projected {
                             Ok(()) => {}
-                            Err(error) if error.is::<crate::exec_core::composition::Unfit>() => {
-                                crate::exec_core::diagnostics::unfit(d.plan.hash(), installed.hash);
+                            Err(error) => {
+                                crate::exec_core::diagnostics::unfit(error.downcast_ref()?);
                                 exports.retain(|(handle, contract, _), _| {
                                     (*handle, *contract) != (id, interface)
                                 });
-                                let reason = UnavailableReason::Refused;
+                                let reason = UnavailableReason::Error;
                                 let world = &mut host.world;
                                 unavailable_instance(world, &d.plan, id, interface, mark, reason);
                                 program.external_arguments(id, interface, world).ok()?;
                                 continue 'edges;
                             }
-                            Err(_) => return None,
                         }
                         providers.insert(Id::from_bytes(owner), selected);
                     }

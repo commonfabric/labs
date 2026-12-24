@@ -4801,13 +4801,11 @@ const take = handler<void,State>((_,s)=>{s.note=s.card===undefined ? "none" : s.
 export const Page = pattern((s:PatternState<State>)=>({
     connect:connect(s), take:take(s), seen:s.note, [UI]: <div>
         <p>{s.card===undefined ? "none" : isUnavailable(VALUE) ? "gone" : VALUE}</p><i>{s.note}</i>
-        UNGUARDED
+        <b>{s.card===undefined ? "none" : VALUE}</b>
     </div>
 }));
 "#
         .replace("CONTRACT", contract)
-        // The place of a query that is not tested stays empty.
-        .replace("UNGUARDED", ["", r#"<b>{s.card===undefined ? "none" : VALUE.length}</b>"#][usize::from(contract.contains("detail"))])
         .replace("VALUE", value);
         let mut cards = pattern(&mut owner, near, provider, next()).await;
         let card = instance(&mut owner, near, &cards, next(), &[("title", text("Tea"))]).await;
@@ -4872,7 +4870,13 @@ export const Page = pattern(({page}:PatternState<{page:InstanceRef<{heading:stri
                     let target = (space, app.1);
                     let reply = call_verb(&server, dir.path(), target, "take", argument, event);
                     let reply = reply.await;
-                    if reply["status"] == "committed" {
+                    // The person learns what is missing.
+                    let missing = r#"The value "heading" of another instance is not available."#;
+                    let missing: Vec<u16> = missing.encode_utf16().collect();
+                    if reply["status"] != "refused"
+                        || reply["class"] != "handler"
+                        || reply["detail"] != serde_json::json!({"Handler": missing})
+                    {
                         wrong.push((place, reply.to_string()));
                     }
                 }

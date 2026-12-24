@@ -664,32 +664,19 @@ impl Machine<'_, '_, '_> {
                                     .get(&slot)
                                     .filter(|_| kind == LibraryOpId::MEMBER_WINDOW);
                                 let Some(array) = array else {
-                                    let window = kind == LibraryOpId::MEMBER_WINDOW;
                                     // An instance without values has no queries either.
-                                    let missing = if window {
-                                        slot
+                                    let window = kind == LibraryOpId::MEMBER_WINDOW;
+                                    let slot = (handle, interface, window.then_some(field));
+                                    let name = if window {
+                                        contract.outputs.get(&field).map(|o| &o.name)
                                     } else {
-                                        (handle, interface, None)
+                                        let query = contract.queries.get(&ExportQueryId(field.0));
+                                        query.map(|q| &q.name)
                                     };
-                                    let status = world.member_unavailable.get(&missing);
-                                    if let Some(status) = status {
-                                        // VIEW-83. The refusal carries the label of the reason.
-                                        self.use_label(&status.label)?;
-                                    }
-                                    let reason = status.and_then(|status| match *status.value {
-                                        Value::Bool(true) => Some(UnavailableReason::Refused),
-                                        Value::Reason(reason) => Some(reason),
-                                        _ => None,
-                                    });
-                                    // VIEW-80. Only the expression that calls
-                                    // the query is unavailable. A handler ends.
-                                    if let Some(reason) = reason
-                                        && !window
-                                        && self.handler.is_none()
-                                    {
-                                        return self.immutable_result(Value::Reason(reason));
-                                    }
-                                    return Err(Failure::read_refused());
+                                    return self.missing_member(
+                                        world.member_unavailable.get(&slot),
+                                        name.map(|name| &name.current),
+                                    );
                                 };
                                 crate::eval::member::window(
                                     array,
@@ -747,6 +734,7 @@ impl Machine<'_, '_, '_> {
                         let answer = match *status.value {
                             Value::Bool(missing) => missing && kind != LibraryOpId::MEMBER_SYNCING,
                             Value::Reason(UnavailableReason::Syncing) => true,
+                            Value::Reason(_) => kind != LibraryOpId::MEMBER_SYNCING,
                             _ => return Err(Failure::invalid_value()),
                         };
                         let plain = world.plain_members.contains(&member);
@@ -764,11 +752,12 @@ impl Machine<'_, '_, '_> {
                     let plain = world.plain_members.contains(&slot);
                     self.overlay.reads.read_member(handle, plain);
                     let Some(mut value) = world.member_values.get(&slot).cloned() else {
-                        // VIEW-83. The refusal carries the label of the reason.
-                        if let Some(reason) = world.member_unavailable.get(&slot) {
-                            self.use_label(&reason.label)?;
-                        }
-                        return Err(Failure::read_refused());
+                        let contract = self.plan.interface.requires.get(&interface);
+                        let output = contract.and_then(|c| c.outputs.get(&field));
+                        return self.missing_member(
+                            world.member_unavailable.get(&slot),
+                            output.map(|output| &output.name.current),
+                        );
                     };
                     self.use_label(&value.label)?;
                     self.whole(&value)?;
