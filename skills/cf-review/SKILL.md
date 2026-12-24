@@ -191,7 +191,8 @@ For pattern behavior use `bin/cf test PATH` and `deno task check-row-patterns`.
 Compare any refusal, check or error reason in the runtime with
 `docs/development/runtime-layers.md`. A check that fails its four questions, or
 rests on one of the reasons that it lists as not holding, is Blocking, and so is
-the removal of a check that keeps a value from somebody or asks for evidence.
+the removal of a check that keeps a value from somebody or asks for evidence,
+unless the same change repairs what the check compensated for.
 
 ### 5. Changeset hygiene
 
