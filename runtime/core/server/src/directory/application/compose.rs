@@ -1612,6 +1612,7 @@ pub(crate) fn withhold_instance(
     {
         let reason = UnavailableReason::Refused;
         unavailable_instance(world, plan, id, interface, public, reason);
+        world.unfollowed.insert((id, interface));
     }
 }
 

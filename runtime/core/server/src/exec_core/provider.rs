@@ -992,6 +992,7 @@ impl BrowserBindings {
                 )?;
                 continue;
             }
+            parent.world.unfollowed.remove(&(id, interface));
             if let Some(demand) = demand.as_deref_mut() {
                 demand.targets_read.insert(Target::Handle(*id.as_bytes()));
             }
@@ -1378,19 +1379,34 @@ pub(super) fn resolve_external_handles(
         return Ok(Vec::new());
     }
     let mut handles = Handles::new();
+    let mut hidden = Vec::new();
     for (key, row) in &world.rows {
         let Some(relation) = plan.relations.get(&key.relation) else {
             continue;
         };
         for (field, value) in &row.fields {
+            let mut held = Vec::new();
             checked(commonfabric_core_exec::instances::visit_handles(
                 plan,
                 relation.fields[field].ty.ty,
                 value,
-                &mut |id, interface| {
-                    handles.entry(id).or_default().insert(interface);
-                },
+                &mut |id, interface| held.push((id, interface)),
             ))?;
+            if held.is_empty() {
+                continue;
+            }
+            let mark = checked(world.stored_label(key, *field, labels))?;
+            let readable = match mark {
+                Some(mark) => labels.can_access_id(session.clearance(), &mark)?,
+                None => true,
+            };
+            if readable {
+                for (id, interface) in held {
+                    handles.entry(id).or_default().insert(interface);
+                }
+            } else {
+                hidden.append(&mut held);
+            }
         }
     }
     let bindings = BTreeMap::new();
@@ -1404,9 +1420,14 @@ pub(super) fn resolve_external_handles(
         selected,
         &mut handles,
     ))?;
-    project_handles(
+    let resolved = project_handles(
         verified, world, session, labels, handles, homes, resolver, external, read,
-    )
+    )?;
+    for (id, interface) in hidden {
+        let public = labels.public();
+        crate::directory::application::withhold_instance(world, plan, id, interface, public);
+    }
+    Ok(resolved)
 }
 
 /// Projects each instance that has no projection yet into the world of its reader.
@@ -1431,13 +1452,14 @@ pub(super) fn project_handles(
         for interface in contracts {
             // The readers of the instance's space, once they are known.
             let mut audience = labels.public();
-            if world
-                .member_unavailable
-                .contains_key(&(id, interface, None))
-                || world
-                    .member_values
-                    .keys()
-                    .any(|(h, i, _)| *h == id && *i == interface)
+            if !world.unfollowed.remove(&(id, interface))
+                && (world
+                    .member_unavailable
+                    .contains_key(&(id, interface, None))
+                    || world
+                        .member_values
+                        .keys()
+                        .any(|(h, i, _)| *h == id && *i == interface))
             {
                 continue;
             }

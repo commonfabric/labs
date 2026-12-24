@@ -743,6 +743,7 @@ pub(crate) fn captured_world(
         member_writers: parent.member_writers.clone(),
         reviewed_events: parent.reviewed_events.clone(),
         member_unavailable: parent.member_unavailable.clone(),
+        unfollowed: parent.unfollowed.clone(),
         member_queries: parent.member_queries.clone(),
         member_arrays: Default::default(),
         member_values: parent.member_values.clone(),
