@@ -513,7 +513,13 @@ impl<'a> Lower<'a, '_> {
                 self.check_drawn(f, target, &c.consequent)?;
                 self.check_drawn(f, target, &c.alternate)
             }
-            Expression::LogicalExpression(l) => self.check_drawn(f, target, &l.right),
+            Expression::LogicalExpression(l) => {
+                // The left side of `&&` is a condition.
+                if !l.operator.is_and() {
+                    self.check_drawn(f, target, &l.left)?;
+                }
+                self.check_drawn(f, target, &l.right)
+            }
             _ => match drawn(e) {
                 Some((_, value)) if drawing_attribute(&key, &value) != Some(true) => {
                     Err(self.refused_drawing(f, e.span(), target, &value))

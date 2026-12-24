@@ -22,6 +22,8 @@ enum EventSource {
 struct Scene<'t> {
     id: TemplateId,
     template: &'t TemplateDef,
+    /// The row type of the template's view.
+    row: TypeId,
     /// The reviewed events by node.
     sites: PlanTable<u32, ReviewedSite<'t>>,
     /// The holes that a reviewed event can disclose.
@@ -177,13 +179,13 @@ impl Schema<'_> {
             let scene = Scene {
                 id: template_id,
                 template,
+                row: view.row_type,
                 sites: template.reviewed_sites(),
                 shown: template.root.shown_holes(),
             };
             self.template_node(
                 &scene,
                 &template.root,
-                view.row_type,
                 &mut editors,
                 &mut bound,
                 &mut PlanTable::new(),
@@ -1530,13 +1532,12 @@ impl Schema<'_> {
         &self,
         scene: &Scene<'_>,
         node: &TemplateNode,
-        row: TypeId,
         editors: &mut editors::Editors,
         bound: &mut PlanKeys<HandlerId>,
         attributes_by_hole: &mut PlanTable<HoleId, bool>,
         drawing: bool,
     ) -> Check {
-        let template = scene.template;
+        let Scene { template, row, .. } = *scene;
         match node {
             TemplateNode::Element {
                 tag,
@@ -1547,15 +1548,7 @@ impl Schema<'_> {
                 require(events.is_empty(), InvalidTemplate)?;
                 self.drawing(scene, tag, attributes, attributes_by_hole)?;
                 for child in children {
-                    self.template_node(
-                        scene,
-                        child,
-                        row,
-                        editors,
-                        bound,
-                        attributes_by_hole,
-                        true,
-                    )?;
+                    self.template_node(scene, child, editors, bound, attributes_by_hole, true)?;
                 }
             }
             TemplateNode::Text { value } if drawing => {
@@ -1875,28 +1868,12 @@ impl Schema<'_> {
                     return Ok(());
                 }
                 for child in children {
-                    self.template_node(
-                        scene,
-                        child,
-                        row,
-                        editors,
-                        bound,
-                        attributes_by_hole,
-                        false,
-                    )?;
+                    self.template_node(scene, child, editors, bound, attributes_by_hole, false)?;
                 }
             }
             TemplateNode::Fragment { children } => {
                 for child in children {
-                    self.template_node(
-                        scene,
-                        child,
-                        row,
-                        editors,
-                        bound,
-                        attributes_by_hole,
-                        drawing,
-                    )?;
+                    self.template_node(scene, child, editors, bound, attributes_by_hole, drawing)?;
                 }
             }
             TemplateNode::Text { .. } => {}

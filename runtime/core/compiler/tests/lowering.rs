@@ -3009,6 +3009,14 @@ export const App=pattern((s:PatternState<State>)=>({[UI]:<svg><line onClick={add
             "`stroke` on `line` does not accept this value",
         ),
         (
+            "stroke={`url(#a)`}",
+            "`stroke` on `line` does not accept this value",
+        ),
+        (
+            "stroke={\"url(#a)\" || \"red\"}",
+            "`stroke` on `line` does not accept this value",
+        ),
+        (
             "strokeWidth={s.n > 1 ? 1e309 : 2}",
             "`stroke-width` on `line` does not accept this value",
         ),
@@ -3026,7 +3034,7 @@ fn svg_follows_data() {
         request(&format!(
             r#"import {{pattern,UI,type Default,type PatternState}} from '@commonfabric/pattern-language';
         interface Line {{ path:string; color:string; width?:number }}
-        type State={{n:number;open:boolean;color?:string;dot?:{{x:number;y:number}};lines:Default<Line[],[]>}};
+        type State={{n:number;open:boolean;color?:string;none:string|null;dot?:{{x:number;y:number}};lines:Default<Line[],[]>}};
         export const App=pattern((s:PatternState<State>)=>({{[UI]:<div>{content}</div>}}));"#,
         ))
     };
@@ -3091,6 +3099,7 @@ fn svg_follows_data() {
     for (content, message) in [
         ("<svg><path d={s.n}/></svg>", "is not assignable"),
         ("<svg fill={s.open}/>", "invalid attribute fill"),
+        ("<svg fill={s.none}/>", "invalid attribute fill"),
         ("<svg><text/></svg>", "unregistered component"),
         ("<svg><image/></svg>", "unregistered component"),
         ("<svg><use/></svg>", "unregistered component"),
