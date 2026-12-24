@@ -1137,7 +1137,8 @@ impl Runner<'_> {
                             integrity: shape.integrity().to_vec(),
                             confidentiality: vec![],
                         };
-                        let text = if result == "unit" {
+                        let missing = matches!(*returned.value, Value::Undefined);
+                        let text = if missing || result == "unit" {
                             "Committed".into()
                         } else {
                             let Some(data) = native::encode_data(result, returned) else {
