@@ -27,9 +27,9 @@ Paths are in `runtime/`. "Everyone" means the label for everyone.
 
 | Channel | Who receives something | Today | Rule | If it does not load, the person sees |
 | --- | --- | --- | --- | --- |
-| Link in a template, `http(s)` | The site | `can_release` (`core/kernel/src/links.rs`) admits a constant or a text that a person entered, and only with the label for everyone. A private bookmark and every composed address are withheld. Nothing says so | 2 | The text of the link, and "This link holds something that may not leave" |
-| Link in Markdown | The site | Not checked. `#link` in `ui/src/v2/components/cf-markdown/render.ts` makes an `<a href title>` without `rel`, and `viewer_property` admits private text. A pattern can put a private value into the address behind the word "Help". A click replaces the page | 2 | The same |
-| `mailto`, `tel` | A program on the device | As `http(s)` | None: the person sees the draft or the number before anything is sent | Nothing changes |
+| Link in a template, `http(s)` | The site | `may_follow` (`core/kernel/src/links.rs`) admits a constant of the plan, a text that a person entered if this person may lift its limits, and a composed address that everyone may read in a space that everybody may read. Every other composed address is withheld. Nothing says so | 2 | The text of the link, and "This link holds something that may not leave" |
+| Link in Markdown | The site | Not checked. `#link` in `ui/src/v2/components/cf-markdown/render.ts` makes an `<a href>`, and `viewer_property` admits private text. A pattern can put a private value into the address behind the word "Help" | 2 | The same |
+| `mailto`, `tel` | A program on the device | `may_follow` admits them for whoever may read the address | None: the person sees the draft or the number before anything is sent | Nothing changes |
 | Link to an instance or row, `open(ref)`, a wish that opens something | The server that stores it | The address is resolved for the reader (`link_address`) | None: that server has the thing. The reference is a value and is withheld as one | "This page does not exist, or you cannot open it" |
 | `img`, `audio`, `video` | Nobody | Stored files only (`BlobSource`, `client/src/render/files.ts`). The page's policy still says `img-src *` and `media-src *` (`core/server/src/page_policy.rs`) | 1 | The `alt` text, and "Picture not available" |
 | Face in `cf-profile-badge` | **Any site that the address names** | `avatarSource` (`client/src/bindings/controls.ts`) loads any `https:` address when the page opens. The site learns who looks, and when | 1 | The initial |
@@ -48,12 +48,13 @@ Paths are in `runtime/`. "Everyone" means the label for everyone.
 On the server, `release_links` (`core/exec/src/client/views.rs`) applies the
 kernel's answer. Its callers are `exec_core/links.rs` and, in
 `directory/application/`, `bindings.rs`, `windows.rs` and `subscription.rs`. A
-private space has empty labels, so `LinkAudience` asks who reads it.
+private space has empty labels, so `Follower` says whether everybody may read the
+space.
 
 ## Target
 
 ```rust
-// kernel/src/links.rs. Replaces `can_release`.
+// kernel/src/links.rs. Replaces `may_follow`.
 pub enum Follow { Public, Typed, Shown, Denied(Denied) } // reason: plan 1
 /// `address` includes the limits of what chose the address (LABEL-116).
 pub fn follow(address: &Label, by: &Presser) -> Follow;
@@ -97,29 +98,11 @@ from Ana's private address is `Shown`. A link that Ben pasted into the family's
 chat is `Typed`, and so is Ana's private bookmark. One that a model wrote into
 Ana's notes is `Shown`. An agent's web tool asks `may_send` instead (plan 6).
 
-No longer present: `can_release`, `LinkAudience`, `constant_column`,
+No longer present: `may_follow`, `Follower`, `constant_column`,
 `avatarSource`, `safe_preview_url`, and the public-only rule that change 5 of
 plan 3 keeps for two properties.
 
 ## Changes
-
-**1. Typed links open.** `release_links` gets the viewer. A typed address passes
-if each clause of its label names the viewer; plan 2 adds `Space(S)` to that
-test. The labels of the row, the view and the query no longer count. Constants
-pass as today, composed addresses only in a space that everybody may read, and
-`mailto` and `tel` always. `bindLink` (`client/src/render/links.ts`) gives the
-anchor a real `href` with `rel` and `target`; a click still goes through the
-host. The page sends `Referrer-Policy: no-referrer` and `X-DNS-Prefetch-Control:
-off`; `map-layer.ts` sets `referrerPolicy: "origin"`, because the map site asks
-for one. Links in Markdown get `rel` and `target`, and lose `title`, which could
-name another site. Until change 3 a private value in one still leaves unseen, as
-today. _Tests:_ `t_label_42_link_release` in `bindings.rs`; `editors.rs` in
-`exec/tests/execution/`; "T-CLIENT-31" in `shell/test/row-host-browser.test.ts`:
-in a private space a typed link opens for both people; Ana's private bookmark
-opens for Ana, and Ben's bytes hold no address. _A person notices:_ bookmarks
-open. Composed links in private spaces still do not. +250 −200. Depends on
-nothing. **Must land before change 2 of plan 2,** or `can_release` closes every
-link in a private space.
 
 **2. A page loads from its own server only.** In `page_policy.rs`: `img-src
 'self' data: blob: https://tile.openstreetmap.org` and `media-src 'self' data:
@@ -197,12 +180,6 @@ A pattern can encode a private text, and the page shows
 - LABEL-109: the table under [Target](#target) replaces the part on composed
   addresses. CLIENT-110: the client gets an address that its viewer may read.
   CLIENT-92, CLIENT-133: the page's own server and the map site are the sources.
-- CFC needs a ruling: §13.13 has rules for an agent's sessions and none for a
-  person's own browser. Proposed text: "Following a link in a person's own
-  browser is that person's act. It sends the address to its site and releases
-  that the link was there. The address is released if everyone may read it, if a
-  person entered it and it is unchanged, or if the whole address was displayed
-  with the link when the person followed it. The release lifts only the limits
-  that this person may lift. A link to a program on the person's own device,
-  such as a mail draft or a telephone number, releases nothing, because that
-  program shows it and waits for the person."
+- CFC: [specs#172](https://github.com/commonfabric/specs/pull/172) adds §8.10.8,
+  following a link in a person's own browser. It has the rule of the
+  [target](#target).

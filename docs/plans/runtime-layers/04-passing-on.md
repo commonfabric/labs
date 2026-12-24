@@ -112,7 +112,7 @@ says that this person's own event wrote the value, also if the handler computed
 it, as with `text.trim()` or a composed message. The mark `cf:direct-event` says
 that the person entered exactly this text, and only the mark opens a link or can
 support a command. A page that says that a person wrote exact words goes by the
-mark. `can_release` (`kernel/src/links.rs`) asks for the mark. The harness
+mark. `may_follow` (`kernel/src/links.rs`) asks for the mark. The harness
 worker uses authors only to call a text a quotation (`role` in
 `harness/cf-harness/src/worker.rs`), and a command needs a captured
 `PromptSlotBound`. One place mixes the two: for a request to an agent,

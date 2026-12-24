@@ -24,7 +24,7 @@ is class 0, in memory `LabelDictionary::public()`.
 | `cfc::resolve` (`exec/src/cfc/mod.rs`): `None => public` for a relation, field or existence without a declaration | constants of the plan, the clock |
 | `World::my_role`, local case (`exec/src/runtime/membership.rs`) | a declared empty list, such as `MaxConfidentiality<T, readonly []>` |
 | New instances: `first_rows` (`server/src/exec_core/composition/mod.rs`) and its copy in `directory/application/compose.rs` refuse any other label; `roles_with_references` (`application/inputs.rs`), through `LabelStore::is_public` | HTTP requests: `Request::public` (`exec/src/outbox/native.rs`), `exec/src/runtime/machine/operations.rs`, `server/src/exec_core/outbox.rs`, `server/src/directory/application/demand.rs` |
-| `target.existence != Default::default()` in `compose.rs` and `visible` in `directory/remote.rs` | `links::can_release` (`kernel/src/links.rs`), with `LinkAudience` (`exec/src/client/views.rs`) to compensate; component properties (`exec/src/cfc/sinks.rs`, `check_public` in `compiler/src/flow.rs`) |
+| `target.existence != Default::default()` in `compose.rs` and `visible` in `directory/remote.rs` | `links::may_follow` (`kernel/src/links.rs`), with `Follower::public_space` to compensate; component properties (`exec/src/cfc/sinks.rs`, `check_public` in `compiler/src/flow.rs`) |
 
 **A value that leaves its space gets a list of people.** `members_label`
 (`server/src/directory/views.rs`) makes one clause with every reader, or the
@@ -90,8 +90,9 @@ _Person:_ nothing, as in 2 and 3a.
 already has. Remove what passes `Atom::SpaceReader` on: `take_reader`,
 `with_release_reader`, `policy_space`. Every check for the empty label (see the
 table) asks one kernel function whether the label fits `Space(here)`. Plans 3
-and 6 replace those checks and `LinkAudience`. `sender_may_read_row` keeps using
-the stored label alone, because the `sender` role cannot read the space. Until
+and 6 replace those checks, and change 3 of plan 14 `Follower::public_space`.
+`sender_may_read_row` keeps using the stored label alone, because the `sender`
+role cannot read the space. Until
 change 4, the callers of `members_label` replace `Space(here)` by the list of
 people, also inside a clause with alternatives: `User(Ana) or Space(here)`
 becomes Ana or one of the list. Whichever of this change and plan 6, change 2a
@@ -118,7 +119,7 @@ space still sends nothing to an `everyone` service. An agent with the default
 profile that read only Family adds a row to Family's list, and Ben reads it.
 After it reads a note in a private space, only its person reads what it writes
 into another space. Compare CPU for 1,000 rows (`server/tests/topics_scale.rs`).
-+380 −250. Depends on 1, labs#11075, and change 1 of plan 14 on every server.
++380 −250. Depends on 1 and labs#11075.
 
 **3a. Membership of any space on the same server.** `Live` answers `Unknown`
 from the member table of that space, and a change of members evaluates the views

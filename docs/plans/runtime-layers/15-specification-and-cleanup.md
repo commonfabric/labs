@@ -47,13 +47,13 @@ and the declared label and required integrity of each field (`project_field`).
 
 ### Changes to the CFC specification, in order
 
-L and A to F are new. The first six serve the changes that give people the most.
+A to F are new. The first six serve the changes that give people the most.
 B and F come next, because 10.2 and 8.9 land early. The others are written when
 their plan starts.
 
 | | Pull request | What it has to say | Carried out by |
 | --- | --- | --- | --- |
-| 1 | L, small | Following a link is the person's act (text in plan 14) | 14.1 for private bookmarks, 14.3 |
+| 1 | specs#172, open | Following a link is the person's act | LABEL-109 for typed links, 14.3 |
 | 2 | specs#161, one option to choose | Only the person concerned may read the answer that they may not read a value | 1.5 for `isRefused` |
 | 3 | specs#157, as it is | A release removes a clause only if it covers every alternative | 3.2 |
 | 4 | specs#158, amended | A press on a declared control publishes what the control showed, without an endorsement. The audience of a field without readers is the members of its space, and one of them may lift `Space(X)` (texts in plan 3) | 3.2, 3.4 |
@@ -70,7 +70,7 @@ their plan starts.
 Most changes follow specs#158, so it gets only the additions that 3.4 needs.
 specs#157 is based on `codex/cfc-chain-proofs`, not on `main`; its author says
 whether it can move. The code conforms to specs#165 already. specs#168 uses the
-gate of A and follows it. L comes first because 14.1 has to land before 2.2.
+gate of A and follows it.
 
 Each pull request has one marker, at the function of the kernel that decides.
 Change 1 frees three, and the merge of specs#126 frees 25. A change of what CFC
