@@ -24,7 +24,7 @@ use diagnostics::{Failure, report};
 pub(crate) mod fixture;
 pub(crate) mod roots;
 mod seed;
-pub(crate) use seed::user_singletons;
+pub(crate) use seed::{bound_columns, bound_value, missing_singletons};
 #[cfg(test)]
 mod tests;
 use demand::Demand;
