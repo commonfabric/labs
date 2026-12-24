@@ -15776,7 +15776,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 assert!(fire(&mut turn, 9, true, 3)?);
                 assert!(!fire(&mut turn, 9, true, 4)?);
                 let errors = [vec![started; 3], vec![refused; 2]].concat();
-                assert_eq!(read(&turn)?.0, errors);
+                assert_eq!(read(&turn)?, (errors, 5));
                 return Ok(());
             }
             let mut errors = vec![started; 2];
