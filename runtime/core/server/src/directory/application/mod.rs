@@ -2006,7 +2006,6 @@ impl Execution<'_> {
             // Only the authenticated root declaration can establish that an
             // optional local wish has no export. A denied read stays unavailable.
             if !configured
-                && installed.branch.is_none()
                 && let (Some(live), Some(peer)) = (self.live, peer)
                 && peer.verified.unrestricted()
                 && !peer.session.acts_for
@@ -2020,14 +2019,31 @@ impl Execution<'_> {
                         continue;
                     }
                     let Some(root) = reader.read(|s| s.root_instance()).ok()? else {
-                        world.wishes.no_root(live.core.space_id());
+                        // A branch can still hold a root that is gone from the main line.
+                        if installed.branch.is_none() || !live.core.root_made() {
+                            world.wishes.no_root(live.core.space_id());
+                        }
                         continue;
                     };
-                    let Some(bytes) = reader.read(|s| s.plan_bytes(root.plan)).ok()? else {
-                        continue;
+                    let (hash, bytes) = match &installed.branch {
+                        None => (root.plan, reader.read(|s| s.plan_bytes(root.plan)).ok()?),
+                        // The branch has its own version of the root's pattern.
+                        Some((view, image)) => {
+                            if !image.holds(live, view, root.id) {
+                                world.wishes.no_root(live.core.space_id());
+                                continue;
+                            }
+                            let Some(version) = image.version(root.lineage) else {
+                                continue;
+                            };
+                            let hash = PlanHash(version.hash);
+                            let stored = || live.core.executable_bytes(hash).ok().flatten();
+                            (hash, version.executable.clone().or_else(stored))
+                        }
                     };
+                    let Some(bytes) = bytes else { continue };
                     let root_plan = decode_executable(&bytes).ok()?;
-                    if executable_hash(&root_plan).ok()? != root.plan
+                    if executable_hash(&root_plan).ok()? != hash
                         || !live.core.live_instance(root.id)
                         || reader
                             .read(|s| s.instance_label(root.id))

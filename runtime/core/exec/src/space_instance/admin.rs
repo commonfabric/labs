@@ -754,6 +754,11 @@ impl SpaceInstance {
         !self.fenced && !self.deleted() && self.admin.instances.contains_key(&id)
     }
 
+    /// Whether the space has ever made its root. It makes one at most.
+    pub fn root_made(&self) -> bool {
+        self.admin.root_made
+    }
+
     /// Checks top-level membership at a main-line batch. Callers still check
     /// current authority and any branch-local removals.
     pub fn instance_at(&self, id: Id, batch: u64) -> bool {

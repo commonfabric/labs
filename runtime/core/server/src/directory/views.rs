@@ -572,8 +572,7 @@ impl Live {
         if let Some(branch) = branch {
             let view = self.private_branch(peer, branch)?;
             let image = super::branch::Image::load(self, view).ok()?;
-            if image.removed.contains(id.as_bytes()) || !self.core.instance_at(id, view.base_batch)
-            {
+            if !image.holds(self, &view, id) {
                 return None;
             }
             let v = image.version(row.lineage)?;
