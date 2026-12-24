@@ -9,8 +9,8 @@ use std::{
 use harness_records::{
     Boundary, CallId, Class, Decision, DelegateInput, Disposition, EffectClass, EnforcementMode,
     EventBody, Failure, HandleSource, Limits, LoopClass, ModelView, Mount, ParentRef, Profile,
-    ProfileChoice, ProfileName, ProfileOwed, PromptPart, PromptRole, RunOutcome, SessionId,
-    SnapshotProfile, Span, Subject, ToolDescriptor, ToolOutcome, Verdict,
+    ProfileChoice, ProfileName, PromptPart, PromptRole, RunOutcome, SessionId, SnapshotProfile,
+    Span, Subject, ToolDescriptor, ToolOutcome, Verdict,
     event::{ChildCompleted, ChildStarted},
     run::ChildRecord,
 };
@@ -24,7 +24,7 @@ use crate::{
     provider::Reference,
     run::{Grant, Run, last_report, terminal},
     schema_check,
-    session::{Draft, OpenRequest, TurnStart, digests, enforcing},
+    session::{Draft, OpenRequest, TurnStart, digests, enforcing, owed_result},
     signal::Canceled,
 };
 
@@ -712,15 +712,7 @@ impl Run {
         // The return is checked against the schema of the result the
         // child's profile says its run owes (AGENT-15), whatever the child's
         // own run checked (AGENT-42).
-        let schema = stored
-            .snapshot
-            .profile
-            .owes
-            .iter()
-            .find_map(|owed| match owed {
-                ProfileOwed::Result { schema } => Some(schema),
-                ProfileOwed::Receipt { .. } => None,
-            });
+        let schema = owed_result(&stored.snapshot.profile).map(|(schema, _)| schema.value());
         // A failure of a child is an outcome with the child's conversation
         // label, as its return is: whether a child failed, and how, depends
         // on what the child read. So after a child ends, the parent's

@@ -144,23 +144,42 @@ impl Machine<'_, '_, '_> {
                 {
                     self.charge((frame.block.instructions.len() - frame.next) as u64)?;
                     if member_copy(frame) {
-                        return self.select_field(&source, item);
+                        return self.select(item);
                     }
                     Err(Failure::read_refused())
                 }
-                Some(item) => self.select_field(&source, item),
+                Some(item) => self.select(item),
             },
             Value::Reference(Reference::Row(key)) => self
-                .project_field(frame, key, field, &source)
+                .read_field(key, field, &source)
                 .map(Slot::immutable)
                 .map(Some),
             _ => Err(Failure::invalid_value()),
         }
     }
 
+    /// Gives an optional field of a record the form that storage, an event and
+    /// decoded JSON have: the value itself, or no value. The label of its
+    /// presence moves to the value.
+    fn record_field(&mut self, ty: Option<TypeId>, id: u32, value: Datum) -> Step<Datum> {
+        let plan = self.plan;
+        let ty = ty.and_then(|ty| plan.types.get(ty.0 as usize));
+        let Some(TypeDef::Record { fields }) = ty else {
+            return Ok(value);
+        };
+        let field = fields.get(&id).ok_or_else(Failure::invalid_plan)?;
+        let Some(content) = crate::eval::types::content(plan, field, &value) else {
+            return Ok(value);
+        };
+        let mut content = content.clone();
+        content.label = self.labels.observe(&content.label, &value.label)?;
+        Ok(content)
+    }
+
     fn literal_fields(
         &mut self,
         frame: &Frame<'_>,
+        ty: Option<TypeId>,
         entries: &[RecordEntry],
         base: Option<ValueId>,
     ) -> Step<Value> {
@@ -174,16 +193,17 @@ impl Machine<'_, '_, '_> {
                     return Err(Failure::invalid_value());
                 };
                 self.charge(data.len() as u64)?;
-                try_map(data, |(&key, value)| {
-                    self.child(&source, value).map(|child| (key, child))
-                })?
+                data.iter()
+                    .map(|(&key, value)| (key, value.clone()))
+                    .collect()
             }
         };
         self.charge(entries.len() as u64)?;
         let shape = self.operands.clone();
         for entry in entries {
             // A failed property leaves the others available (VIEW-79).
-            fields.push((entry.field, self.datum(frame.slot(entry.value)?)?));
+            let value = self.datum(frame.slot(entry.value)?)?;
+            fields.push((entry.field, self.record_field(ty, entry.field, value)?));
         }
         self.operands = shape;
         Ok(Value::Record(crate::table(fields)))
@@ -323,12 +343,9 @@ impl Machine<'_, '_, '_> {
             OptionalIsSome { .. } => Value::Bool(*value.value != Value::Undefined),
             OptionalGet { .. } => match &*value.value {
                 Value::Undefined => return Err(RunFault::Range.into()),
-                Value::Some(inner) => {
-                    return self.select(&value, inner);
-                }
+                Value::Some(inner) => return self.select(inner),
                 // Map and array lookups use the selected datum directly.
-                _ if value.alias.is_some() || value.selected => return self.select(&value, &value),
-                value => value.clone(),
+                _ => return self.select(&value),
             },
             UnionTag { .. } => {
                 let Value::Union { tag, .. } = &*value.value else {
@@ -347,15 +364,10 @@ impl Machine<'_, '_, '_> {
                 if tag != actual {
                     return Err(RunFault::Range.into());
                 }
-                return self.select(&value, payload);
+                return self.select(payload);
             }
             LabelMeets { requirement, .. } => {
-                let label = if frame.unconditional() {
-                    value.label
-                } else {
-                    self.labels.without_authorship(&value.label)?
-                };
-                Value::Bool(self.meets_requirement(*requirement, &label)?)
+                Value::Bool(self.meets_requirement(*requirement, &value.label)?)
             }
             BlobType { .. } | BlobSize { .. } => {
                 let Value::Blob(file) = &*value.value else {
@@ -373,8 +385,7 @@ impl Machine<'_, '_, '_> {
             },
             ReasonIs { reason, .. } => {
                 let value = if let Value::Some(child) = &*value.value {
-                    let observed = self.child(&value, child)?;
-                    self.operand(&observed.label)?;
+                    self.operand(&child.label)?;
                     &child.value
                 } else {
                     &value.value
@@ -456,7 +467,7 @@ impl Machine<'_, '_, '_> {
                             row: b, field: fb, ..
                         },
                     ) => a == b && fa == fb,
-                    _ => self.equal_data(&left, &right)?,
+                    _ => left.value == right.value,
                 },
             ));
         }
@@ -665,28 +676,33 @@ impl Machine<'_, '_, '_> {
                             self.allocate(bytes)?;
                             self.use_read_label(&value.label)?;
                             self.whole(&value)?;
-                            return self.select(&arguments[0], &value);
+                            return self.select(&value);
                         }
                     }
                     if matches!(
                         kind,
-                        LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::VIEW_UNAVAILABLE
+                        LibraryOpId::MEMBER_UNAVAILABLE
+                            | LibraryOpId::MEMBER_SYNCING
+                            | LibraryOpId::VIEW_UNAVAILABLE
                     ) {
                         let member = (
                             handle,
                             interface,
-                            (kind == LibraryOpId::MEMBER_UNAVAILABLE).then_some(field),
+                            (kind != LibraryOpId::VIEW_UNAVAILABLE).then_some(field),
                         );
                         world.withheld.read_member(&member);
                         let status = world
                             .member_unavailable
                             .get(&member)
                             .ok_or_else(Failure::read_refused)?;
-                        if !matches!(*status.value, Value::Bool(_)) {
-                            return Err(Failure::invalid_value());
-                        }
+                        let answer = match *status.value {
+                            Value::Bool(missing) => missing && kind != LibraryOpId::MEMBER_SYNCING,
+                            Value::Reason(UnavailableReason::Syncing) => true,
+                            _ => return Err(Failure::invalid_value()),
+                        };
                         self.use_read_label(&status.label)?;
-                        return self.select(&arguments[0], status);
+                        let answer = Datum::new(Value::Bool(answer), status.label.clone());
+                        return self.select(&answer);
                     }
                     let slot = (
                         handle,
@@ -718,7 +734,6 @@ impl Machine<'_, '_, '_> {
                         // retains only the evidence on that exact stored value.
                         let observed = self.operation_label()?;
                         value.label = self.overwrite_label(&observed, &value.label)?;
-                        let value = self.inherit_selection(arguments[0].selected, value)?;
                         return Ok(Some(Slot::immutable(value)));
                     }
                     // RULING-PENDING(LABEL-95) Keep the projected source's label on ranges.
@@ -890,10 +905,7 @@ impl Machine<'_, '_, '_> {
                         return Err(Failure::invalid_value());
                     }
                     self.existence(key, &link)?;
-                    if link.selected {
-                        return self.select(&link, &link);
-                    }
-                    Value::Reference(Reference::Row(key.clone()))
+                    return self.select(&link);
                 }
             }
             RowMoveAfter { row, previous } => {
@@ -917,8 +929,10 @@ impl Machine<'_, '_, '_> {
             RowGet { row, field } => {
                 return self.project(frame, *row, *field);
             }
-            RecordNew { fields } => self.literal_fields(frame, fields, None)?,
-            RecordWith { record, fields } => self.literal_fields(frame, fields, Some(*record))?,
+            RecordNew { fields } => self.literal_fields(frame, instruction.result, fields, None)?,
+            RecordWith { record, fields } => {
+                self.literal_fields(frame, instruction.result, fields, Some(*record))?
+            }
             OptionalNone => Value::Undefined,
             OptionalSome { value } | UnionNew { value, .. } => {
                 let shape = self.operands.clone();
@@ -962,9 +976,7 @@ impl Machine<'_, '_, '_> {
                 let Reference::Field { row, field, .. } = Self::reference(&link)? else {
                     return Err(Failure::invalid_value());
                 };
-                return Ok(Some(Slot::immutable(
-                    self.project_field(frame, row, *field, &link)?,
-                )));
+                return Ok(Some(Slot::immutable(self.read_field(row, *field, &link)?)));
             }
             RowCreate {
                 relation,
@@ -1203,10 +1215,7 @@ impl Machine<'_, '_, '_> {
                 return self.transfer(source).map(Some);
             }
             LocalSet { local, value } => {
-                let mut slot = self.transfer(frame.slot(*value)?.clone())?;
-                if !frame.unconditional() {
-                    slot.datum = self.without_authorship(slot.datum)?;
-                }
+                let slot = self.transfer(frame.slot(*value)?.clone())?;
                 frame.locals.borrow_mut()[local.0 as usize] = Some(slot);
                 return Ok(None);
             }
@@ -1332,10 +1341,7 @@ impl Machine<'_, '_, '_> {
                 self.charge(datum.value.allocation_bytes() as u64)?;
                 self.allocate_value(&datum.value)?;
                 let datum = self.with_branch(datum)?;
-                let mut copy = Datum::new((*datum.value).clone(), datum.label);
-                if datum.selected {
-                    copy.mark_selected();
-                }
+                let copy = Datum::new((*datum.value).clone(), datum.label);
                 let mutable = matches!(
                     &*copy.value,
                     Value::Array(_) | Value::Map(_) | Value::Set(_)
@@ -1452,7 +1458,7 @@ impl Machine<'_, '_, '_> {
         let mut label = self.operation_label()?;
         let reply = if Request::idle(payload) {
             Reply::Idle
-        } else if label != self.labels.public() && !Request::is_generation(payload) {
+        } else if !self.labels.is_public(&label) && !Request::is_generation(payload) {
             Reply::Settled(Err("Denied".into()))
         } else if let Some(mut request) = Request::encode(payload, self.labels) {
             request.label = label.clone();
@@ -1491,7 +1497,7 @@ impl Machine<'_, '_, '_> {
                             .reply(row, &label)
                             .ok_or_else(Failure::invalid_value)?;
                         if !matches!(reply, Reply::Settled(Ok(_))) {
-                            host.unsettled(asked);
+                            host.unsettled(asked, matches!(reply, Reply::Pending));
                         }
                         reply
                     } else {
@@ -1508,49 +1514,6 @@ impl Machine<'_, '_, '_> {
         Ok(reply.record(self.plan, output, &label))
     }
 
-    /// Pattern reference equality includes labels on bound inputs. Compare
-    /// their effective labels in structural order after the depth check in
-    /// `inspect`, leaving shared bindings and live aliases in place.
-    fn equal_data(&mut self, left: &Datum, right: &Datum) -> Step<bool> {
-        if !left.pending_selection && !right.pending_selection {
-            return Ok(left.value == right.value);
-        }
-        let same_shape = match (&*left.value, &*right.value) {
-            (
-                Value::Reference(Reference::Pattern {
-                    use_id: a,
-                    bindings: x,
-                }),
-                Value::Reference(Reference::Pattern {
-                    use_id: b,
-                    bindings: y,
-                }),
-            ) => a == b && x.keys().eq(y.keys()),
-            (Value::Record(a), Value::Record(b)) => a.keys().eq(b.keys()),
-            (Value::Object(a), Value::Object(b)) => {
-                a.iter().map(|p| &p.0).eq(b.iter().map(|p| &p.0))
-            }
-            (Value::Array(a), Value::Array(b)) | (Value::Set(a), Value::Set(b)) => {
-                a.len() == b.len()
-            }
-            (Value::Map(a), Value::Map(b)) => a.len() == b.len(),
-            (Value::Some(_), Value::Some(_)) => true,
-            (Value::Union { tag: a, .. }, Value::Union { tag: b, .. }) => a == b,
-            _ => false,
-        };
-        if !same_shape {
-            return Ok(false);
-        }
-        for (a, b) in left.children().zip(right.children()) {
-            let a = self.child(left, a)?;
-            let b = self.child(right, b)?;
-            if a.label != b.label || !self.equal_data(&a, &b)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     fn pattern_bind(
         &mut self,
         frame: &Frame<'_>,
@@ -1562,11 +1525,6 @@ impl Machine<'_, '_, '_> {
         };
         self.inspect(reference, false)?;
         let mut bindings = bindings.clone();
-        if reference.selected {
-            for binding in bindings.values_mut() {
-                self.strip_authorship(binding)?;
-            }
-        }
         for (input, value) in additions {
             let value = self.arg(frame, *value)?;
             self.inspect(&value, false)?;

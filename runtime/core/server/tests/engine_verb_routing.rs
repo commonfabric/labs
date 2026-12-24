@@ -330,6 +330,37 @@ async fn review_of_file_does_not_block_the_close_export_with_a_colliding_handler
 }
 
 #[tokio::test]
+async fn an_endless_loop_is_refused_and_the_next_event_runs() {
+    let source = BOARD
+        .replace("file: file(s),", "file: file(s), close: close(s),")
+        .replace(
+            r#"s.title = "Filed";"#,
+            r#"s.title = "Filed"; for (;;) { if (s.title === "Closed") break; }"#,
+        );
+    let (dir, hash, lock, _) = seed_source(&source, false);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let mut caller = board_caller(addr).await;
+    for (id, name) in [(1, "file"), (2, "close"), (3, "file")] {
+        let mut event = socket::browser_event(&caller, 7, hash, &[id; 32]);
+        event.handler = HandlerId(lock.exports.active[&format!("verb:entry#Topics.{name}")]);
+        event.arguments.clear();
+        send(&mut caller, &event).await;
+        let outcome = receipt(&mut caller, &event).await;
+        if name == "file" {
+            assert!(
+                matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Budget),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        }
+    }
+    drop(caller);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn a_template_endorsement_does_not_review_a_colliding_export() {
     let source = BOARD
         .replace("type BlobRef", "type TrustedActionWrite, type BlobRef")
@@ -1803,6 +1834,54 @@ async fn a_refused_creation_leaves_no_rows_behind() {
     }
 }
 
+// LANG-35. A handler often looks for a match and creates an instance for it.
+#[tokio::test]
+async fn a_loop_creates_an_instance_with_rows_for_the_first_match() {
+    use commonfabric_core_store::schema::Value;
+    for head in [
+        r#"for (const text of ["one", "two", "two"]) {"#,
+        "for (const { mark: text } of s.marks) {",
+        r#"for (let i = 1; ; i++) { const text = i === 2 ? "two" : "one";"#,
+    ] {
+        let source = notes_with_lines(&format!(
+            r#"  for (const mark of ["one", "two"]) s.marks.push({{ mark }});
+  {head}
+    if (text === "two") {{
+      const piece: InstanceRef<Shown> = Note({{ title: "New", lines: [{{ text }}] }});
+      s.topics.push({{ name: "New", piece }});
+      break;
+    }}
+  }}
+"#
+        ));
+        let (dir, hash, lock) = seed_pattern(&source);
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        save(addr, &lock, 1, &source).await;
+        let view = lock.views.active["entry#Topics.[UI]"];
+        let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+        let make = click(&author, hash, &lock, "make", 1);
+        let made = settle(&mut author, &make).await;
+        assert!(
+            matches!(made, Outcome::Committed { .. }),
+            "{head}: {made:?}"
+        );
+        drop(author);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        let [Value::Ref(piece)] = stored(dir.path(), &lock, "piece")[..] else {
+            panic!("{head}: expected one instance");
+        };
+        let (columns, lines) = stored_rows(dir.path(), &lock, "text");
+        let [line] = lines.as_slice() else {
+            panic!("{head}: {lines:?}");
+        };
+        assert_eq!(line.owner, piece, "{head}");
+        let column = |name: &str| line.fields.get(&columns[name]).cloned();
+        assert_eq!(column("text"), Some(Value::Text("two".into())), "{head}");
+        assert_eq!(column("done"), Some(Value::Bool(false)), "{head}");
+    }
+}
+
 // A new instance has no label of its own, so a private value has no place in
 // it. The refusal leaves neither the instance nor a row behind.
 #[tokio::test]
@@ -2193,4 +2272,136 @@ const close = "#,
     drop((author, other));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+}
+
+const VISITS: &str = r#"
+import {
+  handler, once, pattern, UI, type Default, type PatternState, type PerUser,
+} from "@commonfabric/pattern-language";
+
+type State = { visits: Default<number, 0>; rooms: Default<{ name: string }[], []> };
+const visit = handler<{ by: number }, State>(({ by }, s) => { s.visits += by; });
+const add = handler<void, State>((_, s) => { s.rooms.push({ name: "hall" }); });
+export const Topics = pattern((s: PatternState<State>) => {
+  const send = visit(s);
+  CALL
+  return {
+    send,
+    [UI]: <div>
+      {`visits: ${s.visits}`}
+      <button onClick={add(s)}>Add</button>
+      PAGE
+    </div>,
+  };
+});
+"#;
+const DOT: &str = r#"
+const Dot = pattern(({ size }: PatternState<{ size: number }>) => ({ [UI]: <i>{size}</i> }));
+"#;
+const SEND: &str = r#"once<PerUser<boolean>>(send, { by: 1 }).pending ? "waits" : "sent""#;
+
+/// Runs the steps of a test, which wait for an update of a page.
+async fn before_timeout(steps: impl Future<Output = ()>) {
+    let sent = tokio::time::timeout(std::time::Duration::from_secs(60), steps).await;
+    assert!(sent.is_ok(), "no event was sent");
+}
+
+/// Waits for the row of the page that counts the visits.
+async fn expect_visits(tab: &mut socket::Socket, visits: f64) {
+    let frame = expect_frame(tab, &[1], None).await;
+    let delta = &frame.deltas[0].delta;
+    let mut numbers = delta.windows(8);
+    assert!(numbers.any(|n| n == visits.to_le_bytes()), "{frame:?}");
+}
+
+/// A person's first read of a call in the user scope sends its event
+/// (LANG-136), also where the queue delivers the page.
+#[tokio::test]
+async fn opening_a_page_sends_the_calls_that_it_reads_once_for_each_person() {
+    let alone = VISITS
+        .replace("CALL", &format!("const state = {SEND};"))
+        .replace("PAGE", "{state}PAGE");
+    let with_child = alone.replace("PAGE", "<Dot size={8} />") + DOT;
+    for source in [alone.replace("PAGE", ""), with_child] {
+        let (dir, hash, lock) = seed_pattern(&source);
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        let view = lock.views.active["entry#Topics.[UI]"];
+        let open = |person| socket::connect_view(addr, 7, hash, person, false, view);
+        before_timeout(async {
+            let (mut page, _) = open(1).await;
+            expect_visits(&mut page, 1.).await;
+            // The same person's next page has nothing to send.
+            let (_again, _) = open(1).await;
+            let (mut other, _) = open(2).await;
+            expect_visits(&mut other, 2.).await;
+            expect_visits(&mut page, 2.).await;
+        })
+        .await;
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(stored(dir.path(), &lock, "visits"), [number(2)]);
+    }
+}
+
+/// No event is due for a person who may only read. It is sent when they open
+/// the page after they may write (VIEW-90).
+#[tokio::test]
+async fn opening_a_page_sends_no_call_for_a_reader() {
+    let source = VISITS
+        .replace("CALL", &format!("const state = {SEND};"))
+        .replace("PAGE", "{state}");
+    let (dir, hash, lock) = seed_pattern(&source);
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let set_role = |role| {
+        let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+        let person = Subject::Principal(PrincipalId(installed::id(3)));
+        store.set_member(person, Some(role)).unwrap();
+        store.park().unwrap();
+    };
+    set_role(Role::Reader);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    before_timeout(async {
+        let (mut reader, _) = socket::connect_view(addr, 7, hash, 3, false, view).await;
+        let (_other, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+        expect_visits(&mut reader, 1.).await;
+    })
+    .await;
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored(dir.path(), &lock, "visits"), [number(1)]);
+
+    set_role(Role::Writer);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    before_timeout(async {
+        let (mut writer, _) = socket::connect_view(addr, 7, hash, 3, false, view).await;
+        expect_visits(&mut writer, 2.).await;
+    })
+    .await;
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored(dir.path(), &lock, "visits"), [number(2)]);
+}
+
+/// A list of a page has a query of its own.
+#[tokio::test]
+async fn opening_a_page_sends_the_calls_of_its_lists() {
+    let list = format!("{{s.rooms.map((room) => <p>{{room.name}}{{{SEND}}}</p>)}}");
+    let source = VISITS.replace("CALL", "").replace("PAGE", &list);
+    let (dir, hash, lock) = seed_pattern(&source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let open = |person| socket::connect_view(addr, 7, hash, person, false, view);
+    before_timeout(async {
+        // The change of the first person sends the event for that person.
+        let (mut page, _) = open(1).await;
+        let event = click(&page, hash, &lock, "add", 1);
+        let outcome = settle(&mut page, &event).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        let (mut other, _) = open(2).await;
+        expect_visits(&mut other, 2.).await;
+    })
+    .await;
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored(dir.path(), &lock, "visits"), [number(2)]);
 }

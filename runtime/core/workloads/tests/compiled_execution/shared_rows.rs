@@ -25,6 +25,23 @@ const HEAD: &str = r#"
         for (const amount of amounts) if (amount > limit) count += 1;
         return count;
     }
+    function priced(parts: readonly Part[]): number {
+        let count = 0;
+        for (const part of parts) {
+            if (part.amount === 20) continue;
+            if (part.amount < 5) break;
+            count++;
+        }
+        return count;
+    }
+    function steps(n: number): number {
+        let count = 0;
+        do {
+            count++;
+            if (count > n) break;
+        } while (true);
+        return count;
+    }
     function add(list: number[], value: number): number {
         list.push(value);
         return list.length;
@@ -290,6 +307,18 @@ fn cases() -> Vec<Case> {
             &["100", "101", "102", "103", "104", "105"],
         ),
         case(
+            "a loop that a jump ends",
+            "",
+            "s.items.map(r => <li>{priced(s.parts) + r.n}</li>)",
+            &["3", "4", "5", "6", "7", "8"],
+        ),
+        case(
+            "a loop of the row after a shared loop",
+            "",
+            "s.items.map(r => <li>{priced(s.parts) + steps(r.n)}</li>)",
+            &["4", "5", "6", "7", "8", "9"],
+        ),
+        case(
             "a condition in the row",
             NAMED,
             &format!("s.items.map(r => <li>{{r.n > 2 ? {USE} : -1}}</li>)"),
@@ -519,12 +548,8 @@ fn rows_can_share_a_value_larger_than_a_function_may_receive() {
 }
 
 #[test]
-fn a_step_that_can_throw_removes_authorship_from_the_rows_after_it() {
-    // The check runs once, but no row would exist if it had failed.
-    for (check, kept) in [
-        ("if (all > 1000) throw new Error('large');", false),
-        ("", true),
-    ] {
+fn a_step_that_can_throw_keeps_the_authors_of_the_rows_after_it() {
+    for check in ["if (all > 1000) throw new Error('large');", ""] {
         let ui = format!(
             "<ul>{{s.items.map(r => {{
                 const all = total(s.parts);
@@ -560,7 +585,7 @@ fn a_step_that_can_throw_removes_authorship_from_the_rows_after_it() {
                 let label = list.app.labels.resolve(&value.label).unwrap();
                 !label.integrity().is_empty()
             });
-            assert_eq!(authored, kept, "{check}");
+            assert!(authored, "{check}");
         }
     }
 }

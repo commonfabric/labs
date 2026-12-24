@@ -51,6 +51,8 @@ export interface Runtime {
   };
   display(state: RowLocation): void;
   listen(session: RowSession): () => void;
+  /** The number of mounted views, which give up their subscriptions at the end. */
+  views?(): number;
 }
 
 /** Scrubs invitations before constructing a runtime or opening a connection. */
@@ -112,7 +114,7 @@ export async function startSession(runtime: Runtime) {
     if (closed) return;
     closed = true;
     globalThis.removeEventListener("pagehide", close);
-    session.close();
+    session.close(runtime.views?.());
     stop();
   }
   globalThis.addEventListener("pagehide", close);

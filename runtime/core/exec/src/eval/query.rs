@@ -3324,15 +3324,25 @@ impl Evaluator<'_> {
             ParameterSource::Input { input } if self.world.inputs.contains_key(&input) => {
                 Some(self.input(input, labels)?)
             }
-            _ => self
-                .session
-                .parameter(&parameter.source, labels)
-                .or_else(|| {
-                    self.world
-                        .query_parameters
-                        .get(&(id, parameter.id))
-                        .cloned()
-                }),
+            _ => {
+                let value = self
+                    .session
+                    .parameter(&parameter.source, labels)
+                    .or_else(|| {
+                        self.world
+                            .query_parameters
+                            .get(&(id, parameter.id))
+                            .cloned()
+                    });
+                #[cfg(not(target_arch = "wasm32"))]
+                if value.is_none()
+                    && let ParameterSource::Input { input } = parameter.source
+                    && crate::outbox::native::is_response_input(self.plan, input)
+                {
+                    return self.input(input, labels).map(Some);
+                }
+                value
+            }
         })
     }
 

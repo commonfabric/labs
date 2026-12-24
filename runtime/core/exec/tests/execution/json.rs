@@ -135,6 +135,76 @@ impl App {
         (run, outcome)
     }
 
+    /// Runs the handler `load` in the engine and in the reference interpreter,
+    /// which must agree. Returns the run of the engine.
+    #[track_caller]
+    pub(super) fn load_as_reference(&mut self, source: &str, fuel: u64) -> Run {
+        let handler = self.handler("load");
+        let verified = self.installed.verified();
+        let sender = session(&self.labels, "alice", 0);
+        let identity = SpaceIdentity::new(&[2; 32]);
+        let bindings = Default::default();
+        let authority = Default::default();
+        let eval = Evaluator::new(
+            &verified,
+            &self.world,
+            &sender,
+            &identity,
+            &bindings,
+            &authority,
+        );
+        let public = self.labels.public();
+        let event = Datum::new(text(source), public.clone());
+        let mut args = vec![Datum::new(Value::Record([(0, event)].into()), public)];
+        for input in verified.executable().handlers[&handler].state.values() {
+            args.push(eval.input(*input, &mut self.labels).unwrap());
+        }
+        let mut world = oracle_world(&self.world);
+        for (destination, policy) in &self.world.destinations {
+            if let Destination::Field(relation, field) = *destination {
+                world.destinations.insert(
+                    oracle::Destination::Field(relation, field),
+                    oracle::WritePolicy {
+                        ceiling: policy.ceiling.clone(),
+                        integrity: None,
+                    },
+                );
+            }
+        }
+        let expected = oracle::interpret_handler(
+            verified.executable(),
+            handler,
+            args.iter().map(oracle_value).collect(),
+            &Environment {
+                origin: Default::default(),
+                delegate: None,
+                world: &world,
+                clearance: sender.clearance(),
+                reader: None,
+                library: &oracle_library(),
+                identity: &identity,
+                ingress: 1,
+            },
+            &mut self.labels,
+            fuel,
+        )
+        .unwrap();
+        let run = eval
+            .trace_handler(handler, args, 1, &mut self.labels, fuel)
+            .unwrap();
+        assert_eq!(
+            format!("{:?}", run.result),
+            format!("{:?}", expected.result)
+        );
+        assert_eq!(
+            format!("{:?}", run.changes),
+            format!("{:?}", expected.changes)
+        );
+        assert_eq!(run.fuel_used, expected.fuel_used);
+        assert_eq!(run.fuel_label, expected.fuel_label);
+        run
+    }
+
     /// Returns the refusal that `viewer` receives if `run` stores a file of a
     /// space other than `space`.
     pub(super) fn refuse_foreign_files(
@@ -205,16 +275,17 @@ impl App {
         results
     }
 
-    /// The text that a run wrote to a field.
+    /// The last text that a run wrote to a field.
     pub(super) fn written(&self, run: &Run, name: &str) -> Value {
         (*self.stored(run, name).value).clone()
     }
 
-    /// The value that a run wrote to a field, with its label.
+    /// The last value that a run wrote to a field, with its label.
     pub(super) fn stored(&self, run: &Run, name: &str) -> Datum {
         let field = self.field(name);
         run.changes
             .iter()
+            .rev()
             .find_map(|staged| match &staged.change {
                 Edit::Set(_, id, value) if *id == field => Some(value.clone()),
                 _ => None,
@@ -1125,5 +1196,42 @@ fn markdown_keeps_the_label_of_the_html() {
             "{refused:?}"
         );
         assert_eq!(refused.label, private);
+    }
+}
+
+#[test]
+fn a_computed_record_has_the_form_of_the_same_record_in_json() {
+    fn wrapped(value: &Datum) -> bool {
+        matches!(&*value.value, Value::Some(_)) || value.children().any(wrapped)
+    }
+    let mut app = App::new(
+        r#"
+        import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+        type State = { out: Default<string, ""> };
+        type Item = { mark?: string };
+        type Card = { note?: string; item?: Item; items: Item[] };
+        const card = (text: string): Card => ({
+            note: text === "a" ? text : undefined,
+            item: text === "" ? undefined : { mark: text },
+            items: [{ mark: text }, {}],
+        });
+        const read = (text: string): Card => JSON.parse(text);
+        const load = handler<{text: string}, State>(({text}, s) => {
+            s.out = (card(text).note ?? "none") + JSON.stringify(read(text));
+        });
+        export default pattern((s: PatternState<State>) => ({out: s.out, load: load(s)}));
+    "#,
+    );
+    let json = r#"{"note":"a","item":{"mark":"b"},"items":[{"mark":"c"},{}]}"#;
+    // The other texts are not JSON, so only `card` returns a record. The
+    // function that makes the first row of the state returns a list.
+    for (text, count) in [("a", 1), ("b", 1), ("", 1), (json, 2)] {
+        let results = app.compare_executors(text);
+        let records = results.iter().flatten();
+        let records: Vec<_> = records
+            .filter(|result| matches!(*result.value, Value::Record(_)))
+            .collect();
+        assert_eq!(records.len(), count, "{text}: {results:?}");
+        assert!(!records.iter().any(|record| wrapped(record)), "{records:?}");
     }
 }

@@ -213,7 +213,7 @@ pub(crate) fn collect<'a>(
                     let contract = host.interface.requires.get(interface)?;
                     let query = contract.queries.get(&ExportQueryId(view.0))?;
                     let assets = source.assets(hash)?;
-                    let asset = assets.installed_plan(hash)?;
+                    let asset = assets.entries.get(&hash)?;
                     let provider = asset.installed.verified();
                     if !host.accepts_mount(*interface, &provider) || !query.parameters.is_empty() {
                         return None;
@@ -829,6 +829,7 @@ impl Source for Windows<'_, '_> {
         self.demand
             .expiry
             .include(ProviderExpiry::plan(&verified, policy.time));
+        self.demand.expiry.include(guard.next_expiry(policy.time));
         let (mut world, mut labels) = guard.into_parts();
         let (session, display) = policy.session(read.session, 0, &labels).ok()?;
         let homes = read.roots.attach(read.actor, &verified, &mut world);

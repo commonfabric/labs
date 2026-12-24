@@ -687,6 +687,9 @@ impl<'a> Lower<'a, '_> {
                 ParameterSource::CurrentDate => {
                     pipe.inputs.insert(ViewInput::CurrentDate);
                 }
+                ParameterSource::TimeBucket { seconds } => {
+                    pipe.inputs.insert(ViewInput::TimeBucket { seconds });
+                }
                 ParameterSource::Caller => {}
                 _ => return Err(f.fail("unsupported list parameter")),
             }
@@ -2608,6 +2611,7 @@ impl<'a> Lower<'a, '_> {
             name: format!("list {}", view.0),
             value: pipe.trace,
             branch: f.branch.clone(),
+            earlier: f.earlier.clone(),
             ceiling: vec![],
             dynamic: true,
         });

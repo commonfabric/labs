@@ -29,8 +29,8 @@ enum Work {
 /// Where the function that the rows share finds a value for them.
 #[derive(Clone, Copy)]
 enum Source {
-    /// The result of the instruction at this index.
-    Value(usize, ValueId),
+    /// The result of an instruction.
+    Value(ValueId),
     /// The final value of an assigned variable.
     Variable(LocalId),
     /// Work whose value no row uses can still fail. A placeholder keeps the
@@ -294,7 +294,7 @@ impl Lower<'_, '_> {
                     continue;
                 };
                 if !direct.contains(&id) && !names_case(&f.block.instructions[i].operation) {
-                    passed.push((i, id));
+                    passed.push(id);
                     continue;
                 }
                 repeated[i] = true;
@@ -306,7 +306,7 @@ impl Lower<'_, '_> {
         let assigned = &self.plan.functions[f.id.0 as usize].locals;
         let mut columns = passed
             .into_iter()
-            .map(|(i, id)| (Source::Value(i, id), types[id.0 as usize]))
+            .map(|id| (Source::Value(id), types[id.0 as usize]))
             .chain(
                 locals
                     .into_iter()
@@ -317,18 +317,7 @@ impl Lower<'_, '_> {
             columns.push((Source::Placeholder, self.ty(TypeDef::Bool)));
         }
         let room = MAX_PARAMETERS.saturating_sub(inputs as usize + 1);
-        let exit = f.block.instructions.iter().zip(&shared).position(
-            |(Instruction { operation: op, .. }, shared)| {
-                *shared && op.merges_values() && op.may_exit_function()
-            },
-        );
-        let Some(packed) = self.pack(&mut columns, room, |source| match *source {
-            // A value from before such a step can count as written by its
-            // author, but not after it passed through a later record.
-            Source::Value(i, _) => exit.is_none_or(|exit| i >= exit),
-            Source::Variable(_) => true,
-            Source::Placeholder => false,
-        }) else {
+        let Some(packed) = self.pack(&mut columns, room) else {
             return Ok(None);
         };
         let packed_type =
@@ -371,7 +360,7 @@ impl Lower<'_, '_> {
         }
         for (source, value) in received {
             match source {
-                Source::Value(_, id) => {
+                Source::Value(id) => {
                     row_ids.insert(id, value);
                 }
                 Source::Variable(local) => row.push(Instruction {
@@ -381,7 +370,6 @@ impl Lower<'_, '_> {
                 Source::Placeholder => {}
             }
         }
-        let mut row_exits = false;
         let mut once_next = inputs;
         let renumber = |ins: &mut Instruction, ids: &Map<ValueId, ValueId>| {
             operands(&mut ins.operation, |id| *id = ids[id])
@@ -390,13 +378,6 @@ impl Lower<'_, '_> {
             .into_iter()
             .enumerate()
         {
-            if !row_exits && ins.operation.merges_values() && ins.operation.may_exit_function() {
-                row_exits = true;
-                if shared[i] && !repeated[i] {
-                    row.extend(self.passed_exit(row_next));
-                    row_next += 1;
-                }
-            }
             if repeated[i] || !shared[i] {
                 let mut ins = ins.clone();
                 renumber(&mut ins, &row_ids)?;
@@ -430,7 +411,7 @@ impl Lower<'_, '_> {
         };
         let mut results = |sources: &[(Source, TypeId)]| {
             let value = |&(source, ty): &(Source, TypeId)| match source {
-                Source::Value(_, id) => once_ids[&id],
+                Source::Value(id) => once_ids[&id],
                 Source::Variable(local) => push(ty, Operation::LocalGet { local }),
                 Source::Placeholder => {
                     let value = Literal::Bool { value: false };
@@ -494,12 +475,11 @@ impl Lower<'_, '_> {
 
     /// Takes the values out of `columns` that a row must receive in one record,
     /// because its function has `room` for fewer arguments. Returns `None` if
-    /// that is not possible without changing what a row reads.
+    /// too many of them are lists of rows.
     fn pack(
         &self,
         columns: &mut Vec<(Source, TypeId)>,
         room: usize,
-        packable: impl Fn(&Source) -> bool,
     ) -> Option<Vec<(Source, TypeId)>> {
         if columns.len() <= room {
             return Some(vec![]);
@@ -510,7 +490,7 @@ impl Lower<'_, '_> {
         // Starting with the last value leaves the least of that work.
         let mut order = (0..columns.len())
             .rev()
-            .filter(|&i| packable(&columns[i].0) && !self.is_list_of_rows(columns[i].1))
+            .filter(|&i| !self.is_list_of_rows(columns[i].1))
             .collect::<Vec<_>>();
         order.sort_by_key(|&i| self.may_hold_collection(columns[i].1));
         let chosen = order.get(..excess)?.iter().copied().collect::<Set<_>>();
@@ -523,39 +503,6 @@ impl Lower<'_, '_> {
             !take
         });
         Some(packed)
-    }
-
-    /// Marks where a row passed a step that can leave the function and that
-    /// the rows share. A value that a row produces after such a step depends
-    /// on not having left, and so it cannot count as written by its author.
-    fn passed_exit(&mut self, next: u32) -> [Instruction; 2] {
-        let ty = self.ty(TypeDef::Bool);
-        let constant = self.constant(ty, Literal::Bool { value: false });
-        let arm = |exit| {
-            Box::new(Arm {
-                arguments: vec![],
-                body: Block {
-                    parameters: vec![],
-                    result: None,
-                    instructions: vec![],
-                    exit,
-                },
-            })
-        };
-        [
-            Instruction {
-                result: Some(ty),
-                operation: Operation::Constant { constant },
-            },
-            Instruction {
-                result: None,
-                operation: Operation::If {
-                    condition: ValueId(next),
-                    yes: arm(Exit::InvalidValue),
-                    no: arm(Exit::Yield { value: None }),
-                },
-            },
-        ]
     }
 
     /// Chooses the instructions to share. If a row changes a collection that

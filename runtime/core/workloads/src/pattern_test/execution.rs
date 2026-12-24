@@ -856,7 +856,7 @@ impl Runner<'_> {
             session: actor as u64,
             id: view.0.into(),
         };
-        let refused = self.send_requests(actor, index, consumer, &snap, &host)?;
+        let refused = self.send_requests(actor, index, (consumer, None), &snap, &host)?;
         if !refused.is_empty()
             && let Some(host) = self.requests(index, refused)?
         {
@@ -1435,7 +1435,8 @@ impl Runner<'_> {
             .clone())
     }
 
-    /// Runs a session's event, then the rules that its commit sets off.
+    /// Runs a session's event, then the rules that its commit sets off. The act
+    /// of somebody who may not write sets none off. A later one finds what is due.
     pub(super) fn send(
         &mut self,
         actor: usize,
@@ -1448,7 +1449,8 @@ impl Runner<'_> {
         if !matches!(
             disposition,
             Disposition::Refused { .. } | Disposition::Fault
-        ) {
+        ) && self.role(actor).is_some_and(space::Role::can_write)
+        {
             self.fire(actor, index, None)?;
         }
         Ok(disposition)
@@ -1489,6 +1491,10 @@ impl Runner<'_> {
         }
         let mut snap = self.snapshot(actor, index)?;
         let plan = self.instances[index].plan.verified();
+        // The creator signs nothing that a rule sends for them (VIEW-90).
+        if firing.is_some_and(|firing| !firing.personal(&plan)) {
+            snap.session.clear_session_key();
+        }
         let mut edges = vec![];
         if commonfabric_core_exec::instances::visit_handles(
             &plan,
@@ -2019,14 +2025,17 @@ impl Runner<'_> {
                 }
                 None => Outcome::Pending,
             };
-            let request = requests.first().map(|r| {
-                commonfabric_core_exec::outbox::idempotency_key(
+            let mut request = None;
+            for r in &requests {
+                let id = commonfabric_core_exec::outbox::idempotency_key(
                     &snap.identity,
                     ingress,
                     r.site,
                     r.ordinal,
-                )
-            });
+                );
+                self.rules.wait(id, firing.cause);
+                request.get_or_insert(id);
+            }
             let relation = firing.relation(&plan);
             let marker = firing.record(
                 &plan,
@@ -2352,7 +2361,34 @@ export const add = test("create a row", t => {
 // creation reads the lists from it (DATA-32).
 #[test]
 fn both_engines_stage_the_first_rows_of_a_new_instance() {
+    for (body, created) in [
+        ("CREATE", 1),
+        (
+            r#"for (const text of ["no", "yes", "no"]) { if (text === "yes") { CREATE break; } }"#,
+            1,
+        ),
+        (
+            "for (let i = 0; i < 9; i++) { if (i < 2) continue; CREATE return; }",
+            1,
+        ),
+        (
+            "let i = 0; while (i < 9) { i++; if (i === 4) { CREATE break; } }",
+            1,
+        ),
+        ("do { CREATE } while (!more);", 1),
+        ("for (const text of [\"a\", \"b\"]) { CREATE }", 2),
+        ("let i = 0; do { i++; CREATE } while (i < 3);", 3),
+    ] {
+        stage_first_rows(body, created);
+    }
+}
+
+#[cfg(test)]
+fn stage_first_rows(body: &str, created: usize) {
+    use commonfabric_core_ir::plan::LibraryOpId;
+    use commonfabric_core_oplib::collections::Family;
     use commonfabric_core_reference::plan_exec as reference;
+    use commonfabric_core_verify::BootstrapLibraryOp;
 
     macro_rules! shape {
         ($name:ident, $module:path) => {
@@ -2375,7 +2411,6 @@ fn both_engines_stage_the_first_rows_of_a_new_instance() {
                             format!("[{}]", inner(&v.value))
                         })
                         .collect(),
-                    V::Some(v) => format!("some {}", inner(&v.value)),
                     V::Text(v) => text(v),
                     V::Bool(v) => v.to_string(),
                     other => panic!("{other:?}"),
@@ -2386,25 +2421,34 @@ fn both_engines_stage_the_first_rows_of_a_new_instance() {
     shape!(actual_shape, Value);
     shape!(expected_shape, reference::Value);
 
-    let plan = compile_scenario(
-        r#"import { type Default, handler, type InstanceRef, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+    let source = r#"import { type Default, handler, type InstanceRef, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
 interface Line { text: string; done: Default<boolean, false>; by?: string }
 export const Card = pattern((s: PatternState<{ lines: Default<Line[], []> }>) => ({ total: s.lines.length, [UI]: <p>card</p> }));
 type Ref = InstanceRef<{ total: number }>;
 type State = { cards: { card: Ref }[] };
-const add = handler<{ more: boolean }, State>(({ more }, s) => {
-  const card: Ref = Card({ lines: [{ text: "one" }, { text: "two", done: more, by: "Bo" }] });
-  s.cards.push({ card });
-});
-export default pattern((s: PatternState<State>) => ({ add: add(s), totals: s.cards.map(c => c.card.total) }));"#,
-        r#"import { test } from "@commonfabric/pattern-language/test";
+const add = handler<{ more: boolean }, State>(({ more }, s) => { BODY });
+export default pattern((s: PatternState<State>) => ({ add: add(s), totals: s.cards.map(c => c.card.total) }));"#
+        .replace("BODY", body)
+        .replace(
+            "CREATE",
+            r#"const card: Ref = Card({ lines: [{ text: "one" }, { text: "two", done: more, by: "Bo" }] }); s.cards.push({ card });"#,
+        );
+    // The host admits one creation in an event.
+    let (refused, totals) = if created > 1 {
+        (r#".refused("policy")"#, "[]")
+    } else {
+        ("", "[2]")
+    };
+    let test = r#"import { test } from "@commonfabric/pattern-language/test";
 import List from "./main.tsx";
 export const add = test("create a card", t => {
   const ada = t.owner("Ada");
   const app = List({ cards: [] });
-  return [ada.sends(app.add, { more: true }), ada.sees(app.totals, [2])];
-});"#,
-    );
+  return [ada.sends(app.add, { more: true })REFUSED, ada.sees(app.totals, TOTALS)];
+});"#
+        .replace("REFUSED", refused)
+        .replace("TOTALS", totals);
+    let plan = compile_scenario(&source, &test);
     let mut runner = setup::open(&plan, &plan.tests[0], [1; 32], None).unwrap();
     for step in &plan.tests[0].steps {
         runner.step(&step.action).unwrap();
@@ -2494,6 +2538,24 @@ export const add = test("create a card", t => {
     )
     .trace_handler(handler, events, 1, labels, FUEL)
     .unwrap();
+    // The library operations that the loops call.
+    let library = Map::from(
+        [
+            (
+                BootstrapLibraryOp::StringLess,
+                reference::LibraryOp::String("less"),
+            ),
+            (
+                BootstrapLibraryOp::StringGreater,
+                reference::LibraryOp::String("greater"),
+            ),
+            (
+                BootstrapLibraryOp::ArrayLength,
+                reference::LibraryOp::Collection(Family::Array, "length"),
+            ),
+        ]
+        .map(|(id, operation)| (LibraryOpId(id as u32), operation)),
+    );
     let expected = reference::interpret_handler(
         decl.plan.executable(),
         handler,
@@ -2504,7 +2566,7 @@ export const add = test("create a card", t => {
             world: &oracle,
             clearance: snap.session.clearance(),
             reader: None,
-            library: &Map::new(),
+            library: &library,
             identity: &snap.identity,
             ingress: 1,
         },
@@ -2513,43 +2575,51 @@ export const add = test("create a card", t => {
     )
     .unwrap();
     assert_eq!(actual.result.unwrap().label, expected.result.unwrap().label);
-    assert_eq!((actual.changes.len(), expected.changes.len()), (2, 2));
-    let (
-        Change::CreateInstance { target, instance },
-        reference::Change::CreateInstance {
-            target: other,
-            instance: created,
-        },
-    ) = (&actual.changes[0].change, &expected.changes[0].change)
-    else {
-        panic!("expected an instance creation");
-    };
-    let (
-        Value::Reference(commonfabric_core_exec::Reference::Pattern { bindings, .. }),
-        reference::Value::Reference(reference::Reference::Pattern {
-            bindings: others, ..
-        }),
-    ) = (&*target.value, &*other.value)
-    else {
-        panic!("expected a pattern reference");
-    };
-    assert_eq!((bindings.len(), others.len()), (1, 1));
-    let (input, value) = bindings.first_key_value().unwrap();
-    let first = actual_shape(&value.value, &public);
-    assert_eq!(first, expected_shape(&others[input].value, &public));
-    for part in ["[", "=one", "=false", "=two", "=true", "=some Bo"] {
-        assert!(first.contains(part), "{first}");
+    // Each creation is followed by the row that refers to the instance.
+    assert_eq!(actual.changes.len(), 2 * created, "{body}");
+    assert_eq!(expected.changes.len(), 2 * created, "{body}");
+    let mut ids = std::collections::BTreeSet::new();
+    let others = expected.changes.chunks(2);
+    for (staged, others) in actual.changes.chunks(2).zip(others) {
+        let (
+            Change::CreateInstance { target, instance },
+            reference::Change::CreateInstance {
+                target: other,
+                instance: created,
+            },
+        ) = (&staged[0].change, &others[0].change)
+        else {
+            panic!("expected an instance creation");
+        };
+        let (
+            Value::Reference(commonfabric_core_exec::Reference::Pattern { bindings, .. }),
+            reference::Value::Reference(reference::Reference::Pattern {
+                bindings: others, ..
+            }),
+        ) = (&*target.value, &*other.value)
+        else {
+            panic!("expected a pattern reference");
+        };
+        assert_eq!((bindings.len(), others.len()), (1, 1));
+        let (input, value) = bindings.first_key_value().unwrap();
+        let first = actual_shape(&value.value, &public);
+        assert_eq!(first, expected_shape(&others[input].value, &public));
+        for part in ["[", "=one", "=false", "=two", "=true", "=Bo"] {
+            assert!(first.contains(part), "{first}");
+        }
+        assert_eq!(target.label, other.label);
+        assert_eq!(instance.label, created.label);
+        let (
+            Value::Reference(commonfabric_core_exec::Reference::Handle(id)),
+            reference::Value::Reference(reference::Reference::Handle(other)),
+        ) = (&*instance.value, &*created.value)
+        else {
+            panic!("expected an instance handle");
+        };
+        assert_eq!(id, other);
+        ids.insert(id);
     }
-    assert_eq!(target.label, other.label);
-    assert_eq!(instance.label, created.label);
-    let (
-        Value::Reference(commonfabric_core_exec::Reference::Handle(id)),
-        reference::Value::Reference(reference::Reference::Handle(other)),
-    ) = (&*instance.value, &*created.value)
-    else {
-        panic!("expected an instance handle");
-    };
-    assert_eq!(id, other);
+    assert_eq!(ids.len(), created, "{body}");
     assert_eq!(actual.fuel_used, expected.fuel_used);
     assert_eq!(actual.fuel_label, expected.fuel_label);
 }

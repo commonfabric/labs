@@ -73,6 +73,8 @@ pub struct Write {
     pub calls: Vec<usize>,
     pub indirect: bool,
     pub runtime_ceiling: bool,
+    /// The visit stands for several passes of a loop.
+    pub repeated: bool,
     pub outcome: Outcome,
     pub paths: Vec<Witness>,
 }
@@ -283,6 +285,7 @@ fn explain(
         calls: vec![],
         labels: vec![],
         ceilings: vec![],
+        repeated: 0,
     };
     let paths = walk.block(file, steps, vec![Path::default()])?;
     for path in paths {
@@ -374,6 +377,8 @@ struct Walk<'a> {
     calls: Vec<usize>,
     labels: Vec<DeclaredLabel>,
     ceilings: Vec<DeclaredLabel>,
+    /// The number of loops around this step whose pass stands for several.
+    repeated: usize,
 }
 
 impl Walk<'_> {
@@ -475,6 +480,7 @@ impl Walk<'_> {
             field: field.into(),
             indirect,
             runtime_ceiling: ceiling.runtime,
+            repeated: self.repeated != 0,
             outcome: Outcome::Unreachable,
             paths: vec![],
         });
