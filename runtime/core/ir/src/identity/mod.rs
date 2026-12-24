@@ -63,7 +63,7 @@ impl FromStr for Id {
             return Err(InvalidId);
         }
         let mut bytes = [0; 32];
-        for (output, input) in bytes.iter_mut().zip(body.chunks_exact(2)) {
+        for (output, input) in bytes.iter_mut().zip(body.as_chunks::<2>().0) {
             *output = (hex(input[0])? << 4) | hex(input[1])?;
         }
         Ok(Self(bytes))

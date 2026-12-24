@@ -13,6 +13,7 @@ mod undo;
 
 use std::fmt;
 
+use commonfabric_core_ir::plan::LineageId;
 use commonfabric_core_kernel::KernelFault;
 use serde::{Deserialize, Serialize};
 
@@ -63,11 +64,17 @@ pub enum Error {
     Store(binding::Error),
     Labels(labels::Error),
     Unauthorized(PrincipalId),
-    OutsideHistory { target: u64, floor: u64, head: u64 },
+    OutsideHistory {
+        target: u64,
+        floor: u64,
+        head: u64,
+    },
     NoEventAtGenesis,
     PolicyUnavailable(PolicyKey),
     PolicyLoosening(PolicyKey),
     AmbiguousPlan(RelationKey),
+    /// This build cannot decode a plan that declares the rows of the lineage.
+    Undecoded(LineageId),
     WriteDenied(Location),
     Floors(Vec<FloorFailure>),
     RecoveryRefused(RecoveryRefusalReport),
