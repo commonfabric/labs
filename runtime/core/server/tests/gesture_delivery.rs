@@ -182,6 +182,45 @@ export const Board = pattern((s: PatternState<State>) => ({
     app.shutdown().await;
 }
 
+/// A page shows the elements of a list that a check found present. The list
+/// comes and goes while the page is open.
+#[tokio::test]
+async fn an_optional_list_renders_while_it_is_present() {
+    let source = r#"
+import { handler, pattern, UI, type PatternState, type PerSpace } from "@commonfabric/pattern-language";
+interface State { labels?: PerSpace<string[]> }
+const fill = handler<void, State>((_, s) => { s.labels = ["Fig", "Pear"]; });
+const clear = handler<void, State>((_, s) => { s.labels = undefined; });
+export const Board = pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={fill(s)}>Fill</button>
+    <button onClick={clear(s)}>Clear</button>
+    {s.labels ? <ul>{s.labels.map(label => <li>{label}</li>)}</ul> : <p>none</p>}
+  </main>
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let shows = |app: &Harness, labels: &[&str]| {
+        for viewer in 0..2 {
+            assert_eq!(texts(app.view(viewer), "li"), labels, "viewer {viewer}");
+            let none = app.view(viewer).all("p").count();
+            assert_eq!(none, usize::from(labels.is_empty()), "viewer {viewer}");
+        }
+    };
+    shows(&app, &[]);
+    for (button, labels) in [
+        ("Fill", &["Fig", "Pear"][..]),
+        ("Clear", &[]),
+        ("Fill", &["Fig", "Pear"]),
+    ] {
+        let result = app.fire(0, click(button)).await;
+        assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+        shows(&app, labels);
+        app.reload(1).await;
+        shows(&app, labels);
+    }
+    app.shutdown().await;
+}
+
 fn texts(view: &View, tag: &str) -> Vec<String> {
     view.all(tag).map(|e| e.text.clone()).collect()
 }
@@ -2366,6 +2405,39 @@ async fn nested_generation_follows_only_the_visible_list_in_a_directory() {
         .replace(r#"body: Default<Text, "abc">;"#, "")
         .replace("<cf-code-editor $value={s.body}/>", "");
     exercise_generation(&source).await;
+}
+
+/// Reads the page of a plan that has an input for a response. The tests of the
+/// engine say how the plan was made.
+#[tokio::test]
+async fn a_plan_that_reads_a_response_through_an_input_shows_its_page() {
+    use commonfabric_core_ir::plan::{PlanHash, executable_hash};
+    let source = include_str!("../../exec/tests/fixtures/response-input/main.tsx");
+    let lock = include_str!("../../exec/tests/fixtures/response-input/root.lock");
+    let digits = include_str!("../../exec/tests/fixtures/response-input/plan.hex");
+    let digits = digits.split_whitespace().collect::<String>();
+    let mut compiled = compile(source);
+    compiled.plan_bytes = (0..digits.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).unwrap())
+        .collect();
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let hash = PlanHash(executable_hash(&plan).unwrap().0);
+    assert_ne!(compiled.plan_hash, hash.0);
+    compiled.plan_hash = hash.0;
+    compiled.updated_lock = commonfabric_core_compiler::PlanLock::parse(lock).unwrap();
+    let page = compiled.updated_lock.views.active["entry#default.[UI]"];
+
+    let dir = tempfile::tempdir().unwrap();
+    let connector = json!({"http":{"methods":["GET"]}});
+    let served = serve_demand(dir.path(), source, &compiled, "http", connector).await;
+    let (_browser, first) =
+        socket::connect_view(served.ready.address, 7, hash, 1, false, page).await;
+    for text in ["/api/example", "waiting", "no error"] {
+        assert!(has_text(&first.rows, text), "{text}");
+    }
+    served.ready.stop.send(()).unwrap();
+    served.task.await.unwrap().unwrap();
 }
 
 async fn exercise_generation(source: &str) {

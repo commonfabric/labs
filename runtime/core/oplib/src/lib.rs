@@ -62,6 +62,7 @@ pub mod search {
 }
 
 pub mod text;
+pub mod time_zone;
 #[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
 pub mod tokenize;
 pub mod value;

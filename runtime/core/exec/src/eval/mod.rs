@@ -576,9 +576,13 @@ impl<'a> Evaluator<'a> {
                 return Err(cfc::Cause::Policy.refused());
             }
         }
+        // Every way to call a handler ends here.
+        let mut args = args;
+        if let Some(event) = args.first_mut() {
+            types::event(self.plan(), definition.argument_row_type, event, labels)?;
+        }
         self.check_arguments(definition.function, &args)?;
         // Every dispatch path observes the event floor on the unchanged field.
-        let mut args = args;
         if let Some(floors) = self.plan().interface.event_floors.get(&handler) {
             let event = args.first_mut().ok_or(Refusal::InvalidInput)?;
             let Value::Record(fields) = std::rc::Rc::make_mut(&mut event.value) else {
@@ -901,6 +905,20 @@ impl<'a> Evaluator<'a> {
             value = Datum::new(Value::Some(value.clone()), value.label);
         }
         Ok(value)
+    }
+
+    /// Reads an input that holds a list, for a view that shows its elements.
+    /// An absent list has none.
+    pub fn list_input(&self, id: InputId, labels: &mut LabelDictionary) -> Result<Datum, Refusal> {
+        let input = self.input(id, labels)?;
+        let mut list = match &*input.value {
+            Value::Array(_) => return Ok(input),
+            Value::Some(list) => list.clone(),
+            Value::Undefined => Datum::new(Value::Array(vec![]), input.label.clone()),
+            _ => return Err(Refusal::InvalidInput),
+        };
+        list.label = cfc::observe(labels, &list.label, &input.label)?;
+        Ok(list)
     }
 
     /// Reads and labels a verified data constant.

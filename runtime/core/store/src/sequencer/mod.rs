@@ -363,6 +363,18 @@ pub struct BatchReport {
     pub rule_firings: Vec<RuleFiring>,
 }
 
+impl BatchReport {
+    /// Returns the report of a commit that its caller applies to its own
+    /// state. The sequencer records a commit above the page bound as refused
+    /// (STORE-83), and that is an error here.
+    pub fn require_accepted(self) -> Result<Self> {
+        if self.accepted == 0 {
+            return Err(Error::WalBudgetExceeded);
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum BatchMode<'a> {
     Live,
@@ -492,6 +504,10 @@ impl<'a> Sequencer<'a> {
 
     /// Provides access to durable snapshots and the binding's work counters.
     pub fn store(&self) -> &Store {
+        self.store
+    }
+
+    pub(crate) fn store_mut(&mut self) -> &mut Store {
         self.store
     }
 
