@@ -508,6 +508,8 @@ type Unjudged = Option<&'static str>;
 const FAILED: &str = "its source no longer compiles";
 const NEWER: &str = "a newer compiler made that plan";
 const UNKNOWN: &str = "that plan is not known to come from its source";
+const HELD: &str =
+    "a runtime update would loosen it, and its source or an owner states that none may";
 
 pub(crate) enum Work {
     Save(Box<Result<Save, CompileError>>),
@@ -1235,7 +1237,15 @@ impl Live {
         {
             Err(None)
         } else {
-            compilations.basis(bundle)
+            let basis = compilations.basis(bundle);
+            basis.and_then(|update| {
+                let held = self.core.holds_back_installed(&update.root.verified());
+                if held.is_ok_and(|held| held) {
+                    Err(Some(HELD))
+                } else {
+                    Ok(update)
+                }
+            })
         };
         let recompiled = basis.as_ref().ok().map(|plan| plan.root.verified());
         if peer.access(self) != Some(core::Role::Owner) {

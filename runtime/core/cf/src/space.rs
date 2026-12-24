@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::{
     address,
-    args::{Cli, Command, Delegation as Action},
+    args::{Cli, Command, Delegation as Action, RuntimeUpdates as Setting},
     event_id, keys,
 };
 
@@ -234,6 +234,18 @@ pub async fn run(client: &mut Client, cli: &Cli, review: Confirmation<'_>) -> Re
             json!({"instance":row(space,instance)?,"input":input,"binding":value}),
         ),
         Remove { space, instance } => (space, "remove", json!({"instance":row(space,instance)?})),
+        RuntimeUpdates {
+            space,
+            instance,
+            setting,
+        } => (
+            space,
+            "runtime-updates",
+            json!({
+                "instance": row(space, instance)?,
+                "neverRelax": *setting == Setting::NeverRelax,
+            }),
+        ),
         Forget { space, lineage } => (space, "forget", json!({"lineage":lineage})),
         Branch { space, position } => (
             space,

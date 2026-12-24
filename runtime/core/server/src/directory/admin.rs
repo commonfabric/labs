@@ -208,7 +208,7 @@ impl Live {
         // RULING-PENDING(IDENT-26) Check visibility before ownership
         // and refuse a write down even for the creator or an owner.
         let floor = peer.verified.write_bound();
-        if matches!(m.handler, 10 | 11) {
+        if matches!(m.handler, 10 | 11 | 28) {
             let (_, target) = self
                 .visible_instance(peer, Id::from_bytes(fixed(first)?), None)
                 .ok_or(ReasonClass::NotFound)?;
@@ -467,6 +467,14 @@ impl Live {
                 .core
                 .remove(session, Id::from_bytes(fixed(first)?), time)?,
             (12, 1) => self.core.forget(session, LineageId(fixed(first)?), time)?,
+            (28, 2) => {
+                let Value::Bool(never_relax) = arg(2)? else {
+                    return Err(invalid());
+                };
+                let instance = Id::from_bytes(fixed(first)?);
+                self.core
+                    .set_runtime_updates(session, instance, *never_relax, time)?;
+            }
             (13, 1) => {
                 let image = super::branch::Image::fork(self, actor)?;
                 let id = self.core.fork(

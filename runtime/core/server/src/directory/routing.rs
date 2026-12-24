@@ -5061,6 +5061,7 @@ impl Shared {
                                 | SpaceVerbId::Instantiate
                                 | SpaceVerbId::Bind
                                 | SpaceVerbId::Remove
+                                | SpaceVerbId::RuntimeUpdates
                                 | SpaceVerbId::Name
                                 | SpaceVerbId::Unname
                         )

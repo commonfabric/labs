@@ -38,7 +38,8 @@ use commonfabric_core_verify::{
     PlanRejection, PlanSchema, VerifiedPlan,
     upgrade::{
         Change as SchemaEdit, ConsumerContract, LabelBasis, LockSnapshot, LockUpgradeInput,
-        RowWork, SchemaChange, UpgradeCheckInput, UpgradePlan, UpgradeRejection, verify_upgrade,
+        RowWork, SchemaChange, UpgradeCheckInput, UpgradePlan, UpgradeRejection, compare,
+        verify_upgrade,
     },
     verify_plan,
 };
@@ -1583,6 +1584,7 @@ impl SpaceInstance {
                 if saved.bundle_id == Some(bundle)
                     && !peers.contains_key(&lineage)
                     && self.compiled_from_bundle(saved)?
+                    && !self.holds_back(verified, plan)
                     && broken_binding(plan)?.is_none() =>
             {
                 LabelBasis::Recompiled(plan)
@@ -2661,6 +2663,49 @@ impl SpaceInstance {
             }
             Ok(())
         })
+    }
+
+    /// States that no runtime update may loosen the plan of an instance, or
+    /// withdraws what an owner stated before (LIFE-91). It leaves a statement in
+    /// the pattern's source as it is.
+    pub fn set_runtime_updates(
+        &mut self,
+        session: Session,
+        id: Id,
+        never_relax: bool,
+        now_ms: i64,
+    ) -> Result<()> {
+        let actor = session.principal;
+        self.owner(actor)?;
+        if !self.admin.instances.contains_key(&id) {
+            return Err(ReasonClass::NotFound.into());
+        }
+        let verb = SpaceVerbId::RuntimeUpdates;
+        let call = self.invocation(actor, verb, None, *id.as_bytes(), now_ms)?;
+        self.write_admin(call, Change::RuntimeUpdates(id, never_relax), |_| Ok(()))
+    }
+
+    /// Whether an owner has to admit `update`, a later compile of the source that
+    /// `installed` was compiled from (LIFE-91). All instances of a lineage run one
+    /// plan, so a statement about one of them holds for all.
+    pub fn holds_back(&self, installed: &ExecutablePlan, update: &ExecutablePlan) -> bool {
+        let lineage = installed.header.lineage;
+        let stated = |id: &Id| {
+            let instance = self.admin.instances.get(id);
+            instance.is_some_and(|i| i.lineage == lineage)
+        };
+        (installed.interface.never_relax || self.admin.never_relax.iter().any(stated))
+            && compare::differences(installed, update)
+                .iter()
+                .any(|difference| difference.kind.loosens())
+    }
+
+    /// The same for the plan that the space runs now.
+    pub fn holds_back_installed(&self, update: &ExecutablePlan) -> Result<bool> {
+        let Some(saved) = self.admin.current(update.header.lineage) else {
+            return Ok(false);
+        };
+        Ok(self.holds_back(&self.known_plan(saved.plan_hash)?, update))
     }
 
     /// Drops the live lineage and source mapping, retaining the revision
