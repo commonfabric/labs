@@ -906,6 +906,66 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
     server.stop().await;
 }
 
+/// A program calls the handler, so no page holds a copy of the root.
+#[tokio::test]
+async fn a_called_handler_reads_a_wish_that_the_root_exports() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let target = space_for_root(&mut owner).await;
+    let source = r#"
+import {handler,pattern,type Default,type PatternState,UI} from "@commonfabric/pattern-language";
+type State = {title:Default<string,"first">};
+const rename = handler<{},State>((_,s)=>{ s.title = "second"; });
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.title, rename:rename(s), [UI]: <p>{s.title}</p>
+}));
+"#;
+    let card = pattern(&mut owner, target, source, 1).await;
+    let root = instance(&mut owner, target, &card, 2, &[]).await;
+    designate(&mut owner, root).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Sender);
+    commit(&mut owner, target, 3, grant).await;
+    let mut sender = server.connect(2).await;
+
+    let mut apps = Vec::new();
+    for (n, field, value) in [
+        (10, "name", "s.name"),
+        (20, "name?", r#"s.name ?? "missing""#),
+    ] {
+        let source = r#"
+import {handler,pattern,type AdmitsSender,type Default,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
+type State = {FIELD:Wish<string,"space","title">, seen:Default<string,"nothing">};
+const note = handler<AdmitsSender<{}>,State>((_,s)=>{ s.seen = VALUE; });
+export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{s.seen}</p> }));
+"#
+        .replace("FIELD", field)
+        .replace("VALUE", value);
+        let page = pattern(&mut owner, target, &source, n).await;
+        let app = instance(&mut owner, target, &page, n + 1, &[]).await;
+        invoke_unit(&mut owner, app, "note", n + 2).await;
+        shows(open(&server, 1, app, &page).await, "first");
+
+        // Someone who may only send to the space cannot read its root this way.
+        let call = unit_event(&mut sender, app, "note", n + 3).await;
+        let reply = invoke(&mut sender, call).await;
+        assert!(
+            matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
+                if reason.class() == ReasonClass::Policy),
+            "{field} {reply:?}"
+        );
+        apps.push((n, app, page));
+    }
+
+    // A later call reads what the root says then.
+    invoke_unit(&mut owner, root, "rename", 30).await;
+    for (n, app, page) in apps {
+        invoke_unit(&mut owner, app, "note", n + 4).await;
+        shows(open(&server, 1, app, &page).await, "second");
+    }
+    server.stop().await;
+}
+
 async fn direct(owner: &mut Socket, target: Space, provider: Space) -> (Space, PlanLock) {
     let page = pattern(owner, target, DIRECT, 30).await;
     let app = instance(
