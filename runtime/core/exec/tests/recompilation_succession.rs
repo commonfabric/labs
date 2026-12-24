@@ -21,9 +21,8 @@ mod tests {
                 "build",
                 "--locked",
                 "--message-format=json",
+                "--workspace",
                 "--lib",
-                "-p",
-                "commonfabric-core-server",
             ])
             .output()
             .unwrap();
@@ -55,12 +54,15 @@ mod tests {
                 continue;
             };
             if name.starts_with("commonfabric_core_") && file.ends_with(".rlib") {
-                let parent = Path::new(file).parent().unwrap();
-                rustc
-                    .arg("--extern")
-                    .arg(format!("{name}={file}"))
-                    .arg("-L")
-                    .arg(format!("dependency={}", parent.display()));
+                rustc.arg("--extern").arg(format!("{name}={file}"));
+                // Cargo lists a library's metadata in `deps`, beside the crates it
+                // depends on, and copies its archive elsewhere when asked for it.
+                for listed in record["filenames"].as_array().unwrap() {
+                    let directory = Path::new(listed.as_str().unwrap()).parent().unwrap();
+                    rustc
+                        .arg("-L")
+                        .arg(format!("dependency={}", directory.display()));
+                }
             }
         }
         assert!(rustc.status().unwrap().success());

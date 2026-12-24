@@ -273,7 +273,7 @@ When the adapter's request changes on purpose, rewrite the `sent` and `expect`
 members and read the diff:
 
 ```sh
-HARNESS_MODEL_UPDATE_RECORDINGS=1 cargo test -p harness-model --test t_htest_6
+HARNESS_MODEL_UPDATE_RECORDINGS=1 cargo test --workspace --test t_htest_6
 ```
 
 To replace a constructed recording with one a service returned, run the
@@ -281,7 +281,7 @@ recording program by hand. It sends one request to the gateway its configuration
 names, and that request is billed.
 
 ```sh
-cargo run -p harness-model --example record -- \
+cargo run --example record -- \
   --configuration gateways.json \
   --credentials ~/.config/harness/credentials.json \
   --request harness/model/recordings/responses/message.json \
