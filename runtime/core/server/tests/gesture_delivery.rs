@@ -5482,3 +5482,101 @@ export default pattern((s: PatternState<Root>) => ({
     assert_eq!(states(app.view(0)), ["first:closed", "second:closed"]);
     app.shutdown().await;
 }
+
+#[tokio::test]
+async fn projected_only_root_keeps_session_toggle_and_parent_verb_working_on_same_child() {
+    let source = r#"
+import {
+  handler,
+  pattern,
+  TITLE,
+  UI,
+  type Default,
+  type PatternState,
+  type PerSession,
+  type PerSpace,
+  type PerUser,
+  type Verb,
+} from "@commonfabric/pattern-language";
+
+interface ChildInput {
+  add: Verb<{ text: string }>;
+  open: PerSession<Default<boolean, false>>;
+}
+const toggle = handler<void, Pick<ChildInput, "open">>((_, s) => {
+  s.open = !s.open;
+});
+const Controls = pattern((s: PatternState<ChildInput>) => ({
+  [UI]: (
+    <div>
+      <span>{s.open ? "open" : "closed"}</span>
+      <button type="button" onClick={toggle(s)}>Toggle</button>
+      <button type="button" onClick={() => s.add({ text: "hello" })}>Add</button>
+    </div>
+  ),
+}));
+
+interface Root {
+  title: PerSpace<Default<string, "Board">>;
+  note: PerUser<Default<string, "private">>;
+  message: PerSpace<Default<string, "">>;
+}
+const seed = handler<{ text: string }, Pick<Root, "message">>(({ text }, s) => {
+  s.message = text;
+});
+
+export default pattern((s: PatternState<Root>) => ({
+  [TITLE]: s.title,
+  note: s.note,
+  [UI]: (
+    <main>
+      <Controls add={seed(s)} />
+      <p>{s.message}</p>
+    </main>
+  ),
+}));
+"#;
+
+    // Order 1: Toggle first, then Add.
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    assert_eq!(app.view(0).one("span").text, "closed");
+    assert_eq!(app.view(1).one("span").text, "closed");
+    assert_eq!(app.view(0).one("p").text, "");
+
+    let toggled = app.fire(0, click("Toggle")).await;
+    assert!(toggled.submission.event.is_none());
+    assert_eq!(app.view(0).one("span").text, "open");
+    assert_eq!(app.view(1).one("span").text, "closed");
+
+    let added = app.fire(0, click("Add")).await;
+    assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("p").text, "hello");
+    assert_eq!(app.view(1).one("p").text, "hello");
+    // Viewer 0 keeps its local open state across parent commits; viewer 1 stays closed.
+    assert_eq!(app.view(0).one("span").text, "open");
+    assert_eq!(app.view(1).one("span").text, "closed");
+
+    let toggled_back = app.fire(0, click("Toggle")).await;
+    assert!(toggled_back.submission.event.is_none());
+    assert_eq!(app.view(0).one("span").text, "closed");
+    app.shutdown().await;
+
+    // Order 2: Add first, then Toggle, then reload.
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let added = app.fire(0, click("Add")).await;
+    assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+    for viewer in [0, 1] {
+        assert_eq!(app.view(viewer).one("p").text, "hello");
+        assert_eq!(app.view(viewer).one("span").text, "closed");
+    }
+
+    let toggled = app.fire(0, click("Toggle")).await;
+    assert!(toggled.submission.event.is_none());
+    assert_eq!(app.view(0).one("span").text, "open");
+    assert_eq!(app.view(1).one("span").text, "closed");
+
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("p").text, "hello");
+    assert_eq!(app.view(0).one("span").text, "closed");
+    app.shutdown().await;
+}

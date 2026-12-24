@@ -204,12 +204,19 @@ impl Trees {
     /// Resolves a committed gesture against its originating child mount.
     pub(super) fn session_world(&self, event: &Pending) -> Option<&World> {
         let tree = self.trees.get(&event.subscription)?;
-        tree.local
-            .active
-            .iter()
-            .chain(tree.projected_locals.values().flat_map(|l| &l.active))
-            .find(|context| context.hash == event.plan && context.instance == event.instance)
-            .map(|context| &context.world)
+        tree.windows
+            .as_ref()
+            .and_then(|windows| windows.session_world(event.plan, &event.instance))
+            .or_else(|| {
+                tree.local
+                    .active
+                    .iter()
+                    .chain(tree.projected_locals.values().flat_map(|l| &l.active))
+                    .find(|context| {
+                        context.hash == event.plan && context.instance == event.instance
+                    })
+                    .map(|context| &context.world)
+            })
     }
 
     pub fn remove(&mut self, id: u32) {
@@ -373,6 +380,9 @@ impl Trees {
         id: u32,
         subscriptions: &BrowserMounts,
         root: &Subscription,
+        policy: &BrowserPolicy,
+        classes: &PlanTable<u32, TimedLabel>,
+        overlays: &[SessionOverlay],
         plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
         mounts: &[views::Mount],
         undrawn: &[views::Undrawn],
@@ -389,6 +399,9 @@ impl Trees {
             id,
             subscriptions,
             root,
+            policy,
+            classes,
+            overlays,
             plans,
             mounts,
             undrawn,
