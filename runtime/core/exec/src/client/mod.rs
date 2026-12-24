@@ -49,6 +49,8 @@ pub struct BrowserPolicy {
     /// Checked views for each visible directory application or member slot.
     /// Some with no entries keeps parent addresses for later deltas.
     pub mounts: Option<Vec<views::Mount>>,
+    /// Member slots that have no window in `mounts`.
+    pub undrawn: Vec<views::Undrawn>,
     /// The instance owning the subscription's session rows.
     pub instance: [u8; 32],
     /// Durable event targets for independently installed children.
@@ -238,6 +240,14 @@ fn session_payload(
     Ok(fields)
 }
 
+/// The values of a tab's own fields.
+pub type SessionFields = PlanTable<(crate::RowKey, FieldId), Datum>;
+
+/// Whether a value contains a reference to a row or an instance.
+pub fn refers_to_row(value: &Datum) -> bool {
+    matches!(*value.value, Value::Reference(_)) || value.children().any(refers_to_row)
+}
+
 /// The immediate effect of entering one gesture.
 #[derive(Default)]
 pub struct Submission {
@@ -252,9 +262,30 @@ struct SessionOverlay {
     instance: Vec<u8>,
     plan: PlanHash,
     edits: Vec<Staged>,
+    /// The fields that a later event can have changed on the server. This
+    /// browser cannot tell, because it could not repeat the server's run or
+    /// repeated it on newer rows.
+    uncertain: PlanKeys<FieldUse>,
 }
 
 impl SessionOverlay {
+    /// Notes that `event`, which has ended, can have changed these fields.
+    fn doubt(&mut self, event: &Pending) {
+        if self.ordinal < event.ordinal
+            && self.space == event.space
+            && self.instance == event.instance
+            && self.plan == event.plan
+        {
+            self.uncertain.extend(event.session_writes.iter().cloned());
+        }
+    }
+
+    fn belongs(&self, request: &BrowserSubscription) -> bool {
+        self.space == request.space
+            && self.instance == request.instance
+            && self.plan == request.plan
+    }
+
     /// A later gesture owns the fields it edited, even if a pending
     /// submission settles after it or the user typed the same text again.
     fn replaces(&self, older: &Staged) -> bool {
@@ -332,6 +363,8 @@ struct Pending {
     handler: Option<HandlerId>,
     confirmed_mixed: Option<HandlerId>,
     remote_reset: Option<(crate::RowKey, FieldId)>,
+    /// The session fields that the handler can write.
+    session_writes: PlanKeys<FieldUse>,
     args: Vec<Datum>,
     session_values: PlanTable<(crate::RowKey, FieldId), Datum>,
     template: TemplateId,
@@ -494,6 +527,122 @@ impl BrowserCore {
         } else {
             Refusal::Refused
         })
+    }
+
+    /// Returns the values that this tab gave to its own fields, for each
+    /// subscription whose views read such a field. The server computes those
+    /// views, and a new session starts without the values (CLIENT-7).
+    ///
+    /// Some values are left out. A selected row and a confidential value are
+    /// forgotten here too, so that a handler does not act on something that the
+    /// page no longer shows. A value that an event can have replaced stays, as
+    /// it does while the connection lasts. So do values that are too large to
+    /// send.
+    pub fn resume_session(&mut self) -> Vec<(u32, SessionFields)> {
+        let ids = self.snapshots.keys().copied().collect::<Vec<_>>();
+        ids.into_iter()
+            .filter_map(|id| {
+                let values = self.resume_fields(id).unwrap_or(Some(Default::default()));
+                Some((id, values?))
+            })
+            .collect()
+    }
+
+    /// Returns nothing if no view of the subscription reads an edited field.
+    fn resume_fields(&mut self, id: u32) -> Result<Option<SessionFields>, Refusal> {
+        let snapshot = &self.snapshots[&id];
+        let request = snapshot.request.clone();
+        let installed = self.plans[&request.plan].clone();
+        let verified = installed.verified();
+        let views = views::controllers(
+            verified.executable(),
+            request.view,
+            snapshot.views.keys().map(|key| key.0),
+        );
+        let policy = self.delivery_policy(id)?;
+        let inputs = views::session_fields(verified.executable(), &policy, views.into_iter());
+        let input = |edit: &Staged| match &edit.change {
+            RowChange::Set(key, field, _) => {
+                let input = FieldUse {
+                    relation: key.relation,
+                    field: *field,
+                };
+                inputs.contains(&input).then(|| (key.clone(), *field))
+            }
+            _ => None,
+        };
+        // The server may already have run a pending event, or will run it with
+        // the values that the event carries.
+        let replaceable = |overlay: &SessionOverlay, input: &FieldUse| {
+            overlay.uncertain.contains(input)
+                || self.pending.iter().any(|event| {
+                    event.ordinal > overlay.ordinal
+                        && event.space == overlay.space
+                        && event.instance == overlay.instance
+                        && event.plan == overlay.plan
+                        && event.session_writes.contains(input)
+                })
+        };
+        let mut edited = PlanKeys::new();
+        let mut found = false;
+        for overlay in self.session_local.iter().filter(|o| o.belongs(&request)) {
+            for (key, field) in overlay.edits.iter().filter_map(input) {
+                found = true;
+                let input = FieldUse {
+                    relation: key.relation,
+                    field,
+                };
+                if !replaceable(overlay, &input) {
+                    edited.insert((key, field));
+                }
+            }
+        }
+        if !found {
+            return Ok(None);
+        }
+        let mut values = PlanTable::new();
+        let browser = self.session.clone().ok_or(Refusal::Missing)?;
+        let identity = prediction_identity(&browser);
+        let (session, _) = policy.session(&browser, 0, &self.labels)?;
+        let world = self.world(&request, &policy)?;
+        let authority = PlanTable::new();
+        let bindings = PlanTable::new();
+        let evaluator = Evaluator::new(
+            &verified, &world, &session, &identity, &bindings, &authority,
+        );
+        let mut lost = PlanKeys::new();
+        for (key, field) in edited {
+            let input = FieldUse {
+                relation: key.relation,
+                field,
+            };
+            let Some(value) = world.rows.get(&key).and_then(|row| row.fields.get(&field)) else {
+                continue;
+            };
+            // The browser alone shows the draft of such an editor.
+            if views::guarded_editor(&evaluator, &policy, &input, &mut self.labels) {
+                continue;
+            }
+            // The message carries no labels. A row that the value names has not
+            // been sent to the new session yet.
+            let label = views::joined(value, &self.labels)?;
+            if refers_to_row(value) || !label.confidentiality.is_empty() {
+                lost.insert((key, field));
+            } else {
+                values.insert((key, field), value.clone());
+            }
+        }
+        if !lost.is_empty() {
+            for overlay in &mut self.session_local {
+                if overlay.belongs(&request) {
+                    overlay
+                        .edits
+                        .retain(|edit| input(edit).is_none_or(|slot| !lost.contains(&slot)));
+                }
+            }
+            self.session_local.retain(|state| !state.edits.is_empty());
+        }
+        session_payload(verified.executable(), values, &mut self.labels).map(Some)
     }
 
     /// Marks the start of a new socket session before its first delivery.
@@ -874,6 +1023,9 @@ impl BrowserCore {
         let mut pending = Vec::new();
         for mut entry in std::mem::take(&mut self.pending) {
             if undisclosed.contains(&entry.id) {
+                for overlay in &mut self.session_local {
+                    overlay.doubt(&entry);
+                }
                 continue;
             }
             entry.dependencies.retain(|id| !undisclosed.contains(id));
@@ -902,6 +1054,10 @@ impl BrowserCore {
                 }
                 if let Some(edits) = recovered.remove(&entry.id) {
                     entry.edits = edits;
+                } else {
+                    for overlay in &mut self.session_local {
+                        overlay.doubt(&entry);
+                    }
                 }
                 for (&old, &new) in &rekeys {
                     for edit in &mut entry.edits {
@@ -950,6 +1106,7 @@ impl BrowserCore {
                         instance: entry.instance,
                         plan: entry.plan,
                         edits,
+                        uncertain: Default::default(),
                     });
                 }
             } else {
@@ -1525,6 +1682,7 @@ impl BrowserCore {
                 instance: request.instance,
                 plan,
                 edits,
+                uncertain: Default::default(),
             });
             refresh
         } else {
@@ -1571,9 +1729,13 @@ impl BrowserCore {
                     time: session.event_time(),
                     handler,
                     confirmed_mixed,
-                    remote_reset: remote.filter(|_| !projected).and_then(|id| {
-                        session_reset(&verified, id, &world, &fields, &self.labels.public())
-                    }),
+                    remote_reset: remote
+                        .filter(|_| !projected)
+                        .and_then(|id| session_reset(&verified, id, &world, &fields, &self.labels)),
+                    session_writes: handler
+                        .or(remote.filter(|_| !projected))
+                        .map(|id| session_writes(&verified, &verified.handlers[&id]))
+                        .unwrap_or_default(),
                     args,
                     session_values,
                     template,
@@ -2149,6 +2311,7 @@ impl BrowserCore {
                         &sub,
                         &self.plans,
                         mounts,
+                        &snapshot.policy.undrawn,
                         &snapshot.delivered,
                         &evaluator,
                         &mut roots,
@@ -2424,6 +2587,32 @@ fn seconds(now_ms: f64) -> Result<i64, Refusal> {
     Ok((now_ms / 1000.0) as i64)
 }
 
+/// Returns the session fields that the handler can write, directly or through
+/// its state. The state is known by its type, since a page can lack an input
+/// that only the server binds.
+fn session_writes(plan: &ExecutablePlan, def: &HandlerDef) -> PlanKeys<FieldUse> {
+    let effects = &def.effects;
+    let mut writes = effects.writes.iter().cloned().collect::<Vec<_>>();
+    for (param, fields) in &effects.writes_through_parameters {
+        let input = def.state.get(param).and_then(|id| plan.inputs.get(id));
+        let Some(TypeDef::Reference {
+            kind: RefKind::Writable { row_type, .. } | RefKind::RowRef { row_type },
+        }) = input.and_then(|input| plan.types.get(input.ty.0 as usize))
+        else {
+            continue;
+        };
+        for (&relation, target) in &plan.relations {
+            if target.row_type == *row_type {
+                writes.extend(fields.iter().map(|&field| FieldUse { relation, field }));
+            }
+        }
+    }
+    writes
+        .into_iter()
+        .filter(|field| plan.relations[&field.relation].scope == Scope::PerSession)
+        .collect()
+}
+
 fn writes_session(plan: &ExecutablePlan, def: &HandlerDef, world: &World) -> bool {
     let effects = &def.effects;
     let session_row = |id: &RelationId| plan.relations[id].scope == Scope::PerSession;
@@ -2444,7 +2633,7 @@ fn session_reset(
     id: HandlerId,
     world: &World,
     fields: &PlanTable<u32, Datum>,
-    public: &TimedLabel,
+    labels: &LabelDictionary,
 ) -> Option<(crate::RowKey, FieldId)> {
     let handler = &plan.handlers[&id];
     let body = &plan.functions[handler.function.0 as usize].body;
@@ -2481,7 +2670,7 @@ fn session_reset(
         body.parameters.len(),
         &body.instructions[..=last],
         fields,
-        public,
+        labels,
     )?;
     let input = handler.state.get(&reference)?;
     let (key, field) = world.inputs.get(input)?;
@@ -2497,7 +2686,7 @@ fn terminal_assignment(
     arity: usize,
     instructions: &[Instruction],
     fields: &PlanTable<u32, Datum>,
-    public: &TimedLabel,
+    labels: &LabelDictionary,
 ) -> Option<(ParameterId, ConstantId)> {
     #[derive(Clone, Copy)]
     enum Source {
@@ -2512,7 +2701,7 @@ fn terminal_assignment(
         instructions: &[Instruction],
         mut values: Vec<Source>,
         fields: &PlanTable<u32, Datum>,
-        public: &TimedLabel,
+        labels: &LabelDictionary,
     ) -> Result<Option<Assignment>, ()> {
         let mut last = None;
         for i in instructions {
@@ -2523,7 +2712,7 @@ fn terminal_assignment(
                     return Err(());
                 }
                 let args = arm.arguments.iter().copied().map(source).collect();
-                visit(&arm.body.instructions, args, fields, public)
+                visit(&arm.body.instructions, args, fields, labels)
             };
             let mut result = Source::Unknown;
             match &i.operation {
@@ -2532,7 +2721,7 @@ fn terminal_assignment(
                     if matches!(source(*row), Source::Parameter(ParameterId(0))) =>
                 {
                     if let Some(value) = fields.get(&field.0)
-                        && value.label == *public
+                        && labels.is_public(&value.label)
                         && let Value::Bool(flag) = *value.value
                     {
                         result = Source::Boolean(flag);
@@ -2563,7 +2752,7 @@ fn terminal_assignment(
                         &body.instructions,
                         vec![Source::Unknown; body.parameters.len()],
                         fields,
-                        public,
+                        labels,
                     )?;
                 }
                 Operation::FieldSet { reference, value } => {
@@ -2585,7 +2774,7 @@ fn terminal_assignment(
     let parameters = (0..arity)
         .map(|i| Source::Parameter(ParameterId(i as u32)))
         .collect();
-    visit(instructions, parameters, fields, public)
+    visit(instructions, parameters, fields, labels)
         .ok()
         .flatten()
 }
@@ -2927,6 +3116,50 @@ mod tests {
     }
 
     #[test]
+    fn a_handler_writes_the_session_fields_of_its_state_whether_or_not_a_page_binds_them() {
+        use crate::browser_fixture as fixture;
+
+        let mut plan = fixture::fixture();
+        let (input, param) = (InputId(0), ParameterId(1));
+        let ty = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Reference {
+            kind: RefKind::Writable {
+                row_type: fixture::ROW,
+                field: fixture::COUNT,
+            },
+        });
+        plan.inputs.insert(
+            input,
+            InputDef {
+                ty,
+                kind: InputKind::Reference {
+                    reads: Default::default(),
+                    writes: [fixture::COUNT].into(),
+                },
+                default: None,
+                requires_integrity: None,
+                wish: None,
+                scope: None,
+            },
+        );
+        let def = plan.handlers.get_mut(&fixture::HANDLER).unwrap();
+        def.state.insert(param, input);
+        def.effects = EffectSummary {
+            writes_through_parameters: [(param, [fixture::COUNT].into())].into(),
+            ..Default::default()
+        };
+        let writes =
+            |plan: &ExecutablePlan| session_writes(plan, &plan.handlers[&fixture::HANDLER]);
+        assert!(writes(&plan).is_empty());
+        plan.relations.get_mut(&fixture::REL).unwrap().scope = Scope::PerSession;
+        let count = FieldUse {
+            relation: fixture::REL,
+            field: fixture::COUNT,
+        };
+        assert_eq!(writes(&plan), [count].into());
+    }
+
+    #[test]
     fn confirmed_submission_reuses_only_a_current_paint() {
         use crate::browser_fixture as fixture;
 
@@ -3093,18 +3326,22 @@ mod tests {
         };
         let mut labels = LabelDictionary::new();
         let public = labels.public();
-        let private = labels
-            .intern(commonfabric_core_kernel::Label {
-                confidentiality: vec![vec![Atom::User("Ada".into())]],
-                integrity: vec![],
-            })
-            .unwrap();
+        let author = supplied_label("Ada".into());
+        let authored = labels.intern(author.clone()).unwrap();
+        let private = [vec![], author.integrity].map(|integrity| {
+            let confidentiality = vec![vec![Atom::User("Ada".into())]];
+            let label = commonfabric_core_kernel::Label {
+                confidentiality,
+                integrity,
+            };
+            labels.intern(label).unwrap()
+        });
         let run = |erase, thread, label| {
             let event = PlanTable::from([
                 (0, Datum::new(Value::Bool(erase), label)),
                 (1, Datum::new(Value::Bool(thread), public.clone())),
             ]);
-            terminal_assignment(body.parameters.len(), &body.instructions, &event, &public)
+            terminal_assignment(body.parameters.len(), &body.instructions, &event, &labels)
         };
         assert_eq!(
             run(false, false, public.clone()),
@@ -3114,7 +3351,13 @@ mod tests {
             run(false, true, public.clone()),
             Some((ParameterId(2), ConstantId(4)))
         );
+        assert_eq!(
+            run(false, true, authored),
+            Some((ParameterId(2), ConstantId(4)))
+        );
         assert_eq!(run(true, true, public.clone()), None);
-        assert_eq!(run(false, false, private), None);
+        for private in private {
+            assert_eq!(run(false, false, private), None);
+        }
     }
 }

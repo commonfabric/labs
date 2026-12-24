@@ -515,6 +515,67 @@ export const select = test("reads the selected board", t=>{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// Ada wrote the note in one instance, and another one reads it: from a list of
+/// texts, as a single value, and as one that a condition chose which only Ada may
+/// read. A text that the first instance changed is nobody's.
+#[test]
+fn a_text_that_another_instance_shows_keeps_its_author() {
+    let board = r#"import {handler, pattern, type AuthoredByCurrentUser, type Default, type PatternState, type PerUser, type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+interface Note { text: AuthoredByCurrentUser<WriteAuthorizedBy<string, typeof add>> }
+type State = { notes: Default<Note[], []>; open: PerUser<Default<boolean, true>> };
+const add = handler<{ text: string }, State>(({ text }, s) => { s.notes.push({ text }); });
+export const Board = pattern((s: PatternState<State>) => ({
+  add: add(s),
+  texts: s.notes.map(note => note.text),
+  latest: s.notes.at(0)?.text ?? "",
+  chosen: s.open ? s.notes.at(0)?.text ?? "" : "",
+  changed: `${s.notes.at(0)?.text ?? ""}!`,
+}));"#;
+    let app = r#"import {handler, pattern, principalOf, type Default, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+type Board = InstanceRef<{ texts: string[]; latest: string; chosen: string; changed: string }>;
+type State = { boards: Default<{ board: Board }[], []> };
+const link = handler<{ board: Board }, State>(({ board }, s) => { s.boards.push({ board }); });
+export const App = pattern((s: PatternState<State>) => ({
+  link: link(s),
+  listed: s.boards.map(({ board }) => principalOf(board.texts.at(0), "authored-by") !== undefined),
+  latest: s.boards.map(({ board }) => principalOf(board.latest, "authored-by") !== undefined),
+  chosen: s.boards.map(({ board }) => principalOf(board.chosen, "authored-by") !== undefined),
+  changed: s.boards.map(({ board }) => principalOf(board.changed, "authored-by") !== undefined),
+}));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./app.ts";
+import {Board} from "./board.ts";
+export const kept = test("keeps the author of a text of another instance", t => {
+  const ada = t.owner("Ada");
+  const board = Board({});
+  const app = App({});
+  return [
+    ada.sends(board.add, { text: "note" }),
+    ada.sends(app.link, { board }),
+    ada.sees(app.latest, [true]),
+    ada.sees(app.changed, [false]),
+    ada.sees(app.listed, [true]),
+    ada.sees(app.chosen, [true]),
+  ];
+});"#;
+    let plan = compile_test_bundle(&CompileRequest {
+        entry: "main.test.ts".into(),
+        modules: [
+            ("main.test.ts".into(), test.into()),
+            ("board.ts".into(), board.into()),
+            ("app.ts".into(), app.into()),
+        ]
+        .into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        edits: Default::default(),
+        limits: Default::default(),
+    })
+    .unwrap();
+    let report = run_test_plan(&plan, 4786, None);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 // XSPACE-47. An instance that a handler creates answers the same reads as one
 // bound at setup.
 #[test]
@@ -684,6 +745,74 @@ ada.sends(main.open,{{text:"Late"}}){steps}"#
         );
         assert!(report.contains("PASS"), "{looped}: {report}");
     }
+}
+
+// A server refuses the same creation.
+#[test]
+fn a_creation_that_names_no_reader_is_refused() {
+    let main = r#"import {handler, pattern, UI, type Confidential, type Default, type InstanceRef, type PatternState, type Principal, type UserRole} from "@commonfabric/pattern-language";
+type Letter = { readers: Principal[]; text: Confidential<string, readonly [UserRole<"readers">]> };
+type Card = { title: string };
+export const Letters = pattern((s: PatternState<Letter>) => ({ title: "Letter", [UI]: <p>{s.text}</p> }));
+type State = { cards: Default<{ card: InstanceRef<Card> }[], []> };
+const write = handler<{ alone: boolean }, State>(({ alone }, s, { issuer }) => {
+  const card: InstanceRef<Card> = Letters({ readers: alone ? [] : [issuer], text: "Hello" });
+  s.cards.push({ card });
+});
+export const App = pattern((s: PatternState<State>) => ({ write: write(s), titles: s.cards.map(row => row.card.title) }));"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const letters = test("letters", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sends(app.write, { alone: true }).refused("invalid"),
+    ada.sees(app.titles, []),
+    ada.sends(app.write, { alone: false }),
+    ada.sees(app.titles, ["Letter"]),
+  ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+// A function in a handler creates the instance of the call that runs.
+#[test]
+fn a_function_in_a_handler_creates_an_instance() {
+    let create = r#"const bakery:Ref=Bakery({name:"Rye",reviews:[{text}]});
+    s.bakeries.push({bakery});"#;
+    let push = r#"const add=(name:string)=>{const bakery:Ref=Bakery({name,reviews:[{text}]});s.bakeries.push({bakery});};"#;
+    let give = r#"const make=(name:string):Ref=>{const bakery:Ref=Bakery({name,reviews:[{text}]});return bakery;};"#;
+    let run = |body: String, steps: &str| {
+        let edit = |main: String| {
+            assert!(main.contains(create));
+            main.replace(create, &body)
+        };
+        let report = bakery_test(edit, r#"name:"Rye",reviews:[{text}]"#, steps);
+        assert!(report.contains("PASS"), "{body}: {report}");
+    };
+    let one = r#"ada.sends(main.open,{text:"Good"}),ada.sees(main.lines,["Rye 1: Good 3 -"])"#;
+    run(format!(r#"{push}add("Rye");"#), one);
+    run(
+        format!(r#"{give}s.bakeries.push({{bakery:make("Rye")}});"#),
+        one,
+    );
+    run(
+        format!(
+            r#"{push}for(const name of ["Oat","Rye"]){{if(name==="Rye"){{add(name);break;}}}}"#
+        ),
+        one,
+    );
+    run(
+        format!(r#"{push}if(text==="Good")add("Rye");else add("Oat");"#),
+        r#"ada.sends(main.open,{text:"Good"}),ada.sends(main.open,{text:"Fair"}),
+ada.sees(main.lines,["Rye 1: Good 3 -","Oat 1: Fair 3 -"])"#,
+    );
+    // One event can create only one instance.
+    run(
+        format!(r#"{push}add("Rye");add("Oat");"#),
+        r#"ada.sends(main.open,{text:"Good"}).refused("policy"),ada.sees(main.lines,[])"#,
+    );
 }
 
 // A `null` stays apart from a value and from a missing one.
@@ -1030,6 +1159,35 @@ export const loops = test("loops", t => {
     ada.sees(app.out, "nothing"),
     ada.sends(app.go, { text: "ab" }),
     ada.sees(app.out, "b..-b,v,x,y,zyyy"),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_view_calls_a_generic_function_with_several_type_arguments() {
+    let main = r##"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type State = { items: Default<{ name: string | null; count: number }[], []> };
+function test<T>(value: T): string { return value ? "yes" : "no"; }
+const add = handler<{ name: string | null; count: number }, State>(({ name, count }, s) => { s.items.push({ name, count }); });
+export const App = pattern((s: PatternState<State>) => ({
+  add: add(s),
+  size: test<string | null>(null) + test<number>(s.items.length),
+  lines: s.items.map((item) => test<string | null>(item.name) + test<number>(item.count)),
+  [UI]: <ul>{s.items.map((item) => <li>{test<string | null>(item.name)} {test<number>(item.count)}</li>)}</ul>,
+}));"##;
+    let tests = r##"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const shows = test("shows", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sees(app.size, "nono"),
+    ada.sends(app.add, { name: null, count: 1 }),
+    ada.sends(app.add, { name: "a", count: 0 }),
+    ada.sees(app.size, "noyes"),
+    ada.sees(app.lines, ["noyes", "yesno"]),
   ];
 });"##;
     let report = list_test(main, tests);

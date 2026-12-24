@@ -468,11 +468,21 @@ fn calls_use_their_own_arguments_and_alias_writes_invalidate_guards() {
     }
 }
 
+/// A case that equals `true` says that its field is true. One that equals
+/// `false` says the opposite.
+#[test]
+fn a_case_remembers_a_field_only_in_a_switch_on_true() {
+    for (value, expected) in [("true", Outcome::Allowed), ("false", Outcome::Mixed)] {
+        let r = report(&format!(
+            "let n=0; switch({value}){{case s.gate: n=s.secret; break; default:}} if(s.gate){{}}else{{s.visible=n;}}"
+        ));
+        assert_eq!(r.writes[0].outcome, expected, "{value}");
+    }
+}
+
 #[test]
 fn an_unsupported_sibling_can_leave_a_checked_body_to_explain() {
-    let mut req = request(
-        "switch(s.gate ? 'on' as const : 'off' as const){case 'on':return;case 'off':return;}",
-    );
+    let mut req = request("let count=0;const all=[count++];");
     let source = req.modules.get_mut("main.tsx").unwrap();
     *source=source.replace("export const App","const save=handler<void,State>((_,s)=>{s.visible=s.gate?s.secret:1;});export const App")
         .replace("copy:copy(s)","copy:copy(s),save:save(s)");

@@ -33,6 +33,16 @@ const PLAN_CHANGES: &[&str] = &[
     "The lock names requests and applied references by what holds them.",
     "A handler takes no state field that it does not use.",
     "A private value is refused for a component property that takes public data only.",
+    "A search over a filtered or mapped collection can read an index.",
+    "An editor can be bound to a private text.",
+    "A request or an event on a page can read a whole list and a wished input.",
+    "A `switch` takes a plain string or number, and any statement can return.",
+    "Each call of a generic function has the types of its own type arguments.",
+    "The lock names searches, required integrity and the instances of a handler.",
+    "A row can use more shared values than a function has parameters.",
+    "A function in a handler can create an instance.",
+    "The lock names the `fetch` calls of a handler.",
+    "A request that only a function with a parameter reads has a query of its own. [refused]",
 ];
 
 /// The compiler's version. A higher one is a later compiler.

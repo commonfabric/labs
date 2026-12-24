@@ -1,7 +1,8 @@
 /**
- * Compiles the patterns of the base commit with that commit's compiler and
- * with this checkout's, and reports how the plans differ. The source is the
- * same on both sides, so every difference comes from the compiler.
+ * Compiles the patterns of the base commit, and those of the language survey
+ * that tests install, with that commit's compiler and with this checkout's,
+ * and reports how the plans differ. The source is the same on both sides, so
+ * every difference comes from the compiler.
  *
  * A difference fails nothing by itself. A compiler change may relax a label,
  * and a reviewer has to see that it does. The task fails where it cannot
@@ -160,12 +161,42 @@ async function compareEntry(
   return { ...nothing, ...found, ...relocked };
 }
 
+const SURVEY_DIR = "base/pattern-language/survey";
+
+/** The directories to compare. The compiler refuses the rest of the survey. */
+const SURVEYED = [
+  "chat-extensions",
+  "fabrichat",
+  "home",
+  "lunch-poll",
+  "topics",
+];
+
+/** Lists the entries of the language survey in the source tree at `root`. */
+async function surveyEntries(root: string): Promise<RowEntry[]> {
+  const entries = [];
+  for (const name of SURVEYED) {
+    const dir = join(SURVEY_DIR, name);
+    if (!await exists(join(root, dir))) continue;
+    for await (const { name } of Deno.readDir(join(root, dir))) {
+      // The interfaces hold no pattern. The entries import them.
+      if (!/\.tsx?$/.test(name) || name === "interfaces.ts") continue;
+      const file = join(dir, name);
+      entries.push({ file, args: ["--compile", join(root, file)] });
+    }
+  }
+  return entries;
+}
+
 /** Compares every entry of the source tree at `root`. */
 export async function compareRowPlans(
   root: string,
   compilers: Compilers,
 ): Promise<Compared[]> {
-  const { entries } = await rowEntries(root);
+  const entries = [
+    ...(await rowEntries(root)).entries,
+    ...await surveyEntries(root),
+  ];
   const temp = await Deno.makeTempDir({ prefix: "row-plans-" });
   try {
     const compared: Compared[] = [];
@@ -264,8 +295,8 @@ export function report(
     "## Plans of unchanged patterns",
     "",
     `The compilers of \`${base}\` and of this change compiled the ` +
-    `${compared.length} entries under \`${ROW_PATTERNS_DIR}/\` as they are ` +
-    `at that commit. ${
+    `${compared.length} entries under \`${ROW_PATTERNS_DIR}/\` and ` +
+    `\`${SURVEY_DIR}/\` as they are at that commit. ${
       found.length === 0
         ? "Every plan is the same."
         : `The plans of ${changed.length} differ.`

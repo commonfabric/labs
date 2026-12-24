@@ -844,7 +844,7 @@ impl<'a> Schema<'a> {
 
     pub fn relations_and_inputs(&self) -> Check {
         for (&id, relation) in &self.plan.relations {
-            self.layout(relation)?;
+            self.layout(id, relation)?;
             for (&field, def) in &relation.fields {
                 if def.storage != StorageClass::Presence {
                     continue;
@@ -1068,7 +1068,7 @@ impl<'a> Schema<'a> {
         }
     }
 
-    fn layout(&self, relation: &RelationDef) -> Check {
+    fn layout(&self, id: RelationId, relation: &RelationDef) -> Check {
         let row = self.row(relation.row_type)?;
         for (&id, ty) in row {
             let slot = relation.fields.get(&id).ok_or(InvalidFieldLayout)?;
@@ -1250,7 +1250,7 @@ impl<'a> Schema<'a> {
                             InvalidRelationShape,
                         )?;
                     }
-                    self.index_filter(*filter, relation.row_type)?;
+                    self.index_filter(*filter, id, relation.row_type)?;
                 }
                 IndexDef::Vector { key, filter, .. } => {
                     require(
@@ -1260,7 +1260,7 @@ impl<'a> Schema<'a> {
                         ),
                         InvalidRelationShape,
                     )?;
-                    self.index_filter(*filter, relation.row_type)?;
+                    self.index_filter(*filter, id, relation.row_type)?;
                 }
                 IndexDef::Search {
                     key,
@@ -1269,9 +1269,8 @@ impl<'a> Schema<'a> {
                     spec,
                     ..
                 } => {
-                    self.index_filter(*filter, relation.row_type)?;
-                    let (params, result) = self.durable_pure(*key)?;
-                    require(params == [relation.row_type], FunctionSignature)?;
+                    self.index_filter(*filter, id, relation.row_type)?;
+                    let result = self.index_function(*key, id, relation.row_type)?;
                     match spec {
                         SearchSpec::Text { weights, .. } => {
                             require(
@@ -1296,24 +1295,8 @@ impl<'a> Schema<'a> {
                     }
                     self.charge(parts.len())?;
                     for &key in parts {
-                        let (params, result) = self.durable_pure(key)?;
-                        require(
-                            params == [relation.row_type] && self.equality_key(result)?,
-                            InvalidRelationShape,
-                        )?;
-                    }
-                    for function in [Some(*key), *filter]
-                        .into_iter()
-                        .flatten()
-                        .chain(parts.iter().copied())
-                    {
-                        let reads = &self.function(function)?.effects.reads;
-                        require(
-                            reads.inputs.is_empty()
-                                && reads.through_parameters.is_empty()
-                                && reads.queries.is_empty(),
-                            UndeclaredRead,
-                        )?;
+                        let result = self.index_function(key, id, relation.row_type)?;
+                        require(self.equality_key(result)?, InvalidRelationShape)?;
                     }
                 }
                 IndexDef::Inverse { reference } => {
@@ -1331,13 +1314,32 @@ impl<'a> Schema<'a> {
         Ok(())
     }
 
-    fn index_filter(&self, id: Option<FunctionId>, row: TypeId) -> Check {
+    /// Checks a function that decides how an index holds a row. The index is
+    /// written from that row alone, so the function can read nothing else.
+    fn index_function(&self, id: FunctionId, relation: RelationId, row: TypeId) -> Check<TypeId> {
+        let (params, result) = self.durable_pure(id)?;
+        let [param] = params else {
+            return Err(FunctionSignature);
+        };
+        let stored = matches!(
+            self.ty(*param)?,
+            TypeDef::Reference { kind: RefKind::RowRef { row_type } } if *row_type == row
+        );
+        require(*param == row || stored, FunctionSignature)?;
+        let mut charged = Ok(());
+        let fields = self.plan.row_fields(id, relation, |work| {
+            charged = self.charge(work);
+            charged.is_ok()
+        });
+        charged?;
+        require(fields.is_some(), UndeclaredRead)?;
+        Ok(result)
+    }
+
+    fn index_filter(&self, id: Option<FunctionId>, relation: RelationId, row: TypeId) -> Check {
         if let Some(id) = id {
-            let (params, result) = self.durable_pure(id)?;
-            require(
-                params == [row] && matches!(self.ty(result)?, TypeDef::Bool),
-                FunctionSignature,
-            )?;
+            let result = self.index_function(id, relation, row)?;
+            require(matches!(self.ty(result)?, TypeDef::Bool), FunctionSignature)?;
         }
         Ok(())
     }
