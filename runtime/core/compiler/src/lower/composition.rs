@@ -1188,10 +1188,7 @@ impl<'a> Lower<'a, '_> {
                     .get(&format!("input:{}.{}", app.target, name))
                     .ok_or_else(|| f.fail("unknown pattern input"))?,
             );
-            self.arguments
-                .entry(input)
-                .or_default()
-                .extend(value.trace.iter().chain(&f.branch).cloned());
+            self.pass(f, input, &value)?;
             captures.insert(input, capture);
             if values.insert(name, value).is_some() {
                 return Err(f.fail("duplicate library input"));
@@ -1221,6 +1218,7 @@ impl<'a> Lower<'a, '_> {
             element: None,
         });
         let ty = self.scalar(&Ty::Record(app.inputs.into()))?;
+        self.separate(&f.file, values.values().map(|value| &value.trace))?;
         let input = self.value_record(f, ty, &values.into_values().collect::<Vec<_>>());
         let prior = std::mem::replace(&mut f.file, file);
         let env = std::mem::take(&mut f.env);

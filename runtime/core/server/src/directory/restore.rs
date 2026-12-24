@@ -1371,6 +1371,24 @@ pub(super) fn unpin_issues(database: &Path, targets: &[EventTarget]) -> HostResu
     Ok(())
 }
 
+/// Gives up the pin of an event that waits for a space. If a later change takes
+/// the place of this cause meanwhile, the evaluation for that change can send
+/// the event.
+pub(super) fn unpin_issue(database: &Path, cause: i64, target: EventTarget) -> HostResult<()> {
+    let mut db = space_writer(database)?;
+    let tx = db.transaction()?;
+    let key = target.encode();
+    if tx.execute(
+        "DELETE FROM queued_issues WHERE target=? AND cause=?",
+        params![key, cause],
+    )? == 1
+    {
+        tx.execute("DELETE FROM issue_writers WHERE target=?", [key])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Records that a chain waits for the answers to `requests`. `began` says who
 /// began it, and an act of that person counts more than a time that runs as them.
 /// A request is named by its stored response, or by the random seed of the event
