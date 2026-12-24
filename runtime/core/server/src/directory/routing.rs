@@ -1177,17 +1177,18 @@ pub(super) struct RuleWriter {
     pub session: Option<SpaceId>,
     pub proof: Option<commonfabric_core_store::space::Provenance>,
     /// How many firings of rules led to the act already, where a session that
-    /// works on a request of an `agent` call did it (VIEW-70). A stored writer
-    /// without it has none.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    /// works on a request of an `agent` call did it (VIEW-70).
+    #[serde(default)]
     pub hops: u32,
 }
 
-fn is_zero(hops: &u32) -> bool {
-    *hops == 0
-}
-
 impl RuleWriter {
+    /// The bytes that are stored. They name the fields, because a release that
+    /// does not know one of them skips it then, and refuses a longer list.
+    pub(super) fn encode(&self) -> HostResult<Vec<u8>> {
+        Ok(rmp_serde::to_vec_named(self)?)
+    }
+
     pub(super) fn new(actor: PrincipalId, peer: Option<&Peer>) -> Self {
         Self {
             actor,
@@ -15025,18 +15026,32 @@ export const Form=pattern((s:PatternState<State>)=>({
         check_local_retry(LocalRetry::Live, Call::Agent).await
     }
 
-    /// Releases before and after this one can read the same store.
+    /// A server of an earlier release reads the queued rules of all spaces when
+    /// it starts, and it can start again with the files of this one.
     #[test]
-    fn a_writer_without_a_count_has_three_stored_fields() -> HostResult<()> {
-        let mut writer = RuleWriter::ended(PrincipalId([1; 32]));
-        writer.session = Some([2; 32]);
-        let fields = (&writer.actor, &writer.session, &writer.proof);
-        let stored = rmp_serde::to_vec(&fields)?;
-        assert_eq!(rmp_serde::to_vec(&writer)?, stored);
-        assert_eq!(rmp_serde::from_slice::<RuleWriter>(&stored)?.hops, 0);
-        writer.hops = 5;
-        let stored = rmp_serde::to_vec(&writer)?;
-        assert_eq!(rmp_serde::from_slice::<RuleWriter>(&stored)?.hops, 5);
+    fn an_older_server_reads_a_stored_writer_with_a_count() -> HostResult<()> {
+        use commonfabric_core_store::space::Provenance;
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Older {
+            actor: PrincipalId,
+            session: Option<SpaceId>,
+            proof: Option<Provenance>,
+        }
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect_run(&host, (AuthorityCase::DelegateWriter, 2), 5);
+        let mut writer = RuleWriter::new(peer.session.principal, Some(&peer));
+        assert_eq!(writer.hops, 5);
+        assert!(writer.session.is_some() && writer.proof.is_some());
+
+        let older: Older = rmp_serde::from_slice(&writer.encode()?)?;
+        assert!(older.actor == writer.actor);
+        assert!(older.session == writer.session);
+        assert!(older.proof == writer.proof);
+
+        let newer: RuleWriter = rmp_serde::from_slice(&rmp_serde::to_vec(&older)?)?;
+        assert_eq!(newer.hops, 0);
+        writer.hops = 0;
+        assert!(newer == writer);
         Ok(())
     }
 

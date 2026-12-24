@@ -97,7 +97,7 @@ which exists without an entry. The space instance shows it:
 
 | View or verb | Meaning |
 | --- | --- |
-| `requests` | The requests of the person who looks, each with its label: prompt, inputs, state, lease, progress, result. With `all`, the list of the person's requests in every space of this server that the session covers: space, request and state |
+| `requests` | The requests of the person who looks, each with its label: prompt, inputs, count (VIEW-70), state, lease, progress, result. With `all`, the list of the person's requests in every space of this server that the session covers: space, request and state |
 | `claim-request` | Takes a request that waits or whose lease has ended. 30 seconds by default, at most 5 minutes |
 | `renew-request`, `report-request`, `settle-request` | Only for the session key that holds the lease |
 | `cancel-request` | Ends a request that waits or runs. The first of this and `settle-request` to commit stands |
@@ -212,7 +212,9 @@ can use private notes with no setup. +400 −900. Depends on 5, labs#11075, plan
   states (before plan 3, `write_bound`) to the label of the request. It and
   `claim-request` go through `restore::mirror`, as attempts do.
 - The worker and `cf agent` use them. The worker follows one list for each
-  server and records a run in Home by an ordinary verb.
+  server and records a run in Home by an ordinary verb. It states the count of
+  the request (`AgentPayload::hops`) when it opens the sessions of the run, as
+  it does with the queue, so that agents cannot start each other without end.
 - The connector stops writing pattern rows. `progress_marker` and `finish_agent`
   in `event/issues.rs` read the outbox. _Removed:_ `Harness`,
   `register_harness`, `open_request`, `announce`, `stage_notice`,

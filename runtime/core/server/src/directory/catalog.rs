@@ -1074,7 +1074,7 @@ impl Catalog {
         if targets.is_empty() {
             return Ok(());
         }
-        let bytes = rmp_serde::to_vec(writer)?;
+        let bytes = writer.encode()?;
         let mut db = self.db();
         let tx = db.transaction()?;
         for target in targets {
@@ -1117,7 +1117,7 @@ impl Catalog {
                 cut.source,
                 cut.generation,
                 cut.position,
-                rmp_serde::to_vec(writer)?,
+                writer.encode()?,
                 depth
             ],
             |row| row.get(0),

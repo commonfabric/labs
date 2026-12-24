@@ -1087,7 +1087,7 @@ pub(super) fn stage_engine_intent(
         params![
             head.generation,
             head.space_position,
-            rmp_serde::to_vec(writer)?,
+            writer.encode()?,
             rmp_serde::to_vec(targets)?
         ],
     )?;
