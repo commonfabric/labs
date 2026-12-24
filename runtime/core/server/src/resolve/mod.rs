@@ -10,6 +10,7 @@ pub(crate) use session::{
 use crate::{
     HostResult,
     auth::{did, parse_did},
+    plans::verified::{SpacePlans, declared},
 };
 use commonfabric_core_abi::resolve::{ExportKind, Kind, Resolved};
 use commonfabric_core_address::{Address, Authority, Entity, parse_strict};
@@ -45,6 +46,8 @@ pub(crate) struct PathReader<'a> {
     /// The DID that stands for the reader in a policy.
     name: String,
     admits: Admits<'a>,
+    /// The plans that the server keeps for the space.
+    plans: Option<&'a SpacePlans>,
     /// The step from each wrapper that a path has left through its input.
     steps: std::cell::RefCell<BTreeMap<Identifier, Option<Step>>>,
 }
@@ -54,8 +57,15 @@ impl<'a> PathReader<'a> {
         Self {
             name,
             admits,
+            plans: None,
             steps: Default::default(),
         }
+    }
+
+    /// Uses the plans that are already checked instead of decoding them.
+    pub(crate) fn with_plans(mut self, plans: &'a SpacePlans) -> Self {
+        self.plans = Some(plans);
+        self
     }
 
     /// The label of an input, if this person may read it: the audiences of its
@@ -264,7 +274,16 @@ impl PathReader<'_> {
             return Ok(Some((Label::default(), true)));
         }
         let mut labels = LabelStore::open(store)?;
-        let roles = store.read(|s| inputs::policy_roles(s, &mut labels, &policies, bindings))?;
+        let roles = store.read(|s| {
+            let plan = |hash| {
+                let bytes = s.plan_bytes(hash)?;
+                Ok(bytes.and_then(|bytes| match self.plans {
+                    Some(plans) => plans.declared_in_snapshot(hash, &bytes),
+                    None => declared(hash, &bytes),
+                }))
+            };
+            inputs::policy_roles(s, &mut labels, &policies, bindings, plan)
+        })?;
         Ok(roles.and_then(|roles| self.input_label(&policies, &roles, class, &labels)))
     }
 }

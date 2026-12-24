@@ -2,7 +2,7 @@
 //! its compiler lock. Collection occurrences are minted inside the writer turn.
 
 use super::*;
-use crate::{exec_core, protocol::ReasonClass, resolve::Passed};
+use crate::{exec_core, plans::verified::Declared, protocol::ReasonClass, resolve::Passed};
 use commonfabric_core_exec::space_instance::{
     AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
 };
@@ -709,11 +709,13 @@ pub(crate) fn current(policies: &[&PolicyDef], references: &References, time: u6
 
 /// The members of the roles that these policies use. None if a role is not bound,
 /// has expired or has no members at this snapshot, or if not everyone may know them.
+/// `plan` returns the plan of an instance that supplies one, as in [`reference`].
 pub(crate) fn policy_roles(
     snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
     labels: &mut LabelStore,
     policies: &[&PolicyDef],
     bindings: &BTreeMap<InputId, Binding>,
+    plan: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
 ) -> commonfabric_core_store::binding::Result<Option<BTreeMap<InputId, Vec<String>>>> {
     let used = || policy_parameters(policies.iter().copied());
     let mut references = References::new();
@@ -724,7 +726,7 @@ pub(crate) fn policy_roles(
         let Some(binding) = bindings.get(input) else {
             return Ok(None);
         };
-        if let Some(role) = reference(snapshot, labels, binding, |_| true)? {
+        if let Some(role) = reference(snapshot, labels, binding, &plan, |_| true)? {
             references.insert(*input, role);
         }
     }
@@ -792,11 +794,13 @@ impl Reference {
     }
 }
 
-/// Resolves the source at the reader's snapshot.
+/// Resolves the source at the reader's snapshot. `plan` returns the plan that the
+/// source instance runs. It is asked for every link, so it should not decode one.
 pub(crate) fn reference(
     snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
     labels: &mut LabelStore,
     binding: &Binding,
+    plan: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
     live: impl Fn(Id) -> bool,
 ) -> commonfabric_core_store::binding::Result<Option<Reference>> {
     use commonfabric_core_store::labels::LabelPosition;
@@ -821,6 +825,17 @@ pub(crate) fn reference(
         || stored.partition != 0
         || stored.reference_labels.contains_key(&edge.field)
     {
+        return Ok(None);
+    }
+    // Each person or session has its own value of such a field, and a link has
+    // one value for every reader.
+    let column = FieldUse {
+        relation: key.relation,
+        field: FieldId(edge.field),
+    };
+    let personal =
+        plan(src.plan)?.is_none_or(|plan| plan.interface.field_scopes.contains_key(&column));
+    if personal {
         return Ok(None);
     }
     Ok((|| {

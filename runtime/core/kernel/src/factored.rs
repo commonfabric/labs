@@ -246,18 +246,17 @@ impl FactoredLabel {
         &self,
         records: &[crate::ModulePolicy],
         facts: &[Atom],
-    ) -> Option<Cow<'_, Self>> {
+    ) -> Result<Cow<'_, Self>, crate::ExchangeFailure> {
         if !self.has_module_policy() {
-            return Some(Cow::Borrowed(self));
+            return Ok(Cow::Borrowed(self));
         }
         let label = crate::decisions::exchange::evaluate_exchange_rules(
             &self.plain,
             facts,
             records,
             crate::DEFAULT_EXCHANGE_FUEL,
-        )
-        .ok()?;
-        Some(Cow::Owned(Self::canonicalize(
+        )?;
+        Ok(Cow::Owned(Self::canonicalize(
             label,
             self.exchange_units.clone(),
         )))

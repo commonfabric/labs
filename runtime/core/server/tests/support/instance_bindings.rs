@@ -1,10 +1,14 @@
 //! Directory instances opened by browser clients in a space with multiple bindings.
 
 use super::*;
+use super::{cross_space_verbs::refused, observations::created};
 use commonfabric_core_compiler::PlanLock;
-use commonfabric_core_ir::{identity::Id, plan::HandlerId};
+use commonfabric_core_ir::{
+    identity::Id,
+    plan::{HandlerId, LineageId, RelationId},
+};
 use commonfabric_core_kernel::{Atom, Label};
-use commonfabric_core_store::{binding::Store, labels::LabelStore};
+use commonfabric_core_store::{binding::Store, labels::LabelStore, schema};
 
 const LIST: &str = r#"
 import {pattern,type PatternState,UI} from "@commonfabric/pattern-language";
@@ -363,6 +367,71 @@ impl FieldReference {
     }
 }
 
+/// The field that a linked input reads.
+pub(super) struct FieldSource {
+    pub instance: [u8; 32],
+    pub relation: u32,
+    pub row: [u8; 32],
+    pub field: u32,
+}
+
+/// Creates an instance of `page` whose input `title` is linked to a field, in
+/// the store of a space that no server has open.
+fn linked_instance(
+    store: Store,
+    page: &PlanLock,
+    label: Label,
+    source: FieldSource,
+) -> (core::SpaceInstance, [u8; 32]) {
+    use commonfabric_core_ir::plan::InputId;
+    use commonfabric_core_store::instances::{Binding, Link, Source};
+    let local = *page
+        .fields
+        .values()
+        .find_map(|fields| fields.active.get("title"))
+        .unwrap();
+    let mut space = core::SpaceInstance::open(store, true).unwrap();
+    let link = Binding {
+        source: Source::Reference(Link {
+            instance: source.instance,
+            relation: source.relation,
+            row: source.row,
+            field: source.field,
+            label: space.admin_class(label).unwrap(),
+            supplier: 0,
+            writable: false,
+        }),
+        fields: [(local, source.field)].into(),
+        allow_skip: false,
+    };
+    let input = InputId(page.exports.active["input:entry#Page.title"]);
+    let session = core::Session {
+        principal: PrincipalId(id(1)),
+        session_signing_key: id(1),
+        acts_for: false,
+    };
+    let view = space
+        .instantiate_event(
+            session,
+            lineage(page),
+            &[(input, link)].into(),
+            false,
+            now() as i64,
+            Some((&[4; 32], 6)),
+        )
+        .unwrap();
+    (space, *view.instance_id.as_bytes())
+}
+
+fn lineage(lock: &PlanLock) -> LineageId {
+    LineageId(hex::decode(&lock.lineage).unwrap().try_into().unwrap())
+}
+
+pub(super) const LINKED_TITLE: &str = r#"
+import {pattern,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:Text}>)=>({title:s.title,[UI]: <p>{s.title}</p>}));
+"#;
+
 async fn field_reference(
     dir: &Path,
     edge_label: Label,
@@ -390,28 +459,12 @@ async fn field_reference(
     .await;
     let relation = list.relations.active["entry#Page.items"];
     let field = list.fields[&relation].active["title"];
-    let page = pattern(
-        &mut owner,
-        target,
-        r#"
-import {pattern,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
-export const Page = pattern((s:PatternState<{title:Text}>)=>({title:s.title,[UI]: <p>{s.title}</p>}));
-"#,
-        3,
-    )
-    .await;
+    let page = pattern(&mut owner, target, LINKED_TITLE, 3).await;
     server.stop().await;
     let (b, provider_plan) = {
-        use commonfabric_core_ir::plan::{InputId, LineageId, RelationId};
-        use commonfabric_core_store::{
-            instances::{Binding, Link, Source},
-            schema::RelationKey,
-        };
         let database = sharded_path(&dir.join("directory/data"), target.0).join("space.sqlite");
         let mut store = Store::open(database).unwrap();
-        let lineage =
-            |lock: &PlanLock| LineageId(hex::decode(&lock.lineage).unwrap().try_into().unwrap());
-        let key = RelationKey {
+        let key = schema::RelationKey {
             lineage: lineage(&list),
             relation: RelationId(relation),
         };
@@ -427,51 +480,21 @@ export const Page = pattern((s:PatternState<{title:Text}>)=>({title:s.title,[UI]
             provider.field_labels.insert(field, class);
             store.write(|w| w.upsert(key, &provider)).unwrap();
         }
-        let row = provider.id;
-        let local = *page
-            .fields
-            .values()
-            .find_map(|fields| fields.active.get("title"))
-            .unwrap();
-        let mut space = core::SpaceInstance::open(store, true).unwrap();
-        let class = space.admin_class(edge_label).unwrap();
+        let source = FieldSource {
+            instance: a.1,
+            relation,
+            row: provider.id,
+            field,
+        };
+        let (space, linked) = linked_instance(store, &page, edge_label, source);
         if let Some(joined) = joined {
             let labels = LabelStore::open(space.store()).unwrap();
             assert!(labels.find_class(&joined.try_into().unwrap()).is_none());
         }
-        let link = Binding {
-            source: Source::Reference(Link {
-                instance: a.1,
-                relation,
-                row,
-                field,
-                label: class,
-                supplier: 0,
-                writable: false,
-            }),
-            fields: [(local, field)].into(),
-            allow_skip: false,
-        };
-        let input = InputId(page.exports.active["input:entry#Page.title"]);
-        let session = core::Session {
-            principal: PrincipalId(id(1)),
-            session_signing_key: id(1),
-            acts_for: false,
-        };
-        let view = space
-            .instantiate_event(
-                session,
-                lineage(&page),
-                &[(input, link)].into(),
-                false,
-                now() as i64,
-                Some((&[4; 32], 6)),
-            )
-            .unwrap();
         (
-            (target.0, *view.instance_id.as_bytes()),
+            (target.0, linked),
             space
-                .creation_plan(session.principal, lineage(&list))
+                .creation_plan(PrincipalId(id(1)), lineage(&list))
                 .unwrap()
                 .0,
         )
@@ -885,6 +908,443 @@ export const Page = pattern((s:PatternState<State>)=>({
     shows(open(&server, 1, app, &page).await, "selected");
     shows(open(&server, 2, app, &page).await, "clear");
     server.stop().await;
+}
+
+/// Each row has two texts: `note` belongs to a person, and `draft` to a session.
+/// `TEXT` stands for their type.
+const PERSONAL_TEXT: &str = r#"
+import {pattern,handler,type PatternState,type Default,type PerSession,type PerUser,type Text,UI} from "@commonfabric/pattern-language";
+type Item = {title:string;note:PerUser<Default<TEXT,"nothing">>;draft:PerSession<Default<TEXT,"empty">>};
+type State = {items:Default<Item[],[]>;copy:Default<string,"none">};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"item"});});
+const write = handler<void,State>((_,s)=>{for(const item of s.items) {item.note="private"; item.draft="typed";}});
+const extend = handler<void,State>((_,s)=>{for(const item of s.items) {item.note=`${item.note} text`; item.draft=`${item.draft} text`;}});
+const publish = handler<void,State>((_,s)=>{for(const item of s.items) s.copy=`${item.note} and ${item.draft}`;});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), write:write(s), extend:extend(s), publish:publish(s), items:s.items,
+    texts:s.items.map(item=>({note:item.note,draft:item.draft})),
+    [UI]: <div>{s.copy}{s.items.map(item=><p>{item.note}<b>{item.draft}</b></p>)}</div>
+}));
+"#;
+
+/// What a handler assigns to a field of one person or one session stays out of
+/// the row that everyone reads, also if the field is a collaborative `Text`.
+#[tokio::test]
+async fn an_assigned_personal_text_reaches_no_one_else() {
+    for text in ["Text", "string"] {
+        assign_personal_text(&PERSONAL_TEXT.replace("TEXT", text)).await;
+    }
+}
+
+async fn assign_personal_text(source: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 10, grant).await;
+    let page = pattern(&mut owner, target, source, 1).await;
+    let app = instance(&mut owner, target, &page, 2, &[]).await;
+    let view = page.views.active["entry#Page.[UI]"];
+    let texts = page.views.active["entry#Page.texts"];
+    let own = exchange(&mut owner, subscription(app.0, app.1, view)).await;
+    shows(ServerMessage::decode(&own).unwrap(), "none");
+    invoke_unit(&mut owner, app, "add", 3).await;
+    for (nonce, name, note, draft) in [
+        (4, "write", "private", "typed"),
+        (5, "extend", "private text", "typed text"),
+    ] {
+        invoke_unit(&mut owner, app, name, nonce).await;
+        let own = rows(&mut owner, app, texts, None).await;
+        assert_value(&own, text(note));
+        assert_value(&own, text(draft));
+        let other_tab = shows(open(&server, 1, app, &page).await, note);
+        assert_value(&other_tab.rows, text("empty"));
+        let other_person = shows(open(&server, 2, app, &page).await, "nothing");
+        assert_value(&other_person.rows, text("empty"));
+        let read = rows(&mut server.connect(2).await, app, texts, None).await;
+        assert_value(&read, text("nothing"));
+        assert_value(&read, text("empty"));
+        assert!(!contains_value(&read, text(note)) && !contains_value(&read, text(draft)));
+    }
+    server.stop().await;
+    server = Server::start(dir.path(), 99).await;
+    shows(open(&server, 1, app, &page).await, "private text");
+    let other_person = shows(open(&server, 2, app, &page).await, "nothing");
+    assert_value(&other_person.rows, text("empty"));
+    server.stop().await;
+}
+
+/// An earlier server stored such a text in the row that everyone reads.
+#[tokio::test]
+async fn a_personal_text_in_a_shared_row_reaches_no_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(3), Role::Reader);
+    commit(&mut owner, target, 10, grant).await;
+    let source = PERSONAL_TEXT.replace("TEXT", "Text");
+    let page = pattern(&mut owner, target, &source, 1).await;
+    let app = instance(&mut owner, target, &page, 2, &[]).await;
+    invoke_unit(&mut owner, app, "add", 3).await;
+    let reader = pattern(&mut owner, target, LINKED_TITLE, 9).await;
+    server.stop().await;
+
+    let database = sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite");
+    let mut store = Store::open(&database).unwrap();
+    let number = page.relations.active["entry#Page.items"];
+    let relation = schema::RelationKey {
+        lineage: lineage(&page),
+        relation: RelationId(number),
+    };
+    let mut stored = store.read(|s| s.scan_relation(relation)).unwrap();
+    let mut row = stored.pop().unwrap();
+    for name in ["note", "draft"] {
+        let field = page.fields[&number].active[name];
+        row.fields
+            .insert(field, schema::Value::Text(b"leaked".to_vec()));
+    }
+    store.write(|tx| tx.upsert(relation, &row)).unwrap();
+    let source = |name: &str| FieldSource {
+        instance: app.1,
+        relation: number,
+        row: row.id,
+        field: page.fields[&number].active[name],
+    };
+    let (_, linked) = linked_instance(store, &reader, Label::default(), source("note"));
+
+    let server = Server::start(dir.path(), 99).await;
+    let items = (app, page.views.active["entry#Page.items"]);
+    for person in [1, 3] {
+        let link = open(&server, person, (target.0, linked), &reader).await;
+        assert!(matches!(link, ServerMessage::Refusal(_)), "{link:?}");
+        let first = shows(open(&server, person, app, &page).await, "nothing");
+        let texts = page.views.active["entry#Page.texts"];
+        let mut tab = server.connect(person).await;
+        for read in [
+            first.rows,
+            rows(&mut tab, app, texts, None).await,
+            by_address(&server, &mut tab, target, items, row.id).await,
+        ] {
+            assert_value(&read, text("nothing"));
+            assert_value(&read, text("empty"));
+            assert!(!contains_value(&read, text("leaked")));
+        }
+    }
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "publish", 4).await;
+    shows(open(&server, 3, app, &page).await, "nothing and empty");
+
+    // A row that is read by its address has the reader's own text.
+    invoke_unit(&mut owner, app, "write", 5).await;
+    for (person, note) in [(1, "private"), (3, "nothing")] {
+        let mut tab = server.connect(person).await;
+        let read = by_address(&server, &mut tab, target, items, row.id).await;
+        assert_value(&read, text(note));
+    }
+    // The second person may read the space for the first, but has no text there.
+    let url = format!("ws://{}/ws", server.addr);
+    let grant = super::observations::read_grant(10, false);
+    let (mut tab, _) = socket::open_with_reader(url, 2, socket::browser(), Some(&grant)).await;
+    let read = by_address(&server, &mut tab, target, items, row.id).await;
+    assert_value(&read, text("nothing"));
+
+    by_address(&server, &mut owner, target, items, row.id).await;
+    for (nonce, name, linked) in [(6, "title", true), (7, "note", false), (8, "draft", false)] {
+        let reply = link(&mut owner, target, &reader, source(name), nonce).await;
+        let refusal = refused(&reply.replies[0].kind);
+        if !linked {
+            assert_eq!(refusal, Some(ReasonClass::NotFound), "{name}");
+            continue;
+        }
+        // The old instance does not keep a new one from its row.
+        let app = (target.0, created(&reply));
+        for person in [1, 3] {
+            shows(open(&server, person, app, &reader).await, "item");
+        }
+    }
+    server.stop().await;
+}
+
+/// The positions of a shared range move with the text. When an update gives each
+/// person a range of their own, nobody reads the old one.
+#[tokio::test]
+async fn a_personal_range_is_apart_from_the_one_the_row_had() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 10, grant).await;
+    let shared = r#"
+import {pattern,handler,type PatternState,type Default,type PerUser,type Text,type TextRange,UI} from "@commonfabric/pattern-language";
+type Item = {title:string;mark:Default<TextRange|null,null>};
+type State = {items:Default<Item[],[]>;body:Default<Text,"abcdef">};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"item"});});
+const first = handler<void,State>((_,s)=>{for(const item of s.items) item.mark=s.body.range(0,1);});
+const second = handler<void,State>((_,s)=>{for(const item of s.items) item.mark=s.body.range(2,4);});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), first:first(s), second:second(s),
+    [UI]: <div>{s.items.map(item=><p>{item.mark===null?"unmarked":`${item.mark.from} to ${item.mark.to}`}</p>)}</div>
+}));
+"#;
+    let page = pattern(&mut owner, target, shared, 1).await;
+    let app = instance(&mut owner, target, &page, 2, &[]).await;
+    invoke_unit(&mut owner, app, "add", 3).await;
+    invoke_unit(&mut owner, app, "first", 4).await;
+    shows(open(&server, 2, app, &page).await, "0 to 1");
+    let old = "Default<TextRange|null,null>";
+    let personal = shared.replace(old, &format!("PerUser<{old}>"));
+    let updated = upgrade(&mut owner, target, &personal, &page, 5, 1).await;
+    assert!(
+        matches!(updated, SaveResult::Accepted { .. }),
+        "{updated:?}"
+    );
+    for person in [1, 2] {
+        shows(open(&server, person, app, &page).await, "unmarked");
+    }
+    invoke_unit(&mut owner, app, "second", 6).await;
+    shows(open(&server, 1, app, &page).await, "2 to 4");
+    shows(open(&server, 2, app, &page).await, "unmarked");
+    server.stop().await;
+}
+
+/// Until an update gives each person a value of their own, everyone reads the same
+/// one. After it, nobody reads that one, also if the field declares no default.
+#[tokio::test]
+async fn a_field_that_becomes_personal_loses_its_shared_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 10, grant).await;
+    let shared = r#"
+import {pattern,handler,type PatternState,type Default,type PerUser,UI} from "@commonfabric/pattern-language";
+type Item = {name:Default<string,"unnamed">;seen:Default<boolean,false>;tag?:string};
+type State = {items:Default<Item[],[]>};
+const add = handler<void,State>((_,s)=>{s.items.push({});});
+const change = handler<void,State>((_,s)=>{for(const item of s.items) {item.name="named"; item.seen=true;}});
+const mark = handler<void,State>((_,s)=>{for(const item of s.items) item.tag="tagged";});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), change:change(s), mark:mark(s),
+    states:s.items.map(i=>({state:`${i.name}, ${i.seen ? "seen" : "new"}, ${i.tag ?? "no tag"}`})),
+    [UI]: <div>{s.items.map(i=><p>{`${i.name}, ${i.seen ? "seen" : "new"}, ${i.tag ?? "no tag"}`}</p>)}</div>
+}));
+"#;
+    let page = pattern(&mut owner, target, shared, 1).await;
+    let app = instance(&mut owner, target, &page, 2, &[]).await;
+    let states = page.views.active["entry#Page.states"];
+    for (nonce, name) in [(3, "add"), (4, "change"), (5, "mark")] {
+        invoke_unit(&mut owner, app, name, nonce).await;
+    }
+    let read = async |viewer: u8, state: &str| {
+        shows(open(&server, viewer, app, &page).await, state);
+        let mut tab = server.connect(viewer).await;
+        assert_value(&rows(&mut tab, app, states, None).await, text(state));
+    };
+    read(2, "named, seen, tagged").await;
+
+    let with_defaults = shared
+        .replace(
+            "name:Default<string,\"unnamed\">",
+            "name:PerUser<Default<string,\"unnamed\">>",
+        )
+        .replace(
+            "seen:Default<boolean,false>",
+            "seen:PerUser<Default<boolean,false>>",
+        );
+    let updated = upgrade(&mut owner, target, &with_defaults, &page, 6, 1).await;
+    let SaveResult::Accepted { diagnostics, .. } = updated else {
+        panic!("{updated:?}");
+    };
+    // The author gets no notice about the values.
+    let other = diagnostics.iter().find(|d| d.rule != "VIEW-11");
+    assert!(other.is_none(), "{other:?}");
+    for viewer in [1, 2] {
+        read(viewer, "unnamed, new, tagged").await;
+    }
+    invoke_unit(&mut owner, app, "change", 7).await;
+    read(1, "named, seen, tagged").await;
+    read(2, "unnamed, new, tagged").await;
+
+    let without_default = with_defaults.replace("tag?:string", "tag?:PerUser<string>");
+    let updated = upgrade(&mut owner, target, &without_default, &page, 8, 2).await;
+    assert!(
+        matches!(updated, SaveResult::Accepted { .. }),
+        "{updated:?}"
+    );
+    read(1, "named, seen, no tag").await;
+    read(2, "unnamed, new, no tag").await;
+    server.stop().await;
+}
+
+/// Reads `row` by its address, after `items` of `app` has delivered it.
+async fn by_address(
+    server: &Server,
+    tab: &mut Socket,
+    target: Space,
+    (app, items): (Space, u32),
+    row: [u8; 32],
+) -> Vec<u8> {
+    let space = format!("cf://{}/{}", server.addr, did(&target.0));
+    let found = lookup_address(tab, space).await;
+    assert!(matches!(found, Resolved::Found { .. }), "{found:?}");
+    let delivered = rows(tab, app, items, None).await;
+    assert!(ids(&delivered).contains(&row));
+    let view = commonfabric_core_server::describe::ROW;
+    let parameters = preview_parameters(row, None);
+    match read(tab, target, view, parameters, None).await {
+        ServerMessage::First(first) => first.rows,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Finds the row of a list that has one. After that, `tab` can link to it.
+pub(super) async fn only_row(
+    server: &Server,
+    tab: &mut Socket,
+    target: Space,
+    (app, items): (Space, u32),
+) -> [u8; 32] {
+    let space = format!("cf://{}/{}", server.addr, did(&target.0));
+    lookup_address(tab, space).await;
+    let view = commonfabric_core_server::describe::ROW;
+    // The list has an identifier too.
+    for id in ids(&rows(tab, app, items, None).await) {
+        let found = read(tab, target, view, preview_parameters(id, None), None).await;
+        if matches!(found, ServerMessage::First(_)) {
+            return id;
+        }
+    }
+    panic!("no row")
+}
+
+/// A link gives every reader one value, so an update cannot give each person a
+/// value of the linked field, or a list of their own.
+#[tokio::test]
+async fn an_update_cannot_make_a_linked_field_personal() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Default,type PerUser,UI} from "@commonfabric/pattern-language";
+type State = {items:Default<{title:string}[],[]>};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"item"});});
+export const Page = pattern((s:PatternState<State>)=>({add:add(s), items:s.items, [UI]:<p>{s.items.length}</p>}));
+"#;
+    let page = pattern(&mut owner, target, source, 1).await;
+    let app = instance(&mut owner, target, &page, 2, &[]).await;
+    invoke_unit(&mut owner, app, "add", 3).await;
+    let reader = pattern(&mut owner, target, LINKED_TITLE, 4).await;
+    let items = (app, page.views.active["entry#Page.items"]);
+    let relation = page.relations.active["entry#Page.items"];
+    let field = FieldSource {
+        instance: app.1,
+        relation,
+        row: only_row(&server, &mut owner, target, items).await,
+        field: page.fields[&relation].active["title"],
+    };
+    let reply = link(&mut owner, target, &reader, field, 5).await;
+    let linked = (target.0, created(&reply));
+    shows(open(&server, 1, linked, &reader).await, "item");
+
+    let shared = "Default<{title:string}[],[]>";
+    for (nonce, personal) in [
+        (6, "Default<{title:PerUser<Default<string,\"none\">>}[],[]>"),
+        (7, "PerUser<Default<{title:string}[],[]>>"),
+    ] {
+        let personal = source.replace(shared, personal);
+        let updated = upgrade(&mut owner, target, &personal, &page, nonce, 1).await;
+        let SaveResult::Rejected { diagnostics } = updated else {
+            panic!("{updated:?}");
+        };
+        assert!(diagnostics[0].message.starts_with("ConsumerContractBroken"));
+        shows(open(&server, 1, linked, &reader).await, "item");
+    }
+    server.stop().await;
+}
+
+/// A child that a handler creates with the list of its parent keeps the plan it was
+/// created with. An update cannot give each person a value of a field that this plan
+/// reads as shared.
+#[tokio::test]
+async fn an_update_cannot_make_a_field_of_a_lent_list_personal() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Default,type InstanceRef,type PerUser,UI} from "@commonfabric/pattern-language";
+interface Shown {total:number}
+interface Entry {text:string}
+type State = {entries:Entry[];notes:Default<{note:InstanceRef<Shown>}[],[]>};
+export const Note = pattern((s:PatternState<{entries:Entry[]}>)=>({
+    total:s.entries.length, [UI]:<p>{s.entries.map(e=><b>{e.text}</b>)}</p>
+}));
+const add = handler<void,State>((_,s)=>{s.entries.push({text:"item"});});
+const lend = handler<void,State>((_,s)=>{
+    const note:InstanceRef<Shown> = Note({entries:s.entries});
+    s.notes.push({note});
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), lend:lend(s), [UI]:<p>{s.notes.length}{s.entries.map(e=><b>{e.text}</b>)}</p>
+}));
+"#;
+    let personal = source.replace("{text:string}", "{text:PerUser<Default<string,\"none\">>}");
+    for (nonce, lent) in [(1, true), (11, false)] {
+        let page = pattern(&mut owner, target, source, nonce).await;
+        let app = instance(&mut owner, target, &page, nonce + 1, &[]).await;
+        invoke_unit(&mut owner, app, "add", nonce + 2).await;
+        if lent {
+            invoke_unit(&mut owner, app, "lend", nonce + 3).await;
+        }
+        let updated = upgrade(&mut owner, target, &personal, &page, nonce + 4, 1).await;
+        match updated {
+            SaveResult::Rejected { diagnostics } if lent => {
+                assert!(diagnostics[0].message.starts_with("ConsumerContractBroken"));
+            }
+            SaveResult::Accepted { .. } if !lent => {}
+            _ => panic!("{lent}: {updated:?}"),
+        }
+    }
+    server.stop().await;
+}
+
+/// Creates an instance of `page` whose input `title` is linked to a field of a
+/// row that the owner has read.
+pub(super) async fn link(
+    owner: &mut Socket,
+    target: Space,
+    page: &PlanLock,
+    source: FieldSource,
+    n: u8,
+) -> FrameMessage {
+    let local = *page
+        .fields
+        .values()
+        .find_map(|fields| fields.active.get("title"))
+        .unwrap();
+    let field = Value::Int(source.field.into());
+    let link = Value::Record(
+        [
+            (1, Value::Ref(source.row)),
+            (2, Value::Int(0)),
+            (3, Value::Bytes(source.instance.to_vec())),
+            (4, Value::Int(source.relation.into())),
+            (5, field.clone()),
+            (6, Value::Record([(local, field)].into())),
+        ]
+        .into(),
+    );
+    let input = page.exports.active["input:entry#Page.title"];
+    let args = [
+        (1, Value::Bytes(lineage(page).0.to_vec())),
+        (2, Value::Record([(input, link)].into())),
+        (3, Value::Bool(false)),
+    ];
+    let args = arguments(&args.into()).unwrap();
+    invoke(
+        owner,
+        event(target, n, SpaceVerbId::Instantiate, args, None),
+    )
+    .await
 }
 
 const SPACE_WISH: &str = r#"
