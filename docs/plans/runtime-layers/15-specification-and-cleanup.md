@@ -31,17 +31,16 @@ for the viewer and for the display, and evaluates the scene again, twice if
 there are support rows. It does so for each recipient and each change. A refusal
 in it withholds the whole page without a reason (`bindings.rs:1589`, `:1661`).
 
-**Rows for prediction are chosen by three rules.**
+**One function chooses the rows for prediction**, `Admission::admits`
+(`exec/src/client/release.rs`). A row goes to the browser only if the viewer and
+the display may read its existence and each of its fields, with the label that
+the plan declares, and also if the row lacks the field.
 
-| Where | Rule |
-| --- | --- |
-| `directory/application/mod.rs:1662`; then `bindings.rs:1445` | The stored classes, for the viewer, not for the display. Then each value has to equal a shown value |
-| `prediction_rows` (`exec_core/demand.rs:260`) | The stored classes, for viewer and display, and equal values |
-| `local_rows` on a branch (`bindings.rs:175`); `reader_rows` (`exec_core/seed.rs:206`); `Demand::support` (`demand.rs:778`) | Partition and owner. No label |
-
-For the third row, `Release::rows` is the only check of labels. It asks more
-than the stored classes: it adds the bound of the relation (`row_membership`),
-and the declared label and required integrity of each field (`project_field`).
+Two places send rows for another reason. Where the engine does not evaluate the
+whole page (`projected_only` in `exec_core/demand.rs` is false), the browser
+evaluates it from the rows of `reader_rows` and `Demand::support`. These are chosen by partition and owner, so `Release::rows` is
+the only check of their labels, and it refuses the page. Leaving out a row there
+would give a wrong count. 5.7 removes both.
 
 ## Target
 
@@ -81,11 +80,11 @@ that CFC already forbids needs neither a ruling nor a marker.
 
 | Check | Afterwards |
 | --- | --- |
-| Rows for prediction | One function, `Release::admits`, wherever they are chosen |
+| Rows for prediction | One function, `Admission::admits`, wherever they are chosen |
 | Labels of the page | `views::check`. With change 5 of plan 1 it withholds one value and not the page, so `Frame::releasing` goes |
 | `Release::rows`, first loop: partition, expiry, scope, evidence in the header, and `used` for `check_table` | Stays and always runs |
 | `may_hold`: what an event left in the tab | Stays. Nothing else checks these values |
-| The rest of `Release::rows` | Under `CF_CHECK_LOADS`, if change 6 is done. It asserts that every row sent passes `Release::admits`, and that the scene evaluates from the rows sent |
+| The rest of `Release::rows` | Under `CF_CHECK_LOADS`, if change 6 is done. It asserts that every row sent for prediction passes `Admission::admits`, and that the scene evaluates from the rows sent |
 
 ## Changes
 
@@ -123,24 +122,9 @@ that CFC already forbids needs neither a ruling nor a marker.
    without a section goes into a table "No section yet" at the end, with the
    pull request that will say it, or "none". No specs pull request is opened for
    a requirement alone, and no code waits for this.
-5. **One function chooses the rows for prediction.** Move the loop at
-   `release.rs:531` into `Release::admits(world, key) -> bool`: existence joined
-   with `row_membership`, each field through `project_field`, for the viewer and
-   the display. Evidence in the header gives false. `Release::rows` calls it,
-   and so does every place that chooses rows, which sends a row only if the
-   answer is true: `local_rows`; the filter at `mod.rs:1662` and
-   `prediction_rows`, whose tests of classes it replaces; `reader_rows` and
-   `Demand::support`, until 5.7 removes them. The comparison of values at
-   `bindings.rs:1445` stays as a second condition off a branch. It does not
-   check labels: alone, it would let Ben's bytes depend on Ada's value. Answers
-   are kept for each pair of label classes. _Tests_ call the function that
-   chooses the rows and compare what it returns: a row with one field private to
-   Ada, on a branch and on a page. In one pair of states the private field
-   equals a shown field of the row, in the other it differs. Ben's bytes are the
-   same, and Ben's page opens. An agent with a read grant gets the rows it gets
-   today. _A person notices:_ on a branch, a page with such a row opens; a press
-   that needs the row waits for the server, as elsewhere today. +220 −120.
-   Depends on nothing. Worth doing whatever change 6 measures.
+
+Change 5 has landed: one function chooses the rows for prediction.
+
 6. **The repeated check becomes a test, if the measurement says so.** First
    measure, with a local build that returns after the first loop of
    `Release::rows`: the processor time of the server for each delivered page and
@@ -156,7 +140,7 @@ that CFC already forbids needs neither a ruling nor a marker.
    test at `exec/tests/execution.rs:4087` asks `admits`; the one at line 4160
    stays. Delete `Verified::read` and `Verified::event`, which only
    `server/tests/delegations.rs` calls. _A person notices:_ typing in a long
-   list is faster. +350 −250. Depends on 5 and 1.5.
+   list is faster. +350 −250. Depends on 1.5.
 7. **Review.** Add `docs/specs/compiled-row-runtime/**`,
    `base/pattern-language/**` and `runtime/fuse/**` to
    `.claude/rules/runtime-layers.md`. Add to `skills/cf-review/SKILL.md`: "A new

@@ -641,6 +641,12 @@ the only source of confirmed state.
     sends the rows those lookups return for the mounted items, cleared for
     the viewer, with the window. These are the _support rows_. They are
     bounded by the window.
+  - The server sends a row for prediction only if the clearances of the session
+    and of the display admit the row's existence and each of its fields. That
+    includes a field which the row lacks. The person can tell a row that arrives
+    from one that does not, so the choice cannot depend on a field that they may
+    not read. The page opens without the row, and an event that needs it waits
+    for the server (CLIENT-50).
   - A view stage whose inputs the client holds is computed again by the
     recomputing evaluator.
   - A view stage the server evaluates, such as a count over rows the client
