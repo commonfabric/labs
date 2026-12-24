@@ -1963,7 +1963,7 @@ impl Execution<'_> {
                 world.wishes.reset(id);
             }
             if plan.rules.keys().any(|&id| plan.reply(id).is_some()) {
-                let (caller, _) = policy.session(&session, 0, &labels).ok()?;
+                let (caller, _) = policy.session(&session, 0, labels).ok()?;
                 let host = std::rc::Rc::new(self.verified(installed, |verified| {
                     Some(Requests::new(
                         verified,
@@ -2004,7 +2004,7 @@ impl Execution<'_> {
                 }
             }
             let home_inputs = if fallback.needs_binding() {
-                let (caller, _) = policy.session(&session, 0, &labels).ok()?;
+                let (caller, _) = policy.session(&session, 0, labels).ok()?;
                 self.verified(installed, |verified| {
                     fallback
                         .bind(

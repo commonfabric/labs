@@ -1422,6 +1422,7 @@ fn a_member_without_a_window_shows_a_text_until_it_has_one() {
             space_position: sequence,
             user_position: None,
             edits: vec![],
+            session: vec![],
         };
         let frame = Frame {
             sequence,
