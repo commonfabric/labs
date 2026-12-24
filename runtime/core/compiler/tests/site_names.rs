@@ -1525,6 +1525,29 @@ fn an_address_cannot_follow_a_chain_of_many_constants() {
     assert!(message.contains("too many constants"), "{message}");
 }
 
+/// Each list counts with every change, for every `fetch`. So the comments in a
+/// change are read many times.
+#[test]
+fn the_comments_in_an_address_count_as_work() {
+    let lists = |make: fn(usize) -> String, between: &str| {
+        let lists: Vec<_> = (0..20).map(make).collect();
+        lists.join(between)
+    };
+    let declared = lists(|n| format!("const l{n}: string[] = [];"), " ");
+    let url = lists(|n| format!("l{n}.join(\"\")"), " + ");
+    let body = |comments: usize| {
+        let send = |n| format!("const f{n} = () => {{ {} }}; f{n}();", post("url"));
+        let calls: String = (0..10).map(send).collect();
+        let comments = "/**/".repeat(comments);
+        saves(&format!(
+            "{declared} l0.push({comments}\"/a\"); const url = {url}; {calls}"
+        ))
+    };
+    first(&body(1));
+    let message = refused(compile(&body(8000), None, LockMode::Init), "D16");
+    assert!(message.contains("work budget"), "{message}");
+}
+
 /// The numbers are the ones that earlier compilers gave these calls.
 #[test]
 fn a_stored_source_names_the_fetches_that_its_lock_numbers() {
