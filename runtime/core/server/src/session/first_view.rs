@@ -210,13 +210,13 @@ mod tests {
             .into()
     }
 
-    /// Reads subscription 7 while `messages` arrive, and returns whether the
+    /// Reads subscription 7 while `arriving` arrive, and returns whether the
     /// read ended before the client closed the connection.
-    async fn left_by(messages: &[Bytes], releases: bool) -> bool {
+    async fn left_by(arriving: &[Bytes], releases: bool) -> bool {
         let (sender, mailbox) = mpsc::channel(32);
         let mut inbox = Inbox::new(mailbox, None);
         let left = Left::default();
-        for message in messages {
+        for message in arriving {
             sender.send(message.clone()).await.unwrap();
         }
         let read = async {
@@ -226,7 +226,7 @@ mod tests {
             left.is_set()
         };
         let ended = inbox.during(read, (7, &left), releases).await;
-        for message in messages {
+        for message in arriving {
             assert_eq!(inbox.recv().await.as_ref(), Some(message));
         }
         ended

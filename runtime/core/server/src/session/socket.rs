@@ -1381,6 +1381,7 @@ impl Edits {
             token,
             Request::View(ClientMessage::Event(event.clone()), Default::default()),
             Default::default(),
+            None,
         )
         .await;
         auth.invocation.lock().unwrap().take();
