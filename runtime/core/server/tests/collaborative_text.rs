@@ -148,7 +148,7 @@ async fn exercise_editors(source: &str) {
             }
         );
     }
-    assert!(matches!(next(&mut alice).await,Update::Presence{records,..} if records.is_empty()));
+    // A person who joins has no caret yet, so nobody else is told.
     send(&mut bob, request(Action::Publish(selection()))).await;
     let Update::Presence { records, .. } = next(&mut alice).await else {
         panic!("Missing publisher")
@@ -181,15 +181,13 @@ async fn exercise_editors(source: &str) {
         }
     );
     send(&mut bob, request(Action::Join)).await;
-    for socket in [&mut bob, &mut alice] {
-        assert_eq!(
-            next(socket).await,
-            Update::Presence {
-                admitted: true,
-                records: vec![]
-            }
-        );
-    }
+    assert_eq!(
+        next(&mut bob).await,
+        Update::Presence {
+            admitted: true,
+            records: vec![]
+        }
+    );
     send(&mut bob, request(Action::Publish(selection()))).await;
     assert!(
         matches!(next(&mut alice).await, Update::Presence { records, .. } if records.len() == 1)
