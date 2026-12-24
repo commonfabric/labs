@@ -1608,6 +1608,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
   `T extends X` holds when the argument is assignable to `X`. Callback
   parameters receive their expected types from the other arguments before
   the compiler infers the callback's result. No plan holds a generic function.
+  Each call runs the body with its own type arguments, also beside a call with
+  different ones.
 - **LANG-106.** A type is narrowed, from a test to the end of the branch the
   test guards, by these forms and no others: a comparison with `undefined` or
   `null` by `===` or `!==`; a comparison by `===` or `!==` of a literal with a

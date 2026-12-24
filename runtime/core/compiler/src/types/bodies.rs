@@ -109,7 +109,8 @@ impl<'a> Checker<'a, '_> {
             match p {
                 BindingPattern::BindingIdentifier(id) => {
                     c.save(id.span, &ty)?;
-                    c.facts.bindings.insert(c.key(id)?, ty.clone());
+                    let place = (c.file.clone(), id.span.start);
+                    c.facts.bindings.insert(place, ty.clone());
                     c.values.insert(c.key(id)?, ty);
                 }
                 BindingPattern::ObjectPattern(o) => {
@@ -317,7 +318,7 @@ impl<'a> Checker<'a, '_> {
             {
                 // Check the body before any call supplies concrete arguments.
                 // A particular call could make an invalid return type fit.
-                if !self.instantiations.contains_key(k) {
+                if !self.facts.generic.contains_key(k) {
                     let types = self.open_parameters(Some(params))?;
                     self.instantiate(k, f, params, types, f.span)?;
                 }

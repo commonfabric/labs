@@ -189,7 +189,7 @@ impl<'a> Checker<'a, '_> {
             }
         }
         self.sources[root.0.as_str()].stable.contains(&root.1)
-            && self.facts.bindings.get(root).is_some_and(|ty| {
+            && self.values.get(root).is_some_and(|ty| {
                 (self.events.contains(root) || matches!(ty.present(), T::Match(_)))
                     && owned(ty, fields)
             })

@@ -35,6 +35,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A private value is refused for a component property that takes public data only.",
     "A search over a filtered or mapped collection can read an index.",
     "An editor can be bound to a private text.",
+    "Each call of a generic function has the types of its own type arguments.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.

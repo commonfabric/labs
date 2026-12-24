@@ -236,6 +236,7 @@ impl<'a> Builder<'_, 'a, '_> {
                 return Ok(hit.summary.clone());
             }
         }
+        self.graph.enter(&key, &signature, file, span)?;
         let body = self
             .graph
             .helper(&key)
