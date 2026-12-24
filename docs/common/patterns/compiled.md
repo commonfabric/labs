@@ -894,7 +894,8 @@ against that principal before writing.
 In `cf test`, ordinary handlers require `writer` even for view-only actions. For
 a `reader` to filter, search, or select an item to inspect, wrap the event in
 `AdmitsSender<Event>` and write only `PerSession` state. Reserve shared
-`PerSpace` writes for `writer` or `owner`.
+`PerSpace` writes for `writer` or `owner`, unless everyone who can read the page
+may make that change, as in a guest book or a poll.
 
 A reader can press a button in the browser in two cases:
 
@@ -906,7 +907,7 @@ A reader can press a button in the browser in two cases:
   `AdmitsSender<Event>`. The button then admits the people that the verb admits.
   For example, a reader can sign a guest book or vote in a poll. Bind the same
   application to the button and to the export: `const vote = add(s)`, then
-  `add: vote` and `onClick={vote}`.
+  `add: vote` and `onClick={vote}`. The button can also be in a row of a list.
 
 Reading a shared collection inside the handler can send the bound action
 to the server, even if the handler writes only a selection. The server
