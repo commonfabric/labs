@@ -1785,7 +1785,11 @@ impl<'a> Lower<'a, '_> {
                             } else {
                                 None
                             };
-                        if component && self.takes_public_data(tag, key, &sink, value.ty) {
+                        // A shared editor gets its text on a stream of its own, which
+                        // checks the reader. The page holds none of it.
+                        let editor = tag == "cf-code-editor" && id.name == "$value";
+                        if component && !editor && self.takes_public_data(tag, key, &sink, value.ty)
+                        {
                             let at = self.graph.error(&f.file, a.span, "D18", "");
                             let field = FieldId(p.values.len() as u32);
                             p.public.push((field, format!("{tag} {key}"), at));
@@ -1796,7 +1800,7 @@ impl<'a> Lower<'a, '_> {
                         };
                         let hole = p.hole(value, sink);
                         p.private_texts.extend(private.map(|text| (hole, text)));
-                        if tag == "cf-code-editor" && id.name == "$value" {
+                        if editor {
                             let Some(Binding::Field(name)) = self.binding(f, e) else {
                                 return Err(f.fail("bind the editor to a stored Text field"));
                             };

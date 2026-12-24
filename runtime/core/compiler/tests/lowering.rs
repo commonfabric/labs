@@ -9029,13 +9029,14 @@ fn private_values_reach_only_the_component_properties_that_stay_with_the_viewer(
         };
         let mut page = request(&format!(
             r#"
-import {{ type Confidential, type CurrentPrincipal, type Default, type InstanceRef, pattern, type PatternState, type Principal, UI, type UserRole }} from "@commonfabric/pattern-language";{import}
+import {{ type Confidential, type CurrentPrincipal, type Default, type InstanceRef, pattern, type PatternState, type Principal, type Text, UI, type UserRole }} from "@commonfabric/pattern-language";{import}
 type Me = {{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }};
 type Alice = {{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }};
 type State = {{
   editors: Default<Principal[], []>;
   open: Default<string, "open">;
   note: Confidential<Default<string, "">, {readers}>;
+  body: Confidential<Default<Text, "">, {readers}>;
   notes: Confidential<Default<{{ text: string }}[], []>, {readers}>;
   done: Confidential<Default<boolean, false>, {readers}>;
   marks: Confidential<Default<{{ active: boolean; range: {{ from: number; to: number }} }}[], []>, {readers}>;
@@ -9089,7 +9090,7 @@ export const Label = pattern((s: PatternState<{ open: string; note: string }>) =
         for part in ["cf-copy-button text", "public data only", "note"] {
             assert!(error.message.contains(part), "{error:?}");
         }
-        assert_eq!(error.line, 20);
+        assert_eq!(error.line, 21);
     }
     for (value, jsx) in [
         ("`${s.open}: ${s.note}`", "<cf-copy-button text={value} />"),
@@ -9163,6 +9164,7 @@ export const Label = pattern((s: PatternState<{ open: string; note: string }>) =
         ),
         ("s.marks", "<cf-code-editor highlights={value} />"),
         ("s.people", "<cf-code-editor profiles={value} />"),
+        ("s.open", "<cf-code-editor title={value} $value={s.body} />"),
         ("s.note", "<cf-pattern-install patternTitle={value} />"),
         (
             "{ open: s.open, note: s.note }",
