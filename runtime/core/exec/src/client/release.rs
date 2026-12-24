@@ -12,6 +12,21 @@ pub struct Release<'a> {
     pub policy: &'a BrowserPolicy,
 }
 
+/// Decides which stored rows a browser may hold, for the places that choose rows
+/// for prediction.
+///
+/// Most rows of a list have the same label classes, so it keeps each answer.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct Admission<'a> {
+    plan: &'a ExecutablePlan,
+    /// The labels that the plan declares. It has no rows.
+    declared: World,
+    labels: LabelDictionary,
+    clearances: [Clearance; 2],
+    class: Box<dyn Fn(u32) -> Option<Label> + 'a>,
+    answers: BTreeMap<(RelationId, Option<FieldId>, Option<u32>), bool>,
+}
+
 /// A baseline and its support rows checked together before serialization.
 pub struct CheckedFirst<'a> {
     message: &'a First,
@@ -398,7 +413,163 @@ fn check_table(labels: &[(u32, Label)], used: &BTreeSet<u32>) -> Result<(), Refu
     Ok(())
 }
 
+/// Header evidence without a portable representation cannot be discarded.
+fn portable_header(row: &commonfabric_core_store::image::Row) -> bool {
+    row.labels.declared == 0
+        && row.labels.integrity == 0
+        && row.labels.link == 0
+        && row.reference_labels.is_empty()
+}
+
+/// Checks the stored label of a row's existence together with the bound that the
+/// plan declares for its relation.
+fn check_existence(
+    world: &World,
+    key: &RowKey,
+    stored: &TimedLabel,
+    clearances: [&Clearance; 2],
+    labels: &mut LabelDictionary,
+) -> Result<(), Refusal> {
+    let base = cfc::row_membership(world, key, labels)?;
+    let existence = labels
+        .join_ids(&base, stored)
+        .map_err(|_| Refusal::Refused)?;
+    for clearance in clearances {
+        if !labels
+            .can_access_id(clearance, &existence)
+            .map_err(|_| Refusal::Refused)?
+        {
+            return Err(cfc::Cause::Clearance.refused());
+        }
+    }
+    Ok(())
+}
+
+/// Checks a stored field together with the readers and the integrity that the plan
+/// declares for it. `None` is the absence of the field.
+fn check_field(
+    world: &World,
+    plan: &ExecutablePlan,
+    (relation, field): (RelationId, FieldId),
+    stored: Option<&Datum>,
+    clearances: [&Clearance; 2],
+    labels: &mut LabelDictionary,
+) -> Result<(), Refusal> {
+    let column = (relation, field);
+    let value = if stored.is_some() {
+        let ty = &plan.relations[&relation].fields[&field].ty;
+        cfc::project_field(world, column, ty, stored, labels)?
+    } else {
+        let declared = world.field_labels.get(&column).ok_or(Refusal::Refused)?;
+        Datum::new(Value::Undefined, declared.clone())
+    };
+    for clearance in clearances {
+        if !cfc::readable(&value, clearance, labels).map_err(|_| Refusal::Refused)? {
+            return Err(cfc::Cause::Clearance.refused());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Admission<'_> {
+    /// Whether the viewer and the display may have everything in the row. That
+    /// includes the absence of each field that the row lacks, because a browser
+    /// can tell a row that it gets from one that it does not get.
+    pub fn admits(&mut self, entry: &ConfirmedRow) -> bool {
+        let ConfirmedRow { relation, row } = entry;
+        let Some(definition) = self.plan.relations.get(relation) else {
+            return false;
+        };
+        let class = |id| {
+            let present = row.fields.contains_key(&id).then_some(row.labels.derived);
+            row.field_labels.get(&id).copied().or(present)
+        };
+        portable_header(row)
+            && self.answer(*relation, None, Some(row.labels.existence))
+            && definition
+                .fields
+                .keys()
+                .all(|&id| self.answer(*relation, Some(id), class(id.0)))
+    }
+
+    fn answer(&mut self, relation: RelationId, field: Option<FieldId>, class: Option<u32>) -> bool {
+        let question = (relation, field, class);
+        if let Some(&answer) = self.answers.get(&question) {
+            return answer;
+        }
+        // The page does not fail here, so its diagnosis does not name this check.
+        let (answer, _) = cfc::diagnose(|| self.check(question).is_ok());
+        self.answers.insert(question, answer);
+        answer
+    }
+
+    fn check(
+        &mut self,
+        (relation, field, class): (RelationId, Option<FieldId>, Option<u32>),
+    ) -> Result<(), Refusal> {
+        let label = match class {
+            None => None,
+            Some(0) => Some(self.labels.public()),
+            Some(id) => {
+                let label = (self.class)(id).ok_or(Refusal::Refused)?;
+                Some(self.labels.intern(label).map_err(|_| Refusal::Refused)?)
+            }
+        };
+        let clearances = [&self.clearances[0], &self.clearances[1]];
+        let Some(field) = field else {
+            let stored = label.ok_or(Refusal::Refused)?;
+            let id = Id::from_bytes([0; 32]);
+            let key = RowKey { relation, id };
+            return check_existence(&self.declared, &key, &stored, clearances, &mut self.labels);
+        };
+        // Each part of a stored value has the label of its field.
+        let stored = label.map(|label| Datum::new(Value::Undefined, label));
+        let column = (relation, field);
+        check_field(
+            &self.declared,
+            self.plan,
+            column,
+            stored.as_ref(),
+            clearances,
+            &mut self.labels,
+        )
+    }
+}
+
 impl Release<'_> {
+    /// Prepares the choice of rows for prediction. `clearances` are those of the
+    /// viewer and of the display. `class` gives the label of a stored class, and
+    /// nothing for one that cannot leave the store.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn admission<'a>(
+        &'a self,
+        clearances: [&Clearance; 2],
+        class: impl Fn(u32) -> Option<Label> + 'a,
+    ) -> Result<Admission<'a>, Refusal> {
+        let plan = self.plan.executable();
+        let mut labels = LabelDictionary::new();
+        labels
+            .advance_positions(self.policy.position)
+            .map_err(|_| Refusal::Refused)?;
+        let mut classes = PlanTable::new();
+        for &id in self.policy.bindings.values().filter(|&&id| id != 0) {
+            let label = class(id).ok_or(Refusal::Refused)?;
+            let label = labels.intern(label).map_err(|_| Refusal::Refused)?;
+            classes.insert(id, label);
+        }
+        let mut declared = World::default();
+        cfc::resolve(plan, self.policy, &classes, &mut labels, &mut declared)?;
+        Ok(Admission {
+            plan,
+            declared,
+            labels,
+            clearances: clearances.map(Clone::clone),
+            class: Box::new(class),
+            answers: BTreeMap::new(),
+        })
+    }
+
     /// Whether the session may read each value that its event left in its tab,
     /// and show it.
     pub fn may_hold(&self, result: &SessionResult) -> Result<bool, Refusal> {
@@ -527,12 +698,7 @@ impl Release<'_> {
             for id in row.fields.keys().chain(row.field_labels.keys()) {
                 used.insert(*row.field_labels.get(id).unwrap_or(&row.labels.derived));
             }
-            // Header evidence without a portable representation cannot be discarded.
-            if row.labels.declared != 0
-                || row.labels.integrity != 0
-                || row.labels.link != 0
-                || !row.reference_labels.is_empty()
-            {
+            if !portable_header(row) {
                 return Err(Refusal::Refused);
             }
         }
@@ -552,20 +718,10 @@ impl Release<'_> {
             policy,
             mounted.filter(|id| plan.views.contains_key(id)),
         );
+        let clearances = [viewer.clearance(), &display];
         for (key, row) in &world.rows {
             let def = &plan.relations[&key.relation];
-            let base = cfc::row_membership(&world, key, &mut dictionary)?;
-            let existence = dictionary
-                .join_ids(&base, &row.existence)
-                .map_err(|_| Refusal::Refused)?;
-            for clearance in [viewer.clearance(), &display] {
-                if !dictionary
-                    .can_access_id(clearance, &existence)
-                    .map_err(|_| Refusal::Refused)?
-                {
-                    return Err(cfc::Cause::Clearance.refused());
-                }
-            }
+            check_existence(&world, key, &row.existence, clearances, &mut dictionary)?;
             for (field, value) in &row.fields {
                 if def.scope == Scope::PerSession
                     && !def.presence()
@@ -576,20 +732,15 @@ impl Release<'_> {
                 {
                     continue;
                 }
-                let value = cfc::project_field(
+                let column = (key.relation, *field);
+                check_field(
                     &world,
-                    (key.relation, *field),
-                    &def.fields[field].ty,
+                    plan,
+                    column,
                     Some(value),
+                    clearances,
                     &mut dictionary,
                 )?;
-                for clearance in [viewer.clearance(), &display] {
-                    if !cfc::readable(&value, clearance, &mut dictionary)
-                        .map_err(|_| Refusal::Refused)?
-                    {
-                        return Err(cfc::Cause::Clearance.refused());
-                    }
-                }
             }
         }
         let identity = prediction_identity(&self.session.id);

@@ -176,10 +176,14 @@ pub(super) fn portable(shape: &FactoredLabel) -> Option<Label> {
     })
 }
 
+/// The rows of a page's own inputs and those that they reference. A row that
+/// `admits` leaves out adds no references, because they can depend on a field that
+/// the viewer may not read.
 pub(super) fn local_rows(
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
     rows: &[ConfirmedRow],
+    mut admits: impl FnMut(&ConfirmedRow) -> bool,
 ) -> Vec<ConfirmedRow> {
     fn references(value: &Value, ids: &mut BTreeSet<[u8; 32]>) {
         match value {
@@ -210,7 +214,7 @@ pub(super) fn local_rows(
     }
     let mut local = vec![];
     while let Some(id) = pending.pop_first() {
-        if let Some(row) = available.remove(&id) {
+        if let Some(row) = available.remove(&id).filter(|row| admits(row)) {
             for value in row.row.fields.values() {
                 references(value, &mut pending);
             }
@@ -1515,6 +1519,23 @@ impl Subscription {
         {
             crate::exec_core::mounts::Places::deliver(Some(windows.places), &mut policy);
         }
+        let release = Release {
+            plan: verified,
+            session,
+            policy: &projection.policy,
+        };
+        let mut admission = if projection.local.is_empty() {
+            None
+        } else {
+            let (viewer, display) = release.policy.session(session, 0, labels).ok()?;
+            let class = |id| portable(super::cursor::resolved_class(&projection.classes, id)?);
+            Some(
+                release
+                    .admission([viewer.clearance(), &display], class)
+                    .ok()?,
+            )
+        };
+        let mut admits = |entry: &ConfirmedRow| admission.as_mut().is_some_and(|a| a.admits(entry));
         let rows = if !browser {
             // A row export checks direct editor copies against session
             // defaults and never receives durable singleton state.
@@ -1523,7 +1544,13 @@ impl Subscription {
             });
             vec![]
         } else if installed.branch.is_some() && !project {
-            projection.local
+            let rows = local_rows(plan, &policy, &projection.local, admits);
+            // A press that needs a row which the browser lacks waits for the server.
+            policy.inputs.retain(|_, field| {
+                plan.relations[&field.relation].scope == Scope::PerSession
+                    || rows.iter().any(|row| row.relation == field.relation)
+            });
+            rows
         } else {
             // The checked view already contains the selected fields. Shipping
             // entire singleton rows would require access to unrelated columns.
@@ -1541,6 +1568,7 @@ impl Subscription {
             for (slot, output) in &image {
                 for shown in &output.rows {
                     if let Some(entry) = candidates.remove(shown.id.as_bytes())
+                        && admits(&entry)
                         && !entry.row.fields.is_empty()
                         && entry.row.fields.values().all(|v| {
                             shown.fields.iter().any(|(&field, f)| {
