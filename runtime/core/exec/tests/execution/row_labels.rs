@@ -676,7 +676,7 @@ fn an_array_loses_the_label_of_an_element_that_is_taken_out() {
 }
 
 /// The number of the elements and an element beside a private one say nothing
-/// about the private one (LABEL-116). They are private if the private text
+/// about the private one (LABEL-117). They are private if the private text
 /// decided whether, where or under which key the operation took place.
 #[test]
 fn a_container_depends_on_what_decided_its_shape() {
@@ -685,13 +685,13 @@ fn a_container_depends_on_what_decided_its_shape() {
         (r#"const own = ["a"]; own.push(text);"#, list, true),
         (
             r#"const own = ["a"]; own.push(text, text);"#,
-            "(own[0] ?? \"\").length",
+            r#"(own[0] ?? "").length"#,
             true,
         ),
         (r#"const own = ["a"]; own[0] = text;"#, list, true),
         (
             r#"const own = ["a"]; own[1] = text;"#,
-            "(own[0] ?? \"\").length",
+            r#"(own[0] ?? "").length"#,
             true,
         ),
         (r#"const own = ["a"]; own.unshift(text);"#, list, true),
@@ -702,7 +702,11 @@ fn a_container_depends_on_what_decided_its_shape() {
             map,
             true,
         ),
-        (r#"const own = new Map<string, string>([["a", text]]);"#, map, true),
+        (
+            r#"const own = new Map<string, string>([["a", text]]);"#,
+            map,
+            true,
+        ),
         (
             r#"const own = ["a"]; if (text === "x") own.push("b");"#,
             list,
