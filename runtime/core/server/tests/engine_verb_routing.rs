@@ -2405,3 +2405,319 @@ async fn opening_a_page_sends_the_calls_of_its_lists() {
     task.await.unwrap().unwrap();
     assert_eq!(stored(dir.path(), &lock, "visits"), [number(2)]);
 }
+
+/// A board that calls shelves. Only references that rows and page values hold
+/// name them, since the board has no `Members` input.
+const SHELVES: &str = r#"
+import {
+  handler, pattern, UI, type Default, type InstanceRef, type PatternState, type PerSession,
+  type PerUser, type Principal, type RequiresOwner, type Verb,
+} from "@commonfabric/pattern-language";
+
+interface Shelf { note: Verb<void> }
+type ShelfState = { notes: Default<{ text: string; caller: Principal }[], []> };
+const note = handler<void, ShelfState>((_, s, { issuer }) => {
+  s.notes.push({ text: "Noted", caller: issuer });
+});
+export const Cupboard = pattern<ShelfState, Shelf>((s: PatternState<ShelfState>) => ({
+  note: note(s),
+  [UI]: <p>{s.notes.map(item => <i>{item.text}</i>)}</p>
+}));
+type Board = {
+  shelf?: InstanceRef<Shelf>;
+  mine?: PerUser<InstanceRef<Shelf>>;
+  open?: PerSession<InstanceRef<Shelf>>;
+  presses: PerSession<Default<number, 0>>;
+  shelves: Default<{ name: string; kept: InstanceRef<Shelf> }[], []>;
+  marks: Default<{ mark: string }[], []>;
+};
+const fill = handler<void, Pick<Board, "shelf" | "shelves">>((_, s) => {
+  const shelf: InstanceRef<Shelf> = Cupboard({});
+  s.shelf = shelf;
+  s.shelves.push({ name: "First", kept: shelf });
+});
+const keep = handler<void, Pick<Board, "shelf" | "mine">>((_, s) => {
+  const shelf = s.shelf;
+  if (shelf !== undefined) s.mine = shelf;
+});
+const mark = handler<void, Pick<Board, "marks">>((_, s) => { s.marks.push({ mark: "Marked" }); });
+const tell = handler<void, Pick<Board, "shelf">>((_, s) => {
+  const shelf = s.shelf;
+  if (shelf !== undefined) shelf.note();
+});
+const tellMine = handler<void, Pick<Board, "mine">>((_, s) => {
+  const shelf = s.mine;
+  if (shelf === undefined) throw new Error("Keep a shelf first.");
+  shelf.note();
+});
+const tellOpen = handler<void, Pick<Board, "open">>((_, s) => {
+  const shelf = s.open;
+  if (shelf !== undefined) shelf.note();
+});
+const tellFirst = handler<void, Pick<Board, "shelves">>((_, s) => {
+  const found = s.shelves.find(row => row.name === "First");
+  if (found !== undefined) found.kept.note();
+});
+const tellRow = handler<{ kept: InstanceRef<Shelf> }, {}>(({ kept }) => { kept.note(); });
+const press = handler<void, Pick<Board, "shelf" | "presses">>((_, s) => {
+  s.presses = s.presses + 1;
+  const shelf = s.shelf;
+  if (shelf !== undefined) shelf.note();
+});
+export const Topics = pattern((s: PatternState<Board>) => {
+  const { shelf } = s;
+  const tellThis = tellRow(s);
+  return {
+    told: tell(s),
+    [UI]: <div>
+      <i>{s.presses}</i>
+      <button onClick={fill(s)}>Fill</button>
+      <button onClick={keep(s)}>Keep</button>
+      <button onClick={mark(s)}>Mark</button>
+      <button onClick={tell(s)}>Tell</button>
+      <button onClick={tellMine(s)}>Tell mine</button>
+      <button onClick={tellOpen(s)}>Tell open</button>
+      <button onClick={tellFirst(s)}>Tell first</button>
+      <button onClick={press(s)}>Press</button>
+      {shelf !== undefined && <button onClick={() => shelf.note()}>Direct</button>}
+      {s.shelves.map(row => <button onClick={() => tellThis({ kept: row.kept })}>{row.name}</button>)}
+      {s.marks.map(item => <p>{item.mark}</p>)}
+    </div>
+  };
+});
+"#;
+
+/// A stored board that holds a reference to one shelf.
+struct Shelves {
+    dir: tempfile::TempDir,
+    hash: PlanHash,
+    plan: commonfabric_core_ir::plan::ExecutablePlan,
+    lock: PlanLock,
+    shelf: [u8; 32],
+    /// The row of the list that keeps the shelf.
+    row: [u8; 32],
+}
+
+impl Shelves {
+    async fn new(source: &str) -> Self {
+        let (dir, hash, lock) = seed_pattern(source);
+        let plan = compile_board(source).plan_bytes;
+        let (plan, _) = decode_hashed_executable(&plan).unwrap();
+        let mut shelves = Self {
+            dir,
+            hash,
+            plan,
+            lock,
+            shelf: [0; 32],
+            row: [0; 32],
+        };
+        let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+        save(addr, &shelves.lock, 1, source).await;
+        let mut page = shelves.page(addr, 1).await;
+        let fill = shelves.press(&page, "entry#fill", 90);
+        let filled = settle(&mut page, &fill).await;
+        assert!(matches!(filled, Outcome::Committed { .. }), "{filled:?}");
+        drop(page);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        let (columns, rows) = stored_rows(shelves.dir.path(), &shelves.lock, "kept");
+        let [row] = &rows[..] else { panic!("{rows:?}") };
+        let commonfabric_core_store::schema::Value::Ref(shelf) = row.fields[&columns["kept"]]
+        else {
+            panic!("{row:?}")
+        };
+        (shelves.shelf, shelves.row) = (shelf, row.id);
+        shelves
+    }
+
+    async fn page(&self, addr: std::net::SocketAddr, member: u8) -> socket::Socket {
+        let view = self.lock.views.active["entry#Topics.[UI]"];
+        socket::connect_view(addr, 7, self.hash, member, false, view)
+            .await
+            .0
+    }
+
+    /// The event of a button. Each reference that it carries names the shelf.
+    fn press(&self, page: &socket::Socket, handler: &str, id: u8) -> client::Event {
+        use commonfabric_core_exec::Reference;
+        use commonfabric_core_ir::{identity::Id, plan::TypeDef};
+        let mut event = socket::browser_event(page, 7, self.hash, &[id; 32]);
+        let Some(&number) = self.lock.handlers.active.get(handler) else {
+            panic!("{handler}: {:?}", self.lock.handlers.active)
+        };
+        event.handler = HandlerId(number);
+        let argument = self.plan.handlers[&event.handler].argument_row_type;
+        let TypeDef::Row { fields } = &self.plan.types[argument.0 as usize] else {
+            panic!("{handler} takes no record")
+        };
+        let shelf = Value::Reference(Reference::Handle(Id::from_bytes(self.shelf)));
+        let shelf = Datum::new(shelf, LabelDictionary::new().public());
+        event.arguments = fields.keys().map(|id| (id.0, shelf.clone())).collect();
+        event
+    }
+
+    /// Adds the value that the page holds for a `PerSession` field.
+    fn with_session(&self, event: &mut client::Event, member: u8, name: &str, value: Value) {
+        let relation = self.lock.relations.active["entry#Topics/PerSession"];
+        let field = FieldId(self.lock.fields[&relation].active[name]);
+        let partition = u32::from_le_bytes(installed::id(member)[..4].try_into().unwrap()).max(1);
+        let instance = event.instance.as_slice().try_into().unwrap();
+        let row = client::session_key(instance, RelationId(relation), partition);
+        let value = Datum::new(value, LabelDictionary::new().public());
+        event.session_values.insert((row, field), value);
+    }
+
+    /// Who made each call that the shelf ran, from the rows that the shelf owns.
+    fn callers(&self) -> Vec<commonfabric_core_store::schema::Value> {
+        let (columns, notes) = stored_rows(self.dir.path(), &self.lock, "caller");
+        assert!(
+            notes.iter().all(|note| note.owner == self.shelf),
+            "{notes:?}"
+        );
+        notes
+            .iter()
+            .map(|note| note.fields[&columns["caller"]].clone())
+            .collect()
+    }
+}
+
+/// How a row stores a member of the space.
+fn person(member: u8) -> commonfabric_core_store::schema::Value {
+    let key = socket::key(member);
+    let name = commonfabric_core_ir::plan::Text::from(key.did().as_str());
+    commonfabric_core_store::schema::Value::Opaque(name.index_key().to_vec())
+}
+
+/// The key of the handler that a button's own `shelf.note()` runs.
+fn direct(lock: &PlanLock) -> &str {
+    let mut handlers = lock.handlers.active.keys();
+    handlers
+        .find(|name| name.starts_with("interface:") && name.ends_with(".note"))
+        .unwrap_or_else(|| panic!("{lock:?}"))
+}
+
+// T-CALL-1. A press commits what the exported verb of the same handler commits.
+#[tokio::test]
+async fn a_button_calls_the_instance_that_a_stored_reference_names() {
+    let shelves = Shelves::new(SHELVES).await;
+    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+    let mut page = shelves.page(addr, 1).await;
+    let mut results = vec![];
+    // A field, a row of a list, a reference that the event carries, and a
+    // button that calls the shelf itself.
+    let handlers = [
+        "entry#tell",
+        "entry#tellFirst",
+        "entry#tellRow",
+        direct(&shelves.lock),
+    ];
+    for (id, handler) in (1..).zip(handlers) {
+        let mut event = shelves.press(&page, handler, id);
+        if handler == "entry#tellRow" {
+            event.owning_row = Some(shelves.row);
+        }
+        let first = settle(&mut page, &event).await;
+        let again = settle(&mut page, &event).await;
+        results.push((handler, first == again, first));
+    }
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    for (handler, same, outcome) in &results {
+        assert!(
+            *same && matches!(outcome, Outcome::Committed { .. }),
+            "{handler}: {results:#?}"
+        );
+    }
+    assert_eq!(shelves.callers(), vec![person(1); 4]);
+}
+
+#[tokio::test]
+async fn a_button_calls_the_instance_that_each_person_keeps() {
+    let shelves = Shelves::new(SHELVES).await;
+    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+    let mut owner = shelves.page(addr, 1).await;
+    let mut other = shelves.page(addr, 2).await;
+    // Only the second member keeps the shelf, so only that member can call it.
+    let keep = shelves.press(&other, "entry#keep", 1);
+    let kept = settle(&mut other, &keep).await;
+    let tell = shelves.press(&other, "entry#tellMine", 2);
+    let told = settle(&mut other, &tell).await;
+    let missing = shelves.press(&owner, "entry#tellMine", 3);
+    let missed = settle(&mut owner, &missing).await;
+    drop((owner, other));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert!(matches!(kept, Outcome::Committed { .. }), "{kept:?}");
+    assert!(matches!(told, Outcome::Committed { .. }), "{told:?}");
+    assert!(
+        matches!(&missed, Outcome::Refused { reason } if reason.class() == ReasonClass::Handler),
+        "{missed:?}"
+    );
+    assert_eq!(shelves.callers(), [person(2)]);
+}
+
+#[tokio::test]
+async fn a_button_calls_an_instance_and_changes_what_its_page_holds() {
+    use commonfabric_core_exec::Reference;
+    use commonfabric_core_ir::identity::Id;
+    let shelves = Shelves::new(SHELVES).await;
+    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+    let mut page = shelves.page(addr, 1).await;
+    let mut press = shelves.press(&page, "entry#press", 1);
+    shelves.with_session(&mut press, 1, "presses", Value::Number(Number::new(0.0)));
+    send(&mut page, &press).await;
+    let answer = socket::receive(&mut page).await;
+    let mut open = shelves.press(&page, "entry#tellOpen", 2);
+    let shelf = Value::Reference(Reference::Handle(Id::from_bytes(shelves.shelf)));
+    shelves.with_session(&mut open, 1, "open", shelf);
+    let opened = settle(&mut page, &open).await;
+    // The page stays usable, and its next event runs from the same session.
+    let mark = shelves.press(&page, "entry#mark", 3);
+    let marked = settle(&mut page, &mark).await;
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert!(matches!(marked, Outcome::Committed { .. }), "{marked:?}");
+    assert!(
+        matches!(&answer, ServerMessage::Frame(frame)
+            if matches!(frame.outcomes[..], [ref o] if matches!(o.kind, Outcome::Committed { .. }))),
+        "{answer:?}"
+    );
+    assert!(matches!(opened, Outcome::Committed { .. }), "{opened:?}");
+    assert_eq!(shelves.callers(), [person(1), person(1)]);
+}
+
+#[tokio::test]
+async fn a_button_calls_an_instance_only_as_the_person_who_presses() {
+    let source = SHELVES.replace(
+        "const note = handler<void, ShelfState>",
+        "const note = handler<RequiresOwner<void>, ShelfState>",
+    );
+    assert_ne!(source, SHELVES);
+    let shelves = Shelves::new(&source).await;
+    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+    let mut owner = shelves.page(addr, 1).await;
+    let mut other = shelves.page(addr, 2).await;
+    let tell = shelves.press(&other, "entry#tell", 1);
+    let refused = settle(&mut other, &tell).await;
+    let direct = shelves.press(&other, direct(&shelves.lock), 2);
+    let direct = settle(&mut other, &direct).await;
+    let mark = shelves.press(&other, "entry#mark", 3);
+    let marked = settle(&mut other, &mark).await;
+    let tell = shelves.press(&owner, "entry#tell", 4);
+    let told = settle(&mut owner, &tell).await;
+    drop((owner, other));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    for outcome in [&refused, &direct] {
+        let reason = match outcome {
+            Outcome::Refused { reason } | Outcome::Rejected { reason } => reason,
+            _ => panic!("{outcome:?}"),
+        };
+        assert_eq!(reason.class(), ReasonClass::Policy, "{outcome:?}");
+    }
+    assert!(matches!(marked, Outcome::Committed { .. }), "{marked:?}");
+    assert!(matches!(told, Outcome::Committed { .. }), "{told:?}");
+    assert_eq!(shelves.callers(), [person(1)]);
+}

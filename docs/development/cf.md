@@ -358,6 +358,8 @@ cf read "$app/count"
   Each decision needs an existing `--lock FILE`, `--update-lock` and a
   server offering `lock-edits`. Apply the decisions once before starting
   `--watch`. The server still checks upgrade compatibility.
+  A decision about a request in `relations` also applies to its site,
+  handlers, view, export and policy.
 
   For example, if `principal` replaces `profile` with a different meaning,
   preview and commit the retirement with the same flags. Substitute the

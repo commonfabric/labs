@@ -253,10 +253,12 @@ impl Live {
             self.authorize(peer, m, None).ok_or(ReasonClass::Invalid)?;
         let actor = peer.session.principal;
         let plan = &installed.plan;
-        let configured =
-            crate::exec_core::install::configured(self.core.store(), plan.header.lineage)
-                .map_err(|_| ReasonClass::Unavailable)?
-                .is_some_and(|root| root.id.as_bytes() == &instance);
+        let configured = crate::exec_core::install::is_configured(
+            self.core.store(),
+            plan.header.lineage,
+            instance,
+        )
+        .map_err(|_| ReasonClass::Unavailable)?;
         if !peer.direct()
             || !peer.verified.unrestricted()
             || peer.session.acts_for
@@ -3084,7 +3086,8 @@ impl Execution<'_> {
         // original invocation receipt. Mixed or recursive sends fail closed.
         let origin = (instance, installed);
         let mut forwarded = None;
-        let (instance, installed, required, policy) = if let [entry] = run.changes.as_slice()
+        let (instance, installed, required, policy, configured) = if let [entry] =
+            run.changes.as_slice()
             && let Change::SendMember(target, interface, verb, _) = &entry.change
         {
             let (Some(live), Some(peer)) = (self.live, peer) else {
@@ -3188,9 +3191,26 @@ impl Execution<'_> {
                 return declined(disposition);
             }
             world = frame.world;
-            (id, &*forwarded, required.max(role), recipient.policy)
+            // The receiver owns the rows that its verb creates, whichever kind
+            // of instance sent the call.
+            let configured = match self.core {
+                Some(core) => crate::exec_core::install::is_configured(
+                    core.store(),
+                    forwarded.plan.header.lineage,
+                    id,
+                )
+                .map_err(|_| ReasonClass::Unavailable)?,
+                None => false,
+            };
+            (
+                id,
+                &*forwarded,
+                required.max(role),
+                recipient.policy,
+                configured,
+            )
         } else {
-            (instance, installed, required, policy)
+            (instance, installed, required, policy, configured)
         };
         // A forwarded handler can read additional sources. Record each cut
         // once, in log order, before the directory releases its reservations.
