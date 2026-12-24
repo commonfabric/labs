@@ -10249,11 +10249,12 @@ fn t_lang_31_links_opened_and_title() {
             .values()
             .any(|o| o.kind() == OutputKind::Title)
     );
-    assert!(
-        plan.interface
-            .opened_handlers
-            .contains(&plan.interface.verbs.values().next().unwrap().handler)
-    );
+    let block = LINKS.replace("return open(room);", "{ return open(room); }");
+    assert_ne!(block, LINKS);
+    for plan in [&plan, &accepted(&request(&block)).1] {
+        let verb = plan.interface.verbs.values().next().unwrap();
+        assert!(plan.interface.opened_handlers.contains(&verb.handler));
+    }
     let mut changed = plan.clone();
     let inside = changed
         .templates
@@ -14519,3 +14520,6 @@ export const Page = pattern((s:PatternState<{{card:InstanceRef<{{room:{ty}}}>}}>
 
 #[path = "lowering/loops.rs"]
 mod loops;
+
+#[path = "lowering/statements.rs"]
+mod statements;

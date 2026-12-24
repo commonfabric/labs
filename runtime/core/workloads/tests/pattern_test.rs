@@ -1295,6 +1295,35 @@ export const loops = test("loops", t => {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+#[test]
+fn a_view_calls_a_generic_function_with_several_type_arguments() {
+    let main = r##"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type State = { items: Default<{ name: string | null; count: number }[], []> };
+function test<T>(value: T): string { return value ? "yes" : "no"; }
+const add = handler<{ name: string | null; count: number }, State>(({ name, count }, s) => { s.items.push({ name, count }); });
+export const App = pattern((s: PatternState<State>) => ({
+  add: add(s),
+  size: test<string | null>(null) + test<number>(s.items.length),
+  lines: s.items.map((item) => test<string | null>(item.name) + test<number>(item.count)),
+  [UI]: <ul>{s.items.map((item) => <li>{test<string | null>(item.name)} {test<number>(item.count)}</li>)}</ul>,
+}));"##;
+    let tests = r##"import {test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const shows = test("shows", t => {
+  const ada = t.owner("Ada");
+  const app = App({});
+  return [
+    ada.sees(app.size, "nono"),
+    ada.sends(app.add, { name: null, count: 1 }),
+    ada.sends(app.add, { name: "a", count: 0 }),
+    ada.sees(app.size, "noyes"),
+    ada.sees(app.lines, ["noyes", "yesno"]),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 fn compile_list(source: &str, tests: &str) -> commonfabric_core_ir::pattern_test::TestPlan {
     compile_test_bundle(&CompileRequest {
         entry: "main.test.tsx".into(),
