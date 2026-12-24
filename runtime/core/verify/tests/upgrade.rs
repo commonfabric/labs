@@ -1218,6 +1218,18 @@ fn bindings_follow_export_ids_and_allow_optional_inputs_and_additive_columns() {
         assert_eq!(check(&b, false), broken);
         assert!(check(&b, true).is_ok());
     }
+    // The consumer reads the column as one that always has a value. A field
+    // that becomes optional is an upgrade for the provider alone.
+    let mut b = a.clone();
+    let optional = FieldType {
+        optional: true,
+        ..field(INT)
+    };
+    stored(&mut b, &[(F, optional.clone()), (G, field(BOOL))]);
+    let output = b.interface.outputs.get_mut(&VIEW).unwrap();
+    output.fields.get_mut(&ExportFieldId(10)).unwrap().ty = optional;
+    assert_eq!(check(&b, false), broken);
+    assert!(check(&b, true).is_ok());
     let mut b = a.clone();
     b.interface.outputs.clear();
     assert_eq!(check(&b, false), broken);
