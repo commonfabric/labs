@@ -16,9 +16,12 @@ use crate::{
     session::{Outbound, Session},
 };
 use commonfabric_core_exec::space_instance::{PrincipalId, Role, SpaceInstance, Subject};
-use commonfabric_core_ir::plan::{
-    EventTarget, ExecutablePlan, HandlerDef, HandlerId, PlanHash, RefKind, RulePrincipal, TypeDef,
-    UnavailableReason, VerbId,
+use commonfabric_core_ir::{
+    identity::Id,
+    plan::{
+        EventTarget, ExecutablePlan, HandlerDef, HandlerId, PlanHash, RefKind, RulePrincipal,
+        TypeDef, UnavailableReason, VerbId,
+    },
 };
 use commonfabric_core_store::{
     binding::Store,
