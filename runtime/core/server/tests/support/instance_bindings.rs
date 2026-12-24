@@ -4727,15 +4727,17 @@ async fn connect_reply(
     let mut client = Client::connect(&url, Arc::new(credentials), journal, None)
         .await
         .unwrap();
-    let base = parse_lenient(&format!("cf://{}/{}", server.addr, did(&space.0)), None).unwrap();
-    let entity = |id| Entity::Row(id);
-    let card = at(&base, entity(card.1), vec![]).unwrap().to_string();
-    let verb = at(&base, entity(app.1), vec!["connect".into()]).unwrap();
+    let base = |space: Space| {
+        parse_lenient(&format!("cf://{}/{}", server.addr, did(&space.0)), None).unwrap()
+    };
+    let named = at(&base(card), Entity::Row(card.1), vec![]).unwrap();
+    let verb = at(&base(space), Entity::Row(app.1), vec!["connect".into()]).unwrap();
+    let event = std::array::from_fn(|i| app.1[i] ^ card.1[i]);
     client
         .call(
             &verb,
-            serde_json::json!({"card":card}),
-            [77; 32],
+            serde_json::json!({"card":named.to_string()}),
+            event,
             &mut |_| Ok(false),
         )
         .await
@@ -8471,6 +8473,72 @@ export const Page = pattern((s:PatternState<State>)=>({
                 if !shown {
                     let reply = format!("{reply:?}").chars().take(300).collect::<String>();
                     wrong.push((name, editing, place, reply));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
+
+// DATA-12. Private inputs that name an instance do not take it from a public
+// reference on the same page, bound with the page or stored by a handler. An empty
+// place would tell where the private inputs lead.
+#[tokio::test]
+async fn a_private_input_leaves_a_public_reference_alone() {
+    let source = r#"
+import {handler,pattern,type Confidential,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type Titled = {title:string};
+type Private = Confidential<InstanceRef<Titled>,Owner>;
+type State = {a:Private;m?:InstanceRef<Titled>;z:Private;body:Default<Text,"">};
+const connect = handler<{card:InstanceRef<Titled>},State>(({card},s)=>{s.m=card;});
+export const Page = pattern((s:PatternState<State>)=>({
+    connect:connect(s), [UI]:<div>EDITOR<p>{s.m===undefined?"none":s.m.title}</p></div>
+}));
+"#
+    .replace("OWNER", &did(&id(1)));
+    let (dir, server, mut owner, [near, far, _]) = three_spaces().await;
+    let mut n = 0;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    let mut notes = vec![];
+    for space in [near, far] {
+        let lock = pattern(&mut owner, space, TITLED, next()).await;
+        let title = [("title", text("first"))];
+        notes.push(instance(&mut owner, space, &lock, next(), &title).await);
+    }
+    let mut wrong = vec![];
+    for editing in [false, true] {
+        let editor = if editing {
+            "<cf-code-editor $value={s.body}/>"
+        } else {
+            ""
+        };
+        let page = source.replace("EDITOR", editor);
+        let page = pattern(&mut owner, near, &page, next()).await;
+        for (elsewhere, &note) in [false, true].into_iter().zip(&notes) {
+            let named = || match elsewhere {
+                true => address(&server, note),
+                false => Value::Ref(note.1),
+            };
+            for stored in [false, true] {
+                let mut bound = vec![("a", named()), ("z", named())];
+                if !stored {
+                    bound.push(("m", named()));
+                }
+                let app = instance(&mut owner, near, &page, next(), &bound).await;
+                if stored {
+                    call_connect(&server, dir.path(), near, app, note).await;
+                }
+                let reply = open(&server, 2, app, &page).await;
+                if !matches!(&reply, ServerMessage::First(first)
+                    if contains_value(&first.rows, text("first")))
+                {
+                    let reply = format!("{reply:?}").chars().take(300).collect::<String>();
+                    wrong.push((editing, elsewhere, stored, reply));
                 }
             }
         }
