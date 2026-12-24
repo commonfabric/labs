@@ -325,14 +325,18 @@ fn created(path: &Path, versions: &[ExecutablePlan]) -> Store {
     store
 }
 
-/// A shared row and a row of one person, both of the instance with this ID.
-fn owned(instance: u8) -> [Row; 2] {
+/// A shared row, a row of one person and a private request of that person, all
+/// of the instance with this ID.
+fn owned(instance: u8) -> [Row; 3] {
     let mut shared = row(instance + 10, 1);
     shared.owner = [instance; 32];
     let mut personal = row(instance + 20, 1);
     personal.owner = commonfabric_core_ir::bundle::content_hash(&[[instance; 32], PERSON].concat());
     personal.partition = 7;
-    [shared, personal]
+    let mut request = row(instance + 30, 1);
+    request.owner = [instance; 32];
+    request.partition = 7;
+    [shared, personal, request]
 }
 
 fn submit_owned(store: &mut Store, ingress: u64, rows: Vec<Row>) {
@@ -356,7 +360,7 @@ fn submit_owned(store: &mut Store, ingress: u64, rows: Vec<Row>) {
 /// them is installed.
 #[test]
 fn an_undo_uses_the_version_that_owns_each_row() {
-    for place in [0, 1] {
+    for place in 0..3 {
         let dir = tempfile::tempdir().unwrap();
         let mut store = created(&dir.path().join("space"), &versions());
         let edit = |mut row: Row| {
@@ -431,6 +435,88 @@ fn an_undo_needs_the_version_of_its_row_alone() {
     assert!(get(&store, 12).is_some());
 }
 
+/// The installed version has a column and an index that the version of a created
+/// instance lacks. A row of that instance has both.
+#[test]
+fn an_undo_accepts_the_column_of_another_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut later = plan();
+    let relation = later.relations.get_mut(&R.relation).unwrap();
+    let column = relation.fields[&FieldId(2)].clone();
+    relation.fields.insert(FieldId(4), column.clone());
+    let keys = vec![plan::OrderKey {
+        column: plan::OrderColumn::Field { field: FieldId(4) },
+        direction: plan::Direction::Ascending,
+    }];
+    let index = plan::IndexDef::Ordered { keys };
+    relation.indexes.insert(plan::SearchIndexId(1), index);
+    let TypeDef::Row { fields } = &mut later.types[2] else {
+        panic!()
+    };
+    fields.insert(FieldId(4), column.ty);
+    let mut store = created(&dir.path().join("space"), &[later.clone(), plan()]);
+    store.install_plan(&later).unwrap();
+    for (ingress, version) in [(1, 0), (4, 1)] {
+        let mut row = owned(version)[0].clone();
+        row.fields.insert(4, Value::Int(5));
+        row.visibility.insert(Index::Declared(1), 0);
+        submit_owned(&mut store, ingress, vec![row.clone()]);
+        let mut edited = row.clone();
+        edited.fields.insert(1, Value::Int(2));
+        submit_owned(&mut store, ingress + 1, vec![edited]);
+        undo(&mut store, ingress + 1, input(ingress + 2)).unwrap();
+        assert_eq!(get(&store, row.id[0]).unwrap().fields, row.fields);
+    }
+    recover(&mut store, 1, input(7)).unwrap();
+}
+
+/// The first own row of a person can be on a branch. The main line then has no
+/// partition for this person.
+#[test]
+fn a_branch_takes_the_first_row_of_a_person() {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = created(&dir.path().join("space"), &versions());
+    store
+        .set_member(Subject::Principal(WRITER), Some(Role::Writer))
+        .unwrap();
+    let mut branch = Branch::fork(&mut store, OWNER, 9, 0).unwrap();
+    let mut first = row(40, 1);
+    first.owner = commonfabric_core_ir::bundle::content_hash(&[[0; 32], WRITER.0].concat());
+    first.partition = 8;
+    let written = writes(vec![first.clone()], &[]);
+    branch.record(&mut store, event(1), written).unwrap();
+    assert!(branch.events()[0].outcome.applied());
+    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    let read = branch.get(&store, WRITER, &public, R, &first.id).unwrap();
+    assert_eq!(read, Some(&first));
+}
+
+/// Without the version that a created instance runs, its rows have the
+/// declarations of the installed version.
+#[test]
+fn an_undo_falls_back_to_the_installed_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let mut store = created(&path, &[plan()]);
+    store.install_plan(&plan()).unwrap();
+    submit_owned(&mut store, 1, owned(0).to_vec());
+    drop(store);
+    let mut bytes = plan::encode_executable(&plan()).unwrap();
+    bytes.push(0);
+    let hash = commonfabric_core_ir::bundle::content_hash(&bytes);
+    let database = rusqlite::Connection::open(&path).unwrap();
+    let insert = "INSERT INTO plans (hash, executable) VALUES (?, ?)";
+    database.execute(insert, (hash, bytes)).unwrap();
+    let moved = "UPDATE instances SET plan=? WHERE id=?";
+    assert_eq!(database.execute(moved, (hash, [0_u8; 32])).unwrap(), 1);
+    drop(database);
+
+    let mut store = Store::open(&path).unwrap();
+    undo(&mut store, 1, input(2)).unwrap();
+    assert_eq!(get(&store, 10), None);
+}
+
 /// The stored label names the person who wrote a value that is private to its
 /// writer. An undo and a branch keep it.
 #[test]
@@ -451,7 +537,7 @@ fn a_value_for_the_current_person_keeps_the_label_that_it_has() {
     });
     version.policies.insert(P.1, private);
     let dir = tempfile::tempdir().unwrap();
-    let mut store = Store::open(&dir.path().join("space")).unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
     store.install_plan(&version).unwrap();
     for actor in [OWNER, WRITER] {
         store
@@ -510,7 +596,7 @@ fn a_value_for_the_current_person_keeps_the_label_that_it_has() {
 fn a_branch_reads_a_row_with_a_value_declared_for_somebody_else() {
     use commonfabric_core_kernel::{Clearance, make_principal};
     let dir = tempfile::tempdir().unwrap();
-    let mut store = Store::open(&dir.path().join("space")).unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
     let mut version = plan();
     version.policies.insert(P.1, declaration(&["member"], None));
     store.install_plan(&version).unwrap();
@@ -533,7 +619,7 @@ fn a_branch_reads_a_row_with_a_value_declared_for_somebody_else() {
     branch.tighten(&mut store, OWNER, P, proposed).unwrap();
     for (names, refused) in [
         (&["member"][..], true),
-        (&["other"], false),
+        (&["other"], true),
         (&["member", "second"], false),
     ] {
         let read = branch.get(&store, OWNER, &clearance(names), R, &[1; 32]);

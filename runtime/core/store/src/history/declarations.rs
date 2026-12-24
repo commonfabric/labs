@@ -9,7 +9,7 @@ use std::{
 
 use commonfabric_core_ir::{
     bundle::content_hash,
-    plan::{PlanHash, PolicyDef},
+    plan::{PlanHash, PolicyDef, PolicyId, RelationDef},
 };
 
 use crate::{
@@ -29,6 +29,9 @@ pub(super) struct Declarations {
     retained: Arc<RetainedDeclarations>,
     /// Policies that the space recorded, or that a branch proposes.
     pub overrides: PolicySet,
+    /// People whose first own rows can be on a branch, so that the main line
+    /// does not name the person of their partition.
+    pub people: Vec<[u8; 32]>,
     found: BTreeMap<(RelationKey, Option<Owner>), usize>,
     /// The plans of a person's own rows, by owner, for each user partition.
     personal: HashMap<u32, HashMap<[u8; 32], PlanHash>>,
@@ -39,6 +42,7 @@ impl Declarations {
         Ok(Self {
             retained: store.retained_declarations()?,
             overrides,
+            people: vec![],
             found: BTreeMap::new(),
             personal: HashMap::new(),
         })
@@ -61,16 +65,39 @@ impl Declarations {
             && let Some(owner) = owner
             && let Some(plan) = self.owner_plan(store, owner)?
         {
-            place = self.declaring(plan, relation)?;
+            place = self.declaring(plan, relation);
         }
         if place.is_none()
             && let Some(plan) = store.active_plan(relation.lineage)?
         {
-            place = self.declaring(plan, relation)?;
+            place = self.declaring(plan, relation);
         }
         let place = place.ok_or_else(|| self.unknown(relation))?;
         self.found.insert((relation, owner), place);
         Ok(place)
+    }
+
+    /// Returns `place`, or the plan of another version if the one at `place`
+    /// lacks a part of the relation. A row also has the columns and indexes
+    /// that other versions of its pattern added.
+    pub fn having(
+        &self,
+        store: &Store,
+        place: usize,
+        relation: RelationKey,
+        part: impl Fn(&RelationDef) -> bool,
+    ) -> Result<usize> {
+        let has = |&place: &usize| {
+            let plan = self.plan(place);
+            declares(plan, relation) && part(&plan.relations[&relation.relation])
+        };
+        if has(&place) {
+            return Ok(place);
+        }
+        let installed = store.active_plan(relation.lineage)?;
+        let installed = installed.and_then(|plan| self.declaring(plan, relation));
+        let mut others = installed.into_iter().chain(0..self.retained.plans.len());
+        Ok(others.find(has).unwrap_or(place))
     }
 
     pub fn plan(&self, place: usize) -> &PlanDeclarations {
@@ -112,11 +139,11 @@ impl Declarations {
         let Some((place, first)) = plans.next() else {
             return Err(self.unknown(relation));
         };
-        // The first plan has every policy to which its relation refers.
+        let def = &first.relations[&relation.relation];
         let same = plans.all(|(_, plan)| {
-            plan.relations[&relation.relation] == first.relations[&relation.relation]
-                && first.policies.iter().all(|(&id, policy)| {
-                    plan.policies.get(&id).is_none_or(|other| other == policy)
+            plan.relations[&relation.relation] == *def
+                && policies(def).all(|id| {
+                    plan.policies.get(&id) == first.policies.get(&id)
                         || self.overrides.contains_key(&(relation.lineage, id))
                 })
         });
@@ -124,19 +151,20 @@ impl Declarations {
     }
 
     fn owner_plan(&mut self, store: &Store, (owner, partition): Owner) -> Result<Option<PlanHash>> {
-        if partition == 0 {
-            return Ok(store
-                .instance_plans(Some(owner))?
-                .pop()
-                .map(|(_, plan)| plan));
+        // A private request of a person has the instance itself as its owner.
+        let shared = store.instance_plans(Some(owner))?.pop();
+        if shared.is_some() || partition == 0 {
+            return Ok(shared.map(|(_, plan)| plan));
         }
         let plans = match self.personal.entry(partition) {
             Entry::Occupied(plans) => plans.into_mut(),
             Entry::Vacant(entry) => {
+                let person = store.partition_principal(partition)?;
+                let people = person.map_or_else(|| self.people.clone(), |person| vec![person]);
                 let mut plans = HashMap::new();
-                if let Some(person) = store.partition_principal(partition)? {
-                    for (instance, plan) in store.instance_plans(None)? {
-                        plans.insert(content_hash(&[instance, person].concat()), plan);
+                for (instance, plan) in store.instance_plans(None)? {
+                    for person in &people {
+                        plans.insert(content_hash(&[instance, *person].concat()), plan);
                     }
                 }
                 entry.insert(plans)
@@ -145,13 +173,12 @@ impl Declarations {
         Ok(plans.get(&owner).copied())
     }
 
-    fn declaring(&self, plan: PlanHash, relation: RelationKey) -> Result<Option<usize>> {
-        let place = (self.retained.plans.iter()).position(|retained| retained.hash == plan);
-        match place {
-            Some(place) => Ok(declares(self.plan(place), relation).then_some(place)),
-            None if self.retained.complete(relation.lineage) => Ok(None),
-            None => Err(Error::Undecoded(relation.lineage)),
-        }
+    /// Returns nothing for a plan that this build does not decode. A row of
+    /// its instance has the declarations of the installed plan, if there are
+    /// any.
+    fn declaring(&self, plan: PlanHash, relation: RelationKey) -> Option<usize> {
+        let place = (self.retained.plans.iter()).position(|retained| retained.hash == plan)?;
+        declares(self.plan(place), relation).then_some(place)
     }
 
     fn unknown(&self, relation: RelationKey) -> Error {
@@ -165,4 +192,18 @@ impl Declarations {
 
 fn declares(plan: &PlanDeclarations, relation: RelationKey) -> bool {
     plan.lineage == relation.lineage && plan.relations.contains_key(&relation.relation)
+}
+
+/// The policies that decide the labels and requirements of a relation.
+fn policies(def: &RelationDef) -> impl Iterator<Item = PolicyId> {
+    let rows = &def.policies;
+    let rows = [rows.declared_floor, rows.existence, rows.write_ceiling];
+    let fields = (def.fields.values()).flat_map(|field| {
+        [
+            field.floor,
+            field.write_ceiling,
+            field.ty.requires_integrity,
+        ]
+    });
+    rows.into_iter().chain(fields).flatten()
 }

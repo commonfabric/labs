@@ -398,6 +398,8 @@ that space's queue.
   plan. An upgrade is one event and moves them together. No instance names
   a plan of its own, and none is upgraded or held back alone, so a space
   holds one layout of the pattern's relations and one set of its handlers.
+  This is not built for an instance that another instance creates. It keeps
+  the plan that it was created with when its lineage is saved.
 - **LIFE-16.** An upgrade of a space that holds real data is first run on a
   branch or on a writable copy, following
   [the rehearsal procedure](../../development/space-clone-rehearsal.md).
@@ -442,6 +444,9 @@ anything in this section.
   installed plan. So the versions of one pattern that a space keeps for
   different instances do not affect each other or another pattern. An instance
   that keeps its plan when its lineage is saved runs that plan on a branch too.
+  Where the instance's own plan does not decode, the installed plan's
+  declarations apply. A column that only another version has keeps the
+  declarations of that version.
 - **LIFE-20.** An undo reverts no effect that left and returns no consumed
   claim.
 - **LIFE-21.** A _branch_ is a copy-on-write overlay over a position, with

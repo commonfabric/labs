@@ -8,7 +8,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use commonfabric_core_ir::plan::{
-    AtomParameter, ContextValue, IntegrityExpr, PolicyDef, PolicyId, atom_kind,
+    AtomParameter, ContextValue, FieldId, IntegrityExpr, PolicyDef, PolicyId, SearchIndexId,
+    atom_kind,
 };
 use commonfabric_core_kernel::{
     Atom, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, can_write,
@@ -21,7 +22,7 @@ use crate::{
     events::PrincipalId,
     labels::{self, LabelStore, PolicyKey, PolicySet},
     log::PlaneRecord,
-    schema::RelationKey,
+    schema::{Index, RelationKey},
 };
 
 use super::{Error, Input, Location, Result, declarations::Declarations};
@@ -167,28 +168,33 @@ pub(super) struct Policy {
     staged: Vec<FactoredLabel>,
     ids: HashMap<FactoredLabel, LabelClassId>,
     pub failures: Vec<FloorFailure>,
+    /// The labels that `overrides` declare for what was checked.
+    raised: Label,
 }
 
 impl Policy {
     pub fn load(store: &Store, changes: &PolicySet) -> Result<Self> {
         let labels = LabelStore::open(store)?;
         let recorded = labels.policies().clone();
-        let mut policy = Self::with(store, labels, recorded)?;
+        let mut policy = Self {
+            labels,
+            declarations: Declarations::load(store, recorded)?,
+            changes: PolicySet::new(),
+            staged: vec![],
+            ids: HashMap::new(),
+            failures: vec![],
+            raised: Label::default(),
+        };
         for (&key, def) in changes {
             policy.propose(key, def.clone())?;
         }
         Ok(policy)
     }
 
-    fn with(store: &Store, labels: LabelStore, overrides: PolicySet) -> Result<Self> {
-        Ok(Self {
-            labels,
-            declarations: Declarations::load(store, overrides)?,
-            changes: PolicySet::new(),
-            staged: vec![],
-            ids: HashMap::new(),
-            failures: vec![],
-        })
+    /// Names people who can have rows of their own on a branch alone.
+    pub fn with_people(mut self, people: impl IntoIterator<Item = [u8; 32]>) -> Self {
+        self.declarations.people = people.into_iter().collect();
+        self
     }
 
     pub fn propose(&mut self, key: PolicyKey, def: PolicyDef) -> Result<()> {
@@ -210,34 +216,33 @@ impl Policy {
             .ok_or_else(|| labels::Error::Write("Unknown row label class").into())
     }
 
-    /// Refuses a row if a policy that a branch proposes, or that the space
-    /// recorded, excludes the reader. A projection applies the labels of the
-    /// row and the declarations of its plan, but not these policies.
-    /// `effective` is the row with all of them.
+    /// Checks that `reader` may read a row under the policies that a branch
+    /// proposes or that the space recorded, and that the row meets every
+    /// requirement. A projection applies the labels of the row and the
+    /// declarations of its plan, but not these policies.
     pub fn check_raised(
-        &self,
+        &mut self,
         store: &Store,
         relation: RelationKey,
         row: &Row,
-        effective: &Row,
-        clearance: &commonfabric_core_kernel::Clearance,
+        reader: &commonfabric_core_kernel::Clearance,
         actor: PrincipalId,
     ) -> Result<()> {
-        if self.declarations.overrides.is_empty() {
-            return Ok(());
+        self.raised = Label::default();
+        self.prepare(
+            store,
+            relation,
+            &mut row.clone(),
+            None,
+            None,
+            Action::Inspect,
+        )?;
+        if !self.failures.is_empty() {
+            return Err(Error::Floors(std::mem::take(&mut self.failures)));
         }
-        let mut own = Self::with(store, LabelStore::open(store)?, PolicySet::new())?;
-        let mut row = row.clone();
-        own.prepare(store, relation, &mut row, None, None, Action::Inspect)?;
-        let labels = row.labels;
-        if !own.readable(labels.declared, clearance)? || !own.readable(labels.derived, clearance)? {
-            return Ok(());
-        }
-        for (position, class) in labels::row_label_positions(effective) {
-            let withheld = position.class(&row).unwrap_or(labels.derived);
-            if !self.readable(class, clearance)? && own.readable(withheld, clearance)? {
-                return Err(Error::Unauthorized(actor));
-            }
+        let raised = FactoredLabel::new(std::mem::take(&mut self.raised), vec![])?;
+        if !reader.allows(&raised) {
+            return Err(Error::Unauthorized(actor));
         }
         Ok(())
     }
@@ -332,7 +337,7 @@ impl Policy {
             .field
             .map(|id| {
                 def.fields
-                    .get(&commonfabric_core_ir::plan::FieldId(id))
+                    .get(&FieldId(id))
                     .ok_or(Error::WriteDenied(location))
             })
             .transpose()?;
@@ -379,8 +384,12 @@ impl Policy {
             if [p.declared_floor, p.existence, floor].contains(&Some(id))
                 || (location.field.is_none() && p.write_ceiling == Some(id))
             {
-                declared.confidentiality =
-                    join_confidentiality(&declared.confidentiality, &rule.label.confidentiality);
+                let clauses = &rule.label.confidentiality;
+                declared.confidentiality = join_confidentiality(&declared.confidentiality, clauses);
+                if self.declarations.overrides.contains_key(&key) {
+                    self.raised.confidentiality =
+                        join_confidentiality(&self.raised.confidentiality, clauses);
+                }
             }
         }
         Ok(declared)
@@ -530,8 +539,11 @@ impl Policy {
                 fresh.as_deref().unwrap_or(label.integrity())
             };
             let data = combine(&label, &source, integrity)?;
+            let declaring = self.declarations.having(store, plan, relation, |def| {
+                def.fields.contains_key(&FieldId(id))
+            })?;
             let rule = self.check(
-                plan,
+                declaring,
                 Location {
                     field: Some(id),
                     ..location
@@ -563,9 +575,12 @@ impl Policy {
         let first = self.labels.next_class(0)?;
         let public = FactoredLabel::default();
         for index in row.visibility.keys().copied().collect::<Vec<_>>() {
+            let declaring = self.declarations.having(store, plan, relation, |def| {
+                !matches!(index, Index::Declared(id) if !def.indexes.contains_key(&SearchIndexId(id)))
+            })?;
             let shape = row
                 .index_label(
-                    &self.declarations.plan(plan).relations[&relation.relation],
+                    &self.declarations.plan(declaring).relations[&relation.relation],
                     index,
                     |id| {
                         if id == 0 {

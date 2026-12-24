@@ -9,11 +9,11 @@ use super::{
 
 const MAKER: &str = r#"
 import {pattern,handler,UI,type InstanceRef,type PatternState,type Default,type PerSession,type PerUser} from "@commonfabric/pattern-language";
-type Notes = {items:Default<{title:string}[],[]>; mine:PerUser<Default<number,0>>};
-const note = handler<void,Notes>((_,s)=>{s.items.push({title:"noted"});});
+type Notes = {items:Default<{title:string}[],[]>; last:Default<string,"">; mine:PerUser<Default<number,0>>};
+const note = handler<void,Notes>((_,s)=>{s.items.push({title:"noted"}); s.last = "noted";});
 const mark = handler<void,Notes>((_,s)=>{s.mine = s.mine + 1;});
 const Card = pattern((s:PatternState<Notes>)=>({
-    note:note(s), mark:mark(s), count:s.items.length, mine:s.mine, [UI]:<b>{s.items.length}{s.mine}</b>
+    note:note(s), mark:mark(s), count:s.items.length, last:s.last, mine:s.mine, [UI]:<b>{s.items.length}{s.last}{s.mine}</b>
 }));
 type CardRef = InstanceRef<{count:number}>;
 type State = {items:Default<{card:CardRef}[],[]>; draft:PerSession<Default<string,"">>};
@@ -30,7 +30,8 @@ type Reader = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:
 type State = {items:Default<{open:string; text:Confidential<string,Reader>}[],[]>; draft:PerSession<Default<string,"">>};
 const add = handler<void,State>((_,s)=>{s.items.push({open:"for everybody",text:"for one person"});});
 export const Page = pattern((s:PatternState<State>)=>({
-    add:add(s), count:s.items.length, [UI]:<p>NAME {s.items.map(i=><b>{i.open}{i.text}</b>)}{s.draft}</p>
+    add:add(s), count:s.items.length, opens:s.items.map(i=>i.open), texts:s.items.map(i=>i.text),
+    [UI]:<p>NAME {s.items.map(i=><b>{i.open}{i.text}</b>)}{s.draft}</p>
 }));
 "#;
 
@@ -40,11 +41,13 @@ type Me = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:Curr
 type State = {items:Default<{text:Confidential<string,Me>}[],[]>; draft:PerSession<Default<string,"">>};
 const add = handler<void,State>((_,s)=>{s.items.push({text:"private"});});
 export const Page = pattern((s:PatternState<State>)=>({
-    add:add(s), count:s.items.length, [UI]:<p>NAME {s.items.map(i=><b>{i.text}</b>)}{s.draft}</p>
+    add:add(s), count:s.items.length, texts:s.items.map(i=>i.text),
+    [UI]:<p>NAME {s.items.map(i=><b>{i.text}</b>)}{s.draft}</p>
 }));
 "#;
 
-/// Returns the instances that no test installed, in the order of their creation.
+/// Returns the instances that a page created, in the order of their creation.
+/// `installed` are all others.
 fn cards(desk: &Desk, installed: &[&App]) -> Vec<Space> {
     let database = desk.database();
     let mut query = database
@@ -58,10 +61,21 @@ fn cards(desk: &Desk, installed: &[&App]) -> Vec<Space> {
         .collect()
 }
 
+async fn exported(desk: &mut Desk, target: Space, name: &str) -> u32 {
+    let exports = described(&mut desk.owner, target).await.exports;
+    exports.iter().find(|e| e.name == name).unwrap().id
+}
+
+/// Whether the person at `desk.owner` gets a text from an exported list.
+async fn gets(desk: &mut Desk, target: Space, name: &str, branch: Option<u64>, text: &str) -> bool {
+    let view = exported(desk, target, name).await;
+    let read = read(&mut desk.owner, target, view, vec![], branch).await;
+    matches!(read, ServerMessage::First(first) if holds(&first.rows, text))
+}
+
 /// Reads an exported number of an instance.
 async fn shows(desk: &mut Desk, target: Space, name: &str, branch: Option<u64>, number: u32) {
-    let exports = described(&mut desk.owner, target).await.exports;
-    let view = exports.iter().find(|e| e.name == name).unwrap().id;
+    let view = exported(desk, target, name).await;
     let read = rows(&mut desk.owner, target, view, branch).await;
     assert_value(&read, Value::Number(f64::from(number).to_bits()));
 }
@@ -88,7 +102,7 @@ async fn undone(desk: &mut Desk, n: u8) {
 
 /// `note` writes a shared row of the card and `mark` one of the person.
 #[tokio::test]
-async fn an_undo_and_a_branch_reach_the_cards_that_a_page_creates() {
+async fn an_undo_and_a_branch_work_on_the_cards_that_a_page_creates() {
     let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
     let app = desk.install(&MAKER.replace("NAME", "maker")).await;
     desk.add(&app).await;
@@ -129,7 +143,7 @@ async fn an_update_of_a_card_keeps_undo_for_every_pattern_of_the_space() {
     desk.add(&app).await;
     let updated = source.replace(
         "type Notes = {",
-        "type Notes = {pinned:Default<boolean,false>; ",
+        "type Notes = {pinned:Default<boolean,false>; starred:PerUser<Default<boolean,false>>; ",
     );
     let save = SourceMessage::SavePattern {
         request_id: 4,
@@ -153,6 +167,10 @@ async fn an_update_of_a_card_keeps_undo_for_every_pattern_of_the_space() {
     undone(&mut desk, elsewhere).await;
     for card in cards {
         for (verb, name) in [("note", "count"), ("mark", "mine")] {
+            // The first own row of the person is on a branch.
+            let branch = desk.branch().await;
+            press_on_branch(&mut desk, card, verb, branch).await;
+            shows(&mut desk, card, name, Some(branch), 1).await;
             let n = press(&mut desk, card, verb).await;
             undone(&mut desk, n).await;
             shows(&mut desk, card, name, None, 0).await;
@@ -173,40 +191,47 @@ async fn a_page_with_values_for_the_current_person_opens_on_a_branch() {
     press_on_branch(&mut desk, app.address, "add", branch).await;
     shows(&mut desk, app.address, "count", Some(branch), 2).await;
     shows(&mut desk, app.address, "count", None, 1).await;
+    assert!(gets(&mut desk, app.address, "texts", Some(branch), "private").await);
+    // A branch gives another owner what the main line gives.
+    joined(&mut desk).await;
+    let branch = desk.branch().await;
+    let main = gets(&mut desk, app.address, "texts", None, "private").await;
+    let shown = gets(&mut desk, app.address, "texts", Some(branch), "private").await;
+    assert_eq!(shown, main);
     desk.server.stop().await;
+}
+
+/// Continues as a second owner.
+async fn joined(desk: &mut Desk) {
+    let n = desk.next();
+    let grant = SpaceVerb::Grant(person(2), Role::Owner);
+    commit(&mut desk.owner, desk.space, n, grant).await;
+    desk.owner = desk.server.connect(2).await;
 }
 
 /// A text that another owner may not read withholds only itself, as on main.
 #[tokio::test]
-async fn a_text_for_somebody_else_leaves_the_rest_of_a_branch_page() {
+async fn a_text_for_somebody_else_leaves_the_rest_of_a_branch() {
     let (mut desk, _) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
     let source = RESERVED.replace("READER", &did(&id(1)));
     let app = desk.install(&source.replace("NAME", "reserved")).await;
     desk.add(&app).await;
-    let grant = SpaceVerb::Grant(person(2), Role::Owner);
-    let n = desk.next();
-    commit(&mut desk.owner, desk.space, n, grant).await;
-    let texts = |page: ServerMessage| {
-        let ServerMessage::First(first) = page else {
-            return None;
-        };
-        Some(["for everybody", "for one person"].map(|text| holds(&first.rows, text)))
-    };
-    for (person, reads) in [(1, true), (2, false)] {
-        desk.owner = desk.server.connect(person).await;
+    for reads in [true, false] {
+        if !reads {
+            joined(&mut desk).await;
+        }
         let branch = desk.branch().await;
-        let mut pages = Vec::new();
+        let mut opened = Vec::new();
         for branch in [None, Some(branch)] {
-            shows(&mut desk, app.address, "count", branch, 1).await;
-            let page = read(&mut desk.owner, app.address, app.page, vec![], branch).await;
-            pages.push(texts(page));
+            let at = app.address;
+            shows(&mut desk, at, "count", branch, 1).await;
+            assert!(gets(&mut desk, at, "opens", branch, "for everybody").await);
+            let private = gets(&mut desk, at, "texts", branch, "for one person").await;
+            assert_eq!(private, reads, "{branch:?}");
+            let page = read(&mut desk.owner, at, app.page, vec![], branch).await;
+            opened.push(matches!(page, ServerMessage::First(_)));
         }
-        assert_eq!(pages[0], pages[1], "{person}");
-        if reads {
-            assert_eq!(pages[0], Some([true, true]));
-        } else {
-            assert!(!pages[0].is_some_and(|[_, private]| private));
-        }
+        assert_eq!(opened[0], opened[1]);
     }
     desk.server.stop().await;
 }
