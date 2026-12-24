@@ -399,8 +399,7 @@ pub(super) struct InstancePlan {
 
 impl InstancePlan {
     /// Returns the plan if it can run by itself. A plan that links another one
-    /// runs with the imports of its installation, and a private branch has
-    /// none.
+    /// runs with the imports of its installation.
     pub(super) fn checked(&self) -> Option<std::sync::Arc<PlanAsset>> {
         let linked = self
             .plan
@@ -606,10 +605,14 @@ impl Live {
             }
             asset.clone()
         } else {
-            self.application
-                .plans
-                .plan(self.core.store(), hash, &bytes)
-                .ok()??
+            let version = snapshot.as_ref().and_then(|(_, i)| i.version(row.lineage));
+            let private = version.and_then(|v| v.binding_plan().1);
+            let (plans, store) = (&self.application.plans, self.core.store());
+            let plan = match private {
+                Some(private) => plans.private(store, hash, private),
+                None => plans.plan(store, hash, &bytes),
+            };
+            plan.ok()??
         };
         if plan.header.lineage != row.lineage {
             return None;
