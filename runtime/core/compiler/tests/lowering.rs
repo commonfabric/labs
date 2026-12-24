@@ -9415,6 +9415,50 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <div>{jsx}</div> }}
     assert!(error.message.contains("cf-code-editor value"), "{error:?}");
 }
 
+/// The text of an editor belongs to everyone who reads the row. A row of a list
+/// can give each person or session its own text, so only an assignment writes
+/// one there.
+#[test]
+fn an_editor_cannot_be_bound_to_a_text_of_a_list_row() {
+    let page = |ty: &str, body: &str, jsx: &str| {
+        request(&format!(
+            r#"
+import {{ type Default, handler, pattern, type PatternState, type PerSession, type PerUser, type Text, UI }} from "@commonfabric/pattern-language";
+type State = {{ items: Default<{{ note: {ty} }}[], []>; note: {ty} }};
+const Editor = pattern((s: PatternState<{{ note: {ty} }}>) => ({{ [UI]: <cf-code-editor $value={{s.note}} /> }}));
+const save = handler<void, State>((_, s) => {{ for (const item of s.items) {body}; }});
+export default pattern((s: PatternState<State>) => {{
+    const first = s.items.at(0);
+    return {{ save: save(s), [UI]: <div>{jsx}</div> }};
+}});
+"#
+        ))
+    };
+    let assigned = r#"item.note = "text""#;
+    for ty in ["TEXT", "PerUser<TEXT>", "PerSession<TEXT>"] {
+        let ty = &ty.replace("TEXT", r#"Default<Text, "">"#);
+        accepted(&page(ty, assigned, "<cf-code-editor $value={s.note} />"));
+        for (jsx, message) in [
+            (
+                "{s.items.map((item) => <cf-code-editor $value={item.note} />)}",
+                "bind the editor to a stored Text field",
+            ),
+            (
+                "{first ? <cf-code-editor $value={first.note} /> : null}",
+                "bind the editor to a stored Text field",
+            ),
+            (
+                "{s.items.map((item) => <Editor note={item.note} />)}",
+                "InvalidBinding",
+            ),
+        ] {
+            refused_with(&page(ty, assigned, jsx), message, ty);
+        }
+        let edit = r#"item.note.applyChanges([{ from: 0, to: 0, insert: "text" }])"#;
+        refused(&page(ty, edit, ""), "PLAN-61");
+    }
+}
+
 #[test]
 fn guest_private_input_cannot_drive_a_public_row_write() {
     for reader in [

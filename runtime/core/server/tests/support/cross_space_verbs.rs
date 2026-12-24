@@ -485,7 +485,7 @@ fn returns(frame: &FrameMessage, event: &[u8]) -> bool {
 }
 
 /// The class of a refusal, or `None` for a call that committed.
-fn refused(outcome: &Outcome) -> Option<ReasonClass> {
+pub(super) fn refused(outcome: &Outcome) -> Option<ReasonClass> {
     match outcome {
         Outcome::Refused { reason } | Outcome::Rejected { reason } => Some(reason.class()),
         Outcome::Committed { .. } => None,
