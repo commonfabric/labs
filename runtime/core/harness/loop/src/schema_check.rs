@@ -86,6 +86,10 @@ fn size(value: &Value) -> usize {
     }
 }
 
+/// How many of the places that do not match a check names: the first ones. A
+/// short schema can have more of them than there is memory for their texts.
+pub(crate) const NAMED: usize = 16;
+
 /// How many references the check follows without reading any of the value.
 /// A schema whose references lead back to themselves reaches it.
 const REFERENCE_DEPTH: u32 = 32;
@@ -321,11 +325,11 @@ fn against_float(integer: i128, float: f64) -> Option<Ordering> {
     }
 }
 
-/// Checks `value` against `schema`, and returns what does not match, each with
-/// the JSON Pointer of the place. A check that could not decide returns one
-/// text, which says why: it reached a bound, or it met a part of the schema
-/// that [`unsupported`] finds. The texts hold names of the schema and none of
-/// the value's content.
+/// Checks `value` against `schema`, and returns the first [`NAMED`] of what
+/// does not match, each with the JSON Pointer of the place. A check that could
+/// not decide returns one text, which says why: it reached a bound, or it met
+/// a part of the schema that [`unsupported`] finds. The texts hold names of
+/// the schema and none of the value's content.
 pub(crate) fn check(schema: &Value, value: &Value) -> Result<(), Vec<String>> {
     check_within(STEPS, schema, value)
 }
@@ -432,9 +436,9 @@ impl Check<'_> {
         Ok(found.is_empty())
     }
 
-    /// Adds to `found` what of `value` does not match `schema`. `depth`
-    /// counts the references followed since the walk last moved into the
-    /// value.
+    /// Adds to `found` what of `value` does not match `schema`, and keeps the
+    /// first `NAMED` of all it then holds. `depth` counts the references
+    /// followed since the walk last moved into the value.
     fn walk(
         &self,
         schema: &Value,
@@ -630,6 +634,7 @@ impl Check<'_> {
         {
             found.push(format!("{place}: matches what the schema excludes"));
         }
+        found.truncate(NAMED);
         Ok(())
     }
 }
@@ -1031,6 +1036,26 @@ mod tests {
                 "{steps}"
             );
         }
+    }
+
+    #[test]
+    fn a_check_names_the_first_places_that_do_not_match() {
+        let schema = json!({ "items": false });
+        let value = json!(vec![0; 100]);
+        let places: Vec<_> = (0..NAMED)
+            .map(|index| format!("/{index}: nothing is allowed here"))
+            .collect();
+        assert_eq!(check(&schema, &value).unwrap_err(), places);
+
+        // What the check no longer names is still a mismatch.
+        assert_eq!(check(&json!({ "not": schema }), &value), Ok(()));
+        assert_eq!(
+            check(&json!({ "anyOf": [schema] }), &value).unwrap_err(),
+            ["the value: matches none of the alternatives"]
+        );
+        let twice = json!({ "allOf": [schema, schema] });
+        assert_eq!(check(&twice, &value).unwrap_err(), places);
+        assert_eq!(check(&json!({ "not": twice }), &value), Ok(()));
     }
 
     #[test]
