@@ -2,15 +2,16 @@
 //! (PLAN-96). It is no part of a plan or its hash.
 
 /// One line for each change after which the compiler can give another plan for
-/// the same source. Add the line for a change at the end. Two changes that are
-/// written at the same time then conflict in git, so each gets a version of
-/// its own.
+/// the same source or refuse it, or the verifier can refuse an installed plan.
+/// Add the line for a change at the end. Two changes that are written at the
+/// same time then conflict in git, so each gets a version of its own.
 ///
 /// Lines are only ever added. A revert keeps the line of the change it takes
 /// back and adds one, because stored plans can already name that version.
 ///
-/// When in doubt, add a line. That the plans of the patterns in this repository
-/// stay the same does not show that every plan does.
+/// `deno task compare-row-plans` asks for a line where a pattern in this
+/// repository shows the change. That their plans stay the same does not show
+/// that every plan does, so when in doubt, add a line.
 const PLAN_CHANGES: &[&str] = &[
     "The compiler has a version.",
     "A tuple has a type of its own beside a record with the same types.",
@@ -19,6 +20,10 @@ const PLAN_CHANGES: &[&str] = &[
     "`isSyncing` accepts a member of a referenced instance.",
     "Dates are read and written by a module that also holds `Temporal`.",
     "A lock keeps its number for the input of a response.",
+    "A derived value can read the start of a period with `time`.",
+    "A function in a pattern body takes only the context values that it uses.",
+    "A child cannot take a list whose rows have no fields and no `interface`.",
+    "A handler can hold each form of loop, with `break` and `continue`.",
     "A handler takes no member of an instance that it does not use.",
 ];
 

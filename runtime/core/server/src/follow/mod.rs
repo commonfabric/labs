@@ -10,9 +10,9 @@ pub(super) use carry::{permits, sink};
 
 use super::{
     SpaceId,
-    create::{Live, Shared, checkpoint},
+    create::{Lease, Live, Shared, checkpoint},
 };
-use crate::{HostResult, compile::CompilePool, lifecycle::now};
+use crate::{HostResult, compile::CompilePool, interconnect::GateRefusal, lifecycle::now};
 use commonfabric_core_exec::space_instance::{
     PrincipalId,
     following::{self as api, Follow, Status},
@@ -38,7 +38,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 
 type Hash = [u8; 32];
 
@@ -182,7 +182,30 @@ struct Mirror {
     spaces: Mutex<BTreeSet<SpaceId>>,
     changed: Notify,
     requested: std::sync::atomic::AtomicU64,
-    completed: watch::Sender<u64>,
+    completed: watch::Sender<Refreshed>,
+    /// Takes a lease of each space with an occasion to look for a release,
+    /// so that it does not park before the refresh. The consumer owns the
+    /// leases, because nothing that a loaded space holds may keep it loaded.
+    opened: mpsc::UnboundedSender<(SpaceId, Lease)>,
+}
+
+type Leases = BTreeMap<SpaceId, Lease>;
+
+/// What one refresh did.
+#[derive(Default)]
+struct Refreshed {
+    /// The last request that the refresh saw.
+    ticket: u64,
+    unfinished: BTreeMap<SpaceId, Unfinished>,
+}
+
+/// Why a refresh left a space's upgrades unfinished.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unfinished {
+    /// The refresh failed, or the space was not open to it.
+    Stopped,
+    /// Another refresh goes on without an occasion.
+    Continues,
 }
 
 pub(super) struct Subscription(Arc<Mirror>, SpaceId);
@@ -259,18 +282,20 @@ impl Service {
         for key in keys {
             let entry = mirrors.entry(key).or_default();
             let mirror = entry.upgrade().unwrap_or_else(|| {
+                let (opened, waiting) = mpsc::unbounded_channel();
                 let m = Arc::new(Mirror {
                     key,
                     spaces: Default::default(),
                     changed: Notify::new(),
                     requested: Default::default(),
-                    completed: watch::channel(0).0,
+                    completed: Default::default(),
+                    opened,
                 });
                 *entry = Arc::downgrade(&m);
                 if !directory.stop.is_cancelled() {
                     directory
                         .tasks
-                        .spawn_on(consume(rt.host.clone(), m.clone()), &rt.handle);
+                        .spawn_on(consume(rt.host.clone(), m.clone(), waiting), &rt.handle);
                 }
                 m
             });
@@ -278,6 +303,8 @@ impl Service {
             live.consumers.push(Subscription(mirror, id));
         }
         for s in &live.consumers {
+            // A stopped consumer drops the lease.
+            let _ = s.0.opened.send((id, directory.lease(id)));
             s.0.changed.notify_one();
         }
         compare::start(&directory, live);
@@ -302,9 +329,14 @@ impl Service {
     }
 }
 
-async fn consume(host: Weak<Shared>, mirror: Arc<Mirror>) {
+async fn consume(
+    host: Weak<Shared>,
+    mirror: Arc<Mirror>,
+    mut waiting: mpsc::UnboundedReceiver<(SpaceId, Lease)>,
+) {
     let mut delay = Duration::MAX;
     let mut gated: FuturesUnordered<BoxFuture<'static, ()>> = FuturesUnordered::new();
+    let mut open = Leases::new();
     loop {
         let Some(directory) = host.upgrade() else {
             return;
@@ -324,6 +356,11 @@ async fn consume(host: Weak<Shared>, mirror: Arc<Mirror>) {
             let mut mirrors = directory.following.mirrors.lock().unwrap();
             if mirror.spaces.lock().unwrap().is_empty() {
                 mirrors.remove(&mirror.key);
+                // Nothing answers a later ticket.
+                mirror.completed.send_replace(Refreshed {
+                    ticket: u64::MAX,
+                    ..Default::default()
+                });
                 return;
             }
         }
@@ -335,20 +372,35 @@ async fn consume(host: Weak<Shared>, mirror: Arc<Mirror>) {
         };
         let ticket = mirror.requested.load(std::sync::atomic::Ordering::Acquire);
         let m = mirror.clone();
-        (delay, gated) = match tokio::task::spawn_blocking(move || {
+        while let Ok((id, lease)) = waiting.try_recv() {
+            open.insert(id, lease);
+        }
+        let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            stage::refresh(&directory, &m)
+            stage::refresh(&directory, &m, open)
         })
-        .await
-        {
-            Ok(Ok(again)) => (again.delay, again.gated.into_iter().collect()),
+        .await;
+        let again = match result {
+            Ok(Ok(again)) => again,
             error => {
                 let error = error.map(|result| result.err());
                 crate::auth::log_error("Release refresh failed", format!("{error:?}"));
-                (Duration::from_secs(2), FuturesUnordered::new())
+                let spaces = mirror.spaces.lock().unwrap();
+                stage::Again {
+                    delay: Duration::from_secs(2),
+                    gated: vec![],
+                    open: Leases::new(),
+                    unfinished: spaces.iter().map(|&id| (id, Unfinished::Stopped)).collect(),
+                }
             }
         };
-        mirror.completed.send_replace(ticket);
+        delay = again.delay;
+        gated = again.gated.into_iter().collect();
+        open = again.open;
+        mirror.completed.send_replace(Refreshed {
+            ticket,
+            unfinished: again.unfinished,
+        });
     }
 }
 
@@ -386,55 +438,144 @@ impl Shared {
         self.following.watch(live)
     }
 
-    pub(crate) async fn wake_publication(self: &Arc<Self>, body: &[u8]) -> HostResult<usize> {
-        let (source, lineage) = self.following.runtime().operator(body)?;
+    /// Wakes the followers of a publication and waits until each has the
+    /// release it can install. `None` if the operator did not sign `body`.
+    pub(crate) async fn wake_publication(
+        self: &Arc<Self>,
+        body: &[u8],
+    ) -> HostResult<Option<Woken>> {
+        let Ok((source, lineage)) = self.following.runtime().operator(body) else {
+            return Ok(None);
+        };
         let directory = self.clone();
         let ids = self
             .tasks
             .spawn_blocking(move || directory.catalog.followers(source, LineageId(lineage)))
             .await??;
-        let mut count = 0;
+        let deadline = tokio::time::Instant::now() + WAKE_LIMIT;
+        let mut woken = Woken::default();
         for id in ids {
-            let turn = tokio::select! {
-                _ = self.stop.cancelled() => return Err("Directory stopped".into()),
-                turn = self.turn(id) => turn,
-            };
-            // A follower the gate refuses looks for releases when it reopens.
-            let Ok(mut turn) = turn else {
+            if tokio::time::Instant::now() >= deadline {
+                *woken.states.entry(UNFINISHED.into()).or_default() += 1;
                 continue;
+            }
+            let follower = self.wake_follower(id, source, lineage, &mut woken.spaces);
+            let state = tokio::select! {
+                _ = self.stop.cancelled() => return Err("Directory stopped".into()),
+                state = tokio::time::timeout_at(deadline, follower) => state,
             };
-            let directory = self.clone();
-            let waits = self
-                .tasks
-                .spawn_blocking(move || {
-                    turn.slot.wake(&directory, id)?;
-                    let mut waits = vec![];
-                    if let Some(live) = turn.slot.live.as_ref() {
-                        for Subscription(m, _) in &live.consumers {
-                            if m.key.source == source && m.key.lineage == lineage {
-                                let ticket = m
-                                    .requested
-                                    .fetch_add(1, std::sync::atomic::Ordering::Release)
-                                    + 1;
-                                waits.push((m.completed.subscribe(), ticket));
-                                m.changed.notify_one();
-                            }
-                        }
-                    }
-                    HostResult::Ok(waits)
-                })
-                .await??;
-            if !waits.is_empty() {
-                count += 1;
-            }
-            for (mut wait, ticket) in waits {
-                tokio::select! {
-                    _=self.stop.cancelled()=>return Err("Directory stopped".into()),
-                    result=wait.wait_for(|n| *n >= ticket)=>{ result?; }
+            let state = match state {
+                Ok(Ok(Some(state))) => state,
+                Ok(Ok(None)) => continue,
+                Ok(Err(error)) => {
+                    crate::auth::log_error("Follower did not open", error);
+                    CLOSED.into()
                 }
-            }
+                Err(_) => UNFINISHED.into(),
+            };
+            *woken.states.entry(state).or_default() += 1;
         }
-        Ok(count)
+        Ok(Some(woken))
+    }
+
+    /// The state in which one follower's upgrades end, or `None` if the
+    /// space follows the publication no more or is not on this host.
+    async fn wake_follower(
+        self: &Arc<Self>,
+        id: SpaceId,
+        source: Hash,
+        lineage: Hash,
+        woken: &mut usize,
+    ) -> HostResult<Option<String>> {
+        // The space stays loaded until its state is read.
+        let _lease = self.lease(id);
+        let directory = self.clone();
+        let mut turn = match self.follower_turn(id).await {
+            Ok(turn) => turn,
+            Err(state) => return Ok(state),
+        };
+        let turn = self
+            .tasks
+            .spawn_blocking(move || turn.slot.wake(&directory, id).map(|()| turn))
+            .await??;
+        let Some(mirror) = turn.slot.live.as_ref().and_then(|live| {
+            live.consumers
+                .iter()
+                .map(|Subscription(mirror, _)| mirror)
+                .find(|m| m.key.source == source && m.key.lineage == lineage)
+                .cloned()
+        }) else {
+            return Ok(None);
+        };
+        *woken += 1;
+        let mut refreshed = mirror.completed.subscribe();
+        let ticket = mirror
+            .requested
+            .fetch_add(1, std::sync::atomic::Ordering::Release)
+            + 1;
+        mirror.changed.notify_one();
+        drop(turn);
+        refreshed.wait_for(|r| r.ticket >= ticket).await?;
+        let left = loop {
+            let left = refreshed.borrow_and_update().unfinished.get(&id).copied();
+            if left != Some(Unfinished::Continues) {
+                break left;
+            }
+            refreshed.changed().await?;
+        };
+        let turn = match self.follower_turn(id).await {
+            Ok(turn) => turn,
+            Err(state) => return Ok(state),
+        };
+        // An error can fence the space after its refresh.
+        let Some(live) = turn.slot.live.as_ref() else {
+            return Ok(Some(CLOSED.into()));
+        };
+        let follow = live.core.store().list_follows()?.into_iter().find(|f| {
+            f.status == Status::Active
+                && f.target.source_space == source
+                && f.target.lineage == lineage
+        });
+        Ok(follow.map(|f| match left {
+            Some(_) => UNFINISHED.into(),
+            None => api::State::of(&f, live.stages.get(&f.follow_id)).name(),
+        }))
+    }
+
+    /// The turn of a follower, or its state if the gate refuses it. A closed
+    /// follower looks for releases when it reopens. One that moved has no
+    /// state here, because the host it moved to wakes it.
+    async fn follower_turn(&self, id: SpaceId) -> Result<super::create::Turn, Option<String>> {
+        self.turn(id).await.map_err(|refusal| {
+            let moved = matches!(refusal, GateRefusal::GateClosed { current: None })
+                && self.has_departed(id);
+            (!moved).then(|| CLOSED.into())
+        })
+    }
+}
+
+/// The time in which an operator's wake answers. A client waits longer, so
+/// it learns the state of an upgrade that takes more.
+const WAKE_LIMIT: Duration = Duration::from_secs(240);
+/// The state of a follower whose upgrades had not ended when the wake did.
+const UNFINISHED: &str = "unfinished";
+/// The state of a follower that this host could not open.
+const CLOSED: &str = "closed";
+
+/// What an operator's wake did. It names no space and no release.
+#[derive(Default)]
+pub(crate) struct Woken {
+    /// How many spaces looked for a release.
+    pub(crate) spaces: usize,
+    /// How many followers ended in each state, by its name.
+    pub(crate) states: BTreeMap<String, usize>,
+}
+
+impl Woken {
+    /// Whether every follower runs the newest release it may install.
+    pub(crate) fn complete(&self) -> bool {
+        let current = api::State::Current.name();
+        self.states.keys().all(|state| *state == current)
     }
 }
 
@@ -473,4 +614,34 @@ mod proof_tests {
         }
         assert!(proofs.get(&key(0)).is_none());
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn an_operators_wake_reports_a_follower_the_gate_refuses() {
+    use crate::interconnect::GateTable;
+
+    let root = tempfile::tempdir().unwrap();
+    let gate = Arc::new(GateTable::default());
+    let directory =
+        crate::directory::Directory::gated(root.path(), Default::default(), Some(gate.clone()))
+            .unwrap();
+    let id = [1; 32];
+    let name = crate::auth::did(&id);
+    gate.open(&name, 1);
+    gate.seal(&name);
+    let mut spaces = 0;
+    let state = directory
+        .shared
+        .wake_follower(id, [2; 32], [3; 32], &mut spaces)
+        .await
+        .unwrap();
+    assert_eq!((state.as_deref(), spaces), (Some(CLOSED), 0));
+    let woken = Woken {
+        spaces,
+        states: [(CLOSED.into(), 1)].into(),
+    };
+    assert!(!woken.complete());
+    assert!(Woken::default().complete());
+    directory.shutdown().await;
 }

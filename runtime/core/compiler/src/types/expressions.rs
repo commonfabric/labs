@@ -943,6 +943,9 @@ impl<'a> Checker<'a, '_> {
                 t.wide()
             }
         };
+        if l.is_time() || r.is_time() {
+            return Err(self.error(s, TIME));
+        }
         let (a, b) = (operand(&l), operand(&r));
         let invalid = |c: &Self| {
             let operands = format!("{} and {}", a.plan(), b.plan());
@@ -1064,14 +1067,15 @@ impl<'a> Checker<'a, '_> {
                 for x in &l.expressions {
                     let ty = c.expr(x, None)?;
                     if !ty.printable() {
-                        return Err(match ty.present() {
-                            T::Opaque => c.error(x.span(), UNKNOWN),
-                            T::Temporal(kind) => c.error(x.span(), &kind.text()),
-                            _ => c.error(
-                                x.span(),
-                                "expected printable scalar. Use cf-principal to display a principal",
-                            ),
-                        });
+                        let message = match ty.present() {
+                            T::Opaque => UNKNOWN,
+                            T::Temporal(kind) => &kind.text(),
+                            _ if ty.is_time() => TIME,
+                            _ => {
+                                "expected printable scalar. Use cf-principal to display a principal"
+                            }
+                        };
+                        return Err(c.error(x.span(), message));
                     }
                 }
                 T::String

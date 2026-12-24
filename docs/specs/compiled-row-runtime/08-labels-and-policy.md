@@ -287,10 +287,12 @@ Checks run in four places:
   comes from something the server did not construct itself. The server never
   builds the evidence it then verifies, and no evidence field has a default
   that passes.
-- **LABEL-99.** An event that no session sent has the acting principal
-  that a record fixes, where that principal's own act made the record. A
-  rule's firing has the rule's principal (VIEW-63). An upgrade that a
-  follow admits has the follow's issuer
+- **LABEL-99.** An event that no session sent has the acting principal that a
+  record fixes, where that principal's own act made the record. A rule's
+  firing has the rule's principal (VIEW-63). That of an event issued once in
+  the space scope is the creator of the instance, whom the record of its
+  creation names (VIEW-90). An upgrade that a follow admits has the follow's
+  issuer
   ([FOLLOW-27](25-releases-and-following.md#which-principal-an-upgrade-under-a-follow-acts-as)).
   A runtime update has no acting principal and names the host (LIFE-90).
   The server chooses no acting principal for any event, and it tests the
@@ -300,18 +302,18 @@ Checks run in four places:
   an event carries no evidence of a gesture. For an upgrade under a follow
   the owner ruled this, and it is a row of
   [Rulings needed](#rulings-needed).
-- **LABEL-108.** A firing that runs as its writer (VIEW-90) is an event of
-  that principal for every decision: its role, what it reads, its user
-  partition, and the integrity of what its handler writes (LABEL-46). It is
-  not that person's gesture and it states nothing new in their name. It
-  carries no evidence (LABEL-25), and it adds no authorship to a value. It
-  does not attest that a row represents that person, because the handler
-  chose which values the row holds. A value keeps the integrity it had: a
-  field a person authored keeps that authorship where a firing passes it on
-  unchanged, and text that a handler composes has the integrity of the
-  handler's plan and no person's. A connector's response and a tool call the
-  engine makes for a model follow the same rule. A request to an agent
-  harness is judged by this ([EFFECT-62](10-effects-and-agents.md)).
+- **LABEL-108.** A firing of an issue (VIEW-90) is an event of the principal
+  it runs as for every decision: its role, what it reads, its user partition,
+  and the integrity of what its handler writes (LABEL-46). It is not that
+  person's gesture and it states nothing new in their name. It carries no
+  evidence (LABEL-25), and it adds no authorship to a value. It does not
+  attest that a row represents that person, because the handler chose which
+  values the row holds. A value keeps the integrity it had: a field a person
+  authored keeps that authorship where a firing passes it on unchanged, and
+  text that a handler composes has the integrity of the handler's plan and no
+  person's. A connector's response and a tool call the engine makes for a
+  model follow the same rule. A request to an agent harness is judged by this
+  ([EFFECT-62](10-effects-and-agents.md)).
 - **LABEL-112.** An event from a session that acts for a principal
   ([IDENT-13](22-identity-and-delegation.md#acting-for-a-principal)) adds no
   `AuthoredBy` for that principal, to a field or to a file it uploads. It
@@ -1348,7 +1350,7 @@ correspondence procedure, which is where its text and its proof belong.
 | The label of a presence entry | An entry, with its principal and the fact that its session is connected, is released to every session that may read the presence field. A published value is relayed under the label that the client's kernel derived, where the server finds that the label flows to the field's (LABEL-106). |
 | What a guest frame's label starts from, and who is looking | A frame's label is empty when the frame is made and grows with each thing delivered. The handle of the viewer's own principal adds nothing to it. The frame's label is the label of each argument a guest sends and of each presence value it publishes (LABEL-107). |
 | Following a link | A link's URL leaves by a release that the label kernel decides under a release ceiling, by the integrity of where the URL came from. No surface of the host reviews it, `mailto` and `tel` follow the same rule, and nothing is opened with no gesture (LABEL-109). |
-| The acting principal of a firing that a person's write caused | A rule that issues an event once runs as its writer: the firing has the acting principal of the event whose commit caused it, is checked for access when it runs, and carries no evidence of a gesture and no new authorship (VIEW-90, LABEL-108). |
+| The acting principal of a firing that a person's write caused | An event issued once in the space scope runs as the creator of the instance. One in the user scope runs as its user, and an agent's run as the person whose event began the chain that made it due. Each is checked for access when it runs, and carries no evidence of a gesture and no new authorship (VIEW-90, LABEL-108). [specs#165](https://github.com/commonfabric/specs/pull/165) states the rule. |
 | Point space membership in labels, and zero-round-trip signed interactions with speculative burst overlays | Space membership generates the `HasRole` point fact per cached `(principal, space)` pair from published space roles before fixed-point evaluation (LABEL-110, §4.9.3, §18.4.5). Discrete events, installing saves, and reviewed gestures sign the session anchor with no pre-flight server nonce, reconstructing the labeled action render slice and recomputing current-value disclosure digests at commit (CLIENT-65, CLIENT-72, pending `commonfabric/specs` filing for compact template-slice reconstruction), and burst micro-frames reflect only non-reviewed, side-effect-free checked overlays that revert if unsealed by their deadline (LABEL-111, CLIENT-113 to CLIENT-116). |
 | Deletion with no evidence of a gesture | A session of the principal's own key, with no delegation and no scope, deletes with no evidence a space in which no other subject has an entry of any role (a `sender` in a home space excepted), which has no publication, and to which no invitation is active ([SPACE-26](21-spaces-and-membership.md#the-end-of-a-space)). Every other `delete` needs evidence (SPACE-18). §3.6.2 lets an owner delete a space and names no gesture for it. |
 | What a delegate writes for a principal | It carries `AuthoredFor { principal, delegate }` and never `AuthoredBy` the principal. Either atom meets a requirement for `authored-for` the principal, and only `AuthoredBy` meets one for `authored-by`. An event that no session sent carries neither, and attests no representation (LABEL-108, LABEL-112, §4.9.6, [specs#160](https://github.com/commonfabric/specs/pull/160)). |

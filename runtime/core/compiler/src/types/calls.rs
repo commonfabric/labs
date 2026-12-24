@@ -896,6 +896,10 @@ impl<'a> Checker<'a, '_> {
                 self.require(&event, &row, s)?;
                 T::Void
             }
+            ("time", [], [period]) => {
+                self.expr(period, None)?;
+                T::Number
+            }
             ("present", [], [field]) => {
                 let value = self.expr(field, None)?.present();
                 let mut row = T::record([
