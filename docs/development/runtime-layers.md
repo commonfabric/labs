@@ -166,7 +166,8 @@ rest of the page, the list and the event continue. A row that a person may not
 know about is a different case: the pattern declares whether such rows are left
 out (CFC §8.17.2). The declaration stands once, on the collection. Without it,
 the place of the list says that it is not shown, and the rest of the page stays.
-A total never leaves rows out by itself.
+A total never leaves rows out by itself. The same rule holds for what an agent
+reads: in the result of a tool, each row and each field keeps its own label.
 
 A field that declares no readers stores a value whatever limits it has, and the
 value keeps them. A field that declares its readers refuses a value that they
@@ -191,7 +192,11 @@ may not read, unless a declared release covers it.
   the whole server. A label may ask for a guarantee that a server states.
   Nothing else distinguishes servers.
 - *`PerUser` and `PerSession`* give each person or each tab a value of their
-  own. They make nothing private. Private data is private because of its label.
+  own. They make nothing private, and often that is the purpose. A handler
+  copies something that every member of the space may read into a `PerUser`
+  field, the person changes it in a view of their own, and another handler
+  writes it back for the members. No release is needed, because the value has
+  kept its readers. Private data is private because of its label.
 - *Home*, the space of a person's identity, has one reader by convention. Its
   pattern offers no way to add another, and what a person shares goes into a
   space of its own. The runtime has no case for it.
@@ -356,6 +361,8 @@ These thoughts usually come before a restriction that has to be removed later.
 - **"That it happened reveals something."** The engine already refuses a write
   if its readers may not read what decided about it. A private value elsewhere
   in the same event does not matter.
+- **"The field is `PerUser`, so what it holds is private."** The scope says whose
+  copy it is. The value has the readers that it had before.
 - **"An agent is asking, not the person."** The agent has the access that the
   person gave it, and what it writes says so. For most acts nothing is missing.
   For the rest, the person's words are enough.
@@ -457,6 +464,7 @@ choice between mechanisms.
 | Let a person share something they see | A declared release on a trusted control | A grant in configuration, a dialog in the shell |
 | Let sharing be taken back | A grant that the kernel reads | A copy that is deleted later |
 | Keep a draft from other members | A label | `PerUser` |
+| Give each person their own selection, filter or draft of something shared | `PerUser` or `PerSession`, without a label | A label, which then needs a release |
 | Say who may change a field | The field's declared writers and evidence | A check on the handler as a whole |
 | Keep an agent from obeying a mail | The harness, which gives text its role from the label | `map`, conditions, or a rule in the compiler |
 | Let a button start an agent | A trusted control that shows the command | A list of surfaces in the harness configuration |
