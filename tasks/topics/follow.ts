@@ -1,11 +1,13 @@
 /** Compares live row identities so retractions cannot shift the rest of a thread. */
 
+import { delay } from "@std/async/delay";
 import { dirname } from "@std/path/dirname";
 
 import { z } from "zod";
 
-import { type Board, load, messageOf, save } from "./board.ts";
-import { CfFailure, type Session } from "./session.ts";
+import { type Board, load, save } from "./board.ts";
+import { reconnection, retrying } from "./connection.ts";
+import type { Session } from "./session.ts";
 import { ConcurrentEdit, discussion as readDiscussion } from "./views.ts";
 import { changes as between } from "./events.ts";
 import { discussion, type Topic } from "./topic.ts";
@@ -127,32 +129,6 @@ export async function record(
   await save(path, file);
 }
 
-/**
- * How long to wait before following on a new connection after `error`, or
- * `undefined` when a new connection cannot help. The wait is at least what the
- * server asked for, and doubles from 1 to 60 seconds with each `attempt`, the
- * connections that have failed since the last complete observation. A server
- * that cannot be reached is retried only once following has `started`.
- */
-export function reconnection(
-  error: unknown,
-  started: boolean,
-  attempt: number,
-) {
-  if (!(error instanceof CfFailure)) return;
-  const { status, reason, retry_after_ms: after } = error.reply;
-  const transient = status === "closing"
-    ? reason === "restart" || reason === "expired"
-    : status === "refused"
-    ? reason === "unavailable"
-    : status === "unreachable" && started;
-  if (!transient) return;
-  return Math.max(
-    typeof after === "number" ? after : 0,
-    attempt && Math.min(500 * 2 ** attempt, 60_000),
-  );
-}
-
 type Following = Pick<Session, "board" | "read" | "follow"> & AsyncDisposable;
 
 /**
@@ -208,12 +184,10 @@ export async function follow(
       }
       throw new Error("The board ended the subscription.");
     } catch (error) {
-      const delay = reconnection(error, started, attempt++);
-      if (delay === undefined) throw error;
-      console.error(
-        messageOf(error) + " Following again in " + delay / 1000 + " s.",
-      );
-      await new Promise((resolve) => setTimeout(resolve, delay));
+      const wait = reconnection(error, started, attempt++);
+      if (wait === undefined) throw error;
+      console.error(retrying(error, wait));
+      await delay(wait);
     }
   }
 }

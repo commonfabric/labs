@@ -52,7 +52,8 @@ impl ReviewNonce {
 }
 
 /// A binding admitted by the deployment policy at review or commit (CLIENT-70).
-pub(super) struct EndorsedSurface(Surface);
+/// A decision on a Home proposal also names the view that shows it.
+pub(super) struct EndorsedSurface(Surface, pub(super) Option<u32>);
 
 #[test]
 fn exported_review_ignores_a_colliding_handler_number() {
@@ -201,11 +202,12 @@ impl super::CreationPolicy {
                 .handlers
                 .get(&handler)
                 .and_then(|h| h.exported_verb)
-                .is_some_and(|verb| {
-                    self.reviewed_actions
-                        .iter()
-                        .any(|s| s.matches_export(installed.hash, verb))
-                })
+                .is_some_and(|verb| self.reviews(installed.hash, verb))
+    }
+
+    /// Whether an exported verb needs a gesture for a deployment surface.
+    pub(super) fn reviews(&self, plan: PlanHash, verb: VerbId) -> bool {
+        self.surface(plan, verb.0, None).is_some()
     }
 
     /// Applies the same policy at challenge and commit. A configured binding
@@ -218,6 +220,12 @@ impl super::CreationPolicy {
         verb: u32,
         binding: Option<(&TemplateReview, &super::application::TemplateAction)>,
     ) -> Option<EndorsedSurface> {
+        if binding.is_none()
+            && let Some(release) = self.supplied.proposals(plan)
+            && let Some(decision) = release.decisions.iter().find(|s| s.verb == verb)
+        {
+            return Some(EndorsedSurface(decision.clone(), release.view));
+        }
         let configured = self.reviewed_actions.iter().find(|s| match binding {
             None => s.matches_export(plan, VerbId(verb)),
             Some((a, _)) => {
@@ -232,7 +240,7 @@ impl super::CreationPolicy {
             if binding.is_some_and(|(_, state)| state.inputs != surface.inputs) {
                 return None;
             }
-            return Some(EndorsedSurface(surface.clone()));
+            return Some(EndorsedSurface(surface.clone(), None));
         }
         // A bare exported verb always needs an explicit deployment surface.
         let (action, state) = binding?;
@@ -240,7 +248,7 @@ impl super::CreationPolicy {
         if self.require_plan_endorsement && !self.endorsed_plans.contains(&plan) {
             return None;
         }
-        Some(EndorsedSurface(Surface {
+        let surface = Surface {
             plan,
             kind: SurfaceKind::Template,
             verb,
@@ -251,7 +259,8 @@ impl super::CreationPolicy {
                 state.contract.action, state.contract.trusted_pattern
             ),
             inputs: state.inputs.clone(),
-        }))
+        };
+        Some(EndorsedSurface(surface, None))
     }
 }
 
@@ -633,7 +642,7 @@ pub(super) fn verify_gesture(
     if m.evidence.is_none() && surface.is_none() && target.is_none() {
         return Ok(None);
     }
-    let EndorsedSurface(surface) = surface.ok_or(Refusal::Endorsement)?;
+    let EndorsedSurface(surface, view) = surface.ok_or(Refusal::Endorsement)?;
     if peer.session.acts_for || (template.is_none() && m.owning_row.is_some()) {
         return Err(Refusal::Session);
     }
@@ -646,7 +655,7 @@ pub(super) fn verify_gesture(
     } else {
         let shown = match template {
             Some(_) => None,
-            None => Some(super::system::decision_view(surface).ok_or(Refusal::Missing)?),
+            None => Some(view.ok_or(Refusal::Missing)?),
         };
         let (signed, record, slice) =
             confirmation(peer, m, template.map(|t| t.0), shown).ok_or(Refusal::Binding)?;

@@ -152,7 +152,8 @@
           "required": [
             "order"
           ]
-        }
+        },
+        "shown": "instructions"
       }
     },
     {

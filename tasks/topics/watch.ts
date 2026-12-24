@@ -9,9 +9,10 @@
 
 import { maxOf } from "@commonfabric/collections/math";
 
-import { messageOf } from "./board.ts";
+import { type Board, messageOf } from "./board.ts";
 import { changes, since, type TopicEvent } from "./events.ts";
-import type { Session } from "./session.ts";
+import { Connection } from "./connection.ts";
+import { Session } from "./session.ts";
 import { show, type View } from "./terminal.ts";
 import { type Listing, type Topic, topicLink } from "./topic.ts";
 import type { Rgb, Style } from "./tui/ansi.ts";
@@ -118,6 +119,11 @@ export class Watcher implements View {
   #touched = new Map<string, { at: number; color: Rgb }>();
   #live = false;
   #liveSince = 0;
+
+  /** Why the board's activity is no longer followed. */
+  #failed: string | undefined;
+
+  /** Why there is no connection to the board, until it is back. */
   #offline: string | undefined;
 
   /**
@@ -183,13 +189,22 @@ export class Watcher implements View {
     })().catch((error) => {
       if (signal.aborted) return;
       this.#live = false;
-      this.#offline = messageOf(error);
+      this.#failed = messageOf(error);
       this.#redraw();
     });
   }
 
   input(bytes: Uint8Array): boolean {
     return bytes.length > 0 && bytes.every((b) => QUIT_KEYS.has(b));
+  }
+
+  /**
+   * Shows that the connection to the board is lost, saying `problem`, or, with
+   * no `problem`, that it is back.
+   */
+  connection(problem?: string): void {
+    this.#offline = problem;
+    this.#redraw();
   }
 
   /** Stops following the board; nothing is left to wait for. */
@@ -375,17 +390,14 @@ export class Watcher implements View {
     const feedWidth = width - listWidth - 1;
     const list = this.#listRows(listWidth, body, now);
     const feed = this.#feedRows(feedWidth, body, now);
+    const offline = this.#failed ?? this.#offline;
     bar(canvas, 0, [
       span(" ◆ ", { fg: C.cyan, bold: true }),
       span("Topics", { fg: C.fgBright, bold: true }),
       span(`  ${this.#where}`, { fg: C.fgDim }),
     ], [
       livePill(
-        this.#offline !== undefined
-          ? "offline"
-          : this.#live
-          ? "live"
-          : "connecting",
+        offline !== undefined ? "offline" : this.#live ? "live" : "connecting",
         this.#lastChange,
         now,
       ),
@@ -396,7 +408,7 @@ export class Watcher implements View {
       canvas.put(listWidth, row + 1, [span("│", { fg: C.panelHi })], 1);
       canvas.put(listWidth + 1, row + 1, feed[row] ?? [], feedWidth);
     }
-    const problem = this.#offline ??
+    const problem = offline ??
       [...this.#failures.values()].at(-1)?.message;
     bar(
       canvas,
@@ -768,17 +780,22 @@ function typeIn(rows: readonly Row[], count: number, color: Rgb): Row[] {
 }
 
 /**
- * Shows the board `session` follows, live, on the whole terminal, until `q`
- * or Control-C is typed, the input ends, or the process is asked to end.
+ * Shows `board`, live, on the whole terminal, until `q` or Control-C is
+ * typed, the input ends, or the process is asked to end.
  */
-export async function watch(session: Session): Promise<void> {
+export async function watch(board: Board): Promise<void> {
+  let watcher: Watcher | undefined;
+  await using connection = new Connection(
+    () => new Session(board),
+    (problem) => watcher?.connection(problem),
+  );
   await show("watch", (redraw) =>
-    new Watcher({
+    watcher = new Watcher({
       feed: {
-        activity: (signal) => activity(session, signal),
-        observe: (number, signal) => observe(session, number, signal),
+        activity: (signal) => activity(connection, signal),
+        observe: (number, signal) => observe(connection, number, signal),
       },
-      where: new URL(session.board.address).host,
+      where: new URL(board.address).host,
       redraw,
       now: Date.now,
     }));
