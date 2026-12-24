@@ -354,7 +354,10 @@ impl Address {
 fn shows_host(text: &str, all: bool) -> bool {
     let host = ["https%3A%2F%2F", "http%3A%2F%2F", "%2F%2F"];
     match host.iter().find_map(|start| text.strip_prefix(start)) {
-        Some(host) => !text.contains('@') && (all || host.is_empty() || host.contains("%2F")),
+        Some(host) => {
+            let ends = host.contains("%2F") || host.contains(['?', '#']);
+            !text.contains('@') && (all || host.is_empty() || ends)
+        }
         None => text.starts_with("%2F"),
     }
 }

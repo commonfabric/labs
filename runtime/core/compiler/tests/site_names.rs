@@ -1170,6 +1170,11 @@ fn a_fetch_in_a_handler_has_its_method_and_its_address_as_name() {
             post("`https://example.com/${s.item}`"),
             "fetch:POST:https%3A%2F%2Fexample%2Ecom%2F{.item}",
         ),
+        // A query can follow the host directly.
+        (
+            post("`https://example.com?key=secret${s.item}`"),
+            "fetch:POST:https%3A%2F%2Fexample%2Ecom?387d28cfacc4c588",
+        ),
         (
             post("`https://${s.item}/save`"),
             "fetch:POST:https%3A%2F%2F{.item}%2Fsave",
