@@ -7037,10 +7037,10 @@ async fn an_instance_of_a_followed_release_passes_on_fields() {
     use commonfabric_core_client::releases::{Apply, Audience, Mode, Publish, Settings, Source};
     use commonfabric_core_client::{Entity, Read, at, parse_lenient};
     let wrapper = r#"
-import {pattern,type Confidential,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+import {pattern,type Confidential,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
 type State = {card:InstanceRef<{title:string}>;note:Confidential<string,Owner>};
-export const Page = pattern(({card,note}:PatternState<State>)=>({...card,note}));
+export const Page = pattern(({card,note}:PatternState<State>)=>({...card,[UI]:<p>{note}</p>}));
 "#
     .replace("OWNER", &did(&id(1)));
     let (dir, server, mut owner, [near, far, _]) = three_spaces().await;
