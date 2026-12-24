@@ -1,7 +1,5 @@
 //! Read-your-writes rows and kernel-checked staging.
 
-use std::rc::Rc;
-
 use commonfabric_core_ir::{
     identity::{Cause, Id, mint},
     plan::*,
