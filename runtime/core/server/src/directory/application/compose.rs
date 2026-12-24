@@ -2716,7 +2716,7 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
     ).await
 }
 
-/// Reports that a test has to start again, because the freshness interval of
+/// Reports that a test has to start again, because the interval or the period of
 /// its request ended too early.
 #[cfg(test)]
 const LATE: &str = "The interval ended before the page was open";
@@ -2737,6 +2737,27 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
 "#
         .replace("END", &end.to_string());
         match foreign_windows(&provider, Check::Freshness { end, margin }).await {
+            Err(error) if error.to_string() == LATE => {}
+            result => return result,
+        }
+    }
+    Err(LATE.into())
+}
+
+/// Only the query of the request reads the time. The page shows the answer.
+#[tokio::test]
+async fn configured_demand_follows_the_period_that_the_request_reads() -> HostResult<()> {
+    let provider = r#"
+import {pattern, generateText, type PatternState, type Default} from "@commonfabric/pattern-language";
+export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>,{time})=>{
+    const answer=generateText({prompt:`${s.name} at ${time({minutes:1})}`});
+    return {title:answer.result??answer.error??s.name};
+});
+"#;
+    // An attempt that starts late in a minute can miss its end.
+    for margin in [1000, 4000, 16_000] {
+        let end = (now() / 60_000 + 1) * 60_000;
+        match foreign_windows(provider, Check::Freshness { end, margin }).await {
             Err(error) if error.to_string() == LATE => {}
             result => return result,
         }
@@ -2845,7 +2866,7 @@ pub(super) fn model_registry(
             [7; 32]
         }
         fn accepts(&self, bytes: &[u8]) -> bool {
-            bytes == br#"{"prompt":"Note"}"#
+            bytes.starts_with(br#"{"prompt":"Note"#)
         }
         fn send(&mut self, _: Delivery<'_>) -> Reply {
             self.0 += 1;
@@ -2944,7 +2965,7 @@ enum Check {
     Wave,
     Windows,
     Clock,
-    /// A request whose freshness interval ends at `end`. The page reads the
+    /// A request whose interval or period ends at `end`. The page reads the
     /// answer again `margin` before that. Both are in milliseconds.
     Freshness {
         end: u64,

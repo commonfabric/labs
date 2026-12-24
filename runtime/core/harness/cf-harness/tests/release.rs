@@ -2,7 +2,7 @@
 //! release, so it is ignored in a plain `cargo test`:
 //!
 //! ```sh
-//! cargo test --locked -p harness-binary --test release -- --ignored
+//! cargo test --locked --workspace --test release -- --ignored
 //! ```
 
 #![cfg(not(target_arch = "wasm32"))]

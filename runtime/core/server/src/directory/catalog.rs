@@ -871,30 +871,16 @@ impl Catalog {
         Self::enqueue_intents(&mut db, Some(source))
     }
 
-    /// The later changes of the same source that wait to run the rules of the
-    /// same consumer, and who made them.
-    pub(super) fn later_writers(
-        &self,
-        cause: &PendingRule,
-    ) -> HostResult<Vec<(i64, super::routing::RuleWriter)>> {
+    /// Whether a later change of the same source also waits to run the rules of
+    /// the same consumer.
+    pub(super) fn superseded(&self, cause: &PendingRule) -> HostResult<bool> {
         let cut = cause.cut;
-        let db = self.db();
-        let mut stmt = db.prepare_cached(
-            "SELECT id,writer FROM rule_queue
-             WHERE consumer=? AND source=? AND (generation,position)>(?,?)",
-        )?;
-        let mut rows = stmt.query(params![
-            cause.consumer,
-            cut.source,
-            cut.generation,
-            cut.position
-        ])?;
-        let mut writers = Vec::new();
-        while let Some(row) = rows.next()? {
-            let writer = rmp_serde::from_slice(&row.get::<_, Vec<u8>>(1)?)?;
-            writers.push((row.get(0)?, writer));
-        }
-        Ok(writers)
+        Ok(self.db().query_row(
+            "SELECT EXISTS(SELECT 1 FROM rule_queue
+             WHERE consumer=? AND source=? AND (generation,position)>(?,?))",
+            params![cause.consumer, cut.source, cut.generation, cut.position],
+            |row| row.get(0),
+        )?)
     }
 
     pub(super) fn recover_intents(&self) -> HostResult<()> {
