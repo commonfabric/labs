@@ -28,7 +28,8 @@ const PLAN_CHANGES: &[&str] = &[
     "A match has the groups of its regular expression, and a condition takes operands of any type.",
     "`src` takes only a stored file.",
     "The lock names requests and applied references by what holds them.",
-    "A handler takes no member of an instance that it does not use.",
+    "A handler takes no state field that it does not use.",
+    "A handler that asks whether a member of an instance is available takes the member.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.
