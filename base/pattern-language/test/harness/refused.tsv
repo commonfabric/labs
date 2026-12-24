@@ -1,11 +1,5 @@
 SourceFile FunctionDeclaration Parameter Block ReturnStatement Identifier	handler	fixture.tsx	1	Unresolved type	write a parameter type
 SourceFile FunctionDeclaration Parameter Block ReturnStatement Identifier	view	fixture.tsx	1	Unresolved type	write a parameter type
-VariableStatement VariableDeclarationList VariableDeclaration ObjectLiteralExpression PropertyAssignment ShorthandPropertyAssignment SpreadAssignment ComputedPropertyName PropertyAccessExpression	handler	fixture.tsx	1	PLAN-61	expected a named property
-VariableStatement VariableDeclarationList VariableDeclaration ObjectLiteralExpression PropertyAssignment ShorthandPropertyAssignment SpreadAssignment ComputedPropertyName PropertyAccessExpression	view	fixture.tsx	1	PLAN-61	expected a named property
-ArrayLiteralExpression ElementAccessExpression SpreadElement ParenthesizedExpression	handler	main.tsx	5	Type error	Optional is not assignable to Number. The value can be undefined here. Put it into a `const` and test that, use `?.`, or give another value with `??`.
-ArrayLiteralExpression ElementAccessExpression SpreadElement ParenthesizedExpression	view	main.tsx	5	Type error	Optional is not assignable to Number. The value can be undefined here. Put it into a `const` and test that, use `?.`, or give another value with `??`.
-ObjectBindingPattern ArrayBindingPattern BindingElement	handler	fixture.tsx	1	Type error	invalid operands for +: Number and Optional. The value can be undefined here. Put it into a `const` and test that, use `?.`, or give another value with `??`.
-ObjectBindingPattern ArrayBindingPattern BindingElement	view	fixture.tsx	1	Type error	invalid operands for +: Number and Optional. The value can be undefined here. Put it into a `const` and test that, use `?.`, or give another value with `??`.
 ArrowFunction FunctionExpression CallExpression	handler	fixture.tsx	1	PLAN-61	use an inline or named array callback
 ArrowFunction FunctionExpression CallExpression	view	fixture.tsx	1	PLAN-61	use an inline or named array callback
 PrefixUnaryExpression PostfixUnaryExpression BinaryExpression ExpressionStatement	handler	fixture.tsx	1	PLAN-61	unsupported expression, use a scalar or a resolved helper
@@ -48,15 +42,10 @@ Collection.insertAfter	pattern	fixture.tsx	9	PLAN-61	write one value
 Collection.moveBefore	pattern	fixture.tsx	9	PLAN-61	write one value
 Available Unavailable UnavailableReason unavailable isUnavailable isReady isPending isSyncing isRefused hasError isObsolete	handler	fixture.tsx	6	PLAN-61	unsupported authoring call
 Available Unavailable UnavailableReason unavailable isUnavailable isReady isPending isSyncing isRefused hasError isObsolete	view	fixture.tsx	6	PLAN-61	unsupported authoring call
-toVector Vector nearest NearestOptions NearestResult searchText TextSearchOptions TextSearchResult SearchSpan	handler	fixture.tsx	9	Type error	narrow the receiver before reading this field. The value can be undefined here. Put it into a `const` and test that, use `?.`, or give another value with `??`.
-toVector Vector nearest NearestOptions NearestResult searchText TextSearchOptions TextSearchResult SearchSpan	view	fixture.tsx	9	Type error	narrow the receiver before reading this field. The value can be undefined here. Put it into a `const` and test that, use `?.`, or give another value with `??`.
-an optional chain in a condition	handler	fixture.tsx	6	PLAN-61	unknown record field p
-an optional chain in a condition	view	fixture.tsx	6	PLAN-61	unknown record field p
-array index assignment	view	main.tsx	7	Type error	A view or derived value cannot call a function that writes state. Move the call to a handler.
-two names of one array	view	main.tsx	7	Type error	A view or derived value cannot call a function that writes state. Move the call to a handler.
+toVector Vector nearest NearestOptions NearestResult searchText TextSearchOptions TextSearchResult SearchSpan	handler	fixture.tsx	7	PLAN-14	Unsupported value type `Function`.
+toVector Vector nearest NearestOptions NearestResult searchText TextSearchOptions TextSearchResult SearchSpan	view	fixture.tsx	7	PLAN-14	Unsupported value type `Function`.
 rest of a record	handler	main.tsx	5	Type error	invalid unary operator
 rest of a record	view	main.tsx	5	Type error	invalid unary operator
-a patch of the state and of a row	pattern	fixture.tsx	11	PLAN-61	read a named scalar field
 branch program 1	handler	fixture.tsx	4	PLAN-61	expected a union
 branch program 1	view	fixture.tsx	4	PLAN-61	expected a union
 branch program 2	handler	fixture.tsx	4	PLAN-61	expected a union

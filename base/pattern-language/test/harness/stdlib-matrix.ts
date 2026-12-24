@@ -878,8 +878,8 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     'const value = { n: 2, text: "a" };',
   ),
   "rest of a record": expression(
-    "[n, rest.text]",
-    [2, "a"],
+    "[String(n), rest.text]",
+    ["2", "a"],
     'const value = { n: 2, text: "a" }; const { n, ...rest } = value;',
   ),
   "map and set iteration": expression(

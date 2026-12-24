@@ -897,13 +897,9 @@ impl<'a> Checker<'a, '_> {
     /// Classifies an assignment. A name can hold a stored row, so a member
     /// is local only when the name always holds the literal record it was
     /// declared with.
-    fn assigned(&self, target: &SimpleAssignmentTarget) -> Effect {
-        if let SimpleAssignmentTarget::ComputedMemberExpression(m) = target {
-            let object = m.object.get_inner_expression().span();
-            let place = (self.file.clone(), object.start, object.end);
-            if let Some(T::Array(..)) = self.facts.expressions.get(&place) {
-                return self.changed_array(&m.object);
-            }
+    fn assigned(&self, target: &SimpleAssignmentTarget<'a>) -> Effect {
+        if let Some(array) = self.written_array(target) {
+            return self.changed_array(array);
         }
         let (id, member) = match target {
             SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => (&**id, false),
@@ -934,6 +930,19 @@ impl<'a> Checker<'a, '_> {
             }
             _ => Effect::STATE,
         }
+    }
+
+    /// The array of which `target`, which was checked before, is an element.
+    fn written_array<'t>(
+        &self,
+        target: &'t SimpleAssignmentTarget<'a>,
+    ) -> Option<&'t Expression<'a>> {
+        let SimpleAssignmentTarget::ComputedMemberExpression(m) = target else {
+            return None;
+        };
+        let object = m.object.get_inner_expression().span();
+        let place = (self.file.clone(), object.start, object.end);
+        matches!(self.facts.expressions.get(&place), Some(T::Array(..))).then_some(&m.object)
     }
 
     /// Classifies a change to the elements of the mutable array `e`. State
@@ -994,7 +1003,10 @@ impl<'a> Checker<'a, '_> {
         op: &str,
     ) -> Result<()> {
         let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = target else {
-            self.forget_fields(target.span());
+            // No test narrows an element of an array.
+            if self.written_array(target).is_none() {
+                self.forget_fields(target.span());
+            }
             return Ok(());
         };
         let Some(key) = self.symbol(id) else {
