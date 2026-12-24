@@ -927,7 +927,8 @@ ends.
 - **LANG-84.** A member of a collection of instances is placed in JSX as a
   value, as `{member}` inside an element. That mounts the member's own view
   there, or the reader's minimum where the member's plan exports no view
-  (CLIENT-41). It holds inside an item of the reader's own sub-pattern,
+  (CLIENT-41). A member that cannot be drawn leaves the rest of the page as
+  it is, and a short text stands in its place. It holds inside an item of the reader's own sub-pattern,
   beside the reader's own elements, as in a chat message that frames a
   body of a kind the chat does not name. The spelling is a placeholder that
   [the language survey](#the-language-survey) settles.

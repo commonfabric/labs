@@ -2,7 +2,10 @@
 //! routed session on the consumer reads a profile that the source holds.
 
 use super::*;
-use commonfabric_core_abi::describe::{Describe, Described};
+use commonfabric_core_abi::{
+    describe::{Describe, Described},
+    resolve::released_mounts,
+};
 use commonfabric_core_ir::{
     identity::Id,
     plan::{BOOTSTRAP_EXECUTION_PROFILE, TemplateNode, TypeDef, ViewId},
@@ -52,7 +55,8 @@ export const Home = pattern((s: PatternState<State>)=>({
 }));
 "#;
 
-/// A home that draws each profile's own view beside its own note.
+/// A board that draws each instance it lists, beside its own note. It can list
+/// a board.
 const DRAWING: &str = r#"
 import {pattern, handler, UI, type PatternState, type InstanceRef, type Default}
     from "@commonfabric/pattern-language";
@@ -60,9 +64,15 @@ type Entry = {profile: InstanceRef<{name: string}>};
 type State = {profiles: Default<Entry[], []>; note: Default<string, "none">};
 const add = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
 export const Home = pattern((s: PatternState<State>)=>({
-    add: add(s), note: s.note,
+    add: add(s), note: s.note, name: s.note,
     [UI]: <main><p>{s.note}</p>{s.profiles.map(row=><section>{row.profile}</section>)}</main>
 }));
+"#;
+
+/// An instance that exports no view.
+const BLANK: &str = r#"
+import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
+export const Blank = pattern((s: PatternState<{name: Default<string, "Bo">}>)=>({name: s.name}));
 "#;
 
 /// A profile with a view of its own.
@@ -375,9 +385,9 @@ impl Pair {
         self.open(session, *view).await;
     }
 
-    /// Opens the home's page, whose element is `main`, as a browser does, and
-    /// expects the home's own note there.
-    async fn draws_its_note(&self, profiles: usize) {
+    /// Opens the home's page as a browser does, and expects the view of each of
+    /// `instances` in its first screen.
+    async fn draws(&self, instances: &[&Address]) {
         let browser = ClientKind::Engine(CoreSupport {
             formats: vec![1],
             profiles: vec![BOOTSTRAP_EXECUTION_PROFILE.0],
@@ -393,16 +403,30 @@ impl Pair {
         loop {
             let message = session.receive().await;
             match ServerMessage::decode_positioned(&message).unwrap().0 {
-                ServerMessage::First(_) => {
-                    assert!(message.windows(4).any(|bytes| bytes == b"none"));
+                ServerMessage::First(first) => {
+                    let tables = first.dictionaries.identifiers;
+                    let drawn = released_mounts(&tables, false).unwrap();
+                    for instance in instances {
+                        let Some(Entity::Row(row)) = instance.entity() else {
+                            panic!("{instance}")
+                        };
+                        assert!(drawn.contains(row), "No view of {instance}");
+                    }
                     return;
                 }
-                ServerMessage::Refusal(refusal) => {
-                    panic!("No page with {profiles} profiles: {:?}", refusal.reason)
-                }
+                ServerMessage::Refusal(refusal) => panic!("No page: {:?}", refusal.reason),
                 _ => {}
             }
         }
+    }
+
+    /// Creates an instance of `source` in the home's space.
+    async fn neighbor(&self, owner: &mut Client, n: u8, source: &str) -> Address {
+        let base = &self.home.base;
+        let saved = self.consumer.save(owner, base, n, source).await;
+        let args = json!({"lineage": saved["lineage"], "bindings": {}, "root": false});
+        let reply = call(owner, &format!("{base}/instantiate"), args, n + 1).await;
+        parse_lenient(reply["instance"].as_str().unwrap(), None).unwrap()
     }
 
     async fn open(&self, session: &mut Session, view: ViewId) {
@@ -756,29 +780,92 @@ async fn a_directory_without_a_gate_refuses_to_read_other_servers() {
     );
 }
 
-/// LANG-84. A profile of another space on this server does not keep the page
+/// Lists `shown` on `board`, as client event `n`.
+async fn show(owner: &mut Client, board: &Address, shown: &Address, n: u8) {
+    let args = json!({"profile": shown.to_string()});
+    call(owner, &format!("{board}/add"), args, n).await;
+}
+
+/// CLIENT-41. A profile of another space on this server does not keep the page
 /// that draws it from arriving.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_home_that_draws_a_profile_of_another_space_arrives() {
+async fn a_board_that_draws_a_profile_of_another_space_arrives() {
     let pair = Pair::start_with(DRAWING, DRAWN).await;
-    pair.draws_its_note(0).await;
+    pair.draws(&[]).await;
     let mut owner = pair.consumer.client(OWNER).await;
     let near = pair.consumer.install(&mut owner, 40, DRAWN).await;
-    let args = json!({"profile": near.instance.to_string()});
-    call(&mut owner, &format!("{}/add", pair.home.instance), args, 50).await;
-    pair.draws_its_note(1).await;
+    show(&mut owner, &pair.home.instance, &near.instance, 50).await;
+    pair.draws(&[]).await;
     drop(owner);
     pair.stop().await;
 }
 
-/// LANG-84. A profile of another server does not keep the page that draws it
+/// CLIENT-41. A profile of another server does not keep the page that draws it
 /// from arriving.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_home_that_draws_a_profile_of_another_server_arrives() {
+async fn a_board_that_draws_a_profile_of_another_server_arrives() {
     let pair = Pair::start_with(DRAWING, DRAWN).await;
-    pair.draws_its_note(0).await;
+    pair.draws(&[]).await;
     let mut session = pair.session(OWNER).await;
     pair.add(&mut session, 1).await;
-    pair.draws_its_note(1).await;
+    pair.draws(&[]).await;
+    pair.stop().await;
+}
+
+/// CLIENT-41. An instance without a view and one that was removed leave the
+/// others drawn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_board_outlives_an_instance_that_it_draws() {
+    let pair = Pair::start_with(DRAWING, DRAWN).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    let home = &pair.home.instance;
+    let removed = pair.neighbor(&mut owner, 40, DRAWN).await;
+    let kept = pair.neighbor(&mut owner, 44, DRAWING).await;
+    show(&mut owner, home, &removed, 50).await;
+    show(&mut owner, home, &kept, 51).await;
+    pair.draws(&[&removed, &kept]).await;
+    let blank = pair.neighbor(&mut owner, 54, BLANK).await;
+    show(&mut owner, home, &blank, 56).await;
+    pair.draws(&[&removed, &kept]).await;
+    let Some(Entity::Row(row)) = removed.entity() else {
+        panic!("{removed}")
+    };
+    let args = json!({"instance": hex::encode(row)});
+    let remove = format!("{}/remove", pair.home.base);
+    call(&mut owner, &remove, args, 52).await;
+    pair.draws(&[&kept]).await;
+    drop(owner);
+    pair.stop().await;
+}
+
+/// CLIENT-41. A nested place that stays empty leaves the instance around it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_board_draws_a_board_that_lists_another_space() {
+    let pair = Pair::start_with(DRAWING, DRAWN).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    let far = pair.consumer.install(&mut owner, 40, DRAWN).await;
+    let inner = pair.neighbor(&mut owner, 44, DRAWING).await;
+    show(&mut owner, &inner, &far.instance, 50).await;
+    show(&mut owner, &pair.home.instance, &inner, 51).await;
+    pair.draws(&[&inner]).await;
+    drop(owner);
+    pair.stop().await;
+}
+
+/// CLIENT-41. Boards that list each other, and themselves, are drawn once on
+/// each way down.
+#[tokio::test(flavor = "multi_thread")]
+async fn boards_that_draw_each_other_end_somewhere() {
+    let pair = Pair::start_with(DRAWING, DRAWN).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    let home = &pair.home.instance;
+    show(&mut owner, home, home, 40).await;
+    pair.draws(&[]).await;
+    let other = pair.neighbor(&mut owner, 44, DRAWING).await;
+    show(&mut owner, home, &other, 50).await;
+    show(&mut owner, &other, home, 51).await;
+    show(&mut owner, &other, &other, 52).await;
+    pair.draws(&[&other]).await;
+    drop(owner);
     pair.stop().await;
 }

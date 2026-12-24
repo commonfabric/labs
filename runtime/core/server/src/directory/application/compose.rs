@@ -1111,10 +1111,10 @@ impl Live {
             *address.instance.as_bytes(),
             &target,
             true,
-            LabelDictionary::new(),
+            &mut LabelDictionary::new(),
             None,
         )?;
-        let Some(mut nested) = self.compose_projection(peer, &target, true, current, 0) else {
+        let Some(mut nested) = self.compose_projection(peer, &target, true, current) else {
             return Some(Err("Provider composition failed".into()));
         };
         let frame = nested.frame(target.hash)?;
@@ -1248,7 +1248,7 @@ impl Live {
                 *id.as_bytes(),
                 &target,
                 true,
-                LabelDictionary::new(),
+                &mut LabelDictionary::new(),
                 None,
             )?;
             // Isolate this composition's reads from the provider's own events.
@@ -1259,7 +1259,7 @@ impl Live {
             let projection = {
                 let loan =
                     SourceLoan::new(&self.application, self.core.space_id(), &live.application);
-                let projection = live.compose_projection(peer, &target, true, current, 0);
+                let projection = live.compose_projection(peer, &target, true, current);
                 exports.remote = loan.touched();
                 projection
             };
@@ -1487,31 +1487,121 @@ impl Live {
     }
 }
 
+/// The most instances that one read reaches through another instance. Without
+/// it, a few instances that all refer to each other have many paths.
+const MAX_INDIRECT: usize = 16_384;
+
+/// The levels from the root of a page to the instance being read or drawn. An
+/// application is on the level below its page and belongs to the same instance.
+#[derive(Clone)]
+pub(crate) struct Trail {
+    levels: Vec<[u8; 32]>,
+    indirect: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+impl Trail {
+    pub fn new(root: [u8; 32]) -> Self {
+        Self {
+            levels: vec![root],
+            indirect: Default::default(),
+        }
+    }
+
+    /// Starts at `instance`, as on its own page, and counts with this trail.
+    pub fn restart(&self, instance: [u8; 32]) -> Self {
+        Self {
+            levels: vec![instance],
+            indirect: self.indirect.clone(),
+        }
+    }
+
+    pub fn depth(&self) -> usize {
+        self.levels.len() - 1
+    }
+
+    /// Goes from an instance to one that it refers to. Returns `None` where that
+    /// closes a cycle, or goes too deep.
+    pub fn enter(&self, instance: [u8; 32]) -> Option<Self> {
+        if self.levels.contains(&instance) {
+            return None;
+        }
+        if self.depth() > 0 {
+            let count = self.indirect.get();
+            if count >= MAX_INDIRECT {
+                return None;
+            }
+            self.indirect.set(count + 1);
+        }
+        self.below(instance)
+    }
+
+    /// Goes to an application of the same instance.
+    pub fn application(&self) -> Option<Self> {
+        self.below(*self.levels.last()?)
+    }
+
+    fn below(&self, instance: [u8; 32]) -> Option<Self> {
+        if self.depth() + 1 >= 12 {
+            return None;
+        }
+        let mut next = self.clone();
+        next.levels.push(instance);
+        Some(next)
+    }
+}
+
 impl Execution<'_> {
+    /// Projects the last instance of `trail`. The projection takes `labels`.
+    /// They stay with the caller if it fails.
     pub(super) fn composed(
         &self,
         peer: &Peer,
-        instance: [u8; 32],
         installed: &InstancePlan,
         skip: bool,
-        labels: LabelDictionary,
-        depth: usize,
+        labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<Projection> {
-        if depth >= 12 {
-            return None;
-        }
-        let current = self.project_with(
+        let mut current = self.project_with(
             peer.session.principal,
             Some(peer),
-            instance,
+            *trail.levels.last()?,
             installed,
             skip,
             labels,
             None,
         )?;
-        self.live?
-            .compose_projection(peer, installed, skip, current, depth)
+        let composed = self
+            .live?
+            .compose_handles(peer, installed, skip, &mut current, trail);
+        if composed.is_none() {
+            *labels = current.labels;
+            return None;
+        }
+        Some(current)
     }
+}
+
+#[test]
+fn a_trail_ends_at_a_cycle_at_twelve_levels_and_at_its_count() {
+    let trail = Trail::new([0; 32]);
+    assert!(trail.enter([0; 32]).is_none());
+    let next = trail.enter([1; 32]).unwrap();
+    assert!(next.enter([0; 32]).is_none());
+    assert!(next.application().unwrap().enter([1; 32]).is_none());
+
+    let mut deep = trail.clone();
+    for level in 1..12 {
+        deep = deep.enter([level; 32]).unwrap();
+    }
+    assert!(deep.enter([12; 32]).is_none());
+    assert!(deep.application().is_none());
+
+    // Instances that the page itself refers to are not counted.
+    trail.indirect.set(MAX_INDIRECT - 1);
+    assert!(next.enter([2; 32]).is_some());
+    assert!(next.enter([2; 32]).is_none());
+    assert!(next.restart([2; 32]).enter([3; 32]).is_some());
+    assert!(trail.enter([2; 32]).is_some());
 }
 
 pub(crate) fn unavailable_instance(
@@ -1582,13 +1672,28 @@ impl Live {
         installed: &InstancePlan,
         skip: bool,
         mut current: Projection,
-        depth: usize,
     ) -> Option<Projection> {
+        let trail = Trail::new(current.policy.instance);
+        self.compose_handles(peer, installed, skip, &mut current, &trail)?;
+        Some(current)
+    }
+
+    /// Reads the values that `current` takes from the instances it refers to.
+    /// An instance that has no projection is unavailable to it (VIEW-80). So is
+    /// the reference that closes a cycle (XSPACE-59).
+    fn compose_handles(
+        &self,
+        peer: &Peer,
+        installed: &InstancePlan,
+        skip: bool,
+        current: &mut Projection,
+        trail: &Trail,
+    ) -> Option<()> {
         if installed.branch.is_some()
             || installed.plan.interface.requires.is_empty()
             || installed.ui.as_ref().is_some_and(Ui::configured)
         {
-            return Some(current);
+            return Some(());
         }
         let mut targets = BTreeMap::new();
         for key in &current.handles {
@@ -1629,7 +1734,7 @@ impl Live {
                     )
             });
         if targets.is_empty() && !has_wishes {
-            return Some(current);
+            return Some(());
         }
         let program = Program::load(self, installed)?;
         let d = program.declaration();
@@ -1674,7 +1779,7 @@ impl Live {
         }
         if targets.is_empty() && wish_targets.is_empty() {
             current.world = host.world;
-            return Some(current);
+            return Some(());
         }
         for (id, edges) in wish_targets {
             current.dependencies.insert(*id.as_bytes());
@@ -1784,19 +1889,24 @@ impl Live {
             let pd = provider.declaration();
             let mut execution = self.execution();
             execution.render_positions = current.historical.as_ref().map(|render| render.positions);
-            let mut nested = execution.composed(
-                peer,
-                *id.as_bytes(),
-                &target,
-                true,
-                current.labels,
-                depth + 1,
-            )?;
+            let nested = trail.enter(*id.as_bytes()).and_then(|trail| {
+                execution.composed(peer, &target, true, &mut current.labels, &trail)
+            });
+            let Some(mut nested) = nested else {
+                for (_, _, interface, mark) in edges {
+                    let reason = UnavailableReason::Error;
+                    unavailable_instance(&mut host.world, &d.plan, id, interface, mark, reason);
+                    program
+                        .external_arguments(id, interface, &mut host.world)
+                        .ok()?;
+                }
+                continue;
+            };
             let frame = nested.frame(target.hash)?;
             current.labels = nested.labels;
             current.provider_expiry.include(nested.provider_expiry);
             current.dependencies.extend(nested.dependencies);
-            for (row, field, interface, mark) in edges {
+            'edges: for (row, field, interface, mark) in edges {
                 let contract = d.plan.interface.requires.get(&interface)?;
                 let input = host.world.inputs.iter().find_map(|(i, (k, f))| {
                     (*k == row && *f == field)
@@ -1866,14 +1976,17 @@ impl Live {
                         let owner_frame = if owner == *id.as_bytes() {
                             &frame
                         } else {
-                            let mut projection = execution.composed(
-                                peer,
-                                owner,
-                                &installed,
-                                true,
-                                current.labels,
-                                depth + 1,
-                            )?;
+                            let projection = trail.enter(owner).and_then(|trail| {
+                                let labels = &mut current.labels;
+                                execution.composed(peer, &installed, true, labels, &trail)
+                            });
+                            let Some(mut projection) = projection else {
+                                let reason = UnavailableReason::Error;
+                                let world = &mut host.world;
+                                unavailable_instance(world, &d.plan, id, interface, mark, reason);
+                                program.external_arguments(id, interface, world).ok()?;
+                                continue 'edges;
+                            };
                             extra = projection.frame(installed.hash)?;
                             current.labels = projection.labels;
                             current.provider_expiry.include(projection.provider_expiry);
@@ -2124,7 +2237,7 @@ impl Live {
         }
         current.home_inputs.extend(host.bound_arguments().clone());
         current.world = host.world;
-        Some(current)
+        Some(())
     }
 }
 

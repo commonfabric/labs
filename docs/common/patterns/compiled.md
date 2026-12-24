@@ -342,6 +342,52 @@ the chain already passed through, is unavailable to its reader. For example,
 when two pages in different spaces read each other, each page shows the
 other's own fields, and what the other reads back from it is unavailable.
 
+## Show another instance's view
+
+Write the reference itself in JSX to show the instance's own view there. This
+board shows each card that a person added to it:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  type InstanceRef,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+type Entry = { card: InstanceRef<{ title: string }> };
+type State = { cards: Default<Entry[], []> };
+
+const add = handler<Entry, State>(({ card }, state) => {
+  state.cards.push({ card });
+});
+
+export const Board = pattern((state: PatternState<State>) => ({
+  add: add(state),
+  [UI]: (
+    <main>
+      {state.cards.map((entry) => <section>{entry.card}</section>)}
+    </main>
+  ),
+}));
+```
+
+The instance can use any pattern that exports the declared fields and a
+`[UI]`. Its controls work as on its own page.
+
+If the instance was removed, the reader has no access to it, or its view fails,
+its place shows "This item is not available." and the rest of the page stays.
+The pattern cannot tell that this happened. An instance is never drawn inside
+itself, so two boards that show each other end in the same text.
+
+An instance of another space, on this server or on another one, shows that text
+too, because only instances of the page's own space are drawn. Its exported
+fields can still be read, as
+[Read another instance's rows](#read-another-instances-rows) describes.
+
 ## Read another instance's query
 
 Declare the part of the provider you use. For example, a board that takes

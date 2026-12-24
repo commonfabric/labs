@@ -132,6 +132,16 @@ fn policy(write: &mut Writer, p: &BrowserPolicy, expose: &dyn Fn(&Label) -> Labe
             }
         }
     }
+    if !p.undrawn.is_empty() {
+        write.u32(u32::MAX - 3)?;
+        count(write, p.undrawn.len())?;
+        for place in &p.undrawn {
+            write.u32(place.parent)?;
+            write.u32(place.template.0)?;
+            write.bytes(place.row.as_bytes())?;
+            write.u32(place.slot)?;
+        }
+    }
     if let Some(mounts) = &p.mounts {
         write.u32(u32::MAX)?;
         count(write, mounts.len())?;
@@ -637,7 +647,7 @@ mod tests {
     #[test]
     fn retained_windows_use_the_confirmed_subscription_and_preserve_changed_slots() {
         use super::super::{Reader, id_from_bytes, mount_delivery, read_policy};
-        use commonfabric_core_exec::client::views::Mount;
+        use commonfabric_core_exec::client::views::{Mount, Undrawn};
         use commonfabric_core_ir::plan::{PlanHash, TemplateId, ViewId};
         let window = |slot| Mount {
             parent: 0,
@@ -652,6 +662,12 @@ mod tests {
         let prior = [window(1), window(2)];
         let expected = BrowserPolicy {
             mounts: Some(vec![window(3), window(1), window(2)]),
+            undrawn: vec![Undrawn {
+                parent: 1,
+                template: TemplateId(4),
+                row: id_from_bytes(&[5; 32]),
+                slot: 6,
+            }],
             viewer_role: Some(commonfabric_core_store::schema::Role::Reader),
             ..Default::default()
         };
