@@ -686,14 +686,12 @@ in Chrome:
 - `cf read` names the limit. The page does not, although #10909 passes on a limit that the server names. The server's log says
   only `error=Limit`.
 - After the rows are removed with `cf call`, a page that was open stays refused until it is reloaded.
-- The builder saw `number` stop at 32,000 pieces, with an open page that kept its old picture and said nothing. I did not see
-  that at the same commit. Find out what differs.
 
 2,800 short rows are a list that a pattern can reach in ordinary use.
 
 **Found by the review session in the code of `main`.** `value-bytes` counts every value that one evaluation makes, and never
 subtracts what is no longer used (`exec/src/runtime/machine.rs`). Splitting, cutting and joining the text costs about 12 KB for
-each row. The two numbers of `number` may come from two limits: the server's `value-bytes` and the browser's work budget.
+each row.
 #10909 leaves out one case, a page that is the root of its space. The test pages above are not roots, so there is more to find.
 
 **Build.**
@@ -701,7 +699,6 @@ each row. The two numbers of `number` may come from two limits: the server's `va
 - A page that was open shows the pattern again by itself when the data is small enough.
 - Measure what the evaluation of `rows` holds at one time. If it is far less than 32 MB, count what is in use and not every
   value ever made.
-- An open page never keeps an old state without a message.
 - A page already names a limit that the browser reaches ("reached the limit “fuel”"). The same is missing for a limit that the
   server reaches.
 - Not part of this item: showing the rest of a page when one part is too large. VIEW-79 says that a used-up budget makes the
