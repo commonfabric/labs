@@ -94,9 +94,9 @@ impl EvalCounters {
         readers: [&Clearance; 2],
         labels: &mut LabelDictionary,
     ) -> Result<crate::availability::Outcome<T>, Refusal> {
+        let refused_wish = self.refused_wish.is_some();
         if matches!(result, Err(Refusal::Refused))
             && !self.clearance_denied
-            && let refused_wish = self.refused_wish.is_some()
             && let Some(outcome) = self.unavailable.take_if(|outcome| {
                 use crate::availability::Reason;
                 let failed = matches!(outcome.reason, Reason::Error { .. });
