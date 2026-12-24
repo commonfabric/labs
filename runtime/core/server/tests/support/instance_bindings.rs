@@ -6535,6 +6535,63 @@ async fn a_private_input_keeps_the_fields_of_its_instance_private() {
     server.stop().await;
 }
 
+// VIEW-83. Other people cannot tell whether a private field or a private input of a
+// page is set, whether or not the page asks if the value is available.
+#[tokio::test]
+async fn a_private_input_looks_the_same_whether_it_is_set() {
+    let (_dir, server, mut owner, [near, far, _]) = three_spaces().await;
+    let mut n = 0;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    let mut notes = vec![];
+    for space in [near, far] {
+        let lock = pattern(&mut owner, space, TITLED, next()).await;
+        let title = [("title", text("first"))];
+        notes.push(instance(&mut owner, space, &lock, next(), &title).await);
+    }
+    let state = "secret?:Confidential<string,Owner>;card?:Confidential<InstanceRef<Titled>,Owner>";
+    let secret = text("first");
+    let bindings = [
+        vec![],
+        vec![("secret", secret.clone()), ("card", Value::Ref(notes[0].1))],
+        vec![("secret", secret), ("card", address(&server, notes[1]))],
+    ];
+    let mut wrong = vec![];
+    for content in [
+        "<p>{s.secret}</p>",
+        "{isUnavailable(s.secret)?<p>gone</p>:<p>{s.secret}</p>}",
+        "<p>{s.card?.title}</p>",
+        "{isUnavailable(s.card?.title)?<p>gone</p>:<p>{s.card?.title}</p>}",
+        "{s.card===undefined?<p>no</p>:isUnavailable(s.card.title)?<p>gone</p>:<p>{s.card.title}</p>}",
+    ] {
+        for editing in [false, true] {
+            let source = owned_page(state, &format!("<p>{{s.log}}</p>{content}"), editing);
+            let page = pattern(&mut owner, near, &source, next()).await;
+            let mut answers = std::collections::BTreeSet::new();
+            for bound in &bindings {
+                let app = instance(&mut owner, near, &page, next(), bound).await;
+                let expected = if bound.is_empty() { "empty" } else { "first" };
+                shows(open(&server, 1, app, &page).await, expected);
+                answers.insert(match open(&server, 2, app, &page).await {
+                    ServerMessage::First(first) => ["empty", "first", "gone", "no"]
+                        .map(|t| contains_value(&first.rows, text(t)))
+                        .map(|shown| if shown { "yes" } else { "no" })
+                        .join(" "),
+                    ServerMessage::Refusal(refusal) => format!("{:?}", refusal.reason),
+                    reply => panic!("{reply:?}"),
+                });
+            }
+            if answers.len() != 1 {
+                wrong.push((content, editing, answers));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
+
 // DATA-12. A page that is open while its owner lets a private input name another
 // instance tells other people nothing of either instance.
 #[tokio::test]
@@ -6554,9 +6611,11 @@ async fn an_open_page_sends_nothing_when_a_private_input_changes() {
         }
     }
     let state = "card:Confidential<InstanceRef<Titled>,Owner>";
+    // The last page holds the input and shows nothing of it, so it opens for everyone.
     let reads = [
         "<p>{s.card.title}</p>",
         "<p>{isUnavailable(s.card.title)?\"gone\":s.card.title}</p>",
+        "",
     ];
     let mut wrong = vec![];
     for read in reads {
@@ -6571,17 +6630,24 @@ async fn an_open_page_sends_nothing_when_a_private_input_changes() {
                 };
                 let bound = [("card", named(0))];
                 let app = instance(&mut owner, near, &page, next(), &bound).await;
-                let mut open_page = watch(&server, 1, app, &page, "first").await;
+                let mut open_page = match read {
+                    "" => None,
+                    _ => Some(watch(&server, 1, app, &page, "first").await),
+                };
                 let case = (read, *elsewhere, editing);
                 let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
                 let view = page.views.active["entry#Page.[UI]"];
                 let reply = open_view(&mut tab, subscription(app.0, app.1, view)).await;
                 let shown = matches!(&reply, ServerMessage::First(_));
-                eprintln!("OPEN {case:?} second person {shown}");
+                if shown != read.is_empty() {
+                    wrong.push((case, format!("the page opens: {shown}")));
+                }
 
                 let card = page.exports.active["input:entry#Page.card"];
                 bind_input(&mut owner, near, app.1, card, next(), named(1)).await;
-                updates(&mut open_page, "second").await;
+                if let Some(page) = &mut open_page {
+                    updates(page, "second").await;
+                }
                 invoke_unit(&mut owner, app, "copy", next()).await;
                 if !shown {
                     continue;
@@ -6589,13 +6655,16 @@ async fn an_open_page_sends_nothing_when_a_private_input_changes() {
                 loop {
                     let bytes = receive(&mut tab).await;
                     let (frame, _) = FrameMessage::decode_batch(&bytes).unwrap();
-                    eprintln!("FRAME {case:?} {} deltas", frame.deltas.len());
-                    let mut deltas = frame.deltas.iter();
-                    if deltas.any(|d| contains_value(&d.delta, text("none"))) {
-                        break;
+                    let has = |t| {
+                        let mut deltas = frame.deltas.iter();
+                        deltas.any(|d| contains_value(&d.delta, text(t)))
+                    };
+                    let last = has("none");
+                    if has("second") || !last && !frame.deltas.is_empty() {
+                        wrong.push((case, format!("{frame:?}")));
                     }
-                    if !frame.deltas.is_empty() {
-                        wrong.push((case, frame));
+                    if last {
+                        break;
                     }
                 }
             }
@@ -6697,6 +6766,94 @@ export const Page = pattern((s:PatternState<{shown:InstanceRef<Titled>}>)=>({sho
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+// LABEL-32, LANG-125. Whatever a page reads of an instance that only one person may
+// know of tells that it is there: a value, a list, whether a value is available, the
+// person's role, the members and the result of a query. No handler makes it public.
+#[tokio::test]
+async fn nothing_that_is_read_of_a_protected_instance_becomes_public() {
+    let titled = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{title:string}>)=>({
+    title:s.title, items:[{name:s.title}], found:(q:{limit:number})=>[{name:s.title}].slice(0,q.limit)
+}));
+"#;
+    let between = r#"
+import {members,myRole,pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Card={found:(q:{limit:number})=>{name:string}[]};
+type State={named?:InstanceRef<{}>;read?:InstanceRef<Card>};
+export const Page=pattern((s:PatternState<State>)=>({
+    role:s.named===undefined?"none":myRole(s.named)==="owner"?"mine":"other",
+    people:s.named===undefined?0:members(s.named).length,
+    found:s.read===undefined?0:s.read.found({limit:1}).length
+}));
+"#;
+    let source = r#"
+import {handler,isUnavailable,pattern,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
+type Card={title:string;items:{name:string}[]};
+type Between={role:string;people:number;found:number};
+type State={card:InstanceRef<Card>;between:InstanceRef<Between>;log:Default<string,"empty">;body:Default<Text,"">};
+const title=handler<void,State>((_,s)=>{s.log=s.card.title;});
+const list=handler<void,State>((_,s)=>{s.log=s.card.items.length===1?"one":"other";});
+const asks=handler<void,State>((_,s)=>{s.log=isUnavailable(s.card.title)?"gone":"there";});
+const role=handler<void,State>((_,s)=>{s.log=s.between.role;});
+const people=handler<void,State>((_,s)=>{s.log=s.between.people===1?"one":"other";});
+const found=handler<void,State>((_,s)=>{s.log=s.between.found===1?"one":"other";});
+export const Page=pattern((s:PatternState<State>)=>({
+    title:title(s),list:list(s),asks:asks(s),role:role(s),people:people(s),found:found(s),
+    [UI]:<div>EDITOR<p>{s.log}</p></div>
+}));
+"#;
+    let mut wrong = vec![];
+    for editing in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        let place = space_for_root(&mut owner).await;
+        let lock = pattern(&mut owner, place, titled, 11).await;
+        let note = instance(&mut owner, place, &lock, 12, &[("title", text("first"))]).await;
+        let lock = pattern(&mut owner, place, between, 13).await;
+        let named = Value::Ref(note.1);
+        let bound = [("named", named.clone()), ("read", named.clone())];
+        let middle = instance(&mut owner, place, &lock, 14, &bound).await;
+        let editor = if editing {
+            "<cf-code-editor $value={s.body}/>"
+        } else {
+            ""
+        };
+        let page = pattern(&mut owner, place, &source.replace("EDITOR", editor), 15).await;
+        let bound = [("card", named), ("between", Value::Ref(middle.1))];
+        let app = instance(&mut owner, place, &page, 16, &bound).await;
+        drop(owner);
+        server.stop().await;
+
+        for protected in [false, true] {
+            if protected {
+                protect(dir.path(), note);
+            }
+            let server = Server::start(dir.path(), 99).await;
+            let mut owner = server.connect(1).await;
+            for (n, verb) in (20..).zip(["title", "list", "asks", "role", "people", "found"]) {
+                let event = unit_event(&mut owner, app, verb, n + 10 * u8::from(protected)).await;
+                let reply = invoke(&mut owner, event).await;
+                let outcome = &reply.outcomes[0].kind;
+                let expected = match outcome {
+                    Outcome::Committed { .. } => !protected,
+                    Outcome::Refused { reason } => {
+                        protected && reason.class() == ReasonClass::Policy
+                    }
+                    _ => false,
+                };
+                if !expected {
+                    wrong.push((editing, protected, verb, format!("{outcome:?}")));
+                }
+            }
+            drop(owner);
+            server.stop().await;
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 // A handler could store the instance that an event names where others can read it,
 // so an event cannot name one that only some people may know of.
 #[tokio::test]
@@ -6724,8 +6881,12 @@ export const Page = pattern((s:PatternState<State>)=>({connect:connect(s), [UI]:
         }
         let server = Server::start(dir.path(), 99).await;
         let reply = connect_reply(&server, dir.path(), place, app, note).await;
-        let committed = reply.as_ref().is_ok_and(|r| r["status"] == "committed");
-        assert_eq!(committed, !protected, "{reply:?}");
+        // The answer to the event itself, not an error from looking up its argument.
+        let expected = if protected { "refused" } else { "committed" };
+        assert!(
+            reply.as_ref().is_ok_and(|r| r["status"] == expected),
+            "{reply:?}"
+        );
         server.stop().await;
     }
 }
