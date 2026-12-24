@@ -612,7 +612,7 @@ fn branch_snapshot_and_live_authority() {
     let mut b = Branch::fork(&mut s, WRITER, 7, 1).unwrap();
     let stale = Branch::open(&s, WRITER, 7).unwrap();
     submit(&mut s, 2, writes(vec![row(1, 100)], &[]));
-    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
     assert_eq!(
         b.get(&s, WRITER, &public, R, &[1; 32])
             .unwrap()
@@ -674,6 +674,7 @@ fn branch_snapshot_and_live_authority() {
         &make_principal(10, &[Atom::User("member".into())]),
         &[],
         Default::default(),
+        None,
     );
     assert_eq!(b.base_batch(), 1);
     assert_eq!(
@@ -1491,7 +1492,7 @@ fn embedded_branch_steps_recover_without_a_source_blob() {
             .unwrap();
         let restored = Branch::open(&dest, WRITER, 7).unwrap();
         assert_eq!(restored.events(), branch.events());
-        let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+        let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
         let recovered = restored
             .get(&dest, WRITER, &public, R, &local.id)
             .unwrap()
@@ -1517,7 +1518,7 @@ fn branch_member_absence_respects_a_separate_membership_ceiling() {
         .set_member(Subject::Principal(OWNER), Some(Role::Owner))
         .unwrap();
     let mut branch = Branch::fork(&mut store, OWNER, 9, 0).unwrap();
-    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
     assert!(
         branch
             .member_source(&store, OWNER, &public, R, &[7; 32])

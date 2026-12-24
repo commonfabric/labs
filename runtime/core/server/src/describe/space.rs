@@ -36,6 +36,7 @@ pub(crate) fn clearance_at(actor: PrincipalId, labels: &LabelStore, time: u64) -
         &make_principal(time, &[Atom::User(did(&actor.0))]),
         &[],
         labels.position(),
+        None,
     )
 }
 

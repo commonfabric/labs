@@ -67,6 +67,7 @@ fn member_projection_rechecks_row_and_field_labels_after_demotion_and_revocation
         &make_principal(0, &[Atom::User(did(member))]),
         &[],
         MemoPosition::default(),
+        None,
     );
     for (role, readable) in [
         (Role::Owner, true),

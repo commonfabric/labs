@@ -165,6 +165,23 @@ impl FactoredLabel {
         self.confidentiality().is_empty() && self.exchange_units().is_empty()
     }
 
+    /// The label's clauses and exchange units, each as a label with the same
+    /// integrity. Whoever may read all of them may read the label.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = Self> + '_ {
+        let part = |confidentiality, exchange_units| Self {
+            plain: Label {
+                confidentiality,
+                integrity: self.plain.integrity.clone(),
+            },
+            exchange_units,
+        };
+        let clauses = self.plain.confidentiality.iter();
+        let units = self.exchange_units.iter();
+        clauses
+            .map(move |clause| part(vec![clause.clone()], vec![]))
+            .chain(units.map(move |unit| part(vec![], vec![unit.clone()])))
+    }
+
     /// Returns the label with the same readers and no integrity witnesses.
     pub(crate) fn without_integrity(&self) -> Self {
         Self {

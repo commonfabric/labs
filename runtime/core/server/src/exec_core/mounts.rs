@@ -1438,7 +1438,12 @@ export const Offer = pattern((_s:PatternState<{}>)=>({title:"Ada"}));
             world.rows.insert(key, row);
         }
         let facts = [Atom::User("viewer".into())];
-        let display = Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
+        let display = Clearance::new(
+            &make_principal(0, &facts),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
         let session =
             Session::authenticated("viewer".into(), public, display.clone(), vec![], vec![], 0);
         let identity = SpaceIdentity::new(&[2; 32]);
@@ -1553,7 +1558,12 @@ type Named = {text:string;name?:Wish<string,"space","title">};
     fn leaf_reuse_requires_the_same_authority_and_every_input_label() {
         let fact = Atom::User("viewer".into());
         let clearance = |time, facts: &[Atom]| {
-            Clearance::new(&make_principal(time, facts), &[], MemoPosition::default())
+            Clearance::new(
+                &make_principal(time, facts),
+                &[],
+                MemoPosition::default(),
+                None,
+            )
         };
         let viewer = clearance(9, std::slice::from_ref(&fact));
         let key = (TemplateId(1), Id::from_bytes([1; 32]), 0);

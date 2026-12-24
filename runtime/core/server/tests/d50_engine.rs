@@ -120,7 +120,7 @@ fn t_label_43_point_facts_keep_the_stored_class_constant() -> HostResult<()> {
                 roles.role(viewer),
             ));
         }
-        let clearance = Clearance::new(&make_principal(0, &facts), &[], Default::default());
+        let clearance = Clearance::new(&make_principal(0, &facts), &[], Default::default(), None);
         dictionary.can_access_id(&clearance, &stored).unwrap()
     };
     let mut a = PublishedRoles::default();
@@ -663,7 +663,7 @@ fn read_count(
     let viewer = Session::authenticated(
         did(&principal.0).as_str().into(),
         dictionary.public(),
-        Clearance::new(&make_principal(0, &[]), &[], Default::default()),
+        Clearance::new(&make_principal(0, &[]), &[], Default::default(), None),
         vec![],
         vec![],
         0,

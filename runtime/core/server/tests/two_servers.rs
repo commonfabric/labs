@@ -1074,7 +1074,7 @@ fn client_node(root: &Path, key: Arc<SigningKey>) {
                 let session = Session::authenticated(
                     q.viewer().as_str().into(),
                     labels.public(),
-                    Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default()),
+                    Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default(), None),
                     vec![],
                     vec![],
                     0,

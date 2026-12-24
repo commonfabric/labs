@@ -7,6 +7,11 @@ use crate::{
     Principal, integrity_satisfies_floor, make_principal,
 };
 
+/// The facts of each person whom a session names as a limit of what it reads
+/// (IDENT-17). The limit admits a label if each of its clauses admits one of these
+/// persons. A limit without persons admits public data only.
+pub type ReadLimit = Vec<Vec<Atom>>;
+
 /// Clearance for one event or delivery, using the time in its principal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Clearance {
@@ -32,9 +37,7 @@ pub(crate) struct AccessRequirements {
 }
 
 /// A person as whom a session reads, and the limit that the session has on it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(not(target_arch = "wasm32"), derive(Hash))]
-#[cfg_attr(target_arch = "wasm32", derive(Hash))]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(
     all(target_arch = "wasm32", not(feature = "serde")),
     derive(Ord, PartialOrd)
@@ -154,8 +157,12 @@ impl Clearance {
         self
     }
 
-    pub(crate) fn facts(&self) -> &[Atom] {
-        &self.requirements.facts
+    /// The facts of each person as whom the session reads.
+    pub(crate) fn facts(&self) -> impl Iterator<Item = &[Atom]> {
+        self.requirements
+            .readers
+            .iter()
+            .map(|reader| &*reader.facts)
     }
 
     pub(crate) fn requires_evidence(&self) -> bool {
@@ -194,7 +201,7 @@ impl Clearance {
         self.may_read(label, |label, facts| {
             label
                 .exchange(records, facts)
-                .is_some_and(|label| label.allows(&make_principal(self.now, facts)))
+                .is_ok_and(|label| label.allows(&make_principal(self.now, facts)))
         }) && self.satisfies_integrity(label, value_digest)
     }
 
@@ -242,6 +249,89 @@ mod tests {
     use super::*;
     use crate::{DerivedIntegrity, ExternalIngest, IntegrityAtom, Label, LabelDictionary};
 
+    fn users(names: &[&str]) -> Vec<Atom> {
+        names.iter().map(|&name| Atom::User(name.into())).collect()
+    }
+
+    fn named(names: &[&str]) -> ReadLimit {
+        names.iter().map(|&name| users(&[name])).collect()
+    }
+
+    fn session(name: &str, limit: Option<&[&str]>) -> Clearance {
+        let limit = limit.map(named);
+        let position = MemoPosition::default();
+        let facts = users(&[name]);
+        Clearance::new(&make_principal(0, &facts), &[], position, limit.as_ref())
+    }
+
+    /// Whether each session may read a label with the given clauses. All of them ask
+    /// one dictionary, which remembers its answers.
+    fn assert_reads(cases: &[(Clearance, &[&[&str]], bool)]) {
+        let mut dictionary = LabelDictionary::new();
+        for (session, clauses, expected) in cases {
+            let label = Label {
+                confidentiality: clauses.iter().map(|names| users(names)).collect(),
+                ..Label::default()
+            };
+            let label = dictionary.intern(label).unwrap();
+            for _ in 0..2 {
+                let allowed = dictionary.can_access_id(session, &label);
+                assert_eq!(allowed, Ok(*expected), "{session:?} {clauses:?}");
+            }
+            let shape = dictionary.resolve(&label).unwrap();
+            assert_eq!(session.allows(shape), *expected);
+        }
+    }
+
+    // RULING-PENDING(IDENT-17)
+    #[test]
+    fn a_limit_admits_a_label_if_each_clause_admits_a_named_person() {
+        let ada = |limit| session("ada", limit);
+        assert_reads(&[
+            (ada(None), &[&["ada"]], true),
+            (ada(Some(&[])), &[], true),
+            (ada(Some(&[])), &[&["ada"]], false),
+            (ada(Some(&["ada"])), &[&["ada"]], true),
+            (ada(Some(&["ben"])), &[&["ada"]], false),
+            (ada(Some(&["ben"])), &[&["ada", "ben"]], true),
+            // Another person's data stays unreadable when the limit names them.
+            (ada(Some(&["ben"])), &[&["ben"]], false),
+            (
+                ada(Some(&["ben", "cleo"])),
+                &[&["ada", "ben"], &["ada", "cleo"]],
+                true,
+            ),
+            (
+                ada(Some(&["ben"])),
+                &[&["ada", "ben"], &["ada", "cleo"]],
+                false,
+            ),
+        ]);
+    }
+
+    // RULING-PENDING(IDENT-24)
+    #[test]
+    fn a_grant_adds_a_person_with_a_limit_of_its_own() {
+        let profile = |own, grant: Option<&[&str]>| {
+            session("profile", own).or_as(&users(&["ada"]), grant.map(named).as_ref())
+        };
+        assert_reads(&[
+            (profile(None, None), &[&["ada"]], true),
+            (profile(None, None), &[&["profile"]], true),
+            (profile(None, None), &[&["ada"], &["profile"]], true),
+            (profile(None, None), &[&["ada"], &["ben"]], false),
+            (profile(None, Some(&[])), &[&["ada"]], false),
+            (profile(None, Some(&[])), &[&["profile"]], true),
+            (profile(Some(&[]), None), &[&["ada"]], true),
+            (profile(Some(&[]), None), &[&["profile"]], false),
+            (
+                profile(Some(&[]), Some(&["ada"])),
+                &[&["ada"], &["profile"]],
+                false,
+            ),
+        ]);
+    }
+
     #[test]
     fn receipt_backed_clearance_requires_the_current_value_digest() {
         let mut dictionary = LabelDictionary::new();
@@ -282,21 +372,17 @@ mod tests {
         }];
         let principal = make_principal(30, &[]);
         let position = MemoPosition::default();
-        let direct = Clearance::new(&principal, &receipt_floor, position);
-        let from_receipt =
-            Clearance::new(&principal, &concept_floor, position).with_trust_closure(Arc::new([
-                IntegrityDerivation {
-                    witness: receipt.clone(),
-                    conclusion: DerivedIntegrity::Concept(concept.into()),
-                },
-            ]));
-        let to_receipt =
-            Clearance::new(&principal, &receipt_floor, position).with_trust_closure(Arc::new([
-                IntegrityDerivation {
-                    witness: certification,
-                    conclusion: DerivedIntegrity::Atom(receipt),
-                },
-            ]));
+        let direct = Clearance::new(&principal, &receipt_floor, position, None);
+        let from_receipt = Clearance::new(&principal, &concept_floor, position, None)
+            .with_trust_closure(Arc::new([IntegrityDerivation {
+                witness: receipt.clone(),
+                conclusion: DerivedIntegrity::Concept(concept.into()),
+            }]));
+        let to_receipt = Clearance::new(&principal, &receipt_floor, position, None)
+            .with_trust_closure(Arc::new([IntegrityDerivation {
+                witness: certification,
+                conclusion: DerivedIntegrity::Atom(receipt),
+            }]));
 
         for (clearance, label) in [
             (&direct, &ingested),
@@ -337,6 +423,7 @@ mod tests {
             &make_principal(30, &alice),
             &floor("https://example.test/concepts/page"),
             MemoPosition::default(),
+            None,
         )
         .with_trust_closure(derivations);
         let part = page.requiring(&floor(concept));

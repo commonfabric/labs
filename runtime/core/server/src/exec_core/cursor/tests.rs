@@ -403,7 +403,7 @@ fn seek(number: f64, private: bool, skipped: u8) -> Option<Vec<Row>> {
             Ok(())
         })
         .unwrap();
-    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position());
+    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position(), None);
     store
         .read(|s| {
             let viewer = Viewer {
@@ -673,7 +673,7 @@ fn t_view_26_expiry_in_the_current_second_and_ties_in_input_order() {
             Ok(())
         })
         .unwrap();
-    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position());
+    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position(), None);
     let viewer = Viewer {
         store: &labels,
         clearance: &clearance,
@@ -704,11 +704,12 @@ fn t_view_26_clearance_and_read_bound_both_apply_to_each_index_class() {
             w.upsert(key, &secret)
         })
         .unwrap();
-    let public = Clearance::new(&make_principal(42, &[]), &[], labels.position());
+    let public = Clearance::new(&make_principal(42, &[]), &[], labels.position(), None);
     let reader = Clearance::new(
         &make_principal(42, &[Atom::User("reader".into())]),
         &[],
         labels.position(),
+        None,
     );
     let mut viewer = Viewer {
         store: &labels,
@@ -785,6 +786,7 @@ fn check_work(store: Store, sizes: &[u64]) {
                 &make_principal(42, &[Atom::User(actor.into())]),
                 &[],
                 labels.position(),
+                None,
             );
             let viewer = Viewer {
                 store: &labels,
@@ -870,6 +872,7 @@ fn t_view_26_merged_class_heads_and_resumed_seeks_stay_in_scope() {
         &make_principal(42, &[Atom::User("reader".into())]),
         &[],
         labels.position(),
+        None,
     );
     let viewer = Viewer {
         store: &labels,
@@ -1471,7 +1474,7 @@ fn windows_and_projection_admission_are_bounded_by_the_request() {
     let (mut store, key, labels) =
         install_ordered(Store::open(data.path().join("siblings.sqlite")).unwrap());
     let indexes = store.indexes(key).unwrap();
-    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position());
+    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position(), None);
     let viewer = Viewer {
         store: &labels,
         clearance: &clearance,

@@ -318,8 +318,13 @@ impl Fixture {
                 integrity: Vec::new(),
             })
             .unwrap();
-        let reader = Clearance::new(&make_principal(0, &[owner]), &[], MemoPosition::default());
-        let viewer = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default());
+        let reader = Clearance::new(
+            &make_principal(0, &[owner]),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
+        let viewer = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default(), None);
         let row = RowKey {
             relation: RELATION,
             id: mint(
@@ -1012,7 +1017,12 @@ fn kernel_refusals_discard_changes_and_enforce_integrity_and_deadlines() {
     };
     fixture.world.integrity.insert(
         PolicyId(0),
-        Clearance::new(&make_principal(0, &[]), &[floor], MemoPosition::default()),
+        Clearance::new(
+            &make_principal(0, &[]),
+            &[floor],
+            MemoPosition::default(),
+            None,
+        ),
     );
     plan.relations
         .get_mut(&RELATION)
@@ -1070,7 +1080,7 @@ fn kernel_refusals_discard_changes_and_enforce_integrity_and_deadlines() {
         .get_mut(&FIELD)
         .unwrap()
         .label = expired;
-    fixture.reader = Clearance::new(&make_principal(6, &[]), &[], MemoPosition::default());
+    fixture.reader = Clearance::new(&make_principal(6, &[]), &[], MemoPosition::default(), None);
     fixture.viewer = fixture.reader.clone();
     let refused = fixture.run(&plan, main, vec![fixture.link()], 128);
     assert_eq!(
@@ -1084,6 +1094,7 @@ fn kernel_refusals_discard_changes_and_enforce_integrity_and_deadlines() {
         &make_principal(0, &[Atom::User("owner".into())]),
         &[],
         MemoPosition::default(),
+        None,
     );
     let refused = fixture.run(
         &plan,
@@ -1696,6 +1707,7 @@ fn overwrite_with_a_sibling_certificate_satisfies_the_floor_and_stores_it() {
             enforcer: None,
         }],
         MemoPosition::default(),
+        None,
     );
     assert!(floor.allows(fixture.labels.resolve(&previous).unwrap()));
     assert!(floor.allows(fixture.labels.resolve(&replacement).unwrap()));
@@ -1907,6 +1919,7 @@ fn policy_certificate(fixture: &mut Fixture, policy: &str) -> (TimedLabel, Clear
             enforcer: None,
         }],
         MemoPosition::default(),
+        None,
     );
     (label, floor)
 }
@@ -2118,8 +2131,12 @@ fn row_exists_uses_the_same_clearance_and_label_for_presence_tombstone_and_absen
         } else {
             certified.clone()
         };
-        fixture.viewer =
-            Clearance::new(&make_principal(0, &[]), &required, MemoPosition::default());
+        fixture.viewer = Clearance::new(
+            &make_principal(0, &[]),
+            &required,
+            MemoPosition::default(),
+            None,
+        );
         let mut world = fixture.world.clone();
         if !required.is_empty() {
             world.existence.insert(RELATION, observed.clone());

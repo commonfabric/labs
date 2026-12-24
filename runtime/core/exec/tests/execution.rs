@@ -76,7 +76,12 @@ fn session(labels: &LabelDictionary, name: &str, partition: u8) -> Session {
     Session::authenticated(
         name.into(),
         labels.public(),
-        Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default()),
+        Clearance::new(
+            &make_principal(0, &facts),
+            &[],
+            MemoPosition::default(),
+            None,
+        ),
         vec![partition],
         Vec::new(),
         0,
@@ -5568,7 +5573,12 @@ fn apply_projects_guarded_paths_and_computes_arguments_after_source_arrays() {
     }];
     world.integrity.insert(
         floor,
-        Clearance::new(&make_principal(0, &[]), &required, MemoPosition::default()),
+        Clearance::new(
+            &make_principal(0, &[]),
+            &required,
+            MemoPosition::default(),
+            None,
+        ),
     );
     world.existence.insert(
         REL,
@@ -6999,7 +7009,12 @@ fn a_public_handle_preserves_evidence_only_on_the_certified_member() {
     }];
     world.integrity.insert(
         requirement,
-        Clearance::new(&make_principal(0, &[]), &required, MemoPosition::default()),
+        Clearance::new(
+            &make_principal(0, &[]),
+            &required,
+            MemoPosition::default(),
+            None,
+        ),
     );
     let bindings = BTreeMap::new();
     let writers = BTreeMap::new();
@@ -7200,6 +7215,7 @@ fn exchange_read_and_sink_require_the_same_authenticated_space_and_principal() {
             ),
             &[],
             MemoPosition::default(),
+            None,
         )
     };
     let alice = clearance(reference.space, "alice");
@@ -7717,6 +7733,7 @@ fn overwrite_checks_only_the_declared_integrity_floor() {
             message_id: None,
         }],
         MemoPosition::default(),
+        None,
     ));
     assert_eq!(replace(&data, &mut labels), Err(Refusal::Refused));
 }

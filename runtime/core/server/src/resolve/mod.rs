@@ -313,6 +313,7 @@ impl Resolver<'_> {
             &make_principal(crate::lifecycle::now() / 1000, &facts),
             &[],
             labels.position(),
+            None,
         )
     }
 

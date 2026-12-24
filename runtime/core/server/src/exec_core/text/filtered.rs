@@ -352,7 +352,7 @@ impl Fixture {
                 let session = commonfabric_core_exec::cfc::Session::authenticated(
                     "Ada".into(),
                     public.clone(),
-                    Clearance::new(&ada, &[], Default::default()),
+                    Clearance::new(&ada, &[], Default::default(), None),
                     vec![],
                     vec![],
                     0,

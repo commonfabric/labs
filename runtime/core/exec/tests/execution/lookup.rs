@@ -961,6 +961,7 @@ fn policy_refresh_keeps_lookups_only_for_clock_changes() {
             &make_principal(policy.time, &policy.access.facts),
             &policy.floors[&id],
             policy.position,
+            None,
         );
         assert_eq!(w.integrity[&id], expected);
         assert_eq!(
@@ -976,6 +977,7 @@ fn policy_refresh_keeps_lookups_only_for_clock_changes() {
                 &make_principal(policy.time, &[Atom::User("reader".into())]),
                 &[],
                 policy.position,
+                None,
             ),
             vec![0],
             vec![],
@@ -1027,7 +1029,7 @@ fn lookup_rebuilds_after_each_metadata_edit() {
     assert_eq!(count(&w, &mut labels), 32);
     w.integrity.insert(
         PolicyId(3),
-        Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default()),
+        Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default(), None),
     );
     assert_eq!(count(&w, &mut labels), 32);
     w.scoped_fields.insert(FieldUse {

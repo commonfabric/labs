@@ -542,9 +542,7 @@ impl LabelDictionary {
             return Ok(clearance.satisfies_integrity(resolved, value_digest));
         }
         if resolved.has_module_policy() {
-            return Ok(resolved
-                .exchange(&self.policies, &clearance.requirements.facts)
-                .is_ok_and(|v| clearance.allows_with_value_digest(&v, value_digest)));
+            return Ok(clearance.allows_with_policies(resolved, &self.policies, value_digest));
         }
         // The same label ID can describe values with different digests.
         if label.resolved.is_some() || clearance.uses_trust_closure() || value_digest.is_some() {
@@ -597,7 +595,7 @@ mod tests {
     fn t_label_39_hidden_missing_and_ambiguous_subjects_and_link_labels() {
         use crate::IntegrityAtom::RepresentsPrincipal;
         let mut labels = LabelDictionary::new();
-        let clearance = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default());
+        let clearance = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default(), None);
         let mut field = |name: &str, private| {
             labels
                 .intern(Label {
@@ -724,7 +722,12 @@ mod tests {
         assert_eq!(local.class_id.index, foreign.class_id.index);
         assert_ne!(dictionary.resolve(&local), other.resolve(&foreign));
         let public = dictionary.public();
-        let clearance = Clearance::new(&make_principal(0, &[alice]), &[], MemoPosition::default());
+        let clearance = Clearance::new(
+            &make_principal(0, &[alice]),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
 
         // Populate memos for the local handle that shares the foreign index.
         assert_eq!(dictionary.join_ids(&local, &public), Ok(local.clone()));
@@ -763,7 +766,12 @@ mod tests {
         for (now, early_allowed, late_allowed) in
             [(20, true, true), (30, false, true), (31, false, false)]
         {
-            let clearance = Clearance::new(&make_principal(now, &[]), &[], MemoPosition::default());
+            let clearance = Clearance::new(
+                &make_principal(now, &[]),
+                &[],
+                MemoPosition::default(),
+                None,
+            );
             assert_eq!(
                 dictionary.can_access_id(&clearance, &early),
                 Ok(early_allowed)
@@ -780,7 +788,8 @@ mod tests {
         let joined = dictionary.join_ids(&late, &early).unwrap();
         assert_eq!(joined.class_id(), early.class_id());
         assert_eq!(dictionary.equivalent_ids(&joined, &early), Ok(true));
-        let after_early = Clearance::new(&make_principal(21, &[]), &[], MemoPosition::default());
+        let after_early =
+            Clearance::new(&make_principal(21, &[]), &[], MemoPosition::default(), None);
         assert_eq!(dictionary.can_access_id(&after_early, &joined), Ok(false));
         assert_eq!(dictionary.join_ids(&early, &late), Ok(joined));
 
@@ -805,7 +814,12 @@ mod tests {
         let second_id = second.intern(label).unwrap();
         assert_ne!(first_id.class_id.index, second_id.class_id.index);
 
-        let clearance = Clearance::new(&make_principal(0, &[reader]), &[], MemoPosition::default());
+        let clearance = Clearance::new(
+            &make_principal(0, &[reader]),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
         for (dictionary, id) in [(&mut first, first_id), (&mut second, second_id)] {
             let public = dictionary.public();
             assert_eq!(dictionary.join_ids(&public, &id), Ok(id.clone()));
@@ -833,9 +847,9 @@ mod tests {
                 grants: 1,
             },
         ] {
-            let live = Clearance::new(&make_principal(30, &facts), &[], previous);
-            let revoked = Clearance::new(&make_principal(30, &[]), &[], previous);
-            let later = Clearance::new(&make_principal(31, &facts), &[], previous);
+            let live = Clearance::new(&make_principal(30, &facts), &[], previous, None);
+            let revoked = Clearance::new(&make_principal(30, &[]), &[], previous, None);
+            let later = Clearance::new(&make_principal(31, &facts), &[], previous, None);
             let before = dictionary.access.len();
             assert_eq!(dictionary.can_access_id(&live, &label), Ok(true));
             assert_eq!(dictionary.can_access_id(&live, &label), Ok(true));
@@ -871,7 +885,7 @@ mod tests {
                     proposed: previous
                 })
             );
-            let after_revocation = Clearance::new(&make_principal(30, &[]), &[], position);
+            let after_revocation = Clearance::new(&make_principal(30, &[]), &[], position, None);
             assert_eq!(
                 dictionary.can_access_id(&after_revocation, &label),
                 Ok(false)

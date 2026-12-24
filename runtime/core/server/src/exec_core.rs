@@ -5228,7 +5228,7 @@ impl RowAccess<'_> {
                     .confidentiality,
             );
         }
-        let clearance = Clearance::new(&principal, &floor, labels.position());
+        let clearance = Clearance::new(&principal, &floor, labels.position(), None);
         let shape = FactoredLabel::try_from(label.clone()).ok()?;
         let viewer = RowViewer {
             user: &name,

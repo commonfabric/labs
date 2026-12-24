@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let public = labels.public();
-    let clearance = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default());
+    let clearance = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default(), None);
     let identity = SpaceIdentity::new(&[1; 32]);
     let mut cursor = None;
     let mut results = Vec::new();

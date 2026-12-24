@@ -149,8 +149,9 @@ fn handler_runs(
         &make_principal(0, std::slice::from_ref(&owner)),
         &[],
         MemoPosition::default(),
+        None,
     );
-    let observer = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default());
+    let observer = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default(), None);
     let mut results = Vec::new();
     world.embeddings.insert(
         "embedder".into(),

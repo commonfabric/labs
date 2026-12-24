@@ -419,6 +419,7 @@ fn require_bob(plan: &mut ExecutablePlan, data: &mut World) {
                 subject: "Bob".into(),
             }],
             MemoPosition::default(),
+            None,
         ),
     );
 }

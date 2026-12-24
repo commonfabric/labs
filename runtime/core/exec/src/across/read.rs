@@ -353,7 +353,7 @@ impl Binding<'_> {
         let mut facts = viewer.facts.to_vec();
         facts.push(user);
         let principal = make_principal(viewer.now, &facts);
-        let clearance = Clearance::new(&principal, &[], labels.position());
+        let clearance = Clearance::new(&principal, &[], labels.position(), None);
         let mut local = LabelDictionary::new();
         let plan = self.export.plan.executable();
         let relation = RelationKey {
@@ -631,6 +631,7 @@ impl Projection<'_> {
                 &make_principal(viewer.now, facts),
                 required,
                 self.labels.position(),
+                None,
             );
             if !clearance.allows(self.reader.resolve(&label).map_err(|_| Refusal::Refused)?) {
                 return Err(Refusal::Refused);
