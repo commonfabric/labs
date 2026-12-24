@@ -899,8 +899,8 @@ impl Read<'_> {
                 }
                 Ok(walk)
             })?;
-            for (plan, wish) in world.wishes.take_misfits() {
-                diagnostics::misfit(plan, &wish);
+            for (plan, input) in world.wishes.take_misfits() {
+                diagnostics::misfit(plan, input);
             }
             if matches!(walk, Err(Refusal::Refused))
                 && demand.projected_only

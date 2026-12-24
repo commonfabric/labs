@@ -244,15 +244,14 @@ fn t_data_24_space_wish_tracks_root_and_binding_and_distinguishes_empty() {
     };
     data.wishes
         .designate(local, source("count", Some((7, private))));
-    // LANG-114: An offer that Bob may not read is not the same as no offer.
     assert_eq!(
-        read(&plan, &data, &mut labels).unwrap_err(),
-        Unavailable::Refused
+        *read(&plan, &data, &mut labels).unwrap().value,
+        Value::Undefined
     );
     let plan = reader(WishSource::Space, INT);
     assert_eq!(
         read(&plan, &data, &mut labels).unwrap_err(),
-        Unavailable::Refused
+        Unavailable::Withheld
     );
     for n in [2, 5] {
         data.wishes
@@ -563,6 +562,27 @@ fn a_rule_waits_for_an_unmatched_wish_and_fails_on_a_refused_one() {
         Err(refused),
         Ok(1),
     ];
+    assert_eq!(outcomes, expected);
+}
+
+/// A rule goes on without an optional wish that Bob may not read. An offer of
+/// another type still fails it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_rule_reads_an_optional_wish_that_is_withheld_as_absent() {
+    use commonfabric_core_exec::issues::Failure;
+
+    let outcomes = rule_outcomes(
+        r#"offer?: Wish<string, "space", "profile">"#,
+        r#"once(send, { note: s.offer ?? "none" }).pending"#,
+        vec![
+            None,
+            Some(source("profile", None)),
+            offered_text(Some("Alice")),
+            offered_text(None),
+        ],
+    );
+    let expected = [Ok(1), Err(Failure::Offer), Ok(1), Ok(1)];
     assert_eq!(outcomes, expected);
 }
 

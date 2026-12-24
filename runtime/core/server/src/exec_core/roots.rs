@@ -374,7 +374,10 @@ impl WishInputs {
 
     /// Binds the `selected` wishes that the designated roots do not supply:
     /// refused ones, those of a viewer without a home, and those that a profile
-    /// overrides. One without a value reads as unavailable (LANG-92).
+    /// overrides. One without a value reads as unavailable (LANG-92). Without
+    /// `selected`, the result is for a handler, which goes on without an optional
+    /// wish that its caller may not read. The queries of a view still see that it
+    /// is unavailable.
     pub(crate) fn bind_selected(
         &self,
         plan: &VerifiedPlan,
@@ -390,6 +393,7 @@ impl WishInputs {
                 .filter(|(id, _)| selected.is_none_or(|ids| ids.contains(id)))
         };
         let mut values = BTreeMap::new();
+        let mut withheld = vec![];
         // A versioned refusal takes precedence over the materializable
         // rows from the source. Do not fall back to a different supplier.
         for (&input, def) in inputs() {
@@ -421,13 +425,16 @@ impl WishInputs {
                 if let Some(wish) = &def.wish
                     && wish.source == WishSource::Home
                     && !world.inputs.contains_key(&input)
+                    && !values.contains_key(&input)
                     && profile.exports(&wish.name)
                 {
                     // A handler does not run on an offer below its floor.
                     let optional = selected.is_some() && eval.optional_wish(input);
-                    values
-                        .entry(input)
-                        .or_insert_with(|| eval.looked_up(input, optional, labels));
+                    let value = eval.as_view().looked_up(input, optional, labels);
+                    values.insert(input, value);
+                    if eval.optional_wish(input) && eval.withheld_wish(input, labels) {
+                        withheld.push(input);
+                    }
                 }
             }
         }
@@ -441,6 +448,12 @@ impl WishInputs {
                 {
                     world.query_parameters.insert((id, p.id), value.clone());
                 }
+            }
+        }
+        for input in withheld {
+            world.wishes.withhold(plan.hash(), input);
+            if selected.is_none() {
+                values.insert(input, Datum::new(Value::Undefined, labels.public()));
             }
         }
         Ok(values)

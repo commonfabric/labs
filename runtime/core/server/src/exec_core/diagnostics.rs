@@ -1,6 +1,6 @@
 //! Reports execution sites without formatting application data or host errors.
 
-use super::{PlanHash, SubscribeMessage, ViewId};
+use super::{InputId, PlanHash, SubscribeMessage, ViewId};
 use commonfabric_core_exec::Refusal;
 use std::{error::Error, fmt};
 
@@ -110,14 +110,18 @@ pub(crate) fn provider(error: &(dyn Error + 'static)) {
 }
 
 /// Reports a wish for another type than the one on offer (VIEW-79). The page
-/// shows only a gap. The name comes from the plan that wishes.
-pub(super) fn misfit(plan: PlanHash, wish: &str) {
-    eprintln!("{}", crate::auth::scrub_log_text(&misfit_line(plan, wish)));
+/// shows only a gap. The line has the input's number and not the wished name,
+/// because not everyone who reads the log may read the pattern's source.
+pub(super) fn misfit(plan: PlanHash, input: InputId) {
+    eprintln!("{}", misfit_line(plan, input));
 }
 
-fn misfit_line(plan: PlanHash, wish: &str) -> String {
+fn misfit_line(plan: PlanHash, input: InputId) -> String {
     let hash = crate::auth::hex(&plan.0[..6]);
-    format!("Wish unavailable plan={hash} wish={wish:?} reason=shape")
+    format!(
+        "Wish unavailable plan={hash} input={} reason=shape",
+        input.0
+    )
 }
 
 #[cfg(test)]
@@ -141,8 +145,8 @@ mod tests {
             "Execution refused phase=projection step=pack plan=abababababab view=1 error=Refused"
         );
         assert_eq!(
-            misfit_line(PlanHash([0xab; 32]), "profile"),
-            "Wish unavailable plan=abababababab wish=\"profile\" reason=shape"
+            misfit_line(PlanHash([0xab; 32]), InputId(3)),
+            "Wish unavailable plan=abababababab input=3 reason=shape"
         );
         let private = std::io::Error::other("private row value");
         assert_eq!(

@@ -2332,6 +2332,120 @@ export const Page = pattern((s: PatternState<State>) => ({
     server.stop().await;
 }
 
+/// A session that is limited to the space may not read the person's home. A
+/// handler that can go on without the profile still runs, as it does for a
+/// person who has none.
+#[tokio::test]
+async fn a_session_limited_to_the_space_calls_a_handler_with_an_optional_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let home = r#"
+import {pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
+export const Home = pattern((s: PatternState<{name: Default<string,"Ada">}>) => ({
+    profile: {name: s.name}
+}));
+"#;
+    let modules = [("main.tsx", home)];
+    install_instance(
+        &server,
+        1,
+        "main.tsx",
+        &modules,
+        |_| Default::default(),
+        true,
+    )
+    .await;
+    let source = r#"
+import {handler, isUnavailable, pattern, UI, type Default, type PatternState, type PerSpace,
+    type Wish} from '@commonfabric/pattern-language';
+type Profile = {name: string};
+type State = {
+    seen: PerSpace<Default<string,"nobody">>;
+    profile?: Wish<Profile,"home","profile">;
+    needed: Wish<Profile,"home","profile">;
+};
+const sign = handler<void,State>((_, s) => { s.seen = s.seen + "," + (s.profile?.name ?? "guest"); });
+const need = handler<void,State>((_, s) => { s.seen = s.needed.name; });
+export const Page = pattern((s: PatternState<State>) => ({
+    sign: sign(s), need: need(s), seen: s.seen,
+    [UI]: <main><p>{s.seen}</p><b>{isUnavailable(s.profile) ? "hidden" : s.profile?.name}</b></main>
+}));
+"#;
+    let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (id(10), instance.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "sign", 1).await;
+    let mut seen = "nobody,Ada".to_string();
+
+    let scope = Scope {
+        spaces: commonfabric_core_identity::Covered::Only(vec![key(10).did().clone()]),
+        ..Scope::ALL
+    };
+    let start = now() / 1000 * 1000;
+    let link = Delegation::issue(
+        &key(1),
+        key(4).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::ActsFor,
+        scope.clone(),
+        start,
+        Some(start + 55000),
+    )
+    .unwrap();
+    let limits = [
+        (1, vec![], Some(scope.encode().unwrap())),
+        (4, vec![link.encode().unwrap()], None),
+    ];
+    let mut nonce = 2;
+    for (signer, chain, scope) in limits {
+        // A program and a browser reach different engines.
+        for kind in [ClientKind::Row, socket::browser()] {
+            let browser = matches!(kind, ClientKind::Engine(_));
+            let case = format!("signer {signer}, browser {browser}");
+            let (chain, scope) = (chain.clone(), scope.clone());
+            let (mut limited, control, _) = open_enrolled(
+                server.addr,
+                signer,
+                kind,
+                chain,
+                scope,
+                vec![],
+                vec!["base".into()],
+                None,
+            )
+            .await;
+            assert!(matches!(control, Control::Welcome { .. }), "{case}");
+            if browser {
+                let view = lock.views.active["entry#Page.[UI]"];
+                let page = (id(10).to_vec(), instance.clone());
+                let (socket, first) =
+                    socket::subscription(limited.inner, page.0, page.1, false, view).await;
+                assert!(contains_value(&first.rows, text("hidden")), "{case}");
+                limited = socket;
+            }
+            for name in ["sign", "need"] {
+                let mut call = unit_event(&mut owner, app, name, nonce).await;
+                call.handler = lock.handlers.active[&format!("entry#{name}")];
+                nonce += 1;
+                let reply = invoke(&mut limited, call).await;
+                if name == "need" {
+                    assert_wish_refused(&reply, "profile");
+                } else {
+                    assert_eq!(result(&reply), &Value::Unit, "{case}");
+                    seen += ",guest";
+                }
+            }
+            let view = lock.views.active["entry#Page.seen"];
+            let shown = rows(&mut owner, app, view, None).await;
+            assert_value(&shown, Value::text(&seen.as_str().into()));
+        }
+    }
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn outside_link_in_a_role_view_requires_public_read_access() {
     let source = r#"

@@ -35,6 +35,8 @@ pub enum Unavailable {
     Export,
     Shape,
     Refused,
+    /// The reader may not read the offer.
+    Withheld,
     Integrity,
 }
 
@@ -63,10 +65,11 @@ pub struct Sources {
     local: Option<[u8; 32]>,
     roots: BTreeMap<[u8; 32], Offers>,
     absent: BTreeSet<(PlanHash, InputId)>,
+    withheld: BTreeSet<(PlanHash, InputId)>,
     matches: Rc<RefCell<Matches>>,
     /// The wishes found to ask for another type than the one on offer, until
     /// the host reports them.
-    misfits: Rc<RefCell<Vec<(PlanHash, String)>>>,
+    misfits: Rc<RefCell<Vec<(PlanHash, InputId)>>>,
 }
 
 impl Sources {
@@ -74,12 +77,19 @@ impl Sources {
         self.local = Some(local);
         self.roots.clear();
         self.absent.clear();
+        self.withheld.clear();
     }
 
     /// Records that the root which answers this wish of a plan has no such
     /// export. A host uses it when it checks the root without attaching it.
     pub fn no_export(&mut self, plan: PlanHash, input: InputId) {
         self.absent.insert((plan, input));
+    }
+
+    /// Records that the host binds this wish of a plan without a value,
+    /// because the reader may not read the offer.
+    pub fn withhold(&mut self, plan: PlanHash, input: InputId) {
+        self.withheld.insert((plan, input));
     }
 
     pub fn no_root(&mut self, space: [u8; 32]) {
@@ -95,9 +105,8 @@ impl Sources {
         self.roots.insert(space, Offers::From(root));
     }
 
-    /// The plan and the name of each misfit found since the last call. Inputs
-    /// that wish for the same name are returned as one.
-    pub fn take_misfits(&self) -> Vec<(PlanHash, String)> {
+    /// The plan and the input of each misfit found since the last call.
+    pub fn take_misfits(&self) -> Vec<(PlanHash, InputId)> {
         self.misfits.take()
     }
 }
@@ -165,7 +174,7 @@ impl Evaluator<'_> {
         let root = match sources.roots.get(&space) {
             Some(Offers::From(root)) => root,
             Some(Offers::Nothing) => return Err(Unavailable::Root),
-            Some(Offers::Unread) => return Err(Unavailable::Refused),
+            Some(Offers::Unread) => return Err(Unavailable::Withheld),
             None if sources.absent.contains(&(self.plan.hash(), id)) => {
                 return Err(Unavailable::Export);
             }
@@ -182,11 +191,8 @@ impl Evaluator<'_> {
             .or_insert_with(|| {
                 let found = resolve(self.plan, def, spec, &provider);
                 if matches!(found, Err(Unavailable::Shape)) {
-                    let misfit = (self.plan.hash(), name(spec));
                     let mut misfits = sources.misfits.borrow_mut();
-                    if !misfits.contains(&misfit) {
-                        misfits.push(misfit);
-                    }
+                    misfits.push((self.plan.hash(), id));
                 }
                 found
             });
@@ -265,8 +271,32 @@ impl Evaluator<'_> {
         Ok((shape, output))
     }
 
-    /// Resolves one scalar or record, preserving the source's observations.
+    /// The value of a wish. A handler, an effect and a rule go on without an
+    /// optional wish whose offer is withheld, as they do where nothing is
+    /// offered. A view can tell the two apart.
     pub fn wish(&self, id: InputId, labels: &mut LabelDictionary) -> Result<Datum, Unavailable> {
+        match self.resolved(id, labels) {
+            Err(Unavailable::Withheld) if !self.isolated && self.optional_wish(id) => {
+                Ok(Datum::new(Value::Undefined, labels.public()))
+            }
+            result => result,
+        }
+    }
+
+    /// Whether a handler or a rule goes on without the wish `id`, which the
+    /// host has bound without a value.
+    pub(crate) fn goes_without(&self, id: InputId) -> bool {
+        let bound = (self.plan.hash(), id);
+        !self.isolated && self.world.wishes.withheld.contains(&bound) && self.optional_wish(id)
+    }
+
+    /// Whether the reader may not read the offer for the wish `id`.
+    pub fn withheld_wish(&self, id: InputId, labels: &mut LabelDictionary) -> bool {
+        matches!(self.resolved(id, labels), Err(Unavailable::Withheld))
+    }
+
+    /// Resolves one scalar or record, preserving the source's observations.
+    fn resolved(&self, id: InputId, labels: &mut LabelDictionary) -> Result<Datum, Unavailable> {
         if self.world.inputs.contains_key(&id) {
             return self.input(id, labels).map_err(|_| Unavailable::Refused);
         }
@@ -317,7 +347,7 @@ impl Evaluator<'_> {
         if !cfc::readable(&value, self.session.clearance(), labels)
             .map_err(|_| Unavailable::Refused)?
         {
-            return Err(Unavailable::Refused);
+            return Err(Unavailable::Withheld);
         }
         if !matches!(*value.value, Value::Undefined) {
             let payload = match &*value.value {

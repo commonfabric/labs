@@ -402,8 +402,10 @@ core reads the wish from a _root instance_.
   if its type includes that, and is unavailable otherwise. Where the
   export fails the match, the input is unavailable with the reason error,
   and where the reader may not read the offer, with the reason refused
-  (VIEW-79, VIEW-83). Neither reads as `undefined`, whatever the input's
-  type. An offer without the integrity that the wish requires reads as
+  (VIEW-79, VIEW-83). In a view neither reads as `undefined`, whatever the
+  input's type. A handler, an effect, and a rule go on without an offer that the
+  reader may not read: there the input is `undefined` if its type includes
+  that. An offer without the integrity that the wish requires reads as
   `undefined` in a view if the input's type includes that, and refuses an
   event whose handler uses it. All of this ends when a commit changes the
   source, with nothing done by the wisher.
