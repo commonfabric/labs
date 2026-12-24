@@ -85,19 +85,23 @@ pub(super) async fn instance(
             .collect(),
     );
     request.client_event_id = vec![n; 32];
-    // Another turn can hold a provider's space for a moment. The server says
-    // when to send the event again.
-    let reply = loop {
-        let reply = invoke(owner, request.clone()).await;
-        let Outcome::Busy { retry_after_ms } = reply.outcomes[0].kind else {
-            break reply;
-        };
-        tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
-    };
+    let reply = invoke_when_free(owner, request).await;
     let Value::Bytes(id) = result(&reply) else {
         panic!("{reply:?}")
     };
     (target.0, id.as_slice().try_into().unwrap())
+}
+
+/// Sends an event again for as long as another turn holds a provider's space.
+/// The server says when.
+async fn invoke_when_free(owner: &mut Socket, request: EventMessage) -> FrameMessage {
+    loop {
+        let reply = invoke(owner, request.clone()).await;
+        let Outcome::Busy { retry_after_ms } = reply.outcomes[0].kind else {
+            return reply;
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+    }
 }
 
 fn items(lock: &PlanLock, title: &str) -> Value {
@@ -1427,7 +1431,8 @@ pub(super) async fn bind_input(
         .into(),
     )
     .unwrap();
-    result(&invoke(owner, event(target, n, SpaceVerbId::Bind, args, None)).await);
+    let request = event(target, n, SpaceVerbId::Bind, args, None);
+    result(&invoke_when_free(owner, request).await);
 }
 
 fn assert_removed(delta: &[u8]) {
@@ -6648,7 +6653,8 @@ async fn an_open_page_sends_nothing_when_a_private_input_changes() {
                 if let Some(page) = &mut open_page {
                     updates(page, "second").await;
                 }
-                invoke_unit(&mut owner, app, "copy", next()).await;
+                let copy = unit_event(&mut owner, app, "copy", next()).await;
+                result(&invoke_when_free(&mut owner, copy).await);
                 if !shown {
                     continue;
                 }
@@ -6882,11 +6888,13 @@ export const Page = pattern((s:PatternState<State>)=>({connect:connect(s), [UI]:
         let server = Server::start(dir.path(), 99).await;
         let reply = connect_reply(&server, dir.path(), place, app, note).await;
         // The answer to the event itself, not an error from looking up its argument.
-        let expected = if protected { "refused" } else { "committed" };
-        assert!(
-            reply.as_ref().is_ok_and(|r| r["status"] == expected),
-            "{reply:?}"
-        );
+        let answer = reply.as_ref().unwrap();
+        if protected {
+            assert_eq!(answer["status"], "rejected", "{answer}");
+            assert_eq!(answer["class"], "not-found", "{answer}");
+        } else {
+            assert_eq!(answer["status"], "committed", "{answer}");
+        }
         server.stop().await;
     }
 }
