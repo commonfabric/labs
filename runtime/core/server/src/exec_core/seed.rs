@@ -29,6 +29,7 @@ impl BrowserBindings {
             }
         }
         let mut references = BTreeSet::new();
+        let mut unwritten = BTreeSet::new();
         for (relation, spec) in specs {
             let def = &plan.relations[&relation];
             if def.scope == Scope::PerSession {
@@ -133,12 +134,18 @@ impl BrowserBindings {
                     }
                 }
                 index_classes(&mut row, def, labels)?;
+                if per_user && spec.is_none() {
+                    unwritten.insert((k, id));
+                }
                 rows.insert((k, id), row);
             }
         }
         if references.iter().any(|k| !rows.contains_key(k)) {
             return Err("Unknown seed row reference".into());
         }
+        // User state reads as its defaults until the person writes it. Only a
+        // reference from another seed needs the row in the store.
+        rows.retain(|k, _| !unwritten.contains(k) || references.contains(k));
         Ok(rows)
     }
 }
@@ -174,25 +181,76 @@ fn defaults(
     Ok(())
 }
 
-/// A principal admitted after installation has no initial singleton on disk.
-/// LANG-12 and LANG-113 give that viewer a fresh user partition for Home
-/// wishes and user state. The first write persists the same row.
+impl BrowserBindings {
+    /// Makes the user state of a configured root that its reader has not
+    /// written yet. A directory instance binds its own defaults.
+    ///
+    /// The caller supplies the identity of the space, because a host publishes
+    /// the roots of a space before it has opened it.
+    pub(super) fn user_defaults(
+        &self,
+        identity: &SpaceIdentity,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        reader: &Reader,
+        labels: &LabelStore,
+        held: impl Fn(RelationId) -> bool,
+    ) -> HostResult<Vec<ConfirmedRow>> {
+        if reader.selection.directory.is_some() {
+            return Ok(vec![]);
+        }
+        user_singletons(identity, plan, policy, reader.principal, labels, held)
+    }
+
+    /// Collects the rows a reader sees, with the defaults of absent user state.
+    pub(super) fn reader_rows(
+        &self,
+        root: &image::Root,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        principal: PrincipalId,
+        labels: &LabelStore,
+        relations: &BTreeSet<RelationId>,
+    ) -> HostResult<Vec<ConfirmedRow>> {
+        let reader = self.reader(principal, policy.instance);
+        let mut rows = world::rows(root, plan, reader.clone(), relations.iter().copied())?;
+        let defaults = self.user_defaults(
+            self.identity.as_ref().ok_or("Missing identity")?,
+            plan,
+            policy,
+            &reader,
+            labels,
+            |r| !relations.contains(&r) || rows.iter().any(|row| row.relation == r),
+        )?;
+        rows.extend(defaults);
+        Ok(rows)
+    }
+}
+
+/// Makes the rows of user state that a principal does not have yet. LANG-12
+/// and LANG-113 give each person a user partition for Home wishes and user
+/// state, whether or not the space knew them when it was opened. The first
+/// write persists the same row.
+///
+/// `held` returns whether the row must not be made: the principal has it, or
+/// the caller cannot tell.
 pub(crate) fn user_singletons(
     identity: &SpaceIdentity,
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
     actor: PrincipalId,
     labels: &LabelStore,
-    rows: &mut Vec<ConfirmedRow>,
-) -> HostResult<()> {
+    held: impl Fn(RelationId) -> bool,
+) -> HostResult<Vec<ConfirmedRow>> {
     let users = policy
         .inputs
         .values()
         .map(|field| field.relation)
         .filter(|relation| plan.relations[relation].scope == Scope::PerUser)
         .collect::<BTreeSet<_>>();
+    let mut rows = Vec::new();
     for relation in users {
-        if rows.iter().any(|r| r.relation == relation) {
+        if held(relation) {
             continue;
         }
         let id = state_id(
@@ -215,7 +273,7 @@ pub(crate) fn user_singletons(
             row: row.into(),
         });
     }
-    Ok(())
+    Ok(rows)
 }
 
 // The writer can attest that a new user partition has no selected
