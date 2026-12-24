@@ -185,19 +185,8 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
                     // The verifier restricts native properties to scalar controls.
                     ordinary
                 } else {
-                    matches!(
-                        (tag, name),
-                        // CLIENT-93: the renderer retains these arguments in
-                        // the shell's proposal. Only confirmation sends their
-                        // values. Routing fields still require a public sink.
-                        (b"cf-space-act", b"bindings" | b"subjects" | b"subject")
-                            // CLIENT-132: the shell writes this value after
-                            // the `#` of the viewer's own address bar.
-                            | (b"cf-url-param", b"value")
-                            | (b"cf-markdown", b"content")
-                            | (b"cf-textarea", b"rows")
-                            | (b"cf-button" | b"cf-textarea" | b"cf-input", b"disabled")
-                    )
+                    let text = |key| std::str::from_utf8(key).unwrap_or_default();
+                    commonfabric_core_verify::viewer_property(text(tag), text(name))
                 };
                 if let Some(target) = targets.get_mut(&hole) {
                     target.native |= native;
@@ -225,7 +214,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_shell_held_values_are_local_to_the_viewer() {
+    fn values_held_by_the_shell_are_local_to_the_viewer() {
         let hole = HoleId(0);
         let component = |name: &str, property: &str| TemplateNode::Component {
             component: name.into(),
