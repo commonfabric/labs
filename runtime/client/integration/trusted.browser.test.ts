@@ -134,6 +134,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             };
             await mount(page);
             const input = page.locator("cf-submit-input input");
+            await input.waitFor();
             const main = page.locator("main");
             for (const [index, note] of ["Plant roses", "Sow peas"].entries()) {
               await settle(page);
@@ -224,6 +225,9 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             await page.locator("span", { hasText: "Pick mint" }).hover();
             await page.mouse.down();
             await peer.locator("cf-submit-input input").fill("Add compost");
+            await peer.locator("main strong", { hasText: "Mint room" })
+              .waitFor();
+            await settle(peer);
             await peer.locator("cf-submit-input input").press("Enter");
             await page.locator("main p", { hasText: "Add compost" }).waitFor();
             await page.mouse.up();

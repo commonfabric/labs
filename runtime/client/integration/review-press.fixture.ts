@@ -130,6 +130,22 @@ renderer.registerTemplate(
   ),
   constants,
 );
+// The amount is shown twice.
+renderer.registerTemplate(
+  key(4),
+  template(
+    element("form", [
+      element("h1", [text(0)]),
+      element("h2", [text(0)]),
+      element("button", [{ kind: "Text", value: "Pay" }], [
+        ...surface,
+        ["type", { kind: "Constant", value: 5 }],
+      ], [reviewed(1, [0])]),
+    ]),
+    [{ kind: "Text" }],
+  ),
+  new Map([...constants, [5, "button"]]),
+);
 
 const api = {
   pressed,

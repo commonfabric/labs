@@ -195,13 +195,33 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     await press.expect({ pressed: ["to Ana"] });
   },
 
-  async "a shadow over the control"(press) {
+  async "a shadow over the control"(press, page) {
     await press.wait(SETTLED);
     await press.cover(
       "p",
       "pointer-events:none;height:0;box-shadow:0 0 0 400px #ffffff",
     );
     await press.click(share);
+    await press.expect(covered);
+    // The control is in front of the shadow.
+    await press.style("section", "position:relative;z-index:1");
+    await press.click(share);
+    await press.expect(sent);
+    await press.style("section", "position:relative;z-index:-1");
+    await press.focus(share);
+    await page.keyboard.press("Enter");
+    await press.expect(covered);
+  },
+
+  async "a value that the page shows twice"(press) {
+    await press.apply([mount(9, 4), setHole(9, 0, "20 euros")]);
+    await press.wait(SETTLED);
+    const cover = "pointer-events:none;background:#fff";
+    await press.cover("h1", cover);
+    await press.click("form > button");
+    await press.expect({ pressed: ["20 euros"] });
+    await press.cover("h2", cover);
+    await press.click("form > button");
     await press.expect(covered);
   },
 

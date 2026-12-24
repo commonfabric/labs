@@ -320,22 +320,94 @@ function shadows(tree: Tree): Shadow[] {
   );
 }
 
+/** One step on the way to a box in the order in which the browser paints. */
+interface Layer {
+  readonly element: Element;
+  readonly level: number;
+}
+
+/** Levels of what has no `z-index`. A positioned element has level 0. */
+const BLOCK = -0.5;
+const INLINE = -0.25;
+
+/** The steps from the page to an element, and to its box or its text. */
+function layers(element: Element, text: boolean): Layer[] {
+  const path: Layer[] = [];
+  // Elements inside of a stacking context are painted as a part of it.
+  let context = 0;
+  for (const at of [...drawnAncestors(element)].reverse().concat(element)) {
+    const style = getComputedStyle(at);
+    const parent = drawnParent(at);
+    const isItem = !!parent &&
+      /flex|grid/.test(getComputedStyle(parent).display);
+    const isPositioned = style.position !== "static";
+    const level = isPositioned || isItem ? Number(style.zIndex) : NaN;
+    if (
+      !Number.isNaN(level) || /fixed|sticky/.test(style.position) ||
+      Number(style.opacity) < 1 || style.transform !== "none" ||
+      style.filter !== "none" || style.isolation === "isolate"
+    ) {
+      path.length = context;
+      path.push({ element: at, level: level || 0 });
+      context = path.length;
+    } else if (isPositioned) {
+      path.length = context;
+      path.push({ element: at, level: 0 });
+    } else if (
+      isItem || style.display.startsWith("inline-") || style.float !== "none"
+    ) path.push({ element: at, level: INLINE });
+  }
+  const own = path.at(-1)?.element === element;
+  path.push({ element, level: text ? INLINE : own ? -Infinity : BLOCK });
+  return path;
+}
+
+/** The element of an outer tree that contains an element of any tree. */
+function liftedTo(tree: Node, element: Element) {
+  let at = element;
+  for (let root; (root = at.getRootNode()) !== tree;) {
+    if (!(root instanceof ShadowRoot)) break;
+    at = root.host;
+  }
+  return at;
+}
+
+/** Whether the browser paints the box of an element after the target. */
+function isPaintedAfter(element: Element, { at, text }: Drawn) {
+  const front = layers(element, false);
+  const back = layers(at, text);
+  for (const [index, layer] of front.entries()) {
+    const other = back[index];
+    if (!other) return true;
+    if (layer.level !== other.level) return layer.level > other.level;
+    if (layer.element === other.element) continue;
+    const target = liftedTo(layer.element.getRootNode(), other.element);
+    return !!(target.compareDocumentPosition(layer.element) &
+      Node.DOCUMENT_POSITION_FOLLOWING);
+  }
+  return false;
+}
+
 /** Whether a shadow of another element is drawn over the target at a point. */
-function castOver({ element, box }: Shadow, at: Element, x: number, y: number) {
+function castOver(
+  { element, box }: Shadow,
+  drawn: Drawn,
+  x: number,
+  y: number,
+) {
   return contains(box, x, y) &&
-    !contains(element.getBoundingClientRect(), x, y) && !holds(element, at) &&
-    (getComputedStyle(element).position !== "static" ||
-      !!(at.compareDocumentPosition(element) &
-        Node.DOCUMENT_POSITION_FOLLOWING));
+    !contains(element.getBoundingClientRect(), x, y) &&
+    !holds(element, drawn.at) && isPaintedAfter(element, drawn);
 }
 
 /** Whether enough of a node shows at a point. */
 function showsAt(
-  { at, within }: Drawn,
+  drawn: Drawn,
   x: number,
   y: number,
   cast: readonly Shadow[],
 ) {
+  const { at, within } = drawn;
   let clear = 1;
   // An element without a box of its own is not in the list. The one around
   // it is, and draws the text.
@@ -362,7 +434,7 @@ function showsAt(
   }
   for (const shadow of cast) {
     if (within && holds(within, shadow.element)) continue;
-    if (castOver(shadow, at, x, y)) clear *= 1 - shadow.opacity;
+    if (castOver(shadow, drawn, x, y)) clear *= 1 - shadow.opacity;
   }
   return clear >= LEGIBLE;
 }
@@ -473,58 +545,71 @@ function withEveryElement<T>(test: () => T): T {
   }
 }
 
+/** How a part can be seen, and at which boxes to look for covers. */
+interface Found {
+  readonly part: Drawn;
+  readonly result: "seen" | Unseen;
+}
+
+/** Finds a part that has to be in view. */
+function findInView(part: Drawn): Found {
+  const boxes = fitting(part.boxes);
+  let result: Found["result"] = boxes.length ? "seen" : "away";
+  for (const box of boxes) {
+    const at = reach(part, box);
+    if (at === "covered") return { part, result: at };
+    if (at === "away") result = at;
+  }
+  return { part: { ...part, boxes }, result };
+}
+
+/** Finds a part that can also be scrolled out of view. */
+function findAnywhere(part: Drawn): Found {
+  const places = part.boxes.map((box) => reach(part, box));
+  if (places.includes("covered")) return { part, result: "covered" };
+  const boxes = part.boxes.filter((_, index) => places[index] === "seen");
+  return { part: { ...part, boxes }, result: "seen" };
+}
+
 /**
  * Returns why a person could not see all that a press confirms, or
  * `undefined` if they could. The control has to be in view. A disclosed value
  * outside of the control can be scrolled away, because the person has seen it
- * on the way.
+ * on the way. If the page shows a value more than once, one place is enough.
  */
 export function unseen(confirmed: Confirmed): Unseen | undefined {
   const control = drawControl(confirmed);
   if (!control) return "covered";
-  const required = [...control];
-  const elsewhere: Drawn[] = [];
+  const required = control.map((part) => [findInView(part)]);
   for (const nodes of confirmed.values) {
     if (nodes.some(isBlank)) continue;
-    // One place that shows the value is enough.
-    const shown = nodes.map((node) => ({ node, drawn: drawValue(node) }))
-      .filter(({ drawn }) =>
-        drawn && isLegible(drawn) &&
-        drawn.boxes.every((box) => reach(drawn, box) !== "covered")
-      );
-    if (!shown.length) return "covered";
-    const { node, drawn } = shown.find(({ node }) =>
-      holds(confirmed.control, node)
-    ) ?? shown[0];
-    (holds(confirmed.control, node) ? required : elsewhere).push(drawn!);
+    required.push(nodes.flatMap((node) => {
+      const part = drawValue(node);
+      if (!part || !isLegible(part)) return [];
+      return [
+        holds(confirmed.control, node) ? findInView(part) : findAnywhere(part),
+      ];
+    }));
   }
   let away = false;
-  const visible: Drawn[] = [];
-  for (const part of required) {
-    const boxes = fitting(part.boxes);
-    for (const box of boxes) {
-      const result = reach(part, box);
-      if (result === "covered") return result;
-      away ||= result === "away";
-    }
-    away ||= !boxes.length;
-    visible.push({ ...part, boxes });
+  for (const places of required) {
+    if (places.some(({ result }) => result === "seen")) continue;
+    if (!places.some(({ result }) => result === "away")) return "covered";
+    away = true;
   }
   if (away) return "away";
-  for (const part of elsewhere) {
-    const boxes = part.boxes.filter((box) => reach(part, box) === "seen");
-    if (boxes.length) visible.push({ ...part, boxes });
-  }
   return withEveryElement(() => {
-    const tree = confirmed.control.getRootNode() as Tree;
-    const cast = shadows(tree);
-    const limit = Math.max(8, POINTS / visible.length);
-    const isClear = visible.every((part) => {
+    const cast = shadows(confirmed.control.getRootNode() as Tree);
+    const limit = Math.max(8, POINTS / required.length);
+    const isClear = ({ part, result }: Found) => {
+      if (result !== "seen") return false;
       for (const [x, y] of grid(part.boxes, limit)) {
         if (!showsAt(part, x, y, cast)) return false;
       }
       return true;
-    });
-    return isClear ? undefined : "covered";
+    };
+    return required.every((places) => places.some(isClear))
+      ? undefined
+      : "covered";
   });
 }
