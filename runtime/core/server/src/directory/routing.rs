@@ -16780,6 +16780,98 @@ export const Relay=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// Shows the title of a card, or of the card behind another instance of this
+    /// pattern.
+    const TITLE: &str = r#"
+import {pattern,handler,isUnavailable,UI,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type Card=InstanceRef<{title:string}>;
+interface State {card?:Card}
+const connect=handler<{card:Card},State>(({card},s)=>{s.card=card;});
+export const Page=pattern((s:PatternState<State>)=>{
+ const {card}=s;
+ const title=card===undefined||isUnavailable(card.title)?"Nothing here":card.title;
+ return {title,connect:connect(s),[UI]:<p>{title}</p>};
+});"#;
+
+    /// A page opens while a space cannot be read that is two spaces away from the
+    /// next one. Only that space opens again, and nothing changes in it.
+    async fn page_before_its_title(sealed: bool) -> HostResult<()> {
+        const NOTE: &str = r#"
+import {pattern,type PatternState,type Default} from "@commonfabric/pattern-language";
+export const Note=pattern((s:PatternState<{title:Default<string,"Hello">}>)=>({title:s.title}));"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, mut output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let gate = Arc::new(LocationGate::default());
+        let policy = super::super::CreationPolicy {
+            default: Some(4),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::gated(dir.path(), policy, Some(gate.clone()))?;
+        let mut path = vec![];
+        for (seed, code) in [(3, TITLE), (9, TITLE), (10, TITLE), (11, NOTE)] {
+            let key = SigningKey::from_seed(&[seed; 32]);
+            let did = crate::auth::did(&key.did().digest());
+            gate.table.open(&did, 1);
+            path.push(RuleSpace::install_seeded(&directory, &peer, seed, code, |_| {}).await?);
+        }
+        let shared = &directory.shared;
+        for (n, pair) in (1..).zip(path.windows(2)) {
+            let mut turn = shared.turn(pair[0].id).await.unwrap();
+            pair[0].act(shared, &mut turn, (n, &peer), "connect", Some(&pair[1]))?;
+        }
+        let (page, note) = (&path[0], &path[3]);
+        let did = crate::auth::did(&note.id);
+        if sealed {
+            gate.table.seal(&did);
+        } else {
+            // It would open again on its own after a moment.
+            shared
+                .hold_fences
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut turn = shared.turn(note.id).await.unwrap();
+            turn.slot.fence(&super::super::fence::damage());
+        }
+        while output.try_recv().is_ok() {}
+
+        let mut turn = shared.turn(page.id).await.unwrap();
+        turn.slot.wake(shared, page.id)?;
+        peer.ids.lock().unwrap().sent(page.id, page.instance);
+        let view = crate::http::root_view(&page.plan).unwrap().0;
+        let first = open_view(
+            shared,
+            &mut turn,
+            &peer,
+            &mut output,
+            page.instance,
+            view,
+            1,
+        )?;
+        assert!(!bytes_have_text(&first, "Hello"));
+        if !sealed {
+            // The page does not yet follow the space.
+            shared.reopen_fenced(shared.turn(note.id).await.unwrap());
+        }
+        shared.finish_sources(turn.slot.live.as_mut().unwrap())?;
+        drop(turn);
+        if sealed {
+            gate.table.open(&did, 2);
+        }
+        let title = async { while !bytes_have_text(&output.recv().await.unwrap().0, "Hello") {} };
+        tokio::time::timeout(std::time::Duration::from_secs(30), title).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_page_follows_a_space_that_was_sealed_when_the_page_opened() -> HostResult<()> {
+        page_before_its_title(true).await
+    }
+
+    #[tokio::test]
+    async fn a_page_sees_a_space_that_opened_before_the_page_followed_it() -> HostResult<()> {
+        page_before_its_title(false).await
+    }
+
     /// The server stops after the commit that makes an event due and before it
     /// has evaluated the rule. The next time that the space opens, other work can
     /// have the board, and nothing changes afterwards.

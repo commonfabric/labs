@@ -4234,15 +4234,18 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             drop(shared.turn(space(&page)?).await.unwrap());
             assert!(shared.watchers.lock().unwrap().contains_key(&leaf));
             shared.reopen_fenced(shared.turn(leaf).await.unwrap());
-            loop {
-                let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
-                    panic!("Expected the title")
-                };
-                let mut deltas = update.deltas.iter();
-                if deltas.any(|delta| has_text(&delta.delta, true, "Before here")) {
-                    break;
+            let title = async {
+                loop {
+                    let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
+                        panic!("Expected the title")
+                    };
+                    let mut deltas = update.deltas.iter();
+                    if deltas.any(|delta| has_text(&delta.delta, true, "Before here")) {
+                        break;
+                    }
                 }
-            }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), title).await?;
             stop.cancel();
             server.await??;
             return Ok(());
