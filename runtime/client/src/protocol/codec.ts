@@ -13,7 +13,12 @@ import {
   FrameWriter,
   readEnvelope,
 } from "./binary.ts";
-import { readEditor, writeEditor } from "./collaborative.ts";
+import {
+  editorField,
+  editorFields,
+  readEditor,
+  writeEditor,
+} from "./collaborative.ts";
 import { limits } from "./limits.ts";
 import type {
   ClientMessage,
@@ -263,7 +268,9 @@ export function encodeMessage(message: RowMessage): Bytes {
     default:
       throw new TypeError("Invalid message tag");
   }
-  const extensions: [number, Bytes][] = [];
+  const extensions: [number, Bytes][] = "view" in message && "hole" in message
+    ? editorFields(message)
+    : [];
   if (message.kind === "event" && message.planHash !== undefined) {
     if (!/^[0-9a-f]{64}$/.test(message.planHash)) {
       throw new TypeError("Invalid event plan hash");
@@ -492,6 +499,14 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
       };
     }
     return { ...message, ...route };
+  } else if ("hole" in message) {
+    let at: ReturnType<typeof editorField> | undefined;
+    const route = reader.endMessage((tag, value) => {
+      const field = editorField(tag, value);
+      if (field.at && at) throw new TypeError("Duplicate editor address");
+      if (field.at) at = field;
+    });
+    return { ...message, ...route, ...at };
   } else if (message.kind !== "unknown") {
     return { ...message, ...reader.endMessage() };
   }

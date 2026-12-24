@@ -326,6 +326,13 @@ export async function mountPattern(
           callbacks.onCommit?.();
         }
       },
+      onUnsavedText(notice) {
+        if (closed) return;
+        // Later outcomes replace the alert, but the person has to be able to
+        // copy this text.
+        notice.setAttribute("role", "alert");
+        root.prepend(notice);
+      },
       onError: report,
       onRenderIssues: (issues) =>
         console.warn("Pattern rendering issues", issues),

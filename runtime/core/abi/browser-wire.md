@@ -164,6 +164,15 @@ canonical envelopes.
   field. The session input blob is empty or a list of row target, u32 field, and
   value triples. An expected refusal succeeds with a Refused, a Threw, or an
   Outdated command and no outbound event.
+- `submit` with a u64 of `0xfffffffffffffffd` in place of the time, followed by
+  a list of instance references, asks where the painted templates belong. The
+  reply is a list with one optional entry for each: the u32 subscription, the
+  space and the instance as identifiers, a list of the nested patterns of the
+  instance around the template (a u32 template, a 32-byte row and a u32 slot,
+  from the outside), the 32-byte plan hash, the u32 view, the u32 template and
+  its optional 32-byte row. A template that is no longer painted has no entry.
+  An event of the template goes to the same instance. An editor in the template
+  uses the entry as its address.
 - `tick` accepts only the binary64 host time and replies with a render batch.
   When a future stored deadline exists, the earliest one follows the batch as
   u64 seconds. The host schedules another paint at that deadline, even if the

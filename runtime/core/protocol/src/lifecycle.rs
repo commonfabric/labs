@@ -43,6 +43,7 @@ impl Default for Features {
                 LOCK_EDITS.into(),
                 D52_COMPACT.into(),
                 crate::session::FIRST_VIEW.into(),
+                crate::collaborative::FEATURE.into(),
             ],
             requires: vec!["base".into()],
         }

@@ -100,8 +100,12 @@ async fn exercise_editors(source: &str) {
         sub_id: 1,
         view: view.0,
         hole: holes.keys().next().unwrap().0,
+        at: None,
     };
-    let request = |action| Request { editor, action }.encode().unwrap();
+    let request = |action| {
+        let editor = editor.clone();
+        Request { editor, action }.encode().unwrap()
+    };
     let path = dir.path().join("note.plan");
     std::fs::write(&path, &executable.plan_bytes).unwrap();
     let assets = commonfabric_core_server::http::PlanAssets::load(&[path]).unwrap();
@@ -222,7 +226,7 @@ async fn exercise_editors(source: &str) {
                 .as_millis() as f64,
             owning_row: None,
             arguments: Submission {
-                editor,
+                editor: editor.clone(),
                 base: 0,
                 changes: vec![Change {
                     from: 1,

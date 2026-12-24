@@ -54,6 +54,9 @@ struct Output {
     handoff: Option<mpsc::OwnedPermit<Outbound>>,
     pending: VecDeque<Packet>,
     clearing: usize,
+    /// Pending updates of editors. One change can reach every editor of a page,
+    /// so only their bytes are limited.
+    editing: usize,
     bytes: usize,
     max_bytes: usize,
     max_messages: usize,
@@ -71,7 +74,7 @@ impl Output {
     }
 
     fn fits(&self, size: usize) -> bool {
-        self.pending.len() - self.clearing < self.max_messages
+        self.pending.len() - self.clearing - self.editing < self.max_messages
             && size <= self.max_bytes - self.bytes
     }
 
@@ -117,6 +120,9 @@ impl Output {
         if packet.kind == PacketKind::Terminal {
             self.clearing += 1;
         }
+        if packet.kind == PacketKind::Editor {
+            self.editing += 1;
+        }
         self.pending.push_back(packet);
         self.notify();
     }
@@ -137,6 +143,7 @@ enum PacketKind {
     Delta,
     Reply,
     Terminal,
+    Editor,
 }
 
 /// Carried with a single checked batch, never inferred from the viewer.
@@ -229,6 +236,7 @@ impl Session {
                 handoff: None,
                 pending: VecDeque::new(),
                 clearing: 0,
+                editing: 0,
                 replies_due: 0,
                 subscriptions: BTreeMap::new(),
             }),
@@ -357,7 +365,7 @@ impl Session {
         self.deliver(
             &mut output,
             message.encode(),
-            PacketKind::Reply,
+            PacketKind::Editor,
             vec![],
             None,
         );
@@ -601,6 +609,9 @@ impl Session {
             output.bytes -= packet.queued_bytes();
             if packet.kind == PacketKind::Terminal {
                 output.clearing -= 1;
+            }
+            if packet.kind == PacketKind::Editor {
+                output.editing -= 1;
             }
             packet
         };

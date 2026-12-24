@@ -2,7 +2,7 @@
 
 import { expect } from "@std/expect";
 
-import type { Page } from "playwright-core";
+import type { Locator, Page } from "playwright-core";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -45,8 +45,24 @@ export const Card = pattern((s: PatternState<State>)=>({
 }));
 `;
 
-/** Installs the card's plan under a lineage reserved for a new space. */
-async function save(driver: RowDriver, lineage: string) {
+/** Shows one of two texts, and one of them again in each item of a list. */
+const conditional = `
+import {handler,pattern,UI,type Default,type PatternState,type Text} from "@commonfabric/pattern-language";
+type State = {left: Default<Text,"">; right: Default<Text,"">; turned: Default<boolean,false>; items: Default<{name: string}[],[]>};
+const add = handler<void,Pick<State,"items">>((_,s)=>{s.items.push({name:"Item"});});
+const turn = handler<void,Pick<State,"turned">>((_,s)=>{s.turned=!s.turned;});
+export const Pages = pattern((s: PatternState<State>)=>({
+  add: add(s), turn: turn(s),
+  [UI]: <main>
+    <button onClick={turn(s)}>Turn</button><button onClick={add(s)}>Add</button>
+    <header>{s.turned ? <cf-code-editor $value={s.right}/> : <cf-code-editor $value={s.left}/>}</header>
+    {s.items.map((item)=><section><p>{item.name}</p><cf-code-editor $value={s.right}/></section>)}
+  </main>
+}));
+`;
+
+/** Installs a plan under a lineage reserved for a new space. */
+async function save(driver: RowDriver, lineage: string, source: string) {
   const { result } = await driver.save(
     {
       entry: "main.tsx",
@@ -63,8 +79,13 @@ async function save(driver: RowDriver, lineage: string) {
   expect(result.kind === "accepted" && result.outcome.kind).toBe("committed");
 }
 
-/** Creates a space with the card's plan, and a card as its root. */
-async function board(url: string, identity: string, person: Person) {
+/** Creates a space with the plan of `pattern`, and an instance as its root. */
+async function board(
+  url: string,
+  identity: string,
+  person: Person,
+  pattern = source,
+) {
   const lineage = crypto.getRandomValues(new Uint8Array(32)).toHex();
   const { space } = await createSpace(url, identity, person.key, lineage);
   const driver = await RowDriver.connectDirectory(
@@ -73,7 +94,7 @@ async function board(url: string, identity: string, person: Person) {
     identity,
     space,
   );
-  await save(driver, lineage);
+  await save(driver, lineage, pattern);
   const create = async (root: boolean) => {
     const made = await instantiatePlan(driver, lineage, new Map(), root);
     if (!made.instance) throw new Error(JSON.stringify(made));
@@ -128,6 +149,7 @@ async function withBoard(
     own: Awaited<ReturnType<typeof board>>;
     open: (page: Page) => ReturnType<typeof mountSurvey>;
   }) => Promise<void>,
+  pattern?: string,
 ) {
   const bundle = await run(Deno.execPath(), [
     "bundle",
@@ -136,7 +158,7 @@ async function withBoard(
     "runtime/client/demo/main.ts",
   ]);
   await deployment(true, async (url, identity, [person], _grant, wasm) => {
-    const own = await board(url, identity, person);
+    const own = await board(url, identity, person, pattern);
     try {
       const open = (page: Page) =>
         mountSurvey(page, person, identity, own.space, bundle, wasm);
@@ -151,12 +173,12 @@ async function withBoard(
 const own = (page: Page) =>
   page.locator("cf-code-editor:not(section cf-code-editor)");
 
-/** Waits until both of the page's own editors hold `texts` and saved them. */
-async function saved(page: Page, version: number, texts: string[]) {
-  const ready = `[data-version="${version}"]`;
+/** Waits until both editors of a card hold `texts` and saved them. */
+async function saved(card: Locator, version: number, texts: string[]) {
+  const ready = `[data-version="${version}"][data-pending="false"]`;
   for (const [n, text] of texts.entries()) {
-    const editor = own(page).nth(n);
-    await editor.and(page.locator(ready)).waitFor();
+    const editor = card.nth(n);
+    await editor.and(editor.page().locator(ready)).waitFor();
     expect(await editor.locator("textarea").inputValue()).toBe(text);
   }
 }
@@ -173,7 +195,7 @@ describe("A page with editors that shows other cards", {
         await show(driver, root, other.root, other.space);
         await chrome(async (page) => {
           const { errors } = await open(page);
-          await saved(page, 0, ["", ""]);
+          await saved(own(page), 0, ["", ""]);
           expect(await page.locator("main > section").allInnerTexts())
             .toEqual([unavailable, unavailable]);
           // The card of the other space has no editor here to type in.
@@ -182,16 +204,16 @@ describe("A page with editors that shows other cards", {
           for (const [n, text] of texts.entries()) {
             await own(page).nth(n).locator("textarea").fill(text);
           }
-          await saved(page, 1, texts);
+          await saved(own(page), 1, texts);
           const again = await page.context().newPage();
           await open(again);
-          await saved(again, 1, texts);
+          await saved(own(again), 1, texts);
           expect(errors).toEqual([]);
         });
       },
     ));
 
-  it("shows the texts of another card read-only, and saves its name there", () =>
+  it("saves in another card what a person types into it", () =>
     withBoard(async ({ own: { driver, root, create }, open }) => {
       const card = await create(false);
       await call(driver, card, "write", (w) => {
@@ -199,34 +221,104 @@ describe("A page with editors that shows other cards", {
         w.text("Bring plates");
       });
       await show(driver, root, card);
+      await show(driver, root, card);
       await chrome(async (page) => {
         const { errors } = await open(page);
-        const shown = page.locator("main > section");
-        await shown.locator("h2").waitFor();
-        await saved(page, 0, ["", ""]);
-        const editors = shown.locator("cf-code-editor");
-        expect(await editors.count()).toBe(2);
-        for (const [n, text] of ["Bring plates", ""].entries()) {
-          const input = editors.nth(n).locator("textarea");
-          await input.focus();
-          await page.keyboard.type("typed inside");
-          expect(await input.inputValue()).toBe(text);
-          expect(await editors.nth(n).getByRole("note").innerText())
-            .toContain("This text cannot be edited here.");
-        }
-        await shown.locator("cf-input input").fill("Ada");
-        await shown.locator("em", { hasText: "Ada" }).waitFor();
-        const texts = ["for everyone", "for me"];
+        const sections = page.locator("main > section");
+        const [upper, lower] = [0, 1].map((n) =>
+          sections.nth(n).locator("cf-code-editor")
+        );
+        /** Types at the end of both texts of one card on the page. */
+        const type = async (card: Locator, texts: string[]) => {
+          for (const [n, text] of texts.entries()) {
+            const input = card.nth(n).locator("textarea");
+            await input.focus();
+            await input.evaluate((node: HTMLTextAreaElement) =>
+              node.setSelectionRange(node.value.length, node.value.length)
+            );
+            await input.pressSequentially(text);
+          }
+        };
+        /** Waits until both places show `texts` and nothing is unsaved. */
+        const shows = async (page: Page, texts: string[]) => {
+          const sections = page.locator("main > section");
+          for (const place of [0, 1]) {
+            for (const [n, text] of texts.entries()) {
+              const editor = sections.nth(place).locator("cf-code-editor")
+                .nth(n);
+              await editor.evaluate(
+                async (node: HTMLElement, text) => {
+                  const input = node.shadowRoot!.querySelector("textarea")!;
+                  while (
+                    input.value !== text || node.dataset.pending !== "false"
+                  ) await new Promise(requestAnimationFrame);
+                },
+                text,
+              );
+            }
+          }
+        };
+
+        await shows(page, ["Bring plates", ""]);
+        await type(upper!, [" and cups", "for me"]);
+        await shows(page, ["Bring plates and cups", "for me"]);
+        await type(lower!, [" today", " alone"]);
+        const both = ["Bring plates and cups today", "for me alone"];
+        await shows(page, both);
+        await saved(own(page), 0, ["", ""]);
+
+        await sections.first().locator("cf-input input").fill("Ada");
+        await sections.last().locator("em", { hasText: "Ada" }).waitFor();
+        const texts = ["for everyone", "for the page"];
         for (const [n, text] of texts.entries()) {
           await own(page).nth(n).locator("textarea").fill(text);
         }
-        await saved(page, 1, texts);
+        await saved(own(page), 1, texts);
+
         const again = await page.context().newPage();
         await open(again);
-        await saved(again, 1, texts);
-        await again.locator("section em", { hasText: "Ada" }).waitFor();
-        expect(await again.locator("em").allInnerTexts()).toEqual(["", "Ada"]);
+        await saved(own(again), 1, texts);
+        await shows(again, both);
+        expect(await again.locator("em").allInnerTexts())
+          .toEqual(["", "Ada", "Ada"]);
         expect(errors).toEqual([]);
       });
     }));
+
+  it("saves each text of a conditional part and of a list", () =>
+    withBoard(async ({ open }) => {
+      await chrome(async (page) => {
+        const { errors } = await open(page);
+        const turn = page.getByRole("button", { name: "Turn" });
+        const part = page.locator("header textarea");
+        const items = page.locator("section textarea");
+        /** Waits until the editor shows its saved text. */
+        const text = (editor: Locator, value: string) =>
+          editor.evaluate(async (node: HTMLTextAreaElement, value) => {
+            while (node.value !== value || node.readOnly) {
+              await new Promise(requestAnimationFrame);
+            }
+          }, value);
+
+        for (const count of [1, 2]) {
+          await page.getByRole("button", { name: "Add" }).click();
+          await items.nth(count - 1).waitFor();
+        }
+        // The button can close the part before the letters are confirmed.
+        await text(part, "");
+        await part.pressSequentially("left");
+        await turn.click();
+        await text(part, "");
+        await part.pressSequentially("right");
+        await turn.click();
+        await text(part, "left");
+        for (const item of await items.all()) await text(item, "right");
+        await items.last().press("End");
+        await items.last().pressSequentially("!");
+        await text(items.first(), "right!");
+        await turn.click();
+        await text(part, "right!");
+        expect(errors).toEqual([]);
+      });
+    }, conditional));
 });
