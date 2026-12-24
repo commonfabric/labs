@@ -23,14 +23,14 @@ interface Input {
   /** Stored alternative text and searchable caption. */
   caption: Confidential<string, Participants>;
 
-  /** Participant-readable image source. */
+  /** Participant-readable outside address of the image. */
   source: Confidential<string, Participants>;
 
   /** Time of publication. */
   activity: Confidential<number, Participants>;
 }
 
-/** Captioned image whose fallback uses the stored caption. */
+/** Links to an outside image by its stored caption. */
 export const Image = pattern((
   state: PatternState<AllowListingSkip<Input>>,
 ) => ({
@@ -38,8 +38,7 @@ export const Image = pattern((
   activity: state.activity,
   [UI]: (
     <div>
-      <img src={state.source} alt={state.caption} />
-      <span>{state.caption}</span>
+      <a href={state.source}>{state.caption}</a>
     </div>
   ),
 }));
