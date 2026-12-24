@@ -88,9 +88,7 @@ export const Bookmarks = pattern((s: PatternState<BookmarksInput>) => {
           ).map((b) => (
             <div style="position:relative;border:1px solid #d7dce2;border-radius:8px;padding:12px 36px 12px 12px;overflow-wrap:anywhere">
               <a href={b.url}>{b.title || b.url}</a>
-              {b.title && (
-                <p style="margin:4px 0 0;font-size:12px">{b.url}</p>
-              )}
+              {b.title && <p style="margin:4px 0 0;font-size:12px">{b.url}</p>}
               {b.description && <p style="margin:4px 0 0">{b.description}</p>}
               <button
                 type="button"
