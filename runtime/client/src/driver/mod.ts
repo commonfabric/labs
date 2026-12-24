@@ -103,10 +103,19 @@ export class DirectoryBusy extends Error {
 }
 
 /** Returns the error for a view that the server refused or cannot serve yet. */
-function refusedView({ reason }: Pick<RefusalMessage, "reason">) {
-  return reason === "busy"
+function refusedView(refusal: RefusalMessage) {
+  return refusal.reason === "busy"
     ? new DirectoryBusy()
-    : new RowUnavailable("View unavailable");
+    : unavailable("View unavailable", refusal);
+}
+
+function unavailable(message: string, refusal: RefusalMessage) {
+  return new RowUnavailable(
+    message,
+    refusal.reason === "refused" && refusal.code === "unavailable"
+      ? refusal.code
+      : undefined,
+  );
 }
 
 /** One retained main batch. */
@@ -1212,10 +1221,7 @@ export class RowDriver {
       ) {
         if (opening) this.#connection.engine?.abandonFirst();
         if (message.reason === "busy") throw new DirectoryBusy();
-        throw new RowUnavailable(
-          "Request refused",
-          message.code === "unavailable" ? message.code : undefined,
-        );
+        throw unavailable("Request refused", message);
       }
       if (
         message.kind === "interaction-failure" &&

@@ -147,7 +147,7 @@ pub fn decode_executable(bytes: &[u8]) -> Result<ExecutablePlan> {
 pub static DECODES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Plans that a test has this build fail to decode, as a build without their
-/// form would.
+/// form would. The bytes to decode must be the executable alone.
 #[cfg(feature = "measure")]
 pub static UNREADABLE: std::sync::Mutex<std::collections::BTreeSet<PlanHash>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());

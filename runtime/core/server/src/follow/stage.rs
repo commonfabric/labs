@@ -591,6 +591,15 @@ fn refused(view: &mut Stage, reason: String) {
     view.refusal = Some(reason);
 }
 
+/// Shows why a release was not installed. The release itself is refused only
+/// if this build could compare it with the running plan.
+fn not_installed(view: &mut Stage, error: &(dyn std::error::Error + Send + Sync + 'static)) {
+    refused(view, error.to_string());
+    if error.is::<Predecessor>() {
+        view.state = State::Unavailable;
+    }
+}
+
 fn acquire_turn(dir: &Shared, id: SpaceId) -> HostResult<crate::directory::create::Turn> {
     dir.following.runtime().handle.block_on(async {
         tokio::select! {
@@ -847,11 +856,7 @@ fn look(
                 }
                 return Ok(());
             }
-            Err(err) if err.is::<Predecessor>() => {
-                v.state = State::Unavailable;
-                v.refusal = Some(err.to_string());
-            }
-            Err(err) => refused(v, err.to_string()),
+            Err(err) => not_installed(v, &*err),
             Ok(None) => {}
         }
         if v.state == State::Refused {
@@ -878,7 +883,7 @@ fn look(
             }
             Err(e) => {
                 if let Some(v) = &mut view {
-                    refused(v, e.to_string())
+                    not_installed(v, &*e);
                 }
             }
             _ => {}

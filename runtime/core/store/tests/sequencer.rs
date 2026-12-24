@@ -1556,6 +1556,13 @@ fn an_intact_plan_that_no_longer_decodes_has_the_lineage_that_runs_it() -> Resul
     let insert = "INSERT INTO plans (hash, executable) VALUES (?, ?)";
     assert_eq!(change(insert, [&old.0, &bytes])?, 1);
     assert_eq!(retained()?, [(hash, lineage)]);
+    let store = Store::open(&path)?;
+    let declared = store.retained_declarations()?;
+    assert!(!declared.complete);
+    assert_eq!(declared.plans.len(), 1);
+    assert_eq!(declared.plans[0].relations, original.relations);
+    assert!(matches!(store.retained_plans(), Err(Error::Plan(_))));
+    drop(store);
 
     let run = "UPDATE meta SET v=? WHERE v=? AND k GLOB 'active/*'";
     assert_eq!(change(run, [&old.0, &hash.0])?, 1);

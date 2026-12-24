@@ -4,8 +4,10 @@ use super::{
     instance_bindings::{instance, pattern, text},
     *,
 };
+use commonfabric_core_abi::{administration, resolve};
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::plan::{PlanHash, UNREADABLE};
+use commonfabric_core_protocol::outcome_query::installation_target;
 use commonfabric_core_verify::{REFUSED, UNDECLARED};
 
 // The session field makes the engine evaluate the page. Without one, an index
@@ -19,13 +21,16 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-/// The same page, with a search for texts that a function makes.
+/// The same page, with a search for texts that a function makes, and with rows
+/// that no search reads.
 const SEARCH: &str = r#"
 import {pattern,handler,searchText,UI,type PatternState,type Default,type PerSession} from "@commonfabric/pattern-language";
-type State = {items:Default<{title:string}[],[]>; draft:PerSession<Default<string,"">>};
+type Titles = Default<{title:string}[],[]>;
+type State = {items:Titles; notes:Titles; draft:PerSession<Default<string,"">>};
 const add = handler<void,State>((_,s)=>{s.items.push({title:"added"});});
+const note = handler<void,State>((_,s)=>{s.notes.push({title:"noted"});});
 export const Page = pattern((s:PatternState<State>)=>({
-    add:add(s), count:s.items.length,
+    add:add(s), note:note(s), count:s.items.length, notes:s.notes.length,
     hits:searchText(s.items.map(i=>({text:`one ${i.title}`})),"added",{fields:r=>[r.text]})
         .map(hit=>hit.row.text),
     [UI]:<p>NAME {s.items.length}{s.draft}</p>
@@ -152,6 +157,19 @@ impl Desk {
         reply.outcomes.remove(0).kind
     }
 
+    fn address(&self, app: &App, tokens: &[&str]) -> String {
+        use commonfabric_core_address::{Address, Entity, parse_strict};
+        let deployment = format!("cf://{}", self.server.addr);
+        Address::new(
+            parse_strict(&deployment).unwrap().authority().clone(),
+            Some(did(&app.address.0)),
+            Some(Entity::Row(app.address.1)),
+            tokens.iter().map(|&token| token.into()).collect(),
+        )
+        .unwrap()
+        .to_string()
+    }
+
     async fn tab(&self, person: u8) -> Socket {
         socket::authenticate_url(format!("ws://{}/ws", self.server.addr), person).await
     }
@@ -260,7 +278,12 @@ async fn an_undo_waits_for_a_plan_whose_functions_fill_an_index() {
     let app = desk.install(&SEARCH.replace("NAME", "neighbor z")).await;
     desk.works(&app, 0).await;
     let last = desk.events;
+    let noted = desk.next();
+    invoke_unit(&mut desk.owner, app.address, "note", noted).await;
     desk = desk.stricter(app.plan).await;
+    // No index needs the rows of this event.
+    let outcome = desk.undo(noted).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
     let outcome = desk.undo(last).await;
     assert!(
         matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Unavailable),
@@ -572,22 +595,10 @@ async fn plans_that_no_longer_decode_leave_the_rest_of_their_space_usable() {
     desk.withheld(&root).await;
     desk.withheld(&parent).await;
     // The address of an export names the instance that is unavailable.
-    let deployment = format!("cf://{}", desk.server.addr);
-    let count = |app: &App| {
-        use commonfabric_core_address::{Address, Entity, parse_strict};
-        Address::new(
-            parse_strict(&deployment).unwrap().authority().clone(),
-            Some(did(&app.address.0)),
-            Some(Entity::Row(app.address.1)),
-            vec!["count".into()],
-        )
-        .unwrap()
-        .to_string()
-    };
     for app in [&old, &root] {
         for person in [1, 3] {
             let mut tab = desk.tab(person).await;
-            let found = lookup_address(&mut tab, count(app)).await;
+            let found = lookup_address(&mut tab, desk.address(app, &["count"])).await;
             let named = matches!(found, Resolved::Found { entity, .. } if entity == app.address.1);
             assert_eq!(named, person == 1, "{found:?}");
             assert!(named || matches!(found, Resolved::NotFound), "{found:?}");
@@ -651,15 +662,52 @@ async fn a_version_on_a_branch_that_no_longer_decodes_withholds_only_the_branch(
     let SaveResult::Accepted { plan_hash, .. } = saved.0 else {
         panic!("{saved:?}")
     };
+    let query = OutcomeQuery {
+        request_id: 9,
+        space_id: desk.space.0,
+        target: installation_target(Some(branch)),
+        client_event_id: [desk.events; 32],
+    };
+    let query = query.encode().unwrap();
+    let reply = exchange(&mut desk.owner, query.clone()).await;
+    let SettledState::Found(outcome) = Settled::decode(&reply).unwrap().state else {
+        panic!("{reply:?}")
+    };
+    assert!(
+        matches!(outcome.disposition, Disposition::Committed { .. }),
+        "{outcome:?}"
+    );
     let page = desk.on_branch(&app, branch).await;
     assert!(matches!(page, ServerMessage::First(_)), "{page:?}");
 
+    desk = desk.stricter(PlanHash(plan_hash)).await;
+    let page = desk.on_branch(&root, branch).await;
+    assert!(matches!(page, ServerMessage::First(_)), "{page:?}");
+    assert_shown_unavailable(&desk.on_branch(&app, branch).await);
+    let request = Resolve {
+        request_id: 5,
+        address: desk.address(&app, &[]),
+    };
+    let request = administration::on_branch(request.encode().unwrap(), branch).unwrap();
+    let reply = exchange(&mut desk.owner, request).await;
+    let found = ResolvedMessage::decode(&reply).unwrap().result;
+    assert!(
+        matches!(&found, Resolved::Found { kind: resolve::Kind::Instance { plan, .. }, .. } if plan.0 == plan_hash),
+        "{found:?}"
+    );
+
+    REFUSED.lock().unwrap().remove(&PlanHash(plan_hash));
     UNREADABLE.lock().unwrap().insert(PlanHash(plan_hash));
     desk = desk.restart().await;
     for app in [&app, &root] {
         desk.works(app, 0).await;
         assert_shown_unavailable(&desk.on_branch(app, branch).await);
     }
+    let reply = exchange(&mut desk.owner, query).await;
+    let SettledState::Found(outcome) = Settled::decode(&reply).unwrap().state else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(outcome.disposition, Disposition::Undisclosed);
     let another = source.replace("corrected", "corrected again");
     let saved = replace_on(&mut desk, &app, &another, Some(branch)).await;
     assert_unavailable(&saved);

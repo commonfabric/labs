@@ -594,7 +594,8 @@ impl Live {
     }
 
     /// Finds an instance that `peer` may see and whose plan this build refuses
-    /// to run.
+    /// to run, with that plan. If the branch itself does not decode, its version
+    /// is unknown, and the plan is the one on main.
     pub(super) fn withheld(
         &self,
         peer: &super::Peer,
@@ -611,7 +612,11 @@ impl Live {
                 .plan(self.core.store(), found.hash, &found.bytes)
                 .ok()?;
         }
-        plans.refusal(found.hash).map(|_| found.row)
+        plans.refusal(found.hash)?;
+        Some(commonfabric_core_store::instances::Instance {
+            plan: found.hash,
+            ..found.row
+        })
     }
 
     /// Refuses a request that found nothing to run. Someone who may see the

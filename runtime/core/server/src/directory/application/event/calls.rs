@@ -40,6 +40,7 @@ use commonfabric_core_store::{
     schema::Value as Stored,
     space::Provenance,
 };
+use commonfabric_core_verify::PlanRejection;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -1118,7 +1119,12 @@ impl Live {
             return Ok(None);
         };
         let assets = match self.application.assets(self.core.store(), hash) {
-            Err(_) if self.application.plans.refusal(hash).is_some() => return Ok(None),
+            Err(error)
+                if error.is::<PlanRejection>()
+                    && self.application.plans.refusal(hash).is_some() =>
+            {
+                return Ok(None);
+            }
             assets => assets?,
         };
         Ok(super::super::compose::Program::installed(

@@ -529,11 +529,12 @@ pub(super) fn root_writes(
     Ok(Prepare(vec![roots, directory], Vec::new()))
 }
 
-/// Finds a lineage's published sites, whichever executable and layout each
-/// one serves.
+/// Finds a lineage's published sites over `relations`, whichever executable
+/// and layout each one serves.
 fn published_sites(
     snapshot: &binding::Snapshot,
     lineage: LineageId,
+    relations: &BTreeSet<RelationId>,
 ) -> binding::Result<Vec<Sites>> {
     let published = snapshot.published_text_sites(&lineage.0)?;
     let hashes: BTreeSet<_> = published
@@ -554,6 +555,7 @@ fn published_sites(
             for (layout, definition) in layouts.iter_mut().zip(definitions) {
                 if let Some(&ordinal) = published.get(&definition)
                     && let Some(mut site) = Site::new(&plan, query, ordinal)
+                    && relations.contains(&site.relation)
                 {
                     if site.runs_functions() {
                         if checked.is_none() {
@@ -619,10 +621,13 @@ impl DeriveHook for PublishedText {
     }
 
     fn finish(&mut self, view: &BatchView) -> binding::Result<DerivedBatch> {
-        let lineages: BTreeSet<_> = view.changes().keys().map(|(r, _)| r.lineage).collect();
+        let mut changed = BTreeMap::<_, BTreeSet<_>>::new();
+        for (key, _) in view.changes().keys() {
+            changed.entry(key.lineage).or_default().insert(key.relation);
+        }
         self.sites.0.clear();
-        for lineage in lineages {
-            let sites = published_sites(view.snapshot(), lineage);
+        for (lineage, relations) in changed {
+            let sites = published_sites(view.snapshot(), lineage, &relations);
             self.refused = matches!(sites, Err(Error::Format(INVALID_PLAN)));
             self.sites.0.extend(sites?);
         }

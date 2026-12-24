@@ -357,20 +357,27 @@ describe("EngineSession", () => {
   });
 
   it("tells an instance that cannot run from one that does not exist", async () => {
+    const instance = "22".repeat(32);
     for (const code of ["not-found", "unavailable"] as const) {
       const { home, sent, deliver } = directoryPair();
-      const read = home.describe("22".repeat(32));
+      const description = home.describe(instance);
+      const { requestId } = decodeDescription(sent[0]);
+      const view = home.read(2, { instance });
+      const subscription = decodeClientMessage(sent[1]);
+      if (subscription.kind !== "subscribe") throw new Error("Unexpected kind");
+      const refusal = { kind: "refusal", reason: "refused", code } as const;
+      deliver(encodeMessage({ ...refusal, seq: 1n, subId: 0, requestId }));
       deliver(encodeMessage({
-        kind: "refusal",
-        seq: 1n,
-        subId: 0,
-        requestId: decodeDescription(sent[0]).requestId,
-        reason: "refused",
-        code,
+        ...refusal,
+        seq: 2n,
+        subId: subscription.subId,
+        requestId: subscription.requestId,
       }));
-      const error = await read.catch((error) => error);
-      expect(error).toBeInstanceOf(RowUnavailable);
-      expect(error.code).toBe(code === "unavailable" ? code : undefined);
+      for (const read of [description, view]) {
+        const error = await read.catch((error) => error);
+        expect(error).toBeInstanceOf(RowUnavailable);
+        expect(error.code).toBe(code === "unavailable" ? code : undefined);
+      }
       await home.close();
     }
   });

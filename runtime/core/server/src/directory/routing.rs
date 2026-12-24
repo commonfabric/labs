@@ -646,7 +646,7 @@ impl Peer {
             kind: crate::queue::rejected(crate::protocol::ReasonClass::Unavailable),
         });
         if let Ok(space) = m.space.as_slice().try_into() {
-            self.log_refusals(&space, &f);
+            self.log_refusal(&space, crate::protocol::ReasonClass::Unavailable);
         }
         self.send(
             ServerMessage::Frame(f)
