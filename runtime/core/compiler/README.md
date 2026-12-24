@@ -29,9 +29,10 @@ standard output. A notice with the rule LANG-126 marks a lookup in a handler
 that reads every row, and is not part of the count. Append a plan's debug frame
 to its executable to decode it with `decode_plan`.
 
-A change after which the compiler can give another plan for the same source adds
-a line to the list in `src/version.rs`. The length of that list is the
-compiler's version, which each plan's source record names.
+A change after which the compiler can give another plan for the same source or
+refuse it, or the verifier can refuse an installed plan, adds a line to the list
+in `src/version.rs`. The length of that list is the compiler's version, which
+each plan's source record names.
 
 Before parsing, the compiler checks each source module for excessive nesting,
 long operator chains and a total of more than 2,048 syntax markers such as
@@ -138,9 +139,8 @@ joins the labels of everything the shared function read. A fault in the function
 fails the list even when no row uses the value. If a row would also have failed,
 the shared fault is the one reported.
 
-A step that can fail, such as a check that throws, removes authorship from the
-values after it, because they depend on its success. When the rows share such a
-step, the row's function keeps a marker in its place, which has the same effect.
+A step that can fail, such as a check that throws, takes no authorship from the
+values after it, whether or not the rows share it (LABEL-116).
 
 These stay with the row:
 

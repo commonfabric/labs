@@ -24,6 +24,7 @@ mod bodies;
 mod calls;
 pub(crate) mod exchange;
 mod expressions;
+pub(crate) mod matches;
 mod temporal;
 pub(crate) use expressions::{is_const, negative_number_literal};
 pub(crate) mod jsx;
@@ -102,7 +103,9 @@ pub(crate) enum Ty {
     Bytes,
     Blob,
     View,
-    Regex,
+    Regex(Rc<matches::Regex>),
+    /// What a regular expression with these groups found in a text.
+    Match(Rc<[matches::Group]>),
     Record(Rc<Fields>),
     /// The requested headers of a response, under the names of the request.
     Headers(Rc<Fields>),
@@ -246,6 +249,23 @@ impl Ty {
             _ => self.clone(),
         }
     }
+    /// Whether every value of the type is true in a condition.
+    pub(crate) fn always_true(&self) -> bool {
+        matches!(
+            self,
+            Self::Row(..)
+                | Self::Ref(_)
+                | Self::Record(_)
+                | Self::Match(_)
+                | Self::Tuple(_)
+                | Self::Array(..)
+                | Self::Map(..)
+                | Self::Set(_)
+                | Self::Bytes
+                | Self::Vector(_)
+                | Self::Headers(_)
+        ) || matches!(self, Self::Union(parts) if parts.iter().all(Self::always_true))
+    }
     /// Reports whether the type says that a value is there. A type parameter
     /// can stand for a type whose values can be absent.
     pub(crate) fn excludes_absence(&self) -> bool {
@@ -278,7 +298,7 @@ impl Ty {
             _ => self.clone(),
         }
     }
-    fn string_enum(&self) -> bool {
+    pub(crate) fn string_enum(&self) -> bool {
         matches!(self, Self::Union(items) if items.iter().all(|item| matches!(item, Self::Literal(_))))
     }
     pub(crate) fn nullable_view(&self) -> bool {
@@ -452,7 +472,8 @@ impl Ty {
             Self::View => "Template",
             Self::Vector(_) => "Vector",
             Self::Available(_) => "Available",
-            Self::Regex => "RegExp",
+            Self::Regex(_) => "RegExp",
+            Self::Match(_) => "RegExp match",
             Self::Function(..) | Self::Generic(_) => "Function",
             Self::Parameter(..) => "Type parameter",
             Self::Author(_) | Self::Namespace(_) | Self::Builtin(_) | Self::Method(..) => "Binding",
@@ -649,6 +670,9 @@ pub(crate) struct Facts<'a> {
     pub declarations: Map<(String, u32), Rc<crate::frontend::GuestDeclaration>>,
     pub guests: Map<(String, u32), (Rc<crate::frontend::GuestDeclaration>, Rc<Ty>)>,
     pub expressions: Map<(String, u32, u32), Ty>,
+    /// The `&&` and `||` of which only the truth matters. Their operands need
+    /// no type in common.
+    pub conditions: Set<(String, u32, u32)>,
     pub bindings: Map<Key, Ty>,
     pub calls: Map<(String, u32, u32), CheckedCall<'a>>,
     /// Calls and properties that `dates.ts` answers, by their place.
@@ -689,6 +713,8 @@ struct Checker<'a, 'b> {
     active: Set<Key>,
     params: Map<Key, Ty>,
     flow: Flow,
+    /// Whether the checker reads a test again to narrow what it tested.
+    narrows: bool,
     /// The number of loops around the code being checked.
     loops: usize,
     /// What holds at every `continue` of the innermost loop.
@@ -744,6 +770,7 @@ pub(crate) fn check<'a>(
         active: Set::new(),
         params: Map::new(),
         flow: Flow::default(),
+        narrows: false,
         loops: 0,
         continues: None,
         breaks: None,
