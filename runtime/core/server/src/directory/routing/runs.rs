@@ -461,13 +461,12 @@ impl Shared {
         let mut failed = matches!(refreshed, Refreshed::Failed);
         if !failed {
             done.retain(|&id| deferred.is_none_or(|(deferred, ..)| id != deferred));
+            // The changes that this one now runs for as well do not come back.
             let keep = |(id, depth, _)| self.catalog.keep_depth(id, depth);
+            let kept = deferred.map_or(Ok(()), keep);
             if unread {
                 failed = true;
-            } else if let Err(error) = deferred
-                .map_or(Ok(()), keep)
-                .and_then(|()| self.catalog.finish_rules(&done))
-            {
+            } else if let Err(error) = kept.and_then(|()| self.catalog.finish_rules(&done)) {
                 crate::auth::log_error("Cannot settle rules", error);
                 failed = true;
             }
