@@ -16673,36 +16673,72 @@ export const Relay=pattern((s:PatternState<State>)=>{
         change_before_the_edge(AfterChange::Evicted).await
     }
 
-    /// An act in the space of the rule evaluates it while the board is sealed. The
-    /// rule runs without the board, and again when the board changes.
+    /// An event waits for its allowance, and the board is sealed meanwhile. The
+    /// retry evaluates the rule that reads the board too. That rule does not wait
+    /// for the board, and runs when it changes.
     #[tokio::test]
     async fn a_rule_does_not_wait_for_a_sealed_space_that_did_not_change() -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, _output) = connect(&host);
         let dir = tempfile::tempdir()?;
         let (directory, gate) = open_gated(dir.path())?;
-        let watcher = RuleSpace::install(&directory, &peer, &started_watcher(), |_| {}).await?;
+        let code = WATCHER
+            .replace("saved:Default", "rows:Default<{n:number}[],[]>; saved:Default")
+            .replace(
+                "const leave=",
+                "const add=handler<void,State>((_,s)=>{for(const n of [-1,-2]) s.rows.push({n});});\nconst leave=",
+            )
+            .replace(
+                "leave:leave(s),",
+                "leave:leave(s),add:add(s),rows:s.rows.map(row=>({told:once(send,{n:row.n}).pending})),",
+            );
+        let watcher = RuleSpace::install(&directory, &peer, &code, |plan| {
+            for rule in plan.rules.values_mut() {
+                rule.budget.effects = 1;
+            }
+        })
+        .await?;
         let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
         let shared = &directory.shared;
+        let sent = || -> HostResult<usize> {
+            let file = super::super::sharded_path(&dir.path().join("data"), watcher.id);
+            let read =
+                commonfabric_core_store::binding::ParkedRead::open(file.join("space.sqlite"))?;
+            let events = |rule: &commonfabric_core_ir::plan::RuleId| {
+                let rows = read.snapshot().scan_relation(watcher.key(rule.0))?;
+                Ok(rows.len())
+            };
+            watcher.plan.rules.keys().map(events).sum()
+        };
         let mut turn = shared.turn(watcher.id).await.unwrap();
         watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
-        drop(turn);
         assert_eq!(
             shared.catalog.watching_rules(board.id)?,
             [watcher.id].into()
         );
+        let live = turn.slot.live.as_mut().unwrap();
+        live.application.issue_time = Some(crate::lifecycle::now());
+        watcher.act(shared, &mut turn, (2, &peer), "add", None)?;
+        assert_eq!(sent()?, 1);
         let did = crate::auth::did(&board.id);
         gate.table.seal(&did);
-        let mut turn = shared.turn(watcher.id).await.unwrap();
-        watcher.act(shared, &mut turn, (2, &peer), "start", None)?;
+        turn.slot.update(|mut live| {
+            let held = &live.application.issue_deadlines;
+            let (&ingress, &at) = held.first_key_value().unwrap();
+            live.application.issue_time = Some(at);
+            Ok(live
+                .drain_issue_scan(Some(ingress), None, &shared.policy)?
+                .0)
+        })?;
         drop(turn);
+        assert_eq!(sent()?, 2);
         assert!(shared.catalog.pending_rules(None)?.is_empty());
         gate.table.open(&did, 2);
         let mut turn = shared.turn(board.id).await.unwrap();
         board.act(shared, &mut turn, (3, &peer), "add", None)?;
         drop(turn);
         rules_have_run(shared).await?;
-        assert_eq!(watcher.sent(dir.path())?, 1);
+        assert_eq!(sent()?, 3);
         Ok(())
     }
 
