@@ -63,6 +63,7 @@ fn submit(
                             contribution: 2,
                             equality: &[],
                             fields,
+                            tested: &[],
                         }),
                     )?;
                 }
@@ -236,6 +237,7 @@ impl DeriveHook for Postings {
                     contribution: 2,
                     equality: &[],
                     fields: std::slice::from_ref(text),
+                    tested: &[],
                 }),
             )?;
         }

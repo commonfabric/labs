@@ -33,7 +33,20 @@ pub struct Influence {
     pub dynamic: bool,
 }
 
+/// The file, start, length and name of a read. A read has the same place in
+/// every value that holds it.
+pub(crate) type ReadPlace = (String, u32, u32, String);
+
 impl Influence {
+    pub(crate) fn place(&self) -> ReadPlace {
+        (
+            self.file.clone(),
+            self.start,
+            self.length,
+            self.read.clone(),
+        )
+    }
+
     /// Whether this read, made on every path, is the read that `other` makes on
     /// some of them. The two are neighbors in the order of influences, because
     /// `dynamic` is the last field.
@@ -229,7 +242,7 @@ fn confidentiality(policy: &PolicyDef) -> Option<kernel::Label> {
     lower_bound(policy, false)
 }
 
-fn lower_bound(policy: &PolicyDef, public_guest_write: bool) -> Option<kernel::Label> {
+fn lower_bound(policy: &PolicyDef, public_destination: bool) -> Option<kernel::Label> {
     let mut confidentiality = vec![];
     for clause in &policy.confidentiality.clauses {
         let mut alternatives = vec![];
@@ -238,13 +251,14 @@ fn lower_bound(policy: &PolicyDef, public_guest_write: bool) -> Option<kernel::L
                 [AtomParameter::Principal { value }] => {
                     std::str::from_utf8(value.index_key()).ok()?.to_owned()
                 }
-                // For a public destination the choice of viewer cannot affect
+                // For a public destination the choice of reader cannot affect
                 // the kernel's verdict. A concrete identity is unnecessary.
                 [
                     AtomParameter::Context {
                         value: ContextValue::Principal,
-                    },
-                ] if public_guest_write => "viewer".to_owned(),
+                    }
+                    | AtomParameter::Input { .. },
+                ] if public_destination => "viewer".to_owned(),
                 _ => return None,
             };
             alternatives.push(match atom.kind {
@@ -309,6 +323,62 @@ pub(crate) fn expand(
         }
     }
     trace.extend(inherited);
+    Ok(())
+}
+
+/// The reads that a value certainly has, with those of the inputs it holds.
+/// A read in `partial` might belong to another part of the same record or list.
+pub(crate) fn whole(
+    mut value: Trace,
+    partial: &BTreeSet<ReadPlace>,
+    bindings: &BTreeMap<InputId, Trace>,
+    budget: &mut Budget,
+) -> Result<Trace, Error> {
+    value.retain(|read| partial.is_empty() || !partial.contains(&read.place()));
+    expand(&mut value, bindings, budget)?;
+    Ok(value)
+}
+
+/// A property of a component that takes public data only.
+pub(crate) struct PublicProperty {
+    pub name: String,
+    pub at: Error,
+    pub value: Trace,
+}
+
+/// Refuses a value with a read whose declared readers are never everyone. The
+/// property could never show it: the server refuses the whole page, and in a
+/// nested pattern the browser leaves the property empty. Labels known only at
+/// run time, and `partial` reads, are left to the server and the browser.
+pub(crate) fn check_public(
+    definitions: &PlanTable<PolicyId, PolicyDef>,
+    properties: Vec<PublicProperty>,
+    partial: &BTreeSet<ReadPlace>,
+    bindings: &BTreeMap<InputId, Trace>,
+    budget: &mut Budget,
+) -> Result<(), Error> {
+    for PublicProperty {
+        name,
+        mut at,
+        value,
+    } in properties
+    {
+        budget.charge(&at.file, value.len())?;
+        let value = whole(value, partial, bindings, budget)?;
+        let private = value.iter().find(|read| {
+            read.policy
+                .and_then(|id| lower_bound(&definitions[&PolicyId(id)], true))
+                .is_some_and(|label| !kernel::can_write(&label, &kernel::Label::default()))
+        });
+        if let Some(read) = private {
+            at.message = format!(
+                "{name} takes public data only, but this value reads {} at {}, which is \
+                 Confidential. Show it as text instead, or leave it out of {name}",
+                read.read, read.location
+            );
+            return Err(at);
+        }
+    }
     Ok(())
 }
 
