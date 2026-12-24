@@ -2410,13 +2410,7 @@ impl Shared {
             && let Some(live) = slot.live.as_ref()
             && instance != live.instance
             && live.inspect_plan(peer, instance, |_, plan| {
-                let reads_home = |p: &commonfabric_core_ir::plan::ExecutablePlan| {
-                    p.inputs.values().any(|i| {
-                        i.wish.as_ref().is_some_and(|w| {
-                            w.source == commonfabric_core_ir::plan::WishSource::Home
-                        })
-                    })
-                };
+                let reads_home = crate::plans::verified::PlanAsset::reads_home;
                 reads_home(plan)
                     || super::engine::any_provider(live, peer, instance, plan, reads_home)
             }) == Some(true)
@@ -2533,8 +2527,8 @@ impl Shared {
     }
 
     /// Shows other spaces what a write left in the Home space `id`.
-    pub(super) fn publish_home(&self, id: SpaceId, slot: &SpaceSlot) -> HostResult<()> {
-        let Some(live) = slot.live.as_ref() else {
+    pub(super) fn publish_home(&self, id: SpaceId, slot: &mut SpaceSlot) -> HostResult<()> {
+        let Some(live) = slot.live.as_deref_mut() else {
             self.homes.remove(id);
             return Ok(());
         };
@@ -2542,9 +2536,9 @@ impl Shared {
             engine.mount_home(id);
             return Ok(());
         }
-        live.with_space_engine(|engine| {
-            engine.directory_home(&live.core, &self.homes, &live.application.plans)
-        })
+        let engine = live.application.space.get_mut();
+        let engine = engine.as_mut().ok_or("Missing space engine")?;
+        engine.directory_home(&mut live.core, &self.homes, &live.application.plans)
     }
 
     // Resolve each target on its first acquire. A peer can release its
@@ -4169,9 +4163,10 @@ impl Shared {
                         .and_then(|instance| live.instance_plan(peer, instance, None))
                         .is_none_or(|installed| {
                             use crate::exec_core::{install, window::DeliveryKind};
+                            let store = live.core.store();
                             let lineage = installed.plan.header.lineage;
                             install::primary(&live.core, lineage, installed.hash)
-                                && match live.application.delivery_kind(&installed, m) {
+                                && match live.application.delivery_kind(store, &installed, m) {
                                     DeliveryKind::Session => true,
                                     // A configured root gets its member inputs and
                                     // editor state from the installed descriptor.
@@ -7061,6 +7056,7 @@ export const Work = pattern((s: PatternState<State>) => {
                     held_plan_hashes: vec![],
                     positions: None,
                     include_changes: false,
+                    session_values: vec![],
                 }),
                 Default::default(),
             )
@@ -7294,6 +7290,7 @@ export const Title = pattern((s: PatternState<{ title: Default<string, "Untitled
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         let designate = ClientMessage::DesignateRoot {
             client_event_id: vec![7; 32],
@@ -7390,6 +7387,7 @@ export const Work = pattern((s: PatternState<State>) => {
                         held_plan_hashes: vec![],
                         positions: None,
                         include_changes: false,
+                        session_values: vec![],
                     }),
                     crate::protocol::ReadOptions {
                         once,
@@ -10258,6 +10256,7 @@ export const Work = pattern((s: PatternState<State>) => {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         };
         shared.dispatch(
             Some(shared.turn(id).await?),
@@ -10361,6 +10360,7 @@ export const Work = pattern((s: PatternState<State>) => {
                     held_plan_hashes: vec![],
                     positions: None,
                     include_changes: false,
+                    session_values: vec![],
                 }),
                 crate::protocol::ReadOptions {
                     once: true,
@@ -10697,6 +10697,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
                     held_plan_hashes: vec![],
                     positions: None,
                     include_changes: false,
+                    session_values: vec![],
                 }),
                 Default::default(),
             ),
@@ -10968,6 +10969,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         shared.serve(
             &mut turn.slot,
@@ -11307,6 +11309,7 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
                         held_plan_hashes: vec![],
                         positions: None,
                         include_changes: false,
+                        session_values: vec![],
                     }),
                     Default::default(),
                 ),
@@ -11603,6 +11606,7 @@ export const Consumer = pattern((s: PatternState<ConsumerState>) => {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: true,
+            session_values: vec![],
         };
         for request_id in [1, 2] {
             shared.serve(
@@ -11763,6 +11767,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({
                 },
                 positions: None,
                 include_changes: false,
+                session_values: vec![],
             });
             shared.serve(
                 &mut turn.slot,
@@ -12479,6 +12484,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         };
         check(&host, &mut live, &peer, &request, setter, expiry)
     }
@@ -12898,6 +12904,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
                     held_plan_hashes: vec![],
                     positions: None,
                     include_changes: false,
+                    session_values: vec![],
                 }),
                 Default::default(),
             ),
@@ -14140,6 +14147,7 @@ export const Form = pattern((s: PatternState<State>, { viewer }) => {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         }))?;
         let first = ServerMessage::decode(&output.try_recv()?.0)?;
         assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
@@ -14262,6 +14270,7 @@ export const Form=pattern((s:PatternState<State>)=>({
                 held_plan_hashes: vec![],
                 positions: None,
                 include_changes: false,
+                session_values: vec![],
             }),
             &mut false,
         )?;
@@ -14750,6 +14759,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 held_plan_hashes: vec![],
                 positions: None,
                 include_changes: false,
+                session_values: vec![],
             }),
             Default::default(),
         );
@@ -16865,6 +16875,233 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// The second version of the pattern has another request, which takes the
+    /// number of the first one in the lock.
+    #[tokio::test]
+    async fn an_answer_belongs_to_the_version_that_sent_its_request() -> HostResult<()> {
+        // The save comes before the request is sent, or while the sink holds it.
+        for held in [false, true] {
+            check_answer_after_save(held).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_answer_after_save(held: bool) -> HostResult<()> {
+        use crate::connectors::{Connector, Delivery, Frame, Registry, Reply, SinkBinding};
+        use commonfabric_core_compiler::{CompileResponse, LockMode, PlanLock, compile_in_process};
+        use commonfabric_core_exec::outbox::SinkSpec;
+        use commonfabric_core_ir::{identity::SiteId, plan};
+        use commonfabric_core_store::{
+            events::EventTarget,
+            labels::{Grant, LabelStore},
+            log::read_batch,
+        };
+        use tokio::sync::mpsc;
+
+        type Sent = (u8, String, mpsc::Sender<Frame>);
+        struct Service(u8, mpsc::UnboundedSender<Sent>);
+        impl Connector for Service {
+            fn sink_id(&self) -> [u8; 32] {
+                [self.0; 32]
+            }
+            fn accepts(&self, _: &[u8]) -> bool {
+                true
+            }
+            fn decodes(&self, _: &[u8]) -> bool {
+                true
+            }
+            fn send(&mut self, delivery: Delivery<'_>) -> Reply {
+                let (answer, frames) = mpsc::channel(1);
+                let text = String::from_utf8_lossy(delivery.bytes);
+                let urls = ["/save", "/audit"];
+                let url = urls.into_iter().find(|url| text.contains(url)).unwrap();
+                self.1.send((self.0, url.into(), answer)).unwrap();
+                Reply::Deferred(frames)
+            }
+        }
+
+        const SAVE: &str = r#"fetch({method:"POST",url:"/save",body:"one",sink:"save"});"#;
+        const AUDIT: &str = r#"fetch({method:"POST",url:"/audit",body:"two",sink:"save"});"#;
+        let code = |requests: &str| {
+            format!(
+                r#"import {{pattern,handler,fetch,type PatternState,type Default}} from "@commonfabric/pattern-language";
+interface State {{sent:Default<number,0>}}
+const send=handler<void,State>((_,s)=>{{s.sent+=1;{requests}}});
+export const Letter=pattern((s:PatternState<State>)=>({{send:send(s),sent:s.sent}}));"#
+            )
+        };
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let (mut request, compiled) = compile_rules(&code(SAVE));
+        let first = (request.clone(), compiled);
+        let mut space = RuleSpace::install_compiled(&directory, &peer, 3, first, |_| {}).await?;
+
+        // The author gives the number of the request to the new one. An answer
+        // to the first version could then reach the wrong receiver.
+        request.modules = [("main.tsx".into(), code(&format!("{AUDIT}{SAVE}")))].into();
+        let lock = space.lock.to_json().unwrap().replace("%2Fsave", "%2Faudit");
+        request.lock = Some(PlanLock::parse(&lock).unwrap());
+        request.lock_mode = LockMode::Update;
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = compile_in_process(&request)
+        else {
+            panic!("the second version compiles")
+        };
+        let next = plan::decode_executable(&compiled.plan_bytes)?;
+        let (&old, _) = space.plan.effects.iter().next().unwrap();
+        let (&added, _) = next.effects.iter().find(|(id, _)| **id != old).unwrap();
+        assert!(next.effects.contains_key(&old));
+
+        let (sent, mut requests) = mpsc::unbounded_channel();
+        let mut registry = Registry::default();
+        let mut register = |n: u8, sites: &[(plan::PlanHash, plan::EffectId, u8)]| {
+            let spec = SinkSpec {
+                sink_id: [n; 32],
+                ceiling: vec![],
+                integrity: vec![],
+                response_confidentiality: vec![],
+                repeatable: false,
+                idempotent: true,
+                max_retries: 0,
+                max_response_bytes: 4096,
+            };
+            let binding = |&(plan, effect, site): &(_, _, u8)| SinkBinding {
+                plan,
+                effect,
+                name: "save".into(),
+                site: SiteId([site; 32]),
+                grant: [n; 32],
+                lifetime: std::time::Duration::from_secs(60),
+                demand_installer: None,
+            };
+            let bindings = sites.iter().map(binding).collect();
+            registry.register(spec, Service(n, sent.clone()), bindings)
+        };
+        // The sink 7 is for `/save`, and the sink 8 for `/audit`.
+        let (before, after) = (
+            plan::PlanHash(space.hash),
+            plan::PlanHash(compiled.plan_hash),
+        );
+        register(7, &[(before, old, 1), (after, added, 2)])?;
+        register(8, &[(after, old, 3)])?;
+
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        turn.slot.live.as_mut().unwrap().application.effects = Arc::new(registry);
+        space.edit(shared, &mut turn, |store| {
+            let grant = |n: u8| Grant {
+                id: [n; 32],
+                kind: "send".into(),
+                resource: [n; 32],
+                grantee: commonfabric_core_kernel::Atom::User(crate::auth::did(
+                    &peer.session.principal.0,
+                )),
+                deadline: None,
+            };
+            Ok(LabelStore::open(store)?.write(store, |tx| {
+                [7, 8]
+                    .into_iter()
+                    .try_for_each(|n| tx.record_grant(grant(n)))
+            })?)
+        })?;
+        space.submit(shared, &mut turn, 1, &peer, "send")?;
+
+        let mut waiting = None;
+        if held {
+            shared.deliver(turn);
+            waiting = Some(requests.recv().await.unwrap());
+            turn = shared.turn(space.id).await.unwrap();
+        }
+        let live = turn.slot.live.as_mut().unwrap();
+        live.save_system(peer.session, next.header.lineage, request, compiled)?;
+        space.edit(shared, &mut turn, |_| Ok(()))?;
+        let instance = commonfabric_core_ir::identity::Id::from_bytes(space.instance);
+        let live = turn.slot.live.as_ref().unwrap();
+        let running = live.core.store().read(|s| s.instance(instance))?;
+        assert_eq!(running.unwrap().plan, after);
+        shared.deliver(turn);
+
+        let (sink, url, answer) = match waiting {
+            Some(waiting) => waiting,
+            None => requests.recv().await.unwrap(),
+        };
+        assert_eq!((sink, url.as_str()), (7, "/save"));
+        answer.send(Frame::End(Ok(b"done".to_vec()))).await?;
+        // The answers that the space has taken, when no task is left.
+        let limit = std::time::Duration::from_secs(60);
+        let settled = async || -> HostResult<Vec<_>> {
+            shared.tasks.close();
+            tokio::time::timeout(limit, shared.tasks.wait()).await?;
+            shared.tasks.reopen();
+            let turn = shared.turn(space.id).await.unwrap();
+            let live = turn.slot.live.as_ref().unwrap();
+            let events = live.core.store().read(|s| {
+                let head = s.image_positions()?;
+                let mut events = vec![];
+                for batch in 1..=head.batch {
+                    let batch = read_batch(s, head.generation, batch)?;
+                    events.extend(batch.into_iter().flat_map(|batch| batch.events));
+                }
+                Ok(events)
+            })?;
+            let receivers = [&space.plan, &next].map(|plan| {
+                let targets = plan.effects.values().map(|effect| {
+                    EventTarget {
+                        instance: space.instance,
+                        handler: effect.receiver.0,
+                        owning_row: None,
+                    }
+                    .encode()
+                });
+                targets.collect::<Vec<_>>()
+            });
+            let receivers = receivers.concat();
+            let answers = events.into_iter();
+            Ok(answers.filter(|e| receivers.contains(&e.target)).collect())
+        };
+        let answers = settled().await?;
+        let [answer] = answers.as_slice() else {
+            panic!("{answers:?}")
+        };
+        // It runs in no other version. The function that receives it is empty.
+        assert!(!answer.outcome.applied(), "{answer:?}");
+        assert_eq!(answer.plan_hash, before.0);
+        assert_eq!(answer.principal, peer.session.principal.0);
+
+        // Events that come later run in the second version, also one from a page
+        // that still shows the first. Each request goes to its own sink.
+        for (event, hash) in [(2, before), (3, after)] {
+            space.hash = hash.0;
+            let mut turn = shared.turn(space.id).await.unwrap();
+            space.submit(shared, &mut turn, event, &peer, "send")?;
+            shared.deliver(turn);
+            let mut seen = vec![];
+            for _ in 0..2 {
+                let (sink, url, answer) = requests.recv().await.unwrap();
+                answer.send(Frame::End(Ok(b"done".to_vec()))).await?;
+                seen.push((sink, url));
+            }
+            seen.sort();
+            assert_eq!(seen, [(7, "/save".into()), (8, "/audit".into())]);
+        }
+        let answers = settled().await?;
+        assert_eq!(answers.len(), 5);
+        for answer in &answers[1..] {
+            assert!(answer.outcome.applied(), "{answer:?}");
+            assert_eq!(answer.plan_hash, after.0);
+        }
+        Ok(())
+    }
+
     async fn check_local_retry(case: LocalRetry, call: Call) -> HostResult<()> {
         let restart = matches!(case, LocalRetry::Restart | LocalRetry::Legacy);
         use commonfabric_core_store::{members::Subject, schema::Value};
@@ -18168,6 +18405,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                     held_plan_hashes: vec![],
                     positions: None,
                     include_changes: false,
+                    session_values: vec![],
                 }))?;
                 assert!(matches!(
                     ServerMessage::decode(&output.try_recv()?.0)?,
@@ -18843,6 +19081,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         };
         let mut demand = Demand::new(
             &live,

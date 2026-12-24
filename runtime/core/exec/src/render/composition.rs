@@ -585,8 +585,9 @@ impl Frame<'_> {
                 display: request.display.clone(),
             };
             let mut world = std::borrow::Cow::Borrowed(child.world);
-            for (id, datum) in &inputs {
+            for (id, datum) in inputs.iter_mut() {
                 let input = plan.inputs.get(id).ok_or(Refusal::InvalidInput)?;
+                *datum = crate::eval::with_presence(plan, input.ty, datum.clone());
                 crate::eval::types::check(plan, input.ty, datum).inspect_err(|_| {
                     cfc::Cause::ChildInput.refused();
                 })?;
@@ -594,18 +595,30 @@ impl Frame<'_> {
                     world.to_mut().inputs.remove(id);
                 }
             }
-            if !inputs.is_empty() {
-                for (query, def) in &plan.queries {
-                    for parameter in &def.parameters {
-                        if let ParameterSource::Input { input } = parameter.source
-                            && let Some(value) = inputs.get(&input)
+            // Only a server can answer a wish. Where nothing binds the wish of a
+            // child, each expression that uses it fails by itself (LANG-114).
+            let unanswered = Datum::new(
+                Value::Reason(UnavailableReason::Error),
+                self.labels.public(),
+            );
+            for (query, def) in &plan.queries {
+                for parameter in &def.parameters {
+                    let ParameterSource::Input { input } = parameter.source else {
+                        continue;
+                    };
+                    let value = match inputs.get(&input) {
+                        Some(value) => value,
+                        None if plan.inputs[&input].wish.is_some()
+                            && !world.inputs.contains_key(&input) =>
                         {
-                            world
-                                .to_mut()
-                                .query_parameters
-                                .insert((*query, parameter.id), value.clone());
+                            &unanswered
                         }
-                    }
+                        None => continue,
+                    };
+                    world
+                        .to_mut()
+                        .query_parameters
+                        .insert((*query, parameter.id), value.clone());
                 }
             }
             let bindings = PlanTable::new();

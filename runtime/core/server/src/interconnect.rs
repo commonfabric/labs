@@ -1235,6 +1235,11 @@ pub trait InterconnectGate: Send + Sync + 'static {
     ///   space, allowing deferred local work to stop waiting after
     ///   [`admit_local`](Self::admit_local) returns
     ///   [`GateRefusal::GateClosed`] with `current: None`.
+    ///
+    /// When a space leaves this host, this must return its new location before
+    /// the gate forgets the space. With [`SpaceLocation::Unknown`], readers on
+    /// other servers are refused as if the space did not exist, and hide its
+    /// values for at least a [`LEASE`](crate::peer_protocol::consumer::LEASE).
     fn space_location(&self, space: &str) -> SpaceLocation {
         if self.known_remote(space) {
             SpaceLocation::Elsewhere
