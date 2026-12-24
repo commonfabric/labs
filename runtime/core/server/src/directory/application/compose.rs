@@ -597,7 +597,10 @@ impl Live {
         Some(turn)
     }
 
-    fn acquire_source(&self, space: Space) -> Option<(super::super::create::Turn, bool)> {
+    pub(super) fn acquire_source(
+        &self,
+        space: Space,
+    ) -> Option<(super::super::create::Turn, bool)> {
         let worker = &self.application;
         worker.remote_dependencies.borrow_mut().insert(space);
         let directory = worker.directory.upgrade()?;

@@ -1267,6 +1267,23 @@ pub(super) fn issue_writers(
     Ok(writers)
 }
 
+/// Gives up the pin of an event that has to wait, so that a later cause can
+/// send the event if this one never does.
+pub(super) fn unpin_issue(database: &Path, cause: i64, target: EventTarget) -> HostResult<()> {
+    let mut db = space_writer(database)?;
+    let tx = db.transaction()?;
+    let key = target.encode();
+    if tx.execute(
+        "DELETE FROM queued_issues WHERE target=? AND cause=?",
+        params![key, cause],
+    )? == 1
+    {
+        tx.execute("DELETE FROM issue_writers WHERE target=?", [key])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 // A refused commit has no materialized marker. Keep the writer pin so
 // another scan cannot retry the same key under a different principal.
 pub(super) fn materialized_issue(database: &Path, target: EventTarget) -> HostResult<()> {

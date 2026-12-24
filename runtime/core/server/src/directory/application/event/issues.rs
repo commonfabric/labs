@@ -334,13 +334,7 @@ impl Live {
     ) -> HostResult<(Self, Option<u64>, BTreeSet<SpaceId>)> {
         let writer = &cause.writer;
         let actor = writer.actor;
-        if !current
-            || !self.core.role(actor).is_some_and(Role::can_write)
-            || (writer.session.is_some() && peer.is_none())
-            || peer.is_some_and(|p| {
-                !p.access(&self).is_some_and(Role::can_write) || p.verified.live(now()).is_err()
-            })
-        {
+        if !current || !self.admits_cause(writer, peer) {
             let mut targets = self.core.store().queued_issues(cause.id)?;
             if targets.is_empty() {
                 targets.push(EventTarget {
@@ -406,19 +400,28 @@ impl Live {
         Ok((self, retry, busy))
     }
 
+    /// Whether a change that `writer` made in another space runs rules here.
+    /// `peer` is the session that made it, while that session is open.
+    pub(in crate::directory) fn admits_cause(
+        &self,
+        writer: &RuleWriter,
+        peer: Option<&Peer>,
+    ) -> bool {
+        self.core.role(writer.actor).is_some_and(Role::can_write)
+            && (writer.session.is_none() || peer.is_some())
+            && peer.is_none_or(|p| {
+                p.access(self).is_some_and(Role::can_write) && p.verified.live(now()).is_ok()
+            })
+    }
+
     /// Whether an evaluation has to wait for one of the `busy` spaces. A space
-    /// that this server does not hold stays unavailable for it.
+    /// that the gate refuses is unavailable for it.
     fn waits(&self, remote: &mut Remote<'_>, busy: &BTreeSet<SpaceId>) -> bool {
-        use crate::interconnect::GateRefusal;
         let Some(directory) = self.application.directory.upgrade() else {
             return false;
         };
         let mut waits = busy.clone();
-        waits.retain(|&space| {
-            let admitted = directory.admit_local(space);
-            !remote.held.contains(&space)
-                && !matches!(admitted, Err(GateRefusal::GateClosed { current: None }))
-        });
+        waits.retain(|space| !remote.held.contains(space) && directory.admit_local(*space).is_ok());
         let waiting = !waits.is_empty();
         remote.busy.append(&mut waits);
         waiting
@@ -920,6 +923,11 @@ impl Live {
                         {
                             self.application.reserved()?.release(&entry);
                             *used -= 1;
+                            crate::directory::restore::unpin_issue(
+                                self.core.store().path(),
+                                remote.cause,
+                                target,
+                            )?;
                             break;
                         }
                         self.application.busy_sources.get_mut().extend(busy);

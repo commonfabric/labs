@@ -1156,8 +1156,9 @@ fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
 pub(super) struct Waves {
     pub epoch: u64,
     pub reserved: BTreeMap<SpaceId, Arc<CancellationToken>>,
-    /// The queued rules that a wave runs, retries later, or failed to run.
-    owned: BTreeSet<i64>,
+    /// The queued rules that a wave runs, retries later, or failed to run, with
+    /// the session of the writer.
+    owned: BTreeMap<i64, Weak<Peer>>,
     /// The writer's session for each rule that a fenced space kept from
     /// running, to resume it while that session lasts.
     stalled: BTreeMap<i64, Weak<Peer>>,
@@ -2815,10 +2816,11 @@ impl Shared {
             let pending = self.catalog.pending_rules(None)?;
             // An unmount removes queued rules without a wave.
             let queued: BTreeSet<_> = pending.iter().map(|item| item.id).collect();
-            waves.owned.retain(|id| queued.contains(id));
+            waves.owned.retain(|id, _| queued.contains(id));
             waves.stalled.retain(|id, _| queued.contains(id));
             for item in pending {
-                if !waves.owned.contains(&item.id) && !cuts.iter().any(|(c, _)| *c == item.cut) {
+                if !waves.owned.contains_key(&item.id) && !cuts.iter().any(|(c, _)| *c == item.cut)
+                {
                     let peer = waves.stalled.get(&item.id).and_then(Weak::upgrade);
                     cuts.push((item.cut, peer));
                 }
@@ -2848,7 +2850,7 @@ impl Shared {
         let mut waves = self.waves.lock().unwrap();
         let mut pending = self.catalog.pending_rules(Some(cut))?;
         if stalled {
-            pending.retain(|item| !waves.owned.contains(&item.id));
+            pending.retain(|item| !waves.owned.contains_key(&item.id));
         }
         if pending.is_empty() {
             return Ok(());
@@ -2914,7 +2916,8 @@ impl Shared {
         let prior = waves.reserve(&participants, &token);
         let owned: Vec<_> = pending.iter().map(|item| item.id).collect();
         for id in &owned {
-            waves.owned.insert(*id);
+            let session = peer.as_ref().map(Arc::downgrade).unwrap_or_default();
+            waves.owned.insert(*id, session);
             waves.stalled.remove(id);
         }
         let directory = self.clone();
@@ -3256,17 +3259,25 @@ impl Shared {
         turn: RuleTurn,
         held: &BTreeSet<SpaceId>,
     ) -> HostResult<(Live, BTreeSet<SpaceId>)> {
-        let writer = &turn.cause.writer;
-        let peer = turn
-            .peer
-            .as_deref()
-            .filter(|p| RuleWriter::new(p.session.principal, Some(p)) == *writer);
-        let _use = self.authority.read().expect("authority turn");
+        fn session<'a>(peer: Option<&'a Arc<Peer>>, writer: &RuleWriter) -> Option<&'a Peer> {
+            peer.map(|p| &**p)
+                .filter(|p| RuleWriter::new(p.session.principal, Some(p)) == *writer)
+        }
         // The source can change while the rules wait for a turn. They then run
-        // for the later change, if its writer may write here.
+        // for the later change, if it can run rules here.
         let later = self.catalog.later_writers(&turn.cause)?;
-        let mut later = later.iter().map(|writer| live.core.role(writer.actor));
-        let current = turn.current && !later.any(|role| role.is_some_and(Role::can_write));
+        let peers: Vec<_> = {
+            let waves = self.waves.lock().unwrap();
+            let peer = |(id, _): &(i64, _)| waves.owned.get(id).and_then(Weak::upgrade);
+            later.iter().map(peer).collect()
+        };
+        let _use = self.authority.read().expect("authority turn");
+        let replaced = later
+            .iter()
+            .zip(&peers)
+            .any(|((_, writer), peer)| live.admits_cause(writer, session(peer.as_ref(), writer)));
+        let peer = session(turn.peer.as_ref(), &turn.cause.writer);
+        let current = turn.current && !replaced;
         let (live, retry, busy) =
             live.fire_space_issues(&turn.cause, peer, current, held, &self.policy)?;
         if let Some(at) = retry
@@ -3300,7 +3311,7 @@ impl Shared {
                 match turn.await {
                     Ok(refreshed) => return refreshed,
                     // The space has its inputs now. Its rules run again with
-                    // these turns too, so each attempt has more of them.
+                    // these turns too.
                     Err(busy) => spaces.extend(busy),
                 }
                 #[cfg(test)]
@@ -3335,15 +3346,13 @@ impl Shared {
                 let changed = directory.gate_changed(space);
                 match directory.admit_local(space) {
                     Ok(permit) => turn.permit = permit,
+                    // A rule runs without another space that the gate refuses.
+                    Err(_) if space != id && cause.is_some() => continue,
                     Err(refusal) => {
                         let closed_unknown = matches!(
                             refusal,
                             crate::interconnect::GateRefusal::GateClosed { current: None }
                         );
-                        // For a rule, a space that has left is unavailable.
-                        if closed_unknown && space != id && cause.is_some() {
-                            continue;
-                        }
                         if closed_unknown && directory.has_departed(space) {
                             return Err(Departed);
                         }
@@ -3377,6 +3386,7 @@ impl Shared {
                 return Ok(Failed);
             }
         };
+        held.retain(|space| turns.contains_key(space));
         let mut turn = turns.remove(&id).expect("target turn");
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -14675,10 +14685,16 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         /// A second person changes the board that the rule watches. In the
         /// space of the rule, this person has the role given here.
         Change(Role),
+        /// As above, and the session of the second person ends.
+        ChangeInEndedSession,
         /// The board is free. The rule's handler reads another space.
         HandlerReads,
+        /// As above, and a second person changes the board.
+        HandlerReadsThenChange,
         /// The rule's space also refers to a space, which leaves the server.
         Departure,
+        /// The rule's space also refers to a space, which is sealed for a move.
+        Seal,
     }
 
     /// Changes a board that the rule of another space watches, while other work
@@ -14709,11 +14725,11 @@ export const Watcher=pattern((s:PatternState<State>)=>{
  const send=note(s);
  const event=board!==undefined&&board.n>0?{n:board.n}:undefined;
  return {connect:connect(s),refer:refer(s),append:append(s),send,
- pending:once(send,event,board!==undefined?board.n:0).pending};
+ pending:once(send,event,"changed").pending};
 });"#;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, first, _out_a) = connect(&host);
-        let (_b, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let (lease, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
         let dir = tempfile::tempdir()?;
         let gate = Arc::new(LocationGate::default());
         for seed in [3, 8, 9] {
@@ -14751,8 +14767,10 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         let links = [
             Some(("connect", &board)),
             match case {
-                Meanwhile::HandlerReads => Some(("append", &other)),
-                Meanwhile::Departure => Some(("refer", &other)),
+                Meanwhile::HandlerReads | Meanwhile::HandlerReadsThenChange => {
+                    Some(("append", &other))
+                }
+                Meanwhile::Departure | Meanwhile::Seal => Some(("refer", &other)),
                 _ => None,
             },
         ];
@@ -14788,7 +14806,8 @@ export const Watcher=pattern((s:PatternState<State>)=>{
             Ok(shared.waves.lock().unwrap().reserved[&watcher.id].clone())
         };
         let mut wave = change(&mut turn, 7, &first)?;
-        if matches!(case, Meanwhile::HandlerReads | Meanwhile::Departure) {
+        let board_is_free = links[1].is_some();
+        if board_is_free {
             std::mem::swap(&mut turn, &mut occupied);
         }
         drop(occupied);
@@ -14799,13 +14818,23 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         let before = writers()?;
         match case {
             Meanwhile::Change(_) => wave = change(&mut turn, 8, &second)?,
-            Meanwhile::Departure => {
+            Meanwhile::ChangeInEndedSession => {
+                wave = change(&mut turn, 8, &second)?;
+                drop(lease);
+            }
+            Meanwhile::HandlerReadsThenChange => {
+                let mut turn = shared.turn(board.id).await.unwrap();
+                wave = change(&mut turn, 8, &second)?;
+            }
+            Meanwhile::Departure | Meanwhile::Seal => {
                 let name = crate::auth::did(&other.id);
                 gate.table.seal(&name);
-                gate.table.forget(&name);
-                gate.set_location(&name, crate::interconnect::SpaceLocation::Elsewhere);
+                if case == Meanwhile::Departure {
+                    gate.table.forget(&name);
+                    gate.set_location(&name, crate::interconnect::SpaceLocation::Elsewhere);
+                }
             }
-            _ => (),
+            Meanwhile::Nothing | Meanwhile::HandlerReads => (),
         }
         drop(turn);
         wave.cancelled().await;
@@ -14843,8 +14872,24 @@ export const Watcher=pattern((s:PatternState<State>)=>{
     }
 
     #[tokio::test]
+    async fn a_later_change_in_an_ended_session_does_not_take_the_place_of_a_rule() -> HostResult<()>
+    {
+        check_occupied_space(Meanwhile::ChangeInEndedSession, "first").await
+    }
+
+    #[tokio::test]
+    async fn an_event_whose_handler_waited_is_sent_for_the_last_change() -> HostResult<()> {
+        check_occupied_space(Meanwhile::HandlerReadsThenChange, "second").await
+    }
+
+    #[tokio::test]
     async fn a_rule_runs_when_a_space_that_it_waited_for_has_left() -> HostResult<()> {
         check_occupied_space(Meanwhile::Departure, "first").await
+    }
+
+    #[tokio::test]
+    async fn a_rule_runs_when_a_space_that_it_waited_for_is_sealed() -> HostResult<()> {
+        check_occupied_space(Meanwhile::Seal, "first").await
     }
 
     async fn check_local_retry(case: LocalRetry) -> HostResult<()> {
