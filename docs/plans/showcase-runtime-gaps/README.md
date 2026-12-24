@@ -16,7 +16,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 
 | # | Item | Id | Owner | Branch | Built | PR | Commit | Confirmed | Merged | Notes |
 | - | - | - | - | - | - | - | - | - | - | - |
-| 1 | Let every visitor in | SHOW-36 | Showcase builder | `claude/showcase-let-visitors-in` | ✅ | #10989 | `dd7a842f75` | ☐ | ☐ | handed over; nobody who is let in later had rows for `PerUser` values. The second cause is item 23 |
+| 1 | Let every visitor in | SHOW-36 | Showcase builder | `claude/showcase-let-visitors-in` | ✅ | #10989 | `dd7a842f75` | ✅ | ☐ | confirmed; merge current `main`, then merge it before #10901 |
 | 23 | A wish that does not fit leaves the rest of the page | SHOW-41 | Showcase builder | `claude/showcase-wish-misfit` | ✅ | #11056 | | ☐ | ☐ | in review, on top of #10989; decided: unavailable at its own place, not absent |
 | 24 | A page can wish for some of the fields of a record | SHOW-42 | | | ☐ | | | ☐ | ☐ | not started; after item 23. #10872 is merged |
 | 2 | Keep buttons working after an update that adds a field | SHOW-37 | Showcase builder | `claude/showcase-added-field` | ☐ | | | ☐ | ☐ | being checked on #10901, which replaces #10898; the case with a `PerUser` field on a root made with `--root` also needs item 1 |
@@ -127,12 +127,20 @@ all five visitors, the first included. This stops every pattern that is shared b
 - The second cause, an offer that exists and does not fit or cannot be read, is item 23.
 
 **Confirm.**
-- [ ] `1-new-visitors/main.tsx`: six new people open the page one after another, then all reload. Nobody is refused.
-- [ ] `profile-wish/` with `picture?: BlobRef` added to its profile: the same with six people, three with a profile and three
+- [x] `1-new-visitors/main.tsx`: six new people open the page one after another, then all reload. Nobody is refused.
+- [x] `profile-wish/` with `picture?: BlobRef` added to its profile: the same with six people, three with a profile and three
   without. The unchanged page belongs to item 23.
-- [ ] The server is restarted and all twelve open their page again.
-- [ ] Bar 42 without the script that stores values for people first: six new people get in.
-- [ ] One person's `PerUser` value is not visible to another in the page or with `cf read`.
+- [x] The server is restarted and all twelve open their page again.
+- [x] Bar 42 without the script that stores values for people first: six new people get in.
+- [x] One person's `PerUser` value is not visible to another in the page or with `cf read`.
+
+**Confirmed at `dd7a842f75`** with an optimized build, a new server and twelve people in Chrome, three of them with a profile.
+- Each page let every person in, one after another, and again after the server started anew. Bar 42 ran without its script.
+- People who may only read get in too.
+- A personal text is in its owner's page and `cf read` only. Four other people, among them the owner of the space, get the
+  default.
+- Control: `main` at `dec2a34013` refuses the second person on two of these pages. The fixed build then lets them in on the same
+  data, and a value stored before is kept.
 
 ### 23. A wish that does not fit leaves the rest of the page
 
