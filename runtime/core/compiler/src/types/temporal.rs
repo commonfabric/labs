@@ -287,7 +287,8 @@ pub(super) fn missing(name: &str) -> String {
     let instead = match name {
         "Now" => {
             ". A handler reads the time of its event with \
-             `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)`"
+             `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)`, and a view the \
+             start of a period with `time({ minutes: 15 })`"
         }
         "Duration" => ". Write a duration as a record, such as `{ days: 1 }`",
         _ => "",
