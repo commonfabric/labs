@@ -10,6 +10,9 @@ a record: archive it to `docs/history/plans/` following the procedure in
 
 ## Current plans
 
+- [A private shelf in the compiled row runtime](cf-shelf-row-runtime.md) is
+  the handover for `cf-shelf`: the display floor that is built (CLIENT-132),
+  the release by a person's gesture that is not, and what is still missing.
 - [Benchmarks for the Rust runtime](benchmarks.md) ranks the benchmarks to
   build after the switch and says how they run, how their timings stay
   comparable, and how a slowdown fails a check.
