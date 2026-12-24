@@ -8,11 +8,13 @@ import {
   type Deployment,
   type DeviceConnection,
   DeviceIdentity,
+  DirectoryBusy,
   ensurePersonalRoot,
   generateRecoveryPhrase,
   readKeyFile,
   type RecordStatement,
   registerHome,
+  resolveSettled,
   type RootPrompt,
   RowDisconnected,
   RowUnavailable,
@@ -87,7 +89,7 @@ function identityDialog(register: boolean, current?: string, renewing = false) {
   const words = element("p");
   const cancel = () => result.resolve(undefined);
   let entropy: Uint8Array | undefined;
-  let generated = false;
+  let method: "key" | "create" | "recover" = "key";
 
   /** Releases the previous screen's credentials before rendering another. */
   function clear() {
@@ -110,9 +112,11 @@ function identityDialog(register: boolean, current?: string, renewing = false) {
   }
 
   /** Keeps validation failures in the prompt so the user can correct them. */
-  function submit(phrase: string) {
+  function submit(phrase: string, action: "create" | "recover") {
     try {
-      result.resolve(signingKeyFromRecoveryPhrase(phrase));
+      const root = signingKeyFromRecoveryPhrase(phrase);
+      method = action;
+      result.resolve(root);
     } catch (error) {
       notice.textContent = error instanceof Error
         ? error.message
@@ -141,9 +145,7 @@ function identityDialog(register: boolean, current?: string, renewing = false) {
     const label = element("label");
     label.append(saved, " I've saved my recovery phrase");
     const confirm = button("Create identity & sign in", () => {
-      if (!saved.checked) return;
-      generated = true;
-      submit(words.textContent);
+      if (saved.checked) submit(words.textContent, "create");
     });
     confirm.disabled = true;
     confirm.className = "primary";
@@ -178,7 +180,7 @@ function identityDialog(register: boolean, current?: string, renewing = false) {
       input.setAttribute("aria-label", "24-word recovery phrase");
       const submitPhrase = button(
         "Sign in with passphrase",
-        () => submit(input.value),
+        () => submit(input.value, "recover"),
       );
       submitPhrase.className = "primary";
       screen(
@@ -294,8 +296,8 @@ function identityDialog(register: boolean, current?: string, renewing = false) {
   return {
     show,
     answer,
-    get generated() {
-      return generated;
+    get method() {
+      return method;
     },
   };
 }
@@ -314,7 +316,8 @@ export const promptRoot: RootPrompt = async () => {
  * (which advertises `"release-session"`), the enrollment handshake establishes
  * the personal space synchronously. On a distributed router, `Open` terminates
  * without creating storage, so a fresh sign-in probes the personal space and
- * falls back to `registerHome` before reconnecting.
+ * falls back to `registerHome` before reconnecting. The probe waits while the
+ * space is moving or waking, and throws `DirectoryBusy` if that takes too long.
  */
 export async function openEnrolledConnection(
   server: Deployment,
@@ -362,11 +365,12 @@ export async function openEnrolledConnection(
   if (!renewing && !opened.welcome.offers?.includes("release-session")) {
     let personalSpaceMissing = false;
     try {
-      const resolved = await opened.driver.resolve(
+      const resolved = await resolveSettled(
+        opened.driver,
         `cf://${server.base.host}/${candidate.principal}/~space`,
       );
-      personalSpaceMissing = resolved.kind === "notFound" ||
-        resolved.kind === "unavailable";
+      if (resolved.kind === "unavailable") throw new DirectoryBusy();
+      personalSpaceMissing = resolved.kind === "notFound";
     } catch (error) {
       if (
         error instanceof RowUnavailable ||
@@ -475,7 +479,11 @@ export function deviceLogin(
   ) {
     let connection: DeviceConnection | undefined;
     try {
-      const current = await DeviceIdentity.restore(localStorage, now);
+      const current = await DeviceIdentity.restore(
+        localStorage,
+        now,
+        server.identity,
+      );
       const renewing = !!current && pending.kind === "absent";
       if (renewing && !current.needsRenewal) {
         return { device: current, connection };
@@ -485,13 +493,14 @@ export function deviceLogin(
       pending = { kind: "absent" };
       const root = await active.answer;
       if (!root) return;
-      const generated = active.generated;
+      const method = active.method;
       if (renewing && root.did !== current.principal) {
         throw new Error("Renew access with the original identity.");
       }
       const device = await DeviceIdentity.link(
         localStorage,
         () => Promise.resolve(root),
+        server.identity,
         { lifetimeMs: browserGrantLifetimeMs },
         record,
         now,
@@ -504,14 +513,19 @@ export function deviceLogin(
               renewing,
               {
                 end,
-                firstView: generated ? undefined : firstView?.(candidate),
+                firstView: method === "key" && !current?.initialPersona
+                  ? firstView?.(candidate)
+                  : undefined,
               },
             );
+            // Imported keys can open their first view before Home responds.
+            if (renewing) return current.initialPersona;
+            if (method === "key") return;
             return await initialProfile(
               server,
               candidate,
               connection,
-              generated,
+              method === "create",
             );
           },
         },
@@ -539,7 +553,11 @@ export function deviceLogin(
       remember = { server, record };
       const signed = await signIn(server, record, end, firstView);
       if (signed) return signed;
-      const device = await DeviceIdentity.restore(localStorage, now);
+      const device = await DeviceIdentity.restore(
+        localStorage,
+        now,
+        server.identity,
+      );
       if (!device) throw new Error("Sign-in canceled");
       return { device, connection: undefined };
     },

@@ -33,11 +33,11 @@ use commonfabric_core_abi::{
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, PlanHash, SubPlanTarget, TemplateNode, ViewId, decode_executable, decode_plan,
-    encode_executable, executable_hash,
+    ExecutablePlan, LineageId, PlanHash, SubPlanTarget, TemplateNode, ViewId, decode_executable,
+    decode_plan, encode_executable, executable_hash,
 };
 use commonfabric_core_store::binding::Store;
-use commonfabric_core_verify::InstalledPlan;
+use commonfabric_core_verify::{InstalledPlan, PlanRejection};
 use hyper::server::conn::http1;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
@@ -57,6 +57,10 @@ use crate::{
     HostResult,
     auth::{Auth, PROTOCOL, hex},
     compile::{CompileConfig, CompileError, CompilePool},
+    directory::files::Location,
+    exec_core::lookups,
+    page_policy,
+    plans::verified::{PlanAsset, SpacePlans, configured, intact},
     protocol::{ClientMessage, DecodeError, MAX_FRAME_BYTES},
 };
 
@@ -72,39 +76,33 @@ const LINGER_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Verified plans and their dependencies for an embedded execution core.
 #[derive(Default)]
 pub struct PlanAssets {
-    pub(crate) entries: BTreeMap<PlanHash, PlanAsset>,
-    order: Vec<PlanHash>,
-    libraries: BTreeSet<PlanHash>,
-    registered: BTreeSet<PlanHash>,
+    pub(crate) entries: BTreeMap<PlanHash, Arc<PlanAsset>>,
+    pub(crate) order: Vec<PlanHash>,
+    pub(crate) libraries: BTreeSet<PlanHash>,
+    pub(crate) registered: BTreeSet<PlanHash>,
+    /// The plans that a directory runs instances of and this build refuses.
+    pub(crate) refused: BTreeMap<PlanHash, LineageId>,
 }
 
-/// The configured providers are recorded before verification classifies
-/// same-lineage imports as libraries.
-pub(crate) struct RetainedPlans {
-    root: PlanHash,
-    providers: BTreeSet<PlanHash>,
-    assets: Arc<PlanAssets>,
+/// A plan on its way into a [`PlanAssets`].
+enum Pending {
+    Verified(Arc<PlanAsset>),
+    Decoded(Vec<u8>, Box<ExecutablePlan>),
 }
 
-impl RetainedPlans {
-    pub(crate) fn for_root(&self, root: PlanHash) -> Option<Arc<PlanAssets>> {
-        (self.root == root).then(|| self.assets.clone())
+impl Pending {
+    fn executable(&self) -> &ExecutablePlan {
+        match self {
+            Self::Verified(plan) => plan,
+            Self::Decoded(_, plan) => plan,
+        }
     }
-}
 
-pub(crate) struct PlanAsset {
-    pub(crate) bytes: Bytes,
-    pub(crate) installed: InstalledPlan,
-    executable: std::sync::OnceLock<Arc<ExecutablePlan>>,
-}
-
-impl PlanAsset {
-    /// Keeps the directory's shared executable alive for the lifetime of its verification.
-    pub(crate) fn executable(&self, bytes: &[u8]) -> Option<Arc<ExecutablePlan>> {
-        (self.bytes.as_ref() == bytes).then(|| {
-            self.executable
-                .get_or_init(|| Arc::new(self.installed.verified().executable().clone()))
-                .clone()
+    fn imports(&self) -> impl Iterator<Item = PlanHash> {
+        let plans = &self.executable().sub_plans;
+        plans.values().filter_map(|sub| match sub.target {
+            SubPlanTarget::Plan { hash } => Some(hash),
+            SubPlanTarget::Reference { .. } => None,
         })
     }
 }
@@ -146,7 +144,55 @@ impl Manifest {
     }
 }
 
+/// Finds a plan that the store keeps only with a release or in the installation
+/// descriptor of a visited lineage, or that only a branch has.
+#[derive(Default)]
+struct Links {
+    lineages: Vec<LineageId>,
+    imports: Vec<Vec<u8>>,
+}
+
+impl Links {
+    fn find(
+        &mut self,
+        store: &Store,
+        hash: PlanHash,
+        plans: &SpacePlans,
+    ) -> HostResult<Option<Vec<u8>>> {
+        for lineage in self.lineages.drain(..) {
+            if let Some(bytes) = store.installation(lineage)? {
+                self.imports
+                    .extend(crate::exec_core::install::imports(&bytes)?);
+            }
+        }
+        for data in &self.imports {
+            if plans.verified(hash, data).is_some() {
+                return Ok(Some(data.clone()));
+            }
+        }
+        if let Ok(Some(bytes)) =
+            commonfabric_core_exec::space_instance::following::release_bytes(store, hash)
+        {
+            return Ok(Some(bytes));
+        }
+        for data in &self.imports {
+            if intact(hash, data) {
+                return Ok(Some(data.clone()));
+            }
+        }
+        Ok(None)
+    }
+}
+
 impl PlanAssets {
+    /// Describes the parts of `plan`, whose imports are here.
+    pub(crate) fn parts(&self, plan: &ExecutablePlan) -> lookups::Parts {
+        lookups::in_parts(plan, |hash| {
+            let part = self.entries.get(&hash)?;
+            Some((&***part, &part.parts))
+        })
+    }
+
     /// Loads compiled plan files, resolving imports against the supplied files.
     pub fn load(paths: &[PathBuf]) -> HostResult<Self> {
         Self::with_libraries(paths, &[])
@@ -231,59 +277,79 @@ impl PlanAssets {
                     paths.push((resolve(hash), Some(hash)));
                 }
             }
-            pending.insert(hash, (bytes, executable));
+            pending.insert(hash, Pending::Decoded(bytes, executable.into()));
         }
-        Self::verify(assets, pending)
+        Self::verify(assets, pending, None)
     }
 
+    /// Verifies the decoded plans after their imports. A plan of a space that
+    /// this build refuses stays out, with every plan that links it. A refused
+    /// plan of a catalog is an error.
     fn verify(
         mut assets: Self,
-        mut pending: BTreeMap<PlanHash, (Vec<u8>, ExecutablePlan)>,
+        mut pending: BTreeMap<PlanHash, Pending>,
+        space: Option<&SpacePlans>,
     ) -> HostResult<Self> {
+        let refusal = |hash| space.and_then(|plans| plans.refusal(hash));
         while !pending.is_empty() {
             let ready = pending
                 .iter()
-                .find(|(_, (_, executable))| {
-                    executable.sub_plans.values().all(|sub| match sub.target {
-                        SubPlanTarget::Plan { hash } => assets.entries.contains_key(&hash),
-                        SubPlanTarget::Reference { .. } => true,
-                    })
+                .find(|(_, plan)| {
+                    plan.imports()
+                        .all(|hash| assets.entries.contains_key(&hash) || refusal(hash).is_some())
                 })
                 .map(|(&hash, _)| hash)
                 .ok_or("An installed plan has an unresolved import")?;
-            let (bytes, executable) = pending.remove(&ready).expect("ready plan exists");
-            let mut imports: Vec<_> = executable
-                .sub_plans
-                .values()
-                .filter_map(|sub| match sub.target {
-                    SubPlanTarget::Plan { hash } => Some(hash),
-                    SubPlanTarget::Reference { .. } => None,
-                })
-                .collect();
+            let plan = pending.remove(&ready).expect("ready plan exists");
+            let mut imports: Vec<_> = plan.imports().collect();
             imports.sort_unstable();
             imports.dedup();
+            let (bytes, executable) = match plan {
+                Pending::Verified(asset) => {
+                    assets.order.push(ready);
+                    assets.entries.insert(ready, asset);
+                    continue;
+                }
+                Pending::Decoded(bytes, executable) => (bytes, executable),
+            };
+            if let Some(plans) = space
+                && let Some((import, reason)) = imports
+                    .iter()
+                    .find_map(|&hash| Some((hash, refusal(hash)?)))
+            {
+                plans.refuse_importer(ready, import, reason);
+                continue;
+            }
             let imports: Vec<_> = imports
                 .iter()
-                .map(|hash| &assets.entries[hash].installed)
+                .map(|hash| &*assets.entries[hash].installed)
                 .collect();
             #[cfg(feature = "measure")]
             crate::directory::measurement::record(
                 crate::directory::measurement::Observation::PlanVerification,
             );
-            let installed = InstalledPlan::install_with_imports(
+            let installed = match InstalledPlan::install_with_imports(
                 &encode_executable(&executable)?,
                 ready,
                 &imports,
-            )?;
-            assets.order.push(ready);
-            assets.entries.insert(
-                ready,
-                PlanAsset {
-                    bytes: Bytes::from(bytes),
-                    executable: Default::default(),
-                    installed,
+            ) {
+                Ok(installed) => installed,
+                Err(reason) => match space {
+                    Some(plans) if reason != PlanRejection::HashMismatch => {
+                        plans.refuse(ready, reason);
+                        continue;
+                    }
+                    _ => return Err(reason.into()),
                 },
-            );
+            };
+            let parts = assets.parts(installed.verified().executable());
+            let asset = PlanAsset::new(bytes.into(), installed, parts);
+            let asset = match space {
+                Some(plans) => plans.keep(ready, asset),
+                None => Arc::new(asset),
+            };
+            assets.order.push(ready);
+            assets.entries.insert(ready, asset);
         }
         for (&hash, asset) in &assets.entries {
             let plan = asset.installed.verified().executable();
@@ -326,8 +392,10 @@ impl PlanAssets {
         if replacements.is_empty() {
             return Ok(self.clone());
         }
-        let mut next = Self::default();
-        let pending = BTreeMap::new();
+        let mut next = Self {
+            refused: self.refused.clone(),
+            ..Default::default()
+        };
         let mut stack = Vec::new();
         for (&hash, _) in self.installed_plans() {
             let version = *replacements.get(&hash).unwrap_or(&hash);
@@ -337,20 +405,36 @@ impl PlanAssets {
             }
             stack.push(version);
         }
-        self.hydrate(store, next, stack, pending)
+        let plans = SpacePlans::default();
+        let next = self.hydrate(
+            store,
+            next,
+            stack.clone(),
+            Links::default(),
+            &plans,
+            &mut BTreeSet::new(),
+        )?;
+        match stack.into_iter().find_map(|hash| plans.refusal(hash)) {
+            Some(reason) => Err(reason.into()),
+            None => Ok(Arc::new(next)),
+        }
     }
 
     /// Resolves the live top-level plans and their imports at the writer cut.
+    /// The plans that this build refuses are named in `refused`.
     pub(crate) fn directory(
         space: &commonfabric_core_exec::space_instance::SpaceInstance,
         root: Option<commonfabric_core_store::instances::Instance>,
+        retained: &SpacePlans,
     ) -> HostResult<Arc<Self>> {
         let store = space.store();
         let root =
             root.filter(|row| crate::exec_core::install::primary(space, row.lineage, row.plan));
         let mut plans = BTreeMap::<PlanHash, BTreeSet<Id>>::new();
+        let mut lineages = BTreeMap::new();
         if let Some(row) = root {
             plans.entry(row.plan).or_default().insert(row.id);
+            lineages.insert(row.plan, row.lineage);
         }
         store.read(|snapshot| {
             for view in space.rule_instances().filter(|v| v.owning_row.is_none()) {
@@ -358,137 +442,144 @@ impl PlanAssets {
                     && crate::exec_core::install::primary(space, row.lineage, row.plan)
                 {
                     plans.entry(row.plan).or_default().insert(row.id);
+                    lineages.insert(row.plan, row.lineage);
                 }
             }
             Ok(())
         })?;
-        Self::load_plans(store, root.map(|r| r.plan), &mut None, Some(plans))
+        if plans.is_empty() {
+            return Err("Missing directory plan".into());
+        }
+        let mut next = Self::default();
+        let mut stack: Vec<_> = plans.keys().copied().collect();
+        for row in configured(store)? {
+            // The store still has the instance of a removed root.
+            if Some(row.plan) == root.map(|r| r.plan) || space.removed_instance(row.id) {
+                continue;
+            }
+            stack.push(row.plan);
+            lineages.insert(row.plan, row.lineage);
+            next.registered.insert(row.plan);
+            // A configured library receives its arguments from its parent.
+            // Only an independent instance of that plan also needs a root.
+            if let Some(ids) = plans.get_mut(&row.plan) {
+                ids.remove(&row.id);
+            }
+        }
+        // The descriptor of a refused root can hold an import that another
+        // plan needs.
+        let links = Links {
+            lineages: lineages.values().copied().collect(),
+            ..Default::default()
+        };
+        let mut current = BTreeSet::new();
+        let mut assets =
+            Self::default().hydrate(store, next, stack, links, retained, &mut current)?;
+        lineages.retain(|hash, _| !assets.entries.contains_key(hash));
+        assets.refused = lineages;
+        // A live instance can also supply an import to another root.
+        assets
+            .libraries
+            .retain(|id| plans.get(id).is_none_or(BTreeSet::is_empty));
+        Ok(Arc::new(assets))
     }
 
     pub(crate) fn from_store(store: &Store, root: PlanHash) -> HostResult<Arc<Self>> {
-        Self::load_retained(store, root, &mut None)
+        SpacePlans::default().imports(store, root)
     }
 
-    pub(crate) fn load_retained(
+    /// Resolves a root and the configured providers with all of their imports.
+    /// `current` names the plans whose stored bytes need no new comparison, and
+    /// `private` holds the bytes of plans that the store may lack. A refused
+    /// root is an error. A refused provider only stays out.
+    pub(crate) fn linked(
         store: &Store,
         root: PlanHash,
-        cache: &mut Option<RetainedPlans>,
-    ) -> HostResult<Arc<Self>> {
-        Self::load_plans(store, Some(root), cache, None)
-    }
-
-    fn load_plans(
-        store: &Store,
-        root: Option<PlanHash>,
-        cache: &mut Option<RetainedPlans>,
-        mut directory: Option<BTreeMap<PlanHash, BTreeSet<Id>>>,
-    ) -> HostResult<Arc<Self>> {
-        let mut next = Self::default();
-        let mut stack: Vec<_> = match &directory {
-            Some(plans) => plans.keys().copied().collect(),
-            None => root.into_iter().collect(),
+        registered: BTreeSet<PlanHash>,
+        plans: &SpacePlans,
+        current: &mut BTreeSet<PlanHash>,
+        private: Vec<Vec<u8>>,
+    ) -> HostResult<Self> {
+        let stack = [root].into_iter().chain(registered.clone()).collect();
+        let next = Self {
+            registered,
+            ..Default::default()
         };
-        if stack.is_empty() {
-            return Err("Missing directory plan".into());
+        let known = Self {
+            entries: plans.on_branch(root),
+            ..Default::default()
+        };
+        let links = Links {
+            lineages: vec![],
+            imports: private,
+        };
+        let assets = known.hydrate(store, next, stack, links, plans, current)?;
+        match plans.refusal(root) {
+            Some(reason) => Err(reason.into()),
+            None => Ok(assets),
         }
-        let previous = cache.as_ref().filter(|entry| Some(entry.root) == root);
-        let mut matched = 0;
-        for (hash, bytes) in store.retained_plan_bytes()? {
-            let lineage = if let Some(asset) = previous.and_then(|p| p.assets.entries.get(&hash))
-                && asset.bytes.as_ref() == bytes
-            {
-                matched += 1;
-                asset.installed.verified().header.lineage
-            } else {
-                decode_executable(&bytes)?.header.lineage
-            };
-            if let Some(row) = crate::exec_core::install::configured(store, lineage)?
-                && Some(row.plan) != root
-            {
-                stack.push(row.plan);
-                next.registered.insert(row.plan);
-                // A configured library receives its arguments from its parent.
-                // Only an independent instance of that plan also needs a root.
-                if let Some(ids) = directory.as_mut().and_then(|d| d.get_mut(&row.plan)) {
-                    ids.remove(&row.id);
-                }
-            }
-        }
-        // The root and registered providers determine the import closure. Require
-        // every frame in it to come directly from the current store. Descriptor
-        // and release fallbacks must go through hydration again.
-        if let Some(previous) = previous
-            && matched == previous.assets.entries.len()
-            && next.registered == previous.providers
-        {
-            return Ok(previous.assets.clone());
-        }
-        let providers = next.registered.clone();
-        let mut assets = Self::default().hydrate(store, next, stack, BTreeMap::new())?;
-        if let Some(plans) = directory {
-            // A live instance can also supply an import to another root.
-            Arc::get_mut(&mut assets)
-                .expect("fresh assets")
-                .libraries
-                .retain(|id| plans.get(id).is_none_or(BTreeSet::is_empty));
-            return Ok(assets);
-        }
-        *cache = Some(RetainedPlans {
-            root: root.ok_or("Missing retained plan")?,
-            providers,
-            assets: assets.clone(),
-        });
-        Ok(assets)
     }
 
+    /// Reads and verifies the plans in `stack` with their imports. `plans`
+    /// records the ones that this build refuses.
     fn hydrate(
         &self,
         store: &Store,
         mut next: Self,
         mut stack: Vec<PlanHash>,
-        mut pending: BTreeMap<PlanHash, (Vec<u8>, ExecutablePlan)>,
-    ) -> HostResult<Arc<Self>> {
-        let mut links = BTreeMap::new();
+        mut links: Links,
+        plans: &SpacePlans,
+        current: &mut BTreeSet<PlanHash>,
+    ) -> HostResult<Self> {
+        let mut pending = BTreeMap::new();
         while let Some(hash) = stack.pop() {
-            if pending.contains_key(&hash) {
+            if pending.contains_key(&hash) || plans.refusal(hash).is_some() {
                 continue;
             }
-            let bytes = match self.entries.get(&hash) {
-                Some(asset) => asset.bytes.to_vec(),
-                None => store
-                    .read(|s| s.plan_bytes(hash))?
-                    .or_else(|| links.remove(&hash))
-                    .or_else(|| {
-                        commonfabric_core_exec::space_instance::following::release_bytes(
-                            store, hash,
-                        )
-                        .ok()
-                        .flatten()
-                    })
-                    .ok_or("Missing installed plan")?,
-            };
-            let plan = match decode_plan(&bytes) {
-                Ok(plan) => plan.executable,
-                Err(_) => decode_executable(&bytes)?,
-            };
-            if executable_hash(&plan)? != hash {
-                return Err("Installed plan hash mismatch".into());
-            }
-            if let Some(bytes) = store.installation(plan.header.lineage)? {
-                for data in crate::exec_core::install::imports(&bytes)? {
-                    let plan = decode_executable(&data)?;
-                    links.insert(executable_hash(&plan)?, data);
+            let known = self.entries.get(&hash).cloned();
+            let plan = match known.or_else(|| plans.current(hash, current)) {
+                Some(asset) => Pending::Verified(asset),
+                None => {
+                    let bytes = match store.read(|s| s.plan_bytes(hash))? {
+                        Some(bytes) => bytes,
+                        None => links
+                            .find(store, hash, plans)?
+                            .ok_or("Missing installed plan")?,
+                    };
+                    let plan = match plans.verified(hash, &bytes) {
+                        Some(asset) => Pending::Verified(asset),
+                        None => {
+                            let plan = match decode_plan(&bytes) {
+                                Ok(plan) => plan.executable,
+                                Err(_) => match decode_executable(&bytes) {
+                                    Ok(plan) => plan,
+                                    Err(reason) if intact(hash, &bytes) => {
+                                        plans.refuse(hash, reason.into());
+                                        continue;
+                                    }
+                                    Err(damage) => return Err(damage.into()),
+                                },
+                            };
+                            if executable_hash(&plan)? != hash {
+                                return Err("Installed plan hash mismatch".into());
+                            }
+                            Pending::Decoded(bytes, plan.into())
+                        }
+                    };
+                    current.insert(hash);
+                    plan
                 }
-            }
-            for sub in plan.sub_plans.values() {
+            };
+            links.lineages.push(plan.executable().header.lineage);
+            for sub in plan.executable().sub_plans.values() {
                 if let SubPlanTarget::Plan { hash } = sub.target {
                     next.libraries.insert(hash);
                     stack.push(hash);
                 }
             }
-            pending.insert(hash, (bytes, plan));
+            pending.insert(hash, plan);
         }
-        Ok(Arc::new(Self::verify(next, pending)?))
+        Self::verify(next, pending, Some(plans))
     }
 
     pub(crate) fn provider(
@@ -508,13 +599,13 @@ impl PlanAssets {
         providers.next().is_none().then_some(hash)
     }
 
-    pub(crate) fn roots(&self) -> impl Iterator<Item = (&PlanHash, &PlanAsset)> {
+    pub(crate) fn roots(&self) -> impl Iterator<Item = (&PlanHash, &Arc<PlanAsset>)> {
         self.entries
             .iter()
             .filter(|(id, _)| !self.libraries.contains(id))
     }
 
-    pub(crate) fn root(&self, id: PlanHash) -> Option<&PlanAsset> {
+    pub(crate) fn root(&self, id: PlanHash) -> Option<&Arc<PlanAsset>> {
         self.entries
             .get(&id)
             .filter(|_| !self.libraries.contains(&id))
@@ -522,13 +613,13 @@ impl PlanAssets {
 
     /// Only an explicitly registered library with its own lineage gets
     /// independent durable state and exported event targets.
-    pub(crate) fn installed_plan(&self, hash: PlanHash) -> Option<&PlanAsset> {
+    pub(crate) fn installed_plan(&self, hash: PlanHash) -> Option<&Arc<PlanAsset>> {
         self.entries
             .get(&hash)
             .filter(|_| !self.libraries.contains(&hash) || self.registered.contains(&hash))
     }
 
-    pub(crate) fn installed_plans(&self) -> impl Iterator<Item = (&PlanHash, &PlanAsset)> {
+    pub(crate) fn installed_plans(&self) -> impl Iterator<Item = (&PlanHash, &Arc<PlanAsset>)> {
         self.order
             .iter()
             .filter_map(|hash| self.installed_plan(*hash).map(|asset| (hash, asset)))
@@ -553,6 +644,21 @@ impl PlanAssets {
             }
         }
         Ok(seen)
+    }
+
+    /// Whether a page of the plan `hash` can mount an instance that it names.
+    /// A part that names an instance contract counts, because it can mount or
+    /// read what the page passes to it.
+    pub(crate) fn mounts_instances(&self, hash: PlanHash) -> Option<bool> {
+        let page = self.entries.get(&hash)?.installed.verified();
+        let parts = self.delivery_hashes([hash]).ok()?;
+        Some(
+            crate::exec_core::window::mounts_instances(&page)
+                || parts.iter().filter(|part| **part != hash).any(|part| {
+                    let part = self.entries[part].installed.verified();
+                    !part.interface.requires.is_empty()
+                }),
+        )
     }
 
     pub(crate) fn delivery(
@@ -648,12 +754,18 @@ struct Asset {
     media: &'static str,
     bytes: Bytes,
     gzip: Bytes,
+    /// Content security policy of an HTML file.
+    policy: Option<HeaderValue>,
 }
 
 impl Asset {
     // Compress the verified snapshot once during registration. No request
     // opens a file or asks a compressor to read a mutable asset path.
     fn new(media: &'static str, bytes: Bytes) -> HostResult<Self> {
+        let policy = media
+            .starts_with("text/html")
+            .then(|| page_policy::shell(&bytes))
+            .transpose()?;
         let mut child = Command::new("gzip")
             .env_clear()
             .args(["-n", "-9", "-c"])
@@ -675,6 +787,7 @@ impl Asset {
             media,
             bytes,
             gzip: output.stdout.into(),
+            policy,
         })
     }
 }
@@ -895,6 +1008,16 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
 }
 
 impl HttpState {
+    /// The authority at which clients open the deployment's sessions.
+    pub(crate) fn authority(&self) -> String {
+        self.auth
+            .deployment
+            .config
+            .authority
+            .clone()
+            .unwrap_or_else(|| self.address.to_string())
+    }
+
     /// Serializes development publications. A failed validation keeps the
     /// previous signed inventory and its files available as a unit.
     async fn inventory(self: &Arc<Self>) -> Arc<Builds> {
@@ -991,13 +1114,10 @@ async fn build_asset(State(state): State<Arc<HttpState>>, request: Request) -> R
         },
     )
         .into_response();
-    // The embedding document controls where a guest can navigate its own
-    // frame. Inline srcdoc guests need no URL on the frame source list.
-    if asset.media.starts_with("text/html") {
-        response.headers_mut().insert(
-            header::CONTENT_SECURITY_POLICY,
-            "frame-src 'none'".parse().unwrap(),
-        );
+    if let Some(policy) = &asset.policy {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, policy.clone());
     }
     if gzip {
         response
@@ -1078,6 +1198,10 @@ async fn cross_origin(
     h.append(header::VARY, HeaderValue::from_static("Origin"));
     if let Some(origin) = listed {
         h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        h.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("retry-after"),
+        );
     }
     response
 }
@@ -1087,7 +1211,14 @@ fn navigation(path: &str, headers: &HeaderMap) -> bool {
     match segments.next().unwrap_or_default() {
         "" | "join" => true,
         ".embed" => segments.next().is_some_and(|part| !part.is_empty()),
-        target if target.starts_with("cf%3A%2F%2F") => true,
+        // The two forms of a space link (ADDR-21). A carrier can escape the
+        // colons of the second, in either case of the hexadecimal digit.
+        link if ["cf%3A%2F%2F", "did:", "did%3A", "did%3a"]
+            .iter()
+            .any(|start| link.starts_with(start)) =>
+        {
+            true
+        }
         "spaces" => !segments.any(|part| matches!(part, "api" | "ws" | "health")),
         "ws"
         | "health"
@@ -1112,15 +1243,16 @@ fn navigation(path: &str, headers: &HeaderMap) -> bool {
 pub(crate) struct HttpState {
     builds: Mutex<Arc<Builds>>,
     peers: Mutex<BTreeMap<[u8; 32], std::sync::Weak<crate::directory::Peer>>>,
-    lookups: LookupPool,
+    pub(crate) routed_sessions: crate::resolve::RoutedSessions,
+    lookups: Arc<LookupPool>,
     pub(crate) directory: crate::directory::Directory,
     compiler: Arc<CompilePool>,
     compile_slots: Arc<Semaphore>,
     compile_frame: usize,
     address: SocketAddr,
     static_dir: PathBuf,
-    auth: Auth,
-    connections: TaskTracker,
+    pub(crate) auth: Auth,
+    pub(crate) connections: TaskTracker,
     pub(crate) stopping: CancellationToken,
 }
 
@@ -1128,7 +1260,7 @@ pub(crate) struct HttpState {
 pub async fn serve_directory(
     listener: TcpListener,
     static_dir: PathBuf,
-    auth: Auth,
+    mut auth: Auth,
     data: PathBuf,
     policy: crate::directory::CreationPolicy,
     compile: CompileConfig,
@@ -1141,8 +1273,14 @@ pub async fn serve_directory(
         return Err("Space files must be private".into());
     }
     let gate = auth.interconnect.as_ref().map(|i| i.gate.clone());
+    let remote = auth.remote_view.take();
     let directory = tokio::task::spawn_blocking(move || {
-        crate::directory::Directory::gated(&data, policy, gate)
+        use crate::directory::Directory;
+        match (gate, remote) {
+            (Some(gate), Some(remote)) => Directory::with_remote_view(&data, policy, gate, remote),
+            (None, Some(_)) => Err("A remote view needs a directory with a gate".into()),
+            (gate, None) => Directory::gated(&data, policy, gate),
+        }
     })
     .await??;
     serve(listener, public, auth, directory, compile, shutdown).await
@@ -1161,8 +1299,9 @@ pub async fn serve(
     if !static_dir.is_dir() {
         return Err("Expected a public directory".into());
     }
-    if let Some(policy) = &mut auth.deployment.config.delegations {
-        directory.install_revocations(policy)?;
+    let deployment = &mut auth.deployment;
+    if let Some(policy) = &mut deployment.config.delegations {
+        directory.install_revocations(policy, &deployment.sessions)?;
     }
     if auth.dev_reload && !listener.local_addr()?.ip().is_loopback() {
         return Err("Development reload requires a loopback listener".into());
@@ -1178,6 +1317,10 @@ pub async fn serve(
         }
         interconnect.spaces.attach(&directory.shared);
     }
+    let peer_source = auth.peer_source.take();
+    if peer_source.is_some() && directory.shared.gate().is_none() {
+        return Err("Peer streams need a directory with a gate".into());
+    }
     let compile_frame = compile.max_frame_bytes;
     let slots = compile
         .workers
@@ -1189,22 +1332,23 @@ pub async fn serve(
     let state = Arc::new(HttpState {
         builds: Mutex::new(Arc::new(builds)),
         peers: Mutex::default(),
+        routed_sessions: Default::default(),
         directory,
         compiler,
         compile_frame,
         compile_slots: Arc::new(Semaphore::new(slots)),
-        lookups: lookup_pool()?,
+        lookups: Arc::new(lookup_pool()?),
         address: listener.local_addr()?,
         static_dir,
         auth,
         connections: connections.clone(),
         stopping: stopping.clone(),
     });
-    state
-        .directory
-        .shared
-        .following
-        .start(&state.directory.shared, state.auth.deployment.key.clone())?;
+    state.directory.shared.following.start(
+        &state.directory.shared,
+        state.auth.deployment.key.clone(),
+        Arc::downgrade(&state.compiler),
+    )?;
     let router = Router::new()
         .route(
             "/operator/wake-followers",
@@ -1232,6 +1376,7 @@ pub async fn serve(
             }),
         )
         .route("/api/compile", get(compile_socket))
+        .route(page_policy::GUEST_FRAME, get(page_policy::guest_frame))
         .route("/build-manifest.json", get(build_asset))
         .route("/assets/{*path}", get(build_asset))
         .fallback(build_asset)
@@ -1244,6 +1389,9 @@ pub async fn serve(
             interconnect.endpoint.local_addr()?
         );
         connections.spawn(accept_routers(state.clone(), interconnect));
+    }
+    if let Some(source) = peer_source {
+        connections.spawn(crate::peer_protocol::serve(state.clone(), source));
     }
     let mut shutdown = pin!(shutdown);
     let mut http = JoinSet::new();
@@ -1412,8 +1560,8 @@ async fn linger_close(mut stream: TcpStream, stopping: &CancellationToken) {
 }
 
 /// Bound on reading a routed stream's opening header so an authenticated
-/// router cannot park tasks indefinitely on silent streams.
-const ROUTED_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// router or peer server cannot park tasks indefinitely on silent streams.
+pub(crate) const ROUTED_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Accepts routers on the interconnect until shutdown, which closes every
 /// connection and so ends their streams.
@@ -1443,7 +1591,7 @@ async fn accept_routers(state: Arc<HttpState>, interconnect: crate::interconnect
     endpoint.close(quinn::VarInt::from_u32(0), b"shutdown");
 }
 
-/// Serves each stream a router opens as a session of its own.
+/// Serves each stream a router opens under a lease of its own.
 async fn router_connection(
     state: Arc<HttpState>,
     gate: Arc<dyn crate::interconnect::InterconnectGate>,
@@ -1453,9 +1601,9 @@ async fn router_connection(
     let Ok(connection) = incoming.await else {
         return;
     };
-    let router_id = crate::interconnect::router_identity(&connection);
+    let router = crate::interconnect::connected_router(&connection);
     while let Ok((mut send, mut recv)) = connection.accept_bi().await {
-        let (state, gate, router_id) = (state.clone(), gate.clone(), router_id.clone());
+        let (state, gate, router) = (state.clone(), gate.clone(), router.clone());
         state.clone().connections.spawn(async move {
             let header = tokio::time::timeout(
                 ROUTED_HEADER_TIMEOUT,
@@ -1468,7 +1616,7 @@ async fn router_connection(
                         state,
                         gate,
                         require_session_binding,
-                        router_id,
+                        router,
                         header,
                         send,
                         recv,
@@ -1641,7 +1789,7 @@ pub(crate) fn lookup_pool() -> HostResult<LookupPool> {
         pool.workers.push(
             std::thread::Builder::new()
                 .name("row-directory".into())
-                .stack_size(8 * 1024 * 1024)
+                .stack_size(crate::launch::EVALUATION_STACK_BYTES)
                 .spawn(move || {
                     use tokio::sync::mpsc::error::TryRecvError;
                     let _guard = runtime.enter();
@@ -2089,21 +2237,20 @@ async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> O
     let peer = session_peer(state, headers)?;
     let request: FileRequest = serde_json::from_slice(body).ok()?;
     let decode = crate::auth::decode_hex::<32>;
-    let at = crate::directory::files::Location {
+    let at = Location {
         instance: decode(&request.instance)?,
         row: decode(&request.row)?,
         view: request.view,
         column: request.column,
         path: request.path,
     };
-    let directory = state.directory.shared.clone();
-    let Some(turn) = open_turn(&directory, decode(&request.space)?).await else {
-        return Some(unavailable());
+    let space = decode(&request.space)?;
+    let directory = &state.directory.shared;
+    let read = directory.read_file(&state.lookups, space, peer.clone(), at);
+    let (media, bytes) = match read.await? {
+        Ok(file) => file,
+        Err(()) => return Some(unavailable()),
     };
-    let (media, bytes) = state
-        .lookup(move || directory.fetch(turn, &peer, at))
-        .await
-        .ok()??;
     let size = bytes.len();
     let mut reply = if let Some(header) = headers.get(header::RANGE) {
         let Some((start, end)) = byte_range(header.to_str().ok()?, size) else {
@@ -2177,10 +2324,21 @@ async fn bootstrap(
 }
 
 /// An operator can occasion checks only on the deployment it signed for.
+/// The reply is `committed` only if every follower runs the newest release
+/// that its follow installs, and it counts the followers in each state.
 async fn wake_followers(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
     match state.directory.shared.wake_publication(&body).await {
-        Ok(count) => Json(serde_json::json!({"status":"committed","woken":count})).into_response(),
-        Err(_) => StatusCode::FORBIDDEN.into_response(),
+        Ok(Some(woken)) => Json(serde_json::json!({
+            "status": if woken.complete() { "committed" } else { "incomplete" },
+            "woken": woken.spaces,
+            "states": woken.states,
+        }))
+        .into_response(),
+        Ok(None) => StatusCode::FORBIDDEN.into_response(),
+        Err(error) => {
+            crate::auth::log_error("Follower wake failed", error);
+            unavailable()
+        }
     }
 }
 

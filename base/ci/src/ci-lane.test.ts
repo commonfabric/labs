@@ -5,6 +5,7 @@ import { basename, fromFileUrl, relative, resolve } from "@std/path";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { shuffleNotice } from "@commonfabric/test-support/shuffle";
 import {
+  isLaneMeasurement,
   parseSkipList,
   type RegisteredLine,
   type ResultLine,
@@ -76,6 +77,7 @@ import {
   runLane as runLaneAsked,
   runLanes,
   RUNNER_REPORT_DIR,
+  shapeOf,
   spoolRecords,
   stopOnSignals,
   unitsForRun,
@@ -83,6 +85,7 @@ import {
 } from "./ci-lane.ts";
 import {
   batchMeasurement,
+  type BatchMeasurementKind,
   batchMeasurementName,
   excusedMeasurement,
   hooksMeasurementName,
@@ -961,6 +964,25 @@ function unitsPerLane(
       .toSorted()
   );
 }
+
+describe("what the passes a batch made are charged by", () => {
+  const prices = new Map([["a.test.ts", 5], ["b.test.ts", 3]]);
+
+  it("counts each pass whole: its units, their prices, and its longest unit", () => {
+    expect(
+      shapeOf(
+        [{ units: ["a.test.ts", "b.test.ts"] }, { units: ["a.test.ts"] }],
+        prices,
+      ),
+    ).toEqual({ passes: 2, units: 3, tests: 5 + 3 + 5, floor: 5 + 5 });
+  });
+
+  it("throws for a unit the batch has no price for", () => {
+    expect(() => shapeOf([{ units: ["c.test.ts"] }], prices)).toThrow(
+      "c.test.ts has no price",
+    );
+  });
+});
 
 describe("the order a runner is handed its work in", () => {
   const bakery = [
@@ -3622,7 +3644,7 @@ describe("a lane told to stop", () => {
    * Runs a lane of three suites, in descending order of cost, sending it a
    * signal as the pass numbered `stopAt` begins. `first` runs `repeats` times,
    * and records what `outcome` says. Returns whether it passed, the passes it
-   * began, and what it printed.
+   * began, what it printed, and what it spooled about itself.
    */
   async function lane(
     stopAt: number,
@@ -3632,6 +3654,7 @@ describe("a lane told to stop", () => {
     } = {},
   ) {
     const root = await Deno.makeTempDir({ prefix: "lane-stop-" });
+    const spool = await Deno.makeTempDir({ prefix: "lane-stop-spool-" });
     const passes: string[] = [];
     const stop = new LaneStop();
     const stopping = () => {
@@ -3681,14 +3704,22 @@ describe("a lane told to stop", () => {
             ]),
             objectName: "manifest-fixture.json.gz",
           }),
-        spool: () => undefined,
+        spool: () => spool,
         stop: () => stop,
       });
-      return { ok, passes, printed: lines.join("\n") };
+      const measured = (await Promise.all(
+        (await Array.fromAsync(Deno.readDir(spool)))
+          .filter((entry) => entry.isFile)
+          .map((entry) => Deno.readTextFile(`${spool}/${entry.name}`)),
+      )).join("").split("\n").filter((line) => line.length > 0)
+        .map((line) => JSON.parse(line) as TestRecord)
+        .filter((record) => isLaneMeasurement(record.test));
+      return { ok, passes, printed: lines.join("\n"), measured };
     } finally {
       console.log = log;
       restore();
       await Deno.remove(root, { recursive: true });
+      await Deno.remove(spool, { recursive: true });
     }
   }
 
@@ -3697,6 +3728,60 @@ describe("a lane told to stop", () => {
     expect(ok).toBe(false);
     expect(printed).toContain("Stopped by SIGINT before finishing its plan.");
     expect(printed).toContain("It was running second, pass 1 of 1.");
+  });
+
+  it("records, for a batch it cut short, how long it had run and the part of its plan it reached", async () => {
+    // A full run measures coverage. `first` was to run twice, at thirty
+    // seconds a run. Its first pass recorded nothing, which leaves it
+    // asking for the second, and the stop came as that one was set up,
+    // before it started a command, so the part it reached is the first
+    // pass.
+    const { measured } = await lane(2, {
+      repeats: 2,
+      outcome: (asked) => asked === 1 ? "nothing" : "pass",
+    });
+    const figure = (kind: BatchMeasurementKind) =>
+      measured.find((record) =>
+        record.test.n === batchMeasurementName("first", true, kind)
+      );
+    // Its own figures describe only what it ran, and pass nothing on; the
+    // floor beside them says they bound the pass it made.
+    expect(
+      (["units", "passes", "priced", "spent", "stoppedFloor"] as const)
+        .map((kind) => [kind, figure(kind)?.outcome]),
+    ).toEqual([
+      ["units", "fail"],
+      ["passes", "fail"],
+      ["priced", "fail"],
+      ["spent", "fail"],
+      ["stoppedFloor", "pass"],
+    ]);
+    expect(
+      (["units", "passes", "priced", "stoppedFloor"] as const)
+        .map((kind) => figure(kind)?.durationMs),
+    ).toEqual([1, 1, 30_000, 30_000]);
+  });
+
+  it("records the bound of a batch it cut short as failed where a pass of it failed", async () => {
+    // A batch that waited out a failing test says nothing of what running
+    // the suite costs, as a measurement of one would not.
+    const { measured } = await lane(2, {
+      repeats: 2,
+      outcome: (asked) => asked === 1 ? "fail" : "pass",
+    });
+    const floor = measured.find((record) =>
+      record.test.n === batchMeasurementName("first", true, "stoppedFloor")
+    );
+    expect(floor?.outcome).toBe("fail");
+  });
+
+  it("records no bound for a batch the stop did not cut short", async () => {
+    const { measured } = await lane(2);
+    expect(
+      measured.some((record) =>
+        record.test.n === batchMeasurementName("first", true, "stoppedFloor")
+      ),
+    ).toBe(false);
   });
 
   it("names the batches it did not start", async () => {
@@ -7667,13 +7752,15 @@ describe("what a lane does with the batches it was given", () => {
 
     it("records what its batch was charged beside what it spent", async () => {
       const { measured } = await run(recording(""), { manifest: charging() });
-      const named = (kind: "spent" | "projected") =>
+      const named = (kind: "spent" | "projected" | "priced") =>
         measured.find((record) =>
           record.test.n === batchMeasurementName("workspace-unit", false, kind)
         );
       expect(named("projected")?.durationMs).toBe(16_000);
       expect(named("projected")?.outcome).toBe("pass");
       expect(named("spent")?.outcome).toBe("pass");
+      // Its one unit, run once, holds the identity's own second.
+      expect(named("priced")?.durationMs).toBe(1_000);
     });
 
     it("records its work, its projection and its bound", async () => {

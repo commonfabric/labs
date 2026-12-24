@@ -20,6 +20,7 @@ commonfabric-core-identity = { path = "../identity" }
 commonfabric-core-server = { path = "../server" }
 commonfabric-core-store = { path = "../store" }
 libc = "0.2"
+rustix = { version = "1", features = ["process"] }
 notify = "8"
 tempfile = "3"
 commonfabric-core-workloads = { path = "../workloads" }
@@ -35,3 +36,12 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 webpki-roots = "1"
 zeroize = "1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+commonfabric-core-abi = { path = "../abi" }
+commonfabric-core-exec = { path = "../exec" }
+commonfabric-core-kernel = { path = "../kernel" }
+commonfabric-core-server = { path = "../server", features = ["measure"] }
+harness-fabric = { path = "../harness/fabric" }
+harness-records = { path = "../harness/records" }
+rusqlite = { version = "0.32.1", features = ["bundled"] }

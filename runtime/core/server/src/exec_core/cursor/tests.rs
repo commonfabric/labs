@@ -5,7 +5,9 @@ use crate::exec_core::{empty, fixture::*};
 use commonfabric_core_kernel::{Atom, make_principal};
 use commonfabric_core_store::{
     binding::{Reader, Store},
+    log::EventOutcome,
     schema::Index,
+    sequencer::{EventOverlay, OverlayView, QueuedEvent, Sequencer},
 };
 
 fn lock() -> String {
@@ -35,6 +37,53 @@ fn a_dynamic_member_cannot_supply_a_static_read_set() {
     assert!(view(&plan, VIEW, &[], None, &Default::default()).is_none());
     plan.interface.reviewed_writers.insert(HANDLER);
     assert!(verb(&plan).is_none());
+}
+
+#[test]
+fn child_session_columns_leave_wish_bindings_alone() {
+    let mut plan = fixture();
+    plan.relations.get_mut(&REL).unwrap().scope = Scope::PerSession;
+    let mut lock = PlanLock::new("01".repeat(32)).unwrap();
+    lock.relations
+        .active
+        .insert("child/PerSession".into(), REL.0);
+    lock.fields
+        .entry(REL.0)
+        .or_default()
+        .active
+        .insert("count".into(), KEY.0);
+    let input = InputId(17);
+    lock.exports
+        .active
+        .insert("input:child.count".into(), input.0);
+    plan.inputs.insert(
+        input,
+        InputDef {
+            ty: INT,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+            scope: None,
+            wish: Some(WishSpec {
+                source: WishSource::Home,
+                name: "count".into(),
+            }),
+        },
+    );
+    let mut inputs = BTreeMap::new();
+    session_inputs(&plan, &lock, &mut inputs).unwrap();
+    assert!(!inputs.contains_key(&input));
+    let binding = FieldUse {
+        relation: REL,
+        field: KEY,
+    };
+    inputs.insert(input, binding.clone());
+    session_inputs(&plan, &lock, &mut inputs).unwrap();
+    assert_eq!(inputs[&input], binding);
+    plan.inputs.get_mut(&input).unwrap().wish = None;
+    inputs.clear();
+    session_inputs(&plan, &lock, &mut inputs).unwrap();
+    assert_eq!(inputs[&input], binding);
 }
 
 #[test]
@@ -85,6 +134,7 @@ fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
             Some(lock().as_bytes()),
             Default::default(),
             configured,
+            true,
         )
         .unwrap()
     };
@@ -168,13 +218,13 @@ fn an_unresolved_row_reference_prevents_a_selective_load() {
 
 #[test]
 fn a_missing_lock_cannot_identify_the_singletons() {
-    assert!(scanned(&fixture(), None, Default::default(), false).is_none());
+    assert!(scanned(&fixture(), None, Default::default(), false, true).is_none());
 }
 
 #[test]
 fn an_invalid_lock_cannot_identify_the_singletons() {
     for bad in [&b"{}"[..], &[255]] {
-        assert!(scanned(&fixture(), Some(bad), Default::default(), false).is_none());
+        assert!(scanned(&fixture(), Some(bad), Default::default(), false, true).is_none());
     }
 }
 
@@ -215,7 +265,7 @@ fn interface(source: CollectionSource) {
         interface: InterfaceId(0),
         fields: Default::default(),
     };
-    assert!(scanned(&plan, Some(lock().as_bytes()), [REL].into(), false).is_none());
+    assert!(scanned(&plan, Some(lock().as_bytes()), [REL].into(), false, true).is_none());
 }
 
 #[test]
@@ -277,6 +327,7 @@ fn a_mixed_template_needs_a_bounded_order_for_each_collection() {
         windows: [(REL, window())].into(),
         search: None,
         appends: Default::default(),
+        evaluates: true,
     };
     assert!(!named.independent_windows());
     let mut page = window();
@@ -297,6 +348,7 @@ fn a_second_use_of_a_window_relation_requires_all_rows() {
         windows: [(REL, window())].into(),
         search: None,
         appends: Default::default(),
+        evaluates: true,
     };
     let mut lock = PlanLock::new("01".repeat(32)).unwrap();
     lock.relations.active.insert("root/PerSpace".into(), REL.0);
@@ -390,7 +442,7 @@ fn an_offline_execution_loads_the_complete_projection() {
 }
 
 #[test]
-fn an_internal_event_has_no_peer_summary() {
+fn an_event_without_a_session_has_no_direct_projection() {
     assert!(direct(Some(()), None::<()>, false, false).is_none());
 }
 
@@ -479,7 +531,8 @@ fn a_missing_relation_has_no_source_summary() {
             &fixture(),
             Some(lock().as_bytes()),
             [RelationId(42)].into(),
-            false
+            false,
+            true
         )
         .is_none()
     );
@@ -496,12 +549,18 @@ fn ordered_fixture() -> (Store, RelationKey, LabelStore) {
     install_ordered(Store::open_in_memory().unwrap())
 }
 
-fn install_ordered(mut store: Store) -> (Store, RelationKey, LabelStore) {
+fn install_ordered(store: Store) -> (Store, RelationKey, LabelStore) {
+    install_grouped(store, false)
+}
+
+/// `optional` says that a row may lack the key.
+fn install_grouped(mut store: Store, optional: bool) -> (Store, RelationKey, LabelStore) {
     let mut plan = fixture();
     plan.types[INT.0 as usize] = TypeDef::Number;
     plan.types[ROW.0 as usize] = plan.types[GROUP.0 as usize].clone();
     let def = plan.relations.get_mut(&REL).unwrap();
     def.fields.insert(COUNT, def.fields[&KEY].clone());
+    def.fields.get_mut(&KEY).unwrap().ty.optional = optional;
     let mut keys = commonfabric_core_verify::sorted_window_key(COUNT, Direction::Descending);
     def.indexes
         .insert(SearchIndexId(2), IndexDef::Ordered { keys: keys.clone() });
@@ -540,6 +599,33 @@ fn ordered_row(indexes: &[Index], n: u64, rank: f64) -> Row {
     row.fields.insert(KEY.0, Value::number(1.));
     row.fields.insert(COUNT.0, Value::number(rank));
     row
+}
+
+/// Commits a change of one row, so that the change index names the row too.
+fn commit(store: &mut Store, key: RelationKey, id: [u8; 32], row: Option<Row>) {
+    let mut sequencer = Sequencer::open(store, Default::default()).unwrap();
+    let event = QueuedEvent {
+        ingress: sequencer.durable().batch + 1,
+        principal: [1; 32],
+        target: vec![1],
+        retry_key: None,
+        plan_hash: [0; 32],
+        arguments: vec![],
+        evidence: None,
+        admitted_at_ms: 0,
+        random_seed: [0; 32],
+    };
+    let mut write = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+        let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+        match &row {
+            Some(row) => overlay.upserts.push((key, row.clone())),
+            None => overlay.deletes.push((key, id)),
+        }
+        Ok(overlay)
+    };
+    sequencer
+        .submit(vec![event], &mut write, Default::default())
+        .unwrap();
 }
 
 fn page(store: &Store, key: RelationKey, viewer: &Viewer<'_>, count: u32) -> Option<Vec<Row>> {
@@ -738,7 +824,18 @@ fn check_work(store: Store, sizes: &[u64]) {
 
 #[test]
 fn t_view_26_merged_class_heads_and_resumed_seeks_stay_in_scope() {
-    let (mut store, key, labels) = ordered_fixture();
+    let (mut store, key, mut labels) = ordered_fixture();
+    let both = labels
+        .write(&mut store, |tx| {
+            tx.intern_class(Label {
+                confidentiality: vec![vec![
+                    Atom::User("reader".into()),
+                    Atom::User("other".into()),
+                ]],
+                ..Default::default()
+            })
+        })
+        .unwrap();
     let indexes = store.indexes(key).unwrap();
     store
         .write(|w| {
@@ -758,6 +855,14 @@ fn t_view_26_merged_class_heads_and_resumed_seeks_stay_in_scope() {
                 }
                 w.upsert(key, &row)?;
             }
+            // This class has one row of the owner, without the requested key.
+            let mut row = ordered_row(&indexes, 201, 201.);
+            row.fields.insert(KEY.0, Value::number(2.));
+            row.labels.existence = both;
+            for class in row.visibility.values_mut() {
+                *class = both;
+            }
+            w.upsert(key, &row)?;
             Ok(())
         })
         .unwrap();
@@ -777,8 +882,12 @@ fn t_view_26_merged_class_heads_and_resumed_seeks_stay_in_scope() {
     let mut connection = store.reader().unwrap();
     connection.take_work();
     let mut candidates = reader_page(&mut connection, key, &viewer, 50).unwrap();
-    assert_eq!(connection.take_work().rows_decoded, 51);
+    let work = connection.take_work();
+    assert_eq!(work.rows_decoded, 52);
+    assert_eq!(work.read_sorts, 0, "{work:?}");
     candidates.sort_by_key(|r| std::cmp::Reverse(r.id));
+    // A class without a match passes one row on, for the evaluator to refuse.
+    assert_eq!(candidates.remove(0).id[7], 201);
     let expected = (148..=200)
         .rev()
         .filter(|n| ![196, 197, 198].contains(n))
@@ -847,6 +956,44 @@ export const Feed = pattern((s: PatternState<State>) => ({
     assert_eq!(scalars.len(), 1);
     assert_eq!(load.scanned, scalars);
     assert_eq!(load.windows[&items].rows, Some(3));
+}
+
+#[test]
+fn a_window_loads_every_row_only_if_the_shared_value_reads_them() {
+    for (value, rows) in [
+        (
+            r#"["low", "medium", "high"].map(name => name.length)"#,
+            Some(3),
+        ),
+        ("s.items.map(item => item.rank)", None),
+    ] {
+        let (plan, lock) = compile(&format!(
+            r#"
+import {{pattern, UI, type PatternState, type Default}} from "@commonfabric/pattern-language";
+interface State {{ items: Default<{{rank: number}}[], []> }}
+export const Feed = pattern((s: PatternState<State>) => {{
+  const sizes = {value};
+  return {{
+    [UI]: <main>{{s.items.toSorted((a,b) => b.rank-a.rank).slice(0,3)
+      .map(i => <p>{{sizes.filter(size => size > 2).length}}</p>)}}</main>
+  }};
+}});"#
+        ));
+        let root = ViewId(lock.views.active["entry#Feed.[UI]"]);
+        let items = RelationId(lock.relations.active["entry#Feed.items"]);
+        let shares = plan
+            .queries
+            .values()
+            .flat_map(|query| &query.nodes)
+            .any(|node| {
+                matches!(&node.operator, Operator::Project { arguments, .. }
+                    if QueryArgument::shared_function(arguments).is_some())
+            });
+        assert!(shares);
+        let named = view(&plan, root, &[], Some(10), &projected_windows(&plan)).unwrap();
+        let loaded = named.windows.get(&items).and_then(|window| window.rows);
+        assert_eq!(loaded, rows, "{value}");
+    }
 }
 
 /// The lock names a presence relation by its storage, and not by the scope
@@ -959,9 +1106,10 @@ fn t_view_26_dominant_group_builds_once_and_decodes_only_the_window() {
         let work = connection.take_work();
         assert_eq!(work.rows_decoded, 50);
         assert_eq!(work.combined_builds, u64::from(turn == 0));
-        if turn == 1 {
-            assert!(work.rows_read < 100, "{work:?}");
-        }
+        // The build seeks each next group in the index and reads none whole.
+        assert_eq!(work.read_sorts, 0, "{work:?}");
+        let limit = if turn == 0 { 1_500 } else { 100 };
+        assert!(work.rows_read < limit, "{work:?}");
     }
     let mut replacement = ordered_row(&indexes, 1, 20_000.);
     replacement.fields.insert(KEY.0, Value::number(1.));
@@ -972,6 +1120,204 @@ fn t_view_26_dominant_group_builds_once_and_decodes_only_the_window() {
         .unwrap();
     assert_eq!(rows[0].id, replacement.id);
     assert_eq!(&rows[1].id[..8], &10050u64.to_be_bytes());
+
+    // After a new first row arrives in the large group, a read takes only the
+    // head of the group.
+    let mut arrival = ordered_row(&indexes, 10_051, 30_000.);
+    arrival.fields.insert(KEY.0, Value::number(51.));
+    commit(&mut store, key, arrival.id, Some(arrival.clone()));
+    connection.take_work();
+    let rows = connection
+        .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+        .unwrap()
+        .unwrap();
+    assert_eq!([rows[0].id, rows[1].id], [arrival.id, replacement.id]);
+    let work = connection.take_work();
+    assert!(
+        work.combined_builds == 0 && work.rows_read < 100,
+        "{work:?}"
+    );
+
+    // The first row of one group becomes the first row of another one, and is
+    // then deleted.
+    arrival.fields.insert(KEY.0, Value::number(1.));
+    for (row, first) in [(Some(arrival.clone()), arrival.id), (None, replacement.id)] {
+        commit(&mut store, key, arrival.id, row);
+        let rows = connection
+            .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows[0].id, first);
+        assert_eq!(&rows[1].id[..8], &10050u64.to_be_bytes());
+    }
+}
+
+/// Compares the first row of each group with a plain recomputation after
+/// random commits, where the rank of a row is one of `ranks` values.
+fn check_first_rows(ranks: u64) -> [u64; 2] {
+    const GROUPS: u64 = 10;
+    let (mut store, key, _labels) = ordered_fixture();
+    let indexes = store.indexes(key).unwrap();
+    let query = |rows, demand| SortedWindow {
+        rows: Some(rows),
+        index: Index::Declared(2),
+        first: Some(commonfabric_core_exec::eval::indexed::groups::FirstRows {
+            grouped: Index::Declared(1),
+            demand,
+        }),
+        ..window()
+    };
+    // Reads of either size keep one order of the groups and update it.
+    let demand = commonfabric_core_exec::eval::indexed::groups::Demand::default();
+    let mut seed = 1_u64;
+    let mut random = |below: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) % below
+    };
+    // The rank, the occurrence and the group of each row.
+    let mut present = BTreeMap::<u64, (u64, u64, u64)>::new();
+    let mut connection = store.reader().unwrap();
+    let mut builds = [0; 2];
+    for step in 0..400 {
+        let n = random(150);
+        if random(4) == 0 {
+            if present.remove(&n).is_some() {
+                let id = ordered_row(&indexes, n, 0.).id;
+                commit(&mut store, key, id, None);
+            }
+        } else {
+            let (rank, occurrence, group) = (random(ranks), random(1 << 20), random(GROUPS));
+            let mut row = ordered_row(&indexes, n, rank as f64);
+            row.occurrence = Some(occurrence.to_be_bytes().to_vec());
+            row.fields.insert(KEY.0, Value::number(group as f64));
+            let label = random(2) as u32;
+            row.labels.existence = label;
+            for class in row.visibility.values_mut() {
+                *class = label;
+            }
+            commit(&mut store, key, row.id, Some(row));
+            present.insert(n, (rank, occurrence, group));
+        }
+        // Some reads follow several commits.
+        if random(3) == 0 {
+            continue;
+        }
+        let mut groups = BTreeMap::<u64, Vec<(std::cmp::Reverse<u64>, u64, u64)>>::new();
+        for (&n, &(rank, occurrence, group)) in &present {
+            let rows = groups.entry(group).or_default();
+            rows.push((std::cmp::Reverse(rank), occurrence, n));
+        }
+        let mut expected: Vec<_> = groups
+            .into_values()
+            .map(|rows| {
+                let (rank, _, winner) = *rows.iter().min().unwrap();
+                let first = rows.iter().map(|&(_, place, n)| (place, n)).min();
+                (rank, first, winner)
+            })
+            .collect();
+        expected.sort();
+        for count in [3, 7] {
+            for (kind, demand) in [demand.clone(), Default::default()].into_iter().enumerate() {
+                connection.take_work();
+                let found: Vec<_> = connection
+                    .read(|s| query(count, demand).seek(s, key, &[1; 32], 42, &[], |_| true))
+                    .unwrap()
+                    .unwrap()
+                    .into_iter()
+                    .map(|row| u64::from_be_bytes(row.id[..8].try_into().unwrap()))
+                    .collect();
+                let expected = expected.iter().take(count as usize);
+                let expected: Vec<_> = expected.map(|&(_, _, winner)| winner).collect();
+                assert_eq!(found, expected, "{ranks} ranks, step {step}, {count} rows");
+                builds[kind] += connection.take_work().combined_builds;
+            }
+        }
+    }
+    builds
+}
+
+#[test]
+fn t_view_26_first_rows_equal_a_recomputation_after_random_commits() {
+    // With few ranks, most first rows are equal. With many, few are.
+    for ranks in [4, 40] {
+        // A read without a kept order builds one when its walk finds too few
+        // groups. A kept order is rarely built again.
+        let [held, fresh] = check_first_rows(ranks);
+        assert!(
+            0 < held && 2 * held < fresh,
+            "{ranks} ranks: {held}, {fresh}"
+        );
+    }
+}
+
+/// Walks the groups of 2,000 rows from key to key, where `group` names the
+/// key of each row, and checks that no step sorts. A query that groups by an
+/// optional field does not read this way, but the store can.
+fn check_group_walk(group: impl Fn(u64) -> Option<u64>) {
+    use commonfabric_core_store::binding::groups::{Groups, Range};
+    let (mut store, key, _) = install_grouped(Store::open_in_memory().unwrap(), true);
+    let indexes = store.indexes(key).unwrap();
+    let mut expected = BTreeMap::<u64, u64>::new();
+    for first in (1..=2_000).step_by(250) {
+        store
+            .write(|w| {
+                for n in first..first + 250 {
+                    let mut row = ordered_row(&indexes, n, n as f64);
+                    row.fields.remove(&KEY.0);
+                    if let Some(group) = group(n) {
+                        row.fields.insert(KEY.0, Value::number(group as f64));
+                        // The highest rank comes first in its group.
+                        expected.insert(group, n);
+                    }
+                    w.upsert(key, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let groups = Groups {
+        relation: key,
+        owner: &[1; 32],
+        time: 42,
+        ordered: Index::Declared(2),
+        grouped: Index::Declared(1),
+    };
+    let mut reader = store.reader().unwrap();
+    reader.read(|_| Ok(())).unwrap();
+    let mut previous: Option<Vec<u8>> = None;
+    let mut found = Vec::new();
+    loop {
+        reader.take_work();
+        let mut next = None;
+        reader
+            .read(|s| {
+                groups.entries(s, 0, Range::Next(previous.as_deref()), |entry| {
+                    next = Some(entry);
+                    Ok(false)
+                })
+            })
+            .unwrap();
+        let work = reader.take_work();
+        assert_eq!(work.read_sorts, 0, "{work:?}");
+        assert!(work.rows_read < 5 && work.read_steps < 500, "{work:?}");
+        let Some(entry) = next else { break };
+        found.push(u64::from_be_bytes(
+            entry.position.2[..8].try_into().unwrap(),
+        ));
+        previous = Some(entry.group);
+    }
+    assert_eq!(found, expected.into_values().collect::<Vec<_>>());
+}
+
+#[test]
+fn t_view_26_the_next_group_is_one_seek_with_one_row_in_each_group() {
+    check_group_walk(Some);
+}
+
+#[test]
+fn t_view_26_the_next_group_is_one_seek_past_rows_without_a_key() {
+    check_group_walk(|n| (n % 3 != 0).then_some(n % 40));
+    check_group_walk(|_| None);
 }
 
 #[test]

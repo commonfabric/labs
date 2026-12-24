@@ -77,7 +77,7 @@ pub(super) struct EventSource {
 
 // An independently installed child sends its session inputs to the same
 // durable instance that receives its events. Local mounts own their own rows.
-fn child_owner(policy: &BrowserPolicy, plan: PlanHash, mount: Id) -> [u8; 32] {
+pub(super) fn child_owner(policy: &BrowserPolicy, plan: PlanHash, mount: Id) -> [u8; 32] {
     *policy.targets.get(&plan).unwrap_or(&mount).as_bytes()
 }
 
@@ -136,26 +136,29 @@ impl Trees {
         self.trees.remove(&id);
     }
 
+    /// Moves the embedded views of one subscription out.
+    pub fn take(&mut self, id: u32) -> Self {
+        let taken = self.trees.remove(&id).map(|it| (id, it));
+        Self {
+            trees: taken.into_iter().collect(),
+            next: 0,
+        }
+    }
+
+    /// Finds the event binding of a gesture in an embedded view of a
+    /// subscription. Returns nothing if none shows its element any more.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn event(
         &self,
+        id: u32,
         gesture: &mut Gesture,
         plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
-    ) -> Result<EventSource, Refusal> {
+    ) -> Option<EventSource> {
+        let tree = self.trees.get(&id)?;
         let target = explicit(&mut gesture.instance);
-        let (id, tree, local) = 'resolve: {
-            for (&id, tree) in &self.trees {
-                for (&local, global) in &tree.ids {
-                    if *global == *target {
-                        break 'resolve (id, tree, local);
-                    }
-                }
-            }
-            return Err(Refusal::Missing);
-        };
-        *target = local;
+        *target = *tree.ids.iter().find(|(_, global)| *global == target)?.0;
         if let Some(windows) = &tree.windows {
-            return windows.event(gesture, plans, id).ok_or(Refusal::Refused);
+            return windows.event(gesture, plans, id);
         }
         for hash in tree.active.iter().map(|c| c.hash).collect::<PlanSet<_>>() {
             let plan = plans[&hash].verified();
@@ -163,9 +166,8 @@ impl Trees {
                 let context = tree
                     .active
                     .iter()
-                    .find(|c| c.hash == hash && &c.key == key)
-                    .ok_or(Refusal::Missing)?;
-                return Ok(EventSource {
+                    .find(|c| c.hash == hash && &c.key == key)?;
+                return Some(EventSource {
                     id,
                     plan: hash,
                     instance: context.instance.clone(),
@@ -176,7 +178,7 @@ impl Trees {
                 });
             }
         }
-        Err(Refusal::Refused)
+        None
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -237,6 +239,8 @@ impl Trees {
         root: &Subscription,
         plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
         mounts: &[views::Mount],
+        undrawn: &[views::Undrawn],
+        confirmed: &views::Delivered,
         evaluator: &Evaluator,
         roots: &mut RenderBatch,
         out: &mut Vec<Command>,
@@ -250,6 +254,8 @@ impl Trees {
             root,
             plans,
             mounts,
+            undrawn,
+            confirmed,
             evaluator,
             roots,
             labels,
@@ -314,7 +320,10 @@ impl Trees {
                     Change::ListMove { list, .. }
                     | Change::ListRemove { list, .. }
                     | Change::Rekey { list, .. } => id(explicit(&mut list.instance))?,
-                    Change::Refused { .. } => {}
+                    Change::Refused { .. }
+                    | Change::Baseline
+                    | Change::Outdated
+                    | Change::Threw { .. } => {}
                 },
             }
             out.push(command);
@@ -479,7 +488,7 @@ impl<'a> Library<'a> {
             {
                 continue;
             }
-            let membership = crate::cfc::membership(evaluator.world, key.relation, labels)?;
+            let membership = crate::cfc::row_membership(evaluator.world, key, labels)?;
             let existence = labels
                 .join_ids(&membership, &row.existence)
                 .map_err(|_| Refusal::Refused)?;
@@ -698,8 +707,15 @@ impl render::Snapshot for Library<'_> {
                     .get(&field.relation)
                     .ok_or(Refusal::Missing)?;
                 let column = def.fields.get(&field.field).ok_or(Refusal::Missing)?;
-                let ty = plan.inputs.get(&input).ok_or(Refusal::Missing)?;
-                if !matches!(ty.kind, InputKind::Reference { .. }) && column.ty.ty != ty.ty {
+                let declared = plan.inputs.get(&input).ok_or(Refusal::Missing)?;
+                // A read of an optional column gives a value that can be absent.
+                let same = if column.ty.optional {
+                    let read = &plan.types[declared.ty.0 as usize];
+                    matches!(read, TypeDef::Optional { value } if *value == column.ty.ty)
+                } else {
+                    column.ty.ty == declared.ty
+                };
+                if !matches!(declared.kind, InputKind::Reference { .. }) && !same {
                     return Err(Refusal::InvalidInput);
                 }
                 let row = session_key(

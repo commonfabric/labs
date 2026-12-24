@@ -863,6 +863,7 @@ async fn t_addr_10_and_7_only_a_found_reply_admits_the_same_event_on_the_same_so
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     });
     assert!(matches!(
         ServerMessage::decode(&exchange(&mut outsider, sub.encode().unwrap()).await),
@@ -896,6 +897,7 @@ async fn t_addr_10_and_7_only_a_found_reply_admits_the_same_event_on_the_same_so
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         }
         .encode_read(&commonfabric_core_server::protocol::ReadOptions {
             once: true,
@@ -1030,6 +1032,7 @@ fn bounded_owner() -> commonfabric_core_server::lifecycle::chain::Verified {
     let link = Delegation::issue(
         &key(1),
         signer.did().clone(),
+        Some(key(99).did().clone()),
         DelegationKind::Represents,
         SessionScope {
             reads: Some(vec![]),

@@ -1,10 +1,12 @@
 import { savedDevice } from "../../lib-shell/test/device.fixture.ts";
 import { expect } from "@std/expect";
+import { FakeTime } from "@std/testing/time";
 
 import {
   type Deployment,
   type DeviceConnection,
   DeviceIdentity,
+  DirectoryBusy,
   hostChannel,
   hostProofBytes,
   RowDisconnected,
@@ -48,12 +50,18 @@ import {
   consumeRowJoin,
   type InvitationClient,
   joinRowSpace,
+  pageParameters,
   readLocation,
   rowLocation,
+  showRowPath,
   showUnconfirmed,
   startSession,
 } from "../src/row/mod.ts";
-import { registrationStatus } from "../src/row/panels.ts";
+import {
+  describeRunnable,
+  empty,
+  registrationStatus,
+} from "../src/row/panels.ts";
 import { previewExport } from "../src/row/pattern-history.ts";
 import { proposalEvent } from "../src/row/proposals.ts";
 import { deviceLogin, openEnrolledConnection } from "../src/row/sign-in.ts";
@@ -189,6 +197,9 @@ function browser(
   };
 }
 
+/** The deployment that `linked` links a device to. */
+const deployment = new SigningKey();
+
 /** Links the shell and exposes only the authenticator prompt count and public records. */
 async function linked(now = () => BigInt(Date.now())) {
   const root = new SigningKey(new Uint8Array(32).fill(67));
@@ -207,6 +218,7 @@ async function linked(now = () => BigInt(Date.now())) {
   const device = await DeviceIdentity.link(
     storage,
     prompt,
+    deployment.did,
     expires,
     record,
     now,
@@ -565,6 +577,60 @@ describe("previewExport()", () => {
     const exports = [...api.exports, data];
     expect(previewExport({ ...api, exports })).toBe(data);
     expect(previewExport({ ...api, exports: [...exports, list] })).toBe(list);
+  });
+});
+
+describe("describeRunnable()", () => {
+  it("says so only for an instance that the server cannot run", async () => {
+    using _browser = browser();
+    const panel = new Control();
+    const describe = (error: Error) =>
+      describeRunnable(
+        panel as unknown as HTMLElement,
+        { describe: () => Promise.reject(error) },
+        "page",
+      );
+    await expect(describe(new RowUnavailable("Request refused"))).rejects
+      .toThrow("Request refused");
+    expect(panel.children).toEqual([]);
+    const stopped = new RowUnavailable("Request refused", "unavailable");
+    expect(await describe(stopped)).toBeUndefined();
+    expect(panel.children.map((line) => line.textContent)).toEqual([
+      "This page is not available right now",
+      "The server cannot run it. Its data has not changed.",
+    ]);
+  });
+});
+
+describe("empty()", () => {
+  it("offers to set the root only where the space lists its patterns", async () => {
+    using _browser = browser();
+    const row = (field: number, id: number) => {
+      const value = { kind: "bytes", value: new Uint8Array(32).fill(id) };
+      return { kind: "update", fields: new Map([[field, { value }]]) };
+    };
+    const offered = async (exports: { name: string }[]) => {
+      const panel = new Control();
+      // The space's root pattern is 7. It also has the pattern 8.
+      const driver = {
+        describe: () => Promise.resolve({ exports }),
+        read: (view: number) =>
+          Promise.resolve({
+            edits: view === 2 ? [row(2, 7)] : [row(1, 8), row(1, 7)],
+          }),
+      };
+      await empty(
+        panel as unknown as HTMLElement,
+        driver as unknown as Parameters<typeof empty>[1],
+        "space",
+      );
+      return panel.children.map((line) => line.textContent)
+        .filter((text) => text.startsWith("Set root"));
+    };
+    expect(await offered([])).toEqual([]);
+    expect(await offered([{ name: "lineages" }])).toEqual([
+      "Set root " + "07".repeat(32),
+    ]);
   });
 });
 
@@ -1077,7 +1143,17 @@ describe("Row shell browser", () => {
   it("binds the signed Home approval to the decimal D52 action node", async () => {
     const identity = await linked(() => 1234n);
     const lease = directory(identity);
-    const verb = { id: 12, name: "approve" };
+    const text = { kind: "scalar" as const, name: "string" };
+    const field = { label: "", optional: false, type: text };
+    const verb = {
+      id: 12,
+      name: "approve",
+      event: {
+        kind: "record" as const,
+        fields: ["proposalId", "settlement"]
+          .map((name, id) => ({ ...field, id, name })),
+      },
+    };
     const settlement = "11".repeat(32);
     const proposal = {
       proposalId: "p",
@@ -1093,7 +1169,7 @@ describe("Row shell browser", () => {
       identity.device,
       lease.driver,
       verb,
-      lease.instance,
+      lease,
       proposal,
       settlement,
       { seq: 1n, subId: 2, positions: { space: 3n } },
@@ -1382,7 +1458,9 @@ describe("Row shell browser", () => {
     expect(url.search).toBe("?panel=history");
     expect(url.hash).toBe("");
     expect(readLocation(url)).toEqual(state);
-    expect(() => readLocation(new URL(url.href + "&secret=x"))).toThrow();
+    for (const more of ["&secret=x", "&panel=history", "#k=x", "#Secret=x"]) {
+      expect(() => readLocation(new URL(url.href + more)), more).toThrow();
+    }
     expect(() => rowLocation(url, { ...state, address: address + "#secret" }))
       .toThrow();
     expect(() =>
@@ -1391,6 +1469,147 @@ describe("Row shell browser", () => {
         address: address.replace("server", "SERVER"),
       })
     ).toThrow();
+  });
+
+  it("leaves out the deployment that serves the page and reads links that name it (ADDR-21)", () => {
+    const base = new URL("https://server.invalid/");
+    const path = space + "/~space/a%2Fb";
+    for (const embed of [true, false]) {
+      const state = {
+        address: "cf://server.invalid/" + path,
+        panel: "history" as const,
+        embed,
+        parameters: new Map([["topic", "1"]]),
+      };
+      const prefix = embed ? "/.embed/" : "/";
+      const url = rowLocation(base, state);
+      expect(url.href).toBe(
+        base.origin + prefix + path + "?panel=history#topic=1",
+      );
+      expect(readLocation(url)).toEqual(state);
+      const full = new URL(url);
+      full.pathname = prefix + encodeURIComponent(state.address);
+      expect(readLocation(full)).toEqual(state);
+      url.pathname += "/";
+      expect(() => readLocation(url)).toThrow();
+    }
+  });
+
+  it("replaces a full link in the address bar with the short one", () => {
+    const more = "?panel=history#topic=1";
+    for (const prefix of ["/", "/.embed/"]) {
+      const short = "https://server.invalid" + prefix + space + "/~space" +
+        more;
+      for (const path of [address, address.replace("~", "%7E")]) {
+        using page = browser(
+          "https://server.invalid" + prefix + encodeURIComponent(path)
+            .replace("%257E", "%7E") +
+            more,
+        );
+        const state = readLocation(new URL(page.location.href));
+        showRowPath(state);
+        expect(page.location.href).toBe(short);
+        expect(page.writes).toHaveLength(2);
+        showRowPath(state);
+        expect(page.writes).toHaveLength(2);
+      }
+    }
+  });
+
+  it("leaves a link to another deployment in the address bar", () => {
+    const href = "https://shell.invalid/" + encodeURIComponent(address);
+    using page = browser(href);
+    showRowPath(readLocation(new URL(href)));
+    expect(page.location.href).toBe(href);
+    expect(page.writes).toEqual([]);
+  });
+
+  it("keeps the pattern's parameters after the `#`, where no server receives them (SHARE-29)", () => {
+    const base = rowLocation(new URL(origin), { address, embed: false }).href;
+    const parameters = new Map([["topic", "4819"], ["q", "a b+c&d"]]);
+    const state = {
+      address,
+      embed: false,
+      panel: "history" as const,
+      parameters,
+    };
+    const url = rowLocation(new URL(origin), state);
+    expect(url.search).toBe("?panel=history");
+    expect(readLocation(url)).toEqual(state);
+    expect(
+      readLocation(
+        new URL(base + "?panel=history#q=a%20b%2Bc%26d&topic=4819"),
+      ),
+    ).toEqual(state);
+    for (
+      const more of [
+        "?topic=1",
+        "#topic=1&topic=2",
+        "#topic=" + "1".repeat(2048),
+        "/1#topic=1",
+      ]
+    ) expect(() => readLocation(new URL(base + more)), more).toThrow();
+  });
+
+  it("changes a claimed parameter and drops the ones no pattern claims", () => {
+    const base = rowLocation(new URL(origin), { address, embed: false }).href;
+    using page = browser(base + "#other=x&topic=1&q=tea");
+    const state = readLocation(new URL(page.location.href));
+    const parameters = pageParameters(
+      state,
+      (url) => history.replaceState(null, "", url),
+    );
+    expect(parameters.read("topic")).toBe("1");
+    parameters.write("topic", "2");
+    expect(page.location.hash).toBe("#topic=2");
+    // A second control still receives what the link gave it.
+    expect(parameters.read("q")).toBe("tea");
+    parameters.write("q", "tea");
+    expect(page.location.hash).toBe("#topic=2&q=tea");
+    state.panel = "history";
+    parameters.write("topic", undefined);
+    expect(page.location.search).toBe("?panel=history");
+    expect(page.location.hash).toBe("#q=tea");
+    expect(parameters.read("topic")).toBeUndefined();
+    parameters.write("q", "x".repeat(4096));
+    expect(page.location.hash).toBe("");
+    expect(readLocation(new URL(page.location.href)).panel).toBe("history");
+  });
+
+  it("shows the newest value once the browser accepts changes again", () => {
+    using time = new FakeTime();
+    const base = rowLocation(new URL(origin), { address, embed: false }).href;
+    using page = browser(base);
+    let refuse = true;
+    let attempts = 0;
+    const parameters = pageParameters(readLocation(new URL(base)), (url) => {
+      attempts++;
+      if (refuse) throw new DOMException("Too many calls", "SecurityError");
+      history.replaceState(null, "", url);
+    });
+    parameters.write("topic", "1");
+    parameters.write("topic", "2");
+    expect(attempts).toBe(1);
+    time.tick(1000);
+    expect(attempts).toBe(2);
+    expect(page.location.hash).toBe("");
+    refuse = false;
+    time.tick(1000);
+    expect(page.location.hash).toBe("#topic=2");
+    time.tick(5000);
+    expect(attempts).toBe(3);
+  });
+
+  it("opens the page again for a new fragment only once a pattern reads one", () => {
+    const base = rowLocation(new URL(origin), { address, embed: false }).href;
+    using _page = browser(base + "#topic=1");
+    const state = readLocation(new URL(base + "#topic=1"));
+    const parameters = pageParameters(state, () => {});
+    expect(parameters.moved(new URL(base + "#Section"))).toBe(false);
+    expect(state.parameters?.size).toBe(0);
+    expect(parameters.moved(new URL(base + "#topic=2"))).toBe(false);
+    expect(parameters.read("topic")).toBe("2");
+    expect(parameters.moved(new URL(base + "#topic=3"))).toBe(true);
   });
 
   it("lists each unsaved action before a trusted reload choice (T-CONN-10)", () => {
@@ -1518,12 +1737,11 @@ describe("Row shell browser", () => {
       expect(first.isClosed()).toBe(false);
     }
 
-    // 4. Distributed router where probe returns notFound/unavailable or throws
+    // 4. Distributed router where probe returns notFound or throws
     //    RowUnavailable/RowDisconnected: closes first socket, runs registerHome, reconnects.
     for (
       const probeResult of [
         () => Promise.resolve({ kind: "notFound" }),
-        () => Promise.resolve({ kind: "unavailable" }),
         () => Promise.reject(new RowUnavailable("refused")),
         () => Promise.reject(new RowDisconnected("closed")),
       ]
@@ -1632,6 +1850,84 @@ describe("Row shell browser", () => {
     }
   });
 
+  describe("openEnrolledConnection() with a parked personal space", () => {
+    /** Signs in while the probe of the space gives `answers`, then the last. */
+    function enroll(...answers: ({ kind: string } | Error)[]) {
+      const root = new SigningKey();
+      let probes = 0;
+      let established = 0;
+      const connection = {
+        socket: { close() {} },
+        welcome: { offers: ["base"] },
+        driver: {
+          resolve() {
+            const answer = answers[Math.min(probes++, answers.length - 1)];
+            return answer instanceof Error
+              ? Promise.reject(answer)
+              : Promise.resolve(answer);
+          },
+        },
+      } as unknown as DeviceConnection;
+      const result = openEnrolledConnection(
+        {
+          base: new URL("https://watershed.example/"),
+          identity: new SigningKey().did,
+        },
+        root,
+        { principal: root.did } as unknown as DeviceIdentity,
+        false,
+        {
+          connect: () => Promise.resolve(connection),
+          establish: () => {
+            established++;
+            return Promise.resolve();
+          },
+        },
+      );
+      return {
+        connection,
+        result,
+        probes: () => probes,
+        established: () => established,
+      };
+    }
+
+    /** Advances the clock from one wait to the next until `result` is there. */
+    async function elapse<T>(time: FakeTime, result: Promise<T>) {
+      let waiting = true;
+      const done = result.finally(() => waiting = false);
+      while (waiting) await time.nextAsync();
+      return done;
+    }
+
+    const waking = { kind: "unavailable", retryAfterMs: 250 };
+
+    it("returns the first connection once the space is awake", async () => {
+      using time = new FakeTime();
+      const { connection, result, probes, established } = enroll(
+        new DirectoryBusy(),
+        waking,
+        new DirectoryBusy(),
+        { kind: "found" },
+      );
+      expect(await elapse(time, result)).toBe(connection);
+      expect(probes()).toBe(4);
+      expect(established()).toBe(0);
+    });
+
+    for (const answer of [new DirectoryBusy(), waking]) {
+      const name = answer instanceof Error ? "busy" : answer.kind;
+      it(`throws \`DirectoryBusy\` if the space stays \`${name}\``, async () => {
+        using time = new FakeTime();
+        const { result, probes, established } = enroll(answer);
+        const failed = await elapse(time, result.catch((error) => error));
+        expect(failed).toBeInstanceOf(DirectoryBusy);
+        expect(probes()).toBeGreaterThan(2);
+        expect(established()).toBe(0);
+      });
+    }
+  });
+
   it("reuses a valid stored device and clears pending link entropy in deviceLogin", async () => {
     const restore = installGlobals({
       location: new URL("https://shell.invalid/"),
@@ -1648,16 +1944,18 @@ describe("Row shell browser", () => {
       expect([...entropy]).toEqual([0, 0, 0, 0]);
 
       const root = new SigningKey();
+      const identity = new SigningKey().did;
       const device = await DeviceIdentity.link(
         localStorage,
         () => Promise.resolve(root),
+        identity,
         { lifetimeMs: 7n * 24n * 60n * 60n * 1000n },
         () => Promise.resolve(),
       );
       const server = {
         authority: "server.invalid",
         endpoint: "wss://server.invalid/api/storage/memory",
-        identity: { did: "did:key:zServer" },
+        identity,
         now: () => BigInt(Date.now()),
       } as unknown as Deployment;
 

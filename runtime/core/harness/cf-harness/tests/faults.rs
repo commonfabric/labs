@@ -2,7 +2,7 @@
 //! T-HTEST-8). They run in a build with the feature `faults`:
 //!
 //! ```sh
-//! cargo test --locked -p harness-binary --features faults --test faults
+//! cargo test --locked --workspace --features harness-binary/faults --test faults
 //! ```
 
 #![cfg(all(feature = "faults", not(target_arch = "wasm32")))]

@@ -14,14 +14,18 @@ pub mod succession;
 pub mod upgrade;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use plan::with_plan_imports;
+pub use plan::{StoredPlan, with_plan_imports};
 
 pub use plan::{
-    BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp, Equality, InstalledPlan, Lookup,
-    PlanRejection, PlanSchema, ReferenceLookup, TextEditor, VerifiedPlan, numeric_window_sort,
-    reference_lookup, row_field_sort, row_lookup, safe_preview_url, safe_property, safe_url,
-    sorted_window_key, verify_plan, verify_plan_with_imports,
+    BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp, Equality, InstalledPlan, Lookup, MemberColumn,
+    MemberQuery, MemberResult, PlanRejection, PlanSchema, ReferenceLookup, TextEditor, Translation,
+    VerifiedPlan, computed_drawing_attribute, drawing_attribute, drawing_element, drawn_properties,
+    emptied_property, member_lookup, numeric_window_sort, reference_lookup, row_field_sort,
+    row_lookup, safe_preview_url, safe_property, safe_url, sorted_window_key, url_parameter,
+    verify_plan, verify_plan_with_imports, viewer_property,
 };
+#[cfg(feature = "measure")]
+pub use plan::{CHECKS, REFUSED, UNDECLARED};
 
 use commonfabric_core_ir::function::{
     Arm, Block, Exit, Function, FunctionId, Operation, Program, Type, Value, ValueId,

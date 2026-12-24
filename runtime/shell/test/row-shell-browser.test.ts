@@ -13,7 +13,11 @@ import {
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { chrome, type Page } from "../../client/integration/browser.ts";
+import {
+  chrome,
+  type Page,
+  type WebSocketRoute,
+} from "../../client/integration/browser.ts";
 import {
   createSpace,
   instantiate,
@@ -77,8 +81,8 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
           });
           const shell = await page.goto(link.href);
           expect(shell?.status()).toBe(200);
-          expect(shell?.headers()["content-security-policy"]).toBe(
-            "frame-src 'none'",
+          expect(shell?.headers()["content-security-policy"]).toContain(
+            "script-src 'self' 'wasm-unsafe-eval';",
           );
           // The bundle awaits its hashing core first, so `load` can precede this.
           await page.locator("body[data-fragment-cleared]")
@@ -195,11 +199,12 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
   });
 });
 
-/** Saves source and opens a new instance in a fresh space or beside the installed root. */
+/** Saves source with its imported siblings and opens a new instance in a fresh space or beside the installed root. */
 async function exerciseInstance(
   source: URL,
   visit: (page: Page) => Promise<void>,
   standalone = false,
+  imports: readonly string[] = [],
 ) {
   const seed = crypto.getRandomValues(new Uint8Array(32));
   const owner = new SigningKey(seed);
@@ -223,7 +228,14 @@ async function exerciseInstance(
         const { result } = await driver.save(
           {
             entry,
-            modules: new Map([[entry, await Deno.readFile(source)]]),
+            modules: new Map([
+              [entry, await Deno.readFile(source)],
+              ...await Promise.all(
+                imports.map(async (name) =>
+                  [name, await Deno.readFile(new URL(name, source))] as const
+                ),
+              ),
+            ]),
           },
           "init",
           undefined,
@@ -317,6 +329,20 @@ describe("directory instances", { ignore: unavailable }, () => {
       );
     });
   }
+  it("forwards a child event with and without a note to the parent", async () => {
+    await exerciseInstance(
+      new URL("./child-verb.fixture.tsx", import.meta.url),
+      async (page) => {
+        await page.getByRole("button", { name: "Done" }).click();
+        await page.locator('p:text-is("s2 done ok")').waitFor();
+        await page.getByRole("button", { name: "Open" }).click();
+        const message = page.locator('p:text-is("s1 open none")');
+        await message.waitFor();
+        await page.reload();
+        await message.waitFor();
+      },
+    );
+  });
   it("commits a present or absent optional session draft", async () => {
     await exerciseInstance(
       new URL("./optional-draft.fixture.tsx", import.meta.url),
@@ -336,6 +362,118 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
+  it("keeps the tab's draft and the page when the connection drops", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page) => {
+        const draft = page.locator("cf-input input");
+        // The page has stored the identity once it shows the pattern.
+        await draft.waitFor();
+        const sockets: WebSocketRoute[] = [];
+        let online = Promise.resolve();
+        await page.routeWebSocket(/\/ws$/, async (route) => {
+          await online;
+          route.connectToServer();
+          sockets.push(route);
+        });
+        await page.reload();
+        await draft.pressSequentially("Milk");
+        const shown = page.locator('span:text-is("Milk")');
+        await shown.waitFor();
+        await shown.evaluate((span) => span.dataset.drawn = "once");
+        const kept = page.locator("span[data-drawn=once]");
+        const save = page.getByRole("button", { name: "Save draft" });
+        const interruption = page.getByText("Connection interrupted.");
+        const drop = async () => {
+          const before = sockets.length;
+          await Promise.all(sockets.splice(0, before).map((s) => s.close()));
+          return before;
+        };
+
+        // A press waits for the connection, and the server gets the draft.
+        const back = Promise.withResolvers<void>();
+        online = back.promise;
+        expect(await drop()).toBe(1);
+        await interruption.waitFor();
+        expect(await kept.textContent()).toBe("Milk");
+        expect(await draft.inputValue()).toBe("Milk");
+        await save.click();
+        back.resolve();
+        await page.locator('p:text-is("Milk")').waitFor();
+        await interruption.waitFor({ state: "detached" });
+        await kept.and(page.locator('span:text-is("")')).waitFor({
+          state: "attached",
+        });
+
+        // The same view follows the next connection too, and the panels
+        // around it read from the new connection.
+        await draft.pressSequentially("Bread");
+        await page.locator('span:text-is("Bread")').waitFor();
+        const again = Promise.withResolvers<void>();
+        online = again.promise;
+        expect(await drop()).toBe(1);
+        await interruption.waitFor();
+        again.resolve();
+        await interruption.waitFor({ state: "detached" });
+        await page.evaluate(() =>
+          (globalThis as typeof globalThis & {
+            commonfabric: { viewSettled(): Promise<void> };
+          }).commonfabric.viewSettled()
+        );
+        expect(await kept.textContent()).toBe("Bread");
+        expect(await draft.inputValue()).toBe("Bread");
+        await save.click();
+        await page.locator('p:text-is("Bread")').waitFor();
+        await page.getByRole("link", { name: "History" }).click();
+        await page.getByLabel("History position").waitFor();
+        expect(await kept.count()).toBe(1);
+        await page.reload();
+        await page.locator('p:text-is("Bread")').waitFor();
+      },
+    );
+  });
+  it("keeps every letter that a person types before the server answers", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page) => {
+        const draft = page.locator("cf-input input");
+        await draft.waitFor();
+        // Each answer arrives several letters after the one it belongs to.
+        await page.routeWebSocket(/./, (socket) => {
+          const server = socket.connectToServer();
+          server.onMessage((message) => {
+            setTimeout(() => socket.send(message), 300);
+          });
+        });
+        await page.reload();
+        const text = "Milk and honey";
+        await draft.pressSequentially(text, { delay: 60 });
+        expect(await draft.inputValue()).toBe(text);
+        await page.getByRole("button", { name: "Save draft" }).click();
+        await page.locator(`p:text-is("${text}")`).waitFor();
+        expect(await draft.inputValue()).toBe("");
+      },
+    );
+  });
+  it("keeps a separate session count for repeated static tabs", async () => {
+    await exerciseInstance(
+      new URL("./static-tabs.fixture.tsx", import.meta.url),
+      async (page) => {
+        const tabs = page.getByRole("button", { name: /^Steps [0-2]$/ });
+        await tabs.nth(1).click();
+        const changed = page.getByRole("button", {
+          name: "Steps 1",
+          exact: true,
+        });
+        await changed.waitFor();
+        expect(await tabs.allTextContents()).toEqual(["Steps 0", "Steps 1"]);
+        await changed.click();
+        await page.getByRole("button", { name: "Steps 2", exact: true })
+          .waitFor();
+        expect(await tabs.allTextContents()).toEqual(["Steps 0", "Steps 2"]);
+      },
+    );
+  });
   it("renders the local draft and commits it with Add item", async () => {
     await exerciseInstance(
       new URL("./session-list.fixture.tsx", import.meta.url),
@@ -350,6 +488,114 @@ describe("directory instances", { ignore: unavailable }, () => {
         await page.reload();
         await item.waitFor();
       },
+    );
+  });
+  it("keeps the row that a handler chose from a stored list", async () => {
+    await exerciseInstance(
+      new URL("./chosen-row.fixture.tsx", import.meta.url),
+      async (page) => {
+        await page.getByRole("button", { name: "Plant" }).click();
+        await page.getByRole("button", { name: "Choose" }).click();
+        await page.getByRole("button", { name: "Choose", pressed: true })
+          .waitFor();
+        await page.getByRole("button", { name: "Water" }).click();
+        await page.locator('p:text-is("Tulip, watered")').waitFor();
+      },
+    );
+  });
+  it("opens and reloads a link without the deployment, and shortens one that names it (ADDR-21)", async () => {
+    await exerciseInstance(
+      new URL("./session-list.fixture.tsx", import.meta.url),
+      async (page) => {
+        const add = page.getByRole("button", { name: "Add item" });
+        await add.waitFor();
+        const { href, origin, host, pathname } = new URL(page.url());
+        expect(pathname).toMatch(/^\/did:peer:[^/]+\/cfrow1:[0-9a-f]{64}$/);
+        const response = await page.reload();
+        expect(response?.status()).toBe(200);
+        await add.waitFor();
+        expect(page.url()).toBe(href);
+
+        const full = encodeURIComponent("cf://" + host + pathname);
+        const more = "?panel=history#topic=1";
+        const entries = await page.evaluate(() => history.length);
+        await page.goto(origin + "/" + full + more);
+        await add.waitFor();
+        expect(page.url()).toBe(href + more);
+        expect(await page.evaluate(() => history.length)).toBe(entries + 1);
+
+        await page.goto(origin + "/.embed/" + full);
+        await add.waitFor();
+        expect(page.url()).toBe(origin + "/.embed" + pathname);
+        await page.reload();
+        await add.waitFor();
+      },
+    );
+  });
+  it("shares the open topic with the page's URL in both directions (T-CLIENT-36)", async () => {
+    await exerciseInstance(
+      new URL("../../../patterns/apps/topics/ui.tsx", import.meta.url),
+      async (page) => {
+        const fragment = () => new URL(page.url()).hash;
+        const heading = (text: string) =>
+          page.getByRole("heading", { name: text, exact: true });
+        const file = async (title: string) => {
+          await page.getByLabel("Title").locator("input").fill(title);
+          await page.getByLabel("Body").locator("input").fill("Text");
+          await page.getByRole("button", { name: "File Topic", exact: true })
+            .click();
+          await page.getByRole("button", { name: title + " · " }).waitFor();
+        };
+        await page.getByText("New Topic", { exact: true }).click();
+        await file("Lunch");
+        await file("Dinner");
+
+        const entries = await page.evaluate(() => history.length);
+        await page.getByRole("button", { name: "#1 Lunch · " }).click();
+        await heading("#1 Lunch").waitFor();
+        await page.waitForURL(/#topic=1$/);
+        await page.getByRole("button", { name: "#2 Dinner · " }).click();
+        await heading("#2 Dinner").waitFor();
+        await page.waitForURL(/#topic=2$/);
+        expect(await page.evaluate(() => history.length)).toBe(entries);
+
+        await page.reload();
+        await heading("#2 Dinner").waitFor();
+        expect(fragment()).toBe("#topic=2");
+
+        const peer = await page.context().newPage();
+        await peer.goto(page.url().replace("topic=2", "topic=1"));
+        await peer.getByRole("heading", { name: "#1 Lunch", exact: true })
+          .waitFor();
+        expect(new URL(peer.url()).hash).toBe("#topic=1");
+        await peer.close();
+        expect(fragment()).toBe("#topic=2");
+
+        // The search text is private and stays out of the URL.
+        await page.getByLabel("Search").locator("input").fill("lunch");
+        await page.getByRole("button", { name: "#2 Dinner · " }).waitFor({
+          state: "hidden",
+        });
+        await page.getByRole("button", { name: "#1 Lunch · " }).click();
+        await page.waitForURL(/#topic=1$/);
+
+        // A link pasted into the open page changes only the fragment.
+        await page.goto(page.url().replace("topic=1", "topic=2"));
+        await heading("#2 Dinner").waitFor();
+
+        for (const text of ["nonsense", "0x2"]) {
+          await page.goto(page.url().replace(/topic=.*/, "topic=" + text));
+          await page.getByText("Select a topic to read the discussion.")
+            .waitFor();
+          // Nothing was displayed in its place, so the text stays until the
+          // next selection.
+          expect(fragment()).toBe("#topic=" + text);
+        }
+        await page.getByRole("button", { name: "#1 Lunch · " }).click();
+        await page.waitForURL(/#topic=1$/);
+      },
+      false,
+      ["audit.ts", "board.ts"],
     );
   });
 });

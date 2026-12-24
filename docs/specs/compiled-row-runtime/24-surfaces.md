@@ -167,7 +167,7 @@ the shell serves the same build and holds no key of the person.
 | Load every file of its own build after an upgrade | CONN-20 | Files are served at locations that contain their digest for as long as the description lists the build. |
 | Detect a restored store | CONN-16 | A `first` and a `frame` state the generation, and a client that holds rows of another generation discards them. |
 | Show a first screen in one round trip | CLIENT-57, CLIENT-79, CONN-13 | One request that carries the session's token in a header returns plans, rows, and a filled change list. |
-| Put a space, an instance, and a place in it in the page's location | ADDR-21, ADDR-11 | The location holds the canonical address as one component, and the shell keeps its own state, such as a panel or an embedded mode, beside it. |
+| Put a space, an instance, and a place in it in the page's location | ADDR-21, ADDR-11 | The location holds the canonical address, without the authority of the deployment that serves the page, and the shell keeps its own state, such as a panel or an embedded mode, beside it. |
 | Join by a link | SHARE-6, SHARE-8, SHARE-9, SHARE-11 | The secret is in the fragment, the shell removes it before any request, shows the preview, and sends `redeem` when the person asks to join. |
 | Manage members and invitations as an owner | SPACE-16, SPACE-17, SPACE-18, SHARE-5, SHARE-7, SHARE-12 | The shell reads the owner views and sends `grant`, `revoke`, and `invite` with evidence of a gesture. |
 | Make a room in a space of its own, and add a member, from inside a pattern | CLIENT-93, SHARE-24, SHARE-23 | The view proposes the act through the space control, the shell shows it on its own surface and sends the person's own events, and the pattern is then sent an event to record the result. |
@@ -178,7 +178,7 @@ the shell serves the same build and holds no key of the person.
 | Show other people's pointers, a drag in progress, and who has a view open | LANG-130, CLIENT-94, CLIENT-95, SERVER-59 | A pattern declares a presence field, each session publishes its own value with no transaction, and an entry is gone when its session is. |
 | Edit one text with other people | CLIENT-82, CLIENT-85 | An editor is sent edits with their versions and maps them over its own, and carets are presence that is never stored. |
 | Embed the shell in another application | IDENT-22, CONN-20 | The host serves a build it verified from the manifest, and it acts only through a delegation to a key it made. |
-| Run a pattern's guest frame | CLIENT-74, CLIENT-75, CLIENT-98 to CLIENT-101 | The frame has no network access, is given one snapshot and then changes of the values and rows its contract names, and sends events to the verbs it was passed, each with an outcome. |
+| Run a pattern's guest frame | CLIENT-74, CLIENT-75, CLIENT-98 to CLIENT-101 | The frame sends no request and receives nothing from the network, is given one snapshot and then changes of the values and rows its contract names, and sends events to the verbs it was passed, each with an outcome. |
 | Tell a guest who is looking and who is in the space | LANG-135, CLIENT-103 | Each is given only where the pattern's contract asks for it, as profile records in which a principal is an opaque handle. |
 | Ship pictures, fonts, sounds, and WebAssembly with a guest | PLAN-104, CLIENT-104, CLIENT-105 | The files are bytes of the bundle, covered by the plan's hash, fetched by the client, and handed to the frame with no request leaving it. |
 | Tell a deleted space from one the person may not open | Not served | SPACE-23 and ADDR-15 return one refusal for both, to every principal. |
@@ -202,13 +202,19 @@ description is missing, invalid or names another deployment, the run
 fails without falling back to another client. The model loop gets its
 tools from the target's `described` interface.
 
-| Run setting | Environment default | Meaning on a row session |
-| --- | --- | --- |
-| `--fabric-space ADDRESS` | `CF_HARNESS_FABRIC_SPACE` | Target instance, bound name, `~root` or `~space`. Its authority rules out a separate `--fabric-api-url`. |
-| `--fabric-identity FILE` | `CF_HARNESS_FABRIC_IDENTITY` | The agent's own signing key in the form written by `cf keygen`. |
-| `--fabric-delegation FILE` | `CF_HARNESS_FABRIC_DELEGATION` | Required `acts-for` chain from the person to the agent. Repeat the flag in issuer order for multiple links. |
-| `--fabric-deployment DID` | `CF_HARNESS_FABRIC_DEPLOYMENT` | Required deployment identifier. A run without a person present must verify which deployment it reached. |
-| `--max-confidentiality JSON` | None | Read ceiling stated at session open (IDENT-17), a JSON array of user DIDs or user atoms. It defaults to public reads. |
+A profile lists the session as a built-in `fabric` provider, whose trust is
+`mediator` and whose mediator is `server`. These are its settings, and the
+harness reads none of them from the environment:
+
+| Setting | Meaning on a row session |
+| --- | --- |
+| `target` | The address of the target instance, a bound name, `~root` or `~space`. Its authority is the server the harness connects to. |
+| `deployment` | The deployment identifier. A run without a person present must verify which deployment it reached. |
+| `identity` | The path of the agent's own signing key, in the form written by `cf keygen`. |
+| `delegation` | The paths of the `acts-for` chain from the person to the agent, in issuer order. |
+| `journal` | A private directory for the session's journal. |
+
+The profile's `ceiling` is the read ceiling stated at session open (IDENT-17).
 
 | Need | Served by | How |
 | --- | --- | --- |
@@ -232,7 +238,7 @@ tools from the target's `described` interface.
 | Learn of new requests without polling | READ-14 | A worker subscribes to the view that lists requests and is told when the subscription is lost. |
 | Claim a request, renew a lease, and report progress | STORE-22, SHARE-2 | Claims, leases, and progress are rows of a pattern, and a verb with a guard on the row version admits one claimant. |
 | List a person's requests across spaces | XSPACE-9, XSPACE-10 | The commit that records a request causes an event in the person's home space, delivered with a retry key. |
-| Stop a run | EFFECT-39, CALL-26 | The agent's pattern exports `stop`, which is called like any verb. |
+| Stop a run | EFFECT-39, EFFECT-55, CALL-26 | The agent's pattern exports `stop`, and the queue of harness requests exports `cancel`. Each is called like any verb. |
 | Cancel an event that was sent | Not served | CALL-26 defines no message that cancels an event, and an admitted event settles. |
 
 ## CFS and Loom
@@ -303,7 +309,7 @@ Swift decoder of CONN-2.
 | Decode values in Swift | CONN-2, READ-8 | The Swift decoder reads every vector of the published file, and a client in another language adds a decoder that reads the same vectors. |
 | Draw a view's fields natively and follow changes | READ-4, READ-11, READ-14 | CFS describes the instance, subscribes with a projection of the fields the view draws, and passes each change on. |
 | Send to a verb and get a definite result | CALL-8, CALL-9, CALL-18 | Every admitted event settles once, its outcome is sent after it is durable, and a repeated sending returns the recorded outcome. |
-| Open a pane on an instance | ADDR-4, ADDR-21 | A pane's location holds the canonical address as one component, with the variant beside it. |
+| Open a pane on an instance | ADDR-4, ADDR-21 | A pane's location holds the canonical address in a form of ADDR-21, with the variant beside it. |
 | Keep addresses in receipts, panels, and tiles | ADDR-4, ADDR-7 | A stored address holds identifiers, so it designates the same row after an upgrade, a rename, and a restore. |
 | Join from a link in the application | SHARE-6, SHARE-8, SHARE-9, ADDR-21 | Each link form holds the canonical address as one component and the secret in its fragment, and the application sends `redeem` when the person asks. |
 | Show members with the cause of each one's access | SPACE-16, SPACE-20, SHARE-12 | Members are read from `members`, and owners read the cause of each change from `changes` and outstanding invitations from `invitations`. |

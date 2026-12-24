@@ -35,7 +35,11 @@ function installSignOut(row, link) {
 /** A damaged device record must still be removable from this browser. */
 async function refreshSignOut(DeviceIdentity) {
   try {
-    signOut.hidden = !await DeviceIdentity.restore(localStorage);
+    signOut.hidden = !await DeviceIdentity.restore(
+      localStorage,
+      undefined,
+      identity,
+    );
   } catch {
     signOut.hidden = false;
   }

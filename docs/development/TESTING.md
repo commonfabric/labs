@@ -11,8 +11,13 @@ Choose the suite by what the change exercises. Run from the checkout root.
 | One Deno package | `(cd runtime/navigation && deno task test)` |
 | Rust engine, server, CLI and harness | `(cd runtime/core && cargo test --locked --workspace)` |
 | Native compilation of patterns and tests, plan verification and locks | `deno task check-row-patterns` |
+| What a compiler change does to the plans of unchanged patterns | `deno task compare-row-plans` |
 | Authored scenarios | `bin/cf test patterns/` |
 | Browser and deployment integration | `deno task integration` |
+
+A focused Rust run selects the whole workspace and names its targets, as in
+`(cd runtime/core && cargo test --locked --workspace --test space_admin_wire)`;
+"Choosing what Cargo builds" in `runtime/core/README.md` says why.
 
 Run the workspace type check separately. Package tasks can pass
 `--no-check` to Deno. For a focused pattern run, pass its directory to
@@ -506,8 +511,8 @@ runs the Chrome reload test. When invoking the harness directly, set
 For a signed harness deployment, run these commands in `runtime/core/`.
 
 ```sh
-cargo build --locked -p commonfabric-core-cf --bin cf
-cargo test --locked -p harness-binary --test fabric -- --include-ignored
+cargo build --locked --workspace --bin cf
+cargo test --locked --workspace --test fabric -- --include-ignored
 ```
 
 ### Tests that start Deno

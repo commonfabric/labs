@@ -131,6 +131,7 @@ impl<'a> Lower<'a, '_> {
                 .charge(&base.file, 64 * (1 + base.types.len() + base.env.len()))?;
             let mut f = base.clone_with_budget(self.graph.budget)?;
             let item = f.item_parameter(row_type)?;
+            let predicate = f.block.instructions.len();
             let guard = self.expr(&mut f, &branch.test)?;
             let mut skip = self.branch_frame(&f, 0)?;
             let empty = self.literal(&mut skip, TypeDef::Bool, Literal::Bool { value: false });
@@ -148,7 +149,8 @@ impl<'a> Lower<'a, '_> {
             f.block.exit = Exit::Return {
                 value: Some(check.id),
             };
-            let params = compact_block(&self.plan.functions, &mut f.block, Some(item.id))?;
+            let (params, predicate) =
+                compact_callback(&self.plan.functions, &mut f.block, item.id, predicate)?;
             let mut inputs = vec![];
             let mut arguments = vec![];
             let mut eligible = true;
@@ -174,7 +176,10 @@ impl<'a> Lower<'a, '_> {
                 continue;
             }
             self.fork_projection(&mut f);
-            let function = self.finish(f, empty.ty, false)?;
+            self.share_row_work(&mut f, callback.span(), predicate, &mut arguments)?;
+            let function = self
+                .finish(f, empty.ty, false)
+                .map_err(|error| self.locate(&base.file, callback.span(), error))?;
             let spec = self.window(None, None);
             let mut append = |operator| {
                 let node = NodeId(nodes.len() as u32);

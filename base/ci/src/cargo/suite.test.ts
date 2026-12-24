@@ -28,6 +28,11 @@ function target(
     packageFeatures: {},
     memberFeatures: [],
     harness: true,
+    modules: new Map([
+      ["", [unit]],
+      ["extra", [unit.replace("lib.rs", "extra.rs")]],
+    ]),
+    tested: [unit],
     sources: [unit, unit.replace("lib.rs", "extra.rs")],
     ...overrides,
   };
@@ -63,6 +68,55 @@ describe("cargoSuite()", () => {
     expect(suite.whole).toEqual([WHOLE]);
     expect(suite.sourcesOf?.(LIB)).toEqual([LIB, "core/sums/src/extra.rs"]);
     expect(suite.sourcesOf?.("core/none.rs")).toEqual([]);
+  });
+
+  it("says a test is written in the files of the nearest module enclosing it that has a file", () => {
+    const suite = suiteOf();
+    const at = (n: string) =>
+      suite.filesOfTest?.(LIB, { k: "unit", s: "core", n });
+    const extra = ["core/sums/src/extra.rs"];
+    expect(at(`${LIB}::extra::tests::adds`)).toEqual(extra);
+    expect(at(`${LIB}::extra::adds`)).toEqual(extra);
+    expect(at(`${LIB}::tests::adds`)).toEqual([LIB]);
+    expect(at(`${LIB}::adds`)).toEqual([LIB]);
+    expect(at(`${LIB}::constructor::adds`)).toEqual([LIB]);
+    const rootless = cargoSuite({
+      id: "core",
+      needs: ["cargo"],
+      workspace: "core",
+      targets: [target(LIB, { modules: new Map() })],
+      records: { kind: "unit", scope: "core" },
+    });
+    expect(() =>
+      rootless.filesOfTest?.(LIB, { k: "unit", s: "core", n: `${LIB}::adds` })
+    ).toThrow(`the target ${LIB} has no root module`);
+    expect(() =>
+      suite.filesOfTest?.("core/none.rs", { k: "unit", s: "core", n: "a" })
+    )
+      .toThrow("holds no unit core/none.rs");
+  });
+
+  it("says which of a target's files hold a test", () => {
+    expect(suiteOf().filesHoldingTests?.(LIB)).toEqual([LIB]);
+  });
+
+  it("says a target run whole is written in all its files", () => {
+    const support = "core/sums/tests/support/mod.rs";
+    const suite = cargoSuite({
+      id: "core",
+      needs: ["cargo"],
+      workspace: "core",
+      targets: [target(WHOLE, {
+        kind: "test",
+        name: "figures",
+        harness: false,
+        modules: new Map([["", [WHOLE]], ["support", [support]]]),
+        sources: [WHOLE, support],
+      })],
+      records: { kind: "unit", scope: "core" },
+    });
+    expect(suite.filesOfTest?.(WHOLE, { k: "unit", s: "core", n: WHOLE }))
+      .toEqual([WHOLE, support]);
   });
 
   it("locates its own records by the file they name", () => {
@@ -117,7 +171,7 @@ describe("cargoSuite()", () => {
 
   it("throws for a build or a preparation for a unit it does not hold", () => {
     expect(() =>
-      suiteOf({ builds: [{ args: ["-p", "tools"], for: ["core/gone.rs"] }] })
+      suiteOf({ builds: [{ bins: ["tools"], for: ["core/gone.rs"] }] })
     ).toThrow("prepares for core/gone.rs, which it does not run");
     expect(() =>
       suiteOf({ prepares: [{ command: ["true"], for: ["core/gone.rs"] }] })
@@ -151,7 +205,6 @@ describe("cargoSuite()", () => {
         expect(parsePlan(await Deno.readTextFile(planFile))).toEqual({
           root: "/repository",
           workspace: "/repository/core",
-          packages: ["other", "sums"],
           cargoArgs: ["--locked"],
           features: [],
           env: { CARGO_PROFILE_DEV_DEBUG: "0" },
@@ -198,8 +251,8 @@ describe("cargoSuite()", () => {
         const suite = suiteOf({
           targets: [target(LIB), target(OTHER)],
           builds: [
-            { args: ["-p", "tools", "--bin", "helper"], for: [OTHER] },
-            { args: ["-p", "tools", "--bin", "other"], for: [LIB] },
+            { bins: ["helper"], for: [OTHER] },
+            { bins: ["other"], for: [LIB] },
           ],
           prepares: [
             { command: ["deno", "run", "fixtures.ts"], for: [OTHER, LIB] },
@@ -216,7 +269,7 @@ describe("cargoSuite()", () => {
           await Deno.readTextFile(invocation!.command.at(-1)!),
         );
         expect(plan.builds).toEqual([
-          { args: ["-p", "tools", "--bin", "helper"], units: [OTHER] },
+          { bins: ["helper"], units: [OTHER] },
         ]);
         expect(plan.prepares).toEqual([
           { program: "deno", args: ["run", "fixtures.ts"] },

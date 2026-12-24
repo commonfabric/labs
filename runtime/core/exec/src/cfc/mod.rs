@@ -31,7 +31,7 @@ use crate::runtime::{Run, RunFault};
 use commonfabric_core_ir::plan::{ContextValue, ParameterSource, Text};
 use commonfabric_core_kernel::{Clearance, KernelFault, LabelDictionary, TimedLabel};
 
-use crate::{Datum, Refusal, Value, World};
+use crate::{Datum, Refusal, RowKey, Value, World};
 
 /// Facts supplied by the authenticated host for one execution or delivery.
 #[derive(Clone)]
@@ -294,6 +294,11 @@ pub(crate) fn join(
     labels.join_ids(left, right).map_err(|_| Refusal::Refused)
 }
 
+/// Whether no label within a value restricts a reader. Integrity does not matter.
+pub(crate) fn is_public(value: &Datum, labels: &LabelDictionary) -> bool {
+    labels.is_public(&value.label) && value.children().all(|child| is_public(child, labels))
+}
+
 /// A read observes additional confidentiality without transforming the value.
 pub(crate) fn observe(
     labels: &mut LabelDictionary,
@@ -308,8 +313,48 @@ pub(crate) fn observe(
         .map_err(|_| Refusal::Refused)
 }
 
-/// Reads of present and absent rows use the same authenticated bound.
+/// Adds the label that the plan declares for the place of a value.
+pub(crate) fn declare(
+    labels: &mut LabelDictionary,
+    value: &TimedLabel,
+    declared: &TimedLabel,
+) -> Result<TimedLabel, Refusal> {
+    if declared == &labels.public() {
+        return Ok(value.clone());
+    }
+    labels
+        .declare(value, declared)
+        .map_err(|_| Refusal::Refused)
+}
+
+/// The label of a read of a whole collection. The read is refused if the host
+/// left out one of the rows (LABEL-39).
 pub(crate) fn membership(
+    world: &World,
+    relation: ir::RelationId,
+    labels: &mut LabelDictionary,
+) -> Result<TimedLabel, Refusal> {
+    if world.withholds_any(relation) {
+        return Err(Refusal::Refused);
+    }
+    membership_bound(world, relation, labels)
+}
+
+/// The label of a read of one row. The read is refused if the host left out
+/// that row. Other rows do not matter.
+pub(crate) fn row_membership(
+    world: &World,
+    key: &RowKey,
+    labels: &mut LabelDictionary,
+) -> Result<TimedLabel, Refusal> {
+    if world.omitted.contains_key(key) {
+        return Err(Refusal::Refused);
+    }
+    membership_bound(world, key.relation, labels)
+}
+
+/// Reads of present and absent rows use the same authenticated bound.
+fn membership_bound(
     world: &World,
     relation: ir::RelationId,
     labels: &mut LabelDictionary,
@@ -359,7 +404,7 @@ pub(crate) fn project_label(
     {
         return Err(Cause::Integrity.refused());
     }
-    observe(labels, stored, declared)
+    declare(labels, stored, declared)
 }
 
 /// Compares trusted worlds for a conservative viewer class at the current position.

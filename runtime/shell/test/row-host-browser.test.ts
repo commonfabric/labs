@@ -93,7 +93,7 @@ globalThis.host = {
     return request.did;
   },
   async accept(hex, principal) {
-    device = await request.accept(Uint8Array.fromHex(hex), principal);
+    device = await request.accept(Uint8Array.fromHex(hex), principal, { server: identity });
     return describe(device);
   },
   async renew(hex) {
@@ -101,7 +101,7 @@ globalThis.host = {
     return String(device.expires);
   },
   async restore() {
-    device = await row.DeviceIdentity.restore(localStorage);
+    device = await row.DeviceIdentity.restore(localStorage, undefined, identity);
     return device && describe(device);
   },
   async mount(id, address) {
@@ -198,11 +198,17 @@ function hostServer() {
 }
 
 /** Signs a `represents` delegation from the person to the page's key. */
-function delegation(person: SigningKey, delegate: string, lifetimeMs: bigint) {
+function delegation(
+  person: SigningKey,
+  delegate: string,
+  server: string,
+  lifetimeMs: bigint,
+) {
   const notBefore = BigInt(Date.now()) - 1000n;
   return encodeDelegation(issueDelegation(person, {
     kind: "represents",
     delegate,
+    server,
     scope: fullScope,
     notBefore,
     expires: notBefore + lifetimeMs,
@@ -215,6 +221,15 @@ function delegation(person: SigningKey, delegate: string, lifetimeMs: bigint) {
  */
 function detached(delegation: string) {
   return detachDelegation(Uint8Array.fromHex(delegation)).statement.toHex();
+}
+
+/** Whether the page's new session sockets close before they reach the server. */
+interface Network {
+  /** Set while the server cannot be reached. */
+  down: boolean;
+
+  /** Called for each socket that closed for that reason. */
+  onRefused?: () => void;
 }
 
 /** One session socket of the page, as its route saw it. */
@@ -237,11 +252,16 @@ interface Session {
  * recording how each opened, and marks `body[data-closed]` with the number
  * of sessions that have closed, so a wait on the page sees each close.
  */
-async function routeSessions(page: Page, server: string) {
+async function routeSessions(page: Page, server: string, network: Network) {
   const sessions: Session[] = [];
   const socket = new URL("/ws", server);
   socket.protocol = "ws:";
   await page.routeWebSocket(socket.href, (route) => {
+    if (network.down) {
+      route.close();
+      network.onRefused?.();
+      return;
+    }
     const upstream = route.connectToServer();
     const session: Session = { kind: "", chain: "", open: true, page: route };
     sessions.push(session);
@@ -353,7 +373,8 @@ async function drive(page: Page) {
         }
         listed.publish(build, deployment, served);
         unlisted.publish(build, deployment, served);
-        const sessions = await routeSessions(page, deployment.url);
+        const network: Network = { down: false };
+        const sessions = await routeSessions(page, deployment.url, network);
         const ready = () =>
           page.locator("body[data-ready=true]").waitFor({ state: "attached" });
         const closedAt = (count: number) =>
@@ -373,16 +394,19 @@ async function drive(page: Page) {
           Promise.all(
             ["first", "second"].map((id) => counter(id, count).waitFor()),
           );
-        // Waits for both views drawn again, then marks what they drew.
-        const redrawn = async (count: number) => {
-          await Promise.all(
+        // Waits for the count in both views, on the elements marked before.
+        const kept = (count: number) =>
+          Promise.all(
             ["first", "second"].map((id) =>
-              counter(id, count).and(page.locator(":not([data-stale])"))
+              counter(id, count).and(page.locator("[data-stale=true]"))
                 .waitFor()
             ),
           );
-          await stale(count);
-        };
+        const focusKept = () =>
+          page.evaluate(() =>
+            document.activeElement instanceof HTMLElement &&
+            document.activeElement.dataset.stale === "true"
+          );
         const stale = async (count: number) => {
           for (const id of ["first", "second"]) {
             await counter(id, count).evaluate((button) => {
@@ -406,7 +430,7 @@ async function drive(page: Page) {
         // The page gives out only its key's identifier, and the host signs
         // for it where the person's key is.
         const did = await page.evaluate(() => host.request());
-        const first = delegation(owner, did, 600_000n);
+        const first = delegation(owner, did, deployment.identity, 600_000n);
         expect(
           await page.evaluate(
             ([s, p]) => host.accept(s, p),
@@ -457,7 +481,7 @@ async function drive(page: Page) {
         let previous = first;
         for (const lifetime of [1_200_000n, 1_800_000n]) {
           const closedBefore = sessions.filter((s) => !s.open).length;
-          const newer = delegation(owner, did, lifetime);
+          const newer = delegation(owner, did, deployment.identity, lifetime);
           await page.evaluate((s) => host.renew(s), newer);
           await closedAt(closedBefore + 2);
           await page.evaluate(() => host.settled());
@@ -468,27 +492,34 @@ async function drive(page: Page) {
           )
             .toEqual(["engine", "engine"]);
           expect(engines(previous).map((s) => s.open)).toEqual([false, false]);
-          expect(
-            await page.evaluate(() =>
-              document.activeElement instanceof HTMLElement
-                ? document.activeElement.dataset.stale
-                : undefined
-            ),
-          ).toBe("true");
+          expect(await focusKept()).toBe(true);
           previous = newer;
         }
         await counter("second", 2).click();
         await both(3);
 
-        // A lost connection opens the address again and draws it again.
+        // A lost connection moves each view to a new session and keeps what
+        // it has drawn, also when the first attempts do not reach the server.
+        // A click before that is sent once the view is there.
         await stale(3);
+        await counter("first", 3).focus();
         const lost = sessions.filter((s) => s.open);
         expect(lost.map((s) => s.kind)).toEqual(["engine", "engine"]);
+        const retried = Promise.withResolvers<void>();
+        let refusals = 0;
+        network.down = true;
+        // Two views make three attempts only when one of them tries again.
+        network.onRefused = () => {
+          if (++refusals === 3) retried.resolve();
+        };
         for (const session of lost) session.page.close();
-        await redrawn(3);
-        await counter("first", 3).click();
-        await both(4);
-        await stale(4);
+        await retried.promise;
+        await counter("second", 3).click();
+        await counter("first", 3).focus();
+        network.down = false;
+        await kept(4);
+        expect(sessions.filter((s) => s.open).length).toBe(2);
+        expect(await focusKept()).toBe(true);
 
         // So does the server's notice of a restart, after the interval it
         // states.
@@ -500,9 +531,8 @@ async function drive(page: Page) {
           })));
           session.page.close();
         }
-        await redrawn(4);
-        await counter("second", 4).click();
-        await both(5);
+        await counter("first", 4).click();
+        await kept(5);
         expect(await page.evaluate(() => host.errors)).toEqual([]);
 
         // After a reload the page restores the renewed device.
@@ -522,7 +552,7 @@ async function drive(page: Page) {
         const brief = await page.evaluate(() => host.request());
         await page.evaluate(
           ([s, p]) => host.accept(s, p),
-          [delegation(owner, brief, 15_000n), owner.did],
+          [delegation(owner, brief, deployment.identity, 15_000n), owner.did],
         );
         await mount("third");
         await counter("third", 5).waitFor();
@@ -537,7 +567,10 @@ async function drive(page: Page) {
         const stranger = await page.evaluate(() => host.request());
         await page.evaluate(
           ([s, p]) => host.accept(s, p),
-          [delegation(owner, stranger, 600_000n), owner.did],
+          [
+            delegation(owner, stranger, deployment.identity, 600_000n),
+            owner.did,
+          ],
         );
         for (
           const path of ["/.well-known/cf-server", "/build-manifest.json"]
@@ -590,8 +623,83 @@ describe("row-host-browser", () => {
   );
 });
 
+/**
+ * Draws the guest in the shell, whose policy admits no inline script, from
+ * sign-in through its other panels, an update and the embedded route.
+ */
+async function exerciseShell(
+  page: Page,
+  address: string,
+  url: string,
+  seed: Uint8Array,
+) {
+  const violations: string[] = [];
+  await page.exposeFunction("violated", (violation: string) => {
+    violations.push(violation);
+  });
+  await page.addInitScript(() => {
+    document.addEventListener("securitypolicyviolation", (event) => {
+      Reflect.get(globalThis, "violated")(
+        event.effectiveDirective + " " + event.blockedURI,
+      );
+    });
+  });
+  const route = rowLocation(new URL(url), { address, embed: false });
+  await page.goto(
+    route.href + "#k=" +
+      seed.toBase64({ alphabet: "base64url", omitPadding: true }),
+  );
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  const holder = page.locator("cf-iframe iframe");
+  const frame = holder.contentFrame().locator("iframe");
+  const button = frame.contentFrame().locator("button");
+  await button.filter({ hasText: /^0$/ }).waitFor();
+  await page.locator('cf-map .map-pin[title="Park"]').waitFor();
+  for (const element of [holder, frame]) {
+    expect(await element.getAttribute("sandbox")).toBe("allow-scripts");
+    expect(await element.getAttribute("title")).toBe("Board");
+  }
+  expect(await button.getAttribute("data-popup")).toBe("blocked");
+  expect(await button.getAttribute("data-navigation")).toBe("blocked");
+  expect(
+    await button.evaluate(() => [
+      self.origin,
+      location.href,
+      parent.length,
+      parent.parent.length,
+    ]),
+  ).toEqual(["null", "about:srcdoc", 0, 0]);
+  await button.click();
+  await frame.contentFrame().locator("button[data-outcome=committed]")
+    .filter({ hasText: /^2$/ }).waitFor();
+
+  await page.getByRole("link", { name: "Inspector" }).click();
+  await page.getByRole("button", { name: "Show source history" }).waitFor();
+  await page.getByRole("link", { name: "Members" }).click();
+  await page.getByRole("button", { name: "Make single-use link" }).waitFor();
+  await page.getByRole("link", { name: "History" }).click();
+  await page.getByLabel("History position").waitFor();
+
+  await page.goto(route.href);
+  await button.filter({ hasText: /^2$/ }).waitFor();
+  await page.evaluate(() =>
+    history.replaceState({ ...history.state, cfUpdate: true }, "")
+  );
+  await page.reload();
+  await button.filter({ hasText: /^2$/ }).waitFor();
+  expect(await page.evaluate(() => history.state.cfUpdate)).toBeUndefined();
+
+  await page.goto(rowLocation(new URL(url), { address, embed: true }).href);
+  await button.filter({ hasText: /^2$/ }).waitFor();
+  expect(violations).toEqual([]);
+}
+
+/** Where the installed pattern is drawn, and which pattern it is. */
+type Surface = "host" | "shell" | "links";
+
 /** Installs the pattern and the exact script that speaks the v1 port protocol. */
-async function compiledGuest(page: Page, links = false) {
+async function compiledGuest(page: Page, surface: Surface = "host") {
+  const links = surface === "links";
   const seed = crypto.getRandomValues(new Uint8Array(32));
   const owner = new SigningKey(seed);
   const listed = hostServer();
@@ -715,7 +823,7 @@ addEventListener("message",function listen(event) {
         });
         const did = await page.evaluate(() => host.request());
         await page.evaluate(([s, p]) => host.accept(s, p), [
-          delegation(owner, did, 600000n),
+          delegation(owner, did, deployment.identity, 600000n),
           owner.did,
         ]);
         const mount = () =>
@@ -724,6 +832,10 @@ addEventListener("message",function listen(event) {
           "https://tile.openstreetmap.org/**",
           (route) => route.abort(),
         );
+        if (surface === "shell") {
+          await exerciseShell(page, address, url, seed);
+          return;
+        }
         if (links) {
           const client = await RowDriver.connectDirectory(
             url,
@@ -768,7 +880,7 @@ addEventListener("message",function listen(event) {
         await pin.and(page.locator(".selected")).waitFor({ state: "detached" });
         await page.evaluate(
           (statement) => host.renew(statement),
-          delegation(owner, did, 1_200_000n),
+          delegation(owner, did, deployment.identity, 1_200_000n),
         );
         await frame.contentFrame().locator(
           `button[data-viewer]:not([data-viewer="${id}"])`,
@@ -814,8 +926,16 @@ describe("compiled guest", () => {
   it(
     "renders a sandboxed guest across origins and commits its verb before a fresh mount",
     { ignore: noChrome },
-    () => chrome(compiledGuest),
+    () => chrome((page) => compiledGuest(page)),
   );
+
+  it("draws the guest in the shell under its page policy", {
+    ignore: noChrome,
+  }, () => chrome((page) => compiledGuest(page, "shell")));
+
+  it("draws the guest in the shell under its page policy in WebKit", {
+    ignore: !playwrightInstalled("webkit"),
+  }, () => webkit((page) => compiledGuest(page, "shell")));
 });
 
 const linkPattern = `
@@ -1047,9 +1167,9 @@ async function exerciseLinks(
 describe("links and title", () => {
   it("T-CLIENT-31 hands requests to an embedder and navigates from the shell", {
     ignore: noChrome,
-  }, () => chrome((page) => compiledGuest(page, true)));
+  }, () => chrome((page) => compiledGuest(page, "links")));
 
   it("T-CLIENT-31 follows released links in WebKit", {
     ignore: !playwrightInstalled("webkit"),
-  }, () => webkit((page) => compiledGuest(page, true)));
+  }, () => webkit((page) => compiledGuest(page, "links")));
 });

@@ -141,6 +141,7 @@ impl Note {
             contribution: self.contribution,
             equality: &self.room,
             fields: &self.fields,
+            tested: &[],
         })
     }
 
@@ -1049,6 +1050,93 @@ fn withheld_part_postings_and_rows_are_never_read() {
     let after_unrelated = run(&store, &mut viewer);
     assert_eq!(result_bits(&baseline), result_bits(&after_unrelated));
     assert_eq!(baseline.work, after_unrelated.work);
+}
+
+/// A row that a filter leaves out still counts in the answer, since the search
+/// tested a value of it. A strict search is refused where it may not read that
+/// value (SEARCH-39).
+#[test]
+fn a_strict_search_finds_the_classes_of_the_rows_that_a_filter_tested() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("text.sqlite"));
+    store
+        .write(|writer| {
+            assert!(writer.prepare_text_site(FIRST, b"search")?);
+            writer.publish_text_site(FIRST, b"search")
+        })
+        .unwrap();
+    let class = |store: &mut Store, components: &[u32]| {
+        store
+            .write(|writer| writer.text_class(FIRST, components))
+            .unwrap()
+    };
+    let (open, secret) = (class(&mut store, &[0]), class(&mut store, &[0, 7]));
+    assert_eq!(class(&mut store, &[0]), open);
+    let key = RowKey {
+        relation: NOTES.relation.0,
+        id: vec![1; 32],
+    };
+    let texts = [Text::from("alpha"), Text::from("")];
+    let write = |store: &mut Store, old: Option<&[_]>, new: Option<&[_]>| {
+        let document = |tested| Document {
+            key: &key,
+            position: 1,
+            existence: 0,
+            contribution: open,
+            equality: b"left out",
+            fields: &texts,
+            tested,
+        };
+        let (old, new) = (old.map(document), new.map(document));
+        store
+            .write(|writer| writer.change_text_index(FIRST, old.as_ref(), new.as_ref()))
+            .unwrap();
+    };
+    let held = |store: &Store, key: &[u8]| {
+        let mut reader = store.reader().unwrap();
+        reader
+            .read(|s| {
+                // A key that only tests a row makes no part to search.
+                assert_eq!(s.text_classes_for(FIRST, key)?, []);
+                s.text_presence(FIRST, key)
+            })
+            .unwrap()
+    };
+    let refused = |store: &Store| {
+        let sources = [Source {
+            index: FIRST,
+            equality: b"room",
+        }];
+        let found = search(
+            &mut store.reader().unwrap(),
+            &sources,
+            &mut Viewer::new(&[0, open]),
+            "alpha",
+            &Default::default(),
+            window(10),
+            RowMode::Strict,
+        );
+        let refused = matches!(found, Err(SearchError::Withheld));
+        assert!(refused || found.unwrap().hits.is_empty());
+        refused
+    };
+
+    let first = [(b"room".to_vec(), secret), (b"day".to_vec(), open)];
+    write(&mut store, None, Some(&first));
+    assert_eq!(held(&store, b"room"), [(secret, vec![0, 7])]);
+    assert_eq!(held(&store, b"day"), [(open, vec![0])]);
+    assert_eq!(held(&store, b"other"), []);
+    assert!(refused(&store));
+
+    // A change of the class alone is a change of the row.
+    let second = [(b"room".to_vec(), open)];
+    write(&mut store, Some(&first), Some(&second));
+    assert_eq!(held(&store, b"room"), [(open, vec![0])]);
+    assert_eq!(held(&store, b"day"), []);
+    assert!(!refused(&store));
+
+    write(&mut store, Some(&second), None);
+    assert_eq!(held(&store, b"room"), []);
 }
 
 #[test]
@@ -2423,6 +2511,54 @@ fn scheduled_text_merges_yield_to_writes_and_resume_after_reopen() {
     assert_eq!(segments(&db), 1);
     assert_eq!(ranked(&store, "edited", false, 0, 1).hits.len(), 1);
     assert!(ranked(&store, "first", false, 0, 1).hits.is_empty());
+}
+
+#[test]
+fn scheduled_text_merges_leave_the_log_for_a_later_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    store.schedule_text_maintenance();
+    for id in 0..16 {
+        let body = (0..20_000)
+            .map(|word| format!("w{id}x{word} "))
+            .collect::<String>();
+        seed(&mut store, FIRST, &[Note::new(id, "", &body)]);
+    }
+    // Waits for the checkpoints the writes above asked for.
+    store.take_checkpoint_work().unwrap();
+
+    store.take_work();
+    for _ in 0..32 {
+        store.maintain_text_indexes().unwrap();
+    }
+    assert!(!store.text_maintenance_pending());
+    let merged = store.take_work();
+    assert!(merged.transactions > 1);
+    // Together the steps write more than one ordinary transaction may.
+    let ordinary = binding::WAL_BATCH_FRAMES as u64 * 4096;
+    assert!(merged.bytes_written > ordinary, "{merged:?}");
+    assert_eq!(store.take_checkpoint_work().unwrap().syncs, 0);
+    assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+    assert_eq!(segments(&Connection::open(&path).unwrap()), 1);
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn t_store_8_a_text_merge_drains_a_full_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("text.sqlite"));
+    create(&mut store, FIRST);
+    store.schedule_text_maintenance();
+    for id in 0..16 {
+        seed(&mut store, FIRST, &[Note::new(id, "", "message")]);
+    }
+    store.fill_wal_for_test().unwrap();
+    let full = store.wal_bytes().unwrap();
+    assert!(store.text_maintenance_pending());
+    store.maintain_text_indexes().unwrap();
+    assert!(store.wal_bytes().unwrap() < full);
 }
 
 #[test]

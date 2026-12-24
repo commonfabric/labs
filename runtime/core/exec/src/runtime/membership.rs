@@ -97,6 +97,10 @@ impl World {
                 Some((reader, role, audience)) if session.is_reader(reader) => {
                     (Some(*role), Some(audience.clone()))
                 }
+                None if self.withheld.withholds(id) => {
+                    self.withheld.read_instance(id);
+                    (None, None)
+                }
                 None if self.member_values.keys().any(|(member, _, _)| member == id) => {
                     (session.viewer_role, None)
                 }
@@ -116,6 +120,7 @@ impl World {
         &self,
         session: &Session,
         reference: Option<&Value>,
+        labels: &mut LabelDictionary,
     ) -> Result<MemberSnapshot, UnavailableReason> {
         use UnavailableReason::Refused;
         match reference {
@@ -131,21 +136,27 @@ impl World {
                 }
             }
             Some(Value::Reference(Reference::Handle(id))) => {
+                if self.withheld.withholds(id) {
+                    self.withheld.read_instance(id);
+                    return Err(Refused);
+                }
                 if let Some((reader, members)) = self.instance_members.get(id) {
                     return session
                         .is_reader(reader)
                         .then(|| members.clone())
                         .ok_or(Refused);
                 }
-                if !self
-                    .instance_roles
-                    .get(id)
-                    .is_some_and(|(reader, role, _)| {
-                        session.is_reader(reader) && *role >= Role::Reader
-                    })
-                {
+                let Some((reader, role, audience)) = self.instance_roles.get(id) else {
+                    return Err(Refused);
+                };
+                if !session.is_reader(reader) || *role < Role::Reader {
                     return Err(Refused);
                 }
+                let mut members = session.members.clone().ok_or(Refused)?;
+                members.label = labels
+                    .join_ids(&members.label, audience)
+                    .map_err(|_| Refused)?;
+                return Ok(members);
             }
             None | Some(Value::Record(_)) => {}
             Some(Value::Reason(reason)) => return Err(*reason),

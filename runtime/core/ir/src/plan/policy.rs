@@ -23,6 +23,8 @@ pub mod atom_kind {
     pub const MODULE_POLICY: u32 = 11;
     /// One writer alternative binds a handler to its complete UI contract.
     pub const REVIEWED_HANDLER: u32 = 12;
+    /// A principal wrote it, or a delegate did for them.
+    pub const AUTHORED_FOR: u32 = 13;
     pub const POLICY_CERTIFIED: u32 = 0x8000_0000;
 }
 
@@ -53,6 +55,21 @@ impl PolicyDef {
         ]
         .into_iter()
         .any(|kind| self.condition(kind).is_some())
+    }
+
+    /// Reports whether a session without a server can enforce this policy. It
+    /// can establish no authority, attestation or module policy.
+    pub fn session_local(&self) -> bool {
+        self.integrity == IntegrityExpr::None
+            && self.authorship.is_none()
+            && self.represented_principal.is_none()
+            && self.authorized_writers.is_none()
+            && self.confidentiality.clauses.iter().all(|clause| {
+                clause
+                    .alternatives
+                    .iter()
+                    .all(|atom| atom.kind != atom_kind::MODULE_POLICY)
+            })
     }
 
     /// A scalar pair binds one mandatory plain handler. Alternatives and
@@ -88,6 +105,18 @@ impl PolicyDef {
 }
 
 impl PolicyAtom {
+    /// Whether evidence that meets this requirement also meets `required`.
+    /// Requiring that a principal wrote a value is
+    /// stricter than also accepting what a delegate wrote for them.
+    pub fn implies(&self, required: &Self) -> bool {
+        self == required
+            || self.kind == atom_kind::AUTHORED_BY
+                && required.kind == atom_kind::AUTHORED_FOR
+                && self.parameters == required.parameters
+                && self.guards == required.guards
+                && self.evidence == required.evidence
+    }
+
     /// Decodes the exact UiAction parameter schema, including tuple order.
     pub fn ui_contract(&self) -> Option<UiContract> {
         if self.kind != atom_kind::UI_ACTION || !self.guards.is_empty() || !self.evidence.is_empty()
@@ -111,6 +140,12 @@ impl PolicyAtom {
             }
             _ => None,
         }
+    }
+
+    /// Reports whether this condition applies to the handler. A condition
+    /// without a paired handler applies to every writer.
+    pub fn binds(&self, handler: HandlerId) -> bool {
+        self.paired_handler().is_none_or(|id| id == handler)
     }
 
     /// Keeps the contract with its own writer in an alternative (LANG-121).
@@ -307,9 +342,9 @@ tagged! {
 }
 
 impl ExecutablePlan {
-    /// Finds field contracts on direct writes and the local backing columns
-    /// of writable parameters. Admission resolves the installed inputs again.
-    pub fn field_actions(&self, handler: HandlerId) -> impl Iterator<Item = &PolicyAtom> {
+    /// Lists the policy on each field that a handler writes, directly or
+    /// through a writable parameter. Many fields can name one policy.
+    pub fn write_ceilings(&self, handler: HandlerId) -> impl Iterator<Item = PolicyId> {
         self.handlers.get(&handler).into_iter().flat_map(move |h| {
             let direct = h.effects.writes.iter().filter_map(|field| {
                 self.relations
@@ -341,11 +376,18 @@ impl ExecutablePlan {
                             relation.fields.get(field)?.write_ceiling
                         })
                     });
-            direct
-                .chain(through)
-                .filter_map(|id| self.policies.get(&id)?.condition(atom_kind::UI_ACTION))
-                .filter(move |atom| atom.paired_handler().is_none_or(|id| id == handler))
+            direct.chain(through)
         })
+    }
+
+    /// Finds field contracts on direct writes and the local backing columns
+    /// of writable parameters. Admission resolves the installed inputs again.
+    pub fn field_actions(&self, handler: HandlerId) -> impl Iterator<Item = &PolicyAtom> {
+        let mut seen = PlanKeys::new();
+        self.write_ceilings(handler)
+            .filter(move |id| seen.insert(*id))
+            .filter_map(|id| self.policies.get(&id)?.condition(atom_kind::UI_ACTION))
+            .filter(move |atom| atom.binds(handler))
     }
 
     /// Adds bound field writers to the routing index. Export-only verbs use
@@ -360,24 +402,22 @@ impl ExecutablePlan {
         })
     }
 
-    /// The alternatives for which a named export cannot substitute for a template.
-    pub fn template_actions(&self, handler: HandlerId) -> impl Iterator<Item = UiContract> {
+    /// Lists the contract of each reviewed writer with its handler.
+    pub fn writer_actions(&self) -> impl Iterator<Item = (HandlerId, UiContract)> {
         self.policies
             .values()
             .filter_map(|p| p.authorized_writers.as_ref())
             .flat_map(|w| &w.clauses)
             .flat_map(|clause| &clause.alternatives)
-            .filter_map(move |a| {
+            .filter_map(|a| {
                 let (id, required) = a.writer()?;
-                required.filter(|_| id == handler)
+                Some((id, required?))
             })
     }
 
-    /// Checks the handler and gesture together for each writer alternative.
-    pub fn admits_action(&self, handler: HandlerId, contract: &UiContract) -> bool {
-        self.template_actions(handler).any(|c| &c == contract)
-            || self
-                .field_actions(handler)
-                .any(|a| a.ui_contract().as_ref() == Some(contract))
+    /// The alternatives for which a named export cannot substitute for a template.
+    pub fn template_actions(&self, handler: HandlerId) -> impl Iterator<Item = UiContract> {
+        self.writer_actions()
+            .filter_map(move |(id, contract)| (id == handler).then_some(contract))
     }
 }

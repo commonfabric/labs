@@ -117,6 +117,17 @@ pub struct State {
     users: BTreeMap<String, PartitionValues>,
     sessions: BTreeMap<(String, Vec<u8>), PartitionValues>,
     arguments: BTreeMap<InputId, Datum>,
+    /// The collections that the creating instance passed by reference.
+    lent: BTreeSet<RelationId>,
+}
+
+/// The value that an optional column stores, which is its payload. A creation
+/// joins the labels of its arguments, so the wrapper holds no label of its own.
+fn payload(value: Datum) -> Datum {
+    match &*value.value {
+        Value::Some(inner) => inner.clone(),
+        _ => value,
+    }
 }
 
 impl State {
@@ -144,7 +155,7 @@ impl State {
                 let col = rel.fields.get(&f).ok_or("Unknown state field")?;
                 let input = decl.input(name)?;
                 let value = if let Some(v) = inputs.remove(&input) {
-                    v
+                    payload(v)
                 } else if let Some(c) = col.default {
                     let Constant::Value { value, .. } = &plan.constants[c.0 as usize] else {
                         return Err("Bad default".into());
@@ -218,7 +229,30 @@ impl State {
             users: Default::default(),
             sessions: Default::default(),
             arguments: inputs,
+            lent: Default::default(),
         })
+    }
+
+    /// Reads the collections that this instance was lent from the world of
+    /// the instance that owns them.
+    pub fn with_lent_rows(mut self, owner: &World) -> Self {
+        let lent = std::mem::take(&mut self.lent);
+        self.base
+            .rows
+            .retain(|key, _| !lent.contains(&key.relation));
+        self.base
+            .row_order
+            .retain(|key, _| !lent.contains(&key.relation));
+        for (key, row) in owner.rows.iter() {
+            if lent.contains(&key.relation) {
+                self.base.rows.insert(key.clone(), row.clone());
+                if let Some(order) = owner.row_order.get(key) {
+                    self.base.row_order.insert(key.clone(), order.clone());
+                }
+            }
+        }
+        self.lent = lent;
+        self
     }
 
     /// Registers an installation-specific audience for a stored flag before
@@ -379,6 +413,7 @@ impl State {
         for key in &hidden {
             world.rows.remove(key);
             world.row_order.remove(key);
+            world.omitted.insert(key.clone(), ());
         }
         if !hidden.is_empty() {
             let mut visible = world
@@ -657,12 +692,12 @@ impl Frame {
         checked(eval.run_handler(handler, args, ingress, labels, 16_777_216))
     }
 
-    pub fn query(
+    pub fn read_view(
         &self,
         decl: &Declaration,
         identity: &SpaceIdentity,
         labels: &mut LabelDictionary,
-        query: QueryId,
+        view: ViewId,
         counters: &mut EvalCounters,
     ) -> HostResult<QueryOutput> {
         if self.hash != decl.plan.hash() {
@@ -677,9 +712,63 @@ impl Frame {
                 &Default::default(),
                 &Default::default(),
             )
-            .query(query, &[], labels, 16_777_216, counters),
+            .read_view(view, &[], None, labels, 16_777_216, counters),
         )
     }
+}
+
+/// The rows that a creation writes out for the new instance's own lists.
+pub type FirstRows = BTreeMap<RelationId, Vec<PlanTable<FieldId, Datum>>>;
+
+/// Separates the lists that a creating handler wrote out from the arguments
+/// that the new instance binds. The verifier admits a record for a list
+/// input only as `relation -> rows`, with permanent column IDs (DATA-32).
+///
+/// The caller holds no label for a new instance, so a value that is not
+/// public has no place to go and refuses the creation. A row stores the
+/// integrity that a `push` keeps for ordinary values, which is none.
+pub fn first_rows(
+    plan: &ExecutablePlan,
+    arguments: &PlanTable<InputId, Datum>,
+    labels: &LabelDictionary,
+) -> HostResult<(PlanTable<InputId, Datum>, FirstRows)> {
+    fn public(value: &Datum, labels: &LabelDictionary) -> HostResult<()> {
+        if !labels.is_public(&value.label) {
+            return Err("Protected creation requires a labeled instance".into());
+        }
+        value.children().try_for_each(|value| public(value, labels))
+    }
+    let mut bound = PlanTable::new();
+    let mut lists = FirstRows::new();
+    for (&input, argument) in arguments {
+        let (Some(_), Value::Record(relations)) = (plan.list_input(input), &*argument.value) else {
+            bound.insert(input, argument.clone());
+            continue;
+        };
+        public(argument, labels)?;
+        for (&relation, list) in relations {
+            let Value::Array(items) = &*list.value else {
+                return Err("Invalid first rows".into());
+            };
+            let mut rows = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                let Value::Record(columns) = &*item.value else {
+                    return Err("Invalid first row".into());
+                };
+                let mut row = PlanTable::new();
+                for (&field, value) in columns {
+                    let mut stored = payload(value.clone());
+                    stored.label = labels.public();
+                    row.insert(FieldId(field), stored);
+                }
+                rows.push(row);
+            }
+            if lists.insert(RelationId(relation), rows).is_some() {
+                return Err("Two arguments supply one list".into());
+            }
+        }
+    }
+    Ok((bound, lists))
 }
 
 impl State {
@@ -752,6 +841,7 @@ impl State {
         source: &Declaration,
         provider: &Declaration,
         entry: &commonfabric_core_exec::runtime::Staged,
+        identity: &SpaceIdentity,
         labels: &LabelDictionary,
     ) -> HostResult<State> {
         let Change::CreateInstance { target, instance } = &entry.change else {
@@ -778,8 +868,12 @@ impl State {
         {
             return Err("Wrong provider".into());
         }
+        let (bindings, lists) = first_rows(&provider.plan, bindings, labels)?;
         let mut state = State::new(provider, *id, bindings.clone(), labels)?;
-        for (&input, binding) in bindings {
+        for (relation, rows) in lists {
+            state = state.with_collection(provider, relation, rows, identity, labels)?;
+        }
+        for (&input, binding) in &bindings {
             if let TypeDef::Reference {
                 kind: RefKind::Collection { row_type },
             } = provider.plan.types[provider.plan.inputs[&input].ty.0 as usize]
@@ -791,7 +885,13 @@ impl State {
                     .find(|(_, r)| r.row_type == row_type)
                     .ok_or("Missing collection")?
                     .0;
-                if !self.arguments.values().any(|v| v.value == binding.value)
+                // The rows that hold the instance's own inputs are not lent.
+                if state
+                    .base
+                    .inputs
+                    .values()
+                    .any(|(key, _)| key.relation == *relation)
+                    || !self.arguments.values().any(|v| v.value == binding.value)
                     || source.plan.relations.get(relation).is_none_or(|r| {
                         r.fields
                             .keys()
@@ -800,18 +900,10 @@ impl State {
                 {
                     return Err("Invalid collection source".into());
                 }
-                for (key, row) in &self.base.rows {
-                    if key.relation == *relation {
-                        state.base.rows.insert(key.clone(), row.clone());
-                        state
-                            .base
-                            .row_order
-                            .insert(key.clone(), self.base.row_order[key].clone());
-                    }
-                }
+                state.lent.insert(*relation);
             }
         }
-        Ok(state)
+        Ok(state.with_lent_rows(&self.base))
     }
 }
 
@@ -833,29 +925,7 @@ impl Frame {
         {
             return Err("Wrong destination".into());
         }
-        let expected = source
-            .plan
-            .interface
-            .requires
-            .get(interface)
-            .and_then(|i| i.verbs.get(verb))
-            .ok_or("Missing contract")?;
-        let mut candidates = provider
-            .plan
-            .interface
-            .verbs
-            .values()
-            .filter(|v| v.name.accepts(&expected.name));
-        let export = candidates.next().ok_or("Missing verb")?;
-        if candidates.next().is_some()
-            || export.caller_requirements.is_some()
-            || !provider.accepts_event(export.argument_row_type, source, expected.argument_row_type)
-            || !source
-                .plan
-                .accepts_export(expected.result, &provider.plan, export.result)
-        {
-            return Err("Incompatible verb".into());
-        }
+        let export = provider.receiver(source, *interface, *verb)?;
         let mut event = commonfabric_core_exec::members::member_argument(
             &provider.plan,
             export.argument_row_type,
@@ -899,6 +969,40 @@ impl Frame {
 }
 
 impl Declaration<'_> {
+    /// Finds the verb that a sender's contract names, if both plans agree on
+    /// its event and its result.
+    pub fn receiver(
+        &self,
+        source: &Declaration,
+        interface: InterfaceId,
+        verb: VerbId,
+    ) -> HostResult<&ExportVerb> {
+        let expected = source
+            .plan
+            .interface
+            .requires
+            .get(&interface)
+            .and_then(|i| i.verbs.get(&verb))
+            .ok_or("Missing contract")?;
+        let mut candidates = self
+            .plan
+            .interface
+            .verbs
+            .values()
+            .filter(|v| v.name.accepts(&expected.name));
+        let export = candidates.next().ok_or("Missing verb")?;
+        if candidates.next().is_some()
+            || export.caller_requirements.is_some()
+            || !self.accepts_event(export.argument_row_type, source, expected.argument_row_type)
+            || !source
+                .plan
+                .accepts_export(expected.result, &self.plan, export.result)
+        {
+            return Err("Incompatible verb".into());
+        }
+        Ok(export)
+    }
+
     fn accepts_event(&self, local: TypeId, source: &Declaration, remote: TypeId) -> bool {
         commonfabric_core_verify::upgrade::accepts_arguments_with(
             &source.plan,

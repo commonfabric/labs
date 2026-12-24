@@ -138,9 +138,10 @@ export const LOOK_PARTS = [
  * How a slot is drawn, as a weight for each part from 0, not drawn, to 1:
  * its ring dotted rather than solid; a dot in its middle; a cross, a level
  * dash, or a slash across it; its runner's label; and the color of its ring
- * and marks, as weights of the page's colors that add up to 1. A slot that
- * changes how it looks passes through the looks between, each weight moving
- * from the one to the other.
+ * and marks, as weights of the page's colors. The color weights add up to
+ * how opaque the ring and marks are: 1 for fully opaque, and 0 for nothing
+ * drawn at all. A slot that changes how it looks passes through the looks
+ * between, each weight moving from the one to the other.
  */
 type Look = Readonly<Record<(typeof LOOK_PARTS)[number], number>>;
 
@@ -511,18 +512,33 @@ export class RunnersView {
       });
     }
     this.#balls = next;
-    // Each slot changes from how it looks now, or, new to the board, from
-    // empty, to its new look. One that shows another machine than it does now
-    // empties first, unless its new look is empty.
+    this.#restyle(animate, now);
+    this.#drawChrome();
+    this.#describeRuns(steadied);
+    this.#name();
+    this.#request();
+  }
+
+  /**
+   * Helper for `show()` and `#tick()`, which changes each slot from how it
+   * looks `now`, or, new to the board, from empty, to how it is to look,
+   * over time if to `animate`. A slot whose job's ball has settled in it
+   * shows nothing from then on, at once, since the ball covers it. One that
+   * shows another machine than it does now empties first, unless its new
+   * look is empty.
+   */
+  #restyle(animate: boolean, now: number): void {
     const looks = new Map<string, SlotChange>();
-    for (const { slot } of layout.slots) {
-      const to = { look: RunnersView.#look(slot), machine: slot.machine };
+    for (const { slot } of this.#layout?.slots ?? []) {
+      const ball = slot.job === null ? undefined : this.#balls.get(slot.job.id);
+      const covered = ball !== undefined && this.#settled(ball, now);
+      const to = { look: covered ? BLANK : RunnersView.#look(slot), machine: slot.machine };
       const was = this.#looks.get(slot.id) ?? { path: [FREE], at: now };
       const last = was.path[was.path.length - 1];
-      if (!animate) {
-        looks.set(slot.id, { path: [to], at: now });
-      } else if (last.machine === to.machine && RunnersView.#same(last.look, to.look)) {
+      if (animate && last.machine === to.machine && RunnersView.#same(last.look, to.look)) {
         looks.set(slot.id, was);
+      } else if (!animate || covered) {
+        looks.set(slot.id, { path: [to], at: now });
       } else {
         const from = RunnersView.#shownAt(was, now);
         const replaced = from.machine !== null && from.machine !== to.machine && !RunnersView.#same(to.look, FREE.look);
@@ -530,10 +546,15 @@ export class RunnersView {
       }
     }
     this.#looks = looks;
-    this.#drawChrome();
-    this.#describeRuns(steadied);
-    this.#name();
-    this.#request();
+  }
+
+  /**
+   * Helper for the methods that move and draw the balls, which returns
+   * whether `ball` has come to rest in its place at its full size `now`.
+   */
+  #settled(ball: Ball, now: number): boolean {
+    return ball.heap === null && !ball.steering && now - ball.sizeAt >= 0.7 &&
+      (ball.arrivedAt === null || now - ball.arrivedAt >= 0.7);
   }
 
   /**
@@ -609,12 +630,11 @@ export class RunnersView {
         for (let i = 0; i < steps && ball.steering; i++) {
           ball.steering = !steerStep(ball.motion, ball.target, ball.supported);
         }
-        if (ball.steering) moving = true;
       }
-      if (now - ball.sizeAt < 0.7 || (ball.arrivedAt !== null && now - ball.arrivedAt < 0.7)) {
-        moving = true;
-      }
+      if (ball.heap === null && !this.#settled(ball, now)) moving = true;
     }
+    // A slot whose ball has just settled in it empties.
+    this.#restyle(true, now);
     this.#gone = this.#gone.filter((gone) => {
       for (let i = 0; i < steps; i++) {
         if (leaveStep(gone.motion, gone.leaving)) return false;
@@ -807,15 +827,19 @@ export class RunnersView {
     for (const { slot, rect } of layout.slots) {
       const change = this.#looks.get(slot.id);
       const look = change === undefined ? RunnersView.#look(slot) : RunnersView.#shownAt(change, now).look;
+      // The ring and marks are as opaque as the look's colors weigh in all.
+      const weight = tones.reduce((sum, { name }) => sum + look[name], 0);
+      if (weight === 0) continue;
       const tone = `#${
         [0, 1, 2].map((channel) => {
           const value = tones.reduce((sum, { name, channels }) => sum + channels[channel] * look[name], 0);
-          return Math.round(value).toString(16).padStart(2, "0");
+          return Math.round(value / weight).toString(16).padStart(2, "0");
         }).join("")
       }`;
       const x = rect.x + rect.width / 2;
       const y = rect.y + rect.height / 2;
       const r = rect.width / 2 - 0.5;
+      context.globalAlpha = weight;
       context.strokeStyle = tone;
       context.fillStyle = tone;
       context.lineWidth = 1;
@@ -839,26 +863,24 @@ export class RunnersView {
       const right = rect.x + rect.width - inset;
       const top = rect.y + inset;
       const bottom = rect.y + rect.height - inset;
-      const lines = (weight: number, segments: readonly (readonly number[])[]) => {
-        if (weight <= 0) return;
-        context.globalAlpha = weight;
+      const lines = (part: number, segments: readonly (readonly number[])[]) => {
+        if (part <= 0) return;
+        context.globalAlpha = weight * part;
         context.beginPath();
         for (const [x0, y0, x1, y1] of segments) {
           context.moveTo(x0, y0);
           context.lineTo(x1, y1);
         }
         context.stroke();
-        context.globalAlpha = 1;
       };
       lines(look.slash, [[rect.x + 4, rect.y + 4, rect.x + rect.width - 4, rect.y + rect.height - 4]]);
       lines(look.cross, [[left, top, right, bottom], [right, top, left, bottom]]);
       if (look.question > 0) {
-        context.globalAlpha = look.question;
+        context.globalAlpha = weight * look.question;
         context.font = `700 ${rect.width * 0.6}px -apple-system,Segoe UI,Roboto,sans-serif`;
         context.textAlign = "center";
         context.textBaseline = "middle";
         context.fillText("?", x, y);
-        context.globalAlpha = 1;
       }
       if (look.label > 0 && slot.label !== "" && layout.size >= 12) {
         context.globalAlpha = look.label;
@@ -868,9 +890,9 @@ export class RunnersView {
         context.textAlign = "center";
         context.textBaseline = "middle";
         context.fillText(fits ? slot.label : slot.label.slice(0, 1), x, y);
-        context.globalAlpha = 1;
       }
     }
+    context.globalAlpha = 1;
     context.textAlign = "left";
     context.textBaseline = "top";
     for (const item of layout.texts) {
@@ -1082,16 +1104,16 @@ export class RunnersView {
   }
 
   /**
-   * Helper for `show()` and `#drawChrome()`, which returns how `slot` looks.
-   * A ring is solid while a machine is there, and dotted otherwise, as for a
-   * free place, a VM requested, or a runner out of service. A dot in the
-   * middle is a VM that is not yet a runner: one requested, or one booting.
-   * A runner is outlined most strongly, idle or running a job, which its ball
-   * covers; a VM booting, finishing, or unknown less so, the last two around
-   * a cross or a question mark; and an empty place, a VM requested, or a runner
-   * out of service least. An idle runner of a machine and one out of service
-   * show their labels, and an offline runner in service is red and crossed
-   * out.
+   * Helper for `#restyle()` and `#drawChrome()`, which returns how `slot`
+   * looks while no ball covers it. A ring is solid while a machine is there,
+   * and dotted otherwise, as for a free place, a VM requested, or a runner
+   * out of service. A dot in the middle is a VM that is not yet a runner: one
+   * requested, or one booting. A runner is outlined most strongly, idle or
+   * running a job whose ball is on its way; a VM booting, finishing, or
+   * unknown less so, the last two around a cross or a question mark; and an
+   * empty place, a VM requested, or a runner out of service least. An idle
+   * runner of a machine and one out of service show their labels, and an
+   * offline runner in service is red and crossed out.
    */
   static #look(slot: Slot): Look {
     if (!slot.online && !slot.outOfService) return { ...BLANK, failed: 1, slash: 1 };
@@ -1195,8 +1217,10 @@ export function showTrouble(elements: RunnersElements, trouble: Trouble): void {
  * wrong, behind a red dot, marked `bad`, when the dashboard is not connected to
  * the controller, its latest pass failed, or runners it did not register take
  * the fleet's jobs, and behind an orange one, marked `warn`, when it is not
- * connected to the relay, only observes, or has fewer than
- * `CONTROLLER_REQUESTS_LOW` GitHub requests left. Pointed at, it says more.
+ * connected to the relay, only observes, has fewer than
+ * `CONTROLLER_REQUESTS_LOW` GitHub requests left, or made notes in its latest
+ * pass, which the line names by the first note up to its first colon that a
+ * space follows. Pointed at, it says more, with each note word for word.
  */
 export function showController(elements: RunnersElements, state: ControllerState | null): void {
   const shown = elements.controller;
@@ -1213,6 +1237,7 @@ export function showController(elements: RunnersElements, state: ControllerState
   const failed = stamp + (step === null ? `${failure}` : `${step[1]} failed, ${step[2]}`);
   const rogue = latest?.rogue ?? 0;
   const left = latest?.requestsLeft ?? Infinity;
+  const notes = latest?.notes ?? [];
   // Each thing that can be wrong, whether it is, whether it is serious, a
   // few words for the line, and a sentence for when the line is pointed at.
   const wrong = (state.connected
@@ -1247,6 +1272,13 @@ export function showController(elements: RunnersElements, state: ControllerState
         words: `${counted(left, "GitHub request")} left`,
         sentence: `${counted(left, "request")} ${left === 1 ? "is" : "are"} left of the GitHub allowance for this hour.`,
       },
+      {
+        // Each note says what is amiss, a colon and a space, and the detail.
+        is: notes.length > 0,
+        serious: false,
+        words: notes[0]?.split(": ", 1)[0] ?? "",
+        sentence: notes.join("\n"),
+      },
     ]
     : [{
       is: true,
@@ -1255,13 +1287,12 @@ export function showController(elements: RunnersElements, state: ControllerState
       sentence: `Not connected.${clock === null ? "" : `\n${stamp}Last report`}`,
     }]).filter((item) => item.is);
   const bad = wrong.some((item) => item.serious);
-  const notes = latest === null ? "" : latest.notes.map((note) => `\n${note}`).join("");
   shown.classList.toggle("bad", bad);
   shown.classList.toggle("warn", wrong.length > 0 && !bad);
   shown.textContent = wrong.length === 0
     ? `${CONTROLLED_POOL} controller`
     : `${CONTROLLED_POOL} controller: ${wrong.map((item) => item.words).join(", ")}`;
-  shown.title = (wrong.length === 0 ? `${stamp}Success` : wrong.map((item) => item.sentence).join("\n")) + notes;
+  shown.title = wrong.length === 0 ? `${stamp}Success` : wrong.map((item) => item.sentence).join("\n");
 }
 
 /**

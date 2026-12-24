@@ -80,7 +80,14 @@ agent's work
   in flight whose session is refused a restore (RUN-5) fails with the class
   `interrupted`, and the failure names what differs. A provider that cannot be
   reached is no difference: the run stays in flight, and the next request that
-  names the session tries the restore again.
+  names the session tries the restore again. A `run` given the session's
+  identifier tries it too, in the process that serves the home where there is
+  one, and where the run still cannot be resumed, the command is refused with
+  the reason. A `run` that states no prompt reports the terminal state of the
+  run that was in flight when the harness received the command's request, even
+  where that run ends at once. With none in flight then, the command fails. A
+  child's run is resumed by its parent alone, so a `run` given a child's
+  identifier is refused.
 
 ### The control protocol
 
@@ -235,16 +242,22 @@ and this section is built on its proposal.
      commits.
   2. It opens a session whose idempotency key is the request's key, and
      starts the turn the request holds. A request delivered twice opens
-     one session. The worker is a surface the configuration names
-     (RUN-26): it binds as a direct command the part of the request that
-     carries the person's integrity, to that person, and every other part
-     is context.
+     one session. The worker captures no command, so it presents no
+     evidence with a part, and a request holds no direct command
+     (AGENT-50). A part whose label names another person or an outside
+     source is quoted material, and every other part is context. The schema
+     of the result is the pattern's text. It is a part of the prompt with
+     the request's response label, and none of its words are in a message
+     with the instructions' authority (AGENT-15).
   3. It renews the claim's lease while the run is in flight. Each renewal
      is a verb whose guard admits only the claimant the row names. A
      harness whose renewal is refused, or whose renewal has not committed
      by the time its lease ends, cancels the run. The run fails with the
      class `superseded`, and the harness starts no call and sends no
-     model request for it after that time.
+     model request for it after that time. Where the row reads as
+     canceled by its requester (EFFECT-55), the harness cancels the run
+     as a request to cancel does ([AGENT-18](26-agent-harness.md)), and
+     the run ends `cancelled`. It never claims a canceled request.
   4. It writes the result the run supplied with `submit_result` by a
      verb, whose event identifier is derived from the request's key, so a
      result is written once. The verb's guard admits only the claimant the
@@ -254,7 +267,17 @@ and this section is built on its proposal.
   The claim, the lease, and the result are rows of a pattern, and the
   harness holds no queue of its own.
 - **RUN-27.** A harness that restarts resumes the run of a request it had
-  claimed (RUN-25), after it has read that its claim still holds. Where another
+  claimed (RUN-25), after it has read that its claim still holds. Where the
+  requester has canceled the request, the run and its children end `cancelled`
+  and send no model request. The harness first restores the session and asks
+  its providers about each call that was sent
+  ([AGENT-18](26-agent-harness.md)). Where the session cannot be restored, or
+  another claimant has held the request since, no provider is asked, and the
+  record says that each such call was sent and that its effect is unknown. A
+  harness learns this from the request's row while the row is within the view
+  it follows. A harness that was stopped when the notice was removed from the
+  home (EFFECT-64) does not visit the request again, and its stored run stays
+  in flight and does nothing. Where another
   claimant holds the request, the run fails with the class `superseded` and
   makes no further call. A second harness that takes a request whose lease has
   ended starts a new run from the request's prompt: it does not hold the first
@@ -296,11 +319,93 @@ and this section is built on its proposal.
   [IDENT-1](22-identity-and-delegation.md) defines, with the signer's
   identifier beside it.
 - **RUN-19.** The audit reads an export and nothing else. It checks the
-  clauses the audit of the TypeScript harness checks, AUD-1 to AUD-25, and a
-  clause for each requirement of module 26 that an export can show. It
-  verifies the seal against the files it read, and against the signer a
-  caller names where one is named. It links no crate of the harness other
-  than the records crate.
+  AUD clauses listed below, and requirements of modules 26 to 28 that an
+  export can show, each under its own number. It verifies the seal against
+  the files it read, and against the signer a caller names where one is
+  named. A failure names the first clause that does not hold. The audit
+  links no crate of the harness other than the records crate.
+
+  - **AUD-1.** The snapshot, its profile and each terminal report state
+    one model, one set of providers, one enforcement mode and one list of
+    reduced assurances.
+  - **AUD-2.** No decision is recorded under the disabled mode. Only a
+    gate states a reason or a warning, and only one the session's mode
+    gives.
+  - **AUD-3.** Each effect has its gate, a gate has its call, and an
+    outcome has the provider or the child it came from. The effect class
+    is the one the tool's descriptor states, and that of a `delegate` call
+    is no narrower than the widest of the child's provider tools. The
+    reason and labels of a write are recomputed. A file under `outputs/`
+    that no event and no handle names is counted in the audit's result and
+    is no failure, since a process can end between storing a file and
+    recording its event.
+  - **AUD-4.** A refused call or model request has no raw outcome and no
+    attempt, and the model is shown the refusal's class.
+  - **AUD-5.** Handles and their referents are unique. Each came from an
+    outcome, a caller's request, or the `delegate` call that named it, and
+    is used only after the outcome that returned it.
+  - **AUD-6.** Model messages, calls, outcomes and the transcript pair one
+    to one, in order.
+  - **AUD-7.** A mode that does not enforce is disclosed as a reduced
+    assurance.
+  - **AUD-8.** The conversation's label never falls, and an assumed label
+    stays marked.
+  - **AUD-9.** The raw record behind each message, prompt part and outcome
+    is present.
+  - **AUD-13.** An unvouched provider is disclosed and absent under
+    `enforce-strict`. Under an enforcing mode, an unvouched provider and
+    one labeled by origin each have a default label.
+  - **AUD-14.** General network access is disclosed as a reduced
+    assurance, and nothing else is disclosed as that. A decision compares
+    the labels of its own check, each once, and one on a model request
+    compares the conversation's label.
+  - **AUD-15.** A child's enforcement mode is no weaker than its parent's.
+  - **AUD-20.** A view the model was shown with no cut stated is the whole
+    view the provider returned, and a stated cut agrees with that view in
+    its text and sizes. A view ends with the loop's fixed note for each
+    attachment left out. The comparison is not made where the view held an
+    identifier the loop removed, or where the view was too large for its
+    event, whose record then keeps the shown text in its place.
+  - **AUD-21.** Each verdict follows from the labels it records, and the
+    labels are those of the outcome. Under an enforcing mode, a tool that
+    changes something ran under a mediator.
+  - **AUD-22.** A direct command has its binding: kernel name, surface,
+    subject, value digest and capture. A capture has one binding, in one
+    turn, and a note of the loop carries no authority.
+  - **AUD-23.** A child's ceiling is within that of a parent that
+    enforces.
+  - **AUD-24.** A handle's label has all the confidentiality its referent
+    was returned with, and no integrity one of those labels lacks. A
+    child's handle has at least the label the parent had returned for it
+    when the child started.
+
+  The audit does not check these numbers:
+
+  - **AUD-10 to AUD-12.** These numbers name no clause.
+  - **AUD-16.** That a set of runs holds at least one refusal by label is
+    a property of the set. One session that needed no refusal is not at
+    fault. The kit's scenarios show the refusals.
+  - **AUD-17.** The posture a deployment publishes is read from the
+    deployment, which an export does not hold.
+  - **AUD-18.** That separate sessions ran under one posture is a property
+    of the set. Within an export, AUD-15 and AUD-23 relate a child's
+    posture to its parent's.
+  - **AUD-19.** Which ceiling a shell renders under is decided outside the
+    harness, and no record of a session states it.
+  - **AUD-25.** A label that appears across a followed link shows only in
+    the cells. An export holds the labels the server returned, and neither
+    the cells nor their links.
+
+  An export also cannot show the comparison that allowed a model request:
+  the request's decision is recorded only where the request was refused or
+  is a gap, and the snapshot does not hold the label of the gateway's
+  service.
+
+  _Open question._ A direct command passes the gate on its authority alone
+  (AGENT-30), whatever labels the call's input has, and AUD-21 then shows
+  only that a mediator bounded the change. Whether the record of such a
+  call should also state the labels the mediator compared, so that an
+  export can show the comparison, needs a ruling.
 - **RUN-20.** A closed session's records are removed after the age the
   configuration states, with their files, and are exported first where the
   configuration says so. Removing one is an event of the store.
@@ -336,8 +441,9 @@ and this section is built on its proposal.
 - **RUN-23.** A failure names the boundary that failed: the gateway, the
   configuration, the sandbox, a mediator, a tool, a child, the store, or
   the caller (AH-DIAG-1). `run` exits with 0 for `completed`, 1 for
-  `failed`, 2 for arguments it could not use, and 3 for `cancelled`, and
-  prints a failure as one JSON object on standard error.
+  `failed`, 2 for arguments it could not use or a session or turn the harness
+  refused, and 3 for `cancelled`, and prints a failure as one JSON object on
+  standard error.
 - **RUN-24.** A session that runs with reduced assurance says so in its
   snapshot and in its terminal report: a mode weaker than enforcing, a
   provider that is unvouched, a sandbox with general network access
@@ -424,11 +530,11 @@ Each test runs through
   Two harnesses that hold the same person's chain both try to claim it,
   one claim commits, and the result is one row the pattern reads. A
   request of a person neither harness holds a chain for is not claimed.
-  The run changes a row on the command the request's author wrote, and a
-  request whose command part does not carry the person's integrity runs
-  with no authority to change anything. With the claiming harness killed
-  during its run and restarted, the run resumes and one result is written.
-  Restarted after the second harness has taken the request, it makes no
+  A request runs with no authority to change anything, whether its
+  prompt names no author, the requester or another person. The last is
+  quoted material and the others are context. With the claiming harness
+  killed during its run and restarted, the run resumes and one result is
+  written. Restarted after the second harness has taken the request, it makes no
   further call. With the first harness left running and its renewals
   held back until its lease ends, it cancels its run as `superseded`, the
   kit's tool counts no call from it after that time, the second harness
@@ -461,6 +567,16 @@ Each test runs through
   init`, a stored credential and `run` complete a turn at the scripted gateway,
   and `config check` accepts the files. With either file present, `config init`
   writes nothing and the file is unchanged.
+- **T-RUN-17. A canceled request.** The requester cancels a request while its
+  model request is open. The gateway sees the connection close, the run ends
+  `cancelled`, no tool call is sent and no result is recorded. A request
+  canceled before its claim commits starts no run. A result that reaches the
+  row after the cancellation is refused. With the harness killed during a run
+  that has a child and restarted after the cancellation, both end `cancelled`
+  with no further model request. With a tool call sent before the kill, the
+  provider is asked to cancel it, and an outcome it holds is recorded. Where the
+  provider holds none, the record says that the effect is unknown, and so it
+  does, without asking, where another worker has claimed the request since.
 
 ## Interfaces to other modules
 

@@ -224,6 +224,7 @@ fn request(instance: [u8; 32]) -> SubscribeMessage {
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     }
 }
 
@@ -472,6 +473,7 @@ fn t_view_28_link_release_retains_blob_and_checks_only_changed_destinations() {
         value: Some(value),
         labels: vec![label],
         wrapped: false,
+        reason: None,
         references: Default::default(),
     };
     let mut output = views::Output::default();
@@ -558,6 +560,7 @@ fn t_view_28_shared_handles_and_wishes_retarget_by_revision() {
         generation: 1,
         plan: PlanHash([1; 32]),
         export_rev: 1,
+        loaded: 0,
         authority: Default::default(),
         roles: 0,
         clock: 0,
@@ -570,6 +573,8 @@ fn t_view_28_shared_handles_and_wishes_retarget_by_revision() {
     assert_eq!(deps.position(input), position);
     assert!(deps.bind(input, Some(stamp.clone())));
     assert!(!deps.bind(input, Some(stamp.clone())));
+    stamp.loaded += 1;
+    assert!(deps.bind(input, Some(stamp.clone())));
     stamp.space = [2; 32];
     assert!(deps.bind(input, Some(stamp.clone())));
     stamp.authority.grants += 1;
@@ -1416,16 +1421,24 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         assert!(messages.next().is_none());
         (render, 5 + offset)
     };
-    let hole_update = |render: &[u8]| {
+    // The page counts the paints that start a view anew.
+    let baseline = |read: &mut commonfabric_core_protocol::wire::Reader| {
+        assert_eq!(read.byte().unwrap(), 13); // Baseline
+    };
+    let hole_update = |render: &[u8], anew: bool| {
         let mut read = commonfabric_core_protocol::wire::Reader::new(render).unwrap();
         assert_eq!(read.byte().unwrap(), 0);
         assert_eq!(read.u32().unwrap(), 0);
-        assert_eq!(read.u32().unwrap(), 1);
+        assert_eq!(read.u32().unwrap(), 1 + u32::from(anew));
         assert_eq!(read.byte().unwrap(), 2); // SetHole
         assert_eq!(read.byte().unwrap(), 0); // Explicit instance
         let instance = read.u32().unwrap();
         assert_eq!(read.u32().unwrap(), 0);
-        (instance, read.scalar().unwrap())
+        let value = read.scalar().unwrap();
+        if anew {
+            baseline(&mut read);
+        }
+        (instance, value)
     };
     use commonfabric_core_ir::function::Value as Scalar;
     let cleared = if dropped {
@@ -1434,7 +1447,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         let mut read = commonfabric_core_protocol::wire::Reader::new(&render).unwrap();
         assert_eq!(read.byte().unwrap(), 0);
         assert_eq!(read.u32().unwrap(), 0);
-        assert_eq!(read.u32().unwrap(), 2);
+        assert_eq!(read.u32().unwrap(), 3);
         let mut keys = Vec::new();
         for _ in 0..2 {
             assert_eq!(read.byte().unwrap(), 6); // ListRemove
@@ -1443,13 +1456,14 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
             assert_eq!(read.u32().unwrap(), 0);
             keys.push(read.fixed::<32>().unwrap());
         }
+        baseline(&mut read);
         keys.sort();
         let mut expected = [row.id, removed.id];
         expected.sort();
         assert_eq!(keys, expected);
         1
     } else {
-        let (cleared, value) = hole_update(&render);
+        let (cleared, value) = hole_update(&render, resync);
         assert_eq!(value, Scalar::Unit);
         cleared
     };
@@ -1468,7 +1482,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         assert_eq!(frame.deltas.len(), 1);
         assert_eq!(frame.deltas[0].sub_id, 1);
         let render = advance(&mut browser, next_seq, frame)?;
-        assert_eq!(hole_update(&render), (cleared, Scalar::Int(42)));
+        assert_eq!(hole_update(&render, false), (cleared, Scalar::Int(42)));
         return Ok(());
     }
 
@@ -1498,7 +1512,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         next_seq,
         delivery.frames.remove(&actor.id).unwrap(),
     )?;
-    let (updated, value) = hole_update(&render);
+    let (updated, value) = hole_update(&render, false);
     assert_ne!(updated, cleared);
     assert_eq!(value, Scalar::Int(43));
     Ok(())
@@ -1967,6 +1981,140 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
     Ok(())
 }
 
+/// A producer keeps its own count of revisions. After a restart of the server
+/// it can be lower than the batch that the image was loaded at.
+#[test]
+fn a_home_wish_follows_a_producer_whose_count_is_below_the_loaded_batch() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let signer = SigningKey::from_seed(&[34; 32]);
+    let principal = PrincipalId(signer.did().digest());
+    let actor = ActingSession {
+        id: SessionId(3),
+        principal,
+    };
+    let plan = producer_plan();
+    let mut db = Store::open(dir.path().join("home"))?;
+    db.set_member(Subject::Principal(principal), Some(Role::Owner))?;
+    let open = |db: &mut Store| -> HostResult<SpaceEngine> {
+        let seed =
+            serde_json::from_value(serde_json::json!({"rows":[{"relation":0,"fields":{"0":42}}]}))?;
+        let mut home = SpaceEngine::new(install(dir.path(), &plan)?, vec![principal], seed)
+            .with_space(principal.0);
+        home.open(db)?;
+        Ok(home)
+    };
+    let mut home = open(&mut db)?;
+    let root = db.configured_instance(plan.header.lineage)?;
+    let mut labels = LabelStore::open(&db)?;
+    assert!(home.designate(&mut db, &labels, actor, b"root", Some(root.as_bytes()))?);
+    let key = RelationKey {
+        lineage: plan.header.lineage,
+        relation: REL,
+    };
+    let mut row = db.read(|s| s.scan_relation(key))?.pop().unwrap();
+    let mut write = |seq: &mut Sequencer, ingress| {
+        row.fields.insert(0, Value::Int(ingress as i64));
+        let event = QueuedEvent {
+            ingress,
+            principal: principal.0,
+            target: row.owner.to_vec(),
+            retry_key: None,
+            plan_hash: executable_hash(&plan).unwrap().0,
+            arguments: vec![],
+            evidence: None,
+            admitted_at_ms: 0,
+            random_seed: [0; 32],
+        };
+        seq.submit(
+            vec![event],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                overlay.upserts.push((key, row.clone()));
+                Ok(overlay)
+            },
+            Default::default(),
+        )
+    };
+    let mut seq = Sequencer::open(&mut db, Default::default())?;
+    for ingress in 1..=4 {
+        write(&mut seq, ingress)?;
+    }
+    drop(seq);
+    let mut home = open(&mut db)?;
+    let mut seq = Sequencer::open(&mut db, Default::default())?;
+    assert!(seq.durable().batch > 2);
+
+    let consumer = wish_views(WishSource::Home);
+    let local = tempfile::tempdir()?;
+    let mut destination = Store::open(local.path().join("consumer"))?;
+    destination.set_member(Subject::Principal(principal), Some(Role::Owner))?;
+    let seed = serde_json::json!({"rows":[{"relation":0,"fields":{"0":0}}]});
+    let mut client = SpaceEngine::new(
+        install(local.path(), &consumer)?,
+        vec![principal],
+        serde_json::from_value(seed)?,
+    )
+    .with_space([8; 32]);
+    client.bind_deployment(&signer);
+    client.mount_home(principal, home.head_reader());
+    client.open(&mut destination)?;
+    // The page shows as many rows as the wish says.
+    let rows = RelationKey {
+        lineage: consumer.header.lineage,
+        relation: REL,
+    };
+    let mut shown = destination.read(|s| s.scan_relation(rows))?.pop().unwrap();
+    destination.write(|writer| {
+        for n in 1..10 {
+            shown.id = [n; 32];
+            writer.upsert(rows, &shown)?;
+        }
+        Ok(())
+    })?;
+    let page = destination.configured_instance(consumer.header.lineage)?;
+    let request = request(*page.as_bytes());
+    let mut local_labels = LabelStore::open(&destination)?;
+    client.prepare_view(&mut destination, &local_labels, actor, &request)?;
+    let local_seq = Sequencer::open(&mut destination, Default::default())?;
+    let mut worlds = Worlds::default();
+    assert!(matches!(
+        client.subscribe(
+            CoreRead {
+                sequencer: &local_seq,
+                labels: &mut local_labels,
+                worlds: &mut worlds,
+            },
+            actor,
+            request
+        )?,
+        ViewReply::Delivery(_)
+    ));
+    for export_rev in 1..=2 {
+        let report = write(&mut seq, 4 + export_rev)?;
+        let output = Ok(Default::default());
+        home.row_committed(
+            SpaceResources {
+                sequencer: &mut seq,
+                labels: &mut labels,
+                worlds: &mut Worlds::default(),
+                admission_work: Default::default(),
+            },
+            &report,
+            [(Text::from("count"), PublishedExport { export_rev, output })].into(),
+        )?;
+        let delivery = client.source_changed(
+            CoreRead {
+                sequencer: &local_seq,
+                labels: &mut local_labels,
+                worlds: &mut worlds,
+            },
+            actor.id,
+        )?;
+        assert_eq!(delivery.frames[&actor.id].deltas.len(), 1);
+    }
+    Ok(())
+}
+
 #[test]
 fn t_view_28_loaded_handle_leases_follow_committed_rows() -> HostResult<()> {
     use commonfabric_core_server::exec_core::Target;
@@ -2330,5 +2478,143 @@ fn stale_authority_after_revocation_blocks_publication_until_rebuilt() -> HostRe
     assert!(reader.load().is_none());
     engine.publish_authority(&store, &current, &[])?;
     assert!(reader.load().unwrap().reader_fact(viewer).is_none());
+    Ok(())
+}
+
+/// The root of the space offers a motto, and a part of its page looks it up.
+const MOTTO: &str = r#"
+import {pattern,UI,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
+const Motto = pattern((s:PatternState<{motto?:Wish<string,"space","motto">}>)=>({
+    [UI]:<p>{s.motto ?? "no motto"}</p>
+}));
+export const Page = pattern((s:PatternState<{line:Default<string,"Festina lente">}>)=>({
+    motto:s.line, [UI]:<main><b>Motto</b><Motto/></main>
+}));
+"#;
+
+#[test]
+fn a_refused_export_empties_only_the_part_that_looks_it_up() -> HostResult<()> {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    use commonfabric_core_server::{
+        exec_core::Bootstrap,
+        protocol::{FrameMessage, ServerMessage},
+    };
+
+    let response = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), MOTTO.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    let dir = tempfile::tempdir()?;
+    let write = |hash: &[u8; 32], bytes: &[u8]| {
+        let path = dir.path().join(format!("{}.plan", hex(hash)));
+        std::fs::write(&path, bytes).map(|()| path)
+    };
+    let root = write(&compiled.plan_hash, &compiled.plan_bytes)?;
+    let mut parts = vec![];
+    for link in &compiled.links {
+        parts.push(write(&link.plan_hash, &link.plan_bytes)?);
+    }
+    let lock = &compiled.updated_lock;
+    let relation = lock.relations.active["entry#Page/PerSpace"];
+    let field = lock.fields[&relation].active["line"];
+    let seed = Bootstrap {
+        inputs: vec![[
+            lock.exports.active["input:entry#Page.line"],
+            relation,
+            field,
+        ]],
+        ..Default::default()
+    };
+    let principal = principal(1);
+    let actor = ActingSession {
+        id: SessionId(1),
+        principal,
+    };
+    let mut db = Store::open(dir.path().join("space"))?;
+    db.set_member(Subject::Principal(principal), Some(Role::Owner))?;
+    let assets = Arc::new(PlanAssets::with_libraries(&[root], &parts)?);
+    let mut engine = SpaceEngine::new(assets, vec![principal], seed).with_space([8; 32]);
+    engine.bind_deployment(&SigningKey::from_seed(&[99; 32]));
+    engine.open(&mut db)?;
+    let lineage = decode_executable(&compiled.plan_bytes)?.header.lineage;
+    let instance = db.configured_instance(lineage)?;
+    let mut labels = LabelStore::open(&db)?;
+    assert!(engine.designate(&mut db, &labels, actor, b"root", Some(instance.as_bytes()))?);
+    let request = SubscribeMessage {
+        view: lock.views.active["entry#Page.[UI]"],
+        ..request(*instance.as_bytes())
+    };
+    engine.prepare_view(&mut db, &labels, actor, &request)?;
+    let mut sequencer = Sequencer::open(&mut db, Default::default())?;
+    let mut worlds = Worlds::default();
+    let read = CoreRead {
+        sequencer: &sequencer,
+        labels: &mut labels,
+        worlds: &mut worlds,
+    };
+    let ViewReply::Delivery(first) = engine.subscribe(read, actor, request)? else {
+        panic!("expected a baseline")
+    };
+
+    let mut browser = commonfabric_core_abi::Core::default();
+    let mut paint = |message: ServerMessage| -> HostResult<Vec<u8>> {
+        let reply = browser.deliver(&message.encode()?);
+        assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
+        let render = browser.tick(&[b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat());
+        assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
+        Ok(render)
+    };
+    let shows = |render: &[u8]| {
+        let text: Vec<_> = "Festina lente"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        render.windows(text.len()).any(|part| part == text)
+    };
+    assert!(shows(&paint(ServerMessage::First(first))?));
+    let report = commonfabric_core_store::sequencer::BatchReport {
+        durable: sequencer.durable().clone(),
+        ..Default::default()
+    };
+    // The page stays open, and its part fills again when the export returns.
+    for (seq, output) in [
+        (2, Err(UnavailableReason::Refused)),
+        (3, Ok(Default::default())),
+    ] {
+        let offered = output.is_ok();
+        let export_rev = report.durable.batch + seq;
+        let mut delivery = engine.row_committed(
+            SpaceResources {
+                sequencer: &mut sequencer,
+                labels: &mut labels,
+                worlds: &mut worlds,
+                admission_work: Default::default(),
+            },
+            &report,
+            [(Text::from("motto"), PublishedExport { export_rev, output })].into(),
+        )?;
+        assert!(delivery.disconnect.is_empty() && delivery.refusals.is_empty());
+        let frame = delivery.frames.remove(&actor.id).unwrap();
+        let render = paint(ServerMessage::Frame(FrameMessage {
+            seq,
+            dictionaries: frame.dictionaries,
+            deltas: frame.deltas,
+            ..Default::default()
+        }))?;
+        assert_eq!(shows(&render), offered);
+    }
     Ok(())
 }

@@ -11,6 +11,7 @@ use commonfabric_core_kernel::{
 };
 use commonfabric_core_store::{
     binding::{Row, SourceFiles, SourcePlan, Store},
+    history,
     instances::{Binding, Instance, Labeled, Link, Source},
     log::{EventOutcome, RefusalReason},
     schema::{
@@ -334,16 +335,20 @@ fn extended(optional: bool) -> ExecutablePlan {
 }
 
 fn lock(lineage: LineageId) -> LockSnapshot<'static> {
-    lock_with_field(lineage, Some("amount"))
+    lock_with_fields(lineage, Some("amount"), Some("ready"))
 }
 
-fn lock_with_field(lineage: LineageId, amount: Option<&'static str>) -> LockSnapshot<'static> {
+fn lock_with_fields(
+    lineage: LineageId,
+    amount: Option<&'static str>,
+    ready: Option<&'static str>,
+) -> LockSnapshot<'static> {
     LockSnapshot::new(
         lineage,
         [
             (1, LockScope::Relation, Some("rows")),
             (2, LockScope::Fields(R), amount),
-            (3, LockScope::Fields(R), Some("ready")),
+            (3, LockScope::Fields(R), ready),
             (6, LockScope::Fields(R), Some("extra")),
             (7, LockScope::Handler, Some("edit")),
         ],
@@ -382,25 +387,55 @@ fn save_if_current(
     current: impl FnOnce() -> bool,
 ) -> Result<SaveResult, AdminError> {
     let lineage = p.header.lineage;
+    let amount = p
+        .relations
+        .get(&R)
+        .and_then(|r| r.fields.get(&F))
+        .map(|_| "amount");
+    let lock = lock_with_fields(lineage, amount, Some("ready"));
+    save_with_lock(space, actor, request, p, text, &lock, current)
+}
+
+fn save_with_lock(
+    space: &mut SpaceInstance,
+    actor: Session,
+    request: SaveRequest<'_>,
+    p: &ExecutablePlan,
+    text: &str,
+    names: &LockSnapshot<'_>,
+    current: impl FnOnce() -> bool,
+) -> Result<SaveResult, AdminError> {
+    save_with_imports(space, actor, request, p, &[], text, names, current)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_with_imports(
+    space: &mut SpaceInstance,
+    actor: Session,
+    request: SaveRequest<'_>,
+    p: &ExecutablePlan,
+    imports: &[ExecutablePlan],
+    text: &str,
+    names: &LockSnapshot<'_>,
+    current: impl FnOnce() -> bool,
+) -> Result<SaveResult, AdminError> {
+    let lineage = p.header.lineage;
     let files = SourceFiles {
         entry: "main.ts".into(),
         modules: [("main.ts".into(), text.as_bytes().to_vec())].into(),
         lock: b"fixed".to_vec(),
     };
-    let plans = [SourcePlan {
-        plan: p,
-        entry: &files.entry,
-        export: "default",
-        debug: None,
-    }];
+    let plans = imports
+        .iter()
+        .chain([p])
+        .map(|plan| SourcePlan {
+            plan,
+            entry: &files.entry,
+            export: "default",
+            debug: None,
+        })
+        .collect::<Vec<_>>();
     let previous = lock(lineage);
-    let lock = lock_with_field(
-        lineage,
-        p.relations
-            .get(&R)
-            .and_then(|r| r.fields.get(&F))
-            .map(|_| "amount"),
-    );
     let previous_lock = space
         .lineages(OWNER)
         .unwrap()
@@ -416,7 +451,7 @@ fn save_if_current(
             } else {
                 "v1"
             },
-            lock: &lock,
+            lock: names,
             previous_lock,
             consumers: &[],
             diagnostics: vec!["compiled".into()],
@@ -443,6 +478,106 @@ fn policy<T: std::fmt::Debug>(result: Result<T, AdminError>) {
         matches!(result, Err(AdminError::Refused(ReasonClass::Policy))),
         "{result:?}"
     );
+}
+
+/// A plan whose one view draws an element with one constant attribute.
+fn drawn(attribute: &str) -> ExecutablePlan {
+    let mut p = plan();
+    stored(&mut p, &[(F, field(BOOL))]);
+    let string = TypeId(p.types.len() as u32);
+    p.types.push(TypeDef::String);
+    let value = ConstantId(p.constants.len() as u32);
+    p.constants.push(Constant::Value {
+        ty: string,
+        value: Literal::String { value: "x".into() },
+    });
+    let (query, view, template) = (QueryId(1), ViewId(1), TemplateId(1));
+    let inputs: PlanKeys<_> = [ViewInput::Relation { relation: R }].into();
+    p.queries.insert(
+        query,
+        QueryDef {
+            parameters: vec![],
+            nodes: vec![QueryNode {
+                row_type: ROW,
+                operator: Operator::Scan { relation: R },
+            }],
+            output: QueryEdge {
+                node: NodeId(0),
+                row_type: ROW,
+            },
+            viewer_dependent: false,
+            inputs: inputs.clone(),
+            identity: ElementIdentity::Input { from: NodeId(0) },
+            row_set_mode: RowSetMode::Strict,
+            evaluation: Evaluation::Incremental,
+            guards: vec![],
+        },
+    );
+    p.views.insert(
+        view,
+        ViewDef {
+            query,
+            row_type: ROW,
+            demand: Demand::Maintained,
+            inputs,
+            kept: None,
+            template: Some(template),
+            label: LabelExpr::Dynamic,
+        },
+    );
+    p.templates.insert(
+        template,
+        TemplateDef {
+            view,
+            holes: Default::default(),
+            root: TemplateNode::Element {
+                tag: "div".into(),
+                attributes: [(attribute.into(), Attribute::Constant { value })].into(),
+                children: vec![],
+                events: Default::default(),
+            },
+        },
+    );
+    p
+}
+
+#[test]
+fn t_client_39_a_save_refuses_an_unlisted_attribute_that_a_stored_plan_may_hold() {
+    let fixture = Fixture::new("unlisted-attribute");
+    let mut space = fixture.create();
+    let refused = drawn("popover");
+    commonfabric_core_verify::verify_plan(&refused).unwrap();
+    let result = save(
+        &mut space,
+        session(OWNER),
+        request(&[1; 16], SaveCondition::None),
+        &refused,
+        "popover",
+    );
+    assert!(
+        matches!(result, Err(AdminError::Refused(ReasonClass::Invalid))),
+        "{result:?}"
+    );
+    let listed = drawn("title");
+    let names = lock_with_fields(LINEAGE, Some("amount"), Some("ready"));
+    let mut import = |id, plan| {
+        save_with_imports(
+            &mut space,
+            session(OWNER),
+            request(&[id; 16], SaveCondition::None),
+            &listed,
+            &[plan],
+            "import",
+            &names,
+            || true,
+        )
+    };
+    let result = import(2, refused);
+    assert!(
+        matches!(result, Err(AdminError::Refused(ReasonClass::Invalid))),
+        "{result:?}"
+    );
+    import(3, listed.clone()).unwrap();
 }
 
 #[test]
@@ -668,6 +803,75 @@ fn source_save_supplies_the_introduced_default_on_populated_rows_after_reopen() 
 }
 
 #[test]
+fn saving_an_earlier_source_is_the_next_revision_and_keeps_every_row() {
+    // LIFE-17, LIFE-56. The plan hash repeats in the succession.
+    let f = Fixture::new("earlier-source");
+    let mut s = populated(&f);
+    let first = s.lineages(OWNER).unwrap()[0].plan_hash;
+    let noted = install(&mut s, 2, &with_note("first note"), "note");
+    drop(s);
+
+    let mut s = f.open();
+    let retired = lock_with_fields(LINEAGE, Some("amount"), None);
+    let mut again = |lock: &LockSnapshot<'_>, id, check| {
+        let request = SaveRequest {
+            check,
+            ..request(id, SaveCondition::Revision(2))
+        };
+        save_with_lock(
+            &mut s,
+            session(OWNER),
+            request,
+            &plan(),
+            "original",
+            lock,
+            || true,
+        )
+    };
+    // The earlier bundle's own lock does not extend the present one.
+    assert!(matches!(
+        again(&lock(LINEAGE), &[3; 16], false),
+        Err(AdminError::Save(SaveRefusal::Upgrade(
+            UpgradeRejection::InvalidLock
+        )))
+    ));
+    let SaveResult::Checked(checked) = again(&retired, &[4; 16], true).unwrap() else {
+        panic!()
+    };
+    assert_eq!(checked.refusal, None);
+    let SaveResult::Saved(returned) = again(&retired, &[5; 16], false).unwrap() else {
+        panic!()
+    };
+    assert_eq!((returned.plan_hash, returned.revision), (first, 3));
+    let mut store = s.into_store().unwrap();
+    Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![event(3000, WRITER)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                let mut overlay = edit(30);
+                overlay.upserts[0].1.id = [30; 32];
+                Ok(overlay)
+            },
+            Default::default(),
+        )
+        .unwrap();
+    drop(store);
+
+    let s = f.open();
+    let hops: Vec<_> = s.lineages(OWNER).unwrap()[0]
+        .succession
+        .iter()
+        .map(|hop| (hop.predecessor, hop.successor))
+        .collect();
+    assert_eq!(hops, [(first, noted.plan_hash), (noted.plan_hash, first)]);
+    for (id, amount) in [(10, 20), (30, 30)] {
+        let row = s.store().read(|r| r.get(REL, &[id; 32])).unwrap().unwrap();
+        assert_eq!(row.fields[&F.0], Value::Int(amount));
+    }
+}
+
+#[test]
 fn undo_before_a_column_addition_preserves_the_new_value_and_its_public_label() {
     let f = Fixture::new("undo-added-column");
     let mut s = populated(&f);
@@ -708,7 +912,9 @@ fn undo_before_a_column_addition_preserves_the_new_value_and_its_public_label() 
         at(8)[&REL][&[10; 32]].fields[&6],
         Value::text(&Text::from("extra"))
     );
-    let report = s.undo(session(WRITER), WRITER, &[20; 16], 120).unwrap();
+    let report = s
+        .undo(session(WRITER), WRITER, &[20; 16], 120, None)
+        .unwrap();
     assert_eq!(report.restored.len(), 1);
     assert_eq!(report.restored[0].field, Some(F.0));
     let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap().unwrap();
@@ -740,7 +946,8 @@ fn a_restored_row_gets_the_introduced_default_without_writer_evidence() {
         drop(s);
         let mut s = f.open();
         if restore == "undo" {
-            s.undo(session(WRITER), WRITER, &[20; 16], 120).unwrap();
+            s.undo(session(WRITER), WRITER, &[20; 16], 120, None)
+                .unwrap();
         } else {
             let proof = signed(
                 review(&mut s, OWNER, SpaceVerbId::Recover, recovery_digest(5)),
@@ -754,6 +961,51 @@ fn a_restored_row_gets_the_introduced_default_without_writer_evidence() {
         assert_eq!(row.fields[&3], Value::text(&Text::from("first")));
         assert_eq!(row.field_labels[&3], 0);
     }
+}
+
+#[test]
+fn a_deleted_row_with_a_retired_column_is_not_restored() {
+    let f = Fixture::new("retired");
+    let mut s = f.create();
+    grant(&mut s, WRITER, Role::Writer);
+    install(&mut s, 1, &with_note("first"), "note");
+    s.instantiate(session(OWNER), LINEAGE, &BTreeMap::new(), false, 100)
+        .unwrap();
+    let mut store = s.into_store().unwrap();
+    submit(&mut store, |n| {
+        let mut change = edit(n);
+        change.upserts[0]
+            .1
+            .fields
+            .insert(3, Value::text(&Text::from("kept")));
+        if n == 20 {
+            change.deletes.push((REL, [10; 32]));
+            change.upserts.clear();
+        }
+        change
+    });
+    let mut s = SpaceInstance::open(store, false).unwrap();
+    save_with_lock(
+        &mut s,
+        session(OWNER),
+        request(&[2; 16], SaveCondition::None),
+        &plan(),
+        "retired",
+        &lock_with_fields(LINEAGE, Some("amount"), None),
+        || true,
+    )
+    .unwrap();
+    // The history refuses the row before the store checks its columns.
+    let result = s.undo(session(WRITER), WRITER, &[20; 16], 120, None);
+    assert!(
+        matches!(
+            &result,
+            Err(AdminError::History(history::Error::WriteDenied(at))) if at.field == Some(3)
+        ),
+        "{result:?}"
+    );
+    let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap();
+    assert!(row.is_none());
 }
 
 #[test]
@@ -1155,7 +1407,13 @@ fn populated_with(f: &Fixture, edit: impl Fn(i64) -> EventOverlay) -> SpaceInsta
     s.instantiate(agent, LINEAGE, &BTreeMap::new(), false, 100)
         .unwrap();
     let mut store = s.into_store().unwrap();
-    let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    submit(&mut store, edit);
+    SpaceInstance::open(store, false).unwrap()
+}
+
+/// Commits the change that `edit` makes for 10, then the one for 20.
+fn submit(store: &mut Store, edit: impl Fn(i64) -> EventOverlay) {
+    let mut sequencer = Sequencer::open(store, BatchLimits::default()).unwrap();
     for n in [10, 20] {
         let options = BatchOptions {
             coarse_time_ms: 110,
@@ -1190,8 +1448,6 @@ fn populated_with(f: &Fixture, edit: impl Fn(i64) -> EventOverlay) -> SpaceInsta
             )
             .unwrap();
     }
-    drop(sequencer);
-    SpaceInstance::open(store, false).unwrap()
 }
 
 fn main_value(store: &Store) -> Value {
@@ -1478,8 +1734,10 @@ fn undo_targets_the_senders_event_and_history_starts_at_the_retained_floor() {
     let f = Fixture::new("undo");
     let mut s = populated(&f);
     grant(&mut s, OTHER, Role::Writer);
-    policy(s.undo(session(OTHER), WRITER, &[20; 16], 120));
-    let report = s.undo(session(WRITER), WRITER, &[20; 16], 120).unwrap();
+    policy(s.undo(session(OTHER), WRITER, &[20; 16], 120, None));
+    let report = s
+        .undo(session(WRITER), WRITER, &[20; 16], 120, None)
+        .unwrap();
     assert_eq!(report.batch, 8);
     let mut store = s.into_store().unwrap();
     assert_eq!(main_value(&store), Value::Int(10));
@@ -1495,7 +1753,7 @@ fn undo_targets_the_senders_event_and_history_starts_at_the_retained_floor() {
     );
     assert!(s.branch(session(OWNER), 3).is_err());
     assert!(matches!(
-        s.undo(session(OWNER), WRITER, &[10; 16], 121),
+        s.undo(session(OWNER), WRITER, &[10; 16], 121, None),
         Err(AdminError::Refused(ReasonClass::NotFound))
     ));
 }
@@ -2414,4 +2672,434 @@ fn branch_save_preserves_captures_after_main_deletes_the_owner() {
             ))
         ));
     }
+}
+
+/// A repeatable sequence of bounded choices.
+struct Choices(u64);
+
+impl Choices {
+    fn below(&mut self, bound: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) % bound as u64) as usize
+    }
+}
+
+/// Adds a type for plain content. The first kinds contain other types.
+fn plain_type(types: &mut Vec<TypeDef>, choices: &mut Choices, depth: usize) -> TypeId {
+    let first = if depth == 0 { 4 } else { 0 };
+    let ty = match first + choices.below(19 - first) {
+        0 => {
+            let fields = (0..=choices.below(3))
+                .map(|id| {
+                    let mut field = field(plain_type(types, choices, depth - 1));
+                    field.optional = choices.below(3) == 0;
+                    (id as u32, field)
+                })
+                .collect();
+            TypeDef::Record { fields }
+        }
+        1 => {
+            let cases = (0..=choices.below(3))
+                .map(|id| (id as u32, plain_type(types, choices, depth - 1)))
+                .collect();
+            TypeDef::Union { cases }
+        }
+        2 => TypeDef::Array {
+            element: plain_type(types, choices, depth - 1),
+        },
+        3 => {
+            let value = plain_type(types, choices, depth - 1);
+            if matches!(types[value.0 as usize], TypeDef::Optional { .. }) {
+                return value;
+            }
+            TypeDef::Optional { value }
+        }
+        4 => TypeDef::Unit,
+        5 => TypeDef::Bool,
+        6 => TypeDef::Int,
+        7 => TypeDef::Number,
+        8 => TypeDef::Decimal { scale: 2 },
+        9 => TypeDef::String,
+        10 => TypeDef::Bytes,
+        11 => TypeDef::Time,
+        12 => TypeDef::Date,
+        13 => TypeDef::Opaque,
+        14 => TypeDef::Principal,
+        15 => TypeDef::Blob,
+        16 => TypeDef::Vector {
+            source: VectorSource::Numbers,
+        },
+        17 => TypeDef::Null,
+        _ => TypeDef::Enum {
+            cases: [(0, Text::from("a")), (3, Text::from("b"))].into(),
+        },
+    };
+    types.push(ty);
+    TypeId(types.len() as u32 - 1)
+}
+
+/// Makes a value that nearly always has the given type. `strict` is set when
+/// a caller may not supply the value although the store can hold it.
+fn plain_value(
+    types: &[TypeDef],
+    ty: TypeId,
+    choices: &mut Choices,
+    strict: &mut bool,
+) -> Option<Value> {
+    use commonfabric_core_store::schema::BlobRef;
+    let changed = choices.below(20);
+    if changed == 0 {
+        return None;
+    }
+    let ty = if changed == 1 {
+        let inner = match types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        // The store takes any bytes for an identity.
+        *strict |= matches!(types[inner.0 as usize], TypeDef::Principal);
+        TypeId(choices.below(types.len()) as u32)
+    } else {
+        ty
+    };
+    let mut child = |ty| plain_value(types, ty, choices, strict);
+    Some(match &types[ty.0 as usize] {
+        TypeDef::Record { fields } => {
+            let mut values: BTreeMap<_, _> = fields
+                .iter()
+                .filter_map(|(&id, field)| Some((id, child(field.ty)?)))
+                .collect();
+            if choices.below(20) == 0 {
+                values.insert(9, Value::Unit);
+            }
+            Value::Record(values)
+        }
+        TypeDef::Union { cases } => {
+            let tag = choices.below(cases.len()) as u32;
+            let payload = plain_value(types, cases[&tag], choices, strict);
+            let unknown = choices.below(20) == 0;
+            Value::Union(if unknown { 9 } else { tag }, payload.map(Box::new))
+        }
+        TypeDef::Array { element } => Value::Array((0..3).map(|_| child(*element)).collect()),
+        TypeDef::Optional { value } => return child(*value),
+        TypeDef::Bool => Value::Bool(true),
+        TypeDef::Int | TypeDef::Time | TypeDef::Date => Value::Int(7),
+        TypeDef::Number => Value::Number(0.5f64.to_bits()),
+        TypeDef::Decimal { scale } => Value::Decimal {
+            coefficient: 12,
+            scale: scale + u32::from(choices.below(10) == 0),
+        },
+        TypeDef::String => Value::text(&Text::from("text")),
+        TypeDef::Bytes => Value::Bytes(vec![1]),
+        TypeDef::Opaque => Value::Opaque(vec![2]),
+        TypeDef::Principal => {
+            use commonfabric_core_identity::MlDsa65Did;
+            let mut name = MlDsa65Did::from_digest([1; 32]).to_string().into_bytes();
+            if choices.below(10) == 0 {
+                name.truncate(9);
+                *strict = true;
+            }
+            if choices.below(2) == 0 {
+                Value::Text(name)
+            } else {
+                Value::Opaque(name)
+            }
+        }
+        TypeDef::Blob => Value::Blob(Box::new(BlobRef {
+            space: [9; 32],
+            hash: [1; 32],
+            media_type: "text/plain".into(),
+            size: 1,
+            upload: None,
+        })),
+        TypeDef::Vector { .. } => {
+            let part = if choices.below(10) == 0 {
+                *strict = true;
+                f32::NAN
+            } else {
+                1.0
+            };
+            Value::Vector(vec![part.to_bits()])
+        }
+        TypeDef::Enum { .. } => Value::Enum([0, 3, 0, 3, 1][choices.below(5)]),
+        _ => Value::Unit,
+    })
+}
+
+/// A value from a call reaches a row only in a form that the store accepts,
+/// and the call refuses only what the store refuses.
+#[test]
+fn a_supplied_value_is_accepted_exactly_when_the_store_accepts_it() {
+    let f = Fixture::new("supplied-values");
+    let mut choices = Choices(1);
+    let mut p = plan();
+    let mut fields = vec![(F, field(INT))];
+    for id in 10..90 {
+        let mut column = field(plain_type(&mut p.types, &mut choices, 3));
+        column.optional = true;
+        fields.push((FieldId(id), column));
+    }
+    stored(&mut p, &fields);
+    let mut store = f.store();
+    store.install_plan(&p).unwrap();
+    let mut row = edit(1).upserts.remove(0).1;
+    let mut accepts = |field: FieldId, value: &Value| {
+        row.fields = [(F.0, Value::Int(1)), (field.0, value.clone())].into();
+        store.write(|w| w.upsert(REL, &row)).is_ok()
+    };
+    let (mut kept, mut refused) = (0, 0);
+    for (field, column) in &fields[1..] {
+        for _ in 0..25 {
+            let mut strict = false;
+            let Some(value) = plain_value(&p.types, column.ty, &mut choices, &mut strict) else {
+                continue;
+            };
+            let ty = &p.types[column.ty.0 as usize];
+            if let Some(form) = stored_value(&p, column.ty, &value) {
+                kept += 1;
+                assert!(accepts(*field, &form), "{ty:?}: {value:?}");
+                assert_eq!(stored_value(&p, column.ty, &form), Some(form));
+            } else if !strict {
+                refused += 1;
+                assert!(!accepts(*field, &value), "{ty:?}: {value:?}");
+            }
+        }
+    }
+    assert!(kept > 500 && refused > 100, "{kept} {refused}");
+}
+
+const LARGE_ROWS: usize = 6_400;
+const LARGE_BATCH: usize = 800;
+/// Sixteen values of this size stay in the row and fill about two pages.
+const NARROW: Texts = Texts {
+    fields: 16,
+    bytes: 480,
+};
+/// Each value fills a page of its own outside the row.
+const WIDE: Texts = Texts {
+    fields: 250,
+    bytes: 3_600,
+};
+
+#[derive(Clone, Copy)]
+struct Texts {
+    fields: u32,
+    bytes: usize,
+}
+
+impl Texts {
+    fn row(self, n: usize) -> Row {
+        let mut id = [0; 32];
+        id[..8].copy_from_slice(&(n as u64 + 1).to_be_bytes());
+        let mut fields = BTreeMap::from([(F.0, Value::Int(n as i64))]);
+        for field in 0..self.fields {
+            let text = format!("{n}/{field}/{}", "x".repeat(self.bytes));
+            fields.insert(20 + field, Value::text(&Text::from(text.as_str())));
+        }
+        Row {
+            id,
+            partition: 0,
+            owner: [11; 32],
+            issuer: None,
+            labels: Default::default(),
+            expiry: None,
+            version: 0,
+            occurrence: None,
+            fields,
+            field_labels: Default::default(),
+            reference_labels: Default::default(),
+            visibility: [(Index::Owner, 0)].into(),
+        }
+    }
+
+    fn plan(self, indexed: bool) -> ExecutablePlan {
+        let mut p = plan();
+        let text = TypeId(p.types.len() as u32);
+        p.types.push(TypeDef::String);
+        let mut fields = vec![(F, field(INT))];
+        fields.extend((0..self.fields).map(|n| (FieldId(20 + n), field(text))));
+        stored(&mut p, &fields);
+        if indexed {
+            let keys = [OrderColumn::Field { field: F }, OrderColumn::RowIdentity]
+                .map(|column| OrderKey {
+                    column,
+                    direction: Direction::Ascending,
+                })
+                .into();
+            p.relations
+                .get_mut(&R)
+                .unwrap()
+                .indexes
+                .insert(SearchIndexId(1), IndexDef::Ordered { keys });
+        }
+        p
+    }
+
+    fn save(self, s: &mut SpaceInstance, id: u8, indexed: bool) -> Result<SaveResult, AdminError> {
+        let p = self.plan(indexed);
+        let files = SourceFiles {
+            entry: "main.ts".into(),
+            modules: [("main.ts".into(), vec![b'a' + id])].into(),
+            lock: b"fixed".to_vec(),
+        };
+        let plans = [SourcePlan {
+            plan: &p,
+            entry: &files.entry,
+            export: "default",
+            debug: None,
+        }];
+        let texts: Vec<_> = (0..self.fields).map(|n| format!("text{n}")).collect();
+        let mut names = vec![
+            (1, LockScope::Relation, Some("rows")),
+            (2, LockScope::Fields(R), Some("amount")),
+        ];
+        names.extend(
+            (20..)
+                .zip(&texts)
+                .map(|(n, name)| (n, LockScope::Fields(R), Some(name.as_str()))),
+        );
+        let lock = LockSnapshot::new(LINEAGE, names, BTreeMap::new()).unwrap();
+        let previous = s.running(LINEAGE).map(|saved| (saved.bundle_id, &lock));
+        s.save(
+            session(OWNER),
+            request(&[id; 16], SaveCondition::None),
+            || {
+                Ok(CompiledSave {
+                    plans: &plans,
+                    files: &files,
+                    compiler_version: "v1",
+                    lock: &lock,
+                    previous_lock: previous,
+                    consumers: &[],
+                    diagnostics: vec![],
+                })
+            },
+        )
+    }
+
+    /// Runs one instance of the plan without the index over `rows` rows.
+    fn populated(self, f: &Fixture, rows: usize, batch: usize) -> SpaceInstance {
+        let mut s = f.create();
+        assert!(matches!(
+            self.save(&mut s, 1, false),
+            Ok(SaveResult::Saved(_))
+        ));
+        s.instantiate(session(OWNER), LINEAGE, &BTreeMap::new(), false, 100)
+            .unwrap();
+        let mut store = s.into_store().unwrap();
+        let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+        let running = executable_hash(&self.plan(false)).unwrap().0;
+        for start in (0..rows).step_by(batch) {
+            let event = QueuedEvent {
+                plan_hash: running,
+                ..event(1_000 + start as u64, OWNER)
+            };
+            let options = BatchOptions {
+                coarse_time_ms: 110,
+                ..Default::default()
+            };
+            sequencer
+                .submit(
+                    vec![event],
+                    &mut |event: &QueuedEvent, _: &mut OverlayView<'_>| {
+                        Ok(self.insert(event, batch))
+                    },
+                    options,
+                )
+                .unwrap();
+        }
+        drop(sequencer);
+        SpaceInstance::open(store, false).unwrap()
+    }
+
+    fn insert(self, event: &QueuedEvent, batch: usize) -> EventOverlay {
+        let start = event.ingress as usize - 1_000;
+        let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+        overlay.upserts = (start..start + batch).map(|n| (REL, self.row(n))).collect();
+        overlay
+    }
+}
+
+fn active_plans(s: &SpaceInstance) -> Vec<PlanHash> {
+    let instances = s.instances(OWNER).unwrap();
+    instances
+        .into_iter()
+        .map(|i| {
+            let id = i.instance_id;
+            s.store().read(|r| r.instance(id)).unwrap().unwrap().plan
+        })
+        .collect()
+}
+
+#[test]
+fn a_save_adds_an_index_to_more_rows_than_one_transaction_can_rewrite() {
+    let f = Fixture::new("large-save");
+    let copy = Fixture::new("large-save-copy");
+    let mut replay = copy.create().into_store().unwrap();
+    let mut s = NARROW.populated(&f, LARGE_ROWS, LARGE_BATCH);
+    let hash = executable_hash(&NARROW.plan(true)).unwrap();
+    let SaveResult::Saved(saved) = NARROW.save(&mut s, 2, true).unwrap() else {
+        panic!()
+    };
+    assert_eq!((saved.revision, saved.plan_hash), (2, hash));
+    assert_eq!(active_plans(&s), [hash]);
+
+    s.store()
+        .read(|snapshot| {
+            let head = snapshot.image_positions()?.batch;
+            let mut sequencer = Sequencer::open(&mut replay, Default::default())?;
+            for batch in 1..=head {
+                sequencer.replay_batch(
+                    snapshot,
+                    0,
+                    batch,
+                    &mut |_, event, _| Ok(NARROW.insert(event, LARGE_BATCH)),
+                    Default::default(),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(s);
+    assert!(!replay.reclaim_release(LINEAGE, 1).unwrap(), "tables left");
+    drop(replay);
+    for path in [&f, &copy] {
+        let reopened = path.open();
+        assert_eq!(reopened.running(LINEAGE).unwrap().plan_hash, hash);
+        assert_eq!(active_plans(&reopened), [hash]);
+        for n in [0, 1, LARGE_ROWS - 1] {
+            let mut expected = NARROW.row(n);
+            expected.visibility.insert(Index::Declared(1), 0);
+            let row = reopened
+                .store()
+                .read(|r| r.get(REL, &expected.id))
+                .unwrap()
+                .unwrap();
+            expected.version = row.version;
+            assert_eq!(row, expected);
+        }
+    }
+}
+
+#[test]
+fn a_save_that_exceeds_the_commit_limit_is_refused_and_keeps_the_running_plan() {
+    let f = Fixture::new("oversized-save");
+    let mut s = WIDE.populated(&f, 64, 8);
+    let first = s.running(LINEAGE).unwrap();
+    let result = WIDE.save(&mut s, 2, true);
+    assert!(
+        matches!(result, Err(AdminError::Save(SaveRefusal::TooLarge))),
+        "{result:?}"
+    );
+    assert_eq!(s.running(LINEAGE), Some(first));
+    assert_eq!(active_plans(&s), [first.plan_hash]);
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(s.running(LINEAGE).unwrap().plan_hash, first.plan_hash);
+    let SaveResult::Saved(next) = WIDE.save(&mut s, 3, false).unwrap() else {
+        panic!()
+    };
+    assert_eq!(next.revision, 2);
 }

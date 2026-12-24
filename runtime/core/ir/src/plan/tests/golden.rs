@@ -26,15 +26,45 @@ fn plans() -> [(&'static str, Plan); 2] {
 }
 
 /// Adds to a generated plan the wire forms that few plans use. These are the
-/// input and interface extensions, presence and collaborative text fields,
-/// room reads, blobs, the names in a component property and guest event
-/// arguments.
+/// JSON shapes, input and interface extensions, presence and collaborative
+/// text fields, room reads, blobs, the names in a component property and guest
+/// event arguments.
 fn extended() -> Plan {
     let mut plan = generated_plan(1);
     plan.debug = Some(debug_info());
     let executable = &mut plan.executable;
     let blob = TypeId(executable.types.len() as u32);
     executable.types.push(TypeDef::Blob);
+
+    let shape = ConstantId(0);
+    let named = |name: &str| JsonField {
+        name: name.into(),
+        shape,
+    };
+    executable.constants.extend(
+        [
+            JsonShape::Scalar,
+            JsonShape::Literals {
+                values: vec![Literal::Bool { value: true }],
+            },
+            JsonShape::Array { element: shape },
+            JsonShape::Optional { value: shape },
+            JsonShape::Record {
+                fields: vec![named("a"), named("b")],
+            },
+            JsonShape::Tuple {
+                elements: vec![shape; 2],
+            },
+            JsonShape::Union {
+                cases: vec![shape; 2],
+            },
+            JsonShape::Tagged {
+                tag: "kind".into(),
+                cases: vec![shape; 2],
+            },
+        ]
+        .map(|shape| Constant::Json { ty: blob, shape }),
+    );
 
     let input = executable.inputs.get_mut(&InputId(1)).unwrap();
     input.wish = Some(WishSpec {
@@ -158,7 +188,7 @@ type Extend = fn(&mut InterfaceDef);
 
 /// Each optional part of the interface in wire order, with its bytes and the
 /// number of empty tables that spell it out without any entry.
-fn interface_extensions() -> [(Vec<u8>, Extend, usize); 12] {
+fn interface_extensions() -> [(Vec<u8>, Extend, usize); 14] {
     let site = [5; 32];
     [
         (
@@ -268,6 +298,27 @@ fn interface_extensions() -> [(Vec<u8>, Extend, usize); 12] {
             vec![0xf3, 1, 0],
             |interface| interface.delegate = Some(InputId(1)),
             0,
+        ),
+        (
+            vec![0xf2, 1, 7, 1, 1, b'n', 1, 0],
+            |interface| {
+                interface.record_names.insert(ROW, vec!["n".into()]);
+                interface.sequences.insert(VIEW);
+            },
+            2,
+        ),
+        (
+            vec![0xf1, 1, 3, 4, 5],
+            |interface| {
+                interface.member_inputs.insert(
+                    InputId(3),
+                    MemberInput {
+                        instance: InputId(4),
+                        export: ExportFieldId(5),
+                    },
+                );
+            },
+            1,
         ),
     ]
 }

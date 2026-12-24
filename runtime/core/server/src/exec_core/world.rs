@@ -200,11 +200,7 @@ pub(super) fn promote_counted(
     Ok(work)
 }
 
-pub(super) type Output = (
-    views::Image,
-    BTreeMap<Id, PlanHash>,
-    Option<Vec<views::Mount>>,
-);
+pub(super) type Output = (views::Image, BTreeMap<Id, PlanHash>, Option<mounts::Places>);
 
 pub(super) struct Hydration<'a, 'plan> {
     pub worlds: &'a mut Worlds,
@@ -669,9 +665,15 @@ impl Projected<'_> {
         let classes = std::cell::RefCell::new(BTreeSet::new());
         let mut counts = BTreeMap::new();
         let mut fallback = BTreeSet::new();
+        let mut expiry = ProviderExpiry::default();
+        let time = query.policy.time;
         query.store.read_accounted(|s| {
             for r in relations {
                 let k = key(self.plan, r);
+                // The page may read only a window of these rows, so take the next
+                // expiry from the store. It can be that of another instance's row.
+                let end = s.next_expiry(k, (time as i64).saturating_sub(1))?;
+                expiry.include(ProviderExpiry::row(end, time));
                 let owner = directory.collection_instance(r);
                 if !s.uses_derived_labels(k, &owner)? {
                     fallback.insert(r);
@@ -730,6 +732,7 @@ impl Projected<'_> {
             }
         }
         projection.inspected.extend(counts);
+        projection.expiry = projection.expiry.into_iter().chain(expiry.0).min();
         if !fallback.is_empty() {
             demand::include_targets(self.plan, &mut fallback);
             fallback
@@ -818,8 +821,8 @@ impl Drop for Projected<'_> {
 }
 
 impl Worlds {
-    /// Connector settlements can retire subscriptions on a temporary projection.
-    /// Restore only demand that survived the commit, with no retained rows.
+    /// Drops every projection after a source install or a failed batch, and
+    /// registers the subscriptions that remain.
     pub(crate) fn reset<B: Bindings>(&mut self, host: &ExecSpaceCore<B>) {
         *self = Self::default();
         host.bindings.restore_subscriptions(self);
@@ -858,7 +861,11 @@ impl Worlds {
         mut projection: Box<Projection>,
     ) {
         // Composed arguments and refusal flags belong to this reader and cut.
-        if !projection.world.member_unavailable.is_empty() {
+        if !projection.world.member_unavailable.is_empty()
+            || !projection.world.member_queries.is_empty()
+            || !projection.world.member_arrays.is_empty()
+            || !projection.world.withheld.is_empty()
+        {
             return;
         }
         projection.world.instance_roles = Default::default();
@@ -1166,6 +1173,11 @@ impl Worlds {
 }
 
 impl Projection {
+    /// The next expiry of a loaded row after an evaluation at `time`.
+    pub(super) fn next_expiry(&self, time: u64) -> ProviderExpiry {
+        ProviderExpiry::row(self.expiry, time)
+    }
+
     // Hold the reservation through evaluation. A larger result competes
     // only for the additional bytes and cannot evict another reader.
     fn reserve(&mut self) -> bool {
@@ -1286,20 +1298,15 @@ impl Projection {
                 .ok_or("Invalid collection binding")?;
         } else {
             headers.extend(singletons.map(header));
-            // Readers admitted after installation have no stored user defaults.
-            // Bind them just as a directory read does, before decoding inputs.
-            if let Some(identity) = viewer.identity() {
-                let stored = headers.len();
-                seed::user_singletons(
-                    identity,
-                    plan,
-                    policy,
-                    reader.principal,
-                    labels,
-                    &mut headers,
-                )?;
-                self.register(&headers[stored..])?;
-            }
+            // The relations of the inputs are loaded before a view is read. For
+            // any other one, a missing row can still be stored.
+            let mut defaults = viewer.user_defaults(plan, policy, labels, |r| {
+                !self.loaded.contains(&r) || headers.iter().any(|row| row.relation == r)
+            })?;
+            restore(&mut defaults)?;
+            self.register(&defaults)?;
+            headers.extend(defaults.iter().map(header));
+            changed.extend(defaults);
             restore(&mut headers)?;
             self.update(plan, policy, labels, headers, false)?;
         }
@@ -1314,7 +1321,6 @@ impl Projection {
                 self.update(plan, policy, labels, rows, true)?;
             }
         }
-        let mut changed = changed;
         if reader.selection.directory.is_some() {
             changed.retain(|r| !inputs.contains(&r.relation));
         }

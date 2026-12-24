@@ -169,7 +169,7 @@ control (TGT-16).
 | Read a 50-row window of a maintained board of 10,000 topics, each of a different plan, ordered by a field of the interface | 0.1 ms | 0.4 ms |
 | Wake that board from parked on disk, and return its first window | 15 ms | 40 ms |
 | One event that changes a topic's title, through the durable commit, with the board's order updated | 1.5 ms | 4.0 ms |
-| Adding a topic of a plan the space does not hold, where the process holds the verified plan by its hash, through the shape check and the durable commit | 2.0 ms | 5.0 ms |
+| Adding a topic of a plan that no topic of the board uses yet, where the space holds the verified plan by its hash, through the shape check and the durable commit | 2.0 ms | 5.0 ms |
 | Shared edit of a topic of a plan the second viewer's client does not hold, from the author's gesture to the second viewer seeing the board's row change | 100 ms | 250 ms |
 
 Conditions:
@@ -603,7 +603,7 @@ same way a latency is.
 | Operation | Count that is fixed |
 | --- | --- |
 | Any event | Counted for its batch as a whole: rows written to relation tables equal the sum of the handlers' own writes, and beside them the batch writes one log record in all, one `events` row for each event, any first-use `signers` row (STORE-86), and any changed `upstream_watermarks` row (STORE-87). Index entries and change-index entries are counted apart and are proportional to the rows written. |
-| A batch | One database transaction and one sync |
+| A batch | One database transaction and one sync, or two syncs when the transaction restarts the write-ahead log ([STORE-26](06-store-and-commit.md#the-sequencer)) |
 | A batch that changes a grant, a revocation, or a consumed claim, that reserves or records an effect attempt, or that reserves a block of identifiers | One more transaction and sync, in the directory ([SERVER-48](11-server-host.md#configuration-deployment-and-backup)) |
 | A read of a window | Rows read are proportional to the rows returned |
 | A parked view that is current | No row read |

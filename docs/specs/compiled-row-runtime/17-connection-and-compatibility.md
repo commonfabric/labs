@@ -198,9 +198,10 @@ reads them only after it has sent `welcome`.
   whose key has another length or whose signature field holds any other
   bytes. It verifies the signature with the public key, derives the
   signing key's identifier from that key, tests the chain against the
-  identifier, and derives `session_anchor` (CONN-26) from the public key.
-  The signed bytes do not name the signer: the signer is the key the
-  signature verifies with.
+  identifier and against its own identity
+  ([IDENT-30](22-identity-and-delegation.md#a-delegation)), and derives
+  `session_anchor` (CONN-26) from the public key. The signed bytes do not
+  name the signer: the signer is the key the signature verifies with.
   A connection presents each public key once. The first `open` that a key
   signs on a connection carries the key, and a later `open` it signs there
   carries the key's thumbprint
@@ -221,12 +222,13 @@ reads them only after it has sent `welcome`.
   When enrolling a device, the client may include the issuer's signed
   home-space genesis as a `create` message in tag 12. The issuer must be
   both the space identifier and its first owner. This requires one direct,
-  unrestricted, expiring `represents` link, with no additional session
-  scope or `reads-for` grant. The server verifies the device signature and
-  delegation before using the genesis. It creates a home space only for
-  a missing local registration, under the ordinary creation policy and
-  quota. It must establish that the delegation is unrevoked before it
-  sends `welcome`. There is no separate reply to the embedded `create`.
+  unrestricted, expiring `represents` link that names this server, with no
+  additional session scope or `reads-for` grant. The server verifies the
+  device signature and delegation before using the genesis. It creates a
+  home space only for a missing local registration, under the ordinary
+  creation policy and quota. It must establish that the delegation is
+  unrevoked before it sends `welcome`. There is no separate reply to the
+  embedded `create`.
   The server advertises `acts-for-write-bound` in its description,
   challenge and the optional offers field of `welcome` (tag 9). A
   client can require it in `open` to ensure the server applies
@@ -474,7 +476,8 @@ struct Welcome {
 
 - **CONN-19.** An engine client's core runs a plan only when the core
   supports the plan's format and execution profile, because a prediction
-  made under another profile differs from the server's result. A server
+  made under another profile differs from the server's result. A difference
+  in data versions alone refuses no client (CORE-113). A server
   does not send a plan to a session whose `open` did not list the plan's
   format and profile. Where a subscription needs such a plan, the server
   sends `closing` with the reason `features`.

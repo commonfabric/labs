@@ -1,11 +1,12 @@
 //! Command-specific arguments for the reserved space interface.
 
 use commonfabric_core_client::{
-    Address, Client, Confirmation, Entity, Result, at, fixed, now, random, usage,
+    Address, Client, Confirmation, Entity, Id, Result, at, fixed, now, random, usage,
 };
 use commonfabric_core_identity::{
     Delegation as Link, Kind, Revocation, Scope, Target, parse_mldsa65_did,
 };
+use commonfabric_core_server::lifecycle::chain::DEFAULT_LIFETIME_MS;
 use serde_json::{Value, json};
 
 use crate::{
@@ -52,9 +53,15 @@ fn row(space: &str, entity: &str) -> Result<String> {
     Err(usage("Expected canonical entity address in this space or hex ID").into())
 }
 
+/// When a link issued at `issued` becomes valid. The minute before it admits
+/// a server whose clock is behind, and it counts toward the link's lifetime.
+pub(crate) fn valid_from(issued: u64) -> u64 {
+    issued.saturating_sub(60_000) / 1000 * 1000
+}
+
 pub(crate) async fn delegate(
     client: &mut Client,
-    cli: &Cli,
+    event: Id,
     action: &Action,
     review: Confirmation<'_>,
     key: Option<&std::path::Path>,
@@ -74,6 +81,7 @@ pub(crate) async fn delegate(
     if root.did() != client.principal() {
         return Err(usage("Expected issuer's root key").into());
     }
+    let mut lifetime = None;
     let (name, arguments) = match action {
         Action::Issue {
             delegate,
@@ -100,6 +108,8 @@ pub(crate) async fn delegate(
             }
             // The home writer checks uses at the server's one-second event time.
             let issued = now();
+            let expires =
+                expires.or_else(|| acts_for.then(|| valid_from(issued) + DEFAULT_LIFETIME_MS));
             if expires.is_none() && (!no_expiry || kind != Kind::Represents || scope != Scope::ALL)
             {
                 return Err(usage("Only a full profile control statement may omit expiry").into());
@@ -107,14 +117,19 @@ pub(crate) async fn delegate(
             if expires.is_some_and(|end| end <= issued) {
                 return Err(usage("Expected a future expiry").into());
             }
+            // A home that does not exist records nothing, so no link is
+            // signed for it.
+            client.resolve(&address(home)?).await?;
             let link = Link::issue(
                 &root,
                 delegate,
+                (!no_expiry).then(|| client.deployment().clone()),
                 kind,
                 scope,
-                issued.saturating_sub(60_000) / 1000 * 1000,
-                *expires,
+                valid_from(issued),
+                expires,
             )?;
+            lifetime = expires.map(|end| end - link.not_before);
             let bytes = link.encode()?;
             keys::private(out, &bytes)?;
             eprintln!(
@@ -140,16 +155,38 @@ pub(crate) async fn delegate(
         }
         Action::List { .. } => unreachable!(),
     };
-    client
-        .call(&export(home, name)?, arguments, event_id(cli)?, review)
-        .await
+    let mut reply = client
+        .call(&export(home, name)?, arguments, event, review)
+        .await?;
+    // Without a definite refusal the home can hold the link, so its file stays.
+    if let Action::Issue { acts_for, out, .. } = action
+        && matches!(reply["status"].as_str(), Some("refused" | "rejected"))
+    {
+        std::fs::remove_file(out)?;
+        if let Some(lifetime) = lifetime.filter(|_| reply["class"] == "policy") {
+            let setting = if *acts_for {
+                "acts_for_ms"
+            } else {
+                "represents_ms"
+            };
+            reply["message"] = json!(format!(
+                "The server refused to record the delegation and gave no reason. {} is removed. \
+                 One possible reason is the lifetime of {:.1} days: the server's setting \
+                 `{setting}` limits it, to 30 days by default. For a shorter delegation, set \
+                 --expires to an earlier Unix time in milliseconds.",
+                out.display(),
+                lifetime as f64 / 86_400_000.0,
+            ));
+        }
+    }
+    Ok(reply)
 }
 
 pub async fn run(client: &mut Client, cli: &Cli, review: Confirmation<'_>) -> Result<Value> {
     use Command::*;
     let (space, name, args) = match &cli.command {
         Delegation(action) => {
-            return delegate(client, cli, action, review, cli.key.as_deref()).await;
+            return delegate(client, event_id(cli)?, action, review, cli.key.as_deref()).await;
         }
         Members { space } => (space, "members", Value::Null),
         Lineages { space } => (space, "lineages", Value::Null),

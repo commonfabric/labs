@@ -22,7 +22,11 @@ use commonfabric_core_exec::space_instance::{
 };
 use commonfabric_core_ir::{bundle::content_hash, identity::Id};
 use commonfabric_core_store::{
-    binding::Snapshot, events::EventTarget, history::Branch, log::EventOutcome, schema::Value,
+    binding::{self, Snapshot},
+    events::EventTarget,
+    history::{self, Branch},
+    log::EventOutcome,
+    schema::Value,
 };
 
 pub(super) enum BranchOutcome {
@@ -245,10 +249,14 @@ impl super::Directory {
                     let Some(events) = Branch::receipt_events(s, actor, id)? else {
                         return Ok(JournalRead::Changed);
                     };
-                    Ok(JournalRead::Resolved(
-                        branch_installation_receipt(&events, actor, &event)?
-                            .map_or(BranchOutcome::NotFound(0), BranchOutcome::Install),
-                    ))
+                    let receipt = match branch_installation_receipt(&events, actor, &event) {
+                        // This build does not decode the plan that was saved.
+                        Err(binding::Error::Plan(_)) => BranchOutcome::Denied,
+                        receipt => {
+                            receipt?.map_or(BranchOutcome::NotFound(0), BranchOutcome::Install)
+                        }
+                    };
+                    Ok(JournalRead::Resolved(receipt))
                 })
                 .await?
             } else {
@@ -732,42 +740,56 @@ impl Live {
         self.core.set_call(None);
         let receipt = match result {
             Ok(r) => r,
-            Err(
-                AdminError::Store(e)
-                | AdminError::History(commonfabric_core_store::history::Error::Store(e)),
-            ) => return Err(e.into()),
+            Err(AdminError::Store(e) | AdminError::History(history::Error::Store(e)))
+                if !matches!(e, binding::Error::WalBudgetExceeded) =>
+            {
+                return Err(e.into());
+            }
             Err(e) => {
                 let class = match e {
+                    // Nothing of the commit remains (STORE-83).
+                    AdminError::Store(_) | AdminError::History(history::Error::Store(_)) => {
+                        ReasonClass::Budget
+                    }
                     AdminError::Refused(c) => c,
                     AdminError::Save(r) => r.class(),
+                    AdminError::History(history::Error::Undecoded(_)) => ReasonClass::Unavailable,
                     _ => ReasonClass::Guard,
                 };
-                // Nothing is recorded for a busy provider, so the client can
-                // send the same event again.
+                // Nothing is recorded for a provider that cannot be read, so
+                // the client can send the same event again.
                 if class == ReasonClass::Unavailable
                     && !self.application.busy_sources.borrow().is_empty()
                 {
-                    let retry_after_ms = peer.limits.retry_after_ms;
-                    return Ok((Outcome::Busy { retry_after_ms }, previous));
+                    return Ok((self.before_admission(peer, class), previous));
                 }
                 if branch.is_some() || matches!(class, ReasonClass::Invalid | ReasonClass::NotFound)
                 {
                     return Ok((rejected(class), previous));
                 }
-                self.core.set_authenticated_call(
-                    Call {
-                        instance: self.instance,
-                        key: m.client_event_id.clone(),
-                        digest: presented
-                            .map_or_else(|| content_hash(&m.arguments), Presentation::digest),
-                        created: m.created_at_ms as i64,
-                        provenance: peer.provenance(),
-                    },
-                    peer.verified.invocation_proof(m),
-                );
-                let refusal = self.core.refuse(actor, verb, class, now() as i64);
-                self.core.set_call(None);
-                refusal?
+                let recorded = self.core.store().space_receipt(
+                    actor,
+                    self.target(m.handler),
+                    &m.client_event_id,
+                )?;
+                if let Some(receipt) = recorded {
+                    receipt
+                } else {
+                    self.core.set_authenticated_call(
+                        Call {
+                            instance: self.instance,
+                            key: m.client_event_id.clone(),
+                            digest: presented
+                                .map_or_else(|| content_hash(&m.arguments), Presentation::digest),
+                            created: m.created_at_ms as i64,
+                            provenance: peer.provenance(),
+                        },
+                        peer.verified.invocation_proof(m),
+                    );
+                    let refusal = self.core.refuse(actor, verb, class, now() as i64);
+                    self.core.set_call(None);
+                    refusal?
+                }
             }
         };
         let positions = self.core.store().reader()?.read(|s| s.image_positions())?;
@@ -897,13 +919,7 @@ impl Live {
                     {
                         return Err(ReasonClass::Policy.into());
                     }
-                    if self
-                        .core
-                        .store()
-                        .delegations(actor)?
-                        .iter()
-                        .any(|d| d.id == link.id)
-                    {
+                    if self.core.store().delegation_recorded(actor, link.id)? {
                         return Err(ReasonClass::Guard.into());
                     }
                     Ok(self.core.change_delegation(

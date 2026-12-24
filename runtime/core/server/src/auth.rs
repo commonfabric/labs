@@ -4,10 +4,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{Ipv4Addr, Ipv6Addr},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use crate::lifecycle::{Deployment, SessionConfig, Sessions};
+use crate::{
+    directory::remote::RemoteView,
+    lifecycle::{Deployment, SessionConfig, Sessions},
+};
 use axum::http::uri::Authority;
 use commonfabric_core_identity::{MlDsa65Did, SigningKey};
 use tokio::sync::Semaphore;
@@ -26,6 +30,10 @@ pub struct Auth {
     pub(crate) dev_reload: bool,
     /// Routers reach the deployment here, besides the session socket.
     pub(crate) interconnect: Option<crate::interconnect::Interconnect>,
+    /// Other servers read the deployment's spaces here.
+    pub(crate) peer_source: Option<crate::peer_protocol::PeerSource>,
+    /// Reads the spaces of other servers.
+    pub(crate) remote_view: Option<Arc<dyn RemoteView>>,
     pending: Semaphore,
     lifetime: Duration,
 }
@@ -39,6 +47,8 @@ impl Auth {
             deployment: Deployment::new(key, config)?,
             dev_reload: false,
             interconnect: None,
+            peer_source: None,
+            remote_view: None,
             pending: Semaphore::new(1024),
             lifetime: Duration::from_secs(30),
         })
@@ -54,6 +64,22 @@ impl Auth {
     /// each stream as a session its router authenticated.
     pub fn with_interconnect(mut self, interconnect: crate::interconnect::Interconnect) -> Self {
         self.interconnect = Some(interconnect);
+        self
+    }
+
+    /// Serves the peer streams that `source`'s acceptor receives while the
+    /// server runs. The directory needs a gate, which names the epoch of each
+    /// space.
+    pub fn with_peer_source(mut self, source: crate::peer_protocol::PeerSource) -> Self {
+        self.peer_source = Some(source);
+        self
+    }
+
+    /// Reads the spaces that this server's gate has no view of from `view`,
+    /// such as a [`crate::peer_protocol::consumer::RemoteExports`]. The
+    /// directory needs a gate.
+    pub fn with_remote_view(mut self, view: Arc<dyn RemoteView>) -> Self {
+        self.remote_view = Some(view);
         self
     }
 
@@ -358,7 +384,7 @@ pub(crate) fn decode_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
         return None;
     }
     let mut output = [0; N];
-    for (pair, byte) in bytes.chunks_exact(2).zip(&mut output) {
+    for (pair, byte) in bytes.as_chunks::<2>().0.iter().zip(&mut output) {
         *byte = digit(pair[0])? << 4 | digit(pair[1])?;
     }
     Some(output)
@@ -391,7 +417,9 @@ pub(crate) fn redacted_space(id: &[u8; 32]) -> String {
 }
 
 /// Redacts any raw `did:` or percent-encoded `did%3A` identifiers in free-form
-/// error text before writing to stderr.
+/// error text before writing to stderr. The text can quote names that a
+/// pattern's author chose, so a character that breaks the line or controls a
+/// terminal is escaped.
 pub(crate) fn scrub_log_text(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -414,7 +442,11 @@ pub(crate) fn scrub_log_text(text: &str) -> String {
             }
         } else {
             let ch = text[i..].chars().next().expect("valid utf-8 boundary");
-            out.push(ch);
+            if matches!(ch, '"' | '\'' | '\\') {
+                out.push(ch);
+            } else {
+                out.extend(ch.escape_debug());
+            }
             i += ch.len_utf8();
         }
     }
@@ -423,7 +455,18 @@ pub(crate) fn scrub_log_text(text: &str) -> String {
 
 /// Logs an operational error to stderr with raw DIDs redacted.
 pub(crate) fn log_error(context: &str, error: impl std::fmt::Display) {
-    eprintln!("{context}: {}", scrub_log_text(&error.to_string()));
+    let line = format!("{context}: {}", scrub_log_text(&error.to_string()));
+    eprintln!("{line}");
+    #[cfg(test)]
+    LOGGED.with_borrow_mut(|lines| lines.push(line));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The lines that this thread has logged.
+    pub(crate) static LOGGED: std::cell::RefCell<Vec<String>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
 }
 
 #[cfg(test)]
@@ -456,5 +499,12 @@ mod log_redaction_tests {
         assert!(!scrubbed.contains("DID:key"), "{scrubbed}");
         assert!(!scrubbed.contains("did%3Akey"), "{scrubbed}");
         assert!(scrubbed.contains("<redacted-did>"), "{scrubbed}");
+    }
+
+    #[test]
+    fn scrub_log_text_keeps_quoted_names_on_one_line() {
+        let raw = "in \"a\nRule did not run\r\u{1b}[2J\u{2028}\u{202e}b\", caf\u{e9}";
+        let expected = r#"in "a\nRule did not run\r\u{1b}[2J\u{2028}\u{202e}b", café"#;
+        assert_eq!(scrub_log_text(raw), expected);
     }
 }

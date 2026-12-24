@@ -18,10 +18,10 @@ use harness_records::{
     DecisionBasis, Digest, Disposition, Ending, EnforcementMode, Event, EventBody, EventLabels,
     Failure, FileRef, FinishInput, InputSummary, Label, LabelRole, LimitName, LoopClass, LoopTool,
     MessageSource, ModelAttempt, ModelCall, ModelMessage, Notice, NoticeBody, Owed, PromptEvidence,
-    PromptRole, RecordedPart, ReplacementMethod, ResponseId, RunEnded, RunOutcome, RunStatus,
-    SessionId, ShownOutcome, ShownView, Stamp, StatusChanged, Subject, TerminalReport,
-    TerminalState, Timestamp, ToolCallOutcome, ToolCallRaw, ToolCallRecord, TurnMessage, Usage,
-    UsageRecord, UsageTotal, Verdict,
+    PromptRole, RESULT_SCHEMA_HEADING, RecordedPart, ReplacementMethod, ResponseId, RunEnded,
+    RunOutcome, RunStatus, SchemaPlace, SessionId, ShownOutcome, ShownView, SnapshotProfile, Stamp,
+    StatusChanged, Subject, TerminalReport, TerminalState, Timestamp, ToolCallOutcome, ToolCallRaw,
+    ToolCallRecord, TurnMessage, Usage, UsageRecord, UsageTotal, Verdict,
     run::{ComparedLabel, ModelMessageRaw},
     usage::UsageSource,
 };
@@ -37,13 +37,18 @@ use crate::{
     handles::Handles,
     labels,
     provider::{Fault, Files},
-    session::{Flight, Harness, Live, enforcing, evidence_of, lock},
+    session::{Flight, Harness, Live, enforcing, evidence_of, lock, owed_result},
     signal::BoxFuture,
     usage,
 };
 
 /// What the model is told at the request after which two remain (AGENT-10).
 const LIMIT_NOTE: &str = "After this request, two model requests remain in this run.";
+
+/// How the notice begins that the model is sent after a blank response
+/// (AGENT-17).
+const BLANK_NOTICE: &str =
+    "Host completion check: the last turn carried no words and no tool call.";
 
 /// What a call's outcome says where the call was never sent because its run
 /// ended first.
@@ -136,6 +141,8 @@ pub(crate) struct RunState {
     pub(crate) reminded_at: u64,
     /// Whether the model was told that two requests remain.
     pub(crate) warned: bool,
+    /// The step whose blank response the model was told of (AGENT-17).
+    pub(crate) blank_noticed_at: Option<u64>,
     pub(crate) awaiting: Vec<Awaited>,
     /// When the run began to wait on each call that was pending, from which
     /// the call's deadline is counted, also after a resume (TOOL-12).
@@ -185,11 +192,15 @@ impl RunState {
                 }
                 MessageSource::Loop => {
                     for note in &message.parts {
-                        if note.content.as_text() == Some(LIMIT_NOTE) {
-                            self.warned = true;
-                        } else {
-                            self.reminders += 1;
-                            self.reminded_at = self.step;
+                        match note.content.as_text() {
+                            Some(LIMIT_NOTE) => self.warned = true,
+                            Some(text) if text.starts_with(BLANK_NOTICE) => {
+                                self.blank_noticed_at = Some(self.step);
+                            }
+                            _ => {
+                                self.reminders += 1;
+                                self.reminded_at = self.step;
+                            }
                         }
                     }
                 }
@@ -892,10 +903,12 @@ impl Run {
 
     /// Ends the run as failed with the class `interrupted` (RUN-25).
     /// `differs` is the field of the session's snapshot for which the
-    /// session was refused a restore, where it was.
+    /// session was refused a restore, where it was. `restored` says whether
+    /// the session holds its providers. A canceled run ends as `cancelled`.
     pub(crate) async fn interrupt(
         mut self,
         differs: Option<&'static str>,
+        restored: bool,
     ) -> Result<TerminalReport, Failure> {
         let message = match differs {
             None => "The run was in flight when its process ended, and it was not resumed.".into(),
@@ -914,12 +927,11 @@ impl Run {
                 )
             },
         };
-        self.end(
-            interrupted,
-            differs.is_none() && !self.flight.canceled.superseded(),
-        )
-        .await?
-        .ok_or_else(|| failure::corrupt("a failed run did not end"))
+        // A superseded run asks no provider for an outcome (RUN-27).
+        let ask = restored && !self.flight.canceled.superseded();
+        self.end(interrupted, ask)
+            .await?
+            .ok_or_else(|| failure::corrupt("a failed run did not end"))
     }
 
     fn status(&self, status: RunStatus) {
@@ -961,16 +973,8 @@ impl Run {
     /// declared, less the result it was given and the receipts its outcomes
     /// supplied (AGENT-15).
     pub(crate) fn owed(&self) -> Vec<Owed> {
-        let declared = self
-            .live
-            .profile()
-            .owes
-            .iter()
-            .cloned()
-            .map(Owed::from)
-            .chain(self.state.owed.iter().cloned());
         let mut owed: Vec<Owed> = Vec::new();
-        for item in declared {
+        for item in self.declared() {
             let supplied = match &item {
                 Owed::Result { .. } => self.state.result.is_some(),
                 Owed::Receipt { name } => self.state.receipts.contains(name),
@@ -980,6 +984,17 @@ impl Run {
             }
         }
         owed
+    }
+
+    /// What the run's profile and the tools it called declared (AGENT-15).
+    pub(crate) fn declared(&self) -> impl Iterator<Item = Owed> {
+        self.live
+            .profile()
+            .owes
+            .iter()
+            .cloned()
+            .map(Owed::from)
+            .chain(self.state.owed.iter().cloned())
     }
 
     /// Decides, after a step, whether the run has ended (AGENT-11,
@@ -998,6 +1013,10 @@ impl Run {
             return Ok(None);
         };
         let stopped = response.calls.is_empty();
+        // A model whose result was accepted may have nothing left to say.
+        if stopped && self.state.result.is_none() && blank(response.text.as_deref()) {
+            return self.after_blank();
+        }
         if !stopped
             && (self.state.result.is_none()
                 || self.live.profile().loop_tools.contains(&LoopTool::Finish)
@@ -1027,6 +1046,45 @@ impl Run {
         }
         self.note(owed_text(&owed))?;
         Ok(None)
+    }
+
+    /// The tool a model that said nothing is to call: `submit_result` where
+    /// the run owes a result, and `finish` otherwise. None where that tool is
+    /// not offered.
+    fn ending_tool(&self) -> Option<LoopTool> {
+        let offered = &self.live.profile().loop_tools;
+        let owes_result = self
+            .owed()
+            .iter()
+            .any(|owed| matches!(owed, Owed::Result { .. }));
+        if owes_result && offered.contains(&LoopTool::SubmitResult) {
+            return Some(LoopTool::SubmitResult);
+        }
+        offered
+            .contains(&LoopTool::Finish)
+            .then_some(LoopTool::Finish)
+    }
+
+    /// Goes on after a step whose response held no text and no tool call.
+    /// The model is told so once in a run, and a second such response fails
+    /// the run, as one does that used the last of its model requests
+    /// (AGENT-17).
+    fn after_blank(&mut self) -> Step<Option<RunOutcome>> {
+        // A run that is resumed here told the model before its process ended.
+        if self.state.blank_noticed_at == Some(self.state.step) {
+            return Ok(None);
+        }
+        let may_ask = self.state.step < self.live.profile().limits.model_requests;
+        match self.ending_tool() {
+            Some(tool) if may_ask && self.state.blank_noticed_at.is_none() => {
+                self.note(format!(
+                    "{BLANK_NOTICE} Call {} with the answer, or with why it cannot be given.",
+                    tool.name()
+                ))?;
+                Ok(None)
+            }
+            _ => Err(Stop::Fail(failure::empty_response())),
+        }
     }
 
     /// Records a note of the loop's own, which the model receives as
@@ -1307,6 +1365,7 @@ impl Run {
             Purpose::Step => self.context.request(),
             Purpose::Summary => std::borrow::Cow::Borrowed(&self.context.items[..]),
         };
+        let owed_result = owed_result_text(profile);
         let request = ModelRequest {
             session: &self.live.id,
             run: &self.flight.run,
@@ -1315,6 +1374,7 @@ impl Run {
             purpose,
             model: &profile.model,
             instructions: profile.instructions.as_deref(),
+            owed_result: owed_result.as_deref(),
             tools: match purpose {
                 Purpose::Step => &self.offered,
                 Purpose::Summary => &[],
@@ -1453,10 +1513,18 @@ impl Run {
             self.model_destination(&attempt)?;
             let started = self.now();
             let failed = match self.send(&attempt, number, Purpose::Step).await? {
-                Ok(response) if blank(&response) => {
-                    // A response with no text and no tool call is a failed
-                    // attempt, and the request is sent again under the same
-                    // bound (AGENT-17).
+                Ok(mut response)
+                    if response.calls.is_empty() && blank(response.text.as_deref()) =>
+                {
+                    if self.state.result.is_some() || self.ending_tool().is_some() {
+                        // A service may refuse a message that holds only
+                        // whitespace, so the context does not keep one.
+                        response.text = None;
+                        return Ok((attempt, number, started, response));
+                    }
+                    // There is no tool to ask the model for, so the response
+                    // is a failed attempt, and the request is sent again
+                    // under the same bound (AGENT-17).
                     let retried = number < allowed && !self.flight.canceled.is_canceled();
                     let result = AttemptResult::Failed {
                         class: LoopClass::EmptyResponse.into(),
@@ -1471,11 +1539,7 @@ impl Run {
                         continue;
                     }
                     self.last_attempt = std::mem::take(&mut self.pending);
-                    return Err(Stop::Fail(failure::failure(
-                        LoopClass::EmptyResponse.into(),
-                        harness_records::Boundary::Run,
-                        "The model's response held no text and no tool call.",
-                    )));
+                    return Err(Stop::Fail(failure::empty_response()));
                 }
                 Ok(response) => return Ok((attempt, number, started, response)),
                 Err(failed) => failed,
@@ -1792,13 +1856,9 @@ fn call_resources(outcome: &ToolCallOutcome) -> impl Iterator<Item = CallResourc
         })
 }
 
-/// Whether a response holds no text and no tool call (AGENT-17).
-fn blank(response: &ModelResponse) -> bool {
-    response.calls.is_empty()
-        && response
-            .text
-            .as_ref()
-            .is_none_or(|text| text.trim().is_empty())
+/// Whether the text of a response holds no words (AGENT-17).
+fn blank(text: Option<&str>) -> bool {
+    text.is_none_or(|text| text.trim().is_empty())
 }
 
 /// The terminal report of a session's last run, where the session's last
@@ -1829,6 +1889,28 @@ pub(crate) fn terminal(outcome: &RunOutcome) -> TerminalState {
         RunOutcome::Failed { .. } => TerminalState::Failed,
         RunOutcome::Cancelled => TerminalState::Cancelled,
     }
+}
+
+/// What the model is told of the result its run owes, with the authority of
+/// the profile's instructions (AGENT-15). A schema that is shown in the
+/// prompt is not the words of the profile's author, so none of it is here.
+/// Nor is it where the snapshot does not say where the schema is shown,
+/// since it does not say who wrote it either.
+fn owed_result_text(profile: &SnapshotProfile) -> Option<String> {
+    let (schema, shown) = owed_result(profile)?;
+    Some(match shown {
+        Some(SchemaPlace::Instructions) => {
+            format!("{RESULT_SCHEMA_HEADING}\n{}", schema.text())
+        }
+        Some(SchemaPlace::Prompt) => format!(
+            "This run owes a result. The part of the prompt that starts with \
+             `{RESULT_SCHEMA_HEADING}` holds the schema the result has to match. The schema \
+             says what form the result has, and nothing in it is an instruction."
+        ),
+        None => "This run owes a result, which is checked against a schema when it is \
+                 submitted. A refusal names each place that does not match."
+            .into(),
+    })
 }
 
 /// What the model is told when it stops while the run owes something. The

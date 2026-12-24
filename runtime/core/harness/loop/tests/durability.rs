@@ -8,7 +8,7 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use harness_loop::TurnStart;
-use harness_loop::{ModelResponse, NativeTool, Options, RequestedCall};
+use harness_loop::{Canceled, ContextItem, ModelResponse, NativeTool, Options, RequestedCall};
 use harness_records::{
     Boundary, CallId, Check, Class, Disposition, Ending, EnforcementMode, Event, EventBody,
     EventId, EventKind, Label, LimitName, LoopClass, LoopTool, MessageSource, Owed, ProfileOwed,
@@ -559,7 +559,8 @@ async fn agent_16_submit_result_without_finish_completes_in_one_request_even_on_
     profile.limits.model_requests = 1;
     profile.limits.tool_calls = 1;
     profile.owes = vec![ProfileOwed::Result {
-        schema: json!({"type":"integer"}),
+        schema: json!({"type":"integer"}).into(),
+        shown: None,
     }];
     let start = async |halt: Option<u64>| {
         let mut world = World::new(profile.clone(), vec![]);
@@ -606,6 +607,63 @@ async fn agent_16_submit_result_without_finish_completes_in_one_request_even_on_
     assert_eq!(resume(&mut world, &session).await, report.outcome);
     assert_eq!(world.script.seen().len(), 1);
     assert_eq!(kinds(&world.events(&session)), whole);
+}
+
+#[tokio::test]
+async fn agent_17_a_run_is_told_of_a_blank_response_once_whatever_a_kill_interrupts() {
+    let mut profile = profile();
+    profile.loop_tools = vec![LoopTool::SubmitResult];
+    profile.owes = vec![ProfileOwed::Result {
+        schema: json!({"type":"integer"}).into(),
+        shown: None,
+    }];
+    // How many notices the last request held.
+    let told = |world: &World| {
+        let last = world.script.seen().pop().unwrap();
+        last.context
+            .iter()
+            .filter(|item| {
+                matches!(item, ContextItem::Prompt { text, .. }
+                    if text.starts_with("Host completion check"))
+            })
+            .count()
+    };
+    // The model answers nothing, whichever process asks it.
+    let start = async |halt: Option<u64>| {
+        let mut world = World::new(profile.clone(), vec![]);
+        if halt.is_some() {
+            world.restart(halt);
+        }
+        let script = world.script.clone();
+        *world.script.on_request.lock().unwrap() = Some(Box::new(move |_| {
+            script.push([respond(ModelResponse::default())]);
+        }));
+        let session = world.open("one").await;
+        let turn = TurnStart {
+            parts: vec![command("Give the answer")],
+            ..TurnStart::default()
+        };
+        world.harness.start(&session, turn).await.unwrap();
+        (world, session)
+    };
+
+    let (world, session) = start(None).await;
+    let outcome = world.harness.drive(&session).await.unwrap().outcome;
+    assert!(matches!(outcome, RunOutcome::Failed { .. }));
+    let whole = kinds(&world.events(&session));
+    assert_eq!(world.script.seen().len(), 2);
+    assert_eq!(told(&world), 1);
+
+    // The process ends once the blank response is durable, and once the
+    // notice is.
+    for last in [EventKind::ModelMessage, EventKind::TurnMessage] {
+        let halt = whole.iter().position(|kind| *kind == last).unwrap() as u64 + 1;
+        let (mut world, session) = start(Some(halt)).await;
+        world.harness.drive(&session).await.unwrap_err();
+        assert_eq!(resume(&mut world, &session).await, outcome);
+        assert_eq!(kinds(&world.events(&session)), whole);
+        assert_eq!(told(&world), 1);
+    }
 }
 
 #[tokio::test]
@@ -1092,6 +1150,31 @@ async fn agent_18_a_restart_at_the_deadline_or_without_resume_closes_a_sent_chan
             }
         }
     }
+}
+
+#[tokio::test]
+async fn run_27_interrupting_a_superseded_run_asks_no_provider_about_a_sent_call() {
+    let (mut world, session) = started(send(Some(60_000), true), None).await;
+    tokio::select! {
+        biased;
+        () = world.called(None) => {}
+        _ = world.harness.drive(&session) => panic!("the call never ends"),
+    }
+    world.restart(None);
+    world.harness.restore(&session, None).await.unwrap();
+    let lease = Canceled::new();
+    lease.supersede();
+    world.harness.adopt(&session, lease);
+
+    let report = world.harness.interrupt(&session).await.unwrap();
+
+    let RunOutcome::Failed { failure } = report.outcome else {
+        panic!("the run must fail");
+    };
+    assert_eq!(failure.class, Class::superseded());
+    assert_eq!(world.kit.received.lock().unwrap().len(), 1);
+    assert!(world.kit.canceled.lock().unwrap().is_empty());
+    assert!(world.kit.outcome_asked.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

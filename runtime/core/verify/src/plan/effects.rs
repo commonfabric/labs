@@ -70,30 +70,15 @@ impl Schema<'_> {
                 )?;
             }
             let check_writer = |policy: Option<PolicyId>| -> Check {
-                if let Some(writers) = policy
-                    .and_then(|p| self.plan.policies.get(&p))
-                    .and_then(|p| p.authorized_writers.as_ref())
-                {
-                    for clause in &writers.clauses {
-                        // Ordinary writer restrictions are checked at commit. A
-                        // reviewed writer must also have a valid static binding.
-                        if !clause
-                            .alternatives
-                            .iter()
-                            .any(|a| a.kind == atom_kind::REVIEWED_HANDLER)
-                        {
-                            continue;
-                        }
-                        require(
-                            clause.alternatives.iter().any(|a| {
-                                !matches!(a.kind, atom_kind::HANDLER | atom_kind::REVIEWED_HANDLER)
-                                    || self.writer_id(a) == Some(id)
-                            }),
-                            InvalidPolicy,
-                        )?;
-                    }
-                }
-                Ok(())
+                let Some(policy) = policy else {
+                    return Ok(());
+                };
+                let reviewed = &self.policy(policy)?.reviewed;
+                self.charge(reviewed.len())?;
+                require(
+                    reviewed.iter().all(|writers| writers.contains(&id)),
+                    InvalidPolicy,
+                )
             };
             for field in &handler.effects.writes {
                 let relation = &self.plan.relations[&field.relation];
@@ -141,63 +126,26 @@ impl Schema<'_> {
                 FunctionSignature,
             )?;
         }
+        // One pass over the bodies finds the rules that each function issues for.
+        let mut issues = Vec::new();
+        if !self.plan.rules.is_empty() {
+            for function in &self.plan.functions {
+                let mut rules = Vec::new();
+                let mut visited = 0;
+                function.body.contains_op(|op| {
+                    visited += 1;
+                    if let Operation::Issue { rule, .. } = op {
+                        rules.push(*rule);
+                    }
+                    false
+                });
+                self.charge_scan(visited)?;
+                issues.push(rules);
+            }
+        }
         for (&id, rule) in &self.plan.rules {
             let query = self.durable_query(rule.query)?;
-            // CLIENT-56 also applies to submitted plans without author source.
-            let session_field = |field: &FieldUse| {
-                self.plan.interface.field_scopes.get(field) == Some(&Scope::PerSession)
-                    || self
-                        .plan
-                        .relations
-                        .get(&field.relation)
-                        .is_some_and(|r| r.scope == Scope::PerSession)
-            };
-            for input in &query.inputs {
-                let session = match input {
-                    ViewInput::Relation { relation }
-                    | ViewInput::NextExpiry { relation }
-                    | ViewInput::Members {
-                        collection: CollectionSource::Relation { relation },
-                        ..
-                    } => self.relation(*relation)?.scope == Scope::PerSession,
-                    ViewInput::Binding { input }
-                    | ViewInput::MirrorPosition { input }
-                    | ViewInput::Members {
-                        collection: CollectionSource::Binding { input },
-                        ..
-                    } => self.input(*input)?.scope == Some(Scope::PerSession),
-                    ViewInput::BindingRelation { input, relation } => {
-                        self.input(*input)?.scope == Some(Scope::PerSession)
-                            || self.relation(*relation)?.scope == Scope::PerSession
-                    }
-                    ViewInput::ThroughField { target, field } => {
-                        self.relation(*target)?.scope == Scope::PerSession || session_field(field)
-                    }
-                    ViewInput::Override { field }
-                    | ViewInput::Members {
-                        collection: CollectionSource::Field { field },
-                        ..
-                    } => session_field(field),
-                    _ => false,
-                };
-                require(!session, InvalidRule)?;
-            }
-            for function in query.dependencies(self.plan).1 {
-                let reads = &self.function(function)?.effects.reads;
-                require(!reads.fields.iter().any(session_field), InvalidRule)?;
-                for &relation in &reads.relations {
-                    require(
-                        self.relation(relation)?.scope != Scope::PerSession,
-                        InvalidRule,
-                    )?;
-                }
-                for &input in &reads.inputs {
-                    require(
-                        self.input(input)?.scope != Some(Scope::PerSession),
-                        InvalidRule,
-                    )?;
-                }
-            }
+            require(!self.reads_session(rule.query)?, InvalidRule)?;
             let handler = self.durable_handler(rule.handler)?;
             if let RulePrincipal::Writer {
                 scope,
@@ -208,6 +156,16 @@ impl Schema<'_> {
             } = rule.principal
             {
                 let marker = self.relation(RelationId(id.0))?;
+                let dependencies = query.dependencies(self.plan);
+                // The scope check walks the same entries again.
+                self.charge(dependencies.work.saturating_mul(2))?;
+                let mut issued = false;
+                for function in dependencies.functions {
+                    let rules = issues.get(function.0 as usize);
+                    let rules = rules.ok_or(UnknownFunction(function))?;
+                    self.charge_scan(rules.len())?;
+                    issued |= rules.contains(&id);
+                }
                 require(
                     rule.mode == RuleMode::LatestState
                         && rule.trigger == RuleTrigger::Change
@@ -220,7 +178,7 @@ impl Schema<'_> {
                             .fields
                             .get(&FieldId(11))
                             .is_some_and(|f| f.ty.ty == output && f.ty.optional)
-                        && query.issues(self.plan, id)
+                        && issued
                         && self.plan.issue_scope_allows(query, scope),
                     InvalidRule,
                 )?;
@@ -300,8 +258,25 @@ impl Schema<'_> {
             match &rule.trigger {
                 RuleTrigger::Demand { view } => {
                     self.view(*view)?;
+                    // A consumer selects the stored rows a prompt is made
+                    // from. It cannot supply any part of the prompt itself.
+                    if !self.predecessor && self.plan.reply(id).is_some() {
+                        for parameter in &query.parameters {
+                            require(
+                                parameter.source != ParameterSource::Caller
+                                    || matches!(
+                                        self.ty(parameter.ty)?,
+                                        TypeDef::Reference {
+                                            kind: RefKind::RowRef { .. }
+                                        }
+                                    ),
+                                InvalidRule,
+                            )?;
+                        }
+                    }
                     let effects = &handler.effects;
                     require(effects.sends.is_empty(), InvalidRule)?;
+                    self.charge(effects.effects.len())?;
                     for &id in &effects.effects {
                         require(self.effect(id)?.repeatable, InvalidRule)?;
                     }
@@ -320,8 +295,73 @@ impl Schema<'_> {
         Ok(())
     }
 
+    /// Finds state of one session in the inputs of a query and in the reads of
+    /// the functions that it calls. CLIENT-56 also applies to submitted plans
+    /// without author source.
+    pub(super) fn session_query(&self, query: &QueryDef) -> Check<bool> {
+        let session_field = |field: &FieldUse| {
+            self.plan.interface.field_scopes.get(field) == Some(&Scope::PerSession)
+                || self
+                    .plan
+                    .relations
+                    .get(&field.relation)
+                    .is_some_and(|r| r.scope == Scope::PerSession)
+        };
+        for input in &query.inputs {
+            let session = match input {
+                ViewInput::Relation { relation }
+                | ViewInput::NextExpiry { relation }
+                | ViewInput::Members {
+                    collection: CollectionSource::Relation { relation },
+                    ..
+                } => self.relation(*relation)?.scope == Scope::PerSession,
+                ViewInput::Binding { input }
+                | ViewInput::MirrorPosition { input }
+                | ViewInput::Members {
+                    collection: CollectionSource::Binding { input },
+                    ..
+                } => self.input(*input)?.scope == Some(Scope::PerSession),
+                ViewInput::BindingRelation { input, relation } => {
+                    self.input(*input)?.scope == Some(Scope::PerSession)
+                        || self.relation(*relation)?.scope == Scope::PerSession
+                }
+                ViewInput::ThroughField { target, field } => {
+                    self.relation(*target)?.scope == Scope::PerSession || session_field(field)
+                }
+                ViewInput::Override { field }
+                | ViewInput::Members {
+                    collection: CollectionSource::Field { field },
+                    ..
+                } => session_field(field),
+                _ => false,
+            };
+            if session {
+                return Ok(true);
+            }
+        }
+        let dependencies = query.dependencies(self.plan);
+        self.charge(dependencies.work)?;
+        for function in dependencies.functions {
+            let reads = &self.function(function)?.effects.reads;
+            if reads.fields.iter().any(session_field) {
+                return Ok(true);
+            }
+            for &relation in &reads.relations {
+                if self.relation(relation)?.scope == Scope::PerSession {
+                    return Ok(true);
+                }
+            }
+            for &input in &reads.inputs {
+                if self.input(input)?.scope == Some(Scope::PerSession) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub fn effect_summary(&self, effects: &EffectSummary, params: &[TypeId], pure: bool) -> Check {
-        self.limit(params.len() <= 64)?;
+        self.limit(params.len() <= MAX_PARAMETERS)?;
         if pure {
             require(
                 effects.writes.is_empty()
@@ -522,9 +562,9 @@ pub(super) fn parameter_type(types: &[TypeId], param: ParameterId) -> Check<Type
         .ok_or(UnknownParameter(param))
 }
 
-pub(super) const UNBOUND: u128 = 1 << 64;
+pub(super) const UNBOUND: u128 = 1 << MAX_PARAMETERS;
 
-pub(super) const LOCAL: u128 = 1 << 65;
+pub(super) const LOCAL: u128 = UNBOUND << 1;
 
 pub(super) fn origins(bits: u128) -> impl Iterator<Item = ParameterId> {
     let mut pending = bits & (UNBOUND - 1);
@@ -632,7 +672,7 @@ pub(super) fn cover(
                     | RefKind::Writable { row_type, .. } => row_type,
                     _ => return Err(InvalidReferenceKind),
                 };
-                let relations = schema.relations_for(row);
+                let relations = schema.relations_for(row)?;
                 require(!relations.is_empty(), InvalidReferenceOrigin)?;
                 schema.charge(relations.len().saturating_mul(fields.len()))?;
                 for &relation in relations {

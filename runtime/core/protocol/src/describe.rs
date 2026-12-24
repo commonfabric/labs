@@ -36,6 +36,9 @@ pub struct Described {
     pub request_id: u32,
     pub lineage: LineageId,
     pub plan_hash: PlanHash,
+    /// The server supplies this plan and enforces rules of its own for its
+    /// verbs (READ-4). Any pattern can take the lineage of such a plan.
+    pub system: bool,
     pub exports: Vec<Export>,
     pub indexes: Vec<DeclaredIndex>,
 }
@@ -97,6 +100,38 @@ pub enum Type {
     Instance(u32),
     Optional(Box<Type>),
     Opened(Box<Type>),
+}
+
+impl Type {
+    pub fn is_null(&self) -> bool {
+        matches!(self, Self::Scalar(name) if name == "null")
+    }
+
+    /// The case `T` of `T | null`, whose values need no case name to identify
+    /// them. A case without a value of its own is known only by its name.
+    pub fn beside_null(&self) -> Option<&Field> {
+        match self {
+            Self::Union(cases) => match cases.as_slice() {
+                [null, other] | [other, null]
+                    if null.ty.is_null()
+                        && !matches!(&other.ty, Self::Scalar(name) if name == "null" || name == "unit") =>
+                {
+                    Some(other)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether `null` is one of the values.
+    pub fn admits_null(&self) -> bool {
+        match self {
+            Self::Union(cases) => cases.iter().any(|case| case.ty.is_null()),
+            Self::Optional(inner) => inner.admits_null(),
+            _ => self.is_null(),
+        }
+    }
 }
 
 fn envelope(kind: u8, seq: Option<u64>, id: u32, fields: &[Option<&[u8]>]) -> Option<Vec<u8>> {
@@ -448,6 +483,7 @@ impl Described {
                 (!evidence.is_empty()).then_some(&evidence),
                 indexes.as_deref(),
                 inherited.as_deref(),
+                self.system.then_some(&[]),
             ],
         )
     }
@@ -469,10 +505,14 @@ impl Described {
             evidence,
             indexes,
             inherited,
+            system,
         ] = r.optional_fields().ok()?
         else {
             return None;
         };
+        if system.is_some_and(|content| !content.is_empty()) {
+            return None;
+        }
         let existence = match entry {
             Some(bytes) => Some(crate::outcome::decode_label(bytes)?),
             None => None,
@@ -554,6 +594,7 @@ impl Described {
             request_id: request(id)?,
             lineage: LineageId(lineage.try_into().ok()?),
             plan_hash: PlanHash(hash.try_into().ok()?),
+            system: system.is_some(),
             exports,
             indexes,
         })
@@ -609,7 +650,7 @@ pub fn remove_sealed_rows(
     let mut kept = 0;
     for (delta, record) in frame.deltas[total - rows..]
         .iter()
-        .zip(bindings.chunks_exact(ROW_BINDING_BYTES))
+        .zip(bindings.as_chunks::<ROW_BINDING_BYTES>().0)
     {
         let (sub, _) = RowBinding::read(&mut Reader::payload(record))?;
         if sub != delta.sub_id {
@@ -933,6 +974,28 @@ mod tests {
     use super::*;
     use serde_json::Value;
     #[test]
+    fn null_is_found_beside_a_value_and_behind_absence() {
+        let case = |id: u32, name: &str, ty: &str| Field {
+            id,
+            name: name.into(),
+            optional: false,
+            label: String::new(),
+            ty: Type::Scalar(ty.into()),
+        };
+        let nullable = Type::Union(vec![case(0, "0", "null"), case(1, "1", "string")]);
+        assert_eq!(nullable.beside_null().map(|case| case.id), Some(1));
+        let optional = Type::Optional(Box::new(Type::Optional(Box::new(nullable))));
+        assert!(optional.admits_null());
+        let text = Type::Scalar("string".into());
+        assert!(!Type::Optional(Box::new(text)).admits_null());
+
+        // The name of the second case is its only value.
+        let named = Type::Union(vec![case(0, "0", "null"), case(1, "open", "unit")]);
+        assert!(named.admits_null());
+        assert_eq!(named.beside_null(), None);
+    }
+
+    #[test]
     fn instance_contract_round_trip() {
         let ty = Type::Array(Box::new(Type::Optional(Box::new(Type::Instance(83)))));
         let mut writer = Writer::payload();
@@ -989,6 +1052,7 @@ mod tests {
             request_id: 3,
             lineage: LineageId([5; 32]),
             plan_hash: PlanHash([6; 32]),
+            system: true,
             exports: vec![
                 verb,
                 local.clone(),
@@ -1028,7 +1092,9 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .as_bytes()
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap())
                     .collect::<Vec<_>>();
                 if bytes[5] == 0 {

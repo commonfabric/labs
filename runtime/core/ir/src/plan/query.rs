@@ -64,16 +64,27 @@ record! {
     }
 }
 
+/// What a query reads through the functions and queries that it uses.
+pub struct Dependencies {
+    /// The fields of the room snapshots.
+    pub presence: PlanKeys<FieldUse>,
+    /// The functions that the operators call, without the functions that
+    /// those call in turn.
+    pub functions: PlanKeys<FunctionId>,
+    /// The number of entries in the queries that the walk visited and in the
+    /// declared reads of the functions, with one for each use of a function.
+    pub work: usize,
+}
+
 impl QueryDef {
     /// Collects room reads through operators, computed arguments and nested queries.
     pub fn presence_fields(&self, plan: &ExecutablePlan) -> PlanKeys<FieldUse> {
-        self.dependencies(plan).0
+        self.dependencies(plan).presence
     }
 
-    pub fn dependencies(
-        &self,
-        plan: &ExecutablePlan,
-    ) -> (PlanKeys<FieldUse>, PlanKeys<FunctionId>) {
+    /// Collects the functions and room reads of this query and of each query
+    /// that it reads.
+    pub fn dependencies(&self, plan: &ExecutablePlan) -> Dependencies {
         self.walk_dependencies(plan, |_, _| {})
     }
 
@@ -81,8 +92,9 @@ impl QueryDef {
         &self,
         plan: &ExecutablePlan,
         mut visit: impl FnMut(&QueryDef, &mut dyn FnMut(&QueryId)),
-    ) -> (PlanKeys<FieldUse>, PlanKeys<FunctionId>) {
+    ) -> Dependencies {
         let mut fields = PlanKeys::new();
+        let mut work = 0;
         let mut pending = vec![self];
         let mut seen_queries = PlanKeys::new();
         let mut seen = PlanKeys::new();
@@ -96,7 +108,9 @@ impl QueryDef {
                 }
             };
             visit(query, &mut enqueue);
+            work += query.inputs.len() + query.parameters.len();
             for node in &query.nodes {
+                work += 1 + node.operator.entries();
                 match &node.operator {
                     Operator::Present { field } => {
                         fields.insert(field.clone());
@@ -196,26 +210,40 @@ impl QueryDef {
                     }
                 }
                 for function in functions.drain(..) {
+                    work += 1;
                     if seen.insert(function)
                         && let Some(def) = plan.functions.get(function.0 as usize)
                     {
-                        for id in &def.effects.reads.queries {
-                            enqueue(id);
-                        }
+                        let reads = &def.effects.reads;
+                        work += reads.queries.len()
+                            + reads.relations.len()
+                            + reads.fields.len()
+                            + reads.inputs.len();
+                        reads.queries.iter().for_each(&mut enqueue);
                     }
                 }
             }
         }
-        (fields, seen)
+        Dependencies {
+            presence: fields,
+            functions: seen,
+            work,
+        }
     }
 
     pub fn issues(&self, plan: &ExecutablePlan, rule: RuleId) -> bool {
-        self.dependencies(plan).1.iter().any(|id| {
+        self.dependencies(plan).functions.iter().any(|id| {
             plan.functions.get(id.0 as usize).is_some_and(|f| {
                 f.body
                     .contains_op(|op| matches!(op,Operation::Issue{rule:r,..} if *r==rule))
             })
         })
+    }
+
+    /// Whether a caller supplies some of this query's parameters.
+    pub fn takes_arguments(&self) -> bool {
+        let mut sources = self.parameters.iter().map(|p| &p.source);
+        sources.any(|source| *source == ParameterSource::Caller)
     }
 
     /// The room snapshot is an input to the client stage only.
@@ -323,15 +351,36 @@ tagged! {
         3 => Compute { function: FunctionId },
         4 => GuardedParameter { id: ParameterId, path: Vec<FieldId>, available: bool },
         5 => ComputeWithParameter { id: ParameterId, function: FunctionId },
+        // One field of the record that `function` returns for the source
+        // arrays and the arguments before the first shared one. A projection
+        // calls it once, when it reaches its first row.
+        6 => Shared { function: FunctionId, field: u32 },
     }
 }
 
 impl QueryArgument {
+    /// Splits a projection's arguments at the first shared value.
+    pub fn split_shared(arguments: &[Self]) -> (&[Self], &[Self]) {
+        let fixed = arguments
+            .iter()
+            .position(|argument| matches!(argument, Self::Shared { .. }))
+            .unwrap_or(arguments.len());
+        arguments.split_at(fixed)
+    }
+
+    /// The function whose results a projection's rows share.
+    pub fn shared_function(arguments: &[Self]) -> Option<FunctionId> {
+        arguments.iter().find_map(|argument| match argument {
+            Self::Shared { function, .. } => Some(*function),
+            _ => None,
+        })
+    }
+
     fn computation(&self) -> Option<FunctionId> {
         match self {
-            Self::Compute { function } | Self::ComputeWithParameter { function, .. } => {
-                Some(*function)
-            }
+            Self::Compute { function }
+            | Self::ComputeWithParameter { function, .. }
+            | Self::Shared { function, .. } => Some(*function),
             Self::Parameter { .. }
             | Self::Constant { .. }
             | Self::Column { .. }
@@ -457,6 +506,21 @@ tagged! {
     } operands([0u32; 2])
 }
 
+/// The shortest time bucket that a view may read, and the shortest freshness
+/// interval of a request, in seconds (LANG-47, EFFECT-27).
+pub const MIN_PERIOD_SECONDS: u64 = 60;
+
+impl ViewInput {
+    /// The length in seconds of the date or time bucket that this input reads.
+    pub fn period(&self) -> Option<u64> {
+        match self {
+            Self::CurrentDate => Some(86_400),
+            Self::TimeBucket { seconds } => Some(*seconds).filter(|&seconds| seconds > 0),
+            _ => None,
+        }
+    }
+}
+
 tagged! {
     RowSetMode {
         0 => Strict,
@@ -535,6 +599,29 @@ record! {
     }
 }
 
+impl Operator {
+    /// Counts the entries in the lists of an operator.
+    pub fn entries(&self) -> usize {
+        match self {
+            Self::Input { arguments, .. } => arguments.len(),
+            Self::Project {
+                sources, arguments, ..
+            }
+            | Self::ApplyWithArguments {
+                sources, arguments, ..
+            } => sources.len() + arguments.len(),
+            Self::IndexedSearch { sources, .. } => {
+                sources.iter().map(|source| 1 + source.parts.len()).sum()
+            }
+            Self::Join { on, .. } => on.len(),
+            Self::Group { aggregates, .. } => aggregates.len(),
+            Self::Window { spec, .. } => spec.order.len(),
+            Self::Union { sources } | Self::Apply { sources, .. } => sources.len(),
+            _ => 0,
+        }
+    }
+}
+
 impl ExecutablePlan {
     pub fn issue_key(&self, ty: TypeId) -> bool {
         let scalar = |ty: TypeId| {
@@ -557,6 +644,20 @@ impl ExecutablePlan {
             || matches!(self.types.get(ty.0 as usize),Some(TypeDef::Record{fields}) if fields.values().all(|f| !f.optional && scalar(f.ty)))
     }
 
+    /// The column of a response relation that holds the typed response.
+    pub const REPLY: FieldId = FieldId(11);
+
+    /// The type an author reads from a demand rule's typed response. An
+    /// embedding stores its vector elsewhere and has no such column.
+    pub fn reply(&self, rule: RuleId) -> Option<TypeId> {
+        matches!(self.rules.get(&rule)?.trigger, RuleTrigger::Demand { .. })
+            .then(|| self.relations.get(&RelationId(rule.0)))
+            .flatten()?
+            .fields
+            .get(&Self::REPLY)
+            .map(|field| field.ty.ty)
+    }
+
     pub fn issue_scope_allows(&self, q: &QueryDef, scope: Scope) -> bool {
         let allowed = |s| s == Scope::PerSpace || s == scope;
         let binding = |id: &InputId| {
@@ -575,7 +676,11 @@ impl ExecutablePlan {
                     .is_none_or(|s| allowed(*s))
         };
         let mut valid = true;
-        let (presence, functions) = q.walk_dependencies(self, |query, enqueue| {
+        let Dependencies {
+            presence,
+            functions,
+            ..
+        } = q.walk_dependencies(self, |query, enqueue| {
             let mut collection = |source: &CollectionSource| match source {
                 CollectionSource::Relation { relation: r } => relation(r),
                 CollectionSource::Binding { input } => binding(input),
@@ -661,7 +766,9 @@ impl ExecutablePlan {
             return None;
         }
         reads
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .zip(elements)
             .enumerate()
             .map(|(i, (pair, slot))| {
@@ -679,5 +786,204 @@ impl ExecutablePlan {
                     .then_some(field)
             })
             .collect()
+    }
+
+    /// The number of elements of a function that returns an array literal.
+    pub fn literal_length(&self, function: FunctionId) -> Option<usize> {
+        let body = &self.functions.get(function.0 as usize)?.body;
+        let last = body.instructions.last()?;
+        let results = body.instructions.iter().filter(|i| i.result.is_some());
+        let value = body.parameters.len() + results.count();
+        let value = ValueId(value.checked_sub(1)? as u32);
+        match &last.operation {
+            Operation::ArrayNew { elements }
+                if body.exit == Exit::Return { value: Some(value) } =>
+            {
+                Some(elements.len())
+            }
+            _ => None,
+        }
+    }
+
+    /// Lists the columns that a function reads where nothing but the stored
+    /// row it is given decides its result (SEARCH-38). Returns nothing for a
+    /// function that follows a reference, or that reads another row, the
+    /// viewer, the context or a column that needs more than its row to check.
+    /// `charge` pays for a number of instructions, or ends the search.
+    pub fn row_fields(
+        &self,
+        function: FunctionId,
+        relation: RelationId,
+        charge: impl FnMut(usize) -> bool,
+    ) -> Option<PlanKeys<FieldId>> {
+        let mut reads = RowReads {
+            plan: self,
+            relation,
+            fields: PlanKeys::default(),
+            calls: PlanKeys::default(),
+            charge,
+        };
+        reads.call(function, vec![Held::Row])?;
+        Some(reads.fields)
+    }
+}
+
+/// Where a value holds the row that a function was given.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Held {
+    Nowhere,
+    Row,
+    /// The fields that hold it, up to `Held::LIMIT` in all.
+    Record(Vec<(u32, Held)>),
+}
+
+impl Held {
+    const LIMIT: usize = 16;
+
+    fn size(&self) -> usize {
+        match self {
+            Held::Record(fields) => 1 + fields.iter().map(|(_, held)| held.size()).sum::<usize>(),
+            _ => 1,
+        }
+    }
+
+    fn record(fields: Vec<(u32, Held)>) -> Held {
+        match Held::Record(fields) {
+            Held::Record(fields) if fields.is_empty() => Held::Nowhere,
+            record if record.size() > Self::LIMIT => Held::Nowhere,
+            record => record,
+        }
+    }
+}
+
+/// Follows a row through a function and the functions that it calls.
+struct RowReads<'p, C> {
+    plan: &'p ExecutablePlan,
+    relation: RelationId,
+    fields: PlanKeys<FieldId>,
+    calls: PlanKeys<(FunctionId, Vec<Held>)>,
+    charge: C,
+}
+
+impl<C: FnMut(usize) -> bool> RowReads<'_, C> {
+    fn call(&mut self, function: FunctionId, arguments: Vec<Held>) -> Option<()> {
+        (self.charge)(1 + arguments.len()).then_some(())?;
+        if !self.calls.insert((function, arguments.clone())) {
+            return Some(());
+        }
+        let plan = self.plan;
+        self.block(&plan.functions.get(function.0 as usize)?.body, arguments)
+    }
+
+    /// `values` describes the values of the block, from its parameters on.
+    fn block(&mut self, block: &Block, mut values: Vec<Held>) -> Option<()> {
+        use Operation::*;
+        (self.charge)(values.len() + block.instructions.len()).then_some(())?;
+        for instruction in &block.instructions {
+            let held = |id: &ValueId| values.get(id.0 as usize).cloned().unwrap_or(Held::Nowhere);
+            let pass = |ids: &[ValueId]| ids.iter().map(held).collect::<Vec<_>>();
+            let mut result = Held::Nowhere;
+            match &instruction.operation {
+                RowResolve { relation, row }
+                    if *relation == self.relation && held(row) == Held::Row =>
+                {
+                    result = Held::Row;
+                }
+                RowGet { row, field } if held(row) == Held::Row => {
+                    let def = self.plan.relations.get(&self.relation)?.fields.get(field)?;
+                    // The row holds no value of a field that each session
+                    // or each person sets.
+                    let column = FieldUse {
+                        relation: self.relation,
+                        field: *field,
+                    };
+                    if !matches!(def.storage, StorageClass::Column | StorageClass::Packed)
+                        || def.ty.requires_integrity.is_some()
+                        || self.plan.interface.field_scopes.contains_key(&column)
+                    {
+                        return None;
+                    }
+                    self.fields.insert(*field);
+                }
+                RecordNew { fields } => {
+                    let fields = fields.iter().map(|entry| (entry.field, held(&entry.value)));
+                    result = Held::record(fields.filter(|(_, v)| *v != Held::Nowhere).collect());
+                }
+                RecordGet { record, field } => {
+                    if let Held::Record(fields) = held(record) {
+                        let found = fields.into_iter().find(|(id, _)| id == field);
+                        result = found.map_or(Held::Nowhere, |(_, value)| value);
+                    }
+                }
+                Block { arm } => self.block(&arm.body, pass(&arm.arguments))?,
+                If { yes, no, .. } => {
+                    self.block(&yes.body, pass(&yes.arguments))?;
+                    self.block(&no.body, pass(&no.arguments))?;
+                }
+                Switch { arms, default, .. } => {
+                    for arm in arms.values().chain(default.as_deref()) {
+                        self.block(&arm.body, pass(&arm.arguments))?;
+                    }
+                }
+                Loop { initial, body } => self.block(body, pass(initial))?,
+                Call {
+                    function,
+                    arguments,
+                } => self.call(*function, pass(arguments))?,
+                ArraySort { compare, .. } => self.call(*compare, vec![Held::Nowhere; 2])?,
+                operation if operation.uses_operands_only() => {}
+                _ => return None,
+            }
+            if instruction.result.is_some() {
+                values.push(result);
+            }
+        }
+        Some(())
+    }
+}
+
+impl Operator {
+    /// Visits dependencies in declaration order without a per-node allocation.
+    pub fn visit_inputs<'a>(&'a self, mut visit: impl FnMut(&'a QueryEdge)) {
+        match self {
+            Operator::Project { from, sources, .. } => {
+                visit(from);
+                sources.iter().for_each(visit);
+            }
+            Operator::FirstRows { from, .. }
+            | Operator::Sort { from, .. }
+            | Operator::Lookup { from, .. }
+            | Operator::Filter { from, .. }
+            | Operator::Map { from, .. }
+            | Operator::Group { from, .. }
+            | Operator::Window { from, .. }
+            | Operator::Distinct { from, .. }
+            | Operator::PerRow { from, .. }
+            | Operator::PerRowRef { from, .. }
+            | Operator::Members { from, .. }
+            | Operator::TextSearch { from, .. }
+            | Operator::Nearest { from, .. }
+            | Operator::RecomputedSearch { from, .. } => visit(from),
+            Operator::Join { left, right, .. } => {
+                visit(left);
+                visit(right);
+            }
+            Operator::Union { sources }
+            | Operator::Apply { sources, .. }
+            | Operator::ApplyWithArguments { sources, .. } => sources.iter().for_each(visit),
+            Operator::IndexedSearch { sources, .. } => {
+                for source in sources {
+                    visit(&source.from);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether this operator takes rows directly from `node`.
+    pub fn reads(&self, node: NodeId) -> bool {
+        let mut found = false;
+        self.visit_inputs(|edge| found |= edge.node == node);
+        found
     }
 }

@@ -10,14 +10,14 @@ use super::{
     text::Text,
 };
 
-fn cases(data: &str) -> Vec<Value> {
+pub(crate) fn cases(data: &str) -> Vec<Value> {
     serde_json::from_str::<Value>(data).unwrap()["cases"]
         .as_array()
         .unwrap()
         .clone()
 }
 
-fn text(input: &Value) -> Text {
+pub(crate) fn text(input: &Value) -> Text {
     if let Some(input) = input.as_str() {
         Text::from(input)
     } else {
@@ -815,7 +815,6 @@ fn number_text_grammar_and_radix_rounding_match_binary64_boundaries() {
 
 #[test]
 fn unicode_case_preserves_lone_surrogates_and_context_sensitive_sigma() {
-    assert_eq!(char::UNICODE_VERSION, (17, 0, 0));
     let mut fuel = Fuel::new(1000);
     let text = Text::from_utf16(&[0x391, 0x3a3, 0xd800, 0x3a3, 0x301, 0x391]);
     let lower = text.case(false, &mut fuel).unwrap();

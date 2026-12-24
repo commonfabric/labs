@@ -1,5 +1,5 @@
 [workspace]
-members = ["ir", "kernel", "oplib", "reference", "verify", "floors", "abi", "wasm", "workloads", "store", "server", "exec", "compiler", "cose", "identity", "address", "protocol", "client", "cf", "harness/records", "harness/audit", "harness/kit", "harness/store", "harness/loop", "harness/model", "harness/external-tools", "harness/fabric", "harness/knowledge", "harness/sandbox", "harness/web", "harness/browsing", "harness/skills", "harness/cf-harness", "harness/reference-endpoint"]
+members = ["ir", "kernel", "oplib", "reference", "testgen", "verify", "floors", "abi", "wasm", "workloads", "store", "server", "exec", "compiler", "cose", "identity", "address", "protocol", "client", "cf", "harness/records", "harness/audit", "harness/kit", "harness/store", "harness/loop", "harness/model", "harness/external-tools", "harness/fabric", "harness/knowledge", "harness/sandbox", "harness/web", "harness/browsing", "harness/skills", "harness/cf-harness", "harness/reference-endpoint"]
 resolver = "3"
 
 [profile.wasm-release]
@@ -23,9 +23,6 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.rusqlite]
-opt-level = 2
-
-[profile.dev.package.ring]
 opt-level = 2
 
 [profile.dev.package.sha2]

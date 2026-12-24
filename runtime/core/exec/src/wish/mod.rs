@@ -7,7 +7,12 @@ use crate::{
 pub use commonfabric_core_ir::identity::home_space;
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::LabelDictionary;
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+    sync::Arc,
+};
 
 /// An immutable source image with the same label dictionary as the read.
 pub trait Root {
@@ -47,6 +52,7 @@ type Matches = BTreeMap<(PlanHash, PlanHash, InputId), Result<Match, Unavailable
 pub struct Sources {
     local: Option<[u8; 32]>,
     roots: BTreeMap<[u8; 32], Option<Arc<dyn Root>>>,
+    absent: BTreeSet<(PlanHash, InputId)>,
     matches: Rc<RefCell<Matches>>,
 }
 
@@ -54,6 +60,13 @@ impl Sources {
     pub fn reset(&mut self, local: [u8; 32]) {
         self.local = Some(local);
         self.roots.clear();
+        self.absent.clear();
+    }
+
+    /// Records that the root which answers this wish of a plan has no such
+    /// export. A host uses it when it checks the root without attaching it.
+    pub fn no_export(&mut self, plan: PlanHash, input: InputId) {
+        self.absent.insert((plan, input));
     }
 
     pub fn no_root(&mut self, space: [u8; 32]) {
@@ -110,11 +123,8 @@ fn resolve(
 }
 
 impl Evaluator<'_> {
-    fn offer(
-        &self,
-        id: InputId,
-        labels: &mut LabelDictionary,
-    ) -> Result<(Match, QueryOutput), Unavailable> {
+    /// The root and the output that the wish `id` matches. This reads no rows.
+    fn matched(&self, id: InputId) -> Result<(&dyn Root, Match), Unavailable> {
         let sources = &self.world.wishes;
         let def = self.plan.inputs.get(&id).ok_or(Unavailable::Shape)?;
         let spec = def.wish.as_ref().ok_or(Unavailable::Shape)?;
@@ -124,12 +134,15 @@ impl Evaluator<'_> {
             WishSource::Space => sources.local.ok_or(Unavailable::Space)?,
             WishSource::Home => self.session.home_space(),
         };
-        let root = sources
-            .roots
-            .get(&space)
-            .ok_or(Unavailable::Space)?
-            .as_ref()
-            .ok_or(Unavailable::Root)?;
+        let Some(root) = sources.roots.get(&space) else {
+            let absent = sources.absent.contains(&(self.plan.hash(), id));
+            return Err(if absent {
+                Unavailable::Export
+            } else {
+                Unavailable::Space
+            });
+        };
+        let root = root.as_ref().ok_or(Unavailable::Root)?;
         if root.refused(&spec.name) {
             return Err(Unavailable::Refused);
         }
@@ -139,7 +152,24 @@ impl Evaluator<'_> {
             .borrow_mut()
             .entry((self.plan.hash(), provider.hash(), id))
             .or_insert_with(|| resolve(self.plan, def, spec, &provider));
-        let shape = shape?;
+        Ok((&**root, shape?))
+    }
+
+    /// Whether `id` is a wish that has no value because nothing matches it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn unmatched(&self, id: InputId) -> bool {
+        use Unavailable::{Export, Root, Space};
+        !self.world.inputs.contains_key(&id)
+            && matches!(self.matched(id), Err(Space | Root | Export))
+    }
+
+    fn offer(
+        &self,
+        id: InputId,
+        labels: &mut LabelDictionary,
+    ) -> Result<(Match, QueryOutput), Unavailable> {
+        let (root, shape) = self.matched(id)?;
+        let provider = root.plan();
         let world = root
             .materialize(
                 self.session
@@ -261,6 +291,19 @@ impl Evaluator<'_> {
         }
         types::check(self.plan, def.ty, &value).map_err(|_| Unavailable::Shape)?;
         Ok(value)
+    }
+
+    /// The value of a wish as an expression reads it. A wish without a value
+    /// reads as a reason, which only a guard can read (LANG-92). An `optional`
+    /// one whose offer is below its floor reads as absent.
+    pub fn looked_up(&self, id: InputId, optional: bool, labels: &mut LabelDictionary) -> Datum {
+        match self.wish(id, labels) {
+            Ok(value) => value,
+            Err(Unavailable::Integrity) if optional => {
+                Datum::new(Value::Undefined, labels.public())
+            }
+            Err(_) => Datum::new(Value::Reason(UnavailableReason::Refused), labels.public()),
+        }
     }
 
     fn wish_integrity<'a>(

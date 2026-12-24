@@ -23,7 +23,7 @@ fn invalid() -> Error {
 fn kind(plan: &ExecutablePlan, ty: TypeId) -> Result<Kind> {
     Ok(match plan.types.get(ty.0 as usize).ok_or_else(invalid)? {
         TypeDef::Optional { value } => return kind(plan, *value),
-        TypeDef::Unit => Kind::Unit,
+        TypeDef::Unit | TypeDef::Null => Kind::Unit,
         TypeDef::Bool => Kind::Bool,
         TypeDef::Number => Kind::Number,
         TypeDef::Int | TypeDef::Date | TypeDef::Time => Kind::Int,

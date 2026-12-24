@@ -3,6 +3,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod invocation;
 mod keyed;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use keyed::ProviderIndexes;
 pub use keyed::{KeyRange, Seek, SeekResult};
 mod machine;
 mod membership;
@@ -25,6 +27,7 @@ commonfabric_core_oplib::select_build! {
 
 pub mod collaborative;
 mod value;
+mod withheld;
 mod world;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use machine::Projection;
@@ -38,19 +41,24 @@ pub(crate) struct DisplayReads {
 pub(crate) use commonfabric_core_kernel::links::DIRECT_EVENT;
 pub use commonfabric_core_kernel::links::direct_event;
 pub(crate) use commonfabric_core_kernel::links::is_direct_event;
-pub(crate) use machine::{ExecutionOrigin, QueryInputs, execute};
+pub(crate) use machine::{ExecutionOrigin, Handed, QueryInputs, execute};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use value::join_nested_labels;
 pub use value::{Datum, Reference, RowKey, Value, file_evidence};
+pub use withheld::{Source as WithheldSource, Withheld};
 pub use world::*;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::TimedLabel;
 pub use commonfabric_core_store::schema::outcome::Limit;
+use commonfabric_core_store::schema::projection::Creation;
 
 /// Base instruction budget for an ordinary verb. A host can pass a tighter
 /// budget for a rule or a bounded subrun.
 pub const HANDLER_BASE_FUEL: u64 = 1_000_000;
 
-/// CORE-111 upper bound on additional storage work per admitted payload byte.
+/// CORE-111 upper bound on additional work to store or parse each admitted
+/// payload byte.
 /// Binary costs one unit per byte. A two-byte UTF-16 code unit costs at most
 /// three units in the storage key, including an unpaired surrogate.
 pub const HANDLER_FUEL_PER_BYTE: u64 = 2;
@@ -62,7 +70,15 @@ pub struct Observations {
     pub fields: PlanTable<(RowKey, FieldId), Datum>,
     pub ranges: Vec<KeyRange>,
     pub scans: PlanKeys<RelationId>,
-    pub allocations: PlanTable<Id, (SiteId, u64)>,
+    pub allocations: PlanTable<Id, Creation>,
+    /// The instances whose exports the run read. The value says whether none
+    /// of these exports had a confidentiality of its own where it is declared.
+    pub members: PlanTable<Id, bool>,
+    /// The instances that references in fields named.
+    pub instances: PlanTable<(RowKey, FieldId), Id>,
+    /// Whether the run read anything else that its own space stores. Every
+    /// read counts, except those that the machine knows to be something else.
+    pub stored: bool,
 }
 
 struct TextBinding {
@@ -94,12 +110,21 @@ struct Overlay {
 impl Observations {
     /// Merges reads from a nested evaluation without adopting its allocations.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub(crate) fn extend_reads(&mut self, other: Self) -> PlanTable<Id, (SiteId, u64)> {
+    pub(crate) fn extend_reads(&mut self, other: Self) -> PlanTable<Id, Creation> {
         self.rows.extend(other.rows);
         self.fields.extend(other.fields);
         self.ranges.extend(other.ranges);
         self.scans.extend(other.scans);
+        for (instance, plain) in other.members {
+            self.read_member(instance, plain);
+        }
+        self.instances.extend(other.instances);
+        self.stored |= other.stored;
         other.allocations
+    }
+
+    fn read_member(&mut self, instance: Id, plain: bool) {
+        *self.members.entry(instance).or_insert(true) &= plain;
     }
 }
 
@@ -117,11 +142,25 @@ pub enum RunFault {
     DivisionByZero,
     IntegerOverflow,
     MissingRow,
-    NullInStoredValue,
     FailedAssertion(Text),
     ReadRefused,
     WriteRefused(InstructionSite),
     PolicyUnavailable,
+}
+
+impl RunFault {
+    /// Reports whether the function's own data caused the fault. A bound that
+    /// was reached, a refused read and an invalid plan have other causes.
+    pub(crate) fn is_computation(&self) -> bool {
+        matches!(
+            self,
+            Self::FailedAssertion(_)
+                | Self::DivisionByZero
+                | Self::IntegerOverflow
+                | Self::Range
+                | Self::Syntax
+        )
+    }
 }
 
 /// A raw result, accessible to trusted differential tests and replay tools.

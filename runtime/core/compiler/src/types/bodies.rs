@@ -4,7 +4,9 @@ use super::*;
 impl Ty {
     fn without_local_effect(self) -> Self {
         match self {
-            T::Function(args, result, Effect::Local) => T::Function(args, result, Effect::Pure),
+            T::Function(args, result, effect) => {
+                T::Function(args, result, effect.without(Effect::LOCAL))
+            }
             ty => ty,
         }
     }
@@ -55,9 +57,8 @@ impl<'a> Checker<'a, '_> {
         match id.name.as_str() {
             "undefined" => Ok(T::Undefined),
             "NaN" | "Infinity" => Ok(T::Number),
-            "Math" | "JSON" | "Object" | "Array" | "Number" | "String" | "Boolean" | "BigInt" => {
-                Ok(T::Builtin(id.name.to_string()))
-            }
+            "Math" | "JSON" | "Object" | "Array" | "Number" | "String" | "Boolean" | "BigInt"
+            | "Uint8Array" | "Temporal" => Ok(T::Builtin(id.name.to_string())),
             n => Err(self.bad(s, &format!("unresolved name {n}"))),
         }
     }
@@ -82,21 +83,34 @@ impl<'a> Checker<'a, '_> {
                 if c.active.contains(&key) {
                     return Err(c.bad(s, "write an explicit return type for recursion"));
                 }
-                match c.source().decls.get(&id).copied() {
+                c.once(|c| match c.source().decls.get(&id).copied() {
                     Some(AstKind::Function(func)) => c.function(func),
                     Some(AstKind::VariableDeclarator(v)) => c.variable(v),
                     _ => Err(c.bad(s, "unresolved value declaration")),
-                }
+                })
             }),
             _ => Err(self.bad(s, "expected a value export")),
         }
+    }
+    /// Checks a declaration at its first use. The result serves every use, so
+    /// it depends on nothing that is known at this one, and errors are final.
+    pub(super) fn once(&mut self, check: impl FnOnce(&mut Self) -> Result<Ty>) -> Result<Ty> {
+        let flow = std::mem::take(&mut self.flow);
+        let loops = std::mem::take(&mut self.loops);
+        let comparisons = std::mem::take(&mut self.comparisons);
+        let ty = check(self);
+        self.flow = flow;
+        self.loops = loops;
+        self.comparisons = comparisons;
+        ty
     }
     fn bind(&mut self, p: &'a BindingPattern<'a>, ty: Ty) -> Result<()> {
         self.step(|c| {
             match p {
                 BindingPattern::BindingIdentifier(id) => {
                     c.save(id.span, &ty)?;
-                    c.facts.bindings.insert(c.key(id)?, ty.clone());
+                    let place = (c.file.clone(), id.span.start);
+                    c.facts.bindings.insert(place, ty.clone());
                     c.values.insert(c.key(id)?, ty);
                 }
                 BindingPattern::ObjectPattern(o) => {
@@ -121,7 +135,9 @@ impl<'a> Checker<'a, '_> {
                         for f in &o.properties {
                             fs.remove(&c.property_key(&f.key)?);
                         }
-                        c.bind(&r.argument, T::Record(fs.into()))?
+                        let others = T::Record(fs.into());
+                        c.record_at(r.argument.span(), &others);
+                        c.bind(&r.argument, others)?
                     }
                 }
                 BindingPattern::ArrayPattern(a) => {
@@ -132,18 +148,64 @@ impl<'a> Checker<'a, '_> {
                         }
                     }
                     if let Some(r) = &a.rest {
-                        c.bind(&r.argument, ty)?
+                        let T::Array(item, _) = &ty else {
+                            return Err(c.bad(r.span, "only an array has a rest here"));
+                        };
+                        c.bind(&r.argument, (**item).clone().array())?
                     }
                 }
                 BindingPattern::AssignmentPattern(a) => {
-                    let base = ty.present();
+                    // A default replaces `undefined` and keeps `null`.
+                    let base = ty.without_absence();
                     c.checked(&a.right, &base)?;
+                    c.record_at(a.span, &base);
                     c.bind(&a.left, base)?
                 }
             }
             Ok(())
         })
     }
+    /// The type of an array literal that a pattern takes apart, as in
+    /// `const [a, b] = [1, "x"]`. As in TypeScript it is a tuple, so each
+    /// variable has the type of its own element.
+    fn taken_apart(
+        &mut self,
+        pattern: &'a BindingPattern<'a>,
+        e: &'a Expression<'a>,
+    ) -> Result<Option<Ty>> {
+        let pattern = match pattern {
+            BindingPattern::AssignmentPattern(a) => &a.left,
+            pattern => pattern,
+        };
+        let (BindingPattern::ArrayPattern(parts), Expression::ArrayExpression(list)) =
+            (pattern, e.get_inner_expression())
+        else {
+            return Ok(None);
+        };
+        if parts.rest.is_some()
+            || parts.elements.len() > list.elements.len()
+            || list.elements.iter().any(|item| !item.is_expression())
+        {
+            return Ok(None);
+        }
+        self.step(|c| {
+            let mut types = vec![];
+            for (i, item) in list.elements.iter().enumerate() {
+                let item = item.to_expression();
+                let part = parts.elements.get(i).and_then(|part| part.as_ref());
+                let nested = match part {
+                    Some(part) => c.taken_apart(part, item)?,
+                    None => None,
+                };
+                types.push(match nested {
+                    Some(tuple) => tuple,
+                    None => c.expr(item, None)?.wide(),
+                });
+            }
+            Ok(Some(T::Tuple(types.into())))
+        })
+    }
+
     fn variable(&mut self, v: &'a VariableDeclarator<'a>) -> Result<Ty> {
         let key =
             v.id.get_binding_identifier()
@@ -169,7 +231,7 @@ impl<'a> Checker<'a, '_> {
             let result = self.annotation(&ret.type_annotation)?;
             self.values.insert(
                 k.clone(),
-                T::Function(args.into(), result.into(), Effect::State),
+                T::Function(args.into(), result.into(), Effect::STATE),
             );
         }
         let reads = self.session_reads;
@@ -206,7 +268,10 @@ impl<'a> Checker<'a, '_> {
                 }
             }
             (Some(e), None) => {
-                let t = self.expr(e, None)?;
+                let t = match self.taken_apart(&v.id, e)? {
+                    Some(tuple) => self.checked(e, &tuple)?,
+                    None => self.expr(e, None)?,
+                };
                 if v.kind == VariableDeclarationKind::Const {
                     t
                 } else {
@@ -304,7 +369,7 @@ impl<'a> Checker<'a, '_> {
             {
                 // Check the body before any call supplies concrete arguments.
                 // A particular call could make an invalid return type fit.
-                if !self.instantiations.contains_key(k) {
+                if !self.facts.generic.contains_key(k) {
                     let types = self.open_parameters(Some(params))?;
                     self.instantiate(k, f, params, types, f.span)?;
                 }
@@ -325,7 +390,7 @@ impl<'a> Checker<'a, '_> {
         if let (Some(k), Some(t)) = (&key, &result) {
             self.values.insert(
                 k.clone(),
-                T::Function(args.clone().into(), t.clone().into(), Effect::State),
+                T::Function(args.clone().into(), t.clone().into(), Effect::STATE),
             );
         }
         if let Some(k) = &key {
@@ -339,7 +404,8 @@ impl<'a> Checker<'a, '_> {
             .is_some_and(|key| self.source().module.contains(&key.1))
         {
             ty = ty.without_local_effect();
-            write = write.filter(|(effect, _)| *effect != Effect::Local);
+            write = write.map(|(effect, site)| (effect.without(Effect::LOCAL), site));
+            write = write.filter(|(effect, _)| *effect != Effect::PURE);
         }
         if key.is_some() {
             self.functions.pop();
@@ -389,9 +455,12 @@ impl<'a> Checker<'a, '_> {
     ) -> Result<(Ty, Option<(Effect, Span)>)> {
         self.bodies.push(body.span);
         let prior = std::mem::take(&mut self.flow);
-        for ((key, path), ty) in &prior.facts {
-            if path.is_empty() && self.sources[key.0.as_str()].stable.contains(&key.1) {
-                self.flow.facts.insert((key.clone(), vec![]), ty.clone());
+        for (path, ty) in prior.facts.iter() {
+            let (root, fields) = path;
+            if fields.is_empty() && self.sources[root.0.as_str()].stable.contains(&root.1)
+                || self.fixed(path)
+            {
+                self.flow.facts.insert(path.clone(), ty.clone());
             }
         }
         let mut results = vec![];
@@ -404,12 +473,19 @@ impl<'a> Checker<'a, '_> {
             self.block(&body.statements, expected.as_ref(), &mut results)?
         };
         self.bodies.pop();
-        let flow = std::mem::replace(&mut self.flow, prior);
-        let write = flow
-            .first_write
-            .map(|span| (Effect::State, span))
-            .or_else(|| flow.first_local.map(|span| (Effect::Local, span)));
+        let write = std::mem::replace(&mut self.flow, prior).effect;
+        // A callback can assign the variables of the code around it.
+        self.forget_assigned(body.span);
         if !ends {
+            if let Some(t) = &expected
+                && !self.assignable(&T::Undefined, t)?
+            {
+                return Err(self.error(
+                    body.span,
+                    "The function can end without a `return`, but its declared result \
+                     cannot be `undefined`. Return a value on every path.",
+                ));
+            }
             results.push(T::Undefined)
         }
         let result = if let Some(t) = expected {
@@ -438,7 +514,7 @@ impl<'a> Checker<'a, '_> {
             T::Function(
                 args.into(),
                 result.into(),
-                write.map_or(Effect::Pure, |(effect, _)| effect),
+                write.map_or(Effect::PURE, |(effect, _)| effect),
             ),
             write,
         ))
@@ -455,11 +531,44 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(ends)
     }
+    /// Checks an expression whose value is not used. A comma separates several,
+    /// as in the update of a `for` loop.
+    fn effects(&mut self, e: &'a Expression<'a>) -> Result<()> {
+        if let Expression::SequenceExpression(steps) = e.without_parentheses() {
+            for step in &steps.expressions {
+                self.effects(step)?;
+            }
+        } else {
+            self.expr(e, None)?;
+        }
+        Ok(())
+    }
+    /// Checks the condition that decides whether a loop goes on. Only a `break`
+    /// ends a loop whose condition is `true`.
+    fn test_round(&mut self, test: &'a Expression<'a>) -> Result<()> {
+        self.condition(test)?;
+        if matches!(test.without_parentheses(), Expression::BooleanLiteral(b) if b.value) {
+            return Ok(());
+        }
+        let facts = self.flow.facts.clone();
+        self.narrow(test, false)?;
+        arrive(&mut self.breaks, &self.flow.facts);
+        self.flow.facts = facts;
+        self.narrow(test, true)
+    }
     fn declaration(&mut self, d: &'a Declaration<'a>) -> Result<()> {
         use Declaration::*;
         match d {
             VariableDeclaration(v) => {
                 if v.declare {
+                    // The compiler's own module names its operations so.
+                    if let ([d], crate::frontend::DATES) = (&v.declarations[..], self.file.as_str())
+                        && let Some(id) = d.id.get_binding_identifier()
+                    {
+                        let builtin = T::Builtin(id.name.to_string());
+                        self.values.insert(self.key(id)?, builtin);
+                        return Ok(());
+                    }
                     return Err(self.bad(v.span, "ambient declaration"));
                 }
                 for d in &v.declarations {
@@ -505,6 +614,104 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(())
     }
+    /// Checks a `switch` and reports whether every path through it leaves the
+    /// code around it. Cases without statements share those of the next case.
+    fn switch(
+        &mut self,
+        sw: &'a SwitchStatement<'a>,
+        expected: Option<&Ty>,
+        results: &mut Vec<Ty>,
+    ) -> Result<bool> {
+        let ty = self.expr(&sw.discriminant, None)?;
+        let mut left = alternatives(&ty);
+        let finite = finite(&ty);
+        // What holds in each case, and where no case matched so far.
+        let mut known = vec![];
+        // Whether the discriminant still has the value that the cases test.
+        let mut unchanged = true;
+        let mut seen = vec![];
+        for case in &sw.cases {
+            let Some(test) = &case.test else {
+                known.push(None);
+                continue;
+            };
+            let value = self.expr(test, None)?;
+            if seen.contains(&value) {
+                return Err(self.error(test.span(), "duplicate case"));
+            }
+            self.comparable(&ty, &value, "===", test.span())?;
+            left.retain(|t| *t != value);
+            unchanged &= !self.changes_any(test.span());
+            let before = self.flow.facts.clone();
+            if unchanged {
+                self.refine(&sw.discriminant, &value, true)?;
+            }
+            known.push(Some(std::mem::replace(&mut self.flow.facts, before)));
+            if single(&value) {
+                if unchanged {
+                    self.refine(&sw.discriminant, &value, false)?;
+                }
+                seen.push(value);
+            }
+        }
+        let default = sw.cases.iter().any(|case| case.test.is_none());
+        if finite && !default && !left.is_empty() {
+            return Err(self.error(
+                sw.span,
+                "non-exhaustive switch, add the missing cases or `default`",
+            ));
+        }
+        let otherwise = std::mem::take(&mut self.flow.facts);
+        let around = self.breaks.take();
+        let mut shared: Option<Known> = None;
+        for (index, (case, known)) in sw.cases.iter().zip(known).enumerate() {
+            let known = known.unwrap_or_else(|| otherwise.clone());
+            self.flow.facts = match shared.take() {
+                Some(other) => self.either(known, &other, case.span)?,
+                None => known,
+            };
+            if !self.block(&case.consequent, expected, results)? {
+                if !case.consequent.is_empty() && index + 1 < sw.cases.len() {
+                    let message = "end each case with `break`, `continue`, `return` or `throw`";
+                    return Err(self.error(case.span, message));
+                }
+                shared = Some(std::mem::take(&mut self.flow.facts));
+            }
+        }
+        let mut after = std::mem::replace(&mut self.breaks, around);
+        if let Some(facts) = &shared {
+            arrive(&mut after, facts);
+        }
+        if !default && !finite {
+            arrive(&mut after, &otherwise);
+        }
+        let ends = after.is_none();
+        self.flow.facts = after.unwrap_or_default();
+        Ok(ends)
+    }
+
+    /// What holds where one of two cases matched. A value that each of them
+    /// narrows has one of the two types.
+    fn either(&mut self, mut known: Known, other: &Known, span: Span) -> Result<Known> {
+        if known.unreachable {
+            return Ok(other.clone());
+        }
+        if other.unreachable {
+            return Ok(known);
+        }
+        for (path, ty) in std::mem::take(&mut known.facts) {
+            if let Some(also) = other.get(&path) {
+                let ty = if *also == ty {
+                    ty
+                } else {
+                    self.union(vec![also.clone(), ty], span)?
+                };
+                known.insert(path, ty);
+            }
+        }
+        Ok(known)
+    }
+
     pub(super) fn statement(
         &mut self,
         st: &'a Statement<'a>,
@@ -535,9 +742,7 @@ impl<'a> Checker<'a, '_> {
                         return Err(c.bad(e.span, "write a value export"));
                     }
                 }
-                ExpressionStatement(e) => {
-                    c.expr(&e.expression, None)?;
-                }
+                ExpressionStatement(e) => c.effects(&e.expression)?,
                 BlockStatement(b) => return c.block(&b.body, expected, results),
                 ReturnStatement(r) => {
                     let t = if let Some(e) = &r.argument {
@@ -555,10 +760,17 @@ impl<'a> Checker<'a, '_> {
                     c.expr(&t.argument, None)?;
                     return Ok(true);
                 }
-                BreakStatement(_) | ContinueStatement(_) => return Ok(true),
+                BreakStatement(_) => {
+                    arrive(&mut c.breaks, &c.flow.facts);
+                    return Ok(true);
+                }
+                ContinueStatement(_) => {
+                    arrive(&mut c.continues, &c.flow.facts);
+                    return Ok(true);
+                }
                 IfStatement(i) => {
                     let reads = c.session_reads;
-                    c.expr(&i.test, None)?;
+                    c.condition(&i.test)?;
                     let guard = c.session_guard;
                     c.session_guard |= reads != c.session_reads;
                     let original = c.flow.facts.clone();
@@ -575,37 +787,13 @@ impl<'a> Checker<'a, '_> {
                         if b {
                             c.flow.facts = yes
                         } else {
-                            c.flow.facts.retain(|k, v| yes.get(k) == Some(v));
+                            meet(&mut c.flow.facts, &yes)
                         }
                     }
                     c.session_guard = guard;
                     return Ok(a && b);
                 }
-                SwitchStatement(sw) => {
-                    let t = c.expr(&sw.discriminant, None)?;
-                    let mut left = match &t {
-                        T::Union(xs) => (**xs).clone(),
-                        _ => vec![t],
-                    };
-                    let orig = c.flow.facts.clone();
-                    let mut ends = true;
-                    for case in &sw.cases {
-                        c.flow.facts = orig.clone();
-                        if let Some(test) = &case.test {
-                            let value = c.expr(test, None)?;
-                            left.retain(|t| t != &value);
-                            c.refine(&sw.discriminant, &value, true)?
-                        } else {
-                            left.clear()
-                        }
-                        ends &= c.block(&case.consequent, expected, results)?;
-                    }
-                    c.flow.facts.clear();
-                    if !left.is_empty() {
-                        return Err(c.error(sw.span, "non-exhaustive switch"));
-                    }
-                    return Ok(ends);
-                }
+                SwitchStatement(sw) => return c.switch(sw, expected, results),
                 ForOfStatement(f) => {
                     let t = c
                         .expr(&f.right, None)?
@@ -614,11 +802,19 @@ impl<'a> Checker<'a, '_> {
                     let ForStatementLeft::VariableDeclaration(v) = &f.left else {
                         return Err(c.bad(f.span, "declare a loop variable"));
                     };
-                    for d in &v.declarations {
-                        c.bind(&d.id, t.clone())?
-                    }
-                    c.statement(&f.body, expected, results)?;
-                    c.flow.facts.clear();
+                    let known = results.len();
+                    return c.repeat(
+                        f.span,
+                        |c| {
+                            results.truncate(known);
+                            arrive(&mut c.breaks, &c.flow.facts);
+                            for d in &v.declarations {
+                                c.bind(&d.id, t.clone())?
+                            }
+                            c.statement(&f.body, expected, results)
+                        },
+                        |_| Ok(()),
+                    );
                 }
                 ForStatement(f) => {
                     if let Some(init) = &f.init {
@@ -627,27 +823,49 @@ impl<'a> Checker<'a, '_> {
                                 c.variable(d)?;
                             }
                         } else if let Some(x) = init.as_expression() {
-                            c.expr(x, None)?;
+                            c.effects(x)?;
                         }
                     }
-                    if let Some(e) = &f.test {
-                        c.expr(e, None)?;
-                    }
-                    c.statement(&f.body, expected, results)?;
-                    if let Some(e) = &f.update {
-                        c.expr(e, None)?;
-                    }
-                    c.flow.facts.clear();
+                    let known = results.len();
+                    return c.repeat(
+                        f.span,
+                        |c| {
+                            results.truncate(known);
+                            if let Some(e) = &f.test {
+                                c.test_round(e)?;
+                            }
+                            c.statement(&f.body, expected, results)
+                        },
+                        |c| {
+                            if let Some(e) = &f.update {
+                                c.effects(e)?;
+                            }
+                            Ok(())
+                        },
+                    );
                 }
                 WhileStatement(w) => {
-                    c.expr(&w.test, None)?;
-                    c.statement(&w.body, expected, results)?;
-                    c.flow.facts.clear();
+                    let known = results.len();
+                    return c.repeat(
+                        w.span,
+                        |c| {
+                            results.truncate(known);
+                            c.test_round(&w.test)?;
+                            c.statement(&w.body, expected, results)
+                        },
+                        |_| Ok(()),
+                    );
                 }
                 DoWhileStatement(w) => {
-                    c.statement(&w.body, expected, results)?;
-                    c.expr(&w.test, None)?;
-                    c.flow.facts.clear();
+                    let known = results.len();
+                    return c.repeat(
+                        w.span,
+                        |c| {
+                            results.truncate(known);
+                            c.statement(&w.body, expected, results)
+                        },
+                        |c| c.test_round(&w.test),
+                    );
                 }
                 DebuggerStatement(_)
                 | ForInStatement(_)
@@ -670,5 +888,31 @@ impl<'a> Checker<'a, '_> {
             }
             Ok(false)
         })
+    }
+}
+
+/// Whether the type has one value.
+fn single(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        T::Literal(_) | T::Numeric(_) | T::IntLiteral(_) | T::Boolean(_) | T::Undefined | T::Null
+    )
+}
+
+/// Whether the cases of a `switch` can name every value of the type. A string
+/// or a number can always have another value.
+pub(crate) fn finite(ty: &Ty) -> bool {
+    alternatives(ty).iter().all(single)
+}
+
+/// The types that a test for equality tells apart.
+fn alternatives(ty: &Ty) -> Vec<Ty> {
+    match ty {
+        T::Union(cases) => cases.to_vec(),
+        T::Bool => vec![T::Boolean(false), T::Boolean(true)],
+        T::Optional(value) => [alternatives(value), vec![T::Undefined]].concat(),
+        T::Nullable(value) => [alternatives(value), vec![T::Null]].concat(),
+        T::Parameter(_, Some(bound)) => alternatives(bound),
+        _ => vec![ty.clone()],
     }
 }

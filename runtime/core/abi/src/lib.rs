@@ -70,7 +70,7 @@ pub use browser::server::{encode_first, encode_first_for, encode_frame, encode_f
 pub use browser::server::{join_frame_identifiers, join_frame_policies};
 #[cfg(feature = "tooling")]
 pub use browser::source;
-pub use browser::{event_arguments, view_parameters};
+pub use browser::{NewRows, event_arguments, view_parameters};
 #[cfg(feature = "tooling")]
 pub use flows::check_flows;
 #[cfg(feature = "tooling")]
@@ -319,3 +319,6 @@ mod tests {
 
 #[cfg(all(feature = "tooling", not(target_arch = "wasm32")))]
 pub mod material;
+
+#[cfg(all(feature = "tooling", not(target_arch = "wasm32")))]
+pub mod peer;

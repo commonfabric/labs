@@ -160,6 +160,22 @@ impl FactoredLabel {
         &self.plain.integrity
     }
 
+    /// Whether the label restricts no reader. Its integrity does not matter.
+    pub fn is_public(&self) -> bool {
+        self.confidentiality().is_empty() && self.exchange_units().is_empty()
+    }
+
+    /// Returns the label with the same readers and no integrity witnesses.
+    pub(crate) fn without_integrity(&self) -> Self {
+        Self {
+            plain: Label {
+                confidentiality: self.plain.confidentiality.clone(),
+                integrity: Vec::new(),
+            },
+            exchange_units: self.exchange_units.clone(),
+        }
+    }
+
     /// Returns the atomic factors in canonical order.
     pub fn exchange_units(&self) -> &[ExchangeUnit] {
         &self.exchange_units
@@ -230,18 +246,17 @@ impl FactoredLabel {
         &self,
         records: &[crate::ModulePolicy],
         facts: &[Atom],
-    ) -> Option<Cow<'_, Self>> {
+    ) -> Result<Cow<'_, Self>, crate::ExchangeFailure> {
         if !self.has_module_policy() {
-            return Some(Cow::Borrowed(self));
+            return Ok(Cow::Borrowed(self));
         }
         let label = crate::decisions::exchange::evaluate_exchange_rules(
             &self.plain,
             facts,
             records,
             crate::DEFAULT_EXCHANGE_FUEL,
-        )
-        .ok()?;
-        Some(Cow::Owned(Self::canonicalize(
+        )?;
+        Ok(Cow::Owned(Self::canonicalize(
             label,
             self.exchange_units.clone(),
         )))
@@ -392,6 +407,33 @@ mod tests {
         ] {
             assert_eq!(unit, Err(KernelFault::InvalidExpiryClause));
         }
+    }
+
+    #[test]
+    fn labels_with_other_authors_or_deadlines_have_the_same_readers() {
+        let mut dictionary = LabelDictionary::new();
+        let mut readers = |reader: &str, author: &str, deadline, units| {
+            let label = Label {
+                confidentiality: vec![
+                    vec![Atom::User(reader.into())],
+                    vec![Atom::Expires(deadline)],
+                ],
+                integrity: vec![IntegrityAtom::AuthoredBy {
+                    sender: author.into(),
+                    message_id: None,
+                }],
+            };
+            let label = FactoredLabel::new(label, units).unwrap();
+            let label = dictionary.intern(label).unwrap();
+            dictionary.readers(label.class_id()).unwrap()
+        };
+        let first = readers("alice", "bob", 10, vec![]);
+        assert!(first.integrity().is_empty());
+        assert_eq!(first, readers("alice", "carol", 20, vec![]));
+        assert_ne!(first, readers("carol", "bob", 10, vec![]));
+        let bob = vec![vec![Atom::User("bob".into())]];
+        let unit = ExchangeUnit::new(bob, vec![], vec![]).unwrap();
+        assert_ne!(first, readers("alice", "bob", 10, vec![unit]));
     }
 
     #[test]

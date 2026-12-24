@@ -279,6 +279,15 @@ impl BrowserMounts {
         }
     }
 
+    /// Moves the mounts of one subscription out.
+    pub(crate) fn take(&mut self, id: u32) -> Self {
+        let taken = self.entries.remove(&id).map(|it| (id, it));
+        Self {
+            entries: taken.into_iter().collect(),
+            renderer: Default::default(),
+        }
+    }
+
     pub(crate) fn rekey(&mut self, id: u32, from: Id, to: Id, changes: &mut Vec<Change>) {
         if let Some(mounted) = self
             .entries
@@ -410,6 +419,7 @@ impl<'a> Frame<'a> {
             }
         }
         let output = evaluator
+            .as_view()
             .query(query, params, self.labels, self.fuel, self.counters)
             .map(Rc::new);
         if share && output.is_ok() {

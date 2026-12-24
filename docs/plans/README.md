@@ -10,9 +10,19 @@ a record: archive it to `docs/history/plans/` following the procedure in
 
 ## Current plans
 
+- [Bring the runtime in line with its layers](runtime-layers/README.md) holds
+  fifteen plans for the places where the code and the specifications differ from
+  [Runtime layers](../development/runtime-layers.md). Its overview gives the
+  order of the pull requests, the open decisions and what to check first.
+- [Benchmarks for the Rust runtime](benchmarks.md) ranks the benchmarks to
+  build after the switch and says how they run, how their timings stay
+  comparable, and how a slowdown fails a check.
 - [Language and runtime features that patterns in general need](language-and-runtime-features.md)
   finishes rules, model calls, lookups, search and tools for agents, and adds
   bytes, dates and parsers for outside data.
+- [What an intention engine needs from the harness](intention-engine.md) says
+  what `cf-harness` and the runtime have to do for agents that act on what a
+  person wants, first with rules written as instructions and later with checks.
 - [Model requests for one tab](session-model-requests.md) proposes a way to
   ask a model about a draft without sharing it across tabs or saving it.
 - [Compiled-row cutover](compiled-row-cutover.md) tracks launch decisions,
@@ -21,6 +31,9 @@ a record: archive it to `docs/history/plans/` following the procedure in
   browser invitations, space links and the checks before CFS cuts over.
 - [Publish compiled patterns from main](compiled-row-index-publishing.md)
   tracks automatic repository publication after the runtime cutover.
+- [One session process for host applications](cf-session-host-client.md) extends
+  `cf session` until the CFS daemon can use it in place of its own Rust client,
+  with recovery and relayed review as separate opt-in modes.
 
 - [Improving pattern creation with an evaluation loop](pattern-creation-eval/README.md)
   splits pattern creation at a framework-agnostic spec seam into two evaluation

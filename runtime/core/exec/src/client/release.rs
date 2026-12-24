@@ -240,12 +240,36 @@ impl<'a> CheckedFrame<'a> {
     ) -> Result<Self, Refusal> {
         let mut next = recipient.clone();
         next.extend_labels(labels)?;
+        let mut named = BTreeSet::new();
         let mut touched = BTreeSet::new();
         for delta in &message.deltas {
             let sub = delta.subscription;
-            let state = Arc::make_mut(next.subscriptions.get_mut(&sub).ok_or(Refusal::Refused)?);
+            let state = next.subscriptions.get_mut(&sub).ok_or(Refusal::Refused)?;
             let release = releases.get(&sub).ok_or(Refusal::Refused)?;
-            if !touched.insert(sub) || delta.policy.as_ref() != Some(release.policy) {
+            if !named.insert(sub) {
+                return Err(Refusal::Refused);
+            }
+            let Some(policy) = &delta.policy else {
+                // The recipient keeps its rows, and the policy that they were
+                // checked with. Only values of the session can come this way.
+                if delta.window.is_some()
+                    || delta.request_id.is_some()
+                    || !delta.edits.is_empty()
+                    || release.session != &next.session
+                    || release.policy != &state.policy
+                {
+                    return Err(Refusal::Refused);
+                }
+                for result in &delta.session {
+                    if !release.may_hold(result)? {
+                        return Err(cfc::Cause::Clearance.refused());
+                    }
+                }
+                continue;
+            };
+            touched.insert(sub);
+            let state = Arc::make_mut(state);
+            if policy != release.policy {
                 return Err(Refusal::Refused);
             }
             if let Some(window) = &delta.window {
@@ -253,6 +277,11 @@ impl<'a> CheckedFrame<'a> {
                     return Err(Refusal::Refused);
                 }
                 state.request.window = window.clone();
+            }
+            for result in &delta.session {
+                if !release.may_hold(result)? {
+                    return Err(cfc::Cause::Clearance.refused());
+                }
             }
             if let Some(edits) = views.get(&sub) {
                 views::apply(Arc::make_mut(&mut state.views), edits)?;
@@ -370,6 +399,30 @@ fn check_table(labels: &[(u32, Label)], used: &BTreeSet<u32>) -> Result<(), Refu
 }
 
 impl Release<'_> {
+    /// Whether the session may read each value that its event left in its tab,
+    /// and show it.
+    pub fn may_hold(&self, result: &SessionResult) -> Result<bool, Refusal> {
+        let mut dictionary = LabelDictionary::new();
+        dictionary
+            .advance_positions(self.policy.position)
+            .map_err(|_| Refusal::Refused)?;
+        let (viewer, display) = self.policy.session(self.session, 0, &dictionary)?;
+        for label in result.values.iter().flat_map(|(_, value)| &value.labels) {
+            let label = dictionary
+                .intern(label.clone())
+                .map_err(|_| Refusal::Refused)?;
+            for clearance in [viewer.clearance(), &display] {
+                if !dictionary
+                    .can_access_id(clearance, &label)
+                    .map_err(|_| Refusal::Refused)?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     pub fn first<'a>(
         &self,
         message: &'a First,
@@ -467,11 +520,7 @@ impl Release<'_> {
                 Scope::PerUser => policy.partition,
                 Scope::PerSession => return Err(Refusal::Refused),
             };
-            if row.partition != partition
-                || row
-                    .expiry
-                    .is_some_and(|end| end < 0 || (end as u64) < policy.time)
-            {
+            if row.partition != partition || entry.expired(policy.time) {
                 return Err(Refusal::Refused);
             }
             used.insert(row.labels.existence);
@@ -505,7 +554,7 @@ impl Release<'_> {
         );
         for (key, row) in &world.rows {
             let def = &plan.relations[&key.relation];
-            let base = cfc::membership(&world, key.relation, &mut dictionary)?;
+            let base = cfc::row_membership(&world, key, &mut dictionary)?;
             let existence = dictionary
                 .join_ids(&base, &row.existence)
                 .map_err(|_| Refusal::Refused)?;
@@ -543,7 +592,7 @@ impl Release<'_> {
                 }
             }
         }
-        let identity = prediction_identity(self.session);
+        let identity = prediction_identity(&self.session.id);
         let sub = Subscription {
             space: request.space.clone(),
             instance: request.instance.clone(),

@@ -10,10 +10,32 @@ impl<'a> Checker<'a, '_> {
                 }
                 JSXChild::Fragment(f) => self.step(|c| c.children(&f.children))?,
                 JSXChild::ExpressionContainer(e) => {
-                    if let Some(x) = e.expression.as_expression()
-                        && matches!(self.expr(x, None)?.present(), T::Principal)
-                    {
+                    let Some(x) = e.expression.as_expression() else {
+                        continue;
+                    };
+                    let value = self.expr(x, None)?.present();
+                    let mut inner = &value;
+                    while let T::Array(item, _) | T::Optional(item) | T::Nullable(item) = inner {
+                        inner = item;
+                    }
+                    if *inner == T::Opaque {
+                        return Err(self.error(x.span(), UNKNOWN));
+                    }
+                    if let T::Temporal(kind) = inner {
+                        return Err(self.error(x.span(), &kind.text()));
+                    }
+                    if matches!(value, T::Principal) {
                         return Err(self.error(x.span(), "use cf-principal to display a principal"));
+                    }
+                    if let T::Array(item, _) = &value
+                        && item.admits_null()
+                        && item.present().printable()
+                    {
+                        return Err(self.error(
+                            x.span(),
+                            "A view cannot show a list that holds `null`. Write what to show \
+                             for `null`, as in xs.map((x) => x === null ? \"\" : x)",
+                        ));
                     }
                 }
                 JSXChild::Spread(x) => {
@@ -97,14 +119,14 @@ impl<'a> Checker<'a, '_> {
         self.step(|c| {
             let expr = expr.get_inner_expression();
             if let Expression::ConditionalExpression(branch) = expr {
-                c.expr(&branch.test, None)?;
+                c.condition(&branch.test)?;
                 let saved = c.flow.facts.clone();
                 c.narrow(&branch.test, true)?;
                 let yes = c.event_choices(&branch.consequent, tag, attribute, open)?;
-                let facts = std::mem::replace(&mut c.flow.facts, saved);
+                let yes_facts = std::mem::replace(&mut c.flow.facts, saved);
                 c.narrow(&branch.test, false)?;
                 let no = c.event_choices(&branch.alternate, tag, attribute, open)?;
-                c.flow.facts.retain(|k, v| facts.get(k) == Some(v));
+                meet(&mut c.flow.facts, &yes_facts);
                 return Ok(yes + no);
             }
             let ty = if let Expression::CallExpression(call) = expr {
@@ -156,6 +178,14 @@ impl<'a> Checker<'a, '_> {
                     &event.present(),
                     expr.span(),
                 )?;
+            }
+            // The view computes what such a function sends with the event.
+            if matches!(ty.present(), T::Function(_, _, effect) if effect.has(Effect::SERVER)) {
+                return Err(c.error(
+                    expr.span(),
+                    "The browser computes what this event sends, and htmlToMarkdown runs only on \
+                     the server. Send the HTML, and convert it in the handler.",
+                ));
             }
             if !matches!(
                 ty.present(),
@@ -311,6 +341,44 @@ impl<'a> Checker<'a, '_> {
                     props.insert(n.into(), Field::new(T::String.optional()));
                 }
             }
+            if !tag.contains('-') {
+                for attr in &open.attributes {
+                    let JSXAttributeItem::Attribute(a) = attr else {
+                        continue;
+                    };
+                    let JSXAttributeName::Identifier(id) = &a.name else {
+                        continue;
+                    };
+                    let name = id.name.as_str();
+                    let literal = literal_attribute(a);
+                    if name == "aria-hidden"
+                        && focusable(tag)
+                        && literal.as_deref() != Some("false")
+                    {
+                        return Err(c.error(
+                            a.span,
+                            &format!("`aria-hidden` cannot hide `{tag}`, which can take focus"),
+                        ));
+                    }
+                    if drawing(tag) && name == "role" {
+                        let Some(literal) = literal else {
+                            return Err(c.error(
+                                a.span,
+                                &format!("write `{name}` on `{tag}` as a literal"),
+                            ));
+                        };
+                        if !matches!(literal.as_str(), "img" | "none" | "presentation") {
+                            return Err(c.error(
+                                a.span,
+                                &format!("`{tag}` takes the role `img`, `none` or `presentation`"),
+                            ));
+                        }
+                    }
+                    if let Some(ty) = accessibility_type(tag, name) {
+                        props.insert(name.into(), Field::new(ty.optional()));
+                    }
+                }
+            }
             for key in [
                 "data-ui-pattern",
                 "data-ui-event-integrity",
@@ -342,10 +410,7 @@ impl<'a> Checker<'a, '_> {
             }
             if tag == "img" {
                 props.insert("alt".into(), Field::new(T::String));
-                props.insert(
-                    "src".into(),
-                    Field::new(T::Union(vec![T::String, T::Blob].into())),
-                );
+                props.insert("src".into(), Field::new(T::Blob));
             }
             if matches!(tag, "audio" | "video") {
                 props.insert("src".into(), Field::new(T::Blob));
@@ -359,12 +424,13 @@ impl<'a> Checker<'a, '_> {
                 "time" => &["dateTime", "datetime"],
                 "svg" => &["viewBox", "xmlns", "preserveAspectRatio"],
                 "path" => &["d"],
+                "polyline" | "polygon" => &["points"],
                 _ => &[],
             };
             for &name in strings {
                 props.insert(name.into(), Field::new(T::String.optional()));
             }
-            if matches!(tag, "svg" | "path" | "circle" | "rect" | "line" | "g") {
+            if drawing(tag) {
                 for name in [
                     "fill",
                     "stroke",
@@ -378,6 +444,10 @@ impl<'a> Checker<'a, '_> {
                     "fillRule",
                     "transform",
                     "opacity",
+                    "fill-opacity",
+                    "fillOpacity",
+                    "stroke-opacity",
+                    "strokeOpacity",
                     "width",
                     "height",
                     "x",
@@ -392,7 +462,7 @@ impl<'a> Checker<'a, '_> {
                     "x2",
                     "y2",
                 ] {
-                    special.insert(name, "number | string");
+                    special.insert(name, "geometry");
                 }
             }
             if tag == "progress" {
@@ -426,6 +496,17 @@ impl<'a> Checker<'a, '_> {
                         && !matches!(&a.value,Some(JSXAttributeValue::StringLiteral(l)) if !l.value.trim().is_empty())
                     {
                         return Err(c.error(a.span, "use literal trusted surface metadata"));
+                    }
+                    if tag == "cf-url-param"
+                        && k == "name"
+                        && !matches!(&a.value, Some(JSXAttributeValue::StringLiteral(l))
+                            if commonfabric_core_verify::url_parameter(&String::from_utf16_lossy(&crate::frontend::jsx_attribute(l).to_utf16())))
+                    {
+                        return Err(c.error(
+                            a.span,
+                            "use a literal name of lowercase letters, digits, `-` and `_`, \
+                             other than `panel`, `k` or one that begins with `cf-`",
+                        ));
                     }
                     if k == "discloses" && !tag.is_empty() {
                         let Some(JSXAttributeValue::ExpressionContainer(container)) = &a.value
@@ -468,7 +549,9 @@ impl<'a> Checker<'a, '_> {
                                 .as_expression()
                                 .ok_or_else(|| c.bad(a.span, "expected a value"))?;
                             if special.contains_key(k) && k.starts_with("on") {
-                                if tag == "cf-principal-input" && k == "oncf-change" {
+                                if (tag == "cf-principal-input" && k == "oncf-change")
+                                    || (tag == "cf-person-input" && k == "oncf-pick-principal")
+                                {
                                     let T::Verb(event) = c.expr(expr, None)? else {
                                         return Err(c.error(a.span, "bind a principal handler"));
                                     };
@@ -559,6 +642,44 @@ impl<'a> Checker<'a, '_> {
                                     fields.values().all(|field| field.ty.wide() == T::String)
                                 })
                         }
+                        // A person is named by a principal or by an address as
+                        // written, and by nothing else: the viewer's host says
+                        // who that is, inside the face.
+                        Some(&"PersonReference") => {
+                            let names = |t: &T| {
+                                t.fields().is_some_and(|fields| {
+                                    fields.len() == 1
+                                        && (fields
+                                            .get("principal")
+                                            .is_some_and(|f| f.ty.present() == T::Principal)
+                                            || fields
+                                                .get("address")
+                                                .is_some_and(|f| f.ty.wide() == T::String))
+                                })
+                            };
+                            match actual.present() {
+                                T::Union(items) => items.iter().all(names),
+                                one => names(&one),
+                            }
+                        }
+                        // A list of references holds one kind, and the
+                        // property it is given to says which.
+                        Some(&"PersonPrincipals") => {
+                            matches!(&actual.present(), T::Array(item, _) if item.fields().is_some_and(|fields| {
+                                fields.len() == 1
+                                    && fields
+                                        .get("principal")
+                                        .is_some_and(|f| f.ty.present() == T::Principal)
+                            }))
+                        }
+                        Some(&"PersonAddresses") => {
+                            matches!(&actual.present(), T::Array(item, _) if item.fields().is_some_and(|fields| {
+                                fields.len() == 1
+                                    && fields
+                                        .get("address")
+                                        .is_some_and(|f| f.ty.wide() == T::String)
+                            }))
+                        }
                         Some(&"CellLike<any>") if tag == "cf-profile-badge" => {
                             matches!(
                                 actual.present(),
@@ -571,6 +692,7 @@ impl<'a> Checker<'a, '_> {
                                     && matches!(actual, T::Row(..) | T::Instance(_)))
                                 || text.ends_with("| string") && actual.wide() == T::String
                         }
+                        Some(&"geometry") => geometry(&actual.without_absence()),
                         Some(&"TailwindNumberType" | &"number | string") => {
                             matches!(actual.wide(), T::Number | T::String)
                         }
@@ -585,7 +707,14 @@ impl<'a> Checker<'a, '_> {
         if tag == "cf-space-act" && !x.children.is_empty() {
             return Err(c.error(open.span, "space controls have no children"));
         }
-        if matches!(tag, "cf-principal" | "cf-principal-input") && !x.children.is_empty() {
+        if tag == "cf-url-param" && !x.children.is_empty() {
+            return Err(c.error(open.span, "URL parameters have no children"));
+        }
+        if matches!(
+            tag,
+            "cf-principal" | "cf-principal-input" | "cf-person-input" | "cf-people"
+        ) && !x.children.is_empty()
+        {
             return Err(c.error(open.span, "principal controls have no children"));
         }
         if tag == "cf-cfc-authorship" && supplied.contains("author") == supplied.contains("$author")
@@ -617,8 +746,126 @@ impl<'a> Checker<'a, '_> {
     }
 }
 
+/// Reports whether an element belongs to a drawing.
+pub(crate) fn drawing(tag: &str) -> bool {
+    commonfabric_core_verify::drawing_element(&tag.into())
+}
+
+/// Reports whether each value of the type is a number, or each one a text.
+fn geometry(ty: &Ty) -> bool {
+    let cases = match ty {
+        T::Union(cases) => &cases[..],
+        ty => std::slice::from_ref(ty),
+    };
+    let text = |ty: &Ty| ty.wide() == T::String;
+    cases.iter().all(text)
+        || cases
+            .iter()
+            .all(|ty| matches!(ty.wide(), T::Number | T::Int))
+}
+
+/// Reads an attribute whose value is written as a string or a boolean. An
+/// attribute with no value is true.
+fn literal_attribute(attribute: &JSXAttribute) -> Option<String> {
+    let text = match &attribute.value {
+        None => "true",
+        Some(JSXAttributeValue::StringLiteral(s)) => s.value.as_str(),
+        Some(JSXAttributeValue::ExpressionContainer(c)) => {
+            match c.expression.as_expression()?.get_inner_expression() {
+                Expression::StringLiteral(s) => s.value.as_str(),
+                Expression::BooleanLiteral(b) if b.value => "true",
+                Expression::BooleanLiteral(_) => "false",
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(text.into())
+}
+
+/// Reports whether the browser lets a person move the focus to this element.
+fn focusable(tag: &str) -> bool {
+    matches!(
+        tag,
+        "a" | "audio"
+            | "button"
+            | "details"
+            | "input"
+            | "select"
+            | "summary"
+            | "textarea"
+            | "video"
+    )
+}
+
+/// Types the language, direction and ARIA attributes of a native element. The
+/// verifier refuses the ARIA attributes that change how a screen reader
+/// presents elements outside this one, so they have no type:
+/// `aria-activedescendant`, `aria-flowto`, `aria-modal` and `aria-owns`. The
+/// deprecated `aria-dropeffect` and `aria-grabbed` have none either.
+fn accessibility_type(tag: &str, name: &str) -> Option<Ty> {
+    let words = |text: &str| -> Vec<Ty> { text.split('|').map(|w| T::Literal(w.into())).collect() };
+    let flag = |others: &[&str]| {
+        let mut types = vec![T::Bool];
+        types.extend(words("true|false"));
+        types.extend(others.iter().map(|&w| T::Literal(w.into())));
+        T::Union(types.into())
+    };
+    if drawing(tag) && name != "aria-hidden" {
+        return None;
+    }
+    Some(match name {
+        "lang"
+        | "aria-braillelabel"
+        | "aria-brailleroledescription"
+        | "aria-colindextext"
+        | "aria-controls"
+        | "aria-describedby"
+        | "aria-description"
+        | "aria-details"
+        | "aria-errormessage"
+        | "aria-keyshortcuts"
+        | "aria-labelledby"
+        | "aria-placeholder"
+        | "aria-roledescription"
+        | "aria-rowindextext"
+        | "aria-valuetext" => T::String,
+        "aria-colcount" | "aria-colindex" | "aria-colspan" | "aria-level" | "aria-posinset"
+        | "aria-rowcount" | "aria-rowindex" | "aria-rowspan" | "aria-setsize" | "aria-valuemax"
+        | "aria-valuemin" | "aria-valuenow" => T::Number,
+        "aria-atomic"
+        | "aria-busy"
+        | "aria-disabled"
+        | "aria-expanded"
+        | "aria-hidden"
+        | "aria-multiline"
+        | "aria-multiselectable"
+        | "aria-readonly"
+        | "aria-required"
+        | "aria-selected" => flag(&[]),
+        "aria-checked" | "aria-pressed" => flag(&["mixed"]),
+        "aria-current" => flag(&["page", "step", "location", "date", "time"]),
+        "aria-haspopup" => flag(&["menu", "listbox", "tree", "grid", "dialog"]),
+        "aria-invalid" => flag(&["grammar", "spelling"]),
+        "dir" => T::Union(words("ltr|rtl|auto").into()),
+        "aria-autocomplete" => T::Union(words("none|inline|list|both").into()),
+        "aria-live" => T::Union(words("off|assertive|polite").into()),
+        "aria-orientation" => T::Union(words("horizontal|vertical").into()),
+        "aria-relevant" => T::Union(
+            words(
+                "additions|additions removals|additions text|all|removals|removals additions\
+                 |removals text|text|text additions|text removals",
+            )
+            .into(),
+        ),
+        "aria-sort" => T::Union(words("none|ascending|descending|other").into()),
+        _ => return None,
+    })
+}
+
 /// Fields the browser host supplies for this binding (CLIENT-30). A handler
 /// can ignore fields or take no argument. Every unlisted event sends none.
+/// Never add a property that `commonfabric_core_verify::drawn_properties` lists.
 fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
     match (tag, attribute) {
         ("input", "onInput" | "onChange") => match checkable(open) {
@@ -634,7 +881,7 @@ fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
         }
         ("cf-input" | "cf-textarea", "oncf-input" | "oncf-change" | "oncf-submit")
         | ("cf-select", "oncf-change" | "onChange")
-        | ("cf-tabs" | "cf-image-input", "oncf-change") => text_data(),
+        | ("cf-tabs" | "cf-image-input" | "cf-url-param", "oncf-change") => text_data(),
         ("cf-input" | "cf-textarea", "oncf-keydown") => T::record([
             ("key", T::String),
             ("altKey", T::Bool),
@@ -668,6 +915,7 @@ fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
             T::record([("checked", T::Bool), ("index", T::Number)])
         }
         ("cf-message-input", "oncf-send") => T::record([("message", T::String)]),
+        ("cf-person-input", "oncf-pick-address") => T::record([("address", T::String)]),
         ("cf-submit-input", "onSubmit") => T::record([
             ("text", T::String),
             ("value", T::String),
@@ -899,8 +1147,38 @@ pub(crate) fn verb_attribute(name: &str) -> String {
         "on{}{}",
         chars
             .next()
-            .map(|c| c.to_uppercase().to_string())
+            .map(|c| commonfabric_core_oplib::casing::uppercase(c.encode_utf8(&mut [0; 4])))
             .unwrap_or_default(),
         chars.as_str()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accessibility_type;
+
+    #[test]
+    fn a_native_element_takes_each_declared_aria_attribute_except_the_refused_ones() {
+        let declarations = include_str!("../../../../../base/pattern-language/src/dom.d.ts");
+        let mut refused: Vec<_> = declarations
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix('"')?.split_once("\"?:"))
+            .map(|(name, _)| name)
+            .filter(|name| name.starts_with("aria-") && accessibility_type("p", name).is_none())
+            .filter(|&name| name != "aria-label")
+            .collect();
+        refused.sort_unstable();
+        refused.dedup();
+        assert_eq!(
+            refused,
+            [
+                "aria-activedescendant",
+                "aria-dropeffect",
+                "aria-flowto",
+                "aria-grabbed",
+                "aria-modal",
+                "aria-owns",
+            ]
+        );
+    }
 }

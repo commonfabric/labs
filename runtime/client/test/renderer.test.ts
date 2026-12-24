@@ -28,6 +28,76 @@ const list: ListRef = { instance: 1, list: 0 };
 
 describe("Renderer", () => {
   describe("template mounts", () => {
+    it("discloses the name that a component property receives", () => {
+      const disclosures: Record<string, string>[] = [];
+      const { root, renderer } = fixture({
+        onReview({ disclosed }) {
+          disclosures.push(disclosed);
+          return undefined;
+        },
+      });
+      const literal = {
+        kind: "literal",
+        name: "",
+        fields: ["green", "yellow"].map((name) => ({
+          kind: "string",
+          name,
+          fields: [],
+        })),
+      };
+      const shape = {
+        kind: "union",
+        name: "",
+        fields: [{ kind: "number", name: "", fields: [] }, literal],
+      };
+      renderer.registerTemplate(
+        key(1),
+        template({
+          kind: "Fragment",
+          children: [
+            {
+              kind: "Component",
+              component: "cf-textarea",
+              properties: new Map([["value", {
+                kind: "Hole",
+                hole: 0,
+                shape,
+              }]]),
+              events: new Map(),
+              children: [],
+            },
+            element("button", [], [
+              ["data-ui-pattern", { kind: "Constant", value: 0 }],
+              ["data-ui-event-integrity", { kind: "Constant", value: 0 }],
+              ["data-ui-action", { kind: "Constant", value: 1 }],
+            ], [["click", {
+              ...binding(),
+              target: {
+                kind: "Reviewed",
+                handler: 1,
+                node: 1,
+                templateHash: "review",
+                discloses: [0],
+              },
+            }]]),
+          ],
+        }, [{ kind: "ComponentProperty", property: "value" }]),
+        new Map([[0, "Card"], [1, "Save"]]),
+      );
+      const set = (value: unknown) => {
+        expect(renderer.apply(
+          [
+            { kind: "SetHole", instance: 1, hole: 0, value },
+          ] as Parameters<typeof renderer.apply>[0],
+        )).toEqual([]);
+        root.elements("button")[0].dispatch(new Event("focusin"));
+      };
+      expect(renderer.apply([mount(1, 1)])).toEqual([]);
+      set({ tag: 1, payload: 1 });
+      set({ tag: 0, payload: 3 });
+      expect(disclosures).toEqual([{ 0: "yellow" }, { 0: "3" }]);
+    });
+
     it("reviews each row in its core-assigned window and the root in slot zero", () => {
       const reviews: [string | undefined, number][] = [];
       const { root, renderer } = fixture({
@@ -767,6 +837,53 @@ describe("Renderer", () => {
       expect(root.textContent).toBe("blueblue");
     });
 
+    it("tells an editor of an instance inside the page from the page's own", () => {
+      const bound: [number, boolean][] = [];
+      const { renderer } = fixture({
+        bindEditor(_element, _planHash, _view, hole, embedded) {
+          bound.push([hole, embedded]);
+          return undefined;
+        },
+      });
+      const editor = (hole: number): TemplateNode => ({
+        kind: "Component",
+        component: "cf-code-editor",
+        children: [],
+        events: new Map(),
+        properties: new Map([["value", { kind: "Hole", hole }]]),
+      });
+      const value = { kind: "ComponentProperty", property: "value" } as const;
+      /** An editor at `hole`, a list, a region and a shown instance. */
+      const page = (hole: number, selector: number) =>
+        template({
+          kind: "Fragment",
+          children: [
+            editor(hole),
+            listNode,
+            { kind: "Region", selector, arms: new Map([[0, 3]]) },
+            { kind: "MemberView", member: 3, interface: 0, view: 0 },
+          ],
+        }, [value, value, value]);
+      renderer.registerTemplate(key(1), page(0, 0));
+      renderer.registerTemplate(key(2), template(editor(1), [value, value]));
+      renderer.registerTemplate(
+        key(3),
+        template(editor(2), [value, value, value]),
+      );
+      const parts = (instance: number, item: number): Change[] => [
+        ...insert({ instance, list: 0 }, item, "a"),
+        { kind: "SetRegion", instance, region: 0, arm: 0 },
+      ];
+      expect(renderer.apply([mount(1, 1), ...parts(1, 2)])).toEqual([]);
+      expect(bound).toEqual([[0, false], [1, false], [2, false]]);
+      bound.length = 0;
+      expect(renderer.apply([
+        mount(3, 1, { kind: "slot", instance: 1, slot: 0 }),
+        ...parts(3, 4),
+      ])).toEqual([]);
+      expect(bound).toEqual([[0, true], [1, true], [2, true]]);
+    });
+
     it("disposes constant and hole subscriptions on ListRemove, SetRegion, and Unmount", () => {
       const callbacks = new Set<() => void>();
       const calls: string[] = [];
@@ -1062,7 +1179,7 @@ describe("Renderer", () => {
       expect(renderer.apply([mount(6, 2)])).toEqual([]);
       renderer.dispose();
       expect(root.childNodes).toEqual([]);
-      expect(root.listeners.get("compositionstart")?.size).toBe(0);
+      expect(root.captures.get("compositionstart")?.size).toBe(0);
     });
   });
 

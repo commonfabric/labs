@@ -1,7 +1,10 @@
-//! A socket's identifiers are scoped by the space that sent them. A hit
+//! A session's identifiers are scoped by the space that sent them. A hit
 //! establishes identity only. Event execution still checks current clearance.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    sync::{Arc, Mutex, MutexGuard, Weak, atomic::AtomicUsize},
+};
 
 use commonfabric_core_abi::{
     Core,
@@ -11,16 +14,137 @@ use commonfabric_core_exec::{Datum, Reference, RowKey, Value};
 use commonfabric_core_identity::sha256;
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::LabelDictionary;
-use commonfabric_core_store::binding::Store;
+use commonfabric_core_store::{binding::Store, events::PrincipalId};
 
 use super::{Identifier, Resolver, Target};
-use crate::protocol::{Dictionaries, EventMessage, ReasonClass};
+use crate::{
+    interconnect::{ConnectedRouter, EXTENSION_DELEGATION, SessionBinding, StreamOpenHeader},
+    protocol::{Dictionaries, EventMessage, ReasonClass},
+};
+
+/// The identifiers the server has sent to a session (CLIENT-18), as one of
+/// the session's connections records and reads them.
+///
+/// A session on the socket has one connection and a table of its own, which
+/// is what the default makes. The streams of one routed session share a table
+/// ([`RoutedSessions`]). Each keeps its own subscriptions in it, so streams
+/// that number them alike do not disturb each other.
+pub struct SessionIds {
+    connection: u64,
+    /// Locked only within this module and never while taking another lock,
+    /// so a caller may hold any lock of its own.
+    table: Arc<Mutex<Delivered>>,
+}
 
 #[derive(Default)]
-pub struct SessionIds {
-    live: BTreeMap<(Identifier, u32), Visible>,
+struct Delivered {
+    /// What each subscription shows, by space, subscription and connection.
+    live: BTreeMap<(Identifier, u32, u64), Visible>,
     known: BTreeSet<(Identifier, Identifier)>,
-    order: std::collections::VecDeque<(Identifier, Identifier)>,
+    order: VecDeque<(Identifier, Identifier)>,
+    /// How many connections have joined.
+    connections: u64,
+    /// How many refused events the session has logged.
+    refusals_logged: Arc<AtomicUsize>,
+    /// Set on a routed session's table alone, for its drop.
+    _registration: Option<Registration>,
+}
+
+/// The client session a router opened a stream for: the router's certificate
+/// and everything its header states about the session, which the router
+/// repeats on each of the session's streams.
+///
+/// The session identifier alone would let two routers' sessions meet. The
+/// principal, the signed session's binding and the delegation keep streams
+/// with different authority apart, whatever identifier they carry.
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub(crate) struct RoutedSession {
+    router: [u8; 32],
+    session_id: [u8; 16],
+    principal: PrincipalId,
+    binding: Option<SessionBinding>,
+    delegation: Option<Vec<u8>>,
+}
+
+impl RoutedSession {
+    /// The session `header` names, or `None` if the router left the session
+    /// identifier zero. Such a stream shares with no other.
+    pub(crate) fn new(router: &ConnectedRouter, header: &StreamOpenHeader) -> Option<Self> {
+        (header.session_id != [0; 16]).then_some(Self {
+            router: router.certificate,
+            session_id: header.session_id,
+            principal: header.principal,
+            binding: header.binding.clone(),
+            delegation: header.extensions.get(&EXTENSION_DELEGATION).cloned(),
+        })
+    }
+}
+
+type RoutedTables = HashMap<RoutedSession, Weak<Mutex<Delivered>>>;
+
+/// The tables of the routed sessions with a stream on this server. A table
+/// lasts as long as one of its session's streams.
+#[derive(Default)]
+pub(crate) struct RoutedSessions(Arc<Mutex<RoutedTables>>);
+
+impl RoutedSessions {
+    /// Joins a new stream to the other streams of `session`.
+    pub(crate) fn join(&self, session: RoutedSession) -> SessionIds {
+        let mut tables = self.0.lock().expect("routed sessions");
+        let table = match tables.get(&session).and_then(Weak::upgrade) {
+            Some(table) => table,
+            None => {
+                let table = Arc::new(Mutex::new(Delivered {
+                    _registration: Some(Registration {
+                        session: session.clone(),
+                        tables: Arc::downgrade(&self.0),
+                    }),
+                    ..Default::default()
+                }));
+                tables.insert(session, Arc::downgrade(&table));
+                table
+            }
+        };
+        drop(tables);
+        SessionIds::connect(table)
+    }
+}
+
+/// A table's entry in [`RoutedSessions`], removed when the table drops.
+struct Registration {
+    session: RoutedSession,
+    tables: Weak<Mutex<RoutedTables>>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Some(tables) = self.tables.upgrade()
+            && let Ok(mut tables) = tables.lock()
+            // A stream may have joined and registered a new table since the
+            // last one left this table.
+            && tables
+                .get(&self.session)
+                .is_some_and(|table| table.strong_count() == 0)
+        {
+            tables.remove(&self.session);
+        }
+    }
+}
+
+impl Default for SessionIds {
+    fn default() -> Self {
+        Self::connect(Default::default())
+    }
+}
+
+impl Drop for SessionIds {
+    fn drop(&mut self) {
+        if let Ok(mut table) = self.table.lock() {
+            table
+                .live
+                .retain(|(_, _, connection), _| *connection != self.connection);
+        }
+    }
 }
 
 /// Identifier provenance for a checked subscription head. Only the writer
@@ -94,18 +218,81 @@ impl MountIdentity {
     }
 }
 
+impl Delivered {
+    fn sent(&mut self, space: Identifier, id: Identifier) {
+        // Only one-shot results and receipts share the history budget.
+        const MAX_IDENTIFIERS: usize = 65_536;
+        let key = (space, id);
+        if self.known.insert(key) {
+            self.order.push_back(key);
+            if self.order.len() > MAX_IDENTIFIERS {
+                self.known.remove(&self.order.pop_front().unwrap());
+            }
+        }
+    }
+
+    fn contains(&self, space: Identifier, id: Identifier) -> bool {
+        self.known.contains(&(space, id))
+            || self
+                .live
+                .range((space, 0, 0)..=(space, u32::MAX, u64::MAX))
+                .any(|(_, view)| view.contains(id))
+    }
+
+    /// Whether every identifier `value` names was sent to the session.
+    fn known(&self, space: Identifier, value: &Datum) -> bool {
+        let check = |v| self.known(space, v);
+        match &*value.value {
+            Value::Reference(Reference::Row(row) | Reference::Field { row, .. }) => {
+                self.contains(space, *row.id.as_bytes())
+            }
+            Value::Reference(Reference::ExternalInstance(target)) => {
+                target.0 != space && self.contains(target.0, *target.1.as_bytes())
+            }
+            Value::Reference(Reference::Handle(id)) => self.contains(space, *id.as_bytes()),
+            Value::Record(fields) => fields.values().all(check),
+            Value::Array(items) | Value::Set(items) => items.iter().all(check),
+            Value::Some(item) | Value::Union { payload: item, .. } => check(item),
+            Value::Map(entries) => entries.iter().all(|(k, v)| check(k) && check(v)),
+            _ => true,
+        }
+    }
+}
+
 impl SessionIds {
+    fn connect(table: Arc<Mutex<Delivered>>) -> Self {
+        let connection = {
+            let mut table = table.lock().expect("session identifiers");
+            table.connections += 1;
+            table.connections
+        };
+        Self { connection, table }
+    }
+
+    /// The session's count of logged refusals, for a caller to read and raise
+    /// without the table's lock.
+    pub(crate) fn refusals_logged(&self) -> Arc<AtomicUsize> {
+        self.table().refusals_logged.clone()
+    }
+
+    fn table(&self) -> MutexGuard<'_, Delivered> {
+        self.table.lock().expect("session identifiers")
+    }
+
     pub(crate) fn mount(&mut self, space: Identifier, mut head: MountIdentity) {
+        let mut table = self.table();
         if let Some((actual, instance)) = head.target
             && actual == space
         {
             head.view.instance = Some(instance);
-            self.sent(space, instance);
+            table.sent(space, instance);
         }
         for id in head.delivered {
-            self.sent(space, id);
+            table.sent(space, id);
         }
-        self.live.insert((space, head.sub_id), head.view);
+        table
+            .live
+            .insert((space, head.sub_id, self.connection), head.view);
     }
 
     /// Records identifier provenance on reconnect. Equal counters do not
@@ -120,15 +307,7 @@ impl SessionIds {
 
     /// Records a released identifier only on the session that received it.
     pub fn sent(&mut self, space: Identifier, id: Identifier) {
-        // Only one-shot results and receipts share the history budget.
-        const MAX_IDENTIFIERS: usize = 65_536;
-        let key = (space, id);
-        if self.known.insert(key) {
-            self.order.push_back(key);
-            if self.order.len() > MAX_IDENTIFIERS {
-                self.known.remove(&self.order.pop_front().unwrap());
-            }
-        }
+        self.table().sent(space, id);
     }
 
     pub fn resolved(&mut self, result: &Resolved) {
@@ -139,19 +318,16 @@ impl SessionIds {
             ..
         } = result
         {
-            self.sent(*space, *entity);
+            let mut table = self.table();
+            table.sent(*space, *entity);
             if let Kind::OwnedRow { instance } = kind {
-                self.sent(*space, *instance);
+                table.sent(*space, *instance);
             }
         }
     }
 
     pub fn contains(&self, space: Identifier, id: Identifier) -> bool {
-        self.known.contains(&(space, id))
-            || self
-                .live
-                .range((space, 0)..=(space, u32::MAX))
-                .any(|(_, view)| view.contains(id))
+        self.table().contains(space, id)
     }
 
     /// Provisional owners are validated against predecessor receipts by the
@@ -164,8 +340,9 @@ impl SessionIds {
         let Ok(space) = Identifier::try_from(event.space.as_slice()) else {
             return false;
         };
+        let table = self.table();
         let known =
-            |bytes: &[u8]| Identifier::try_from(bytes).is_ok_and(|id| self.contains(space, id));
+            |bytes: &[u8]| Identifier::try_from(bytes).is_ok_and(|id| table.contains(space, id));
         if (!installed && !known(&event.instance))
             || event
                 .owning_row
@@ -184,7 +361,7 @@ impl SessionIds {
         };
         if !inputs
             .iter()
-            .all(|((row, _), v)| self.contains(space, *row.id.as_bytes()) && self.known(space, v))
+            .all(|((row, _), v)| table.contains(space, *row.id.as_bytes()) && table.known(space, v))
         {
             return false;
         }
@@ -192,25 +369,7 @@ impl SessionIds {
             return true;
         }
         Core::pending_arguments(&event.arguments, &label)
-            .is_some_and(|args| self.known(space, &args))
-    }
-
-    fn known(&self, space: Identifier, value: &Datum) -> bool {
-        let check = |v| self.known(space, v);
-        match &*value.value {
-            Value::Reference(Reference::Row(row) | Reference::Field { row, .. }) => {
-                self.contains(space, *row.id.as_bytes())
-            }
-            Value::Reference(Reference::ExternalInstance(target)) => {
-                target.0 != space && self.contains(target.0, *target.1.as_bytes())
-            }
-            Value::Reference(Reference::Handle(id)) => self.contains(space, *id.as_bytes()),
-            Value::Record(fields) => fields.values().all(check),
-            Value::Array(items) | Value::Set(items) => items.iter().all(check),
-            Value::Some(item) | Value::Union { payload: item, .. } => check(item),
-            Value::Map(entries) => entries.iter().all(|(k, v)| check(k) && check(v)),
-            _ => true,
-        }
+            .is_some_and(|args| table.known(space, &args))
     }
 }
 
@@ -621,6 +780,10 @@ impl Visible {
                 self.edits(&mut input, delivered)?;
                 continue;
             }
+            if tag == 4 {
+                delivered.extend(commonfabric_core_abi::resolve::session_rows(&mut input)?);
+                continue;
+            }
             let key = (Source::Relation(input.u32()?), input.fixed()?);
             self.remove(key);
             if tag == 1 {
@@ -655,8 +818,9 @@ impl Visible {
 
 impl SessionIds {
     pub(crate) fn target(&mut self, space: Identifier, sub: u32, instance: Identifier) {
-        self.sent(space, instance);
-        if let Some(view) = self.live.get_mut(&(space, sub)) {
+        let mut table = self.table();
+        table.sent(space, instance);
+        if let Some(view) = table.live.get_mut(&(space, sub, self.connection)) {
             view.instance = Some(instance);
         }
     }
@@ -667,17 +831,18 @@ impl SessionIds {
         sub: u32,
         inputs: BTreeSet<Identifier>,
     ) {
-        if let Some(view) = self.live.get_mut(&(space, sub)) {
+        if let Some(view) = self.table().live.get_mut(&(space, sub, self.connection)) {
             view.inputs = inputs;
         }
     }
 
     pub(crate) fn end(&mut self, space: Identifier, sub: u32) {
-        self.live.remove(&(space, sub));
+        self.table().live.remove(&(space, sub, self.connection));
     }
 
     pub(crate) fn once(&mut self, space: Identifier, first: &crate::protocol::FirstMessage) {
         use commonfabric_core_abi::resolve::{released_mounts, released_rows};
+        let mut table = self.table();
         for ids in [
             released_mounts(&first.dictionaries.identifiers, false),
             released_rows(&first.rows, false),
@@ -687,12 +852,12 @@ impl SessionIds {
         .flatten()
         {
             for id in ids {
-                self.sent(space, id);
+                table.sent(space, id);
             }
         }
     }
 
-    /// The socket records only deliveries selected for transmission, after
+    /// The connection records only deliveries selected for transmission, after
     /// backpressure has discarded superseded frames.
     pub(crate) fn delivery(&mut self, space: Identifier, message: &crate::protocol::ServerMessage) {
         self.batch(space, message, &[]);
@@ -712,6 +877,7 @@ impl SessionIds {
                 self.mount(space, MountIdentity::new(m));
             }
             ServerMessage::Frame(m) => {
+                let mut session = self.table();
                 let table = &m.dictionaries.identifiers;
                 // A directory delivery with one range covering the whole
                 // policy table has the same window offsets as an unsliced
@@ -731,7 +897,11 @@ impl SessionIds {
                     .flatten();
                 let mut delivered = Vec::new();
                 for (index, delta) in m.deltas.iter().enumerate() {
-                    if let Some(view) = self.live.get_mut(&(space, delta.sub_id)) {
+                    if let Some(view) =
+                        session
+                            .live
+                            .get_mut(&(space, delta.sub_id, self.connection))
+                    {
                         if m.deltas.len() == 1
                             && delta.request_id.is_none()
                             && let Some(mounts) = &mounts
@@ -772,17 +942,17 @@ impl SessionIds {
                     }
                 }
                 for id in delivered {
-                    self.sent(space, id);
+                    session.sent(space, id);
                 }
                 for reply in &m.replies {
                     if let Outcome::Receipt(receipt) = &reply.kind
                         && let Disposition::Committed { minted, result, .. } = &receipt.disposition
                     {
                         for row in minted {
-                            self.sent(space, row.id);
+                            session.sent(space, row.id);
                         }
                         if let Shown::Value(call::Value::Ref(id)) = result {
-                            self.sent(space, *id);
+                            session.sent(space, *id);
                         }
                     }
                 }
@@ -829,7 +999,7 @@ mod visibility_tests {
         let ranges = [10..26, 26..42];
         let mut view = Visible::default();
         view.compact(&table, &ranges);
-        ids.live.insert((space, 1), view);
+        ids.table().live.insert((space, 1, 1), view);
         // The new checked head changes one child without advancing either cursor.
         table[26] = 1;
         let mut view = Visible::default();
@@ -843,7 +1013,8 @@ mod visibility_tests {
                 delivered: vec![],
             },
         );
-        let live = ids.live.get_mut(&(space, 1)).unwrap();
+        let mut table_guard = ids.table();
+        let live = table_guard.live.get_mut(&(space, 1, 1)).unwrap();
         table[10] = 2;
         assert_eq!(live.compact(&table, &ranges), None);
         assert_eq!(live.compact(&table, &ranges), Some(vec![]));
@@ -874,6 +1045,35 @@ mod visibility_tests {
     }
 
     #[test]
+    fn a_returned_session_value_names_its_rows_and_hides_no_other_row() {
+        let (chosen, stored) = ([5; 32], [6; 32]);
+        // One value without a label or a reference table, for one event.
+        let mut result = 1u32.to_le_bytes().to_vec();
+        result.push(8);
+        result.extend([3; 32]);
+        for word in [1u32, 2, 4] {
+            result.extend(word.to_le_bytes());
+        }
+        result.extend([0, 1, 6]);
+        result.extend(chosen);
+        result.extend([0; 8]);
+        // A stored row without fields follows in the same delta.
+        let mut delta = 2u32.to_le_bytes().to_vec();
+        delta.push(4);
+        delta.extend((result.len() as u32).to_le_bytes());
+        delta.extend(result);
+        delta.push(0);
+        delta.extend(7u32.to_le_bytes());
+        delta.extend(stored);
+        delta.extend([0; 18]);
+        let mut view = Visible::default();
+        let mut delivered = vec![];
+        view.apply(&delta, true, &mut delivered).unwrap();
+        assert_eq!(delivered, [chosen, stored]);
+        assert!(view.contains(stored));
+    }
+
+    #[test]
     fn directory_delivery_reuses_windows_only_for_one_complete_matching_policy() {
         // One policy with empty access, bindings and floors, one mounted
         // instance with no edits, and no inputs.
@@ -894,7 +1094,7 @@ mod visibility_tests {
 
         let space = [3; 32];
         let mut ids = SessionIds::default();
-        ids.live.insert((space, 7), Visible::default());
+        ids.table().live.insert((space, 7, 1), Visible::default());
         let mut frame = FrameMessage {
             seq: 2,
             dictionaries: Dictionaries {
@@ -918,7 +1118,7 @@ mod visibility_tests {
             )
         };
         assert!(deliver(&mut ids, &frame).is_none());
-        assert!(ids.live[&(space, 7)].mounts.contains(&instance));
+        assert!(ids.table().live[&(space, 7, 1)].mounts.contains(&instance));
         assert!(deliver(&mut ids, &frame).unwrap().identifiers.is_empty());
 
         // A new policy position retains the child but must send the new header.
@@ -940,7 +1140,7 @@ mod visibility_tests {
         other.dictionaries.identifiers[start + 44..start + 76].fill(5);
         assert!(deliver(&mut ids, &other).is_none());
         assert!(!ids.contains(space, [5; 32]));
-        assert!(ids.live[&(space, 7)].windows.is_empty());
+        assert!(ids.table().live[&(space, 7, 1)].windows.is_empty());
         assert!(deliver(&mut ids, &frame).is_none());
 
         // A partial range cannot establish a baseline for window references.
@@ -952,7 +1152,7 @@ mod visibility_tests {
                 .is_none()
         );
         assert!(!ids.contains(space, [5; 32]));
-        assert!(ids.live[&(space, 7)].windows.is_empty());
+        assert!(ids.table().live[&(space, 7, 1)].windows.is_empty());
         assert!(deliver(&mut ids, &frame).is_none());
     }
 
@@ -1119,5 +1319,143 @@ mod visibility_tests {
         ids.target(space, 1, instance);
         ids.end(space, 1);
         assert!(ids.contains(space, instance));
+    }
+
+    /// The header of a stream a router opens for a client session.
+    fn header() -> StreamOpenHeader {
+        StreamOpenHeader {
+            session_id: [1; 16],
+            principal: PrincipalId([2; 32]),
+            space: commonfabric_core_identity::MlDsa65Did::from_digest([3; 32]),
+            target_epoch: 1,
+            binding: None,
+            extensions: Default::default(),
+        }
+    }
+
+    fn router(certificate: u8) -> ConnectedRouter {
+        ConnectedRouter {
+            name: "router".into(),
+            certificate: [certificate; 32],
+        }
+    }
+
+    fn join(sessions: &RoutedSessions, header: &StreamOpenHeader) -> SessionIds {
+        sessions.join(RoutedSession::new(&router(1), header).unwrap())
+    }
+
+    #[test]
+    fn streams_of_a_routed_session_share_identifiers_and_keep_their_own_subscriptions() {
+        let (home, profile) = ([4; 32], [5; 32]);
+        let (instance, input) = ([6; 32], [7; 32]);
+        let sessions = RoutedSessions::default();
+        let mut first = join(&sessions, &header());
+        let mut second = join(
+            &sessions,
+            &StreamOpenHeader {
+                space: commonfabric_core_identity::MlDsa65Did::from_digest([8; 32]),
+                target_epoch: 9,
+                ..header()
+            },
+        );
+        first.sent(profile, instance);
+        assert!(second.contains(profile, instance));
+        assert!(Arc::ptr_eq(
+            &first.refusals_logged(),
+            &second.refusals_logged()
+        ));
+        assert!(!second.contains(home, instance));
+
+        // Both streams number a subscription to the same space alike.
+        let subscribed = |ids: &mut SessionIds, input| {
+            ids.table()
+                .live
+                .insert((home, 1, ids.connection), Visible::default());
+            ids.session_inputs(home, 1, [input].into());
+        };
+        subscribed(&mut first, input);
+        subscribed(&mut second, [8; 32]);
+        assert!(second.contains(home, input));
+        second.end(home, 1);
+        assert!(second.contains(home, input));
+        assert!(!first.contains(home, [8; 32]));
+
+        // A stream that closes takes its subscriptions with it and leaves the
+        // session's history to the others.
+        drop(first);
+        assert!(!second.contains(home, input));
+        assert!(second.contains(profile, instance));
+    }
+
+    #[test]
+    fn a_routed_sessions_identifiers_end_with_its_last_stream() {
+        let (space, id) = ([4; 32], [5; 32]);
+        let sessions = RoutedSessions::default();
+        let mut first = join(&sessions, &header());
+        let second = join(&sessions, &header());
+        first.sent(space, id);
+        drop(first);
+        assert!(join(&sessions, &header()).contains(space, id));
+        drop(second);
+        assert!(sessions.0.lock().unwrap().is_empty());
+        let reopened = join(&sessions, &header());
+        assert!(!reopened.contains(space, id));
+        assert_eq!(sessions.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn streams_with_different_authority_never_share_identifiers() {
+        let (space, id) = ([4; 32], [5; 32]);
+        let key = commonfabric_core_identity::SigningKey::from_seed(&[1; 32]);
+        let binding = |anchor| {
+            Some(SessionBinding {
+                slot: 0,
+                anchor,
+                render_validity_ms: 1,
+                public_key: Box::new(*key.public_key()),
+            })
+        };
+        let base = StreamOpenHeader {
+            binding: binding([1; 32]),
+            ..header()
+        };
+        let sessions = RoutedSessions::default();
+        let mut ids = join(&sessions, &base);
+        ids.sent(space, id);
+        assert!(join(&sessions, &base).contains(space, id));
+
+        let mut delegated = base.clone();
+        delegated.extensions.insert(EXTENSION_DELEGATION, vec![1]);
+        for other in [
+            StreamOpenHeader {
+                session_id: [2; 16],
+                ..base.clone()
+            },
+            StreamOpenHeader {
+                principal: PrincipalId([3; 32]),
+                ..base.clone()
+            },
+            StreamOpenHeader {
+                binding: binding([2; 32]),
+                ..base.clone()
+            },
+            StreamOpenHeader {
+                binding: None,
+                ..base.clone()
+            },
+            delegated,
+        ] {
+            assert!(!join(&sessions, &other).contains(space, id));
+        }
+        // The other router's certificate has the same name.
+        let other_router = RoutedSession::new(&router(2), &base).unwrap();
+        assert!(!sessions.join(other_router).contains(space, id));
+
+        // A zero session identifier does not say which session it means.
+        let unnamed = StreamOpenHeader {
+            session_id: [0; 16],
+            ..base
+        };
+        assert!(RoutedSession::new(&router(1), &unnamed).is_none());
     }
 }

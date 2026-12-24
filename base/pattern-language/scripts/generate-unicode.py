@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from urllib.request import urlopen
 
-VERSION = "17.0.0"
+VERSION = "18.0.0"
 SOURCE = f"https://www.unicode.org/Public/{VERSION}/ucd/"
 SINGLE_CHARACTER = {"Han", "Hiragana", "Katakana", "Thai", "Lao", "Khmer", "Myanmar"}
 

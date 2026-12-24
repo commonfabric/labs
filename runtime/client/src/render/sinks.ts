@@ -3,6 +3,7 @@ import { isPlainObject } from "@commonfabric/js-values/types";
 import { refusedDeclaration, writeStyle } from "./css.ts";
 import type { DomElement, DomNode } from "./dom.ts";
 import type { SinkClass } from "./ir.ts";
+import { svgTags, updateGeometry } from "./svg.ts";
 
 /**
  * A policy-tagged string minted exclusively by the core ABI or boundary
@@ -77,7 +78,10 @@ interface Writer {
   /** Releases resources held by the sink. */
   readonly dispose?: () => void;
 
-  /** Names the declaration a style sink refuses, as `refusedDeclaration()`. */
+  /**
+   * Names what the sink refuses: a style declaration, as
+   * `refusedDeclaration()`, or an attribute of a drawing.
+   */
   readonly refused?: (value: unknown, constant: boolean) => string | undefined;
 }
 
@@ -97,8 +101,65 @@ const URL_ATTRIBUTES = new Set([
   "usemap",
   "xlink:href",
 ]);
+/**
+ * Attributes a template can set on an HTML element, beyond the common ones.
+ * `*` stands for every HTML element. The plan verifier holds an equal list in
+ * `element-attributes.txt`.
+ */
+export const elementAttributes: ReadonlyMap<string, readonly string[]> =
+  new Map([
+    ["*", "dir lang".split(" ")],
+    ["a", "href".split(" ")],
+    ["audio", ["controls"]],
+    ["button", "disabled name placeholder type value".split(" ")],
+    ["img", ["alt"]],
+    [
+      "input",
+      "checked disabled name placeholder readonly required type value".split(
+        " ",
+      ),
+    ],
+    ["option", "disabled name placeholder selected type value".split(" ")],
+    ["progress", "max value".split(" ")],
+    [
+      "select",
+      "disabled multiple name placeholder required type value".split(" "),
+    ],
+    [
+      "textarea",
+      "disabled name placeholder readonly required rows type value".split(" "),
+    ],
+    ["time", "datetime".split(" ")],
+    ["video", ["controls"]],
+  ]);
+
+/** Listed attributes that are on whenever they are present. */
+const BOOLEAN_ATTRIBUTES = new Set([
+  "checked",
+  "controls",
+  "disabled",
+  "multiple",
+  "readonly",
+  "required",
+  "selected",
+]);
+const COMMON_ATTRIBUTES = new Set([
+  "class",
+  "id",
+  "role",
+  "slot",
+  "style",
+  "title",
+]);
+
+// The ARIA attributes here change how a screen reader presents elements
+// outside the one that carries them.
 const BLOCKED_ATTRIBUTES = new Set([
   "archive",
+  "aria-activedescendant",
+  "aria-flowto",
+  "aria-modal",
+  "aria-owns",
   "attributionsrc",
   "codebase",
   "http-equiv",
@@ -199,8 +260,15 @@ const componentProperties = new Map<string, readonly string[]>([
   ],
   [
     "cf-profile-badge",
-    "fallbackName noNavigate profile showName size variant".split(" "),
+    "fallbackName noNavigate person personAddress personPrincipal profile showName size variant"
+      .split(" "),
   ],
+  [
+    "cf-person-input",
+    "allowAddress excludeAddresses excludePrincipals includeSelf placeholder"
+      .split(" "),
+  ],
+  ["cf-people", "addresses max principals".split(" ")],
   ["cf-render", "cell variant".split(" ")],
   ["cf-resizable-handle", ["withHandle"]],
   [
@@ -233,6 +301,7 @@ const componentProperties = new Map<string, readonly string[]>([
       .split(" "),
   ],
   ["cf-theme", "theme".split(" ")],
+  ["cf-url-param", "name value".split(" ")],
   ["cf-vscroll", "fadeEdges flex showScrollbar snapToBottom".split(" ")],
   [
     "cf-vstack",
@@ -261,6 +330,14 @@ export function makeWriter(
   component: boolean,
   styleChanged?: (element: DomElement) => void,
 ): Writer {
+  if (
+    name !== undefined && svgTags.has((node as DomElement).localName)
+  ) {
+    return {
+      write: (value) => updateGeometry(node as DomElement, name, value),
+      refused: () => name,
+    };
+  }
   const writer = name !== undefined && sink.kind === "ComponentProperty"
     ? propertyWriter(node as DomElement, sink.property, registry, component)
     : { write: textOrAttributeWriter(node, name, sink) };
@@ -355,13 +432,9 @@ export function writeAttribute(
   sink?: "Attribute" | "Url",
 ): boolean {
   const lower = name.toLowerCase();
-  if (blockedAttribute(lower) || isFormDestination(element.localName, lower)) {
-    return false;
-  }
-  if (
-    element.localName === "a" &&
-    ["href", "target", "download", "ping", "rel"].includes(lower)
-  ) return false;
+  if (!acceptsAttribute(element.localName, lower)) return false;
+  // The link sinks bind the only destination an anchor has.
+  if (element.localName === "a" && lower === "href") return false;
   if (element.localName === "cf-markdown" && lower === "content") {
     if (typeof value !== "string") {
       element.removeAttribute("content");
@@ -374,7 +447,9 @@ export function writeAttribute(
     return sink !== "Url" && writeStyle(element, lower, value);
   }
   const url = URL_ATTRIBUTES.has(lower) || sink === "Url";
-  if (value === undefined) {
+  if (
+    value === undefined || (value === false && BOOLEAN_ATTRIBUTES.has(lower))
+  ) {
     element.removeAttribute(name);
     return true;
   }
@@ -387,6 +462,20 @@ export function writeAttribute(
   }
   element.setAttribute(name, text);
   return true;
+}
+
+/** Whether a template can set this lowercase attribute on an element. */
+function acceptsAttribute(tag: string, name: string): boolean {
+  if (blockedAttribute(name)) return false;
+  if (
+    COMMON_ATTRIBUTES.has(name) || name.startsWith("aria-") ||
+    name.startsWith("data-")
+  ) return true;
+  // Every other component value reaches a declared property.
+  if (tag.includes("-")) {
+    return tag === "cf-markdown" && name === "content";
+  }
+  return ["*", tag].some((key) => elementAttributes.get(key)?.includes(name));
 }
 
 function blockedAttribute(name: string): boolean {
@@ -462,7 +551,14 @@ function propertyWriter(
     component && (
       (element.localName === "cf-cell-link" && property === "$cell") ||
       (element.localName === "cf-profile-badge" &&
-        (property === "profile" || property === "$profile"))
+        (property === "profile" || property === "$profile" ||
+          property === "person" || property === "personPrincipal" ||
+          property === "personAddress")) ||
+      (element.localName === "cf-person-input" &&
+        (property === "excludePrincipals" ||
+          property === "excludeAddresses")) ||
+      (element.localName === "cf-people" &&
+        (property === "principals" || property === "addresses"))
     )
   ) {
     const binding = registry?.bindProperty?.(element, property);

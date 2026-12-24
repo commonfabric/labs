@@ -9,8 +9,10 @@ pub use codec::{
     Bytes, CodecError, Component, DecodeError, FlowCheckLimits, Number, decode_executable,
     decode_executable_located, decode_flow_check, decode_flow_check_with_limits,
     decode_hashed_executable, decode_plan, encode_executable, encode_flow_check, encode_plan,
-    executable_hash, plan_hash, template_hash, transformation_binding,
+    executable_hash, executable_lineage, plan_hash, template_hash, transformation_binding,
 };
+#[cfg(feature = "measure")]
+pub use codec::{DECODES, UNREADABLE};
 
 // A field can specify a reader that applies a tighter limit to its wire type.
 macro_rules! read_field {
@@ -143,16 +145,22 @@ macro_rules! identifiers {
 mod codec;
 mod exchange;
 mod function;
+mod json;
 mod map;
 mod policy;
 mod query;
+#[cfg(not(target_arch = "wasm32"))]
+mod search;
 mod template;
 
 pub use exchange::*;
 pub use function::*;
+pub use json::JsonError;
 pub use map::{PlanKeys, PlanMap, PlanSet, PlanTable, first_duplicate, stable_sort_by};
 pub use policy::*;
 pub use query::*;
+#[cfg(not(target_arch = "wasm32"))]
+pub use search::{ComputedTextSearch, StoredTextSearch};
 pub use template::*;
 
 identifiers!(u32;
@@ -254,7 +262,7 @@ tagged! {
         22 => UnavailableReason,
         23 => Vector { source: VectorSource },
         // Tag 24 is reserved.
-        25 => FunctionLocal { ty: FunctionType },
+        25 => Null,
         26 => Blob,
     }
 }
@@ -410,22 +418,12 @@ impl RelationDef {
     /// while pure confidentiality floors are enforced locally against the
     /// server-delivered browser policy.
     pub fn session_local(&self, policies: &PlanTable<PolicyId, PolicyDef>) -> bool {
-        let local_floor = |id: Option<PolicyId>| {
-            id.is_none_or(|id| {
-                policies.get(&id).is_some_and(|def| {
-                    def.integrity == IntegrityExpr::None
-                        && def.authorship.is_none()
-                        && def.represented_principal.is_none()
-                        && def.authorized_writers.is_none()
-                        && def.confidentiality.clauses.iter().all(|clause| {
-                            clause
-                                .alternatives
-                                .iter()
-                                .all(|atom| atom.kind != atom_kind::MODULE_POLICY)
-                        })
-                })
-            })
-        };
+        self.session_local_with(|id| policies.get(&id).is_some_and(PolicyDef::session_local))
+    }
+
+    /// Applies `session_local` with the caller's answer for each policy.
+    pub fn session_local_with(&self, local: impl Fn(PolicyId) -> bool) -> bool {
+        let local_floor = |id: Option<PolicyId>| id.is_none_or(&local);
         self.presence()
             || self.scope == Scope::PerSession
                 && self.policies.write_ceiling.is_none()
@@ -559,6 +557,38 @@ tagged! {
                       dot_all: bool, unicode: bool },
         2 => RegexSets { source: Text, global: bool, ignore_case: bool, multiline: bool,
                           dot_all: bool },
+        3 => Json { ty: TypeId, shape: JsonShape },
+    }
+}
+
+tagged! {
+    /// The JSON form of a type. It holds the field names and literal values
+    /// that the type table omits. Another shape is named by its constant,
+    /// which precedes this one.
+    JsonShape {
+        // Every value of a scalar or enum type, or of the type of `null`.
+        0 => Scalar,
+        // Only the listed values of a scalar type.
+        1 => Literals { values: Vec<Literal> },
+        2 => Array { element: ConstantId },
+        3 => Optional { value: ConstantId },
+        // Fields by record slot, in ascending order of their names.
+        4 => Record { fields: Vec<JsonField> },
+        // A JSON array with one element for each record slot.
+        5 => Tuple { elements: Vec<ConstantId> },
+        // The first case that has a scalar value reads it.
+        6 => Union { cases: Vec<ConstantId> },
+        // Records that a required string field tells apart.
+        7 => Tagged { tag: Text, cases: Vec<ConstantId> },
+        // Case 0 of the type is `null`, and case 1 has this shape.
+        8 => Nullable { value: ConstantId },
+    }
+}
+
+record! {
+    JsonField {
+        name: Text,
+        shape: ConstantId,
     }
 }
 
@@ -590,7 +620,7 @@ impl Constant {
                 multiline,
                 dot_all,
             } => (source, global, ignore_case, multiline, dot_all, false, true),
-            Self::Value { .. } => return None,
+            Self::Value { .. } | Self::Json { .. } => return None,
         };
         let flags = [
             (b'g', *global),
@@ -628,6 +658,7 @@ tagged! {
         16 => Some { value: Box<Literal> },
         17 => Vector { origin: VectorOrigin, components: Vec<Component> },
         // Tag 18 is reserved.
+        19 => Null,
     } validate validate_record_fields
 }
 
@@ -788,6 +819,11 @@ pub struct InterfaceDef {
     pub index_reads: PlanMap<QueryId, IndexRead>,
     pub module_policies: PlanMap<[u8; 32], ModulePolicy>,
     pub transformations: PlanMap<FunctionId, Transformation>,
+    /// Field names are local to each record type. Consumers use the names
+    /// to translate a structural subset between independent plans.
+    pub record_names: PlanMap<TypeId, Vec<Text>>,
+    /// Each row contributes an element, including when there are zero rows.
+    pub sequences: PlanKeys<ViewId>,
     pub outputs: PlanTable<ViewId, ExportOutput>,
     pub queries: PlanMap<ExportQueryId, ExportQuery>,
     pub verbs: PlanTable<VerbId, ExportVerb>,
@@ -803,6 +839,8 @@ pub struct InterfaceDef {
     pub text_exports: PlanMap<ViewId, InputId>,
     /// Instance arguments that bind a verb to the captured occurrence.
     pub verb_captures: PlanMap<SubPlanUseId, PlanMap<InputId, VerbCapture>>,
+    /// The export that supplies each member input of a mounted child.
+    pub member_inputs: PlanMap<InputId, MemberInput>,
     /// Integrity checks on referenced event data, before dispatch.
     pub member_requirements: PlanMap<HandlerId, PlanMap<FieldId, MemberRequirement>>,
     /// Trusted gestures required for the exact event at handler admission.
@@ -841,6 +879,13 @@ pub struct InterfaceDef {
     pub relation_work_sites: PlanMap<SiteId, WorkCounts>,
 }
 
+impl MinimumInterface {
+    /// The web presentation also has a query declaration, with no caller argument.
+    pub fn has_member_queries(&self) -> bool {
+        self.queries.values().any(|q| !q.parameters.is_empty())
+    }
+}
+
 impl InterfaceDef {
     /// A declaration of any kind prevents lookup of the same member downstream.
     pub fn declares_member(&self, name: &ExportName) -> bool {
@@ -857,7 +902,99 @@ impl InterfaceDef {
     }
 }
 
+/// Whether the rows that a collection starts with can hold this type. It is a
+/// plain scalar, or one that can also be `null`.
+pub fn is_plain_scalar(types: &[TypeDef], ty: TypeId) -> bool {
+    let scalar = |ty: TypeId| {
+        matches!(
+            types.get(ty.0 as usize),
+            Some(TypeDef::Bool | TypeDef::String | TypeDef::Number | TypeDef::Enum { .. })
+        )
+    };
+    let null = |ty: TypeId| matches!(types.get(ty.0 as usize), Some(TypeDef::Null));
+    match types.get(ty.0 as usize) {
+        Some(TypeDef::Union { cases }) => {
+            cases.len() == 2
+                && cases.values().any(|&case| null(case))
+                && cases.values().any(|&case| scalar(case))
+        }
+        _ => scalar(ty),
+    }
+}
+
 impl ExecutablePlan {
+    /// Whether every value of the type is self-contained data, with no
+    /// reference, file, vector or function inside it.
+    pub fn is_data(&self, ty: TypeId) -> bool {
+        let mut seen = PlanKeys::new();
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
+            match self.types.get(ty.0 as usize) {
+                Some(
+                    TypeDef::Bool
+                    | TypeDef::Number
+                    | TypeDef::Int
+                    | TypeDef::Decimal { .. }
+                    | TypeDef::String
+                    | TypeDef::Bytes
+                    | TypeDef::Principal
+                    | TypeDef::Time
+                    | TypeDef::Date
+                    | TypeDef::Null
+                    | TypeDef::Enum { .. },
+                ) => {}
+                Some(TypeDef::Record { fields }) => {
+                    pending.extend(fields.values().map(|field| field.ty));
+                }
+                Some(TypeDef::Union { cases }) => pending.extend(cases.values().copied()),
+                Some(
+                    TypeDef::Array { element: inner }
+                    | TypeDef::Set { element: inner }
+                    | TypeDef::Optional { value: inner },
+                ) => pending.push(*inner),
+                Some(TypeDef::Map { key, value }) => pending.extend([*key, *value]),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Returns the row type of a type that stands for the rows of a list.
+    pub fn row_list(&self, ty: TypeId) -> Option<TypeId> {
+        let def = |ty: TypeId| self.types.get(ty.0 as usize);
+        let kind = match def(ty)? {
+            TypeDef::Array { element } => def(*element)?,
+            collection => collection,
+        };
+        match (def(ty)?, kind) {
+            (
+                TypeDef::Array { .. },
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { row_type },
+                },
+            )
+            | (
+                TypeDef::Reference { .. },
+                TypeDef::Reference {
+                    kind: RefKind::Collection { row_type },
+                },
+            ) => Some(*row_type),
+            _ => None,
+        }
+    }
+
+    /// Returns the row type of an input that stands for a stored list. A list
+    /// that the instance keeps itself has a default.
+    pub fn list_input(&self, input: InputId) -> Option<TypeId> {
+        let input = self.inputs.get(&input)?;
+        let array = matches!(self.types.get(input.ty.0 as usize)?, TypeDef::Array { .. });
+        self.row_list(input.ty)
+            .filter(|_| !array || input.default.is_some())
+    }
+
     /// A linked provider uses its local contract ID for the member's empty
     /// row. Only this private list can embed the named web root directly.
     pub fn web_member_template(&self, id: ViewId) -> Option<TemplateId> {
@@ -980,6 +1117,15 @@ impl Wire for InterfaceDef {
             self.delegate_mount.write(writer)?;
         } else if self.delegate_mount.is_some() {
             return Err(CodecError::InvalidInteger);
+        }
+        if !self.record_names.is_empty() || !self.sequences.is_empty() {
+            writer.tag(0xf2)?;
+            self.record_names.write(writer)?;
+            self.sequences.write(writer)?;
+        }
+        if !self.member_inputs.is_empty() {
+            writer.tag(0xf1)?;
+            self.member_inputs.write(writer)?;
         }
         Ok(())
     }
@@ -1114,6 +1260,21 @@ impl Wire for InterfaceDef {
             interface.delegate = Some(Wire::read(reader)?);
             interface.delegate_mount = Wire::read(reader)?;
         }
+        if reader.peek_tag() == Some(0xf2) {
+            reader.tag()?;
+            interface.record_names = Wire::read(reader)?;
+            interface.sequences = Wire::read(reader)?;
+            if interface.record_names.is_empty() && interface.sequences.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xf1) {
+            reader.tag()?;
+            interface.member_inputs = Wire::read(reader)?;
+            if interface.member_inputs.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
         Ok(interface)
     }
 }
@@ -1122,6 +1283,13 @@ record! {
     MemberSetter {
         field: ExportFieldId,
         verb: ContractVerb,
+    }
+}
+
+record! {
+    MemberInput {
+        instance: InputId,
+        export: ExportFieldId,
     }
 }
 

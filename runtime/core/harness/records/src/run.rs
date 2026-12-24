@@ -93,8 +93,8 @@ pub enum Boundary {
     /// The caller.
     Caller,
     /// The run itself: it ended at a limit, it ended while it owed
-    /// something, or every attempt of a model request came back empty
-    /// (AGENT-10, AGENT-15, AGENT-17).
+    /// something, or its model answered with nothing (AGENT-10, AGENT-15,
+    /// AGENT-17).
     Run,
 }
 
@@ -371,6 +371,23 @@ pub struct Cut {
     pub whole_bytes: u64,
 }
 
+impl Cut {
+    /// The text a view is cut from: its text, a blank line, and its fields.
+    pub fn whole(text: String, fields: Option<&Value>) -> String {
+        match fields {
+            None => text,
+            Some(fields) if text.is_empty() => fields.to_string(),
+            Some(fields) => format!("{text}\n\n{fields}"),
+        }
+    }
+
+    /// The text a cut view ends with. It is not counted in `shown_bytes`.
+    pub fn note(&self) -> String {
+        let (shown, whole) = (self.shown_bytes, self.whole_bytes);
+        format!("\n[The output was cut: {shown} of its {whole} bytes are shown.]")
+    }
+}
+
 /// A model view as the model was shown it: with a handle at each referent
 /// and no identifier (AGENT-32).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -394,6 +411,11 @@ pub struct ShownView {
 
 /// The fixed text of a withheld outcome's view (AGENT-27).
 pub const WITHHELD_TEXT: &str = "The outcome is withheld from this conversation.";
+
+/// What a view's text ends with for each attachment that is left out of it
+/// (AGENT-48).
+pub const ATTACHMENT_DROPPED: &str =
+    "\n[An attachment is not shown: its type or its size is outside the bounds of this session.]";
 
 /// What a withheld outcome's view holds after [`WITHHELD_TEXT`] where the
 /// session holds the value: the text before the value's handle, and the text

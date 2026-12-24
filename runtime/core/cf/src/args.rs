@@ -116,9 +116,23 @@ pub struct View {
     pub after: Option<String>,
     #[arg(long, value_delimiter = ',')]
     pub projection: Option<Vec<u32>>,
+    /// Print declared field names and string literal values in edits
+    #[arg(long)]
+    pub named: bool,
     /// ABI view parameters in hex
     #[arg(long)]
     pub parameters: Option<String>,
+}
+
+#[derive(Args, Clone, Copy)]
+pub struct SessionOptions {
+    /// Start without a connection, and replace one that is lost. Requires a
+    /// pinned deployment
+    #[arg(long)]
+    pub recover: bool,
+    /// Let the host relay a person's decision about a reviewed action
+    #[arg(long)]
+    pub relay_review: bool,
 }
 
 #[derive(Args)]
@@ -144,8 +158,9 @@ pub enum Delegation {
     Issue {
         home: String,
         delegate: String,
-        /// Absolute Unix time in milliseconds for a device or agent link
-        #[arg(long, required_unless_present = "no_expiry")]
+        /// Absolute Unix time in milliseconds for a device or agent link.
+        /// An agent link lasts 30 days by default.
+        #[arg(long, required_unless_present_any = ["no_expiry", "acts_for"])]
         expires: Option<u64>,
         /// Give a person full control of a new profile until revocation.
         /// Verify access before discarding the profile key.
@@ -165,6 +180,32 @@ pub enum Delegation {
     Revoke { home: String, id: String },
 }
 
+/// One of the caller's own agent requests.
+#[derive(Args)]
+pub struct AgentRequest {
+    /// Request ID, as `cf agent ls` prints it
+    pub id: String,
+    /// The queue's instance address, for a request the home does not list
+    #[arg(long, value_hint = clap::ValueHint::Url)]
+    pub queue: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub enum Agent {
+    /// List your agent requests
+    Ls {
+        /// List your requests in this queue instance instead of the home's
+        #[arg(long, value_hint = clap::ValueHint::Url)]
+        queue: Option<String>,
+    },
+    /// Show one of your requests with its prompt, progress and result
+    Show(AgentRequest),
+    /// Stop a waiting or running request, for good
+    Cancel(AgentRequest),
+    /// Delete a completed or canceled request with its prompt and result
+    Remove(AgentRequest),
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Audience {
     Members,
@@ -182,14 +223,14 @@ pub struct Follow {
     #[command(flatten)]
     pub view: View,
     /// Release lineage in hex. Omit for view streaming or --standing
-    #[arg(requires_all=["source","publisher","mode","hold_ms"], conflicts_with_all=["standing","count","after","projection","parameters"])]
+    #[arg(requires_all=["source","publisher","mode","hold_ms"], conflicts_with_all=["standing","count","after","projection","parameters","named"])]
     pub lineage: Option<String>,
     #[arg(long, requires = "lineage")]
     pub source: Option<String>,
     #[arg(long, requires = "lineage")]
     pub publisher: Option<String>,
     /// Follow patterns brought in by reference
-    #[arg(long,requires_all=["mode","hold_ms"], conflicts_with_all=["count","after","projection","parameters"])]
+    #[arg(long,requires_all=["mode","hold_ms"], conflicts_with_all=["count","after","projection","parameters","named"])]
     pub standing: bool,
     #[arg(long)]
     pub mode: Option<Mode>,
@@ -256,7 +297,7 @@ pub struct Serve {
 
 #[derive(Args)]
 pub struct Dev {
-    /// Issue a one-day delegation to a local agent
+    /// Issue a delegation to a local agent
     #[arg(long)]
     pub agent: bool,
     #[arg(long, default_value_t = 8090)]
@@ -344,6 +385,9 @@ pub enum IndexCommand {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// List, read, cancel and remove your agent requests
+    #[command(subcommand)]
+    Agent(Agent),
     /// Share, find and take patterns through the pattern index
     Index(IndexArgs),
     /// Start a loopback server and set up the developer's home
@@ -417,7 +461,7 @@ pub enum Command {
     /// Read one window of a view
     Read(View),
     /// Multiplex JSON line requests over one signed connection
-    Session,
+    Session(SessionOptions),
     /// Stream a view, follow a publisher's lineage or record a standing follow
     Follow(Follow),
     /// Sign and publish the running compile

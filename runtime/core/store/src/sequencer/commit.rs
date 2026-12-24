@@ -1,8 +1,10 @@
 //! Applies one sequenced batch in the binding's durable write transaction.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
-use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash, decode_executable};
+use commonfabric_core_ir::plan::{
+    ExecutablePlan, Operator, PlanHash, QueryId, RelationId, decode_executable,
+};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
@@ -212,23 +214,26 @@ impl PreparedBatch {
         }
         if let Some(derive) = derive {
             derive.write_indexes(writer)?;
+        } else {
+            // No hook wrote the postings of the changed rows.
+            unpublish_searches(writer, report.changed.iter().map(|&(key, _)| key))?;
         }
         writer.space_changes.replace(settlement);
-        match plane {
-            PlaneApplication::None => {}
+        write_without_postings(writer, || match plane {
+            PlaneApplication::None => Ok(()),
             PlaneApplication::All(slot) => {
                 let write = slot.take().expect("plane writer checked at preparation");
-                write(writer, &self.plane_records)?;
+                write(writer, &self.plane_records)
             }
-            PlaneApplication::Replay(write, records) => write(writer, &records)?,
-        }
+            PlaneApplication::Replay(write, records) => write(writer, &records),
+        })?;
 
         if !self.classes.is_empty() {
             crate::labels::LabelStore::commit_classes(writer, &self.classes)
                 .map_err(|_| Error::Format("Cannot commit event label classes"))?;
         }
         let mut external_records = Vec::new();
-        let mut seen_externals = std::collections::BTreeSet::new();
+        let mut seen_externals = BTreeSet::new();
         for &target in &self.externals {
             let key = (target.space, *target.instance.as_bytes());
             if seen_externals.insert(key) {
@@ -400,6 +405,77 @@ pub(super) fn holds_head(
         && read("batch")? == positions.batch
         && read("generation")? == positions.generation
         && read("space_position")? == positions.space_position)
+}
+
+/// Runs an administrative write and unpublishes the text indexes over the
+/// relations whose rows it changes, because it writes no posting. The
+/// creation of an instance writes its starting rows this way.
+pub(super) fn write_without_postings<T>(
+    writer: &Writer<'_>,
+    write: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    writer.changed_relations.replace(Some(BTreeSet::new()));
+    let result = write()?;
+    let changed = writer.changed_relations.take().unwrap_or_default();
+    unpublish_searches(writer, changed)?;
+    Ok(result)
+}
+
+/// Unpublishes the text indexes over relations whose rows changed without
+/// their postings (SEARCH-17).
+fn unpublish_searches(
+    writer: &Writer<'_>,
+    changed: impl IntoIterator<Item = RelationKey>,
+) -> Result<()> {
+    let mut lineages = BTreeMap::<_, BTreeSet<_>>::new();
+    for key in changed {
+        lineages
+            .entry(key.lineage)
+            .or_default()
+            .insert(key.relation);
+    }
+    let mut plans = BTreeMap::new();
+    for (lineage, relations) in lineages {
+        writer.reset_text(lineage, |site| {
+            Ok(searched(writer.db(), &mut plans, site)?
+                .is_none_or(|relation| relations.contains(&relation)))
+        })?;
+    }
+    Ok(())
+}
+
+/// Finds the relation that a text index covers, which its query scans first.
+/// `site` is the part of the index's definition after the lineage. The
+/// result is absent for an executable or a query that cannot be read.
+fn searched(
+    db: &Database,
+    plans: &mut BTreeMap<[u8; 32], Option<ExecutablePlan>>,
+    site: &[u8],
+) -> Result<Option<RelationId>> {
+    let Some((&hash, query)) = site.split_first_chunk() else {
+        return Ok(None);
+    };
+    let plan = match plans.entry(hash) {
+        Entry::Occupied(plan) => plan.into_mut(),
+        Entry::Vacant(entry) => {
+            let bytes: Option<Vec<u8>> = db
+                .query(
+                    "SELECT executable FROM plans WHERE hash = ?",
+                    [hash],
+                    |row| row.get(0),
+                )?
+                .pop();
+            entry.insert(bytes.and_then(|bytes| decode_executable(&bytes).ok()))
+        }
+    };
+    let scan = plan.as_ref().and_then(|plan| {
+        let id = QueryId(u32::from_le_bytes(*query.first_chunk()?));
+        plan.queries.get(&id)?.nodes.first()
+    });
+    Ok(scan.and_then(|node| match node.operator {
+        Operator::Scan { relation } => Some(relation),
+        _ => None,
+    }))
 }
 
 /// Loads the relation catalog entry shared by row writes and index maintenance.

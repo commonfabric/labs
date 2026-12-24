@@ -5,10 +5,12 @@
 use super::{
     ExecSpaceCore,
     cursor::{self, check_loads},
+    lookups::Lookup,
 };
 use crate::{
     describe::Delivery,
-    directory::Peer,
+    directory::{Peer, application::ProviderExpiry},
+    plans::verified::PlanAsset,
     protocol::{Dictionaries, Positions, ReadOptions, ServerMessage, SubscribeMessage, call},
 };
 use commonfabric_core_exec::{
@@ -21,8 +23,8 @@ use commonfabric_core_exec::{
     eval::{Evaluator, constant_datum},
 };
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, ParameterSource, PlanHash, QueryId, RelationId, RuleId, RuleTrigger, ViewId,
-    ViewInput,
+    ExecutablePlan, ParameterSource, PlanHash, QueryId, RelationId, RuleId, SubPlanTarget,
+    TemplateNode, ViewId, ViewInput,
 };
 use commonfabric_core_kernel::LabelDictionary;
 use std::{
@@ -39,7 +41,7 @@ type Evaluation = (
 pub(crate) struct Window {
     pub lease: super::WindowLease,
     revision: u64,
-    pub plan: Arc<ExecutablePlan>,
+    pub plan: Arc<PlanAsset>,
     pub session_independent: bool,
     pub delivery: Option<Delivery>,
     pub recipient: Recipient,
@@ -56,7 +58,7 @@ impl ExecSpaceCore {
         &self,
         session: BrowserSession,
         hash: PlanHash,
-        plan: Arc<ExecutablePlan>,
+        plan: Arc<PlanAsset>,
         request: &mut SubscribeMessage,
         options: &ReadOptions,
         browser: bool,
@@ -355,6 +357,7 @@ impl Window {
             plans: vec![],
             settlements: vec![],
             deltas: vec![client::ConfirmedDelta {
+                session: vec![],
                 subscription: sub,
                 request_id: Some(request),
                 window: Some(window),
@@ -387,7 +390,9 @@ impl Window {
 /// A checked image before recipient-specific diffing, ID allocation and redaction.
 #[derive(Clone)]
 pub(crate) struct Rendered {
-    pub missing_requests: Vec<RuleId>,
+    pub missing_requests: Vec<crate::directory::application::Missing>,
+    /// The last whole second for which every input is current.
+    pub expiry: ProviderExpiry,
     pub mounted_membership: bool,
     pub pins: crate::exec_core::WindowTargets,
     pub policy: client::BrowserPolicy,
@@ -415,13 +420,7 @@ impl ReadFailure {
     ) -> bool {
         self.cause == commonfabric_core_exec::Refusal::Limit
             && self.bound.is_some()
-            && world.rows.iter().all(|(_, row)| {
-                row.fields
-                    .values()
-                    .map(|field| &field.label)
-                    .chain([&row.existence])
-                    .all(|label| labels.can_access_id(display, label) == Ok(true))
-            })
+            && world.visible(display, labels)
     }
 }
 
@@ -489,6 +488,7 @@ pub(crate) fn view_image(
 
 /// The wire contract and the physical demand are independent. A template
 /// with a bounded local list can use a cursor without a resident collection.
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) enum DeliveryKind {
     Rows,
     Indexed,
@@ -498,21 +498,22 @@ pub(crate) enum DeliveryKind {
 }
 
 fn reads_response(plan: &ExecutablePlan, view: ViewId, rule: RuleId) -> bool {
-    commonfabric_core_exec::outbox::native::input(plan, rule).is_some_and(|input| {
-        plan.views
-            .get(&view)
-            .is_some_and(|slot| slot.inputs.contains(&ViewInput::Binding { input }))
-    })
+    plan.reply(rule).is_some()
+        && plan.views.get(&view).is_some_and(|slot| {
+            slot.inputs.contains(&ViewInput::Relation {
+                relation: RelationId(rule.0),
+            })
+        })
 }
 
 pub(super) fn response_relations(
     plan: &ExecutablePlan,
     view: ViewId,
 ) -> impl Iterator<Item = RelationId> {
-    plan.rules.iter().filter_map(move |(&id, rule)| {
-        (matches!(rule.trigger, RuleTrigger::Demand { .. }) && reads_response(plan, view, id))
-            .then_some(RelationId(id.0))
-    })
+    plan.rules
+        .keys()
+        .filter(move |&&id| reads_response(plan, view, id))
+        .map(|id| RelationId(id.0))
 }
 
 pub(super) fn needs_responses(plan: &ExecutablePlan, view: ViewId) -> bool {
@@ -524,16 +525,41 @@ pub(super) fn needs_responses(plan: &ExecutablePlan, view: ViewId) -> bool {
 pub(crate) fn retain_requests(
     plan: &ExecutablePlan,
     visited: impl Iterator<Item = ViewId> + Clone,
-    missing: &mut Vec<RuleId>,
+    missing: &mut Vec<crate::directory::application::Missing>,
 ) {
-    missing.retain(|&id| visited.clone().any(|view| reads_response(plan, view, id)));
+    missing.retain(|asked| {
+        visited
+            .clone()
+            .any(|view| reads_response(plan, view, asked.rule))
+    });
+}
+
+/// Whether the templates of `plan` mount an instance: its view, or a pattern
+/// that a value chooses. `PlanAssets::mounts_instances` also looks at the parts.
+pub(crate) fn mounts_instances(plan: &ExecutablePlan) -> bool {
+    plan.templates.values().any(|template| {
+        client::projected::sites(&template.root)
+            .into_iter()
+            .any(|site| match site {
+                TemplateNode::MemberView { .. } => true,
+                TemplateNode::Application { sub_plan, .. } => matches!(
+                    plan.sub_plans[sub_plan].target,
+                    SubPlanTarget::Reference { .. }
+                ),
+                _ => false,
+            })
+    })
 }
 
 impl DeliveryKind {
+    /// Chooses how to deliver a view. `mounts_instances` says whether the page
+    /// or one of its parts can mount an instance that the page names.
     pub(crate) fn select(
         plan: &ExecutablePlan,
         request: &SubscribeMessage,
         projected: &BTreeMap<QueryId, commonfabric_core_exec::eval::indexed::SortedWindow>,
+        mounts_instances: bool,
+        part_lookups: &[Lookup],
     ) -> Self {
         use commonfabric_core_ir::plan::SinkClass;
         let view = ViewId(request.view);
@@ -560,13 +586,15 @@ impl DeliveryKind {
         // An entry template can bind several independent lists to the
         // viewer's controls. Keep session and provider state on its usual
         // route, and require an index window for every collection it reads.
+        // An index window cannot resolve what a part looks up.
         let single = plan.relations.len() == 1;
-        if (single
-            || root
-                && plan.rules.is_empty()
-                && plan.interface.text_editors.is_empty()
-                && plan.interface.reviewed_writers.is_empty()
-                && cursor::session_independent(plan))
+        if part_lookups.is_empty()
+            && (single
+                || root
+                    && plan.rules.is_empty()
+                    && plan.interface.text_editors.is_empty()
+                    && plan.interface.reviewed_writers.is_empty()
+                    && cursor::session_independent(plan))
             && plan
                 .templates
                 .values()
@@ -596,16 +624,20 @@ impl DeliveryKind {
         // directory window, including providers created after the queue
         // installed its plans and cross-space handles. Roots with collaborative
         // editors stay on the queue session so editor streams stay attached
-        // while member views resolve through `mounts::Windows`.
-        let member_view = plan.interface.requires.values().any(|contract| {
-            contract
-                .queries
-                .values()
-                .any(|query| query.name.current.index_key() == b"[UI]")
-        }) && plan.templates.values().any(|template| {
-            !commonfabric_core_exec::client::projected::sites(&template.root).is_empty()
-        });
-        if (member_view || plan.reads_member_exports()) && plan.interface.text_editors.is_empty() {
+        // while member views resolve through `mounts::Windows`. The directory
+        // evaluates a whole view after each change, so a page that names an
+        // instance and never mounts or reads it stays on the queue session too.
+        let member_view = mounts_instances
+            && plan.interface.requires.values().any(|contract| {
+                contract
+                    .queries
+                    .values()
+                    .any(|query| query.name.current.index_key() == b"[UI]")
+            });
+        let instance = part_lookups.iter().any(|lookup| lookup.instance);
+        if (member_view || instance || plan.reads_member_exports())
+            && plan.interface.text_editors.is_empty()
+        {
             Self::Directory
         } else {
             Self::Session
@@ -698,7 +730,7 @@ impl super::Worlds {
     pub(crate) fn project_window(
         &mut self,
         owner: Arc<()>,
-        installed: Arc<commonfabric_core_verify::InstalledPlan>,
+        installed: Arc<PlanAsset>,
         identity: Arc<commonfabric_core_ir::identity::SpaceIdentity>,
         mut labels: LabelDictionary,
         inputs: Inputs,
@@ -821,7 +853,7 @@ impl super::Worlds {
                 return Some(Err((ReadFailure { cause, bound: None }, false)));
             }
         }
-        if retain && world.projection_bytes() <= PAGE_BYTES {
+        if retain && world.member_queries.is_empty() && world.projection_bytes() <= PAGE_BYTES {
             if self.windows.len() == 4 {
                 self.windows.pop_front();
             }
@@ -836,3 +868,6 @@ impl super::Worlds {
         Some(Ok(image))
     }
 }
+
+#[cfg(test)]
+mod tests;
