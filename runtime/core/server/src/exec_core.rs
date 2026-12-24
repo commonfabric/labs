@@ -77,6 +77,7 @@ pub(crate) use projection::restore_editor;
 mod provider;
 pub(crate) use provider::{Handles, Provider, wished_handles};
 mod text;
+pub(crate) use text::Checked;
 pub(crate) use text::PublishedText;
 #[cfg(test)]
 pub(crate) use text::tests::{assert_matches_scan, search_plan};
