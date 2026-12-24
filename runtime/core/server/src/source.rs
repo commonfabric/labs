@@ -6,6 +6,9 @@ pub mod succession;
 pub(crate) mod wire;
 
 pub use lower::NativeEmitter;
+#[doc(hidden)]
+#[cfg(feature = "measure")]
+pub use lower::other_compiler;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -74,6 +77,8 @@ pub enum SaveError {
     InvalidSource,
     LockConflict,
     SourceChanged,
+    /// The installation did not fit in one commit (STORE-83).
+    TooLarge,
     Store(binding::Error),
 }
 
@@ -164,18 +169,7 @@ impl<'a> PatternService<'a> {
             32,
         )?;
         let stored = source.await.map_err(|_| SaveError::Busy)??;
-        let bundle = decode_bundle(&stored)?;
-        if bundle.lock.is_none() {
-            return Err(SaveError::InvalidSource);
-        }
-        let request = CompileRequest {
-            entry: bundle.entry,
-            modules: bundle.modules,
-            lock: bundle.lock,
-            edits: Default::default(),
-            lock_mode: LockMode::Check,
-            limits: Default::default(),
-        };
+        let request = stored_request(&stored)?;
         let frame = request.encode().map_err(|_| SaveError::InvalidSource)?;
         self.compile_and_install(actor, &frame, Some((hash, stored.bundle_hash)))
             .await
@@ -337,6 +331,11 @@ impl PatternCommand {
                     }
                 };
                 match sequencer.save_source(install, core.pattern_image()) {
+                    Ok(report) if report.refused > 0 => {
+                        // The refused event is still a batch of its own.
+                        core.pattern_committed();
+                        let _ = reply.send(Err(SaveError::TooLarge));
+                    }
                     Ok(report) => {
                         core.pattern_committed();
                         let [(_, commonfabric_core_store::log::EventOutcome::Accepted(digest))] =
@@ -383,6 +382,50 @@ impl PatternCommand {
 
 fn read(store: &Store, hash: PlanHash) -> Result<StoredSourceBundle, SaveError> {
     store.source_bundle(hash)?.ok_or(SaveError::NoSource)
+}
+
+/// The request that compiles a stored bundle again with its stored lock
+/// (LIFE-61). A bundle without a lock is refused, because a fresh lock would
+/// give its declarations other identifiers.
+pub(crate) fn stored_request(stored: &StoredSourceBundle) -> Result<CompileRequest, SaveError> {
+    let bundle = decode_bundle(stored)?;
+    if bundle.lock.is_none() {
+        return Err(SaveError::InvalidSource);
+    }
+    Ok(CompileRequest {
+        entry: bundle.entry,
+        modules: bundle.modules,
+        lock: bundle.lock,
+        edits: Default::default(),
+        lock_mode: LockMode::Check,
+        limits: Default::default(),
+    })
+}
+
+/// Compiles a stored bundle again and returns the version of the compiler if
+/// the entry pattern's plan is `expected`, and `None` if it is another plan or
+/// the bundle does not compile. An error says only that the compile did not
+/// finish.
+pub(crate) async fn compiled_plan(
+    pool: &CompilePool,
+    principal: PrincipalId,
+    stored: &StoredSourceBundle,
+    expected: PlanHash,
+) -> Result<Option<String>, CompileError> {
+    let Some(frame) = stored_request(stored)
+        .ok()
+        .and_then(|request| request.encode().ok())
+    else {
+        return Ok(None);
+    };
+    let compiled = pool.submit_with(principal, &frame, false, move |request, response| {
+        let offer = Offer::verify(request, response, &NativeEmitter, None);
+        Ok(offer
+            .ok()
+            .filter(|offer| offer.saved.source.plan_hash == expected)
+            .map(|offer| offer.source.compiler_version))
+    })?;
+    compiled.await.map_err(|_| CompileError::CompilerFailed)?
 }
 
 /// Decodes both the compiler's canonical bundle and the store's file manifest.

@@ -382,6 +382,10 @@ impl Frame<'_> {
                         {
                             return Err(Refusal::Refused);
                         }
+                        if reference.reason().is_some() {
+                            self.clear(&address, old);
+                            return Ok(());
+                        }
                         let reference = match &*reference.value {
                             Value::Some(inner) => inner,
                             Value::Undefined => {
@@ -450,6 +454,11 @@ impl Frame<'_> {
             }
         };
         let dynamic = matches!(slot,Slot::Application(id,_) if evaluator.plan().interface.ref_sites.contains_key(id));
+        // A position whose child has a failed input shows nothing (LANG-92).
+        if inputs.values().any(|value| value.reason().is_some()) {
+            self.clear(&address, old);
+            return Ok(());
+        }
         let child = match self.snapshot.child(&key, &inputs) {
             Err(Refusal::Missing | Refusal::Refused | Refusal::InvalidInput) if dynamic => {
                 self.slot_error(&address, old);
@@ -689,17 +698,18 @@ impl Frame<'_> {
             }
             Binding::FieldRef { row: column, field } => {
                 let source = row.ok_or(Refusal::Missing)?.field(column)?;
-                let Value::Reference(Reference::Row(key)) = &*source.value else {
-                    return Err(Refusal::InvalidInput);
-                };
-                Datum::new(
-                    Value::Reference(Reference::Field {
-                        row: key.clone(),
-                        field,
-                        writable: true,
-                    }),
-                    source.label.clone(),
-                )
+                match &*source.value {
+                    Value::Reference(Reference::Row(key)) => Datum::new(
+                        Value::Reference(Reference::Field {
+                            row: key.clone(),
+                            field,
+                            writable: true,
+                        }),
+                        source.label.clone(),
+                    ),
+                    Value::Reason(_) => source.clone(),
+                    _ => return Err(Refusal::InvalidInput),
+                }
             }
             _ => self.snapshot.reference(request, row, binding)?,
         };
@@ -736,7 +746,7 @@ impl Evaluator<'_> {
             );
         }
         let run = self
-            .function(function, args, labels, fuel)
+            .capture_function(function, args, labels, fuel)
             .inspect_err(|_| {
                 cfc::Cause::ChildInput.refused();
             })?;

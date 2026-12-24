@@ -674,11 +674,26 @@ pub(super) fn cover_windows(
     relation: RelationKey,
     schema: &Schema,
 ) -> Result<()> {
-    use commonfabric_core_ir::plan::{IndexDef, Operator};
-    let table = schema.table(relation);
     for ddl in projection_indexes(relation, schema) {
         db.batch(&ddl)?;
     }
+    for (physical, ddl) in uncovered_windows(db, plan, relation, schema)? {
+        db.batch(&format!("DROP INDEX {physical}; {ddl}"))?;
+    }
+    Ok(())
+}
+
+/// The names and definitions of the window indexes that `cover_windows`
+/// would build again.
+pub(super) fn uncovered_windows(
+    db: &Database,
+    plan: &commonfabric_core_ir::plan::ExecutablePlan,
+    relation: RelationKey,
+    schema: &Schema,
+) -> Result<Vec<(String, String)>> {
+    use commonfabric_core_ir::plan::{IndexDef, Operator};
+    let table = schema.table(relation);
+    let mut uncovered = Vec::new();
     for (&id, definition) in &plan.relations[&relation.relation].indexes {
         let IndexDef::Ordered { keys } = definition else {
             continue;
@@ -736,11 +751,11 @@ pub(super) fn cover_windows(
                 |row| row.get::<_, String>(0),
             )?;
             if current.first() != Some(&ddl) {
-                db.batch(&format!("DROP INDEX {physical}; {ddl}"))?;
+                uncovered.push((physical, ddl));
             }
         }
     }
-    Ok(())
+    Ok(uncovered)
 }
 
 fn window_query<'a>(
@@ -1021,7 +1036,7 @@ impl Writer<'_> {
         insert: Option<&mut String>,
     ) -> Result<()> {
         self.row_operation(|| {
-            self.note_unlogged();
+            self.note_change(relation);
             let schema = self.catalog.schema(relation)?;
             let table = schema.table(relation);
             let aggregates = self.catalog.aggregates.contains_key(&relation);
@@ -1047,7 +1062,10 @@ impl Writer<'_> {
         })
     }
 
-    fn note_unlogged(&self) {
+    fn note_change(&self, relation: RelationKey) {
+        if let Some(changed) = self.changed_relations.borrow_mut().as_mut() {
+            changed.insert(relation);
+        }
         if self.committing_batch.get().is_none() {
             self.unlogged.set(true);
         }
@@ -1061,7 +1079,7 @@ impl Writer<'_> {
             let Some(prior) = previous_row(self.db, &table, id, schema)? else {
                 return Ok(false);
             };
-            self.note_unlogged();
+            self.note_change(relation);
             let hashes = prior.blob_hashes(self.catalog, &table, schema)?;
             let aggregates = self.catalog.aggregates.contains_key(&relation);
             let files = schema.can_hold_files();

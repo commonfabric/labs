@@ -1,6 +1,7 @@
-//! Recognize the compiler's map over rank entries. Verification establishes
-//! types, but a custom function with the same signature can change the score,
-//! span coordinates, filtering or order. Keep those functions in the VM.
+//! Recognizes the text searches that a posting index over stored columns can
+//! answer, and the compiler's map over their rank entries. Verification
+//! establishes types, but a custom function with the same signature can change
+//! the score, span coordinates, filtering or order.
 
 use super::*;
 use Operation::*;
@@ -10,7 +11,7 @@ fn slots(values: &[ValueId], n: u32) -> bool {
 }
 
 fn literal(plan: &ExecutablePlan, step: &Instruction, expected: Literal) -> bool {
-    matches!(step.operation,Operation::Constant{constant} if matches!(&plan.constants[constant.0 as usize],commonfabric_core_ir::plan::Constant::Value{value,..} if *value==expected))
+    matches!(step.operation,Operation::Constant{constant} if matches!(&plan.constants[constant.0 as usize],super::Constant::Value{value,..} if *value==expected))
 }
 
 fn set(plan: &ExecutablePlan, step: &Instruction, local: LocalId, n: u32) -> bool {
@@ -133,7 +134,7 @@ fn record(step: &Instruction, fields: [(u32, u32); 3]) -> bool {
     matches!(&step.operation,RecordNew{fields:entries} if entries.iter().map(|f|(f.field,f.value.0)).eq(fields))
 }
 
-pub(super) fn canonical(
+fn canonical(
     plan: &ExecutablePlan,
     function: FunctionId,
     projection: Option<(RelationId, FunctionId)>,
@@ -219,4 +220,135 @@ pub(super) fn canonical(
         && record(hit, [(0, entry + 6), (1, entry + 5), (2, entry + 8)])
         && record(output, [(0, entry + 4), (1, entry + 13), (2, entry + 5)]))
     .then_some(spec)
+}
+
+/// A text search over stored columns of one relation. The rows' values and
+/// labels in `fields`, taken in order, decide everything that a posting index
+/// for it holds. The other members decide only how a query reads that index.
+#[derive(Clone, Debug)]
+pub struct StoredTextSearch<'a> {
+    pub relation: RelationId,
+    pub fields: Vec<FieldId>,
+    pub spec: SearchSpec,
+    pub target: &'a QueryArgument,
+    /// The query evaluates its own function over the rank entries.
+    pub ranked: bool,
+}
+
+impl ExecutablePlan {
+    /// Recognizes a text search that one stored scan feeds and nothing else
+    /// reads around. Any other search runs on the recomputing evaluator.
+    pub fn stored_text_search<'a>(&'a self, query: &'a QueryDef) -> Option<StoredTextSearch<'a>> {
+        let plan = self;
+        let [scan, search, ..] = query.nodes.as_slice() else {
+            return None;
+        };
+        let Operator::Scan { relation } = scan.operator else {
+            return None;
+        };
+        let def = &plan.relations[&relation];
+        if def.scope != Scope::PerSpace
+            || query.row_set_mode != RowSetMode::Strict
+            || !query.guards.is_empty()
+            || query.nodes[2..].iter().any(|n| n.operator.reads(NodeId(0)))
+        {
+            return None;
+        }
+        let (fields, spec, target, ranked) = match &search.operator {
+            Operator::TextSearch {
+                index,
+                text,
+                mode,
+                prefix,
+                ..
+            } => {
+                let IndexDef::Text {
+                    fields,
+                    filter: None,
+                    ..
+                } = &def.indexes[index]
+                else {
+                    return None;
+                };
+                (
+                    fields.iter().map(|f| f.column).collect(),
+                    SearchSpec::Text {
+                        weights: Some(fields.iter().map(|f| f.weight).collect()),
+                        any: *mode == TextMatch::Any,
+                        prefix: *prefix,
+                    },
+                    text,
+                    false,
+                )
+            }
+            Operator::IndexedSearch {
+                sources,
+                target,
+                function,
+                ..
+            } => {
+                let [source] = sources.as_slice() else {
+                    return None;
+                };
+                let IndexDef::Search {
+                    key,
+                    filter: None,
+                    parts,
+                    spec,
+                    ..
+                } = &def.indexes[&source.index]
+                else {
+                    return None;
+                };
+                if !parts.is_empty()
+                    || source.project.is_some()
+                    || canonical(plan, *function, None)? != spec
+                {
+                    return None;
+                }
+                (
+                    plan.text_columns(*key, relation)?,
+                    spec.clone(),
+                    target,
+                    true,
+                )
+            }
+            Operator::RecomputedSearch {
+                target,
+                function,
+                direction: Direction::Descending,
+                ..
+            } => {
+                // Row-reference keys can lower to a rank loop. Accept only the
+                // direct column extractor over the original scan.
+                let f = &plan.functions[function.0 as usize];
+                let [key] = f.calls.iter().copied().collect::<Vec<_>>()[..] else {
+                    return None;
+                };
+                let spec = canonical(plan, *function, Some((relation, key)))?;
+                let columns = plan.text_columns(key, relation)?;
+                let SearchSpec::Text { weights, .. } = spec else {
+                    return None;
+                };
+                if !def.indexes.values().any(|index| matches!(index,
+                    IndexDef::Text {fields,filter:None,..} if fields.len() == columns.len()
+                        && fields.iter().enumerate().all(|(i,field)| field.column == columns[i]
+                        && Some(&field.weight) == weights.as_ref().map_or(Some(&Number::new(1.0)), |w| w.get(i))))) {
+                    return None;
+                }
+                (columns, spec.clone(), target, true)
+            }
+            _ => return None,
+        };
+        if !matches!(spec, SearchSpec::Text { .. }) || !plan.can_index_text(relation, &fields) {
+            return None;
+        }
+        Some(StoredTextSearch {
+            relation,
+            fields,
+            spec,
+            target,
+            ranked,
+        })
+    }
 }

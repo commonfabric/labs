@@ -9,7 +9,7 @@ use commonfabric_core_store::{
     log::{EventOutcome, RefusalReason},
     schema::{
         Value,
-        outcome::{Outcome, ReasonClass},
+        outcome::{Disposition, Outcome, ReasonClass},
     },
     sequencer::{BatchOptions, EventOverlay, Sequencer},
     space::{Provenance, SpaceEvent, SpaceResult, SpaceTransaction, VerifiedReview},
@@ -106,6 +106,20 @@ impl Invocation {
         run: impl FnOnce(&SpaceTransaction<'_, '_>) -> binding::Result<Value>,
     ) -> binding::Result<Outcome> {
         self.submit_in(store, review, refusal, None, run)
+    }
+
+    /// Commits a change that the caller then applies to its own state. The
+    /// sequencer records a commit above the page bound as refused (STORE-83),
+    /// and the caller must not apply that one.
+    pub(super) fn commit(
+        &self,
+        store: &mut Store,
+        run: impl FnOnce(&SpaceTransaction<'_, '_>) -> binding::Result<Value>,
+    ) -> binding::Result<()> {
+        match self.submit(store, None, None, run)?.disposition {
+            Disposition::Committed { .. } => Ok(()),
+            _ => Err(Error::WalBudgetExceeded),
+        }
     }
 
     pub(super) fn submit_in(

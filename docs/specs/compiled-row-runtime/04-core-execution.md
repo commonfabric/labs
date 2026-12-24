@@ -74,7 +74,7 @@ The workspace also holds members that are never part of a shipped build:
   [the dependency rules](../../development/DEPENDENCIES.md). A crate that
   decides anything observable (hashing, Unicode data, number formatting,
   regular expressions, mathematical functions) is pinned to an exact version,
-  and the version is part of the execution profile (CORE-63).
+  so both builds of one core give one result (CORE-113).
 - **CORE-4.** No path that untrusted input can reach panics. A condition
   that input can cause is a fault value with a code (CORE-52). Integer
   arithmetic on sizes and offsets is checked. A panic is a defect in the
@@ -390,7 +390,12 @@ result.
 **Values and labels.** A value carries a label at each leaf, and at each
 place where its shape can vary: the presence of an optional, the tag of a
 union, and the length and order of an array. A record's fields carry their
-own labels.
+own labels. An optional field of a record holds the value itself, or no
+value, however the record was made. Its one label covers both the presence
+and the value. A field whose own type is optional or available keeps the tag
+of that type. A row that a query or a call builds can hold the presence of an
+optional field with a label of its own. A handler gets its event with the
+optional fields of a record.
 
 **The branch label.** A run has one branch label (D12). It starts empty. It
 is joined with the label of a value whenever what the run does next depends
@@ -476,7 +481,10 @@ branch label, and what the callee adds stays after it returns.
 - **CORE-58.** A fault ends the run. It carries the branch label joined with
   the labels of the operands that caused it. Everything the run staged is
   discarded: writes, creations with the identifiers and order keys they
-  would have minted, outbox entries, and sent events.
+  would have minted, outbox entries, and sent events. Where a run computes
+  several expressions of a view, the fault ends the expression it is in
+  (VIEW-79). What the run computes afterwards carries the fault's label too,
+  because the branch label only grows (LABEL-30).
 - **CORE-59.** Fuel used carries the join of the labels of everything the
   run read.
 
@@ -514,11 +522,26 @@ boundary.
   the same labels on the fields a function reads, the labels of its results
   are computed once for the group. A per-row branch label is kept only
   where a condition's label is not public or differs between rows.
-- **CORE-63.** The executor runs under one _execution profile_: the fuel
-  cost table, the Unicode data version, the time zone data version, the
-  source of mathematical functions, and the regular-expression dialect, each
-  by version or hash. A plan names the profile it was compiled for, and a
-  core runs a plan only under a profile it implements.
+- **CORE-63.** The executor runs under one _execution profile_: the
+  operations a plan can name and what each means, the fuel cost table, the
+  limits of a run, and the regular-expression dialect. A plan names the
+  profile it was compiled for, and a core runs a plan only under a profile
+  it implements. A core may implement an earlier one too
+  ([LIFE-92](13-lifecycle-and-migration.md#saving-a-pattern)). The profile
+  changes only when a core could not run an installed plan, or would run it
+  with another meaning. The server then compiles installed plans again
+  (LIFE-90).
+- **CORE-113.** The _data versions_ of a core are those of its Unicode
+  tables, its time zone data, its mathematical functions, and, in the
+  server, SQLite and its extensions. They belong to the build and are not
+  part of the execution profile. A build states them for diagnosis, and no
+  client or server compares them. A core with later data runs every
+  installed plan unchanged, and stored rows keep the values they hold. An
+  index or a derived relation whose stored entries depend on a data version
+  records what it was built with, and the store rebuilds it from the rows
+  when that differs (SEARCH-36). Until a client has the newer build, what it
+  predicts or evaluates can differ from the server's result, and the
+  server's frames replace it.
 - **CORE-64.** A handler runs once per event. The events of a batch run in
   order, each against the state its predecessors left, through an overlay
   that holds the batch's staged writes. A handler reads its own writes.
@@ -575,9 +598,11 @@ run's inputs and of nothing else.
   the profile, plus a stated amount for each byte of the event's
   arguments. An event can therefore pay for decoding, checking, and
   storing what it carries, and a handler's other work is bounded by the
-  base at every size of event. The time bound of CORE-74 holds for the
-  base, and the time a run takes beyond it is proportional to the bytes
-  the event carries. A read's fuel limit has no such part.
+  base at every size of event. What `JSON.parse` leaves of the amount for a
+  text pays for reading the items that it gives as text (LANG-142). The time
+  bound of CORE-74 holds for the base, and the time a run takes beyond it is
+  proportional to the bytes the event carries. A read's fuel limit has no such
+  part.
 - **CORE-112.** The size limit of a value is the one bound on the length
   of a string. No encoding of an argument, a row, a frame, or a stored
   value has a smaller bound on a string's length, so a string that a
@@ -590,7 +615,8 @@ run's inputs and of nothing else.
 effects are discarded (CORE-58), and the event's outcome is recorded as
 faulted. No other event of the batch, no other function, and no other space
 is affected. A fault in a function applied to one row of a view is a
-property of that row.
+property of that row, and a fault in one expression of a view is a property
+of that expression (VIEW-79).
 
 **What a trap does.** A trap is a panic or an abort inside the core, and is
 a defect.
@@ -632,8 +658,8 @@ then evaluated as something else.
   `@commonfabric/text/utf8`.
 - **CORE-82.** Case mapping, trimming, normalization, and segmentation
   follow the ECMAScript definitions, complete for every code point, from
-  tables generated from one version of the Unicode Character Database. The
-  version's hash is part of the execution profile. A build carries the
+  tables generated from one version of the Unicode Character Database, which
+  is a data version of the build (CORE-113). A build carries the
   table of an operation only when the standard library table admits that
   operation. Normalization tables and the time zone database are the
   largest, and each is admitted by the language survey on a stated need
@@ -705,8 +731,8 @@ then evaluated as something else.
   presence separately from the value tag, including in nested records.
 
 **Data that changes.** Calendar and time zone operations, where the
-language has them, read a snapshot of the time zone database whose hash is
-part of the execution profile.
+language has them, read a snapshot of the time zone database. The snapshot
+is a data version of the build (CORE-113).
 
 - **CORE-92.** Every operation states its fuel charge, its faults, and its
   result for every input. No operation has a label rule of its own: the
@@ -932,6 +958,11 @@ which CORE-20, CORE-21, and CORE-61 remove.
   row of a class the caller may not read, a lookup that does not return
   that row gives results with the same label.
 
+- **T-CORE-20. Later Unicode data.** A space holds rows, a text index, and a
+  plan that changes the case of a string. A core whose tables give one letter
+  a new uppercase form opens it. The plan's hash is unchanged and no event is
+  admitted. Stored rows are unchanged, a new event uses the new form, and the
+  text index equals a rebuild from the rows with the new tables (CORE-113).
 - **T-CORE-19. An event pays for what it carries.** A handler that stores
   each record of its argument runs to completion at an argument of 1 KiB
   and at one of the largest event's size, and the fuel it uses beyond the
