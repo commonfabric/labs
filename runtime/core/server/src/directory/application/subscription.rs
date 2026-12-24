@@ -340,27 +340,11 @@ impl Subscription {
         delta: bool,
         dependencies: &std::collections::BTreeSet<[u8; 32]>,
     ) -> bool {
-        self.deferred = delta && self.follow_busy(live, dependencies);
+        self.deferred = delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow());
         if self.deferred {
             self.dependencies.extend(dependencies);
         }
         self.deferred
-    }
-
-    /// Follows the busy spaces if one of them is in `dependencies`, and returns
-    /// whether it is. A provider that waits for a space gives no value, and so
-    /// does not say which one the reader has to follow.
-    fn follow_busy(
-        &mut self,
-        live: &Live,
-        dependencies: &std::collections::BTreeSet<[u8; 32]>,
-    ) -> bool {
-        let busy = live.application.busy_sources.borrow();
-        let waits = !dependencies.is_disjoint(&busy);
-        if waits {
-            self.upstream.extend(busy.iter());
-        }
-        waits
     }
 
     fn subscription(
@@ -621,17 +605,12 @@ impl Subscription {
                 self.browser.is_some(),
                 self.window.session_independent,
             ) {
-            let busy = &live.application.busy_sources;
-            if let Some((image, deps, waits)) = cache.images.get(&key) {
-                busy.borrow_mut().extend(waits);
+            if let Some((image, deps)) = cache.images.get(&key) {
                 (Some(image.clone()), None, deps.clone())
             } else {
                 let result = evaluate()?;
                 if let Some(image) = &result.0 {
-                    let waits = busy.borrow().clone();
-                    cache
-                        .images
-                        .insert(key, (image.clone(), result.2.clone(), waits));
+                    cache.images.insert(key, (image.clone(), result.2.clone()));
                 }
                 result
             }
@@ -689,7 +668,6 @@ impl Subscription {
                 self.upstream.extend(provider.upstream());
             }
         }
-        self.follow_busy(live, &dependencies);
         use crate::exec_core::Target;
         let mut targets = BTreeSet::new();
         if !dependencies.is_disjoint(&live.application.remote_dependencies.borrow()) {
@@ -1262,14 +1240,11 @@ impl Projection {
 /// catalog and input bindings are fixed for a direct principal in this turn.
 pub(in crate::directory) struct Fanout {
     time: u64,
-    images: BTreeMap<Group, SharedImage>,
+    images: BTreeMap<Group, (Rendered, BTreeSet<[u8; 32]>)>,
     plans: BTreeMap<PlanHash, PublicationPlan>,
 }
 
 type PublicationPlan = (std::sync::Arc<PlanAsset>, Option<Vec<u8>>);
-
-/// A rendered view, with what it depends on and the spaces that it waits for.
-type SharedImage = (Rendered, BTreeSet<[u8; 32]>, BTreeSet<[u8; 32]>);
 
 impl Fanout {
     // Only immutable code and its lock are common to this publication.

@@ -178,11 +178,9 @@ shared values, declare a role or ask for evidence, and stay.
 Remove `AdmitsSender` from the handlers of `m1-tracker`, and from `hide` and
 `unhide` in `loom`.
 
-**2. Compare the implementations.** (+500/-1,300) A test-only setting forces the
+**2. Compare the implementations.** (+500) A test-only setting forces the
 directory. `event_paths.rs` sends one case for each row of the first table
 through both, and compares rows, receipt and frames. 3 to 5 repair what fails.
-Delete `EffectWriter`, `Writer::Bound` and `exec_core/outbox.rs` except
-`publish_effect`: nothing starts them.
 
 **3. Events that depend on earlier events.** (+250/-60) `invoke_application`
 accepts `dependencies` and finds their rows in the receipts of the same session.
