@@ -12563,7 +12563,9 @@ export default pattern((s: PatternState<State>) => {{
                 &named
                     .replace("/const:first/once:say", "/request/0")
                     .replace("/const:second/once:say", "/request/1")
-                    .replace(SEARCH, "/searchText/0"),
+                    .replace(SEARCH, "/searchText/0")
+                    .replace("/const:one/searchText:items", "/searchText/1")
+                    .replace("/const:two/searchText:items", "/searchText/2"),
             )
             .unwrap();
             assert!(numbered.numbers_sites());
@@ -12737,6 +12739,56 @@ export default pattern((s: PatternState<State>) => {{
         let edited_single = source(FIRST, "!first.pending");
         let same = check(&single, None, &edited_single, LockMode::Check).await?;
         assert_eq!(same.as_ref(), Ok(&single.1));
+
+        // Two searches of a stored source can have one name. They keep their
+        // numbers while nobody edits the source: when it is saved as it is,
+        // when another space starts it, and when the server compiles it again.
+        // The author of an edit then has to give them constants.
+        let search = |n| {
+            format!(
+                "searchText(s.items, s.log, {{fields: (row) => [row.title]}}).slice(0, {n}).length"
+            )
+        };
+        let [one, two] = [1, 2].map(search);
+        let constants = format!("const one = {one}; const two = {two};");
+        let alike = source("", &format!("{one} + {two}"));
+        let (id, lock, _) = install_with(&source(&constants, "one + two"), &alike)?;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_ref().unwrap();
+        let lineage = crate::auth::decode_hex(&lock.lineage).unwrap();
+        let lineage = commonfabric_core_ir::plan::LineageId(lineage);
+        let (_, stored) = live.core.source(peer.session.principal, lineage).unwrap();
+        drop(turn);
+        let again = compiler::compile_in_process(&crate::source::stored_request(&stored).unwrap());
+        let compiler::CompileResponse::Analyzed {
+            executable: Some(again),
+            ..
+        } = again
+        else {
+            panic!("{again:?}")
+        };
+        assert_eq!(again.updated_lock, lock);
+        let hash = commonfabric_core_ir::plan::PlanHash(again.plan_hash);
+        let version = crate::source::compiled_plan(&pool, peer.session.principal, &stored, hash);
+        assert!(version.await.unwrap().is_some());
+        let space_of_two = (id, lock.clone(), again.plan_hash);
+        let same = check(&space_of_two, None, &alike, LockMode::Check).await?;
+        assert_eq!(same.as_ref(), Ok(&lock));
+        let room = (new_space()?.0, lock.clone(), again.plan_hash);
+        let (started, result) = send(&room, None, &alike, LockMode::Check, true, true).await?;
+        assert!(
+            matches!(result, Some(SaveResult::Accepted { .. })),
+            "{result:?}"
+        );
+        assert_eq!(started.as_ref(), Ok(&lock));
+        let edited = source("", &format!("{two} + {one}"));
+        for lock_mode in [LockMode::Check, LockMode::Update] {
+            assert_eq!(
+                check(&space_of_two, None, &edited, lock_mode).await?,
+                Err("PLAN-12".to_owned())
+            );
+        }
 
         // A stored source that does not compile shows no names, so the author
         // decides, also about a single request.

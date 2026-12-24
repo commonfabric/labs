@@ -489,11 +489,17 @@ impl PlanLock {
     }
 
     /// Takes the names of `named` for the sites that this lock numbers by their
-    /// order. Both locks have the same lineage, and an identifier means the
-    /// same declaration in both. A site that the author names by its number in
+    /// order. A compile with `LockMode::NameSites` made `named` from `stored`.
+    /// The locks have the same lineage, and an identifier means the same
+    /// declaration in each. A site that the author names by its number in
     /// `edits` keeps that number for the decision.
-    pub fn take_site_names(&mut self, named: &PlanLock, edits: &BTreeMap<String, Edits>) {
-        let mut named = named.clone();
+    pub fn take_site_names(
+        &mut self,
+        stored: &PlanLock,
+        named: &PlanLock,
+        edits: &BTreeMap<String, Edits>,
+    ) {
+        let (mut stored, mut named) = (stored.clone(), named.clone());
         let decided: Vec<_> = edits
             .values()
             .flat_map(|e| e.renames.iter().map(|(from, _)| from).chain(&e.retire))
@@ -501,7 +507,8 @@ impl PlanLock {
         let numbered = |name: &str| {
             is_numbered(name) && !decided.iter().any(|d| renamed(name, d, d).is_some())
         };
-        for ((_, scope), (_, names)) in self.sections().into_iter().zip(named.sections()) {
+        let sources = stored.sections().into_iter().zip(named.sections());
+        for ((_, scope), ((_, before), (_, names))) in self.sections().into_iter().zip(sources) {
             let active = scope.active.iter().filter(|(old, _)| numbered(old));
             let numbers: BTreeMap<u32, String> =
                 active.map(|(old, id)| (*id, old.clone())).collect();
@@ -510,8 +517,11 @@ impl PlanLock {
                 (!scope.active.contains_key(name)).then(|| (old.clone(), name.clone(), *id))
             });
             let own: Vec<_> = own.collect();
-            // Two numbers of one site have one name.
-            let left = numbers.iter().filter(|(id, _)| names.retired.contains(id));
+            // Of two numbers for one site, the name has one. The author decides
+            // about a site that an earlier save removed.
+            let left = numbers
+                .iter()
+                .filter(|(id, _)| names.retired.contains(id) && !before.retired.contains(id));
             for (id, old) in left {
                 scope.active.remove(old);
                 scope.retire(*id);

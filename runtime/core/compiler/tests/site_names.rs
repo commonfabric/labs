@@ -272,7 +272,7 @@ fn a_stored_source_keeps_a_lock_that_numbers_its_sites() {
     assert_eq!(&names.updated_lock, named);
     assert_eq!(names.plan_hash, plan.plan_hash);
     let mut taken = old.clone();
-    taken.take_site_names(named, &BTreeMap::new());
+    taken.take_site_names(&old, named, &BTreeMap::new());
     assert_eq!(&taken, named);
 
     // An author can decide about a site by the number that the lock shows.
@@ -281,7 +281,7 @@ fn a_stored_source_keeps_a_lock_that_numbers_its_sites() {
         ..Default::default()
     };
     let mut taken = old.clone();
-    taken.take_site_names(named, &[("relations".to_owned(), decision)].into());
+    taken.take_site_names(&old, named, &[("relations".to_owned(), decision)].into());
     assert_eq!(numbers(&taken, "/request/0"), numbers(&old, "/request/0"));
     assert_eq!(numbers(&taken, SECOND_SITE), numbers(named, SECOND_SITE));
 
@@ -317,7 +317,7 @@ fn a_stored_source_names_no_requests_that_it_does_not_tell_apart() {
 
     let names = compiled(compile(&stored, Some(&old), LockMode::NameSites)).updated_lock;
     let mut taken = old.clone();
-    taken.take_site_names(&names, &BTreeMap::new());
+    taken.take_site_names(&old, &names, &BTreeMap::new());
     assert_eq!(numbers(&taken, FIRST_SITE), numbers(&named, FIRST_SITE));
     for site in ["/request/1", "/request/2"] {
         assert_eq!(numbers(&taken, site), numbers(&old, site));
@@ -343,8 +343,8 @@ fn a_stored_source_names_the_input_of_a_response() {
     );
     assert!(!named.numbers_sites());
 
-    let mut taken = old;
-    taken.take_site_names(&named, &BTreeMap::new());
+    let mut taken = old.clone();
+    taken.take_site_names(&old, &named, &BTreeMap::new());
     assert_eq!(taken, named);
     assert_eq!(update(source, &named), named);
 }
@@ -580,7 +580,8 @@ export default pattern((s: PatternState<{left: Editor; right: Editor; log: strin
     assert!(!named.numbers_sites());
     let mut old = numbered(&named, &[(FIRST_SITE, "/request/0")]);
     assert!(old.numbers_sites());
-    old.take_site_names(&named, &BTreeMap::new());
+    let stored = old.clone();
+    old.take_site_names(&stored, &named, &BTreeMap::new());
     assert_eq!(old, named);
 }
 
@@ -783,7 +784,7 @@ fn a_stored_source_names_the_calls_that_its_lock_numbers() {
     assert_eq!(stored.plan_hash, plan.plan_hash);
     let names = compiled(compile(&source, Some(&old), LockMode::NameSites)).updated_lock;
     let mut taken = old.clone();
-    taken.take_site_names(&names, &BTreeMap::new());
+    taken.take_site_names(&old, &names, &BTreeMap::new());
     assert!(!taken.numbers_sites());
     for (name, id) in slices {
         assert_eq!(taken.derived_sites.active.remove(name), Some(id));
@@ -800,6 +801,75 @@ fn a_stored_source_names_the_calls_that_its_lock_numbers() {
     assert!(old.numbers_sites());
     let message = refused(compile(&source, Some(&old), LockMode::Check), "PLAN-11");
     assert!(message.contains("other calls by their order"), "{message}");
+}
+
+/// A stored pattern can have two calls of one name, and nobody is there to give
+/// them constants when a server compiles it again. The numbers are the ones
+/// that version 15 of the compiler gave this source.
+#[test]
+fn a_stored_source_keeps_the_numbers_of_calls_that_share_a_name() {
+    let again = SIGNED.replace("signed", "again");
+    let pairs = [TITLES, NOTES_FOUND, NEAR, NEAREST, SIGNED, &again];
+    let statements = [&[CHILD, FIRST], &pairs[..]].concat();
+    let make = |none: &str, some: &str| {
+        let make = format!("if (title === \"\") {{ {none} }} else {{ {some} }}");
+        calls(&make, &statements)
+    };
+    let constants = make(
+        "const blank = s.make({title: \"none\"}); s.one = blank;",
+        "const card = s.make({title}); s.one = card;",
+    );
+    let mut source = make(
+        "s.one = s.make({title: \"none\"});",
+        "s.one = s.make({title});",
+    );
+    // The view makes each call in place instead of using a constant.
+    for statement in pairs {
+        let (name, value) = statement["const ".len()..].split_once(" = ").unwrap();
+        let value = value.trim_end_matches(';');
+        source = source
+            .replace(statement, "")
+            .replace(&format!("{{{name}.map("), &format!("{{{value}.map("));
+    }
+    refused(compile(&source, None, LockMode::Init), "PLAN-12");
+
+    let plan = first(&constants);
+    let named = &plan.updated_lock;
+    let old = numbered(
+        named,
+        &[
+            ("/const:child/call:other", "/call:0"),
+            (FIRST_SITE, "/request/1"),
+            (TITLES_SITE, "entry#default/searchText/2"),
+            ("/const:notes/searchText:items", "/searchText/3"),
+            (NEAR_SITE, "entry#default/nearest/4"),
+            ("/const:closest/nearest:items", "/nearest/5"),
+            (SIGNED_SITE, "entry#default/integrity/6"),
+            (
+                "/const:again/map:items/requireIntegrity:row.title",
+                "/integrity/7",
+            ),
+            ("/const:blank/call:make", "/dynamic:8"),
+            ("/const:card/call:make", "/dynamic:9"),
+        ],
+    );
+    let stored = compiled(compile(&source, Some(&old), LockMode::Stored));
+    assert_eq!(stored.updated_lock, old);
+    assert_eq!(stored.plan_hash, plan.plan_hash);
+
+    // The next save gives the child and the request their names. The author
+    // then says which number each of the other calls has.
+    let names = compiled(compile(&source, Some(&old), LockMode::NameSites)).updated_lock;
+    let mut taken = old.clone();
+    taken.take_site_names(&old, &names, &BTreeMap::new());
+    assert_eq!(numbers(&taken, FIRST_SITE), numbers(named, FIRST_SITE));
+    let message = refused(compile(&source, Some(&taken), LockMode::Update), "PLAN-12");
+    assert!(message.contains("a constant with its own"), "{message}");
+    let message = refused(
+        compile(&constants, Some(&taken), LockMode::Update),
+        "PLAN-11",
+    );
+    assert!(message.contains("searchText/2"), "{message}");
 }
 
 #[test]
@@ -838,9 +908,10 @@ fn a_handler_of_two_patterns_has_one_name_for_a_call() {
     let alone = source.replace(FIRST, "").replace("{first.pending}", "");
     first(&alone);
     let named = "const Tag = pattern((s: PatternState<Card>) => ({title: s.title}));\nconst add = ";
-    let direct = source
-        .replace("const add = ", named)
-        .replace("s.make({title})", "Tag({title})");
+    let direct = source.replace("const add = ", named).replace(
+        MAKE,
+        "const tag: InstanceRef<Card> = Tag({title}); s.cards.push({card: tag});",
+    );
     first(&direct);
     let plan = first(&source);
     let named = &plan.updated_lock;
@@ -856,8 +927,8 @@ fn a_handler_of_two_patterns_has_one_name_for_a_call() {
     let stored = compiled(compile(&source, Some(&old), LockMode::Stored));
     assert_eq!(stored.updated_lock, old);
     let names = compiled(compile(&source, Some(&old), LockMode::NameSites)).updated_lock;
-    let mut taken = old;
-    taken.take_site_names(&names, &BTreeMap::new());
+    let mut taken = old.clone();
+    taken.take_site_names(&old, &names, &BTreeMap::new());
     assert!(!taken.numbers_sites());
     let mut found = vec![taken.derived_sites.active[MAKE_SITE]];
     found.extend(&taken.derived_sites.retired);
