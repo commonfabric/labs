@@ -364,11 +364,22 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
         assert!(!format!("{cause:?}").contains(text));
         assert_eq!(diagnose(|| ()).1, None);
     }
-    let (anchor, _) = display_plan("a", "href", SinkClass::Url);
-    assert_eq!(
-        verify_plan(&anchor).unwrap_err(),
-        commonfabric_core_verify::PlanRejection::InvalidTemplate
-    );
+    // A space may still hold a plan that loads an image from an address.
+    for (tag, name, stored) in [
+        ("a", "href", false),
+        ("img", "src", true),
+        ("video", "poster", true),
+        ("cf-avatar", "src", true),
+    ] {
+        let (plan, _) = display_plan(tag, name, SinkClass::Url);
+        let verified = verify_plan(&plan);
+        assert_eq!(verified.is_ok(), stored, "{tag} {name}");
+        assert_eq!(
+            verified.and_then(|plan| plan.admit_new()).unwrap_err(),
+            commonfabric_core_verify::PlanRejection::InvalidTemplate,
+            "{tag} {name}"
+        );
+    }
     let (unknown, _) = display_plan(
         "cf-unknown",
         "content",

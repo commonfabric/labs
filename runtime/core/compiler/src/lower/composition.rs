@@ -1,7 +1,21 @@
 //! Collects durable declarations across the bundle before linking plan hashes.
 
+use super::sites::{self, Site};
 use super::*;
 use crate::frontend::Origin;
+
+/// The authoring functions that make a request in a pattern body.
+const REQUESTS: [&str; 9] = [
+    "agent",
+    "once",
+    "embed",
+    "generateText",
+    "generateObject",
+    "fetchText",
+    "fetchJson",
+    "fetch",
+    "llmDialog",
+];
 
 #[derive(Clone)]
 pub(super) struct Application {
@@ -237,6 +251,7 @@ pub(super) fn declarations<'a>(
     for (site, used) in owners {
         let module = &site.0;
         let (call, _, types) = &graph.facts.calls[&site];
+        let call = *call;
         let root = path(graph, module, call);
         let (body_file, body) = graph.resolved_callback(module, call)?;
         if graph
@@ -494,7 +509,9 @@ pub(super) fn declarations<'a>(
         }
         let mut applications = Map::new();
         let mut sites = Map::new();
+        let mut references = Vec::new();
         let span = body.body.span;
+        let state_param = sites::state(body.params);
         let static_application = |position: &(String, u32)| {
             graph.facts.applications.get(position).is_some_and(|key| {
                 let Some(Expression::CallExpression(call)) = graph.initializer(key) else {
@@ -512,9 +529,7 @@ pub(super) fn declarations<'a>(
             if !matches!(ty, Ty::Pattern(..)) || static_application(&position) {
                 continue;
             }
-            let site = format!("{root}/call:{}", sites.len());
-            decl.derived_sites.push(site.clone());
-            sites.insert(position, site);
+            references.push((position, sites::CALL));
         }
         for (position, _) in graph
             .facts
@@ -524,9 +539,24 @@ pub(super) fn declarations<'a>(
             if static_application(position) {
                 continue;
             }
-            let site = format!("{root}/slot:{}", sites.len());
+            references.push((position.clone(), sites::SLOT));
+        }
+        let named = references
+            .iter()
+            .enumerate()
+            .map(|(number, ((_, start), prefix))| {
+                Ok(Site {
+                    start: *start,
+                    prefix,
+                    number,
+                    target: sites::reference_target(graph, &body_file, state_param, *start)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let paths = sites::paths(graph, &root, &body_file, state_param, span, &named, decl)?;
+        for ((position, _), site) in references.into_iter().zip(paths) {
             decl.derived_sites.push(site.clone());
-            sites.insert(position.clone(), site);
+            sites.insert(position, site);
         }
         for ((_, start), key) in graph
             .facts
@@ -646,7 +676,26 @@ pub(super) fn declarations<'a>(
             );
         }
         let mut handlers = vec![];
-        let mut requests = 0;
+        let requests: Vec<_> = graph
+            .facts
+            .calls
+            .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
+            .filter_map(|((_, start, _), (call, op, _))| match op {
+                Ty::Author(name) if REQUESTS.contains(&name.as_str()) => {
+                    Some((*start, *call, name))
+                }
+                _ => None,
+            })
+            .enumerate()
+            .map(|(number, (start, call, name))| Site {
+                start,
+                prefix: sites::REQUEST,
+                number,
+                target: sites::request_target(graph, &body_file, state_param, call, name),
+            })
+            .collect();
+        let mut requests =
+            sites::paths(graph, &root, &body_file, state_param, span, &requests, decl)?.into_iter();
         for ((module, start, _), (call, op, _)) in graph
             .facts
             .calls
@@ -658,21 +707,9 @@ pub(super) fn declarations<'a>(
                 sites.insert((module.clone(), *start), path);
             }
             if let Ty::Author(name) = op
-                && matches!(
-                    name.as_str(),
-                    "agent"
-                        | "once"
-                        | "embed"
-                        | "generateText"
-                        | "generateObject"
-                        | "fetchText"
-                        | "fetchJson"
-                        | "fetch"
-                        | "llmDialog"
-                )
+                && REQUESTS.contains(&name.as_str())
+                && let Some(path) = requests.next()
             {
-                let path = format!("{root}/request/{requests}");
-                requests += 1;
                 decl.derived_sites.push(path.clone());
                 decl.relations.push((path.clone(), vec![]));
                 decl.handlers
@@ -1032,6 +1069,14 @@ pub(super) fn storage(
 /// can hold the shorter name for an output, from before the stored field had a
 /// policy or from an earlier compiler. The output keeps that name, because a
 /// lock never gives a name to another ID (LIFE-2).
+///
+/// One case is an exception to LIFE-2. A lock from an earlier compiler can hold
+/// the shorter name for an output beside a public field. If the field then
+/// becomes private, it takes the name with the output's ID, and the output gets
+/// a new ID. The lock does not say which of the two has the name, and it would
+/// be the same if the field had been private and the output public. This
+/// compiler gives an output beside a field of the same name its own name, so
+/// new locks do not reach the case.
 pub(super) fn output_policies(
     graph: &Graph,
     patterns: &Map<String, Pattern>,

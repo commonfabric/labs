@@ -499,6 +499,22 @@ describe("watch", () => {
     feed.page!.end();
     await until(() => screen().includes("stopped sending its activity"));
     expect(screen()).toContain("○ offline");
+    // The list stays as it was, even if the connection comes back.
+    watcher.connection("Cannot reach it.");
+    watcher.connection();
+    expect(screen()).toContain("○ offline");
+    expect(screen()).toContain("stopped sending its activity");
+  });
+
+  it("says that the board is offline until its connection is back, still showing it", async () => {
+    await started(ada);
+    watcher.connection("Cannot reach it.");
+    expect(screen()).toContain("○ offline");
+    expect(screen()).toContain("Cannot reach it.");
+    expect(screen()).toContain("Flaky fryer test");
+    watcher.connection();
+    expect(screen()).toContain("● LIVE");
+    expect(screen()).not.toContain("Cannot reach it.");
   });
 
   it("asks for a larger terminal when it is too small", () => {

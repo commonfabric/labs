@@ -6847,6 +6847,10 @@ export default pattern((s: PatternState<State>) => ({
     for replacement in [
         "<a href={s.file}>Download</a>",
         "<cf-file src=\"javascript:foo\"/>",
+        "<img src=\"https://a.example/x.png\" alt=\"\"/>",
+        "<img src={`https://a.example/${s.file.size}`} alt=\"\"/>",
+        "<cf-avatar src=\"https://a.example/x.png\"/>",
+        "<cf-file src={undefined}/>",
         "<cf-file oncf-files={store(s)} />",
     ] {
         assert!(
@@ -11803,6 +11807,9 @@ export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
         .insert(req.entry.clone(), source.replace("WIDE", &narrow));
     accepted(&req);
 }
+
+#[path = "lowering/matches.rs"]
+mod matches;
 
 #[path = "lowering/nested.rs"]
 mod nested;

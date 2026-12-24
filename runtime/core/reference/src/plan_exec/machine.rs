@@ -56,7 +56,8 @@ impl Slot {
         }
     }
 
-    fn selected(datum: Datum) -> Self {
+    /// Resolves a live alias of a local collection.
+    fn of(datum: Datum) -> Self {
         let mutable = datum.alias.as_ref().and_then(std::rc::Weak::upgrade);
         // A live alias owns its data in the cell. Keeping another strong
         // reference here would force a full copy on the next mutation.
@@ -67,10 +68,8 @@ impl Slot {
     }
 
     fn alias(datum: Datum, cell: Rc<RefCell<LocalCollection>>) -> Self {
-        let mut handle = Datum::new(Value::Undefined, datum.label);
-        handle.selected = datum.selected;
         Self {
-            datum: handle,
+            datum: Datum::new(Value::Undefined, datum.label),
             mutable: Some(cell),
         }
     }
@@ -83,7 +82,6 @@ enum FrameKind {
 }
 
 type Locals = Rc<RefCell<Vec<Option<Slot>>>>;
-type FreezeMemo = BTreeMap<(*const Value, bool), (Rc<Value>, u64)>;
 
 struct Frame<'a> {
     function: FunctionId,
@@ -93,7 +91,6 @@ struct Frame<'a> {
     path: Vec<u32>,
     slots: Vec<Slot>,
     next: usize,
-    control_dependent: bool,
     call_operands: Option<TimedLabel>,
 }
 
@@ -117,13 +114,8 @@ impl<'a> Frame<'a> {
             path,
             slots: arguments,
             next: 0,
-            control_dependent: false,
             call_operands: None,
         })
-    }
-
-    fn unconditional(&self) -> bool {
-        self.path.is_empty() && !self.control_dependent
     }
 
     fn slot(&self, value: ValueId) -> Step<Slot> {
@@ -144,7 +136,6 @@ struct Machine<'p, 'e, 'k> {
     operands: Option<TimedLabel>,
     changes: Vec<Staged>,
     rows: BTreeMap<super::RowKey, Option<super::Row>>,
-    provenance: FieldProvenance,
     represented_rows: BTreeMap<super::RowKey, String>,
     ordinals: BTreeMap<SiteId, u64>,
     occurrence_ordinal: u64,
@@ -192,7 +183,6 @@ pub(super) fn execute(
         operands: None,
         changes: Vec::new(),
         rows: BTreeMap::new(),
-        provenance: FieldProvenance::default(),
         represented_rows: BTreeMap::new(),
         ordinals: BTreeMap::new(),
         occurrence_ordinal: 0,
@@ -212,17 +202,13 @@ pub(super) fn execute(
                         handler.function,
                         arguments.into_iter().map(Slot::immutable).collect(),
                         0,
-                        false,
                     )
                 }),
             None => Err(RunFault::InvalidPlan.into()),
         },
-        Entry::Function(id) => machine.evaluate(
-            id,
-            arguments.into_iter().map(Slot::immutable).collect(),
-            0,
-            false,
-        ),
+        Entry::Function(id) => {
+            machine.evaluate(id, arguments.into_iter().map(Slot::immutable).collect(), 0)
+        }
         Entry::Query(id) => machine
             .query_rows(id, arguments, 0)
             .and_then(|(rows, label)| machine.query_array(rows, label)),
@@ -280,12 +266,22 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(())
     }
 
+    /// The label of a value that the operation computes. A join drops the
+    /// claims about a single value, such as who wrote it (LABEL-108).
     fn operation_label(&mut self) -> Result<TimedLabel, PolicyError> {
-        match (&self.branch, &self.operands) {
-            (Some(a), Some(b)) => self.labels.join_ids(a, b),
-            (Some(label), None) | (None, Some(label)) => Ok(label.clone()),
-            (None, None) => Ok(self.labels.public()),
-        }
+        let (a, b) = match (&self.branch, &self.operands) {
+            (Some(a), Some(b)) => (a, b),
+            (Some(label), None) | (None, Some(label)) => (label, label),
+            (None, None) => return Ok(self.labels.public()),
+        };
+        self.labels.join_ids(a, b)
+    }
+
+    /// The label of a value that the operation passes on unchanged. It keeps its
+    /// integrity. What led to it adds only confidentiality (§8.9.2).
+    fn passed(&mut self, value: &TimedLabel) -> Result<TimedLabel, PolicyError> {
+        let observation = self.operation_label()?;
+        self.labels.observe(value, &observation)
     }
 
     fn branch_on(&mut self) -> Step<()> {
@@ -303,8 +299,9 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     fn with_branch(&mut self, mut value: Datum) -> Step<Datum> {
-        let branch = self.branch.clone();
-        value.label = self.joined(branch.as_ref(), &value.label)?;
+        if let Some(branch) = &self.branch {
+            value.label = self.labels.observe(&value.label, branch)?;
+        }
         Ok(value)
     }
 
@@ -314,10 +311,8 @@ impl<'p> Machine<'p, '_, '_> {
             let current = &cell.borrow().datum;
             datum.replace_data(current);
             datum.alias = Some(Rc::downgrade(cell));
-            datum.label = self.labels.join_ids(&datum.label, &current.label)?;
-            if datum.selected {
-                datum = self.without_authorship(datum)?;
-            }
+            // The handle adds only confidentiality to what it leads to.
+            datum.label = self.labels.observe(&current.label, &datum.label)?;
         }
         self.operand(&datum.label)?;
         Ok(datum)
@@ -333,11 +328,6 @@ impl<'p> Machine<'p, '_, '_> {
 
     fn frozen_arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
         let value = self.arg(frame, id)?;
-        let value = if frame.unconditional() {
-            value
-        } else {
-            self.without_authorship(value)?
-        };
         self.freeze(value, 0)
     }
 
@@ -374,15 +364,9 @@ impl<'p> Machine<'p, '_, '_> {
 
     /// Bounds value walks and charges for a deep observation before inspecting children.
     fn inspect(&mut self, value: &Datum, deep: bool) -> Step<()> {
-        let mut stack = vec![(value, 0, false)];
-        while let Some((value, depth, inherited)) = stack.pop() {
-            if inherited {
-                let label = self.labels.without_authorship(&value.label)?;
-                self.operand(&label)?;
-            } else {
-                self.operand(&value.label)?;
-            }
-            let selected = inherited || value.selected;
+        let mut stack = vec![(value, 0)];
+        while let Some((value, depth)) = stack.pop() {
+            self.operand(&value.label)?;
             if !deep {
                 continue;
             }
@@ -397,7 +381,7 @@ impl<'p> Machine<'p, '_, '_> {
             if depth > MAX_DEPTH || stack.len() > MAX_ELEMENTS * MAX_DEPTH {
                 return Err(RunFault::ResourceLimit.into());
             }
-            stack.extend(value.children().map(|child| (child, depth + 1, selected)));
+            stack.extend(value.children().map(|child| (child, depth + 1)));
         }
         Ok(())
     }
@@ -426,96 +410,29 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(Slot::alias(datum, collection))
     }
 
-    /// A direct projection retains the field's evidence only on an unselected path.
-    fn select_field(&mut self, parent: &Datum, value: &Datum) -> Step<Option<Slot>> {
-        let mut slot = Slot::selected(self.child(parent, value)?);
-        let field = self.datum(&slot)?;
+    /// Gives back a component of an operand, such as a field or an element.
+    fn select(&mut self, value: &Datum) -> Step<Option<Slot>> {
+        let mut slot = Slot::of(value.clone());
+        // What the value's own label says did not lead to the choice.
         let observation = self.operation_label()?;
-        slot.datum.label = self.labels.observe(&field.label, &observation)?;
+        let label = self.datum(&slot)?.label;
+        slot.datum.label = self.labels.observe(&label, &observation)?;
         Ok(Some(slot))
     }
 
-    /// A lookup selects the entire value, including fields projected later.
-    fn select(&mut self, parent: &Datum, value: &Datum) -> Step<Option<Slot>> {
-        let mut slot = Slot::selected(self.child(parent, value)?);
-        self.datum(&slot)?;
-        slot.datum.label = self.operation_label()?;
-        slot.datum = self.without_authorship(slot.datum)?;
-        Ok(Some(slot))
-    }
-
-    /// Resolves aliases and deferred selections together before data leaves
-    /// the run. The depth limit also bounds cycles through local collections.
-    fn freeze(&mut self, value: Datum, depth: usize) -> Step<Datum> {
-        self.freeze_inner(value, depth, &mut BTreeMap::new())
-    }
-
-    fn freeze_inner(
-        &mut self,
-        mut value: Datum,
-        depth: usize,
-        memo: &mut FreezeMemo,
-    ) -> Step<Datum> {
-        let key = if value.has_aliases() {
-            value = self.datum(&Slot::selected(value))?;
-            self.branch_on()?;
-            self.charge(1)?;
-            None
-        } else if value.pending_selection {
-            Some((Rc::as_ptr(&value.value), value.selected))
-        } else {
+    /// Resolves aliases before data leaves the run. The depth limit also bounds
+    /// cycles through local collections.
+    fn freeze(&mut self, mut value: Datum, depth: usize) -> Step<Datum> {
+        if !value.has_aliases() {
             return Ok(value);
-        };
+        }
+        value = self.datum(&Slot::of(value))?;
+        self.branch_on()?;
+        self.charge(1)?;
         if depth >= MAX_DEPTH {
             return Err(RunFault::ResourceLimit.into());
         }
-        // Immutable children keep their shape. Each occurrence retains its
-        // own label and query cursor, even when the payload is shared.
-        if let Some(key) = key
-            && let Some((snapshot, fuel)) = memo.get(&key)
-        {
-            self.charge(*fuel)?;
-            value.value = snapshot.clone();
-            value.pending_selection = false;
-            return Ok(value);
-        }
-        // Each occurrence pays for the entire subtree, including nested memo hits.
-        let before = self.fuel.remaining();
-        let selected = value.selected;
-        let snapshot = self.map_children(value, |vm, child| {
-            let child = vm.inherit_selection(selected, child)?;
-            vm.freeze_inner(child, depth + 1, memo)
-        })?;
-        if let Some(key) = key {
-            let fuel = before.saturating_sub(self.fuel.remaining());
-            memo.insert(key, (snapshot.value.clone(), fuel));
-        }
-        Ok(snapshot)
-    }
-
-    /// Selection belongs to this path. Other aliases still see the same data.
-    fn without_authorship(&mut self, mut value: Datum) -> Step<Datum> {
-        self.strip_authorship(&mut value)?;
-        Ok(value)
-    }
-
-    fn strip_authorship(&mut self, value: &mut Datum) -> Step<()> {
-        value.label = self.labels.without_authorship(&value.label)?;
-        value.mark_selected();
-        Ok(())
-    }
-
-    /// Carries the parent's selection across one edge of a shared value.
-    fn child(&mut self, parent: &Datum, child: &Datum) -> Step<Datum> {
-        self.inherit_selection(parent.selected, child.clone())
-    }
-
-    fn inherit_selection(&mut self, selected: bool, value: Datum) -> Step<Datum> {
-        if selected {
-            self.without_authorship(value)
-        } else {
-            Ok(value)
-        }
+        self.map_children(value, |vm, child| vm.freeze(child, depth + 1))
     }
 
     fn map_children(
@@ -565,7 +482,6 @@ impl<'p> Machine<'p, '_, '_> {
         self.allocate_value(&data)?;
         let mut snapshot = Datum::new(data, value.label);
         snapshot.query_cursor = value.query_cursor;
-        snapshot.selected = value.selected;
         Ok(snapshot)
     }
 
@@ -602,16 +518,13 @@ impl<'p> Machine<'p, '_, '_> {
         function: FunctionId,
         args: Vec<Slot>,
         outer_calls: usize,
-        caller_control_dependent: bool,
     ) -> Step<Datum> {
         if outer_calls >= MAX_CALLS {
             return Err(RunFault::CallDepth.into());
         }
         let hands_over = std::mem::take(&mut self.hands_over);
         let allocated = self.allocated;
-        let mut root = self.function_frame(function, args)?;
-        root.control_dependent = caller_control_dependent;
-        let mut frames = vec![root];
+        let mut frames = vec![self.function_frame(function, args)?];
         let mut calls = outer_calls + 1;
         self.charge(1)?;
         loop {
@@ -692,7 +605,6 @@ impl<'p> Machine<'p, '_, '_> {
                         let args = self.branch_arguments(frame, arguments)?;
                         calls += 1;
                         let mut callee = self.function_frame(*function, args)?;
-                        callee.control_dependent = !frame.unconditional();
                         callee.call_operands = self.operands.clone();
                         Some(callee)
                     }
@@ -726,12 +638,7 @@ impl<'p> Machine<'p, '_, '_> {
             let (mut value, target, continuing) = match &frame.block.exit {
                 Exit::Yield { value } => (self.exit_value(frame, *value)?, frames.len() - 1, false),
                 Exit::Return { value } => {
-                    let mut value = self.exit_value(frame, *value)?;
-                    if !frame.unconditional()
-                        && let Some(slot) = &mut value
-                    {
-                        slot.datum = self.without_authorship(slot.datum.clone())?;
-                    }
+                    let value = self.exit_value(frame, *value)?;
                     let index = frames
                         .iter()
                         .rposition(|frame| matches!(frame.kind, FrameKind::Function))
@@ -765,7 +672,7 @@ impl<'p> Machine<'p, '_, '_> {
             if let Some(label) = &frames[target].call_operands {
                 self.operand(label)?;
                 if let Some(slot) = &mut value {
-                    slot.datum.label = self.operation_label()?;
+                    slot.datum.label = self.passed(&slot.datum.label)?;
                 }
             }
             frames.truncate(target);
@@ -795,22 +702,7 @@ impl<'p> Machine<'p, '_, '_> {
             FrameKind::Block,
             frame.locals.clone(),
             path,
-            arm.arguments
-                .iter()
-                .map(|&id| {
-                    let mut slot = frame.slot(id)?;
-                    let datum = self.datum(&slot)?;
-                    slot.datum.label = if slot.mutable.is_none()
-                        && matches!(&*datum.value, Value::Text(_))
-                        && let Some(branch) = &self.branch
-                    {
-                        self.labels.observe(&datum.label, branch)?
-                    } else {
-                        self.with_branch(datum)?.label
-                    };
-                    Ok(slot)
-                })
-                .collect::<Step<Vec<_>>>()?,
+            self.branch_arguments(frame, &arm.arguments)?,
         )
     }
 
@@ -825,23 +717,14 @@ impl<'p> Machine<'p, '_, '_> {
             .transpose()
     }
 
-    /// Strip selection-dependent evidence before any consumer can use the
-    /// result. A mutable slot holds a handle until its contents are read.
+    /// Adds the result to the frame's slots.
     fn complete(&mut self, frame: &mut Frame<'_>, output: Option<Slot>) -> Step<()> {
         let instruction = &frame.block.instructions[frame.next - 1];
-        if instruction.operation.merges_values() && frame.unconditional() {
-            frame.control_dependent = instruction.operation.may_exit_function();
-        }
         if instruction.result.is_some() {
-            let mut slot = match output {
+            let slot = match output {
                 Some(slot) => slot,
                 None => self.result(Value::Undefined, false)?,
             };
-            if instruction.operation.merges_values()
-                || (!frame.unconditional() && slot.mutable.is_none())
-            {
-                slot.datum = self.without_authorship(slot.datum)?;
-            }
             frame.slots.push(slot);
         }
         Ok(())
