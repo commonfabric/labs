@@ -559,6 +559,31 @@ describe("SessionSockets", () => {
         expect(remote.socket.readyState).toBe(WebSocket.CLOSED);
       });
 
+      it("delivers nothing to a session while it waits for a signature", async () => {
+        const { pool, peers: [remote], channel, queue } = signing();
+        const signed = Promise.withResolvers<Bytes>();
+        const sent = queue.next(
+          () => signed.promise,
+          (bytes) => channel.send(bytes),
+        );
+        let delivered = 0;
+        channel.addEventListener("message", () => delivered++);
+        const reply = encodeControl({
+          kind: "renewed",
+          expires: 200n,
+          renewalNonce: nonce,
+        });
+        remote.deliver(reply);
+        expect(delivered).toBe(1);
+
+        pool.close();
+        remote.deliver(reply);
+
+        expect(delivered).toBe(1);
+        signed.resolve(encodeMessage({ kind: "unsubscribe", subId: 7 }));
+        await sent;
+      });
+
       it("closes after a signature that fails", async () => {
         const { pool, peers: [remote], channel, queue } = signing();
         const failed = queue.next(

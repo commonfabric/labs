@@ -262,6 +262,7 @@ class Wire {
   #proof = false;
   #next = 0;
   #max = 1;
+  #draining = false;
   #stopped = false;
   #share = true;
 
@@ -275,7 +276,7 @@ class Wire {
     socket.binaryType = "arraybuffer";
     socket.addEventListener("close", () => this.stop(true));
     socket.addEventListener("message", ({ data }) => {
-      if (this.#stopped) return;
+      if (this.#stopped || this.#draining) return;
       try {
         if (!(data instanceof ArrayBuffer)) {
           throw new TypeError("Expected binary reply");
@@ -370,8 +371,12 @@ class Wire {
     }
   }
 
-  /** Stops at once, or after the messages its sessions are still signing. */
+  /**
+   * Stops at once, or after the messages its sessions are still signing. Its
+   * sessions receive nothing more, so no reply makes them sign another.
+   */
   drain() {
+    this.#draining = true;
     const signing = [...this.#sessions.values()].flatMap((channel) =>
       signingQueue(channel)?.pending ?? []
     );

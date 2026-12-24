@@ -599,10 +599,15 @@ function unsigned(i: Interaction) {
   return w;
 }
 export function encodeSigned(i: Signed) {
-  const w = unsigned(i);
-  w.bytes(fixed(i.signature, SIGNATURE_LENGTH));
-  return w.finishMessage();
+  return withSignature(unsigned(i), i.signature);
 }
+
+/** Ends a message that `unsigned()` wrote with its signature. */
+function withSignature(message: FrameWriter, signature: Bytes) {
+  message.bytes(fixed(signature, SIGNATURE_LENGTH));
+  return message.finishMessage();
+}
+
 function readAuthority(r: FrameReader): Event["authority"] {
   switch (r.u8()) {
     case 0:
@@ -795,10 +800,13 @@ function signMessage<K extends SessionKey>(
   binding: Session,
   key: K,
 ): Signs<K, Bytes> {
+  // Written before the key answers, so that the message carries the bytes that
+  // were signed even where the caller reuses a buffer in the meantime.
+  const message = unsigned(i);
   return signWith(
     key,
     signingPayload(i, binding.sessionAnchor),
-    (signature) => encodeSigned({ ...i, signature }),
+    (signature) => withSignature(message, signature),
   );
 }
 
