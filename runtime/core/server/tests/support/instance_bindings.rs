@@ -3300,10 +3300,10 @@ async fn a_button_calls_an_instance_that_its_page_does_not_show() {
     server.stop().await;
 }
 
-// SHARE-22. A page admits a reader to a declared verb, but not a session that
-// acts for that reader.
+// SHARE-22. A reader can send a declared verb from a page. A session that acts
+// for that reader gets no page, and cannot send the page's event without one.
 #[tokio::test]
-async fn a_page_of_a_session_that_acts_for_a_reader_sends_no_verb() {
+async fn a_session_that_acts_for_a_reader_presses_no_button() {
     let source = r#"
 import {type AdmitsSender,handler,pattern,type Default,type PatternState,UI} from "@commonfabric/pattern-language";
 type State={votes:Default<{text:string}[],[]>};
@@ -3333,19 +3333,20 @@ export const Page=pattern((s:PatternState<State>)=>{
         profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
     });
     let base = vec!["base".into()];
-    let (agent, control, _) =
+    let (mut agent, control, _) =
         open_enrolled(server.addr, 3, kind, chain, None, vec![], base, None).await;
     assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
     let reader = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
     let view = lock.views.active["entry#Page.[UI]"];
+    assert_hidden(&mut agent, app, view).await;
+    let (space, instance) = (app.0.to_vec(), app.1.to_vec());
+    let (mut page, _) = socket::subscription(reader, space, instance, false, view).await;
     let mut outcomes = vec![];
-    for (n, socket) in [(11, agent), (12, reader)] {
-        let (space, instance) = (app.0.to_vec(), app.1.to_vec());
-        let (mut page, _) = socket::subscription(socket, space, instance, false, view).await;
+    for (n, socket) in [(11, &mut agent), (12, &mut page)] {
         let mut press = event(app, n, SpaceVerbId::Leave, vec![0; 4], None);
         press.plan = Some(plan.0);
         press.handler = lock.handlers.active["entry#vote"];
-        outcomes.push(invoke(&mut page, press).await.outcomes.remove(0).kind);
+        outcomes.push(invoke(socket, press).await.outcomes.remove(0).kind);
     }
     assert!(
         matches!(&outcomes[0], Outcome::Refused { reason } if reason.class() == ReasonClass::NotFound),
