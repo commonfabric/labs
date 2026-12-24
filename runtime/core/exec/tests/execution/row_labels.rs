@@ -644,34 +644,35 @@ fn a_fault_has_the_label_of_every_row_read() {
     }
 }
 
-/// What an array still holds does not tell which value was taken out of it.
+/// What an array still holds does not tell which value was taken out of it. One
+/// call gives both, because a result covers the arguments of its call. The
+/// length is read before `??` looks at the text, since a condition covers what
+/// follows it.
 #[test]
 fn an_array_loses_the_label_of_an_element_that_is_taken_out() {
-    let functions = r#"
-function left(text: string): number { const own = ["a", text, "b"]; own.shift(); own.pop(); own.pop(); return own.length; }
-function taken(text: string): string { const own = ["a", text]; return own.pop() ?? ""; }"#;
-    let list = "{ list: s.tasks.map((t) => ({ left: left(t.text), taken: taken(t.text) })) }";
-    let mut tasks = Tasks::with_functions(functions, list);
-    tasks.insert(1, private(), "secret", None);
-    let output = tasks.list().unwrap();
-    let own = tasks.labels.intern(private()).unwrap();
-    let row = first_field(&output.rows[0].record);
-    let Value::Record(fields) = &*row.value else {
-        panic!("{row:?}");
-    };
-    let mut seen = vec![];
-    for (_, field) in fields.iter() {
-        let private = matches!(&*field.value, Value::Text(_));
-        let expected = if private {
-            &own
-        } else {
-            &tasks.labels.public()
+    for change in [
+        r#"const own = ["a", text]; const taken = own.pop();"#,
+        r#"const own = [text, "a"]; const taken = own.shift();"#,
+    ] {
+        let functions = format!(
+            "function both(text: string): {{ left: number; taken: string }} {{
+                {change} const left = own.length; return {{ left, taken: taken ?? \"\" }}; }}"
+        );
+        let list = "{ list: s.tasks.map((t) => ({ v: both(t.text) })) }";
+        let mut tasks = Tasks::with_functions(&functions, list);
+        tasks.insert(1, private(), "secret", None);
+        let output = tasks.list().unwrap();
+        let own = tasks.labels.intern(private()).unwrap();
+        let both = first_field(&first_field(&output.rows[0].record));
+        let Value::Record(fields) = &*both.value else {
+            panic!("{both:?}");
         };
-        assert_eq!(field.label, *expected, "{field:?}");
-        seen.push(private);
+        for (text, label) in [(false, tasks.labels.public()), (true, own)] {
+            let mut fields = fields.values();
+            let field = fields.find(|field| matches!(&*field.value, Value::Text(_)) == text);
+            assert_eq!(field.unwrap().label, label, "{change} {both:?}");
+        }
     }
-    seen.sort();
-    assert_eq!(seen, [false, true]);
 }
 
 #[test]
