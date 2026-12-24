@@ -517,7 +517,8 @@ fn mount<'a>(
                         Found::Nothing
                     } else {
                         let mut world = captured_world(eval.world, &Default::default());
-                        match source.look_up(&child, open, eval, &mut world, labels, trail) {
+                        match source.look_up(&child, open, eval, &mut world, labels, next.as_ref()?)
+                        {
                             None => Found::Failed,
                             Some(()) => {
                                 let session = if child.reads_space_members() {

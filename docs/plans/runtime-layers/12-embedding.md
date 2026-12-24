@@ -194,8 +194,9 @@ evaluation of other instances inside a page's delivery.
    code creates its state. Four pull requests:
 
    - _a:_ a sub-pattern that cannot be drawn loses only its place, as an
-     instance does since labs#11132. The list `undrawn` takes sub-patterns too,
-     and `walk` no longer ends the page. Depends on nothing.
+     instance does since labs#11132. The list `undrawn` takes a sub-pattern past
+     the limit of XSPACE-59 already. It takes the others too, and `walk` no
+     longer ends the page. Depends on nothing.
    - _b:_ a handler of the part writes a stored field that the page passes in.
      The rules of that field decide. Depends on a and on the branch
      `claude/child-session-state-66b773`, which keeps the `PerSession` state.
