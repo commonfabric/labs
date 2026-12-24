@@ -40,6 +40,21 @@ export const Tasks=pattern((s:PatternState<State>)=>{
 });"#;
 const HOUR: u64 = 3_600_000;
 
+/// The handler sets the time of the next event.
+const DAILY: &str = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface Task {day:number; due:number}
+interface State {tasks:Default<Task[],[]>; told:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({day:0,due:4000000000000});});
+const remind=handler<{task:Task},State>(({task},s)=>{
+ s.told.push({note:"reminded"}); task.day+=1; task.due+=86400000;
+});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=remind(s);
+ return {add:add(s),send,
+ tasks:s.tasks.map(task=>({pending:once(send,{task},{key:task.day,at:task.due}).pending}))};
+});"#;
+
 /// Each check adds a row, and so does whoever may send. A row asks an agent.
 const RUNS: &str = r#"
 import {agent,every,handler,pattern,type AdmitsSender,type PatternState,type Default} from "@commonfabric/pattern-language";
@@ -443,6 +458,36 @@ fn a_parked_space_sends_the_event_of_a_period_at_each_of_its_times() {
         assert_eq!(r.told()?.len(), 3);
         let first = r.first.session.principal.0.to_vec();
         assert_eq!(r.sent_by()?, [(first, false)]);
+        Ok(())
+    });
+}
+
+/// VIEW-70: a chain without a person stops after 32 steps. A step that waits for a
+/// time starts the count again.
+#[test]
+fn an_event_that_sets_its_next_time_goes_on_after_32_steps() {
+    on_worker_stack(|| async {
+        let r = Reminders::with(DAILY).await?;
+        r.call(&r.first, "add").await?;
+        for day in 0..40 {
+            let at = AT + day * 24 * HOUR;
+            assert_eq!(r.earliest()?, Some(time(at)), "{day}");
+            r.wake(at).await?;
+            assert_eq!(r.told()?.len() as u64, day + 1);
+        }
+        assert!(r.sent_by()?.iter().all(|(_, refused)| !refused));
+        Ok(())
+    });
+}
+
+#[test]
+fn a_period_goes_on_after_32_events() {
+    on_worker_stack(|| async {
+        let (r, at) = checks().await?;
+        for n in 0..40 {
+            r.wake(at + n * HOUR).await?;
+            assert_eq!(r.told()?.len() as u64, n + 1);
+        }
         Ok(())
     });
 }
