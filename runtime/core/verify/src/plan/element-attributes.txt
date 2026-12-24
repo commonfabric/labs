@@ -1,0 +1,12 @@
+* dir lang
+a href
+audio controls
+button disabled name placeholder type value
+img alt
+input checked disabled name placeholder readonly required type value
+option disabled name placeholder selected type value
+progress max value
+select disabled multiple name placeholder required type value
+textarea disabled name placeholder readonly required rows type value
+time datetime
+video controls
