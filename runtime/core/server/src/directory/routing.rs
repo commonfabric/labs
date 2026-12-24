@@ -2473,8 +2473,7 @@ impl Shared {
                 return Ok(());
             }
             let mut nonce = [0; 32];
-            nonce[..8].copy_from_slice(&now.to_le_bytes());
-            getrandom::fill(&mut nonce[8..]).map_err(|_| "Review nonce unavailable")?;
+            getrandom::fill(&mut nonce).map_err(|_| "Review nonce unavailable")?;
             let expires_at_ms = now + 60_000;
             pending.push(commonfabric_core_store::space::ReviewNonce {
                 nonce,
