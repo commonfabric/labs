@@ -3,48 +3,76 @@
 
 use super::*;
 
+/// Each alias stands for the rule of one part of the state, and of the output
+/// that shows it. A test puts what the page shows in the place of `PAGE`.
 const SHELF: &str = r#"
 import {
-    handler, pattern, searchText, UI, type PatternState, type Default, type Confidential, type Text,
+    handler, pattern, searchText, UI, type JSX, type PatternState, type Default, type Confidential,
+    type Text, type Verb,
 } from '@commonfabric/pattern-language';
 type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
+type Title<T> = T;
+type Body<T> = T;
+type Words<T> = T;
+type Items<T> = T;
+interface Item { rank: number; text: Words<string> }
 type State = {
-    title: Default<string, "empty">;
-    body: Default<Text, "abc">;
-    items: Default<{ rank: number; text: string }[], []>;
+    title: Title<Default<string, "empty">>;
+    body: Body<Default<Text, "abc">>;
+    items: Items<Default<Item[], []>>;
+};
+type Output = {
+    add: Verb<void>;
+    title: Title<string>;
+    [UI]: JSX.Element;
 };
 const add = handler<void, State>((_, s) => {
     s.title = "alpha";
     s.items.push({ rank: 1, text: "alpha" });
 });
-export const Shelf = pattern((s: PatternState<State>) => ({
+export const Shelf = pattern<State, Output>((s: PatternState<State>) => ({
     add: add(s),
     title: s.title,
-    all: s.items.map(item => item.text),
-    window: s.items.toSorted((a, b) => a.rank - b.rank).slice(0, 5).map(item => item.text),
-    matching: s.items.filter(item => item.text === "alpha").length,
-    found: searchText(s.items, "alpha", { fields: item => [item.text] }).map(hit => hit.score),
-    count: s.items.length,
-    [UI]: <cf-code-editor $value={s.body} />,
+    [UI]: <main>PAGE</main>,
 }));
 "#;
 
-const TITLE: (&str, &str) = (
-    r#"title: Default<string, "empty">;"#,
-    r#"title: Confidential<Default<string, "empty">, Owner>;"#,
-);
-const BODY: (&str, &str) = (
-    r#"body: Default<Text, "abc">;"#,
-    r#"body: Confidential<Default<Text, "abc">, Owner>;"#,
-);
-const TEXT: (&str, &str) = ("text: string }", "text: Confidential<string, Owner> }");
-const ITEMS: (&str, &str) = (
-    "items: Default<{ rank: number; text: string }[], []>;",
-    "items: Confidential<Default<{ rank: number; text: string }[], []>, Owner>;",
-);
+/// A part of the state, and a place that shows it: an output of `Shelf`, what
+/// the page holds, and the text that a reader receives. A withheld value can
+/// close its whole page, so each way of reading has a page of its own.
+const PLACES: [(&str, &str, &str, &str); 7] = [
+    ("Title", "title", "", "alpha"),
+    ("Body", "[UI]", "<cf-code-editor $value={s.body} />", "abc"),
+    ("Words", "[UI]", LIST, "list alpha"),
+    ("Items", "[UI]", LIST, "list alpha"),
+    (
+        "Words",
+        "[UI]",
+        r#"{s.items.toSorted((a, b) => a.rank - b.rank).slice(0, 5)
+            .map(item => <p>{"window " + item.text}</p>)}"#,
+        "window alpha",
+    ),
+    (
+        "Words",
+        "[UI]",
+        r#"{searchText(s.items, "alpha", { fields: item => [item.text] })
+            .map(hit => <p>{"search " + hit.row.text}</p>)}"#,
+        "search alpha",
+    ),
+    (
+        "Words",
+        "[UI]",
+        r#"<p>{s.items.some(item => item.text === "alpha") ? "matches" : "differs"}</p>"#,
+        "matches",
+    ),
+];
+const LIST: &str = r#"{s.items.map(item => <p>{"list " + item.text}</p>)}"#;
 
-/// `Shelf` in one space, and `Book`, which refers to it, in another. The second
-/// person can write in both.
+const OWNER: u8 = 1;
+const OTHER: u8 = 2;
+
+/// An installed `Shelf` whose title and only item hold `alpha`. Another person
+/// can write in its space.
 struct Shelf {
     server: Server,
     owner: Socket,
@@ -52,44 +80,44 @@ struct Shelf {
     shelf: Space,
     space: Space,
     lock: commonfabric_core_compiler::PlanLock,
-    book: Space,
-    book_lock: commonfabric_core_compiler::PlanLock,
+    source: String,
     _dir: tempfile::TempDir,
 }
 
+/// Installs `source` in the space with this number. Returns the instance, its
+/// lock, and the directory of the space.
+async fn install(
+    server: &Server,
+    number: u8,
+    source: &str,
+) -> (Space, commonfabric_core_compiler::PlanLock, Space) {
+    let modules = [("main.tsx", source)];
+    let bindings = |_: &_| Default::default();
+    let (frame, lock, space) =
+        install_instance(server, number, "main.tsx", &modules, bindings, false).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let instance = instance.as_slice().try_into().unwrap();
+    ((space.0, instance), lock, space)
+}
+
 impl Shelf {
-    async fn start() -> Self {
+    async fn start(page: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
-        let instance = |space: Space, frame: &FrameMessage| -> Space {
-            let Value::Bytes(bytes) = result(frame) else {
-                panic!("{frame:?}")
-            };
-            (space.0, bytes.as_slice().try_into().unwrap())
-        };
-        let install = |number, source| {
-            let server = &server;
-            async move {
-                let modules = [("main.tsx", source)];
-                let bindings = |_: &_| Default::default();
-                install_instance(server, number, "main.tsx", &modules, bindings, false).await
-            }
-        };
-        let (frame, lock, space) = install(11, SHELF).await;
-        let shelf = instance(space, &frame);
-        let (frame, book_lock, target) = install(10, BOOK).await;
-        let book = instance(target, &frame);
-        let mut owner = server.connect(1).await;
+        let source = SHELF.replace("PAGE", page);
+        let (shelf, lock, space) = install(&server, 11, &source).await;
+        let mut owner = server.connect(OWNER).await;
         invoke_unit(&mut owner, shelf, "add", 5).await;
         Self {
             owner,
-            other: server.connect(2).await,
+            other: server.connect(OTHER).await,
             server,
             shelf,
             space,
             lock,
-            book,
-            book_lock,
+            source,
             _dir: dir,
         }
     }
@@ -98,8 +126,30 @@ impl Shelf {
         self.lock.views.active[&format!("entry#Shelf.{name}")]
     }
 
+    /// Whether a browser of person `reader` receives `text` from `view`. A view
+    /// that is refused shows nothing.
+    async fn shows(&self, reader: u8, branch: Option<u64>, view: &str, text: &str) -> bool {
+        let request = subscription(self.shelf.0, self.shelf.1, self.view(view));
+        let request = ClientMessage::decode(&request).unwrap();
+        let url = format!("ws://{}/ws", self.server.addr);
+        let mut browser = socket::authenticate_url(url, reader).await;
+        let bytes = exchange(&mut browser, request.encode_scoped(branch).unwrap()).await;
+        match ServerMessage::decode(&bytes).unwrap() {
+            ServerMessage::First(_) => {}
+            ServerMessage::Refusal(RefusalMessage {
+                reason: Refusal::NotFound | Refusal::Refused,
+                ..
+            }) => return false,
+            other => panic!("{other:?}"),
+        }
+        let units: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let holds = |text: &[u8]| bytes.windows(text.len()).any(|v| v == text);
+        holds(&units) || holds(text.as_bytes())
+    }
+
     async fn fork(&mut self, n: u8) -> u64 {
-        let position = subscribe(&mut self.other, self.space, 9).await.positions;
+        let mut reader = self.server.connect(OTHER).await;
+        let position = subscribe(&mut reader, self.space, 9).await.positions;
         let base = one(position.space.to_le_bytes());
         let fork = event(self.space, n, SpaceVerbId::Branch, base, None);
         let frame = invoke(&mut self.other, fork).await;
@@ -109,12 +159,22 @@ impl Shelf {
         u64::from_le_bytes(id.as_slice().try_into().unwrap())
     }
 
-    /// Saves the source with stricter labels. Returns the notices.
-    async fn restrict(&mut self, rules: &[(&str, &str)]) -> Vec<String> {
-        let source = rules.iter().fold(SHELF.to_owned(), |source, (from, to)| {
-            assert!(source.contains(from));
-            source.replace(from, to)
+    /// Saves the source with a rule for each of `parts`, and with `edits`.
+    /// Returns the notices about stored rows.
+    async fn restrict(&mut self, parts: &[&str], edits: &[(&str, &str)]) -> Vec<String> {
+        let mut source = self.source.clone();
+        let rules = parts.iter().map(|part| {
+            let alias = format!("type {part}<T> = ");
+            (
+                format!("{alias}T;"),
+                format!("{alias}Confidential<T, Owner>;"),
+            )
         });
+        let edits = edits.iter().map(|&(from, to)| (from.into(), to.into()));
+        for (from, to) in rules.chain(edits) {
+            assert_eq!(source.matches(&*from).count(), 1, "{from}");
+            source = source.replace(&*from, &to);
+        }
         let message = SourceMessage::SavePattern {
             request_id: 4,
             space: self.space.0.to_vec(),
@@ -131,79 +191,46 @@ impl Shelf {
         let SaveResult::Accepted { diagnostics, .. } = saved else {
             panic!("{saved:?}")
         };
-        diagnostics.into_iter().map(|d| d.message).collect()
+        let notices = diagnostics.into_iter().filter(|d| d.rule == "stored-rows");
+        notices.map(|d| d.message).collect()
     }
 }
 
 #[tokio::test]
-async fn a_stricter_label_closes_stored_rows_on_a_page() {
-    for (rules, closed) in [
-        (&[TITLE][..], &["title"][..]),
-        (&[BODY], &["[UI]"]),
-        (&[TEXT], &["all", "window", "matching", "found"]),
-        (&[ITEMS], &["all", "window", "matching", "found", "count"]),
-    ] {
-        let mut shelf = Shelf::start().await;
-        let views = [
-            "title", "[UI]", "all", "window", "matching", "found", "count",
-        ];
-        for name in views {
-            let view = shelf.view(name);
-            let before = rows(&mut shelf.other, shelf.shelf, view, None).await;
-            assert!(!before.is_empty(), "{name}");
+async fn a_stricter_label_closes_stored_rows() {
+    for (part, view, page, text) in PLACES {
+        let mut shelf = Shelf::start(page).await;
+        // Only an owner of the space forks a branch. The label still names the
+        // first person alone.
+        let promote = SpaceVerb::Grant(person(OTHER), Role::Owner);
+        commit(&mut shelf.owner, shelf.space, 19, promote).await;
+        let earlier = shelf.fork(20).await;
+        for branch in [None, Some(earlier)] {
+            let open = shelf.shows(OTHER, branch, view, text).await;
+            assert!(open, "{text} before the save, branch {branch:?}");
         }
-        shelf.restrict(rules).await;
-        for name in views {
-            let (view, app) = (shelf.view(name), shelf.shelf);
-            rows(&mut shelf.owner, app, view, None).await;
-            if closed.contains(&name) {
-                assert_hidden(&mut shelf.other, app, view).await;
-            } else {
-                rows(&mut shelf.other, app, view, None).await;
-            }
+        assert_eq!(shelf.restrict(&[part], &[]).await, [] as [&str; 0]);
+        let later = shelf.fork(21).await;
+        for branch in [None, Some(earlier), Some(later)] {
+            let open = shelf.shows(OTHER, branch, view, text).await;
+            assert!(!open, "{part}: {text} after the save, branch {branch:?}");
         }
+        let open = shelf.shows(OWNER, None, view, text).await;
+        assert!(open, "{part}: {text} for the owner");
         shelf.server.stop().await;
     }
-}
-
-#[tokio::test]
-async fn a_stricter_label_closes_stored_rows_on_branches() {
-    let mut shelf = Shelf::start().await;
-    // Only an owner forks a branch.
-    let promote = SpaceVerb::Grant(person(2), Role::Owner);
-    commit(&mut shelf.owner, shelf.space, 19, promote).await;
-    let earlier = shelf.fork(20).await;
-    let app = shelf.shelf;
-    let views = ["title", "all"].map(|name| shelf.view(name));
-    for view in views {
-        assert_value(
-            &rows(&mut shelf.other, app, view, Some(earlier)).await,
-            Value::text(&"alpha".into()),
-        );
-    }
-    shelf.restrict(&[TITLE, TEXT]).await;
-    let later = shelf.fork(21).await;
-    for branch in [earlier, later] {
-        for view in views {
-            let answer = read(&mut shelf.other, app, view, vec![], Some(branch)).await;
-            assert!(
-                matches!(answer, ServerMessage::Refusal(_)),
-                "{view} on {branch}: {answer:?}"
-            );
-        }
-    }
-    shelf.server.stop().await;
 }
 
 #[tokio::test]
 async fn a_stricter_label_closes_stored_rows_for_another_space() {
     use commonfabric_core_protocol::argument::{Argument, encode_arguments};
     use commonfabric_core_protocol::describe::Type;
-    let mut shelf = Shelf::start().await;
+    let mut shelf = Shelf::start("").await;
+    let (book, book_lock, _) = install(&shelf.server, 10, BOOK).await;
     let describe = Describe {
         request_id: 1,
-        space: shelf.book.0,
-        instance: shelf.book.1,
+        space: book.0,
+        instance: book.1,
     };
     let bytes = exchange(&mut shelf.other, describe.encode().unwrap()).await;
     let described = Described::decode(&bytes).unwrap();
@@ -217,7 +244,7 @@ async fn a_stricter_label_closes_stored_rows_for_another_space() {
             instance: shelf.shelf.1,
         };
         let bytes = encode_arguments(&[(fields[0].id, piece)].into()).unwrap();
-        let mut message = event(shelf.book, n, SpaceVerbId::Leave, bytes, None);
+        let mut message = event(book, n, SpaceVerbId::Leave, bytes, None);
         message.handler = verb.id;
         message.plan = Some(described.plan_hash.0);
         message
@@ -233,23 +260,26 @@ async fn a_stricter_label_closes_stored_rows_for_another_space() {
         lookup_address(&mut shelf.other, address).await,
         Resolved::Found { .. }
     ));
+    // `Book` keeps a copy for all its readers, so the title has to be public.
+    let public = SpaceVerb::Grant(Subject::Everyone, Role::Reader);
+    commit(&mut shelf.owner, shelf.space, 19, public).await;
     let [append, before, after] = calls;
     for message in [append, before] {
         let frame = invoke(&mut shelf.other, message).await;
         assert_eq!(result(&frame), &Value::Unit);
     }
-    let titles = shelf.book_lock.views.active["entry#Book.titles"];
+    let titles = book_lock.views.active["entry#Book.titles"];
     assert_value(
-        &rows(&mut shelf.other, shelf.book, titles, None).await,
+        &rows(&mut shelf.other, book, titles, None).await,
         Value::text(&"alpha".into()),
     );
 
-    shelf.restrict(&[TITLE]).await;
+    shelf.restrict(&["Title"], &[]).await;
     assert_value(
-        &rows(&mut shelf.owner, shelf.book, titles, None).await,
+        &rows(&mut shelf.owner, book, titles, None).await,
         Value::text(&"alpha".into()),
     );
-    assert_hidden(&mut shelf.other, shelf.book, titles).await;
+    assert_hidden(&mut shelf.other, book, titles).await;
     let frame = invoke(&mut shelf.other, after).await;
     assert!(
         matches!(frame.outcomes[0].kind, Outcome::Refused { .. }),
@@ -262,23 +292,15 @@ async fn a_stricter_label_closes_stored_rows_for_another_space() {
 /// that are already stored.
 #[tokio::test]
 async fn a_save_adds_a_private_field_to_stored_rows() {
-    let mut shelf = Shelf::start().await;
-    let (field, value) = (
-        r#"text: string; price: Confidential<Default<number, 3>, Owner> }"#,
-        "s.items.map(item => item.price)",
-    );
-    shelf
-        .restrict(&[
-            ("text: string }", field),
-            ("s.items.map(item => item.text)", value),
-        ])
-        .await;
-    let (app, view) = (shelf.shelf, shelf.view("all"));
-    assert_value(
-        &rows(&mut shelf.owner, app, view, None).await,
-        Value::Number(3f64.to_bits()),
-    );
-    assert_hidden(&mut shelf.other, app, view).await;
+    let mut shelf = Shelf::start(LIST).await;
+    let notes = r#"text: Words<string>; note: Confidential<Default<string, "unread">, Owner> }"#;
+    let edits = [
+        ("text: Words<string> }", notes),
+        (r#"{"list " + item.text}"#, "{item.note}"),
+    ];
+    shelf.restrict(&[], &edits).await;
+    assert!(shelf.shows(OWNER, None, "[UI]", "unread").await);
+    assert!(!shelf.shows(OTHER, None, "[UI]", "unread").await);
     shelf.server.stop().await;
 }
 
@@ -286,36 +308,25 @@ async fn a_save_adds_a_private_field_to_stored_rows() {
 /// no stored row. The save says so.
 #[tokio::test]
 async fn a_save_tells_that_a_rule_for_the_current_person_leaves_stored_rows_open() {
-    let owner = r#"subject: "OWNER""#;
-    let current = r#"subject: CurrentPrincipal"#;
-    let import = (
-        "type Confidential, type Text,",
-        "type Confidential, type CurrentPrincipal, type Text,",
-    );
-    for (rules, expected) in [
-        (vec![TITLE], vec![]),
+    let current = [
         (
-            vec![import, (owner, current), TITLE, ITEMS],
-            vec!["title", "items"],
+            "type Confidential,",
+            "type Confidential, type CurrentPrincipal,",
         ),
-    ] {
-        let mut shelf = Shelf::start().await;
-        let notices = shelf.restrict(&rules).await;
-        assert_eq!(notices.len(), expected.len(), "{notices:?}");
-        for name in expected {
-            assert!(
-                notices
-                    .iter()
-                    .any(|n| n.contains(&format!("{name}`"))
-                        && n.contains("stay as readable as before")),
-                "{notices:?}"
-            );
-        }
-        let (app, view) = (shelf.shelf, shelf.view("all"));
-        assert_value(
-            &rows(&mut shelf.other, app, view, None).await,
-            Value::text(&"alpha".into()),
-        );
-        shelf.server.stop().await;
+        (r#"subject: "OWNER""#, "subject: CurrentPrincipal"),
+    ];
+    let mut shelf = Shelf::start(&PLACES.map(|(_, _, page, _)| page).concat()).await;
+    let notices = shelf.restrict(&["Title", "Words"], &current).await;
+    let named = ["title`", "text`"].map(|name| {
+        let about = |notice: &&String| {
+            notice.contains(name) && notice.contains("stay as readable as before")
+        };
+        notices.iter().filter(about).count()
+    });
+    assert_eq!((notices.len(), named), (2, [1, 1]), "{notices:?}");
+    for (_, view, _, text) in PLACES {
+        let open = shelf.shows(OTHER, None, view, text).await;
+        assert!(open, "{text}");
     }
+    shelf.server.stop().await;
 }
