@@ -1318,10 +1318,10 @@ A `fetch` in a handler is the exception. An update recognizes it by its order
 among the `fetch` calls of that handler.
 
 Give each request a constant that holds nothing else, such as
-`const summary = agent(...)`. A constant that takes fields out of a request, such
-as `const { result, pending } = agent(...)`, is named by all of its fields, so
-the save also asks after you add one. Two calls with the same name cannot be told
-apart, and the compiler asks for a constant for each. To show a pattern
+`const summary = agent(...)`. A constant that takes fields out of a request,
+such as `const { result, pending } = agent(...)`, is named by all of its fields,
+so the save also asks after you add one. Two calls with the same name cannot be
+told apart, and the compiler asks for a constant for each. To show a pattern
 reference twice in one view, give the reference two constants, such as
 `const First = s.editor` and `const Second = s.editor`, and write
 `<First/><Second/>`.
