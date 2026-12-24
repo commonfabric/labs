@@ -210,7 +210,7 @@ mod tests {
             .into()
     }
 
-    /// Reads subscription 7 while `arriving` arrive, and returns whether the
+    /// Reads subscription 7 while other messages arrive, and returns whether the
     /// read ended before the client closed the connection.
     async fn left_by(arriving: &[Bytes], releases: bool) -> bool {
         let (sender, mailbox) = mpsc::channel(32);
