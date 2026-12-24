@@ -798,8 +798,8 @@ impl Runner<'_> {
         )?;
         let missing = client::MissingTarget::Gone(&|_| true);
         let labels = &mut self.labels;
-        let mut world = client::materialize_with(&policy, &plan, rows, labels, &classes, missing)
-            .map_err(|e| format!("reading the stored rows: {e:?}"))?;
+        let world = client::materialize_with(&policy, &plan, rows, labels, &classes, missing);
+        let mut world = world.map_err(|e| format!("reading the stored rows: {e:?}"))?;
         world.issue_instance = Some(Id::from_bytes(instance.id));
         commonfabric_core_server::directory::attach(&plan, &policy, &mut world)
             .ok_or("invalid collection input")?;
@@ -816,6 +816,7 @@ impl Runner<'_> {
                 let relation = key.relation;
                 let ty = &plan.relations[&relation].fields[&field].ty;
                 let (value, reader) = (value.clone(), session.clearance());
+                let labels = &mut self.labels;
                 client::SessionValue::new(&world, &plan, ty, value, reader, &|_| true, labels)
                     .and_then(|value| value.store(&mut world, at, &FieldUse { relation, field }))
                     .map_err(debug)?;
