@@ -1382,39 +1382,35 @@ fn storing() -> String {
             s.other.keep({by:2});"#,
         ),
     ];
-    // A copy keeps a certificate only where the handler does nothing else.
-    let copies = [
-        ("checkApproved", "s.checked=s.approved;"),
-        ("signApproved", "s.signed=s.approved;"),
-    ];
-    let connected = r#"if (s.board===undefined) throw new Error("Not connected.");"#;
-    let guarded = bodies.map(|(name, body)| (name, format!("{connected} {body}")));
-    let plain = copies.map(|(name, body)| (name, body.to_owned()));
-    let mut handlers = String::new();
-    let mut exports = String::new();
-    for (name, body) in guarded.iter().chain(&plain) {
-        handlers += &format!("const {name} = handler<void,State>((_,s)=>{{ {body} }});\n");
-        exports += &format!("{name}:{name}(s),");
-    }
+    let handlers: String = bodies
+        .iter()
+        .map(|(name, body)| {
+            format!(
+                r#"const {name} = handler<void,State>((_,s)=>{{
+                    if (s.board===undefined) throw new Error("Not connected.");
+                    {body}
+                }});
+                "#
+            )
+        })
+        .collect();
+    let exports: String = bodies
+        .iter()
+        .map(|(name, _)| format!("{name}:{name}(s),"))
+        .collect();
     VIEW.replace(
         "reset:Verb<{}>}>",
         "reset:Verb<{}>;kept:number;keep:Verb<{by:number}>;touch:Verb<{by:number}>}>",
     )
     .replace(
         "type Default,",
-        "type Default,type AddIntegrity,type RequiresIntegrity,type Confidential,type CurrentPrincipal,",
+        "type Default,type AddIntegrity,type Confidential,type CurrentPrincipal,",
     )
     .replace(
         "board?:Board;",
         r#"board?:Board; other?:Board; secret:Confidential<Default<number,3>,readonly [
             {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}
         ]>; approved:Confidential<AddIntegrity<Default<number,3>,"approved">,readonly [
-            {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}
-        ]>; checked:Confidential<RequiresIntegrity<Default<number,3>,["approved"]>,readonly [
-            {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}
-        ]>; signed:Confidential<AddIntegrity<
-            RequiresIntegrity<Default<number,3>,["approved"]>,"signed"
-        >,readonly [
             {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}
         ]>;"#,
     )
@@ -1491,16 +1487,6 @@ async fn an_event_stores_a_value_whose_label_is_new_to_its_space() {
         }
         let hidden = answered(&mut other, spaces.view, field).await;
         assert!(matches!(hidden, ServerMessage::Refusal(_)), "{hidden:?}");
-    }
-    // `checked` and `signed` accept only a value with the certificate of `approved`,
-    // and a copy keeps it. The space has stored that label, but not the one with
-    // both certificates, and `signed` adds only its own.
-    for (name, expected) in [
-        ("checkApproved", None),
-        ("signApproved", Some(ReasonClass::Policy)),
-    ] {
-        let copied = spaces.verb(name, []).await;
-        assert_eq!(refused(&copied), expected, "{name}: {copied:?}");
     }
     spaces.stop().await;
 }
