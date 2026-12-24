@@ -3657,10 +3657,12 @@ export const Rooms = pattern((s:PatternState<State>)=>{
                 20,
                 r#"
 import {pattern, handler, type PatternState, type InstanceRef, type Default, type PerSession, UI} from "@commonfabric/pattern-language";
-interface State {card:InstanceRef<{title:string}>; rows:Default<{name:string}[],[]>; count?:PerSession<string>}
+interface State {card:InstanceRef<{title:string}>; rows:Default<{name:string}[],[]>; kept:Default<string,"">; count?:PerSession<string>}
+const keep=handler<void,Pick<State,"kept"|"count">>((_,s)=>{s.kept=`Kept ${s.count}`;});
 const tally=handler<void,Pick<State,"rows"|"count">>((_,s)=>{s.count=`${s.rows.length} rows`;});
 export const Page=pattern((s:PatternState<State>)=>({
-    [UI]: <div><p>{s.card.title}</p><p>{s.count}</p><button onClick={tally(s)}>Tally</button></div>
+    [UI]: <div><p>{s.card.title}</p><p>{s.count}</p><p>{s.kept}</p>
+        <button onClick={tally(s)}>Tally</button><button onClick={keep(s)}>Keep</button></div>
 }));
 "#,
                 &note,
@@ -3707,8 +3709,8 @@ export const Page=pattern((s:PatternState<State>)=>({
             assert!(holds(&press.client_event_id) && holds(&text("0 rows")));
             assert!(!holds(&text("After")));
 
-            // The tab names its own row with the next press, while the rows of
-            // the page still wait.
+            // The next press sends that value under the tab's own row, while
+            // the rows of the page still wait, and its handler stores it.
             let relation = RelationId(lock.relations.active["entry#Page/PerSession"]);
             let field = FieldId(lock.fields[&relation.0].active["count"]);
             let partition = crate::exec_core::partition(PrincipalId(key(1).did().digest()));
@@ -3716,7 +3718,7 @@ export const Page=pattern((s:PatternState<State>)=>({
             let plan = PlanHash(press.plan.unwrap());
             let mut next = socket::browser_event(&reader, 0, plan, &[71; 32]);
             next.space = id.to_vec();
-            next.handler = HandlerId(press.handler);
+            next.handler = HandlerId(lock.handlers.active["entry#keep"]);
             next.arguments.clear();
             let count = Value::Text("0 rows".into());
             let count = Datum::new(count, LabelDictionary::new().public());
@@ -3739,7 +3741,7 @@ export const Page=pattern((s:PatternState<State>)=>({
             };
             assert_eq!(update.deltas.len(), 1);
             assert!(has_text(&update.deltas[0].delta, true, "After"));
-            assert!(has_text(&update.deltas[0].delta, true, "0 rows"));
+            assert!(has_text(&update.deltas[0].delta, true, "Kept 0 rows"));
             stop.cancel();
             server.await??;
             return Ok(());
