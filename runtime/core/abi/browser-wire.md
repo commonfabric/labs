@@ -418,7 +418,10 @@ is an error instead, because only a host can cause it.
 
 A Replaced command starts a new page. The core adds it to a batch if an element
 that stays now stands for another row or other values, or if a view that the
-page already showed got a new baseline.
+page already showed got a new baseline. It also adds it if the server answered a
+gesture that creates a row, or if the core now predicts other new rows for it. A
+gesture on the new page then names such a row as the core knows it now, and one
+on an earlier page names it by its cause (CLIENT-46).
 
 A parent is tag 0 for a root or tag 1 followed by a list reference. A Refused
 command carries the uniform reason. Value tags are 0 undefined, 1 Boolean byte,

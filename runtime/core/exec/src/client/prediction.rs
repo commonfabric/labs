@@ -329,8 +329,14 @@ pub(super) struct Candidate<'a> {
     pub allocations: PlanTable<Id, Creation>,
 }
 
-/// Returns the events on which a gesture depends, and the cause of each new row
-/// that it names. Returns nothing if it names a row that the page did not expect.
+/// What a gesture needs of the events before it.
+pub(super) struct Dependencies {
+    pub events: Vec<Vec<u8>>,
+    /// The cause of each new row that the gesture names.
+    pub causes: PlanTable<Id, AllocationCause>,
+}
+
+/// Returns nothing if the gesture names a row that the page did not expect.
 pub(super) fn dependencies(
     pending: &[Candidate<'_>],
     expected: Origins,
@@ -338,7 +344,7 @@ pub(super) fn dependencies(
     owner: Option<Id>,
     args: &[Datum],
     target: &Target,
-) -> Option<(Vec<Vec<u8>>, PlanTable<Id, AllocationCause>)> {
+) -> Option<Dependencies> {
     let mut ids = PlanSet::new();
     ids.extend(owner);
     match target {
@@ -408,7 +414,10 @@ pub(super) fn dependencies(
         }
     }
     dependencies.reverse();
-    Some((dependencies, causes))
+    Some(Dependencies {
+        events: dependencies,
+        causes,
+    })
 }
 
 /// What the page expected of an event, until the prediction changed or the server

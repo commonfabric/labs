@@ -365,7 +365,10 @@ fn browser_predicts_commits_and_rolls_back_refused_events() {
         }],
     })
     .unwrap();
-    assert!(core.tick(1600.0).unwrap().changes.is_empty());
+    // The page shows the same. It is a new one, because the next gesture rests on
+    // the answer and no longer on the predicted row (CLIENT-46).
+    let paint = core.tick(1600.0).unwrap();
+    assert_eq!(paint.changes, [Change::Replaced]);
     let prediction = core.submit(gesture(), 1700.0).unwrap();
     assert_eq!(hole(&prediction.render, 3), instance);
     let event = prediction.event.unwrap();
@@ -4435,7 +4438,8 @@ fn a_missing_support_row_sends_the_event_without_partial_prediction() {
     assert_eq!(*event.arguments[&KEY.0].value, Value::Int(7));
     core.frame(settled(2, event.id, Outcome::Committed))
         .unwrap();
-    assert!(core.tick(1001.).unwrap().changes.is_empty());
+    // The answer ended the prediction of a new row (CLIENT-46).
+    assert_eq!(core.tick(1001.).unwrap().changes, [Change::Replaced]);
 }
 
 #[test]
@@ -4466,7 +4470,8 @@ fn repeatedly_finalizing_one_session_field_does_not_consume_pending_capacity() {
         if i == 1 {
             hole(&batch, 7);
         } else {
-            assert!(batch.changes.is_empty());
+            // The answer ended the prediction of a new row (CLIENT-46).
+            assert_eq!(batch.changes, [Change::Replaced]);
         }
     }
 }

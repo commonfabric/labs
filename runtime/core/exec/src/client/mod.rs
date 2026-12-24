@@ -1812,14 +1812,18 @@ impl BrowserCore {
                     session_values.insert((row.clone(), *field), value.clone());
                 }
             }
-            let Some((dependencies, causes)) = prediction::dependencies(
+            let Some(prediction::Dependencies {
+                events: dependencies,
+                causes,
+            }) = prediction::dependencies(
                 &candidates,
                 origins,
                 &observed,
                 row.as_ref().map(|row| row.id),
                 &args,
                 &target,
-            ) else {
+            )
+            else {
                 return publish(outdated());
             };
             let (destination, routed) = match binding.target {

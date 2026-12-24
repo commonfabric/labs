@@ -504,15 +504,11 @@ fn a_new_card_stays_the_same_card_when_the_answer_comes_on_a_new_connection() {
         }
         let answer = created(&plan, submission.event.unwrap().id, stored);
         core.frame(answer).unwrap();
-        // The element and its number stay.
+        // The element and its number stay. A press on this page rests on the
+        // answer, and one on an earlier page on the predicted card.
         core.wait_for(behind);
         let paint = core.tick(0.).unwrap();
-        let expected = if painted {
-            &[][..]
-        } else {
-            &[Change::Replaced]
-        };
-        assert_eq!(paint.changes, expected, "{case}");
+        assert_eq!(paint.changes, [Change::Replaced], "{case}");
 
         let event = press(&mut core, instance, behind).event;
         let row = event.map(|event| event.owning_row);

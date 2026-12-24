@@ -112,9 +112,10 @@ async fn a_press_on_a_new_row_reaches_no_other_row() {
 async fn a_held_press_reaches_no_row_in_another_place() {
     let mut found = vec![];
     let mut expected = vec![];
-    for (puts, late) in [
-        ("one call", r#"put("late")"#),
-        ("two calls", r#"s.lines.push({ text: "late" })"#),
+    for (late, rows) in [
+        (r#"put("late")"#, ["late:"].as_slice()),
+        // The page did not expect a second row.
+        (r#"{ put("other"); put("late"); }"#, &["other:", "late:"]),
     ] {
         let add = format!(r#"if (s.open) put("mine"); else {late}; s.chosen = s.lines.at(-1);"#);
         let source = lines("PerSpace", &add);
@@ -137,19 +138,14 @@ async fn a_held_press_reaches_no_row_in_another_place() {
                 let refused = pressed.predicted.refused;
                 app.settle(pressed).await;
                 let view = app.view(1);
-                found.push((
-                    puts,
-                    list,
-                    answered,
-                    texts(view, "p"),
-                    refused || view.refused,
-                ));
-                let line = match list {
-                    List::Kept => "mine:struck",
-                    List::Closed => "late:",
+                let refused = refused || view.refused;
+                found.push((late, list, answered, texts(view, "p"), refused));
+                let rows: &[&str] = match list {
+                    List::Kept => &["mine:struck"],
+                    List::Closed => rows,
                 };
-                let refused = list == List::Closed;
-                expected.push((puts, list, answered, vec![line.to_owned()], refused));
+                let rows = rows.iter().map(|row| (*row).to_owned()).collect::<Vec<_>>();
+                expected.push((late, list, answered, rows, list == List::Closed));
                 app.shutdown().await;
             }
         }

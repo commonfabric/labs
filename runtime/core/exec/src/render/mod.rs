@@ -86,8 +86,8 @@ pub enum Change {
         event: Option<Vec<u8>>,
     },
     /// The batch starts a new page: an element that stays now stands for another
-    /// row or other values, or a view that the page already showed got a new
-    /// baseline.
+    /// row or other values, a view that the page already showed got a new baseline,
+    /// or the core no longer expects the same new rows of a gesture.
     Replaced,
     /// The element of a gesture is gone, or stands for another row or view.
     Outdated,
