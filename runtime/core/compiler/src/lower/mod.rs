@@ -114,6 +114,9 @@ struct Lower<'a, 'b> {
     item: Option<ListItem>,
     private_texts: Vec<(TemplateId, HoleId, PrivateText)>,
     notices: Vec<Error>,
+    /// Queries that only the rules of these requests run, although each can
+    /// also hold other requests that these depend on.
+    own_queries: Map<QueryId, Set<RuleId>>,
     active: Set<Key>,
     /// The call whose sign orders the elements of a sort.
     ordering: Option<(String, Span)>,
@@ -134,6 +137,7 @@ struct Lower<'a, 'b> {
     regions: Map<(String, u32), Vec<[String; 2]>>,
     extra_arms: Option<view::ExtraArms>,
     style_work: usize,
+    share_work: usize,
 }
 
 struct Slot {
@@ -437,6 +441,7 @@ pub(crate) fn build(
     let mut policies = Map::new();
     let mut providers = schema::Providers::default();
     let mut style_work = view::STYLE_WORK;
+    let mut share_work = view::SHARE_WORK;
     for root in sequence.into_iter().rev() {
         let Pattern {
             origin,
@@ -491,6 +496,7 @@ pub(crate) fn build(
             item: None,
             private_texts: vec![],
             notices: vec![],
+            own_queries: Map::new(),
             active: Set::new(),
             ordering: None,
             loop_assignments: None,
@@ -507,6 +513,7 @@ pub(crate) fn build(
             tool_signatures: Map::new(),
             tool_views: Map::new(),
             style_work,
+            share_work,
         };
         for (key, name, _, _) in &handlers {
             l.handlers
@@ -543,7 +550,10 @@ pub(crate) fn build(
             l.graph.budget.charge(&key.0, 128 * (1 + l.state.len()))?;
             let id = HandlerId(l.lock.handlers.active[&name]);
             let start = l.sinks.len();
-            let branch = l.handler(&key.0, id, callback, &ts)?;
+            let declared = Span::new(key.1, key.1);
+            let branch = l
+                .handler(&key.0, id, callback, &ts)
+                .map_err(|error| l.locate(&key.0, declared, error))?;
             let handler = reports
                 .get(&origin)
                 .and_then(|handlers| handlers.get(&(key.0.as_str(), key.1)));
@@ -583,6 +593,8 @@ pub(crate) fn build(
                 l.plan.interface.sender_handlers.insert(id);
             }
         }
+        // The view reads the applications that are left.
+        l.drop_used_applications();
         for captures in l.plan.interface.verb_captures.values() {
             for capture in captures.values() {
                 l.plan.handlers.get_mut(&capture.handler).unwrap().bound = true;
@@ -609,7 +621,8 @@ pub(crate) fn build(
                 );
             }
         }
-        l.outputs(&body_file, body, &root, outputs, &output, delegate)?;
+        l.outputs(&body_file, body, &root, outputs, &output, delegate)
+            .map_err(|error| l.locate(&body_file, body.body.span, error))?;
         let named: Vec<_> = l.plan.bound_field_writers().collect();
         l.plan.interface.reviewed_writers.extend(named);
         l.link_issues()?;
@@ -648,10 +661,7 @@ pub(crate) fn build(
             l.provide(&root, &contract)?;
         }
         // A title projection can share an application with the child view.
-        l.applications.retain(|_, app| {
-            !l.pending
-                .contains_key(&SubPlanUseId(l.lock.derived_sites.active[&app.site]))
-        });
+        l.drop_used_applications();
         if let Some(((file, start), _)) = l.applications.first_key_value() {
             return Err(l.graph.error(
                 file,
@@ -706,6 +716,7 @@ pub(crate) fn build(
         lock = l.lock;
         providers = l.providers;
         style_work = l.style_work;
+        share_work = l.share_work;
         l.notices.sort();
         l.notices.dedup();
         lowered.push((root, l.plan, l.pending, flows, l.notices, l.private_texts));

@@ -658,6 +658,42 @@ fn t_store_11_replays_flow_release_and_endorsement_inputs() {
     assert_eq!(decision_matrix(&labels, classes, &claim), before);
 }
 
+/// The author of a value does not matter. A class that the table does not have
+/// is not public.
+#[test]
+fn a_class_is_public_if_it_restricts_no_reader() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path().join("public")).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let mut private_by = private("alice");
+    private_by.integrity.push(authored("alice"));
+    let expiring = Label {
+        confidentiality: vec![vec![Atom::Expires(20)]],
+        ..Default::default()
+    };
+    let by = Label {
+        integrity: vec![authored("alice")],
+        ..Default::default()
+    };
+    let shapes = [Label::default(), by, private("alice"), private_by, expiring];
+    let classes = labels
+        .write(&mut store, |tx| {
+            shapes
+                .map(|label| tx.intern_class(label))
+                .into_iter()
+                .collect()
+        })
+        .unwrap();
+    let public = |id: &LabelClassId| labels.is_public(*id);
+    let classes: Vec<LabelClassId> = classes;
+    let unknown = classes.iter().max().unwrap() + 1;
+    assert_eq!(
+        classes.iter().map(public).collect::<Vec<_>>(),
+        [true, true, false, false, false]
+    );
+    assert!(!public(&unknown));
+}
+
 /// A projection looks classes up in the table while the store adds others.
 #[test]
 fn a_shared_class_table_keeps_the_classes_that_it_was_taken_with() {
