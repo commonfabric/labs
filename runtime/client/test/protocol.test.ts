@@ -438,8 +438,6 @@ describe("protocol", () => {
           "--locked",
           "--offline",
           "-q",
-          "-p",
-          "commonfabric-core-abi",
           "--example",
           "browser_vectors",
           "--",

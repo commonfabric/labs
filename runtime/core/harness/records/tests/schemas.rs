@@ -94,7 +94,7 @@ fn t_run_8_generated_schemas_equal_the_committed_ones() {
             text == rendered(schema),
             "`schemas/{file}` is not what the types generate. If the change to the types is \
              meant, give each changed record its next revision in `src/lib.rs`, then run \
-             `{WRITE}=1 cargo test -p harness-records --test schemas` from `runtime/core` \
+             `{WRITE}=1 cargo test --workspace --test schemas` from `runtime/core` \
              and commit the files it writes.",
         );
     }

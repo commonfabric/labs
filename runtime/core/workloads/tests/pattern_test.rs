@@ -635,6 +635,57 @@ ada.sends(main.open,{{text:"Good"}}),ada.sees(main.lines,["{line}","{line}"])"#
     }
 }
 
+// LANG-35. A loop can create an instance with its first rows. An event creates
+// at most one, so a pass that creates another refuses the event.
+#[test]
+fn a_handler_creates_an_instance_in_a_loop() {
+    let create = r#"const bakery:Ref=Bakery({name:"Rye",reviews:[{text}]});
+    s.bakeries.push({bakery});"#;
+    let run = |looped: &str, steps: &str| {
+        let edit = |main: String| {
+            assert!(main.contains(create));
+            let body = looped.replace("CREATE", create);
+            main.replace(create, &format!("s.shared.push({{text}});{body}"))
+                .replace("lines:s.", "shared:s.shared.length,lines:s.")
+        };
+        let steps = format!(
+            r#"ada.sends(main.visit,{{note:"Early"}}),ada.sends(main.visit,{{note:"Late"}}),
+ada.sends(main.open,{{text:"Late"}}){steps}"#
+        );
+        bakery_test(edit, r#"name:"Rye",reviews:[{text}]"#, &steps)
+    };
+    for looped in [
+        r#"for(const note of ["Early","Late"]){if(note===text){CREATE break;}}"#,
+        r#"for(const visit of s.visits){if(visit.note===text){CREATE break;}}"#,
+        r#"for(const visit of s.visits){if(visit.note===text){CREATE return;}}"#,
+        r#"let n=0;for(const visit of s.visits){n+=visit.score;if(visit.note!==text)continue;CREATE if(n>7)break;}"#,
+        r#"for(let i=0;i<s.visits.length;i++){if(s.visits.at(i)?.note===text){CREATE break;}}"#,
+        r#"let i=0;while(i<9){i++;if(i===4){CREATE break;}}"#,
+        r#"do{CREATE}while(text==="");"#,
+        r#"for(const visit of s.visits){for(let i=0;i<4;i++){if(visit.note===text&&i===2){CREATE break;}}}"#,
+    ] {
+        let report = run(
+            looped,
+            r#",ada.sees(main.lines,["Rye 1: Late 3 -"]),ada.sees(main.shared,1)"#,
+        );
+        assert!(report.contains("PASS"), "{looped}: {report}");
+    }
+    for looped in [
+        r#"for(const note of ["Early","Late"]){CREATE}"#,
+        r#"for(const visit of s.visits){CREATE}"#,
+        r#"for(let i=0;i<2;i++){CREATE}"#,
+        r#"let i=0;while(i<2){i++;CREATE}"#,
+        r#"let i=0;do{i++;CREATE}while(i<2);"#,
+        r#"for(const visit of s.visits){for(;;){CREATE break;}}"#,
+    ] {
+        let report = run(
+            looped,
+            r#".refused("policy"),ada.sees(main.lines,[]),ada.sees(main.shared,0)"#,
+        );
+        assert!(report.contains("PASS"), "{looped}: {report}");
+    }
+}
+
 // A `null` stays apart from a value and from a missing one.
 #[test]
 fn the_first_rows_and_inputs_of_a_new_instance_can_hold_null() {

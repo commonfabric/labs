@@ -6491,6 +6491,8 @@ mod json;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/bytes.rs"]
 mod bytes;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/loops.rs"]
 mod loops;
 
