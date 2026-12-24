@@ -1132,12 +1132,58 @@ impl RuleWriter {
     const ENDED: SpaceId = [0; 32];
 
     /// The person for whom the answer to a request can continue the chain of this
-    /// act: nobody, if the session has ended.
-    pub(super) fn began(&self) -> PrincipalId {
-        match self.session {
-            Some(Self::ENDED) => NOBODY,
-            _ => self.actor,
+    /// act: nobody, if the act has the limits of a session other than `peer`,
+    /// which is then no longer open.
+    pub(super) fn began(&self, peer: Option<&Peer>) -> PrincipalId {
+        let open = |session| peer.is_some_and(|peer| peer.id == session);
+        match self.session.is_none_or(open) {
+            true => self.actor,
+            false => NOBODY,
         }
+    }
+}
+
+/// How many rule firings lie between the act that started a chain and the state
+/// of a space (VIEW-70).
+#[derive(Default)]
+pub(super) struct Chain {
+    /// Up to the change whose rules the space evaluates now.
+    cause: u32,
+    /// Up to the last commit since the space was published.
+    last: u32,
+}
+
+impl Chain {
+    /// Records the commit of a rule's event.
+    pub(super) fn fired(&mut self, depth: u32) {
+        self.last = self.last.max(depth);
+    }
+
+    /// Records that other spaces continue the chain of the commits here, or that
+    /// none does.
+    fn published(&mut self) {
+        self.last = self.cause;
+    }
+}
+
+/// Keeps the chain of a space while the space evaluates its rules. The next act
+/// there starts a chain of its own.
+struct RunningChain<'a> {
+    shared: &'a Shared,
+    space: SpaceId,
+}
+
+impl<'a> RunningChain<'a> {
+    fn start(shared: &'a Shared, space: SpaceId, cause: u32) -> Self {
+        let chain = Chain { cause, last: cause };
+        shared.chains.lock().unwrap().insert(space, chain);
+        Self { shared, space }
+    }
+}
+
+impl Drop for RunningChain<'_> {
+    fn drop(&mut self) {
+        self.shared.chains.lock().unwrap().remove(&self.space);
     }
 }
 
@@ -2823,8 +2869,10 @@ impl Shared {
             if let Some(cause) = &writer
                 && !targets.is_empty()
             {
-                let depth = self.chains.lock().unwrap().get(&home).copied();
-                let chain = (&cause.writer, depth.unwrap_or_default());
+                let chains = self.chains.lock().unwrap();
+                let depth = chains.get(&home).map_or(0, |chain| chain.last);
+                drop(chains);
+                let chain = (&cause.writer, depth);
                 self.catalog.queue_chain(home, cut, chain, &targets)?;
                 pending = self.catalog.pending_rules(Some(RuleCut {
                     source: home,
@@ -2833,7 +2881,7 @@ impl Shared {
                 }))?;
             }
             self.published.lock().unwrap().insert(home, cut);
-            self.chains.lock().unwrap().remove(&home);
+            self.end_chain(home);
         }
         if !ranks.is_empty() {
             self.start_wave(
@@ -2853,6 +2901,13 @@ impl Shared {
             self.cold.lock().unwrap().advanced(home, &self.catalog)?;
         }
         Ok(())
+    }
+
+    fn end_chain(&self, space: SpaceId) {
+        let mut chains = self.chains.lock().unwrap();
+        if let Some(chain) = chains.get_mut(&space) {
+            chain.published();
+        }
     }
 
     fn delivery_graph(
@@ -3404,6 +3459,9 @@ impl Shared {
         live.application.writer = peer.map(Arc::downgrade).unwrap_or_default();
         let mut cause = turn.cause.clone();
         cause.depth = self.catalog.chain_depth(&cause)?;
+        // The requests that the rules send are part of the chain too, and can be
+        // published before the first event.
+        let _chain = RunningChain::start(self, space, cause.depth);
         let (mut live, retry, busy) = live.fire_space_issues(
             &cause,
             peer.map(|peer| &**peer),
@@ -3419,8 +3477,6 @@ impl Shared {
             let (writer, peer) = (writer.clone(), peer.cloned());
             self.invalidate_from(space, Some(RuleCause { writer, peer }))?;
         }
-        // The next act here starts a chain of its own.
-        self.chains.lock().unwrap().remove(&space);
         live.application.writer = Weak::new();
         if let Some(at) = retry
             && busy.is_empty()
@@ -5452,12 +5508,13 @@ impl Live {
                 })
             && let Some(directory) = self.application.directory.upgrade()
             && directory.unpublished_cut(self.core.space_id()).is_some()
-            && !directory
-                .catalog
-                .rule_wakes(self.core.space_id(), true)?
-                .is_empty()
         {
-            directory.invalidate_from(self.core.space_id(), Some(cause))?;
+            let space = self.core.space_id();
+            if directory.catalog.rule_wakes(space, true)?.is_empty() {
+                directory.end_chain(space);
+            } else {
+                directory.invalidate_from(space, Some(cause))?;
+            }
         }
         // Keep the author's outcome atomic with its own deltas. A writer
         // without subscriptions can receive the receipt immediately.
@@ -16705,6 +16762,37 @@ export const Relay=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// The rules of a space run at depth 5. What they commit before their first
+    /// event, such as a request to a model, continues the chain. The next act
+    /// starts a chain of its own.
+    #[tokio::test]
+    async fn every_commit_of_a_rule_continues_its_chain() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let watcher = RuleSpace::install(&directory, &peer, WATCHER, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(watcher.id).await.unwrap();
+        watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+        drop(turn);
+
+        let mut turn = shared.turn(board.id).await.unwrap();
+        let mut chain = Some(RunningChain::start(shared, board.id, 5));
+        for (n, depth) in [(2, 5), (3, 5), (4, 0)] {
+            if n == 4 {
+                chain.take();
+            }
+            // The rules here wait for the turn.
+            board.act(shared, &mut turn, (n, &peer), "add", None)?;
+            let waiting = shared.catalog.pending_rules(None)?;
+            assert_eq!(waiting.last().unwrap().depth, depth, "event {n}");
+        }
+        drop(turn);
+        rules_have_run(shared).await
+    }
+
     /// The server stops while a rule waits for a change that a long chain made.
     /// The chain goes on from there, and does not start again (VIEW-70).
     #[tokio::test]
@@ -16758,7 +16846,19 @@ export const Reader=pattern((s:PatternState<State>)=>{
  saved:once(send,kind?{kind}:undefined,s.seen??"").pending,
  run:agent<string>(s.kind?{prompt:s.kind}:undefined).pending};
 });"#;
-        for ended in [false, true] {
+        let person = |peer: &Peer| peer.session.principal;
+        let limited = |peer: &Peer| RuleWriter {
+            actor: person(peer),
+            session: Some([9; 32]),
+            proof: None,
+        };
+        let writers: [(&dyn Fn(&Peer) -> RuleWriter, usize); 3] = [
+            (&|peer| RuleWriter::new(person(peer), None), 1),
+            (&|peer| RuleWriter::ended(person(peer)), 0),
+            // The session was still open when it changed the board.
+            (&limited, 0),
+        ];
+        for (n, (writer, agents)) in writers.into_iter().enumerate() {
             let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
             let (_lease, peer, _output) = connect(&host);
             let dir = tempfile::tempdir()?;
@@ -16777,11 +16877,8 @@ export const Reader=pattern((s:PatternState<State>)=>{
             let mut turn = shared.turn(board.id).await.unwrap();
             turn.slot.wake(shared, board.id)?;
             board.submit(shared, &mut turn, 2, &peer, "add")?;
-            let writer = match ended {
-                true => RuleWriter::ended(peer.session.principal),
-                false => RuleWriter::new(peer.session.principal, None),
-            };
-            shared.invalidate_from(board.id, Some(RuleCause::detached(writer)))?;
+            let cause = RuleCause::detached(writer(&peer));
+            shared.invalidate_from(board.id, Some(cause))?;
             drop(turn);
             rules_have_run(shared).await?;
             assert_eq!(*asked.lock().unwrap(), [7]);
@@ -16799,7 +16896,7 @@ export const Reader=pattern((s:PatternState<State>)=>{
                     sent[usize::from(personal)] += events.len();
                 }
             }
-            assert_eq!(sent, [2, usize::from(!ended)], "ended: {ended}");
+            assert_eq!(sent, [2, agents], "writer {n}");
         }
         Ok(())
     }

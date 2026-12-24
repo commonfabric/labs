@@ -335,7 +335,7 @@ impl Live {
                 let fired;
                 let deferred;
                 (self, fired, deferred) = self.evaluate_issues(
-                    (scan.writer.began(), admitted.then_some((actor, peer))),
+                    (scan.writer.began(peer), admitted.then_some((actor, peer))),
                     (target.instance, &installed),
                     None,
                     (Some(&mut scan), None),
@@ -476,7 +476,7 @@ impl Live {
             let changed;
             let deferred;
             (self, changed, deferred) = self.evaluate_issues(
-                (writer.began(), person),
+                (writer.began(peer), person),
                 (target, &installed),
                 None,
                 (
@@ -1219,8 +1219,10 @@ impl Live {
                             changed = true;
                             if let Some(directory) = self.application.directory.upgrade() {
                                 let mut chains = directory.chains.lock().unwrap();
-                                let chain = chains.entry(self.application.space_id).or_default();
-                                *chain = depth.max(*chain);
+                                chains
+                                    .entry(self.application.space_id)
+                                    .or_default()
+                                    .fired(depth);
                             }
                         }
                         let mut store = Self::install_batch(

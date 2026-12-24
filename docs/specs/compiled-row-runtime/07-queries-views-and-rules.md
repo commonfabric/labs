@@ -880,7 +880,11 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 - **VIEW-70.** An event carries the number of rule firings between it and
   the gesture, response, or schedule that started the chain. The engine
   sets that number when it creates the firing, and no caller supplies it. A
-  firing past a stated limit is refused and recorded.
+  firing past a stated limit is refused and recorded. A change that wakes a
+  rule in another space passes its number on, so a chain through several
+  spaces has the same limit. An evaluation reads the last state of every space
+  that it watches. If changes of other spaces wait, it counts from the least
+  number among the change it runs for and those that arrived after it.
 - **VIEW-71.** A rule with a schedule records the time it is next due. When
   its space parks, that time and the spaces its trigger watches are written
   to the directory of parked spaces (STORE-60), so the rule fires in a space

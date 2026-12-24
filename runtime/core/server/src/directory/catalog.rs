@@ -1058,15 +1058,15 @@ impl Catalog {
         )?)
     }
 
-    /// The depth of the events that `cause` sends. The events that a later change
-    /// of the same source makes due can be among them, so this is the least depth
-    /// of the changes that wait.
+    /// The depth of the events that `cause` sends. The rules read the last state
+    /// of every source, so the events that a later change makes due can be among
+    /// them. This is therefore the least depth of `cause` and the changes queued
+    /// after it. One queued before it can wait for long, and does not count, or a
+    /// loop of rules would not end until then.
     pub(super) fn chain_depth(&self, cause: &PendingRule) -> HostResult<u32> {
-        let cut = cause.cut;
         let waiting: Option<u32> = self.db().query_row(
-            "SELECT min(depth) FROM rule_queue
-             WHERE consumer=? AND source=? AND (generation,position)>=(?,?)",
-            params![cause.consumer, cut.source, cut.generation, cut.position],
+            "SELECT min(depth) FROM rule_queue WHERE consumer=? AND id>=?",
+            params![cause.consumer, cause.id],
             |row| row.get(0),
         )?;
         Ok(waiting.unwrap_or(cause.depth).min(cause.depth))
@@ -1470,6 +1470,29 @@ mod tests {
         catalog.clear_departed_consumer(space).unwrap();
         assert!(catalog.rule_sources(space).unwrap().is_empty());
         assert!(wakes(&catalog, board).is_empty());
+    }
+
+    /// Several changes can wait for the rules of one space.
+    #[test]
+    fn a_chain_is_as_long_as_the_shortest_one_queued_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let [space, board, other] = [[1u8; 32], [2u8; 32], [3u8; 32]];
+        let catalog = Catalog::open(dir.path(), false).unwrap();
+        let writer = crate::directory::routing::RuleWriter::ended(PrincipalId([8; 32]));
+        for (source, position, depth) in
+            [(other, 1, 0), (board, 5, 30), (other, 2, 4), (board, 6, 9)]
+        {
+            let chain = (&writer, depth);
+            catalog
+                .queue_chain(source, (0, position), chain, &[space].into())
+                .unwrap();
+        }
+        let waiting = catalog.pending_rules(None).unwrap();
+        let depths = waiting
+            .iter()
+            .map(|cause| catalog.chain_depth(cause).unwrap());
+        // The first change waits for long and does not shorten later chains.
+        assert_eq!(depths.collect::<Vec<_>>(), [0, 4, 4, 9]);
     }
 
     /// After a restart the rules run for a change only if nothing evaluated them

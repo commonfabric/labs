@@ -391,12 +391,15 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   between the read and the edge, the host records that commit as a cause of
   the rule. If a source space is in use during the evaluation, the host
   records its last commit as a cause for the person whose act is evaluated,
-  and VIEW-95 applies to it as to a change of that space. An evaluation that
-  could not read every source adds edges and removes none. If the server
+  and VIEW-95 applies to it as to a change of that space. The host stores the
+  number of VIEW-70 with each cause, so it survives a restart. An evaluation
+  that could not read every source adds edges and removes none. If the server
   stops without closing a space, or an error closes it, the last commit of
   the space can lack its causes. The host then evaluates the rules that read
   the space and have no cause for that commit. No session caused that
-  evaluation and its chain counts anew (VIEW-70). It sends only events that
+  evaluation and its chain counts anew (VIEW-70), also if the commit was part
+  of a longer chain. A stop can therefore lengthen a chain past its limit once
+  for each time the server stops at that point. It sends only events that
   run as the creator of an instance, and the answer to a request that it made
   starts no `agent` call. An edge to the Home that a wish reads is not
   recorded yet. A space that returns from another server has no edges for its
