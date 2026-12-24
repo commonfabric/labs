@@ -283,10 +283,11 @@ pub(super) fn extract(
 }
 
 /// The patterns that references name, in the version of their source that the
-/// space runs (DATA-78). A read looks up a source and a pattern once, and only for
-/// a reference that it applies.
+/// space or the branch runs (DATA-78). A read looks up a source and a pattern once,
+/// and only for a reference that it applies.
 #[derive(Default)]
 pub(super) struct Patterns {
+    pub branch: Option<u64>,
     sources: BTreeMap<LineageId, Option<Program>>,
     patterns: BTreeMap<(LineageId, PlanHash), Option<Arc<Program>>>,
     /// The plans of the bound instances.
@@ -297,12 +298,18 @@ impl Patterns {
     /// Finds none if the reference cannot be used now: the source no longer has the
     /// pattern, or a bound instance does not give what it needs. Both can have
     /// changed since the reference was made (DATA-78, XSPACE-37).
-    pub(super) fn find(&mut self, live: &Live, origin: &Origin) -> Option<Arc<Program>> {
+    pub(super) fn find(
+        &mut self,
+        live: &Live,
+        peer: &Peer,
+        origin: &Origin,
+    ) -> Option<Arc<Program>> {
+        let branch = self.branch;
         let program = match self.patterns.entry((origin.lineage, origin.hash)) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(entry) => {
                 let source = self.sources.entry(origin.lineage);
-                let source = source.or_insert_with(|| running(live, origin.lineage));
+                let source = source.or_insert_with(|| running(live, peer, branch, origin.lineage));
                 let found = source.as_ref().and_then(|source| {
                     source.with(origin.hash).or_else(|| {
                         let assets = &live.application;
@@ -316,7 +323,7 @@ impl Patterns {
         let program = program.clone()?;
         let mut bound = origin.bindings.iter();
         bound
-            .all(|(&input, value)| self.fits(live, &program.declaration(), input, value))
+            .all(|(&input, value)| self.fits(live, peer, &program.declaration(), input, value))
             .then_some(program)
     }
 
@@ -324,6 +331,7 @@ impl Patterns {
     pub(super) fn fits(
         &mut self,
         live: &Live,
+        peer: &Peer,
         pattern: &Declaration,
         input: InputId,
         value: &Datum,
@@ -340,6 +348,14 @@ impl Patterns {
         else {
             return false;
         };
+        if self.branch.is_some() {
+            let provider = live.instance_plan(peer, *id.as_bytes(), self.branch);
+            return provider.is_some_and(|provider| {
+                pattern
+                    .plan
+                    .accepts_mount(interface, &provider.plan.verified())
+            });
+        }
         let store = live.core.store();
         let Ok(Some(instance)) = store.read(|s| s.instance(id)) else {
             return false;
@@ -355,10 +371,24 @@ impl Patterns {
     }
 }
 
-/// The source of a lineage in the version that the space runs.
-fn running(live: &Live, lineage: LineageId) -> Option<Program> {
-    let hash = live.core.running(lineage)?.plan_hash;
-    let lock = live.core.lineage_lock(lineage).ok()??;
+/// The source of a lineage in the version that the space or the branch runs.
+fn running(live: &Live, peer: &Peer, branch: Option<u64>, lineage: LineageId) -> Option<Program> {
+    let _held;
+    let (hash, lock) = if let Some(branch) = branch {
+        let view = live.private_branch(peer, branch)?;
+        let image = crate::directory::branch::Image::load(live, view).ok()?;
+        let version = image.version(lineage)?;
+        let (hash, private) = version.binding_plan();
+        if let Some(private) = private {
+            // Lets `assets` find a plan that was saved on the branch only.
+            let plans = &live.application.plans;
+            _held = plans.private(live.core.store(), hash, private).ok()??;
+        }
+        (hash, version.lock.clone()?)
+    } else {
+        let hash = live.core.running(lineage)?.plan_hash;
+        (hash, live.core.lineage_lock(lineage).ok()??)
+    };
     let assets = live.application.assets(live.core.store(), hash).ok()?;
     Program::installed(assets, hash, &lock)
 }

@@ -1818,9 +1818,9 @@ impl Execution<'_> {
                 }
             }
         }
-        let patterns = if let Some(live) = self.live
-            && installed.branch.is_none()
-        {
+        // A branch keeps the references that its rows had, but makes no others. So
+        // the store of the space has each of them.
+        let patterns = if let Some(live) = self.live {
             pattern::extract(live.core.store(), plan, &mut rows)?
         } else {
             vec![]

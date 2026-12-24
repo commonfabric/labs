@@ -3163,7 +3163,7 @@ pub(super) fn capture(
     let origin = origins.get(*use_id).ok_or("Unknown configuration")?;
     let host = Program::load(live, installed).ok_or("Missing host")?;
     let mut patterns = pattern::Patterns::default();
-    let child = patterns.find(live, origin);
+    let child = patterns.find(live, peer, origin);
     let child = child.ok_or("Unavailable configuration")?;
     let child = child.declaration();
     let mut endpoints = BTreeMap::new();
@@ -3175,7 +3175,7 @@ pub(super) fn capture(
             continue;
         }
         // `find` has checked the instances that the reference itself binds.
-        if !origin.bindings.contains_key(&input) && !patterns.fits(live, &child, input, v) {
+        if !origin.bindings.contains_key(&input) && !patterns.fits(live, peer, &child, input, v) {
             return Err("Unusable instance".into());
         }
         let provider = live.instance_plan(peer, *id.as_bytes(), None);

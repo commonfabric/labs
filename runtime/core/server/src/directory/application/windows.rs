@@ -37,9 +37,14 @@ pub(super) struct Windows {
 
 impl Windows {
     pub(super) fn new(installed: &InstancePlan, time: u64) -> Self {
+        let branch = installed.branch.as_ref().map(|(view, _)| view.branch_id);
         Self {
             time,
-            branch: installed.branch.as_ref().map(|(view, _)| view.branch_id),
+            branch,
+            patterns: pattern::Patterns {
+                branch,
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -188,7 +193,7 @@ impl mounts::Source for DirectoryWindows<'_> {
             // The page is read again when one of these changes, also while the
             // reference cannot be used.
             self.windows.dependencies.extend(origin.instances());
-            return self.windows.patterns.find(self.live, origin);
+            return self.windows.patterns.find(self.live, self.peer, origin);
         }
         self.windows.dependencies.insert(id);
         let source = self

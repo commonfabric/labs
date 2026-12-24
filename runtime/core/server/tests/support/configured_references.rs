@@ -2,8 +2,8 @@
 //! over, and that an instance stores (DATA-72).
 
 use super::{
-    instance_bindings::{address, instance, pattern, save_next, upgrade},
-    part_lookups::{Tab, call, send, times},
+    instance_bindings::{address, fork_now, instance, pattern, save_next, upgrade, upgrade_on},
+    part_lookups::{Tab, call, send, send_on, times},
     *,
 };
 use commonfabric_core_compiler::PlanLock;
@@ -246,10 +246,14 @@ impl Room {
 
     /// Opens the page of the chat for a person.
     async fn page_of(&self, person: u8, texts: &[&str]) -> Vec<usize> {
+        self.page_on(None, person, texts).await
+    }
+
+    async fn page_on(&self, branch: Option<u64>, person: u8, texts: &[&str]) -> Vec<usize> {
         let (app, lock) = &self.chat;
         let url = format!("ws://{}/ws", self.server.addr);
         let socket = socket::authenticate_url(url, person).await;
-        let (_, render) = Tab::show(socket, "the chat", *app, lock).await;
+        let (_, render) = Tab::show_on(socket, "the chat", *app, lock, branch).await;
         texts.iter().map(|text| times(&render, text)).collect()
     }
 
@@ -554,6 +558,68 @@ async fn an_offer_shows_the_name_of_a_team_in_another_space() {
     room.offer(installer, "two", true).await;
     let texts = ["one", "two", "Reds", "Greens"];
     assert_eq!(room.page(&texts).await, [1; 4]);
+}
+
+/// A branch has the offers that the chat had when the branch was made.
+#[tokio::test]
+async fn a_branch_shows_the_offers_of_its_chat() {
+    let mut room = Room::new().await;
+    let [reds, blues] = room.teams;
+    let installer = room.installer([reds, blues]).await;
+    room.offer(installer, "one", false).await;
+    room.offer(installer, "two", true).await;
+    let n = room.next();
+    let branch = Some(fork_now(&mut room.owner, room.space, n).await);
+    let texts = ["one", "two", "Reds", "Blues"];
+    assert_eq!(room.page_on(branch, 1, &texts).await, [1; 4]);
+    // What happens in the space afterwards does not change the branch.
+    room.rename(room.chat.0, "one", "first").await;
+    room.remove(blues).await;
+    let source = format!("{TYPES}{TEAM}").replace("<p>{s.name}", "<p>Team {s.name}");
+    let n = room.next();
+    let saved = upgrade(&mut room.owner, room.space, &source, &room.team, n, 1).await;
+    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+    let texts = ["one", "first", "Reds", "Blues", "Team "];
+    assert_eq!(room.page(&texts).await, [0, 1, 1, 0, 1]);
+    assert_eq!(room.page_on(branch, 1, &texts).await, [1, 0, 1, 1, 0]);
+    // A source that is saved on the branch changes its offers there only.
+    let source = format!("{TYPES}{INSTALLER}").replace("<b>{s.team}", "<b>From {s.team}");
+    let (n, lock) = (room.next(), &room.installer);
+    let saved = upgrade_on(&mut room.owner, room.space, &source, lock, n, 1, branch).await;
+    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+    let texts = ["one", "Reds", "Blues", "From "];
+    assert_eq!(room.page_on(branch, 1, &texts).await, [1, 1, 1, 2]);
+    assert_eq!(room.page(&["first", "Reds", "From "]).await, [1, 1, 0]);
+}
+
+/// An event on a branch keeps the references of its row, also when the branch is
+/// merged.
+#[tokio::test]
+async fn an_event_on_a_branch_keeps_the_offer() {
+    let mut room = Room::new().await;
+    let installer = room.installer(room.teams).await;
+    room.offer(installer, "one", false).await;
+    let n = room.next();
+    let branch = fork_now(&mut room.owner, room.space, n).await;
+    let n = room.next();
+    let names = vec![
+        ("from", Argument::Text("one".into())),
+        ("to", Argument::Text("first".into())),
+    ];
+    let app = room.chat.0;
+    let sent = send_on(&mut room.owner, app, "rename", n, names, Some(branch)).await;
+    assert_eq!(sent, None);
+    let texts = ["one", "first", "Reds"];
+    assert_eq!(room.page_on(Some(branch), 1, &texts).await, [0, 1, 1]);
+    assert_eq!(room.page(&texts).await, [1, 0, 1]);
+    let n = room.next();
+    let merge = one(branch.to_le_bytes());
+    let merge = event(room.space, n, SpaceVerbId::Merge, merge, None);
+    let merged = invoke(&mut room.owner, merge).await;
+    assert_merge(result(&merged), &[None]);
+    assert_eq!(room.page(&texts).await, [0, 1, 1]);
+    room.open("first").await;
+    assert_eq!(room.export("titles", &["Reds"]).await, [1]);
 }
 
 /// An offer needs nothing from the instance that supplied it.

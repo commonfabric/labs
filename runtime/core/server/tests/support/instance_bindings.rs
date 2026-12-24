@@ -6168,7 +6168,24 @@ pub(super) async fn upgrade(
     n: u8,
     revision: u64,
 ) -> SaveResult {
-    let options = options(n, Condition::ExpectedRevision(revision));
+    upgrade_on(owner, target, source, lock, n, revision, None).await
+}
+
+/// Saves a source again on a branch or in the space.
+pub(super) async fn upgrade_on(
+    owner: &mut Socket,
+    target: Space,
+    source: &str,
+    lock: &PlanLock,
+    n: u8,
+    revision: u64,
+    branch: Option<u64>,
+) -> SaveResult {
+    let condition = Condition::ExpectedRevision(revision);
+    let options = Options {
+        branch,
+        ..options(n, condition)
+    };
     save_next(owner, target, source, lock, options).await.0
 }
 
