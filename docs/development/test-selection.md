@@ -99,11 +99,12 @@ file holding tests none of its target's recorded tests is written in, such as a
 new test module, makes the target's cheapest recorded test mandatory where
 nothing else of it is, so that the target runs and its tests nothing has
 recorded with it. A change to another file of a Rust target, such as one holding
-no tests, makes none of its tests mandatory. `cargo fmt` and clippy, like `deno
-fmt` and `deno lint`, are reached by no path. A check that builds crates, like
-the type check, is reached through the crates it builds and those they depend on
-by path, and the size budget and the ABI's two builds by the lockfile and the
-toolchain too. Two tests of the pattern language start the compiler:
+no tests, makes none of its tests mandatory. `cargo fmt`, like `deno fmt` and
+`deno lint`, is reached by no path. Clippy is reached by the workspace's Rust
+files, manifests, lockfile and toolchain, so a pull request that changes any of
+them runs it. A check that builds crates, like the type check, is reached
+through the crates it builds and those they depend on by path, and the size
+budget and the ABI's two builds by the lockfile and the toolchain too. Two tests of the pattern language start the compiler:
 `compare.test.ts` compares what it refuses with a record, and
 `table-parity.test.ts` compares its table with the declarations. A change to the
 compiler's crates, or to another file that `native.ts` names for the test,
