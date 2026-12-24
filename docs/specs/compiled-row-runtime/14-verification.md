@@ -245,7 +245,7 @@ code it tests.
 | [Queries, views, and rules](07-queries-views-and-rules.md#tests) | `T-VIEW-1` to `T-VIEW-30` | 30 | M3 for the recomputing evaluator, M4 for views, M6 and M8 for unified cross-space views and provisional deltas (T-VIEW-28), and the large-store lane (T-VIEW-26). No milestone holds T-VIEW-29 or T-VIEW-30 yet |
 | [Labels and policy](08-labels-and-policy.md#tests) | `T-LABEL-1` to `T-LABEL-45` | 45 | M1 for the kernel, M3 for the checks, M5 for writes through a reference, M6 and C.8 for point space membership (T-LABEL-43), M7 for static verdicts and for reading source, M8 for trusted actions and speculative micro-frame bounds (T-LABEL-43), M11 for trust in a successor, and for an event no session sent (T-LABEL-34), and with each ruling, including prompt and ingest checks (T-LABEL-36 and T-LABEL-37). No milestone holds T-LABEL-45 |
 | [Client and rendering](09-client-and-rendering.md#tests) | `T-CLIENT-1` to `T-CLIENT-40` | 40 | M3 for the first browser host, M7 for what the compiler reports about a binding, M8, and C.6 and C.7 for labels across sessions (T-CLIENT-23). No milestone holds T-CLIENT-33 to T-CLIENT-35 yet, and T-CLIENT-33 needs no engine. T-CLIENT-36 and T-CLIENT-37 run with the shell's browser tests, T-CLIENT-38 with the client's and the shell's unit tests, and T-CLIENT-40 with the server's tests of two servers and the client core's tests |
-| [Effects and agents](10-effects-and-agents.md#tests) | `T-EFFECT-1` to `T-EFFECT-23` | 23 | M9, H.13 for a canceled harness request (T-EFFECT-22), and H.16 |
+| [Effects and agents](10-effects-and-agents.md#tests) | `T-EFFECT-1` to `T-EFFECT-24` | 24 | M9, H.13 for a canceled harness request (T-EFFECT-22), and H.16 |
 | [Server host](11-server-host.md#tests) | `T-SERVER-1` to `T-SERVER-19` | 19 | M3 for the first server host, M6, and M7 for compiling |
 | [Across spaces and servers](12-across-spaces-and-servers.md#tests) | `T-XSPACE-1` to `T-XSPACE-19` | 19 | M6 on one server, M10 across servers |
 | [Lifecycle and migration](13-lifecycle-and-migration.md#tests) | `T-LIFE-1` to `T-LIFE-28` | 28 | M7 for the lock and for saving a pattern, M11, M12, and the contracts lane for the tools and for administration (T-LIFE-11, T-LIFE-16 to T-LIFE-22), with T-LIFE-24 at C.20. No milestone holds T-LIFE-26 or T-LIFE-27 yet, and T-LIFE-28 was built outside them |
@@ -265,7 +265,7 @@ code it tests.
 | [Harness targets and conformance](29-harness-targets-and-conformance.md#tests) | `T-HTEST-1` to `T-HTEST-8` | 8 | The harness lane: H.2 for behavior that is kept, H.4 for the adapters, H.5 for the kit's own tests, H.6, H.15 for the figures |
 | [Client replica](30-client-replica.md#tests) | `T-REPLICA-1` to `T-REPLICA-14` | 14 | No milestone of the implementation plan holds this work yet. It follows M8, and T-REPLICA-12 follows M11 |
 
-There are 565 tests in all. The six tests of this module run for every
+There are 566 tests in all. The six tests of this module run for every
 workload from the milestone in which the workload first exists.
 
 ## Interfaces to other modules

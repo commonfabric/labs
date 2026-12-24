@@ -102,6 +102,7 @@ pub(super) struct Worker {
     /// Who caused the changes of a commit that no connected session makes, for
     /// the spaces that read this one.
     pub(super) response_writer: Option<super::routing::RuleWriter>,
+    response_turns: crate::connectors::Turns,
     pub(super) supplied: Arc<super::system::Supplied>,
     /// The exported verbs that need a reviewed press in this deployment.
     pub(super) reviewed: std::collections::BTreeSet<(PlanHash, VerbId)>,
@@ -399,6 +400,7 @@ impl Worker {
             pages: RefCell::new(core.pages()),
             space: RefCell::new(Some(core)),
             response_writer: None,
+            response_turns: Default::default(),
             supplied: policy.supplied.clone(),
             reviewed: policy.reviewed_verbs(),
             writer: Default::default(),
@@ -761,7 +763,7 @@ impl Live {
             &mut LabelDictionary::new(),
             named,
         )?;
-        self.compose_projection(peer, installed, skip, current)
+        self.compose_projection(peer, installed, skip, current, &Trail::new(instance))
     }
 }
 
