@@ -2722,6 +2722,11 @@ impl<'a> Lower<'a, '_> {
                 }
             };
             self.export_changes(&f, start, file, &name, e, &exports)?;
+            // Automated work must not wait until somebody opens a page.
+            if caller_slot.is_some() {
+                let lists = (e.span(), &collections);
+                self.ui_issues(&f, lists, &parameters, &inputs, &guard_slots)?;
+            }
             let mut ceiling = vec![];
             if let Some(field) = declared.get(&name) {
                 for role in ["Confidential", "MaxConfidentiality"] {

@@ -36,6 +36,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A search over a filtered or mapped collection can read an index.",
     "An editor can be bound to a private text.",
     "A request or an event on a page can read a whole list and a wished input.",
+    "A request that only a function with a parameter reads has a query of its own.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.

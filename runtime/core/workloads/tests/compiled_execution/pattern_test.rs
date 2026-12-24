@@ -1054,20 +1054,22 @@ export const events=test("events",t=>{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
-/// The rule of `once` runs without arguments, so it takes the query of `waits`.
+/// The rule of `once` runs without arguments, whether or not another export
+/// than `area` reads the event.
 #[test]
 fn once_is_sent_beside_an_export_with_arguments() {
-    let report = run(
-        r#"import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+    for others in ["waits:sent.pending,", ""] {
+        let report = run(
+        &r#"import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
 type State={shop:Default<string,"">;got:Default<string,"">};
 const take=handler<{text:string},State>(({text},s)=>{s.got=`${s.got}${text};`;});
 const open=handler<{text:string},State>(({text},s)=>{s.shop=text;});
 export default pattern((s:PatternState<State>)=>{
  const send=take(s);
  const sent=once(send,s.shop===""?undefined:{text:s.shop});
- return {send,open:open(s),got:s.got,waits:sent.pending,
+ return {send,open:open(s),got:s.got,OTHERS
   area:(q:{text:string})=>`${q.text}${sent.pending}`};
-});"#,
+});"#.replace("OTHERS", others),
         r#"import {test} from "@commonfabric/pattern-language/test";
 import P from "./main.tsx";
 export const events=test("events",t=>{
@@ -1078,7 +1080,8 @@ export const events=test("events",t=>{
         1,
         None,
     );
-    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+        assert_eq!(report.kind, ResultKind::Passed, "{report}");
+    }
 }
 
 // `cf test` predicts an event in the browser's executor before the server runs
