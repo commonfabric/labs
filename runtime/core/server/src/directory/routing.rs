@@ -5511,10 +5511,17 @@ impl Live {
         else {
             return Ok(None);
         };
-        // Without a readable source the save is judged by the installed plan
-        // alone, and is not refused for the damage.
-        let Ok(Some((plan, source))) = self.core.compiled_version(lineage, base) else {
-            return Ok(None);
+        let (plan, source) = match self.core.compiled_version(lineage, base) {
+            Ok(Some(version)) => version,
+            Ok(None) => return Ok(None),
+            // Without a readable source the save is judged by the installed plan
+            // alone, and is not refused for the damage.
+            Err(error) => {
+                let space = crate::auth::redacted_space(&self.core.space_id());
+                let event = format!("Cannot read the source of an installed plan in {space}");
+                crate::auth::log_error(&event, error);
+                return Ok(None);
+            }
         };
         // Only a plan of another compiler is worth decoding here.
         let current = commonfabric_core_compiler::VERSION.to_string();
