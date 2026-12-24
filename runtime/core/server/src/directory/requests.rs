@@ -3,17 +3,20 @@
 //! space (EFFECT-55). Both need a session of that person or one that acts for
 //! them.
 
-use commonfabric_core_exec::space_instance::{
-    Call,
-    following::Event,
-    requests::{Command, PersonRequest, VERBS},
+use commonfabric_core_exec::{
+    outbox::OutboxCheck,
+    space_instance::{
+        Call,
+        following::Event,
+        requests::{Command, PersonRequest, VERBS},
+    },
 };
 use commonfabric_core_kernel::{FactoredLabel, Label, can_write, join_confidentiality};
 use commonfabric_core_store::{
     LabelClassId,
-    events::EventTarget,
+    events::{EventTarget, PrincipalId},
     labels::LabelStore,
-    outbox::{self, Outbox, OutboxCheck, Request},
+    outbox::{self, Outbox, Request},
     schema::Value,
 };
 use serde_json::json;
@@ -100,7 +103,7 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
         now_ms: time,
         permitted,
     };
-    let step = command.step(peer.session.session_signing_key, class);
+    let step = command.step(PrincipalId(peer.session.session_signing_key), class);
     let digest = crate::content_hash(&message.arguments);
     let receipt = live.core.step_request(event, verb, digest, id, step)?;
     Ok(Outcome::Receipt(Box::new(receipt)))
