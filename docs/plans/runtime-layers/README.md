@@ -178,7 +178,7 @@ One after the other, because they edit the same file: `event.rs`: 5.3, 5.4a,
 | 2.4 | Values leave with the clause | 2.3a | A | Open pages reload |
 | 2.5 | A write keeps the label of its value | 2.2, 2.5a, 1.5, 4.1 | A | **Deploy on the same day as 3.5.** Alone, a click passes a private value of a shared row on without its limit |
 | 3.5 | Use provenance; remove rules 1 and 2 | 3.1, 3.4, 4.1, 4.2, 2.5, 14.2 | A, specs#158 | Alone, one private argument refuses the whole event. Run `bin/cf test patterns/` before and after and compare the labels of written rows |
-| 5.4b | Calls and values of the tab | 5.4a |  | A tab open before reloads |
+| 5.4b | Calls and values of the tab | 5.4a, branch `claude/child-session-state-66b773` |  | A tab open before reloads |
 | 5.5 | Collaborative text in the directory | 5.2 |  |  |
 | 5.6 | Cost of the directory's path | 5.4a, 5.5 |  |  |
 | 9.2 | Several calls, calls with writes | 5.4a; signed acts: 10.2 |  | Deliver waiting rows before 9.3 |
@@ -296,9 +296,10 @@ The plans rely on these, and nobody has verified them:
 4. Plan 2: what the update gate does today when an update removes the space from
    the declared label of a field. No change builds the rule that the plan
    states.
-5. 9.10: whether `cf-peer/1` reaches `resolve` or `remote_ingest` in
-   `exec/src/remote/`, and which code there drops the mark `cf:direct-event` of
-   a value from another server. None was found in `peer_protocol/`.
+5. 9.10: that nothing drops the mark `cf:direct-event` of a value from another
+   server. Reading the code finds no way from `cf-peer/1` to `exec/src/remote/`,
+   and its codec (`protocol/src/payload/evidence.rs`) keeps the mark. Test it
+   with two servers.
 6. 12.1: whether an event for a handler of a sub-pattern passes the comparison
    of plans in `event.rs`.
 7. 6.1, 6.5, 6.6 and 8.6: which entries the servers of the team have under

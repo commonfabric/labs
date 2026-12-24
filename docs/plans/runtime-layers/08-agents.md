@@ -93,18 +93,20 @@ names.
 The server attaches `AuthoredFor(person, agent)` to everything that an agent
 writes, from `provenance()`. `map` and other operations have no case for it.
 
-**A command in a pattern.** The field that takes the text lists `DirectCommand`
-among the evidence that it requires: `TrustedActionWriteWithIntegrity<string,
-typeof ask, "Ask", "Board", ["Board", "DirectCommand"]>`. When the press
-commits, the server attaches `PromptSlotBound` with the role of a direct command
-to the text: the one that the control disclosed, the one that the person typed
-into it, or the words that the template fixes in it. The claim names the
-presser, the control, the event and the digest of the text. Text copied
-unchanged keeps it. Joined, computed or generated text has none, and a request
-row cannot state one, because only the server attaches labels. Other text in the
-prompt stays context. **A standing instruction** is the same evidence in a field
-that lists `StandingInstruction` instead, for example behind a control "Keep
-doing this". It counts for later runs too, as long as its row exists.
+**A command in a pattern.** The type of the field that takes the text names the
+control, as `ReleasedByAction` in plan 3 does: `CommandByAction<string, typeof
+ask, "Ask">`. It implies `TrustedActionWrite`. When the press commits, the
+server attaches `PromptSlotBound` with the role of a direct command to the text:
+the one that the control disclosed, the one that the person typed into it, or
+the words that the template fixes in it. The claim names the presser, the
+control, the event and the digest of the text. It has no digest of the other
+values that the control showed, because a reader of the text could test guesses
+about them. Text copied unchanged keeps it. Joined, computed or generated text
+has none, and a request row cannot state one, because only the server attaches
+labels. Other text in the prompt stays context. **A standing instruction** is
+the same evidence in a field declared for it, `StandingByAction<string, typeof
+keep, "Keep doing this">`. It counts for later runs too, as long as its row
+exists.
 
 The harness accepts a part as a command if the atom matches its bytes and names
 the person for whom the run acts, or if the person typed it into the program
@@ -241,10 +243,10 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    person notices:_ their agent can use the page they are looking at. +400 −50.
    Depends on 2, change 5 of plan 3 and labs#10917.
 5. **A press gives a command.** labs#11150 does it: the claim, the harness that
-   accepts it once, and the pattern documentation. It is built and tested. It
-   follows specs#169 and may land before it with a marker, because the owner has
-   ruled. Every pattern may declare such a control, so the part that asks a
-   deployment for endorsed plans goes with change 6 of plan 11.
+   accepts it once, and the pattern documentation. It is built, and its form
+   changes to `CommandByAction`. The rule is that of specs#169. Every pattern
+   may declare such a control, so the part that asks a deployment for endorsed
+   plans goes with change 6 of plan 11.
 6. **No setting names who may give a command.** Remove `surfaces`,
    `command_line` and the lists `commands` in `configuration.rs`, and the match
    in `surfaces.rs`. The subject of typed text is the issuer of the delegation.
@@ -272,7 +274,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    refused with the reason `label`, and this change tests that. From then on
    only the agent's person reads the row. Change 6 of plan 6 gives the row the
    limits of the note in place of `User(person)`.
-8. **Standing instructions.** `StandingInstruction`, in the places of change 5.
+8. **Standing instructions.** `StandingByAction`, in the places of change 5.
    `agent_bytes` sends a standing instruction only if the row that the atom
    names still holds the text. An example, and a list in Home of what the
    person's agents keep doing, with "Stop", which removes the row and cancels

@@ -158,15 +158,16 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    `bin/cf start`. +120 −350.
 6. **The operator names no plan and no control.** First (11.6a in the overview)
    remove `require_plan_endorsement`, `endorsed_plans`, `reviewed_actions` and
-   their lookups in `surface` and at the calls between instances (labs#11123).
-   `reviews` and the lookup of `Supplied::proposals` stay until plan 7, change
-   3, or its decisions would need no press. Then (11.6b) remove them with
-   `Surface`, `SurfaceKind`, `EndorsedSurface`, `ReviewNonce::kind`, the branch
-   of `Live::review_pattern` without a template, `ReviewState::endorsements` and
-   `Refusal::Endorsement`. _Tests:_ `reviewed_surfaces.rs`,
-   `gesture_delivery.rs`, `t_tgt_15.rs`: a declared control works on a server
-   without settings; changed values, another person's press and a control of
-   another plan are refused. _A person notices:_ nothing. +200 −900.
+   their lookups in `surface` at the calls between instances (labs#11123) and at
+   rules for new members (labs#11129). `reviews` and the lookup of
+   `Supplied::proposals` stay until plan 7, change 3, or its decisions would
+   need no press. Then (11.6b) remove them with `Surface`, `SurfaceKind`,
+   `EndorsedSurface`, `ReviewNonce::kind`, the branch of `Live::review_pattern`
+   without a template, `ReviewState::endorsements` and `Refusal::Endorsement`.
+   _Tests:_ `reviewed_surfaces.rs`, `gesture_delivery.rs`, `t_tgt_15.rs`: a
+   declared control works on a server without settings; changed values, another
+   person's press and a control of another plan are refused. _A person notices:_
+   nothing. +200 −900.
 7. **One function decides who reads source.** First take over the text of the
    rulings of 2026-12-22 into `docs/plans/`: it is on the local branch
    `claude/pattern-source-labels-a50efd`, in

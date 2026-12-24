@@ -23,7 +23,7 @@ is class 0, in memory `LabelDictionary::public()`.
 | --- | --- |
 | `cfc::resolve` (`exec/src/cfc/mod.rs`): `None => public` for a relation, field or existence without a declaration | constants of the plan, the clock |
 | `World::my_role`, local case (`exec/src/runtime/membership.rs`) | a declared empty list, such as `MaxConfidentiality<T, readonly []>` |
-| New instances: `first_rows` (`server/src/exec_core/composition/mod.rs`) and its copy in `directory/application/compose.rs` refuse any other label | HTTP requests: `Request::public` (`exec/src/outbox/native.rs`), `exec/src/runtime/machine/operations.rs`, `server/src/exec_core/outbox.rs`, `server/src/directory/application/demand.rs` |
+| New instances: `first_rows` (`server/src/exec_core/composition/mod.rs`) and its copy in `directory/application/compose.rs` refuse any other label; `roles_with_references` (`application/inputs.rs`), through `LabelStore::is_public` | HTTP requests: `Request::public` (`exec/src/outbox/native.rs`), `exec/src/runtime/machine/operations.rs`, `server/src/exec_core/outbox.rs`, `server/src/directory/application/demand.rs` |
 | `target.existence != Default::default()` in `compose.rs` and `visible` in `directory/remote.rs` | `links::can_release` (`kernel/src/links.rs`), with `LinkAudience` (`exec/src/client/views.rs`) to compensate; component properties (`exec/src/cfc/sinks.rs`, `check_public` in `compiler/src/flow.rs`) |
 
 **A value that leaves its space gets a list of people.** `members_label`

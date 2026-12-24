@@ -61,13 +61,16 @@ in every space is what `cf init` writes and one entry:
 
 `model.json` is `{"origin":"http://127.0.0.1:8401","bearer":"TOKEN"}`. The key
 is the name that the plan states for the effect. A pattern never chooses an
-address: `fetch` takes a path. The first model is the default. The connector
-speaks the chat completions format of providers and gateways, over HTTPS or to
-the same machine. `model_header` repeats the model for a gateway that routes by
-it. `limits` changes the defaults: 60 seconds for an attempt, 5 minutes for a
-request, 256 KiB for an answer, no retry, and 64 requests for each person (2a).
-The kinds `model`, `embed` and, for GET, `http` are repeatable and idempotent,
-so a page may cause them and they survive a restart.
+address: `fetch` takes a path. So only a person who follows a link and the
+browser of an agent reach an address that the operator did not list, and there
+it counts as everyone. The first model is the default. The connector speaks the
+chat completions format of providers and gateways, over HTTPS or to the same
+machine. `model_header` repeats the model for a gateway that routes by it.
+`limits` changes the defaults: 60 seconds for an attempt, an hour for a request
+including the time that it waits in the server, 256 KiB for an answer, no retry,
+and 64 requests for each person (2a). The kinds `model`, `embed` and, for GET,
+`http` are repeatable and idempotent, so a page may cause them and they survive
+a restart.
 
 `recipient` is required for `http` and `post`. `deployment` means that only the
 service receives the data and that an answer depends on nothing that another
@@ -114,7 +117,8 @@ address repeats no paid request. All tests of labels stay, with an empty
 `ceiling`. In `connectors/model.rs`, `ModelRequest` becomes a chat completions
 request, with `response_format` for `generateObject`, and `launch/services.rs`
 accepts `https`. The field `sinks` is still accepted and ignored, with one line
-in the log.
+in the log. The paragraphs of `docs/development/cf.md` on bindings and
+replacement maps go.
 
 **Until ordinary data has the clause of its space,** an `everyone` service takes
 requests only from a space that everybody may read: the test on
@@ -145,14 +149,16 @@ replaces `ceiling`, `fits`, the comparison in the machine, `Request::public`,
 `response_confidentiality` and the refusal in `source_label`. A request keeps
 its release rules, and the answer gets them. An `embed` kind fills
 `World::embeddings`. `payer` and the request's principal are the person whose
-page or press asked; the sponsor and `PayerConfig` go. So the role test in
-`authorized` stays for presses only: exactly those who may read a page's request
-read its answer. `sent` and `reserve` in `demand.rs` and `usage` in
-`exec/src/outbox/derived.rs` count by `payer`, not by label class, and
-`submit_using` counts presses the same way. A request above the limit is refused
-with `budget` and the detail `Limit`. A new key costs nothing, so visitors
-without an entry of their own in the member list count as one person for each
-space. The limit is for fairness and the operator's cost.
+page or press asked, also through a rule that their event started. For an event
+that nobody sent, such as one of a clock or an import, they are the creator of
+the instance, as statement 8 of the guide says. The sponsor and `PayerConfig`
+go. So the role test in `authorized` stays for presses only: exactly those who
+may read a page's request read its answer. `sent` and `reserve` in `demand.rs`
+and `usage` in `exec/src/outbox/derived.rs` count by `payer`, not by label
+class, and `submit_using` counts presses the same way. A request above the limit
+is refused with `budget` and the detail `Limit`. A new key costs nothing, so
+visitors without an entry of their own in the member list count as one person
+for each space. The limit is for fairness and the operator's cost.
 
 _Tests,_ `stock_effects.rs`: a page of a viewer who is not the creator
 summarizes their private note, and only they read the answer; one person reaches
@@ -225,6 +231,14 @@ the receiving handler or call, by the stable identifiers of the lock, with the
 same service and response type. _Tests:_ an update while a model works, with the
 same and with a changed response type. _A person notices:_ a summary in progress
 appears after an update. +120 −60. Depends on 1.
+
+**A person's own account,** for example their mail or GitHub. The services above
+use the account of the deployment. No change of these plans builds this one. Two
+rules of the guide say how it works: the credential is a value that only its
+person may read, with a rule that releases it to the service that issued it
+(statement 5), and the answer has the person as its only reader. What the person
+sends with it goes to the account's service, which counts as everyone if others
+can read there what arrives.
 
 A switch "only for services that store nothing" puts a text into a field with an
 atom `ServiceHandling<"contracted">`, an entry states the `handling` that the

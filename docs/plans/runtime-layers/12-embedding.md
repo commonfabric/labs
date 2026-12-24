@@ -22,7 +22,7 @@ engine in the browser's worker.
 | Way | Example | Evaluated by | Delivered in | Drawn by | Limits and failures |
 | --- | --- | --- | --- | --- | --- |
 | 1. A sub-pattern applied in the template | `<Row item={x} />`, `TemplateNode::Application` | The server of the page, `collect` in `server/src/exec_core/mounts.rs`, with the outer instance's rows | The page's subscription, as a list of `Mount` | The page's core and renderer, in a slot | Depth 12 |
-| 2. A pattern passed as a value | An application whose target is `SubPlanTarget::Reference` | as 1 | as 1 | as 1 | A failure of way 1 or 2 refuses the whole page |
+| 2. A pattern passed as a value | An application whose target is `SubPlanTarget::Reference` | as 1 | as 1 | as 1 | A lookup or input that only the part declares: the part stays empty. Any other failure of way 1 or 2 refuses the whole page |
 | 3. A reference to an instance | `{member}`, `TemplateNode::MemberView` (LANG-84), a wish for an instance, a spread of an instance (`delegate_mount`) | The server of the page, for each part, at each change of the page or of any part | as 1 | as 1 | Works in one space only. If the target is in another space, removed, private, deeper than 12, in a cycle, or has no `[UI]`, its place says "This item is not available." and the rest of the page works (`undrawn`) |
 | 4. `className="cf-inline-space"` with an address in `aria-label` | Home's default profile | The server of the part | A subscription of its own | A second worker, core and renderer: `watchInlineSpaces` in `shell/src/row/panels.ts`, `mountPattern` in `lib-shell/src/row/mount.ts` | Shows nothing for the same space. `localSpace` refuses another server. "Inline space unavailable." and "Retry" |
 
@@ -122,15 +122,17 @@ evaluation of other instances inside a page's delivery.
    `exec/src/render/mod.rs`, `abi/src/browser/render.rs`,
    `client/src/render/change.ts`), with `RenderEvent` and the target of
    `onReview`. `#review`, `#reviewPress`, `#reviewReady`, `bindEditor`, `files`
-   and `onSpaceAct` use it, and the three tests for one subscription go. The
-   title and `cf-url-param` stay with the page's own. _Which applied
-   sub-pattern_ (ways 1, 2): the evidence adds the path from the root, a
-   template, a row and a slot for each level, as `Mount` has them.
-   `ReviewLabels` (`client/src/trusted/interaction.ts`) keeps labels for each
-   mount. `review_path` follows `Application`, and `review_action` evaluates the
-   sub-pattern for that row, as `collect` does. The instance is always the one
-   of the subscription, so `Renders` keeps no list of embedded instances. Plans
-   3 and 7 need this change.
+   and `onSpaceAct` use it, and the three tests for one subscription go. So do
+   `embeddedEditor` (`client/src/bindings/collaborative.ts`) and the test
+   `embedded` for it, so a person can type in the editor of a part. One lookup
+   serves the press and the edit. The title and `cf-url-param` stay with the
+   page's own. _Which applied sub-pattern_ (ways 1, 2): the evidence adds the
+   path from the root, a template, a row and a slot for each level, as `Mount`
+   has them. `ReviewLabels` (`client/src/trusted/interaction.ts`) keeps labels
+   for each mount. `review_path` follows `Application`, and `review_action`
+   evaluates the sub-pattern for that row, as `collect` does. The instance is
+   always the one of the subscription, so `Renders` keeps no list of embedded
+   instances. Plans 3 and 7 need this change.
 2. **The server delivers addresses and chooses the view.** `release_links` in
    `exec/src/client/views.rs` also handles the hole that a `MemberView` names,
    and writes server, space and instance, from `external_instance` or the page's
@@ -154,10 +156,11 @@ evaluation of other instances inside a page's delivery.
    `watchInlineSpaces`, `MountInline` and `inlinePatterns` in `entry.ts`.
    Convert the test in `shell/test/row-assets.test.ts`.
 5. **Remove the evaluation of parts in a page.** The arm for `MemberView` in
-   `collect`; `Member`, `Source::member` and its two implementations (`Windows`
-   in `mounts.rs`, `DirectoryWindows` in `application/windows.rs`); `applied`;
-   the list of places without a view (`Undrawn` in `exec/src/client/views.rs`
-   and `abi/src/browser`, `Places::undrawn`, `shows_members` in
+   `collect` and in `mounts_instances` (`exec_core/window.rs`); `Member`,
+   `Source::member` and its two implementations (`Windows` in `mounts.rs`,
+   `DirectoryWindows` in `application/windows.rs`); `applied`; the list of
+   places without a view (`Undrawn` in `exec/src/client/views.rs` and
+   `abi/src/browser`, `Places::undrawn`, `shows_members` in
    `exec_core/demand.rs`); `ChildKey::Member` in
    `exec/src/render/composition.rs`, `client/slots.rs` and
    `client/projected.rs`. Then `exec/src/client/member.rs` and
@@ -187,10 +190,11 @@ evaluation of other instances inside a page's delivery.
    first write. The runtime gives a handler of the sub-pattern its owning row,
    and removing that row removes the state. The label of a state row joins the
    existence label of its owning row, so nobody learns of a row that they may
-   not know. `collect` delivers the state of the rows that are drawn. _Tests:_
-   the four cases of that session (own `PerUser`, own `PerSpace`, a passed field
-   that is written, and the same with `PerSession`), each for two people, after
-   a reorder, and after the row is removed.
+   not know. `collect` delivers the state of the rows that are drawn. If a
+   `PerSession` field of a sub-pattern cannot be bound, only that place fails,
+   and it says why. _Tests:_ the four cases of that session (own `PerUser`, own
+   `PerSpace`, a passed field that is written, and the same with `PerSession`),
+   each for two people, after a reorder, and after the row is removed.
 
 **Later, after measuring:** the server could send the first parts with the page,
 as `server/src/session/first_view.rs` does for the opening page.
@@ -245,7 +249,9 @@ are far away.
 
 - CLIENT-41: "The page subscribes to each instance that it shows, at the server
   that stores it. The page's own delivery holds the reference." The sentence
-  about plans in the same response goes.
+  about plans in the same response goes, and so does the one that the text is
+  the same whether an instance is missing, refused or failed. T-CLIENT-40
+  changes.
 - LANG-84: it holds for an instance in any space on any server.
 - Module 09: the place and its states, opening near the screen, the cycle rule,
   the path in the evidence, and the interface in `subscribe`.

@@ -241,6 +241,9 @@ which ones those are. Plans do not change.
   value; equal values keep only common evidence; it holds for values of other
   instances and for writes by any event. LABEL-108 and LABEL-112: a session's
   copy keeps its author as a firing's does.
+- The comment on `AuthoredByCurrentUser` in `base/api/cfc.ts` says that whoever
+  stores a copy of another person's text is its author. It holds for text that
+  they paste, and not for text that code moves. Correct it with change 3.
 - LABEL-109 releases a URL that "carries a person's authorship". It has to say
   "the mark of a text that a person entered", as the code does.
 - LABEL-72 and LABEL-73 name `cfc::read` and `cfc::write`.

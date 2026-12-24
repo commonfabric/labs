@@ -163,19 +163,21 @@ needs plan 1 and changes 1 and 2 of plan 4, one private argument refuses the
 whole event. Change 3 of plan 4 and change 6 of plan 6 follow it. If change 7 of
 plan 5 lands first, `exec_core.rs` drops out.
 
-1. **Carry provenance.** Extend `event_message`, `EventMessage`, `Event`, the
-   codecs in `client/src/protocol/`, `client/src/trusted/interaction.ts`, the
-   native client (`calls.rs` and `journal.rs` in `runtime/core/client/src/`),
-   refresh messages and text edits. An event names its template, node and
-   delivery number. The harness calls verbs in `execute` in
-   `harness/fabric/src/events.rs`, through `call_pinned`, with JSON and no
-   label. Add the clauses of `CallContext::conversation` as the `limits` of
-   every value. `Verified` in `server/src/session/chain.rs` keeps the original
-   of every atom that `redact` replaced. When plan 2 adds `Space(S)`, `redact`
-   leaves it for a reader of S, because an agent carries it to other servers. An
-   event that names a delivery and an atom from before a restart gets the reason
-   "The page changed while you pressed". The server decodes and logs provenance,
-   with a class for each value, and does not use it yet.
+1. **Carry provenance.** Extend `event_message`, `EventMessage`, `Event`,
+   `SubscribeMessage.session_values` (the fields of a tab after a lost
+   connection), the codecs in `client/src/protocol/`,
+   `client/src/trusted/interaction.ts`, the native client (`calls.rs` and
+   `journal.rs` in `runtime/core/client/src/`), refresh messages and text edits.
+   An event names its template, node and delivery number. The harness calls
+   verbs in `execute` in `harness/fabric/src/events.rs`, through `call_pinned`,
+   with JSON and no label. Add the clauses of `CallContext::conversation` as the
+   `limits` of every value. `Verified` in `server/src/session/chain.rs` keeps
+   the original of every atom that `redact` replaced. When plan 2 adds
+   `Space(S)`, `redact` leaves it for a reader of S, because an agent carries it
+   to other servers. An event that names a delivery and an atom from before a
+   restart gets the reason "The page changed while you pressed". The server
+   decodes and logs provenance, with a class for each value, and does not use it
+   yet.
 2. **The kernel's release.** `release` and `may_lift`, with the rule of
    specs#157 for several alternatives. No caller.
 3. **A press counts only if the person could see it.**
@@ -236,14 +238,17 @@ plan 5 lands first, `exec_core.rs` drops out.
    today, and more rows would hold such values. Test also that a handler which
    receives `isRefused(price)` can store it only for this person (plan 1). One
    label per value in `pending_arguments` and `session_inputs`. Their callers
-   are in `event.rs`, `event/calls.rs`, `exec_core.rs`, `resolve/session.rs` and
-   `workloads/src/pattern_test/execution.rs`. Set `trigger`. Return every tab
-   value with its limits. A private argument must not decide by its size whether
-   the event runs. So the arguments that are typed or carry limits share equally
-   what the other arguments, provenance, evidence and the signed proof leave of
-   an event's 9 MiB (`event-bytes`). The share depends on no size that is typed
-   or private. For an argument that is not `typed` and is larger than its share,
-   the browser's core sends its provenance and a mark, and the server puts
+   are in `event.rs`, `event/calls.rs`, `exec_core.rs`, `resolve/session.rs`,
+   `application/bindings.rs` (`checked_controls`) and
+   `workloads/src/pattern_test/execution.rs`. `resume_fields`
+   (`exec/src/client/mod.rs`) sends values with limits too, in place of
+   forgetting them. Set `trigger`. Return every tab value with its limits. A
+   private argument must not decide by its size whether the event runs. So the
+   arguments that are typed or carry limits share equally what the other
+   arguments, provenance, evidence and the signed proof leave of an event's 9
+   MiB (`event-bytes`). The share depends on no size that is typed or private.
+   For an argument that is not `typed` and is larger than its share, the
+   browser's core sends its provenance and a mark, and the server puts
    `Value::Reason(Limit)` with the argument's label in its place. A handler that
    only stores the argument stores the reason. One that computes with it fails
    as change 5 of plan 2 says, on every branch alike. Typed text above its share

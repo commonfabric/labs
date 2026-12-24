@@ -58,7 +58,7 @@ refusal with `Policy`.
 | --- | --- | --- |
 | A readable row with one private field | `pack_output` in `exec/src/client/views.rs` | The page. Only links and titles are withheld alone, by `withheld()` |
 | A strict list with a row whose existence is private, or a lookup or total over it | `Read::scan`, `observe` and `query` in `exec/src/eval/query.rs` | The list, then the page, because `views::walk` and `Builder::visit` pass the error on with `?` |
-| An embedded pattern | `exec_core/mounts.rs` | The page around it. A pattern found through a reference leaves an empty place; the core sends `SlotError`, and no host handles it |
+| An embedded pattern | `exec_core/mounts.rs` | An instance that is shown by a reference: only its place, which says "This item is not available." and no reason. A lookup or input that only a part declares: that part. Every other failure of a sub-pattern: the page around it |
 | A page that opens, or an open page | `Demand::release_with`, `Peer::refuse_bound`; `Reset` in `server/src/exec_core.rs` | The page, or its rows. The answer is `NotFound`; `runtime/client/src/driver/engine.ts` ignores the code and says "Pattern subscription refused" |
 | An event | `Evaluator::invoke` in `exec/src/runtime/invocation.rs` | The event, also when the unreadable input is never used. Plan 5 changes that |
 
@@ -139,7 +139,9 @@ that declares other readers refuses it.
 separate role check of `cf test` in `workloads/src/pattern_test/execution.rs`.
 Convert the groups role, session, not built, no service, malformed and agent,
 and the comparisons in `socket.rs`. The checks for one pattern become
-`unsupported`, with an entry that names plans 6 and 7. `refusalMessage` gets one
+`unsupported`, with an entry that names plans 6 and 7. So does a new instance
+whose tables the space cannot hold (`Child::fits` in `compose.rs`), with an
+entry of its own: no plan changes the tables yet. `refusalMessage` gets one
 sentence for each class. *Removed:* the guess about lifetimes in
 `cf/src/space.rs`. *Tests:* `server/tests/delegations.rs`, `sessions.rs` (after
 the end an event says `session`, and waiting events are answered),
@@ -219,7 +221,8 @@ refused value. *Tests:* `exec/tests/execution/row_labels.rs`,
 `mounts.rs` and `projection.rs` in `server/src/exec_core/`,
 `exec/src/client/member.rs`). A refused nested query ends one expression,
 through `cfc::withheld`. Lists, regions and embedded patterns draw the mark,
-with no label, count or cause. *Removed:* the option `onUnavailable` in
+with no label, count or cause. An embedded instance already loses only its
+place, and its fixed text goes. *Removed:* the option `onUnavailable` in
 `runtime/client/src/render/renderer.ts`, which no host sets, and
 `UnavailableProjection` where the cause is a label. *Tests:*
 `exec/tests/execution/row_events.rs`, `runtime/client/test/renderer.test.ts` and
@@ -247,9 +250,9 @@ with 1,000 rows, one of them private, the first view, an update and one event.
 ## Risks
 
 - The mark must say no more than that the label excludes the person. Readers do
-  not depend on hidden data: `roles` in `inputs.rs` accepts only a roster
-  without a label, and a value that a hidden value chose has that limit on every
-  branch. The last test of 5 covers this.
+  not depend on hidden data: `roles_with_references` in `inputs.rs` accepts only
+  a roster that everyone may read, and a value that a hidden value chose has
+  that limit on every branch. The last test of 5 covers this.
 - After 3, watch the server's count of faults, which were counted as refusals.
 
 ## Specification

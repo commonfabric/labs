@@ -70,17 +70,18 @@ value goes to the server, where a reader gets "not found".
 **Inputs of a person.** `compose_inputs`, `bind_local_roles`,
 `resolve_external_handles` and `Roots::attach` find homes, profiles, wishes and
 referenced instances for the queue; `project_with`, `compose_projection` and
-`project_handle` do for the directory. `compose_projection` composes nothing in
-a rehearsal branch or for a front page. One referenced instance that cannot be
-read makes the whole page or event fail in the directory, and only that instance
-in the queue.
+`project_handle` do for the directory, and `attach_root` (`application/root.rs`)
+does for a called handler, though not for an agent or a branch.
+`compose_handles` composes nothing in a rehearsal branch or for a front page. A
+stored reference that cannot be read is marked unavailable. One in the argument
+of an event still refuses the event.
 
 **The front page.** `cf instantiate --root` stores a descriptor (`Installation`
-in `exec_core/install.rs`). A shared row that an event adds belongs to the
-person who added it, a `PerUser` row to its person, and a state row has the ID
-from `state_id`. In every other instance, rows belong to
-`application::owner(instance, person, scope)`, and a state row has the ID from
-`session_key`. Code in more than ten files asks `configured`.
+in `exec_core/install.rs`). A row that an event adds to a shared list belongs to
+the person who added it, shared state to the instance, a `PerUser` row to its
+person, and a state row has the ID from `state_id`. In every other instance,
+rows belong to `application::owner(instance, person, scope)`, and a state row
+has the ID from `session_key`. Code in more than ten files asks `configured`.
 
 ## Target
 
@@ -185,7 +186,12 @@ name. `session_key` contains the instance, so the event's format stays.
 `SessionResult` states the instance for each value, and gets the rows of
 `PerSession` lists, which it lacks today. A caller without a tab gets the
 defaults, and the changed values end with the event. *A person notices, and a
-test shows:* "Done" works in an embedded pattern, and in no other tab.
+test shows:* "Done" works in an embedded pattern, and in no other tab. The
+branch `claude/child-session-state-66b773` comes first: it keeps the
+`PerSession` state of a sub-pattern, and sends the values of the page along when
+a button of the sub-pattern calls a handler of the page around it, in one
+instance. What is left for this change are the values of the called instance,
+the name of the instance in `SessionResult`, and the rows of `PerSession` lists.
 
 **5. Collaborative text.** (+300/-100) `EDIT` becomes an `Input` of the
 directory and uses `collaborative::durable::stage`. `collaborative_text.rs`
@@ -210,27 +216,28 @@ author adds a rule or an effect.
 **8. One function for the inputs of events and pages.** (+800/-1,200) `resolve`
 starts as `project_with` and `compose_projection`. Move handlers, rules, calls,
 exports and the test runner first, then `exec_core/projection.rs`. Delete
-`compose_inputs`, `bind_local_roles` and `field_provider`. *Tests:* a pattern
-with a profile, a wish and two referenced instances, one of them not readable,
-shows the same values and the same gap in a page, a handler, a rule and for an
-agent. *A person notices:* one unreadable reference no longer empties a page.
+`compose_inputs`, `bind_local_roles`, `attach_root` and `field_provider`.
+*Tests:* a pattern with a profile, a wish and two referenced instances, one of
+them not readable, shows the same values and the same gap in a page, a handler,
+a rule and for an agent. *A person notices:* a button works although one of its
+arguments names an instance that they cannot read.
 
 **9. Parts of pages, files and branches.** (+300/-600) Move the callers in
-`mounts.rs`, `compose.rs` and `directory/files.rs`, and remove the early returns
-of `compose_projection`. *A person notices:* a rehearsal and a front page show
-the instances that they refer to.
+`mounts.rs`, `compose.rs` and `directory/files.rs`, and remove the early return
+of `compose_handles`. *A person notices:* a rehearsal and a front page show the
+instances that they refer to.
 
 **10. Later: the front page is an instance.** (+400/-1,000) It changes the
 record of every home, so that an older server cannot open the space. The record
-of an instance gets `RowOwner`: `Author` for a front page that exists,
-`Instance` for every new instance, also with `--root`. Only three functions read
-it: `owner`, the test whether a row belongs to an instance, and the ID of a
-state row. Opening a space writes the record, moves the bindings from the
-descriptor to those of the instance and deletes the descriptor, in one batch. No
-row is rewritten. Delete `Installation`, `Selection` and `is_configured`.
-*Tests:* a space stored before the change shows its author and a member the same
-rows of every scope; both add and change a row; another instance of the same
-pattern shows none of them.
+of an instance gets `RowOwner`: `Author` for a front page that exists, except
+for its shared state, and `Instance` for every new instance, also with `--root`.
+Only three functions read it: `owner`, the test whether a row belongs to an
+instance, and the ID of a state row. Opening a space writes the record, moves
+the owner, the imports and the first values from the descriptor to the instance
+and deletes the descriptor, in one batch. No row is rewritten. Delete
+`Installation`, `Selection` and `is_configured`. *Tests:* a space stored before
+the change shows its author and a member the same rows of every scope; both add
+and change a row; another instance of the same pattern shows none of them.
 
 **11. Later: `cf test` uses the server's implementation.** (+700/-4,500) First a
 trial: can `Live` open the store of a test? Nobody has tried it. Until this
