@@ -167,6 +167,7 @@ impl Catalog {
             CREATE TABLE IF NOT EXISTS rule_sources (
                 consumer BLOB, instance BLOB, rule INTEGER, person BLOB, source_space BLOB,
                 PRIMARY KEY(consumer,instance,rule,person,source_space)) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS rule_readers ON rule_sources(source_space,consumer);
             CREATE TABLE IF NOT EXISTS mounted_sources (
                 consumer BLOB, source_space BLOB, kind INTEGER,
                 PRIMARY KEY(consumer,source_space,kind)) WITHOUT ROWID;
@@ -1237,7 +1238,8 @@ impl Catalog {
     ) -> HostResult<BTreeSet<SpaceId>> {
         let db = self.db();
         let mut stmt = db.prepare_cached(
-            "SELECT DISTINCT consumer FROM rule_sources WHERE source_space=?1 AND NOT EXISTS(
+            "SELECT DISTINCT consumer FROM rule_sources INDEXED BY rule_readers
+             WHERE source_space=?1 AND NOT EXISTS(
                  SELECT 1 FROM rule_cuts WHERE rule_cuts.consumer=rule_sources.consumer
                  AND source=?1 AND (generation,position)>=(?2,?3))",
         )?;
