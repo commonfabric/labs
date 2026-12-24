@@ -1441,8 +1441,7 @@ impl Runner<'_> {
             .clone())
     }
 
-    /// Runs a session's event, then the rules that its commit sets off. The act
-    /// of somebody who may not write sets none off. A later one finds what is due.
+    /// Runs a session's event, then the rules that its commit sets off.
     pub(super) fn send(
         &mut self,
         actor: usize,
@@ -1455,8 +1454,7 @@ impl Runner<'_> {
         if !matches!(
             disposition,
             Disposition::Refused { .. } | Disposition::Fault
-        ) && self.role(actor).is_some_and(space::Role::can_write)
-        {
+        ) {
             self.fire(actor, index, None)?;
         }
         Ok(disposition)
