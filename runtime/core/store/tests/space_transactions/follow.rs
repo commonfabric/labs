@@ -80,7 +80,7 @@ fn upgrade_record_and_plan_commit_together_or_neither_survives() {
     let audit = upgrade(&key, id, 1);
     use commonfabric_core_store::space::{
         follow::ReleaseAdmission,
-        writer_audit::{WriterChange, WriterChanges, WriterGrant},
+        writer_audit::{SaveApproval, WriterChange, WriterChanges, WriterGrant},
     };
     let approval = ReleaseAdmission {
         record: audit.digest().unwrap(),
@@ -101,8 +101,23 @@ fn upgrade_record_and_plan_commit_together_or_neither_survives() {
         }]),
     };
     let mut damaged = approval.changes.encode().unwrap();
+    assert!(WriterChanges::decode(&damaged).unwrap() == approval.changes);
     damaged.push(0);
     assert!(WriterChanges::decode(&damaged).is_err());
+
+    // The approval of a save is read back as it was written. One without a
+    // revision, and one with a byte after it, is no approval.
+    let save = |revision| SaveApproval {
+        prior: Some([12; 32]),
+        revision,
+        provenance: None,
+        changes: approval.changes.clone(),
+    };
+    let mut bytes = save(1).encode().unwrap();
+    assert!(SaveApproval::decode(&bytes).unwrap() == save(1));
+    assert!(SaveApproval::decode(&save(0).encode().unwrap()).is_err());
+    bytes.push(0);
+    assert!(SaveApproval::decode(&bytes).is_err());
     let candidate = Instance {
         id: Id::from_bytes([30; 32]),
         plan: PlanHash([12; 32]),
