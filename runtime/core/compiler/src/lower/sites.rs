@@ -317,12 +317,10 @@ impl Address {
         for (index, part) in self.parts.iter().enumerate() {
             match part {
                 Part::Fixed(text) => {
-                    let begins = if index == 0 {
-                        shows_host(text, self.parts.len() == 1)
-                    } else {
-                        text.starts_with("%2F")
-                    };
-                    if !begins {
+                    // A value can also be all that stands before the host.
+                    let all = index + 1 == self.parts.len();
+                    let begins = index == 0 || text.starts_with("%2F");
+                    if !begins || !shows_host(text, all) {
                         break;
                     }
                     let end = text.find(['?', '&', '=', '#']);
@@ -690,6 +688,8 @@ impl<'a> Reader<'_, 'a, '_> {
     /// The source text of `span` without its layout and comments. Each variable
     /// is replaced by what it stands for.
     fn written(&mut self, file: &str, span: Span) -> Result<String> {
+        let length = (span.end - span.start) as usize;
+        self.graph.budget.charge(file, 1 + length)?;
         let sources = self.graph.sources;
         let source = &sources[file];
         let text = source.program.source_text;

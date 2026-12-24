@@ -204,7 +204,10 @@ with it.
   `&`, `=` or `#`. It also stops after a value that it can show only in part,
   after 120 characters, before a host that can be a name and a password, and
   where the text after a value does not start with `/`. It then ends in a digest
-  of the whole address. A key in a path is part of the name.
+  of the whole address. A key in a path is part of the name. What the name shows
+  of an expression can be the name of a variable or a function in it, so another
+  name for that one is another call. An address is refused if more than 256
+  expressions and constants stand in each other.
   Such a call has no result for a constant to hold. Two calls with the same name
   need a function each, declared in the handler.
 

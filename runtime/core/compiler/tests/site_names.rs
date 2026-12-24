@@ -1156,6 +1156,11 @@ fn a_fetch_in_a_handler_has_its_method_and_its_address_as_name() {
             post(r#""https://me:secret@example.com/save""#),
             "fetch:POST:?087548a68cbb628c",
         ),
+        // The field can give the protocol.
+        (
+            post("`${s.item}//me:secret@example.com/save`"),
+            "fetch:POST:{.item}?0",
+        ),
         // This text ends inside a password.
         (
             post("`https://me:secret${s.item}@example.com/save`"),
@@ -1352,7 +1357,7 @@ fn addresses_that_look_the_same_in_the_lock_have_different_names() {
 }
 
 /// An expression in an address counts as it is written, but its layout does not.
-/// Neither does the name of a constant or of the state.
+/// Neither does the name of the state, or of a constant that it uses.
 #[test]
 fn an_address_keeps_its_name_in_another_layout() {
     let body = |address: &str| {
