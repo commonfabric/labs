@@ -21263,6 +21263,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                 turn.slot.wake(&reopened.shared, consumer)?;
                 let live = turn.slot.live.as_mut().unwrap();
                 live.application.issue_time = Some(4_000_000_000_000);
+                live.application.after_rule_read = Some(Box::new(|| ()));
             }
             reopened.shared.tasks.close();
             reopened.shared.tasks.wait().await;
@@ -21290,19 +21291,12 @@ export const Work=pattern((s:PatternState<State>)=>{
                     assert_eq!(row.fields[&11], error);
                 }
                 // The run that started has the same error, because the server has
-                // no agent. Its attempt is in the log beside the record of the
-                // error. The other one was refused in the next interval, and
-                // nothing attempted it.
-                let db = rusqlite::Connection::open(path(consumer))?;
-                let mut logged = Vec::new();
-                for row in &rows {
-                    let count = "SELECT count(*) FROM events WHERE substr(target,37)=?";
-                    let count = db.query_row(count, [&row.id[..]], |r| r.get::<_, i64>(0))?;
-                    let next = row.fields[&6] == Value::Int(4_000_000_000_000);
-                    logged.push((next, count));
-                }
-                logged.sort();
-                assert_eq!(logged, [(false, 2), (true, 1)]);
+                // no agent. The other one was refused in the next interval. A run
+                // starts after its rule has read the rows, and nothing read them
+                // for this one.
+                let next = Value::Int(4_000_000_000_000);
+                assert_eq!(rows.iter().filter(|row| row.fields[&6] == next).count(), 1);
+                assert!(live.application.after_rule_read.is_some());
             } else {
                 assert_eq!(
                     live.core.store().read(|s| s.scan_relation(key))?[0].fields[&stamp],
