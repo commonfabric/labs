@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     sync::Arc,
 };
 
@@ -130,16 +130,19 @@ impl Declarations {
                 .pop()
                 .map(|(_, plan)| plan));
         }
-        if !self.personal.contains_key(&partition) {
-            let mut plans = HashMap::new();
-            if let Some(person) = store.partition_principal(partition)? {
-                for (instance, plan) in store.instance_plans(None)? {
-                    plans.insert(content_hash(&[instance, person].concat()), plan);
+        let plans = match self.personal.entry(partition) {
+            Entry::Occupied(plans) => plans.into_mut(),
+            Entry::Vacant(entry) => {
+                let mut plans = HashMap::new();
+                if let Some(person) = store.partition_principal(partition)? {
+                    for (instance, plan) in store.instance_plans(None)? {
+                        plans.insert(content_hash(&[instance, person].concat()), plan);
+                    }
                 }
+                entry.insert(plans)
             }
-            self.personal.insert(partition, plans);
-        }
-        Ok(self.personal[&partition].get(&owner).copied())
+        };
+        Ok(plans.get(&owner).copied())
     }
 
     fn declaring(&self, plan: PlanHash, relation: RelationKey) -> Result<Option<usize>> {

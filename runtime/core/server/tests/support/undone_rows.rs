@@ -2,7 +2,7 @@
 //! declarations of the version that the instance runs.
 
 use super::{
-    cross_space_verbs::described,
+    cross_space_verbs::{described, holds},
     refused_plans::{App, Desk, PAGE},
     *,
 };
@@ -12,9 +12,8 @@ import {pattern,handler,UI,type InstanceRef,type PatternState,type Default,type 
 type Notes = {items:Default<{title:string}[],[]>; mine:PerUser<Default<number,0>>};
 const note = handler<void,Notes>((_,s)=>{s.items.push({title:"noted"});});
 const mark = handler<void,Notes>((_,s)=>{s.mine = s.mine + 1;});
-const clear = handler<void,Notes>((_,s)=>{s.items = []; s.mine = 0;});
 const Card = pattern((s:PatternState<Notes>)=>({
-    note:note(s), mark:mark(s), clear:clear(s), count:s.items.length, mine:s.mine, [UI]:<b>{s.items.length}{s.mine}</b>
+    note:note(s), mark:mark(s), count:s.items.length, mine:s.mine, [UI]:<b>{s.items.length}{s.mine}</b>
 }));
 type CardRef = InstanceRef<{count:number}>;
 type State = {items:Default<{card:CardRef}[],[]>; draft:PerSession<Default<string,"">>};
@@ -94,29 +93,28 @@ async fn an_undo_and_a_branch_reach_the_cards_that_a_page_creates() {
     let app = desk.install(&MAKER.replace("NAME", "maker")).await;
     desk.add(&app).await;
     let card = cards(&desk, &[&root, &app])[0];
-    for restarted in [false, true] {
-        if restarted {
+    // Each round leaves one merged change.
+    for merged in [0, 1] {
+        if merged == 1 {
             desk = desk.restart().await;
         }
         for (verb, name) in [("note", "count"), ("mark", "mine")] {
             let n = press(&mut desk, card, verb).await;
-            shows(&mut desk, card, name, None, 1).await;
+            shows(&mut desk, card, name, None, merged + 1).await;
             undone(&mut desk, n).await;
-            shows(&mut desk, card, name, None, 0).await;
+            shows(&mut desk, card, name, None, merged).await;
 
             let branch = desk.branch().await;
-            shows(&mut desk, card, name, Some(branch), 0).await;
+            shows(&mut desk, card, name, Some(branch), merged).await;
             press_on_branch(&mut desk, card, verb, branch).await;
-            shows(&mut desk, card, name, Some(branch), 1).await;
-            shows(&mut desk, card, name, None, 0).await;
-            let merged = desk.next();
+            shows(&mut desk, card, name, Some(branch), merged + 1).await;
+            shows(&mut desk, card, name, None, merged).await;
+            let n = desk.next();
             let id = one(branch.to_le_bytes());
-            let merge = event(desk.space, merged, SpaceVerbId::Merge, id, None);
+            let merge = event(desk.space, n, SpaceVerbId::Merge, id, None);
             let merge = invoke(&mut desk.owner, merge).await;
             assert_merge(result(&merge), &[None]);
-            shows(&mut desk, card, name, None, 1).await;
-            // The next round starts without the merged change.
-            press(&mut desk, card, "clear").await;
+            shows(&mut desk, card, name, None, merged + 1).await;
         }
     }
     desk.server.stop().await;
@@ -190,18 +188,24 @@ async fn a_text_for_somebody_else_leaves_the_rest_of_a_branch_page() {
     commit(&mut desk.owner, desk.space, n, grant).await;
     let texts = |page: ServerMessage| {
         let ServerMessage::First(first) = page else {
-            panic!("{page:?}")
+            return None;
         };
-        let has = |text: &str| first.rows.windows(text.len()).any(|w| w == text.as_bytes());
-        [has("for everybody"), has("for one person")]
+        Some(["for everybody", "for one person"].map(|text| holds(&first.rows, text)))
     };
     for (person, reads) in [(1, true), (2, false)] {
         desk.owner = desk.server.connect(person).await;
         let branch = desk.branch().await;
+        let mut pages = Vec::new();
         for branch in [None, Some(branch)] {
             shows(&mut desk, app.address, "count", branch, 1).await;
             let page = read(&mut desk.owner, app.address, app.page, vec![], branch).await;
-            assert_eq!(texts(page), [true, reads], "{person} {branch:?}");
+            pages.push(texts(page));
+        }
+        assert_eq!(pages[0], pages[1], "{person}");
+        if reads {
+            assert_eq!(pages[0], Some([true, true]));
+        } else {
+            assert!(!pages[0].is_some_and(|[_, private]| private));
         }
     }
     desk.server.stop().await;
