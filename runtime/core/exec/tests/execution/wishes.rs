@@ -639,7 +639,7 @@ export const Page = pattern((s: PatternState<State>) => ({{ [UI]: {body} }}));
     let viewer = session(&labels, "Bob", 2);
     let identity = SpaceIdentity::new(&[7; 32]);
     let (bindings, authority) = Default::default();
-    let mut render = |source: &T| {
+    let render = |source: &T| {
         let mut data = world(&labels);
         for (&relation, definition) in &plan.relations {
             data.existence.insert(relation, labels.public());
@@ -674,11 +674,17 @@ export const Page = pattern((s: PatternState<State>) => ({{ [UI]: {body} }}));
         let Value::Record(fields) = &*row.record.value else {
             return None;
         };
-        let shown = |value: &Datum| match &*value.value {
-            Value::Text(text) => String::from_utf8(text.index_key().to_vec()).unwrap(),
-            Value::Number(number) => f64::from_bits(number.bits()).to_string(),
-            Value::Reason(reason) => format!("{reason:?}"),
-            value => panic!("{value:?}"),
+        let shown = |value: &Datum| {
+            let value = match &*value.value {
+                Value::Some(value) => value,
+                _ => value,
+            };
+            match &*value.value {
+                Value::Text(text) => String::from_utf8(text.index_key().to_vec()).unwrap(),
+                Value::Number(number) => f64::from_bits(number.bits()).to_string(),
+                Value::Reason(reason) => format!("{reason:?}"),
+                value => panic!("{value:?}"),
+            }
         };
         Some(fields.values().map(shown).collect())
     };
