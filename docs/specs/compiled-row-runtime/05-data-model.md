@@ -269,10 +269,16 @@ A relation is in one of three scopes, as
   because a link gives every reader one value. For the same reason, an update is
   refused if it gives such a scope to a linked field (LIFE-12). It is also
   refused if it changes the scope of a field of a list that a handler passed to
-  an instance it created, because that instance reads the list as its own pattern
-  declares it. A read of the row by its address (READ-13) gives the principal of
-  the session their own value of a field in the user scope, and the default of a
-  field in the session scope.
+  an instance it created, because that instance reads the list as its own
+  pattern declares it. A read of the row by its address (READ-13) gives the
+  principal of the session their own value of a field in the user scope, and the
+  default of a field in the session scope. If the field has a declared default,
+  the value that a handler assigns to it, or gives it in a new row, is stored
+  for the person or the session that the handler runs for. A default that comes
+  with a new row is not stored again, unless it has evidence that the shared row
+  lacks. A handler that runs for no session cannot assign a session-scope field,
+  or give it another value than the default in a new row. On a branch, this
+  holds for fields in both scopes.
 - **DATA-24.** Session-scope rows are held by the client and are not written
   to the server's durable store.
 - **DATA-96.** A presence-scope relation has one partition per session, as a

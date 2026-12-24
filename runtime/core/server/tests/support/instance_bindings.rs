@@ -1,7 +1,10 @@
 //! Directory instances opened by browser clients in a space with multiple bindings.
 
 use super::*;
-use super::{cross_space_verbs::refused, observations::created};
+use super::{
+    cross_space_verbs::{holds, refused},
+    observations::created,
+};
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::{
     identity::Id,
@@ -1330,6 +1333,141 @@ pub(super) async fn link(
         event(target, n, SpaceVerbId::Instantiate, args, None),
     )
     .await
+}
+
+/// A handler gives the scoped fields of a new row their values with the row.
+#[tokio::test]
+async fn a_new_row_keeps_the_scoped_fields_that_its_caller_gave() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 10, grant).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Confidential,type CurrentPrincipal,type Default,type PerUser,type PerSession,UI} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T, readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+type Item = {title:string;note:PerUser<Default<string,"nothing">>;draft:PerSession<Default<string,"empty">>;
+    secret:PerUser<Private<Default<string,"unset">>>};
+type State = {items:Default<Item[],[]>;own:PerUser<Private<Default<string,"secret">>>;copy:Default<string,"none">};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"item",note:"given",draft:"typed"});});
+const reveal = handler<void,State>((_,s)=>{s.items.push({title:"item",secret:s.own});});
+const keep = handler<void,State>((_,s)=>{for(const item of s.items) item.secret=s.own;});
+const publish = handler<void,State>((_,s)=>{for(const item of s.items) s.copy=item.secret;});
+const again = handler<void,State>((_,s)=>{
+    s.items.push({title:"item",note:"first"});
+    for(const item of s.items) item.note="second try";
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), reveal:reveal(s), keep:keep(s), publish:publish(s), again:again(s), secrets:s.items.map(item=>({secret:item.secret})),
+    notes:s.items.map(item=>({note:item.note,draft:item.draft})),
+    [UI]: <div>{s.items.map(item=><p>{item.note}{item.draft}</p>)}</div>
+}));
+"#;
+    let page = pattern(&mut owner, target, source, 1).await;
+    let app = instance(&mut owner, target, &page, 2, &[]).await;
+    invoke_unit(&mut owner, app, "add", 3).await;
+    let notes = page.views.active["entry#Page.notes"];
+    let own = rows(&mut owner, app, notes, None).await;
+    assert!(holds(&own, "given") && holds(&own, "typed"));
+    let other_tab = shows(open(&server, 1, app, &page).await, "given");
+    assert_value(&other_tab.rows, text("empty"));
+    let other_person = shows(open(&server, 2, app, &page).await, "nothing");
+    assert_value(&other_person.rows, text("empty"));
+
+    // Everyone would see that the new row exists, so it can hold no private
+    // value from the start. A later assignment keeps the value's label.
+    let refuse = async |owner: &mut Socket, name, nonce| {
+        let event = unit_event(owner, app, name, nonce).await;
+        let frame = invoke(owner, event).await;
+        let class = refused(&frame.replies[0].kind);
+        assert_eq!(class, Some(ReasonClass::Policy), "{name}");
+    };
+    refuse(&mut owner, "reveal", 4).await;
+    invoke_unit(&mut owner, app, "keep", 5).await;
+    let secrets = page.views.active["entry#Page.secrets"];
+    let mut other = server.connect(2).await;
+    let mine = rows(&mut owner, app, secrets, None).await;
+    assert!(holds(&mine, "secret"));
+    let others = rows(&mut other, app, secrets, None).await;
+    assert!(!holds(&others, "secret"));
+    refuse(&mut owner, "publish", 6).await;
+
+    // An assignment in the same event replaces the value given at the start.
+    invoke_unit(&mut owner, app, "again", 7).await;
+    let mine = rows(&mut owner, app, notes, None).await;
+    assert!(holds(&mine, "second try") && !holds(&mine, "first"));
+    let others = rows(&mut other, app, notes, None).await;
+    assert!(holds(&others, "nothing") && !holds(&others, "second try"));
+    server.stop().await;
+}
+
+/// A rule runs for a person who has no session, and an event on a branch stores
+/// no value for a person or a session. A new row can have only the default
+/// there.
+#[tokio::test]
+async fn a_new_row_has_the_default_where_its_creator_can_have_no_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let source = r#"
+import {handler,members,onInsert,pattern,type Default,type PatternState,type PerSession,type PerUser,type Principal}
+    from "@commonfabric/pattern-language";
+type Item = {title:string;note:PerUser<Default<string,"nothing">>;draft:PerSession<Default<string,"empty">>};
+type State = {items:Default<Item[],[]>};
+type Entry = {role:"sender"|"reader"|"writer"|"owner";subject?:Principal};
+const add = handler<{draft:string;note:string},State>(({draft,note},s)=>{s.items.push({title:"added",draft,note});});
+const welcome = handler<Entry,State>((_,s)=>{s.items.push({title:"joined",note:"given"});});
+export const Page = pattern((s:PatternState<State>)=>{
+    onInsert(members(),welcome(s));
+    return {add:add(s),items:s.items.map(({title,note,draft})=>({title,note,draft}))};
+});
+"#;
+    let page = pattern(&mut owner, target, source, 1).await;
+    let app = instance(&mut owner, target, &page, 2, &[]).await;
+    let items = page.views.active["entry#Page.items"];
+    let typed = source.replace(r#"note:"given""#, r#"draft:"typed""#);
+    let typed = pattern(&mut owner, target, &typed, 3).await;
+    let typed_app = instance(&mut owner, target, &typed, 4, &[]).await;
+
+    // The rule runs for the owner, who adds the member.
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 10, grant).await;
+    let mut other = server.connect(2).await;
+    let mine = rows(&mut owner, app, items, None).await;
+    assert_eq!(ids(&mine).len(), 1);
+    assert!(holds(&mine, "given") && holds(&mine, "empty"));
+    let others = rows(&mut other, app, items, None).await;
+    assert!(holds(&others, "nothing") && holds(&others, "empty"));
+    let typed_items = typed.views.active["entry#Page.items"];
+    let refused_rows = rows(&mut owner, typed_app, typed_items, None).await;
+    assert!(ids(&refused_rows).is_empty());
+
+    let branch = fork_now(&mut owner, target, 11).await;
+    let policy = Some(ReasonClass::Policy);
+    for (nonce, draft, note, reason) in [
+        (12, "empty", "nothing", None),
+        (13, "typed", "nothing", policy),
+        (14, "empty", "merged", policy),
+    ] {
+        let mut call = unit_event(&mut owner, app, "add", nonce).await;
+        call.arguments = arguments(&[(0, text(draft)), (1, text(note))].into()).unwrap();
+        let call = ClientMessage::Event(call).encode_scoped(Some(branch));
+        let reply = exchange(&mut owner, call.unwrap()).await;
+        let frame = FrameMessage::decode_batch(&reply).unwrap().0;
+        assert_eq!(refused(&frame.replies[0].kind), reason, "{draft} {note}");
+    }
+    // The merge runs each event again in the space. The owner can have a value
+    // of their own there, but still has no session.
+    let merge = one(branch.to_le_bytes());
+    let merge = event(target, 15, SpaceVerbId::Merge, merge, None);
+    let merged = invoke(&mut owner, merge).await;
+    assert_merge(result(&merged), &[None, policy, None]);
+    let mine = rows(&mut owner, app, items, None).await;
+    assert_eq!(ids(&mine).len(), 3);
+    assert!(holds(&mine, "added") && !holds(&mine, "typed"));
+    let others = rows(&mut other, app, items, None).await;
+    assert!(holds(&mine, "merged") && !holds(&others, "merged"));
+    server.stop().await;
 }
 
 const SPACE_WISH: &str = r#"
@@ -4069,6 +4207,70 @@ async fn sign(owner: &mut Socket, board: Space, n: u8) -> Outcome {
     invoke(owner, call).await.outcomes[0].kind.clone()
 }
 
+/// Lists verbs of plans that need a reviewed press, in the configuration of a
+/// stopped server.
+pub(super) fn list_reviewed(dir: &Path, verbs: &[([u8; 32], u32)]) {
+    let actions = verbs.iter().map(|(plan, verb)| {
+        serde_json::json!({
+            "plan": hex::encode(plan),
+            "verb": verb,
+            "template": hex::encode([9; 32]),
+            "action": "confirm",
+            "purpose": "test",
+            "inputs": {}
+        })
+    });
+    let settings = dir.join("creation.json");
+    let mut policy: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    policy["reviewed_actions"] = actions.collect();
+    fs::write(&settings, policy.to_string()).unwrap();
+}
+
+/// The evidence that a person pressed a listed verb without an argument. It is
+/// valid in the session of `socket`.
+pub(super) async fn pressed(
+    dir: &Path,
+    socket: &mut Socket,
+    signer: u8,
+    (space, instance): Space,
+    (plan, verb): ([u8; 32], u32),
+) -> Vec<u8> {
+    use commonfabric_core_kernel::trusted::SignedGesture;
+    let request = Review {
+        request_id: 5,
+        space_id: space,
+        verb_id: verb,
+    };
+    let request = request.encode_pattern(instance).unwrap();
+    let challenge = Nonce::decode(&exchange(socket, request).await).unwrap();
+    // The evidence names the position at which the server issued the nonce.
+    let data = sharded_path(&dir.join("spaces/data"), space);
+    let stored = commonfabric_core_store::binding::ParkedRead::open(data.join("space.sqlite"));
+    let position = stored.unwrap().head().space_position;
+    let instance = hex::encode(instance);
+    let payload = serde_json::json!({
+        "plan_hash": hex::encode(plan),
+        "template_hash": hex::encode([9; 32]),
+        "action_node": "confirm",
+        "instance": instance,
+        "owning_row": instance,
+        "positions": {"space": position},
+        "disclosed_digest": hex::encode(content_hash(b"[]")),
+        "user_inputs": {},
+        "nonce": hex::encode(challenge.nonce),
+        "gesture_time": now()
+    })
+    .to_string();
+    let signature = key(signer).try_sign(&SignedGesture::to_be_signed(&payload));
+    SignedGesture {
+        payload,
+        key: key(signer).public_key().to_vec(),
+        signature: signature.unwrap().to_vec(),
+    }
+    .encode_evidence()
+}
+
 // CLIENT-70. A deployment can list a verb that needs a reviewed press. A call
 // from a page in the same space gets the answer of a direct call.
 #[tokio::test]
@@ -4081,20 +4283,10 @@ async fn a_button_does_not_skip_the_review_that_a_verb_needs() {
     let other = pattern(&mut owner, space, &other, 3).await;
     let unlisted = instance(&mut owner, space, &other, 4, &[]).await;
     let signer = Signer::new(&mut owner, space, listed).await;
-    let action = serde_json::json!({
-        "plan": hex::encode(describe_app(&mut owner, listed).await.plan_hash.0),
-        "verb": lock.exports.active["verb:entry#Page.sign"],
-        "template": hex::encode([9; 32]),
-        "action": "confirm",
-        "purpose": "sign",
-        "inputs": {}
-    });
+    let plan = describe_app(&mut owner, listed).await.plan_hash.0;
     server.stop().await;
-    let settings = dir.path().join("creation.json");
-    let mut policy: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
-    policy["reviewed_actions"] = serde_json::json!([action]);
-    std::fs::write(&settings, policy.to_string()).unwrap();
+    let verb = lock.exports.active["verb:entry#Page.sign"];
+    list_reviewed(dir.path(), &[(plan, verb)]);
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
 
@@ -4116,6 +4308,86 @@ async fn a_button_does_not_skip_the_review_that_a_verb_needs() {
     let signed = signer.press(&mut page, unlisted, 33).await;
     assert!(matches!(signed, Outcome::Committed { .. }), "{signed:?}");
     server.stop().await;
+}
+
+/// A view with a verb that calls a board.
+const SENDER: &str = r#"
+import {handler,type Default,type InstanceRef,pattern,type PatternState,type Verb}
+    from "@commonfabric/pattern-language";
+type Board=InstanceRef<{sign:Verb<{from:string}>}>;
+type State={board:Board;name:Default<string,"view">};
+const send=handler<void,State>((_,s)=>{s.board.sign({from:"view"});});
+export const Page=pattern((s:PatternState<State>)=>({name:s.name,send:send(s)}));
+"#;
+
+// CLIENT-69 and CLIENT-70. A verb that used a review calls another instance.
+// The review covers only the verb that the person confirmed, so the board still
+// refuses a verb that needs one of its own. That does not use up the review.
+#[tokio::test]
+async fn a_reviewed_press_calls_a_verb_of_another_instance() {
+    let evidence = |outcome: &Outcome| matches!(outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence);
+    let reviewed = SENDER
+        .replace("Verb<{from:string}>", "Verb<void>")
+        .replace(r#"{from:"view"}"#, "");
+    // The deployment lists the verb of the first board, the second board has a
+    // field that only a reviewed press may write, and the third has neither.
+    let cases = [
+        (SENDER, SIGNED, true, Some(ReasonClass::Evidence)),
+        (&reviewed, CONFIRMED, false, Some(ReasonClass::Policy)),
+        (SENDER, SIGNED, false, None),
+    ];
+    for (sender, board, listed, expected) in cases {
+        let (dir, server, mut owner, [space, ..]) = three_spaces().await;
+        let lock = pattern(&mut owner, space, board, 1).await;
+        let last = lock.views.active["entry#Page.last"];
+        let board = instance(&mut owner, space, &lock, 2, &[]).await;
+        let sign = (
+            describe_app(&mut owner, board).await.plan_hash.0,
+            lock.exports.active["verb:entry#Page.sign"],
+        );
+        let lock = pattern(&mut owner, space, sender, 3).await;
+        let given = [("board", Value::Ref(board.1))];
+        let app = instance(&mut owner, space, &lock, 4, &given).await;
+        let send = (
+            describe_app(&mut owner, app).await.plan_hash.0,
+            lock.exports.active["verb:entry#Page.send"],
+        );
+        server.stop().await;
+        let verbs = if listed { vec![send, sign] } else { vec![send] };
+        list_reviewed(dir.path(), &verbs);
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        let call = |n: u8, evidence: Option<Vec<u8>>| {
+            let mut call = event(app, n, SpaceVerbId::Leave, vec![0; 4], evidence);
+            call.plan = Some(send.0);
+            call.handler = send.1;
+            call
+        };
+
+        let without = invoke(&mut owner, call(30, None)).await;
+        assert!(evidence(&without.outcomes[0].kind), "{without:?}");
+        let press = pressed(dir.path(), &mut owner, 1, app, send).await;
+        let first = invoke(&mut owner, call(31, Some(press.clone()))).await;
+        let first = &first.outcomes[0].kind;
+        let again = invoke(&mut owner, call(32, Some(press))).await;
+        let again = &again.outcomes[0].kind;
+        let signed = if let Some(class) = expected {
+            for refused in [first, again] {
+                assert!(
+                    matches!(refused, Outcome::Refused { reason } if reason.class() == class),
+                    "{refused:?}"
+                );
+            }
+            "none"
+        } else {
+            assert!(matches!(first, Outcome::Committed { .. }), "{first:?}");
+            assert!(evidence(again), "{again:?}");
+            "view"
+        };
+        let stored = rows(&mut owner, board, last, None).await;
+        assert_value(&stored, text(signed));
+        server.stop().await;
+    }
 }
 
 // CLIENT-70 and T-LABEL-38. The handler of a rule can also be a verb that needs
