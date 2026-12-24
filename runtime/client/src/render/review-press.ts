@@ -92,12 +92,18 @@ const MOVING_KEYS =
 /** Texts that a person typed and that the page can show later. */
 const TYPED_KEPT = 32;
 
+/** How long, in milliseconds, a person knows what they typed without a look. */
+const TYPED_KNOWN = 5000;
+
 /** The parts of a component that a person presses, or types into. */
 const PRESSED =
   "button, cf-button, [role=button], input, textarea, [contenteditable]";
 
 /** How a transition ends. A canceled one jumps to its last state. */
 const transitionEnds = ["transitionend", "transitioncancel"];
+
+/** A field can save a text when the person leaves it. */
+const typing = ["input", "focusout"];
 
 const moving = { capture: true, passive: true };
 
@@ -120,10 +126,10 @@ export class ReviewPresses {
   #spaceDown?: KeyboardEvent;
 
   readonly #ended = new WeakMap<EventTarget, number>();
-  #typed: string[] = [];
+  #typed: { text: string; time: number }[] = [];
   #past: Past[] = [];
   #movedAt = -Infinity;
-  #pressed?: { time: number; pointer?: PointerEvent };
+  #pressed?: { time: number; at?: { x: number; y: number } };
 
   /** A component can forward a trusted activation during keydown itself. */
   activated() {
@@ -143,7 +149,7 @@ export class ReviewPresses {
     for (const type of transitionEnds) {
       root.addEventListener(type, this.#transitioned, true);
     }
-    root.addEventListener("input", this.#type, true);
+    for (const type of typing) root.addEventListener(type, this.#type, true);
     globalThis.addEventListener("resize", this.#moved);
   }
 
@@ -168,9 +174,10 @@ export class ReviewPresses {
     };
   }
 
-  /** Whether a person typed this text, so that they know it already. */
+  /** Whether a person typed this text just now, so that they know it already. */
   isTyped(value: string) {
-    return this.#typed.includes(value.trim());
+    const since = performance.now() - TYPED_KNOWN;
+    return this.#typed.some(({ text, time }) => text === value && time > since);
   }
 
   /** Keeps where the controls are, before the page changes. */
@@ -232,7 +239,9 @@ export class ReviewPresses {
     for (const type of transitionEnds) {
       this.#root.removeEventListener(type, this.#transitioned, true);
     }
-    this.#root.removeEventListener("input", this.#type, true);
+    for (const type of typing) {
+      this.#root.removeEventListener(type, this.#type, true);
+    }
     globalThis.removeEventListener("resize", this.#moved);
     this.#past = [];
     this.#pointers.clear();
@@ -258,7 +267,13 @@ export class ReviewPresses {
       !(field instanceof HTMLInputElement ||
         field instanceof HTMLTextAreaElement) || field.type === "password"
     ) return;
-    this.#typed = [...this.#typed, field.value.trim()].slice(-TYPED_KEPT);
+    const text = field.value.trim();
+    const isKnown = this.#typed.some((typed) => typed.text === text);
+    if (!text || (event.type === "focusout" && !isKnown)) return;
+    this.#typed = [
+      ...this.#typed.filter((typed) => typed.text !== text),
+      { text, time: performance.now() },
+    ].slice(-TYPED_KEPT);
   };
 
   /** Whether the template lets a transition move, resize or fade the node. */
@@ -349,19 +364,15 @@ export class ReviewPresses {
   #isRepeated(event: Event) {
     const last = this.#pressed;
     const time = performance.now();
-    const pointer =
-      event instanceof PointerEvent && event.type === "pointerdown"
-        ? event
-        : undefined;
-    this.#pressed = { time, pointer };
+    const at = event instanceof PointerEvent && event.type === "pointerdown"
+      ? { x: event.clientX, y: event.clientY }
+      : undefined;
+    this.#pressed = { time, at };
     if (
       !last || time - last.time >= SETTLED || last.time < this.#movedAt
     ) return false;
-    if (!pointer || !last.pointer) return pointer === last.pointer;
-    return Math.hypot(
-      pointer.clientX - last.pointer.clientX,
-      pointer.clientY - last.pointer.clientY,
-    ) <= DOUBLE_REACH;
+    if (!at || !last.at) return at === last.at;
+    return Math.hypot(at.x - last.at.x, at.y - last.at.y) <= DOUBLE_REACH;
   }
 
   #begin(event: Event): Press | undefined {
@@ -387,7 +398,8 @@ export class ReviewPresses {
     event.preventDefault();
     event.stopImmediatePropagation();
     if (reason === "away") {
-      this.#target(control, event).scrollIntoView({ block: "nearest" });
+      // At its edge, a list can fade out or have a header over it.
+      this.#target(control, event).scrollIntoView({ block: "center" });
       // The page can scroll only so far. Then the rest is cut off.
       if (this.#problem(control, event) === "away") reason = "covered";
     }

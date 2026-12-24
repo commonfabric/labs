@@ -211,6 +211,8 @@ async function check(
   if (scenario === "thread") {
     await gesture(() => button("1 reply").click());
     await gesture(() => alice.locator("aside textarea").fill("At the gate"));
+    // A press on a reviewed control counts when it has stood for 500 ms.
+    await alice.waitForTimeout(500);
     await gesture(() => button("Reply in thread").click());
     await other("2 replies").waitFor();
     await alice.locator("aside").getByText("At the gate").waitFor();

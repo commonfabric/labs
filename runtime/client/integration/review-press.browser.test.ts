@@ -323,6 +323,17 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     await press.expect({ pressed: ["20 euros"] });
   },
 
+  async "a value that disappears"(press, page) {
+    for (const change of [setHole(1, 0, " "), setHole(1, 0, null)]) {
+      await press.apply([setHole(1, 0, "Costs 20 euros")]);
+      await press.wait(SETTLED);
+      await press.apply([change]);
+      await press.wait(100);
+      await page.locator(share).press("Enter");
+      await press.expect(changed);
+    }
+  },
+
   async "other text and other rows that change all the time"(press) {
     await press.wait(SETTLED);
     for (let count = 4; count < 14; count++) {
@@ -440,7 +451,7 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
       section.before(list);
       const space = document.createElement("div");
       space.style.height = "900px";
-      list.append(section, space);
+      list.append(space.cloneNode(), section, space);
     });
     /** Scrolls the control to a distance from the edge that fades out. */
     const scroll = async (distance: number) => {
@@ -455,6 +466,9 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
           list.getBoundingClientRect().top - (distance as number);
         await scrolled;
       }, [share, distance] as const);
+      await settle();
+    };
+    const settle = async () => {
       await press.wait(SETTLED);
       await page.locator("cf-vscroll").evaluate((list) => {
         const wrapper = list.shadowRoot!.querySelector(".scroll-wrapper")!;
@@ -471,6 +485,26 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     await scroll(40);
     await press.click(share);
     await press.expect(sent);
+    // A press on a control out of view does not scroll it into the fade.
+    await scroll(-300);
+    await page.locator(share).press("Enter");
+    await press.expect({ refused: ["away"] });
+    await settle();
+    await page.locator(share).press("Enter");
+    await press.expect(sent);
+    // Of the two fades, only the one at the end is painted after a section
+    // with the same `z-index`.
+    await press.style("section", "position:relative;z-index:1");
+    await scroll(0);
+    await press.click(share);
+    await press.expect(sent);
+    await scroll(176);
+    await press.click(share);
+    await press.expect(covered);
+    await press.style("section", "position:relative;z-index:2");
+    await press.wait(SETTLED);
+    await press.click(share);
+    await press.expect(sent);
   },
 
   async "text that the person typed just now"(press, page) {
@@ -479,6 +513,20 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     );
     await press.wait(SETTLED);
     await page.locator("main > input").fill("Send 25 euros");
+    await press.apply([setHole(1, 0, "Send 25 euros")]);
+    await page.locator(share).press("Enter");
+    await press.expect({ pressed: ["Send 25 euros to Ana"] });
+    // Later, somebody else can have saved the same text again.
+    await press.apply([setHole(1, 0, "Send 90 euros")]);
+    await press.wait(60_000);
+    await press.apply([setHole(1, 0, "Send 25 euros")]);
+    await page.locator(share).press("Enter");
+    await press.expect(changed);
+    // A field can save its text when the person leaves it.
+    await press.apply([setHole(1, 0, "Send 90 euros")]);
+    await press.wait(SETTLED);
+    await page.locator("main > input").focus();
+    await page.locator("main > input").blur();
     await press.apply([setHole(1, 0, "Send 25 euros")]);
     await page.locator(share).press("Enter");
     await press.expect({ pressed: ["Send 25 euros to Ana"] });

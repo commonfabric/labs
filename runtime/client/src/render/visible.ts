@@ -247,6 +247,12 @@ function stack(tree: Tree, x: number, y: number) {
 
 /** What a component lays over its content with `::before` or `::after`. */
 interface Veil {
+  readonly host: Element;
+  readonly level: number;
+
+  /** Whether it is painted after content of the same level. */
+  readonly last: boolean;
+
   readonly box: Box;
   readonly opacity: number;
   readonly color: string;
@@ -267,6 +273,9 @@ function veils(element: Element): Veil[] {
     const right = left + parseFloat(style.width);
     const bottom = top + parseFloat(style.height);
     return [{
+      host: element,
+      level: Number(style.zIndex),
+      last: name === "::after",
       box: { left, top, right, bottom },
       opacity: opacity(element) * Number(style.opacity),
       color: style.backgroundColor,
@@ -414,8 +423,11 @@ interface Layer {
 const BLOCK = -0.5;
 const INLINE = -0.25;
 
-/** The steps from the page to an element, and to its box or its text. */
-function layers(element: Element, text: boolean): Layer[] {
+/**
+ * The steps from the page to an element, and how many of them are stacking
+ * contexts. Those come first.
+ */
+function steps(element: Element) {
   const path: Layer[] = [];
   // Elements inside of a stacking context are painted as a part of it.
   let context = 0;
@@ -441,6 +453,12 @@ function layers(element: Element, text: boolean): Layer[] {
       isItem || style.display.startsWith("inline-") || style.float !== "none"
     ) path.push({ element: at, level: INLINE });
   }
+  return { path, context };
+}
+
+/** The steps from the page to the box of an element, or to its text. */
+function layers(element: Element, text: boolean): Layer[] {
+  const { path } = steps(element);
   const own = path.at(-1)?.element === element;
   path.push({ element, level: text ? INLINE : own ? -Infinity : BLOCK });
   return path;
@@ -470,6 +488,13 @@ function isPaintedAfter(element: Element, { at, text }: Drawn) {
       Node.DOCUMENT_POSITION_FOLLOWING);
   }
   return false;
+}
+
+/** Whether the browser paints a veil after a target in the same component. */
+function isLaidOver({ host, level, last }: Veil, { at, text }: Drawn) {
+  // The target is in the same stacking contexts, and maybe in others.
+  const other = layers(at, text)[steps(host).context];
+  return !other || level > other.level || (level === other.level && last);
 }
 
 /** Whether a shadow of another element is drawn over the target at a point. */
@@ -644,7 +669,7 @@ function findInView(part: Drawn): Found {
   const over = [...drawnAncestors(part.at)].filter((outer) =>
     outer.getRootNode() instanceof ShadowRoot &&
     !(part.within && holds(part.within, outer))
-  ).flatMap(veils);
+  ).flatMap(veils).filter((veil) => isLaidOver(veil, part));
   const boxes = fitting(part.boxes);
   let result: Found["result"] = boxes.length ? "seen" : "away";
   for (const box of boxes) {

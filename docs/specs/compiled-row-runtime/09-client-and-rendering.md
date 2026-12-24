@@ -1113,12 +1113,12 @@ collaboration were compared against the real-time targets:
   what lies over it), and not cut off. The control has to be in the
   window. If it is only scrolled away, the page scrolls to it and asks for
   another press. A disclosed value outside of the control may be scrolled
-  away. Neither the control nor a disclosed value may have appeared or
-  changed in the last 500 ms, which is the usual limit of a double press, and
+  away. Neither the control nor a disclosed value may have appeared,
+  changed or disappeared in the last 500 ms, which is the usual limit of a double press, and
   no transition of the template may have moved or faded them in that time. A
   pointer has to meet the control that was at that place before, unless the
-  person scrolled. A disclosed text that the person has just typed counts as
-  seen. Other text and other rows may change at any time. The message says
+  person scrolled. A disclosed text that the person typed in the last five
+  seconds counts as seen. Other text and other rows may change at any time. The message says
   which of these happened, except for the second half of a double press,
   which has no message. Text in the color of its background is not
   recognized. If the pattern's label of a control leaves out a disclosed

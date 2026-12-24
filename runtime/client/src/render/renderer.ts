@@ -1255,21 +1255,21 @@ export class Renderer {
     // A review discloses the name that the component received.
     const shape = writers.find((writer) => writer.shape)?.shape;
     const shown = accepted && shape ? restoreNames(shape, value) : value;
-    if (
-      accepted &&
-      (typeof shown === "boolean" || typeof shown === "string" ||
-        typeof shown === "number" || typeof shown === "bigint")
-    ) {
-      if (this.#presses && mounted.describe.length) {
-        const old = mounted.shown.get(hole);
-        if (String(shown).trim() && !this.#presses.isTyped(String(shown))) {
-          if (old !== shown) {
-            mounted.changedAt.set(hole, performance.now());
-          }
-        } else mounted.changedAt.delete(hole);
+    const next = accepted &&
+        (typeof shown === "boolean" || typeof shown === "string" ||
+          typeof shown === "number" || typeof shown === "bigint")
+      ? shown
+      : undefined;
+    if (this.#presses && mounted.describe.length) {
+      const text = String(next ?? "").trim();
+      if (this.#presses.isTyped(text)) mounted.changedAt.delete(hole);
+      else if (text !== String(mounted.shown.get(hole) ?? "").trim()) {
+        // A value that disappears is a change too.
+        mounted.changedAt.set(hole, performance.now());
       }
-      mounted.shown.set(hole, shown);
-    } else mounted.shown.delete(hole);
+    }
+    if (next === undefined) mounted.shown.delete(hole);
+    else mounted.shown.set(hole, next);
     for (const describe of mounted.describe) describe();
   }
 

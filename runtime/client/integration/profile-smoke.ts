@@ -186,6 +186,8 @@ async function verify(dir: string) {
         await second.click("1 reply");
         const reply = second.page.locator("aside textarea");
         await reply.fill("In the thread");
+        // A press on a reviewed control counts when it has stood for 500 ms.
+        await second.page.waitForTimeout(500);
         await second.click("Reply in thread");
         await first.page.locator("aside article").filter({
           hasText: "In the thread",
