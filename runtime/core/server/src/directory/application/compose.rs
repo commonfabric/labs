@@ -3473,8 +3473,8 @@ async fn a_rule_does_not_separate_what_a_press_left_in_the_tab_from_its_outcome(
 }
 
 /// The prompt is the title of an instance in another space. A new title asks
-/// again, also if that space is in use when the request is to be sent. The page
-/// of a person who may not read the title asks nothing.
+/// again, also if that space is in use when the request is to be sent. A person
+/// who may not read the title gets no page and causes no request.
 #[tokio::test]
 async fn a_request_can_read_an_instance_of_another_space() -> HostResult<()> {
     let leaf = r#"
@@ -3963,15 +3963,17 @@ export const Rooms = pattern((s:PatternState<State>)=>{
         {
             use commonfabric_core_store::{members::Subject, schema::Role};
             let mut code = r#"
-import {pattern, generateText, isUnavailable, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+import {pattern, generateText, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
 export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>{
     const answer=generateText({prompt:s.card.title});
-    return {title:isUnavailable(s.card.title)?"No access":answer.result??answer.error??"Waiting"};
+    return {title:answer.result??answer.error??"Waiting"};
 });
 "#
             .to_string();
             if !reads {
-                code = code.replace("prompt:s.card.title", "prompt:\"Note alone\"");
+                code = code
+                    .replace("prompt:s.card.title", "prompt:\"Note alone\"")
+                    .replace("title:answer", "title:s.card.title===\"\"?\"\":answer");
             }
             let (page, lock) = install_bound(&mut client, 20, &code, &note).await?;
             let Some(Entity::Row(instance)) = page.entity() else {
@@ -4006,8 +4008,8 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                 Ok(rows.len())
             };
 
-            // This person may read the page and not the note. Their page sends
-            // nothing.
+            // This person may read the space of the page and not the note. They
+            // get no page, and nothing is sent.
             let view = lock.views.active["entry#Page.title"];
             let subscribe = ClientMessage::Subscribe(SubscribeMessage {
                 sub_id: 1,
@@ -4027,10 +4029,10 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             });
             let mut other = socket::authenticate_url(format!("{endpoint}/ws"), 2).await;
             let first = exchange(&mut other, subscribe.encode()?).await;
-            let ServerMessage::First(first) = first else {
+            let ServerMessage::Refusal(refusal) = first else {
                 panic!("{first:?}")
             };
-            assert!(has_text(&first.rows, false, "No access"));
+            assert_eq!(refusal.reason, crate::protocol::Refusal::NotFound);
             shared.turn(space(&page)?).await?.slot.update(|live| {
                 let mut live = live.activate_missing(&shared.policy)?;
                 assert_eq!(requests(&mut live)?, 0);

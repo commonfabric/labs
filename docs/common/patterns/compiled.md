@@ -1003,7 +1003,9 @@ If that space is on another server, this is not supported yet, and the request
 stays pending. The values keep their labels. A value from another space is also
 labeled with the people who may read that space, unless everyone may. If a label
 does not let the service have the value, nothing is sent, and the `error` of the
-request is `Denied`. A viewer who may not read the value causes no request.
+request is `Denied`. A viewer who may not read the value causes no request, and
+the view that shows the answer is unavailable to them. The compiler does not
+support `isUnavailable` inside a request yet.
 
 **Model requests for each row.** Call `generateText` or `generateObject` in a
 `map` over stored rows to ask one question for each row. To keep the answers,
