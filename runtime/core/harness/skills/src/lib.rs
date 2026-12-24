@@ -11,8 +11,8 @@ use commonfabric_core_kernel::join_labels;
 use harness_loop::{BoxFuture, Call, Fault, Opening, Provider};
 use harness_records::{
     Boundary, CallId, Class, Content, DescribedTool, Digest, Disposition, EffectClass, Health,
-    Label, ModelView, ProviderEntry, ProviderSource, RunsIn, Span, ToolDescriptor, ToolEffect,
-    ToolName, ToolOutcome, TrustKind,
+    Label, ModelView, ProviderEntry, ProviderSource, RunsIn, Source, SourceRead, Span,
+    ToolDescriptor, ToolEffect, ToolName, ToolOutcome, TrustKind,
 };
 use registry::{Pin, Registry};
 use script::Scripts;
@@ -190,7 +190,15 @@ impl Skills {
                 "digest": digest, "changed": changed, "binary": text.is_none(),
                 "truncated": text.is_some() && bytes.len() > max
             });
-            return quoted(visible, fields);
+            let mut out = quoted(visible, fields);
+            out.sources = vec![SourceRead {
+                source: Source::File {
+                    path: format!("{name}/{path}"),
+                    digest,
+                },
+                whole: text.is_some_and(|s| s.len() <= max),
+            }];
+            return out;
         }
         if call.tool.as_str() != "run_skill_script"
             || !commonfabric_core_kernel::within_ceiling(&self.label.0, &call.context.ceiling.0)

@@ -120,10 +120,11 @@ The store and an export hold an `Event`, a `TerminalReport`, and the `Snapshot`.
 A message of the control protocol holds none of them. It holds a `SentEvent`, a
 `SentReport`, and a `SessionState`, which are types of their own with no member
 for a label, a raw record, what a decision was made on, how a resource is found,
-the operator's detail of a failure, or a profile (RUN-10). A `SessionState`
-holds the session's ceiling and no other label. `ShownEvent::from(&event)` and
-`WithheldEvent::from(&event)` make the two forms of a sent event from a stored
-one. Whether an event is withheld is the harness's decision.
+what a run read, the operator's detail of a failure, or a profile (RUN-10). A
+`SessionState` holds the session's ceiling and no other label.
+`ShownEvent::from(&event)` and `WithheldEvent::from(&event)` make the two forms
+of a sent event from a stored one. Whether an event is withheld is the harness's
+decision.
 
 `tests/schemas.rs` walks the schemas that the messages reach and fails when one
 reaches a record that an export alone holds, or a label in a place the test does

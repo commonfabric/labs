@@ -1,7 +1,7 @@
 {
   "schema": {
     "name": "TerminalReport",
-    "revision": 2
+    "revision": 3
   },
   "session": "ses_b20c",
   "turn": "turn_q3",
@@ -88,5 +88,33 @@
         }
       }
     }
+  },
+  "sources": {
+    "listed": [
+      {
+        "kind": "page",
+        "url": "https://mill.example/opening-hours",
+        "digest": "87aff6e1d422fcb3044ce0abafbf30e08f5382931e883ed7887d18a926046287",
+        "whole": true,
+        "label": {
+          "confidentiality": [],
+          "integrity": []
+        },
+        "calls": [
+          "run_q3:resp_1:0",
+          "run_q3:resp_1:2"
+        ]
+      },
+      {
+        "kind": "file",
+        "path": "orders/friday.md",
+        "digest": "16bd1e4fe51451dbe148f8739ec769c68c29f935b3a033ab7a70ea0d63fa491a",
+        "whole": false,
+        "calls": [
+          "run_q3:resp_1:1"
+        ]
+      }
+    ],
+    "left_out": 3
   }
 }

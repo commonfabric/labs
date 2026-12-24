@@ -814,14 +814,15 @@ fn t_run_6_a_sent_event_is_the_stored_event_without_what_a_caller_is_never_sent(
         kinds.insert(event.body.kind());
 
         // The members the stored record has and the sent one lacks: the
-        // labels, each raw record, how a resource is found, the operator's
-        // detail of a failure, and the stamps of the event and of a report
-        // in it.
+        // labels, each raw record, how a resource is found, what a run read,
+        // the operator's detail of a failure, and the stamps of the event and
+        // of a report in it.
         let mut expected = document.clone();
         without_members(&mut expected, &["raw", "labels", "locator", "detail"]);
         expected.as_object_mut().unwrap().remove("schema");
         if let Some(report) = expected.pointer_mut("/body/report") {
             report.as_object_mut().unwrap().remove("schema");
+            report.as_object_mut().unwrap().remove("sources");
         }
         let sent = serde_json::to_value(SentEvent::Shown(Box::new(ShownEvent::from(&event))));
         let sent = sent.unwrap();
@@ -1059,11 +1060,12 @@ fn t_run_6_no_message_of_the_control_protocol_can_hold_what_an_export_alone_hold
 }
 
 #[test]
-fn t_run_6_a_sent_report_cannot_say_how_a_resource_is_found() {
+fn t_run_6_a_sent_report_cannot_say_how_a_resource_is_found_or_what_a_run_read() {
     let bundle = committed(BUNDLE_FILE);
     let reached = reachable(&bundle, &["SentEvent", "SentReport", "SessionResult"]);
     assert!(reached.contains("SentResource"));
     assert!(!reached.contains("Resource") && !reached.contains("CallResource"));
+    assert!(!reached.contains("ReportedSources") && !reached.contains("SourceRead"));
     let (_, members) = label_positions(&bundle, &reached);
     assert!(!members.contains("locator"));
 
@@ -1087,6 +1089,9 @@ fn t_run_6_a_sent_report_cannot_say_how_a_resource_is_found() {
         .map(String::as_str)
         .collect();
     assert_eq!(members, ["kind", "removal", "retention"]);
+    // It does not say what the run read.
+    assert!(event_with("/body/report/sources/listed/0")["body"]["report"].is_object());
+    assert_eq!(sent.pointer("/body/report/sources"), None);
 }
 
 //

@@ -51,6 +51,8 @@ struct Reading {
     label: Option<Label>,
     /// The name of the input that continues the read.
     more: String,
+    /// The input of the query.
+    input: Value,
 }
 
 impl Reading {
@@ -83,6 +85,7 @@ impl Reading {
             shown,
             label,
             more,
+            input: Value::Null,
         })
     }
 
@@ -246,6 +249,11 @@ fn projection(
     let mut out = ToolOutcome::of(Disposition::Ok);
     let mut labels = Vec::from_iter(reading.label.take());
     let mut raw = vec![];
+    let before = reading.shown.len() as u64;
+    let position = |name| pages.first().and_then(|p: &Delivery| p.json[name].as_u64());
+    let (position, user_position) = (position("position"), position("user_position"));
+    // A listing shows some of its rows, and three fields of each.
+    let mut whole = delegate.is_none() && before == 0;
     for delivery in pages {
         let mut kept = Vec::new();
         let mut updates = delivery.json["edits"]
@@ -324,8 +332,10 @@ fn projection(
                         row.to_string().len() + 1 + HANDLE_BYTES * (out.referents.len() - named)
                     };
                     let mut shown = row(data);
+                    whole &= item.get("unavailable").is_none();
                     let mut keep = out.referents.len();
                     if size(&shown, named) > free {
+                        whole = false;
                         if rows.is_empty() {
                             // A row larger than a whole view begins a page,
                             // and its long texts are cut.
@@ -373,6 +383,18 @@ fn projection(
             .reduce(|a, b| join(&a, &b))
             .unwrap_or_else(|| ceiling.clone()),
     );
+    out.sources = vec![SourceRead {
+        source: Source::Query {
+            address: address.to_string(),
+            input: std::mem::take(&mut reading.input),
+            position,
+            user_position,
+            before,
+            rows: rows.len() as u64,
+            more: full,
+        },
+        whole: whole && !full,
+    }];
     let mut fields = json!({"rows":rows});
     if full {
         reading.follow(&mut out, &mut fields)?;
@@ -554,7 +576,8 @@ impl Engine {
         } else {
             catalog::more(&e.parameters)
         };
-        let reading = Reading::of(call.references, &address, &parameters, more, &self.ceiling)?;
+        let mut reading = Reading::of(call.references, &address, &parameters, more, &self.ceiling)?;
+        reading.input = args;
         // One window holds the rows already shown, a page, and one row more,
         // which tells whether rows follow. A listing filters the rows it
         // reads, so it asks for all of them at once.
@@ -890,7 +913,21 @@ mod tests {
             assert_eq!(raw[0]["edits"], json!(rows));
         };
 
+        let source = |before, rows, more| SourceRead {
+            source: Source::Query {
+                address: space.to_string(),
+                input: Value::Null,
+                position: None,
+                user_position: None,
+                before,
+                rows,
+                more,
+            },
+            whole: false,
+        };
+
         let first = read(BTreeSet::new());
+        assert_eq!(first.sources, [source(0, 1, true)]);
         assert_eq!(
             fields(&first)["rows"],
             json!([{"row":null,"fields":{"4":"rye"}}])
@@ -905,6 +942,7 @@ mod tests {
         assert_eq!(shown.len(), 1);
 
         let last = read(shown);
+        assert_eq!(last.sources, [source(1, 2, false)]);
         let fields = fields(&last);
         assert!(fields.to_string().len() < VIEW_BYTES as usize);
         assert!(fields.get("more").is_none());

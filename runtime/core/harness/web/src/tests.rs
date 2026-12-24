@@ -210,11 +210,16 @@ async fn t_tool_8_rechecks_each_redirect_and_bounds_the_chain() {
         )
         .await
         .unwrap();
+    let rye = "http://bread.example/rye";
+    assert_eq!(
+        out.sources,
+        [SourceRead::page(rye.into(), Digest::of(b"rye"))]
+    );
     assert_eq!(
         out.origin.unwrap().origin,
         IngestSource::UrlFetch {
             url: URL.into(),
-            final_url: "http://bread.example/rye".into()
+            final_url: rye.into()
         }
     );
 }
