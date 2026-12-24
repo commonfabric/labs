@@ -1010,7 +1010,7 @@ mod tests {
 
     #[test]
     fn a_projected_view_keeps_the_reason_of_a_field_without_a_value() {
-        use crate::payload::{Edit, decode_projection, evidence};
+        use crate::payload::{Edit, Field, decode_projection_as, evidence};
         use commonfabric_core_ir::plan::UnavailableReason;
 
         const VIEW: u32 = 7;
@@ -1038,7 +1038,7 @@ mod tests {
         }
         let (rows, more) = project_rows(&w.finish(), false, VIEW, &[0, 1].into(), 1).unwrap();
         assert!(!more);
-        let changes = decode_projection(&rows, false).unwrap();
+        let changes = decode_projection_as::<Field>(&rows, false).unwrap();
         let [Edit::Update { fields, .. }] = changes.values().next().unwrap().as_slice() else {
             panic!("Expected one row")
         };

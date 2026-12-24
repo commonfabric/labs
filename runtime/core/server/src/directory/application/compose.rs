@@ -5322,7 +5322,7 @@ export default Page;
         41,
     );
     busy(
-        exchange(&mut socket, subscribe("headings", false, 1)).await,
+        exchange(&mut socket, subscribe("headings", true, 1)).await,
         1,
         41,
     );
@@ -5332,19 +5332,34 @@ export default Page;
         assert!(live.application.busy_sources.borrow().is_empty());
     }
 
-    // A live fallback receives a replacement as soon as the provider is free.
-    let baseline = exchange(&mut socket, subscribe("available", false, 3)).await;
+    // A live view opens with the author's fallback, or with the reason in place
+    // of the title. It receives a replacement as soon as the provider is free.
+    // Its refresh can hold this space until then, so only one view opens here.
+    let mut views = [("available", 3), ("headings", 1)];
+    if matches!(check, Check::Windows) {
+        views.reverse();
+    }
+    let [(name, sub_id), (later, later_id)] = views;
+    let baseline = exchange(&mut socket, subscribe(name, false, sub_id)).await;
     drop(held);
-    assert!(matches!(baseline, ServerMessage::First(m) if m.sub_id == 3));
+    let ServerMessage::First(baseline) = baseline else {
+        panic!("{baseline:?}")
+    };
+    assert_eq!(baseline.sub_id, sub_id);
+    let missing = match name {
+        "headings" => vec![UnavailableReason::Syncing],
+        _ => vec![],
+    };
+    assert_eq!(reasons(&baseline.rows), missing);
     let ServerMessage::Frame(refresh) = socket::receive(&mut socket).await else {
         panic!("Missing provider refresh")
     };
-    assert_eq!(refresh.deltas[0].sub_id, 3);
+    assert_eq!(refresh.deltas[0].sub_id, sub_id);
 
     let retry = exchange(&mut socket, subscribe("available", true, 2)).await;
     assert!(matches!(retry, ServerMessage::First(m) if m.sub_id == 2));
-    let retry = exchange(&mut socket, subscribe("headings", false, 1)).await;
-    assert!(matches!(retry, ServerMessage::First(m) if m.sub_id == 1));
+    let retry = exchange(&mut socket, subscribe(later, false, later_id)).await;
+    assert!(matches!(retry, ServerMessage::First(m) if m.sub_id == later_id));
 
     let held = shared.turn(space(&note)?).await?;
     if matches!(check, Check::Clock) {
