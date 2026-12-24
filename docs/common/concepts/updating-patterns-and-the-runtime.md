@@ -66,7 +66,9 @@ author's private data keeps the label it got from that data.
 This needs a server that compiled the source itself. The plan of a followed
 release comes from the publisher. Until our server has compiled that source with
 the same result, an update of a followed pattern relaxes nothing, and
-endorsements do not carry over.
+endorsements do not carry over. The server does that by itself after it installs
+a release, where the publisher offers the source and the follow keeps it.
+[What is built](#what-is-built) names one exception.
 
 A label that becomes looser by accident is a security bug, like any other.
 [Finding regressions](#finding-regressions) describes how to find those.
@@ -135,8 +137,9 @@ against known pages and by collecting anonymous failure reports from early
 releases. The equivalents here are:
 
 1. **Compare the patterns we can read.** Continuous integration compiles the
-   patterns in this repository, and generated ones, with the old and the new
-   compiler, and compares the plans in full.
+   patterns in this repository with the old and the new compiler, and lists by
+   kind how the plans differ. Generated patterns can be compared the same way,
+   which is not built.
 2. **State what should change.** A compiler change names the kinds of
    difference it is expected to cause, such as "label relaxed". Any other kind
    is a bug until someone explains it.
@@ -202,10 +205,12 @@ a browser gets the new build when it reloads.
 | --- | --- |
 | Changing the core's data | Works. The execution profile in the code is one fixed name that states no data version |
 | Follows, releases, and an owner taking over a followed pattern with `cf unfollow` and `cf save` | Works. Which signed statements carry an endorsement to new source is still open (LABEL-97) |
+| Checking that a followed release's source compiles to its plan | Works where the publisher offers the source (`cf publish --offer-source`) and the follow keeps it (`cf follow --keep-source`). The plan's source record names a compiler version once the server got the same plan (LIFE-97). A server that compiles in its own process (`--compile-mode in-process`) leaves out releases from other servers. Nothing uses the result yet |
 | Recompiling an installed pattern on the server's own decision | Not built, for patterns that an owner saved and for followed ones. An operation exists, and no command or message calls it |
 | Keeping write access and endorsements when a pattern is compiled again | Not built. The rule is that both carry over without a new statement (LABEL-126). Until it is built, an endorsement of the old plan does not cover the new one by itself |
 | Relaxing a label in a runtime update | Not built. The upgrade check refuses every loosened label, whether the source or the compiler caused it |
-| Comparing plans between two compilers, the blind run, notices to publishers, and the setting that forbids relaxations | Not built |
+| Comparing plans between two compilers | Works for the patterns in this repository. A pull request that changes the compiler shows the differences by kind in its job summary, and a warning for each kind of relaxed label. A difference fails the pull request only where the compiler gets no new version. A comparison that cannot run fails it too. Generated patterns are not compared |
+| The blind run, notices to publishers, and the setting that forbids relaxations | Not built |
 
 **The missing parts are not a reason to hold back a runtime update.** Until
 they exist:
@@ -215,10 +220,14 @@ they exist:
 - If installed patterns have to be saved again, say so in the pull request, and
   say which ones and who will do it.
 - Review a compiler change for labels that became looser or tighter without
-  anyone intending it. No automatic check does this yet.
-- Add a line to the list in `runtime/core/compiler/src/version.rs` in every
-  change after which the compiler can give another plan for the same source.
-  No automatic check does this yet either.
+  anyone intending it. `deno task compare-row-plans` lists them for the
+  patterns in this repository.
+- Add a line at the end of the list in `runtime/core/compiler/src/version.rs` in
+  every change after which the compiler can give another plan for the same source
+  or refuse it, or the verifier can refuse an installed plan. Never remove,
+  change or move a line. `deno task compare-row-plans` fails where a pattern in
+  this repository shows such a change and no line was added, and where an earlier
+  line is not in its place.
 - Do not build a stricter rule as a stand-in for the missing parts.
 
 Before the server can recompile on its own, these questions need an answer:

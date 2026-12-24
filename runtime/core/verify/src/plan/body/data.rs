@@ -273,14 +273,16 @@ impl InstructionCheck<'_, '_, '_> {
                     }
                     if matches!(
                         kind,
-                        LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::VIEW_UNAVAILABLE
+                        LibraryOpId::MEMBER_UNAVAILABLE
+                            | LibraryOpId::MEMBER_SYNCING
+                            | LibraryOpId::VIEW_UNAVAILABLE
                     ) {
                         require(
                             rest.is_empty()
-                                && if kind == LibraryOpId::MEMBER_UNAVAILABLE {
-                                    contract.outputs.contains_key(&field)
-                                } else {
+                                && if kind == LibraryOpId::VIEW_UNAVAILABLE {
                                     field.0 == 0 && self.presents(contract)?
+                                } else {
+                                    contract.outputs.contains_key(&field)
                                 },
                             InvalidBinding,
                         )?;

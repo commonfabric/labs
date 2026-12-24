@@ -96,6 +96,7 @@ fn code(reply: &Value) -> u8 {
         Some("no-source") => 12,
         Some("unknowable") => 13,
         Some("fresh-gesture-required") => 14,
+        Some("incomplete") => 15,
         _ => 1,
     }
 }
@@ -383,7 +384,7 @@ fn main() -> ExitCode {
             commonfabric_core_store::allocator::configure();
             commonfabric_core_store::binding::configure_sqlite().expect("Configure SQLite");
         }
-        return tokio::runtime::Runtime::new()
+        return commonfabric_core_server::launch::runtime()
             .expect("server runtime")
             .block_on(finish(cli));
     }
@@ -468,6 +469,7 @@ mod tests {
             "plan-changed",
             "not-found",
             "no-source",
+            "incomplete",
         ] {
             assert!(codes.insert(code(&json!({"status":status}))));
         }

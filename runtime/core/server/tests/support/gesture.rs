@@ -24,7 +24,7 @@ use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, CompiledPlan, LockMode, compile_in_process,
     isolated::{read_frame, write_frame},
 };
-use commonfabric_core_ir::plan::PlanHash;
+use commonfabric_core_ir::plan::{ExecutablePlan, InputId, PlanHash};
 use commonfabric_core_server::{HostResult, protocol::*};
 use commonfabric_core_store::{
     binding::Store,
@@ -37,6 +37,22 @@ use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 use tokio_tungstenite::tungstenite::Message;
 
 const SPACE: u8 = 7;
+
+/// The inputs of a compiled pattern that a fixture binds to stored fields.
+pub fn stored_inputs(compiled: &CompiledPlan, plan: &ExecutablePlan) -> Vec<[u32; 3]> {
+    let mut inputs = bundle::singleton_inputs(&compiled.updated_lock);
+    // A wish finds its value in another place. A stored one would hide it.
+    let wishes = inputs
+        .iter()
+        .filter(|[id, ..]| {
+            let input = plan.inputs.get(&InputId(*id));
+            input.is_some_and(|input| input.wish.is_some())
+        })
+        .map(|&[_, relation, field]| (relation, field))
+        .collect::<Vec<_>>();
+    inputs.retain(|&[_, relation, field]| !wishes.contains(&(relation, field)));
+    inputs
+}
 
 /// Compiles an inline entry. Multi-file tests can pass their own CompiledPlan to install.
 pub fn compile(source: &str) -> CompiledPlan {
@@ -450,6 +466,19 @@ impl Harness {
 
     /// Installs two independent roots under the reader's ordered member input.
     pub async fn members(plan: CompiledPlan, signers: &[u8], note_reader: Option<u8>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        Self::members_in(dir, plan, signers, note_reader, None).await
+    }
+
+    /// Does the same in a folder that can already hold other spaces. Without a
+    /// policy the server accepts no files.
+    pub async fn members_in(
+        dir: tempfile::TempDir,
+        plan: CompiledPlan,
+        signers: &[u8],
+        note_reader: Option<u8>,
+        policy: Option<commonfabric_core_server::directory::CreationPolicy>,
+    ) -> Self {
         use commonfabric_core_ir::{
             identity::{Cause, Id, Partition, mint},
             plan::*,
@@ -463,13 +492,12 @@ impl Harness {
             instances::{InterfaceCell, InterfaceRow, Labeled},
             schema::{Value as Stored, key::Kind},
         };
-        let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         let reader = decode_executable(&plan.plan_bytes).unwrap();
         let (&interface, contract) = reader.interface.requires.first_key_value().unwrap();
         let title = contract.outputs.first_key_value().unwrap().0.0;
         let input = plan.updated_lock.exports.active[&format!("input:{}.items", plan.root)];
-        let mut inputs = bundle::singleton_inputs(&plan.updated_lock);
+        let mut inputs = stored_inputs(&plan, &reader);
         let [_, relation, field] = *inputs.iter().find(|v| v[0] == input).unwrap();
         inputs.retain(|v| (v[1], v[2]) != (relation, field));
         installed::create(path, SPACE, &key(signers[0]), &reader);
@@ -583,7 +611,7 @@ impl Harness {
                 .write(|w| w.label_instance(Id::from_bytes(providers["Note"].0), class))
                 .unwrap();
         }
-        let mut app = Self::start(dir, plan, signers).await;
+        let mut app = Self::start_with_policy(dir, plan, signers, policy).await;
         app.providers = providers;
         app
     }
@@ -666,6 +694,15 @@ impl Harness {
 
     pub fn view(&self, index: usize) -> &View {
         &self.viewers[index].view
+    }
+
+    /// Waits until an element of the page shows `text`.
+    #[allow(dead_code)]
+    pub async fn shows(&mut self, index: usize, text: &str) {
+        let viewer = &mut self.viewers[index];
+        while !viewer.view.elements.iter().any(|el| el.text == text) {
+            viewer.frame().await;
+        }
     }
 
     /// Stage a gesture separately to model two users acting on the same baseline.

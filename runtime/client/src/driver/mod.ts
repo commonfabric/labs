@@ -34,10 +34,12 @@ import {
   type FrameMessage,
   FrameReader,
   type KnownClientMessage,
+  listItems,
   type LockMode,
   type OutcomeQuery,
   outcomeQuery,
   type Positions,
+  type ReadableExport,
   type Resolve,
   type ResultValue,
   type SavePattern,
@@ -83,6 +85,13 @@ type CallOptions = Pick<EventMessage, "branch" | "planHash" | "evidence"> & {
 
 /** A directory lookup or view unavailable to this session. */
 export class RowUnavailable extends Error {}
+
+/** A directory request that the server had no capacity to answer yet. */
+export class DirectoryBusy extends Error {
+  constructor() {
+    super("Directory busy");
+  }
+}
 
 /** One retained main batch. */
 export type HistoryTick = { position: bigint; timeMs: bigint };
@@ -457,7 +466,7 @@ export class RowDriver {
   async spaceInstance() {
     if (this.#reserved) return this.#reserved.instance;
     const target = await this.resolve(this.#reservedAddress());
-    if (target.kind === "unavailable") throw new Error("Directory busy");
+    if (target.kind === "unavailable") throw new DirectoryBusy();
     if (
       target.kind !== "found" || target.space !== this.#space ||
       target.target.kind !== "instance"
@@ -931,6 +940,26 @@ export class RowDriver {
     }
   }
 
+  /**
+   * Reads every item of an exported list in its order. The result is the same
+   * whether the pattern delivers the list as one array or as a row per item.
+   */
+  async list(
+    view: ReadableExport,
+    options: { instance?: string } = {},
+    description?: Described,
+  ) {
+    if (view.kind === "query") throw new TypeError("Expected an exported list");
+    // One read sees one position. Pages could repeat or miss an item.
+    const count = this.#welcome?.limits.window;
+    const rows = await this.read(view.id, {
+      instance: options.instance ?? view.origin?.instance,
+      ...(count && { window: { count, cursor: new Uint8Array() } }),
+    }, description);
+    if (rows.hasMore) throw new Error("The list is longer than one window");
+    return listItems(view.name, view.rows, rows.edits);
+  }
+
   /** Requires an acknowledged space operation before changing local state. */
   async #admin(handler: number, args: Bytes, evidence?: Bytes) {
     // During pagehide a preview must send its discard before the shared
@@ -1122,7 +1151,7 @@ export class RowDriver {
         message.subId === 0
       ) {
         if (opening) this.#connection.engine?.abandonFirst();
-        if (message.reason === "busy") throw new Error("Directory busy");
+        if (message.reason === "busy") throw new DirectoryBusy();
         throw new RowUnavailable("Request refused");
       }
       if (

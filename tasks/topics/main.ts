@@ -4,6 +4,7 @@ import { parseArgs } from "@std/cli/parse-args";
 
 import { boardFor, messageOf, pathOf } from "./board.ts";
 import { browse } from "./browse.ts";
+import { Connection } from "./connection.ts";
 import { follow, kinds, record } from "./follow.ts";
 import {
   formatTopic,
@@ -200,19 +201,21 @@ async function main() {
       ),
     );
   }
-  await using session = new Session(board);
+  if (command === "browse") return await browse(board, args[0], agent);
+  if (
+    command === "watch" && Deno.stdin.isTerminal() && Deno.stdout.isTerminal()
+  ) return await watch(board);
   if (command === "watch") {
-    if (Deno.stdin.isTerminal() && Deno.stdout.isTerminal()) {
-      return await watch(session);
-    }
-    for await (const topics of activity(session)) {
+    await using connection = new Connection(
+      () => new Session(board),
+      (problem) => problem !== undefined && console.error(problem),
+    );
+    for await (const topics of activity(connection)) {
       console.log(topics.slice(0, 20).map(line).join("\n"));
     }
     return;
   }
-  if (command === "browse") {
-    return await browse(session, args[0], agent);
-  }
+  await using session = new Session(board);
   if (command === "show") {
     const selected = await Promise.all(
       args.map((ref) => discussion(session, ref)),

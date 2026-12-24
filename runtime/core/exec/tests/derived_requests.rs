@@ -9,7 +9,9 @@ use commonfabric_core_exec::{
     demand::Consumer,
     outbox::{Failure, OutboxCheck, OutboxResponse, RequestId, SinkSpec, State, derived::*},
 };
-use commonfabric_core_ir::plan::decode_hashed_executable;
+use commonfabric_core_ir::plan::{
+    Constant, ExecutablePlan, Literal, decode_hashed_executable, executable_hash,
+};
 use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, IntegrityPattern, Label, make_principal,
 };
@@ -53,7 +55,7 @@ fn plan() -> &'static [u8] {
             r#"import {embed, pattern, type PerSpace} from "@commonfabric/pattern-language";
             interface Input { query: PerSpace<string> }
             export const Search=pattern<Input,{ waiting:boolean }>(s=>{
-                const answer=embed({sink:"encoder",text:s.query,freshness_interval_ms:1000});
+                const answer=embed({sink:"encoder",text:s.query,freshness_interval_ms:60000});
                 return {waiting:answer.pending};
             });"#,
         )
@@ -104,7 +106,13 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let (p, hash) = decode_hashed_executable(plan()).unwrap();
+        let f = Self::install(decode_hashed_executable(plan()).unwrap().0);
+        assert_eq!(f.site.freshness_interval_ms.unwrap().get(), 60_000);
+        f
+    }
+
+    fn install(p: ExecutablePlan) -> Self {
+        let hash = executable_hash(&p).unwrap();
         let verified = commonfabric_core_verify::verify_plan(&p).unwrap();
         let site = Site::from_plan(
             &verified,
@@ -113,7 +121,6 @@ impl Fixture {
             "encoder",
         )
         .unwrap();
-        assert_eq!(site.freshness_interval_ms.unwrap().get(), 1000);
         let dir = Temp::new();
         let mut store = Store::open(dir.0.join("space")).unwrap();
         store.install_plan(&p).unwrap();
@@ -166,7 +173,7 @@ impl Fixture {
             allow_demand: true,
             payer: Some(PayerConfig::Viewer),
             grant: GRANT,
-            expires_at_ms: 100_000,
+            expires_at_ms: 1_000_000,
             debounce_ms: 0,
             max_requests: 64,
             charge_per_request: 1,
@@ -256,6 +263,10 @@ impl Fixture {
     }
 
     fn settle(&mut self, id: RequestId, response: OutboxResponse, time: i64) {
+        self.answer(id, response, time, true);
+    }
+
+    fn answer(&mut self, id: RequestId, response: OutboxResponse, time: i64, receive: bool) {
         if self.outbox.request(id).unwrap().unwrap().state == State::Pending {
             self.reserve(id, time)
         }
@@ -272,10 +283,16 @@ impl Fixture {
             .unwrap();
         let request = self.outbox.request(id).unwrap().unwrap();
         self.outbox.settle(&request, response).unwrap();
-        self.receive(id, time);
+        if receive {
+            self.receive(id, time);
+        }
     }
 
     fn receive(&mut self, id: RequestId, time: i64) {
+        self.receive_as(id, time, false);
+    }
+
+    fn receive_as(&mut self, id: RequestId, time: i64, lost: bool) {
         let request = self.outbox.request(id).unwrap().unwrap();
         let mut event = self.event(time);
         event.ingress = self.outbox.response(id).unwrap().unwrap().ingress;
@@ -285,11 +302,42 @@ impl Fixture {
             owning_row: request.binding.owning_row,
         }
         .encode();
-        assert_eq!(
-            self.rule.receive(&mut self.outbox, event).unwrap().accepted,
-            1
-        );
+        let report = self
+            .rule
+            .receive_with_firings(&mut self.outbox, event, &[], lost)
+            .unwrap();
+        assert_eq!(report.accepted, 1);
     }
+}
+
+#[test]
+fn a_shorter_interval_of_an_installed_plan_counts_as_one_minute() {
+    let (mut p, _) = decode_hashed_executable(plan()).unwrap();
+    let interval = p.constants.iter_mut().find_map(|constant| match constant {
+        Constant::Value {
+            value: Literal::Int { value },
+            ..
+        } if *value == 60_000 => Some(value),
+        _ => None,
+    });
+    *interval.unwrap() = 1000;
+    let mut f = Fixture::install(p);
+    assert_eq!(f.site.freshness_interval_ms.unwrap().get(), 1000);
+    assert_eq!(f.site.freshness_period_ms(), Some(60_000));
+
+    // The answer arrives three seconds after the request. The page shows it, and
+    // the request is not issued again before the minute ends.
+    f.ask(1, 1, b"query", 61_000);
+    let id = f.fire(61_000).outbox[0].idempotency_key;
+    f.settle(id, OutboxResponse::Ok(b"answer".to_vec()), 64_000);
+    for time in [64_000, 119_999] {
+        assert!(matches!(
+            f.read(1, 1, time),
+            Some(DerivedState::Ready { .. })
+        ));
+        assert!(f.fire(time as i64).outbox.is_empty());
+    }
+    assert_eq!(f.fire(120_000).outbox.len(), 1);
 }
 
 #[test]
@@ -389,6 +437,56 @@ fn pending_and_outbox_commit_together_and_deduplicate_across_reopen() {
 }
 
 #[test]
+fn a_lost_answer_leaves_an_error_and_a_new_request_can_follow() {
+    let mut f = Fixture::new();
+    f.ask(1, 0, b"first", 1);
+    let id = f.fire(1).outbox[0].idempotency_key;
+    f.answer(id, OutboxResponse::Ok(b"done".to_vec()), 2, false);
+    f.receive_as(id, 3, true);
+    assert_eq!(
+        f.read(1, 0, 3),
+        Some(DerivedState::Failed {
+            failure: DerivedFailure::Sink(Failure::Expired),
+            received_at_ms: 3
+        })
+    );
+    // The row keeps its error for this request, and another payload asks again.
+    assert!(f.fire(4).outbox.is_empty());
+    f.ask(1, 0, b"second", 2000);
+    assert_eq!(f.fire(2000).outbox.len(), 1);
+}
+
+#[test]
+fn a_lost_failure_stays_the_failure_it_is() {
+    for (response, failure, text) in [
+        (
+            OutboxResponse::Error(Failure::Connector),
+            DerivedFailure::Sink(Failure::Connector),
+            b"Connector".as_slice(),
+        ),
+        (OutboxResponse::Unknown, DerivedFailure::Unknown, b"Unknown"),
+    ] {
+        let mut f = Fixture::new();
+        f.ask(1, 0, b"first", 1);
+        let id = f.fire(1).outbox[0].idempotency_key;
+        f.answer(id, response, 2, false);
+        f.receive_as(id, 3, true);
+        assert_eq!(
+            f.read(1, 0, 3),
+            Some(DerivedState::Failed {
+                failure,
+                received_at_ms: 3
+            })
+        );
+        let rows = f.rows();
+        let [row] = rows.as_slice() else {
+            panic!("{rows:?}")
+        };
+        assert_eq!(row.fields[&10], Value::Bytes(text.to_vec()));
+    }
+}
+
+#[test]
 fn viewers_share_within_a_class_and_cannot_cross_classes() {
     let mut f = Fixture::new();
     f.ask(1, 0, b"same", 0);
@@ -428,20 +526,20 @@ fn bucket_boundary_rotates_a_live_consumer_only() {
     f.ask(1, 0, b"first", 0);
     let id = f.fire(0).outbox[0].idempotency_key;
     f.settle(id, OutboxResponse::Ok(vec![42]), 1);
-    assert!(f.fire(999).outbox.is_empty());
+    assert!(f.fire(59_999).outbox.is_empty());
     assert!(matches!(
-        f.read(1, 0, 999),
+        f.read(1, 0, 59_999),
         Some(DerivedState::Ready { .. })
     ));
-    assert_eq!(f.read(1, 0, 1000), None);
-    assert_eq!(f.fire(1000).outbox.len(), 1);
+    assert_eq!(f.read(1, 0, 60_000), None);
+    assert_eq!(f.fire(60_000).outbox.len(), 1);
     assert_eq!(f.rows().len(), 2);
     assert!(matches!(
-        f.read(1, 0, 1000),
+        f.read(1, 0, 60_000),
         Some(DerivedState::Pending { .. })
     ));
     f.rule.release(demand(1));
-    assert!(f.fire(2000).outbox.is_empty());
+    assert!(f.fire(120_000).outbox.is_empty());
     assert!(f.outbox.ready().unwrap().is_empty());
 }
 

@@ -78,8 +78,5 @@ fn main() -> commonfabric_core_server::HostResult<()> {
         commonfabric_core_store::allocator::configure();
         commonfabric_core_store::binding::configure_sqlite()?;
     }
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(native::run())
+    commonfabric_core_server::launch::runtime()?.block_on(native::run())
 }

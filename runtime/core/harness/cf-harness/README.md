@@ -148,9 +148,17 @@ these fields.
 | `fabric`      | The Fabric provider settings. Set `target` to the instance address of `HarnessRequests`, `deployment` to the deployment DID, `identity` to the worker's seed file, `delegation` to the ordered link files and `journal` to a private directory. |
 | `home`        | Set to `true` to follow the issuer's private Home notices. The worker resolves each request against the signed stock queue plan at the same deployment. Defaults to `false` for a direct queue.                                                 |
 | `profile`     | The named profile for this queue. Its ceiling declares the read bound of the acts-for session. Any Fabric provider in the profile or its children uses the same deployment, key and delegation.                                                 |
-| `surface`     | The entry of `surfaces` that may give the requester's command. Only prompt text carrying that person's authorship can be a direct command. Other text is context.                                                                               |
 | `lease_ms`    | The lease to claim and renew, in milliseconds. The default is 30000. The engine clock advances in whole seconds. Choose a duration longer than one second and within the connector's cap.                                                       |
 | `progress_ms` | The minimum interval between progress writes in milliseconds. The default is 1000.                                                                                                                                                              |
+
+A request gives no direct command, whoever wrote its text. A prompt part whose
+label names another person or an outside source is quoted material, and every
+other part is context. Under an enforcing mode, the run can make a changing call
+only to a tool whose provider declares a write sink. The mode must be
+`enforce-explicit`, the profile must state `prompt_confidentiality`, and the
+sink must admit what the call carries. Without `prompt_confidentiality` the
+confidentiality of the write is unknown and the call is refused. The built-in
+providers declare no sink.
 
 The worker follows the instance's `requests` view using the chain's issuer as
 the requester. The engine checks the read bound against the response label on
@@ -174,7 +182,9 @@ request with progress enabled, the worker sends the latest `report_progress`
 message in each interval. A refused progress write leaves the run in flight. The
 worker intersects the profile's read bound with the request's `readCeiling`
 before opening the run and writing to the queue. A structured request supplies
-the schema that `submit_result` must satisfy.
+the schema that `submit_result` must satisfy. The schema is the pattern's text,
+so the model reads it in a part of the prompt. That part has the response label
+of the request, or none where the response label is public.
 
 The requester can stop a request with the pattern's `cancel` verb or
 [`cf agent cancel`](../../../../docs/development/cf.md#agent-requests). The
@@ -405,15 +415,15 @@ cargo test --locked -p harness-binary
 
 # A harness with each defect (T-HTEST-2) and the interruption sweep
 # (T-HTEST-8).
-cargo test --locked -p harness-binary --features faults --test faults
+cargo test --locked --workspace --features harness-binary/faults --test faults
 
 # Harness time (T-HTEST-1). It needs a machine with little other work: the
 # figures of a busy one spread by more than the 5 ms a step it looks for, and
 # the test fails. Continuous integration does not run it.
-cargo test --locked -p harness-binary --features faults --test clock
+cargo test --locked --workspace --features harness-binary/faults --test clock
 
 # A release has no defect. It builds one.
-cargo test --locked -p harness-binary --test release -- --ignored
+cargo test --locked --workspace --test release -- --ignored
 ```
 
 The feature `faults` adds the option `--fault` to `serve` and `run`. A build
@@ -422,7 +432,7 @@ without debug assertions refuses to compile with it, so no release has it.
 To look at one scenario by hand:
 
 ```sh
-cargo build -p harness-binary -p harness-kit
+cargo build --locked --workspace --bin cf-harness --bin harness-kit
 HARNESS_KIT_DUMP=dump target/debug/harness-kit run \
   --binary target/debug/cf-harness finish-ends-the-turn-with-its-message
 ```

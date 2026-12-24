@@ -714,8 +714,10 @@ A _position_ is a point in a space's order of commits.
 
 ### Parking and waking
 
-A space parks when it has no session, no maintained view, and no rule due
-within a grace period.
+A space parks when it has no session, no maintained view, no upgrade under
+a follow in progress
+([FOLLOW-17](25-releases-and-following.md#learning-of-a-release)), and no
+rule due within a grace period.
 
 1. The sequencer finishes its batch, so the durable position equals the
    sequenced position.
@@ -849,14 +851,20 @@ Every table that only grows has a rule that shortens it.
   (never by batch count alone, and never past any batch $B > B_{\text{render}}$
   needed under STORE-31 by an open session's still-valid `render_seq`
   delivery within `render_validity_ms`, CLIENT-68, so another principal's
-  private writes cannot shorten a confirmed render's lifetime) and removes,
+  private writes cannot shorten a confirmed render's lifetime, and never past
+  the oldest batch that sent a request which has not expired and whose answer
+  is not applied, since the answer runs in the plan that this batch records)
+  and removes,
   in bounded transactions off the commit path, the `batch_log` records,
   `change_index` entries, and `events` rows older than the history window,
   the `blobs` rows nothing holds any longer, and any `signers` rows
   referenced by no retained `batch_log` record and no active session (never
   reusing a trimmed `signer_id`). The database uses incremental vacuuming,
   and a trim returns the pages it freed, so the file shrinks when its
-  content does.
+  content does. The expiry of a request bounds how long it holds the floor,
+  also in a space that no connector serves. An answer whose batch is gone does
+  not run and settles alone. A row that waits for it takes the error of an
+  expired request, so its view can ask again.
 - **STORE-65.** Both the retry window and the reviewed-render validity
   window `render_validity_ms` ([CLIENT-68](09-client-and-rendering.md)) are
   no longer than the history window, so an outcome is kept for as long as
