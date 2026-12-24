@@ -269,7 +269,7 @@ impl Lower<'_, '_> {
             at: self.graph.error(file, span, "D18", "response"),
             value: Trace::from([self.influence(&receive, sink, span, None, true)]),
             branch: Trace::new(),
-            earlier: Trace::new(),
+            earlier: Rc::default(),
             destination: Trace::new(),
             ceiling: vec![],
             dynamic: true,
