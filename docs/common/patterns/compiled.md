@@ -328,9 +328,9 @@ the same space was bound with `instantiate` or `cf bind`. They do not see a
 reader in another space, or one whose reference a handler stored. Once the
 field is gone, that reader gets none of the provider's fields and queries until
 the provider has the field again. What shows them stays empty, and the rest of
-the page stays. Only a list whose filter, order or number of rows needs one of
-them makes the whole page unavailable. Use `isUnavailable` to show something
-else in either place. A handler that reads one of them is refused, and the
+the page stays. A list whose filter, order or number of rows needs one of them
+shows "This list is not available." Use `isUnavailable` to show something else
+in either place. A handler that reads one of them is refused, and the
 message names the field or query. When the reader declares the exported value as
 optional, it reads `undefined` instead.
 Tuples and the members of a tagged union are matched whole, so adding a field
