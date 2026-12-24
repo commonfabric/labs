@@ -1519,17 +1519,26 @@ The pattern has to return the verb that `once` calls, as `send` above.
 A page can show the `pending`, `result` and `error` of a call, and it changes
 when the call finishes. A third argument is a key, as in
 `once(send, event, order.cake)`: the call sends its event once more for each new
-key. A page that shows a call with a key, also one of `agent`, gives a press no
-immediate result. The press takes effect on the page when the server has
-answered, because only the server can find the state for the current key. The
-same holds for a page that embeds an instance whose page or returned values read
-a call.
+key.
 
-The call runs as the creator of the instance, whoever changed the row. Where the
-person who changed it may only send events to the space, the call waits, at the
-latest until the next change of somebody who may write. It reads what the
-creator may read, and its result has the readers of what it read. It is not a
-gesture of the creator, so it cannot call a verb that needs one.
+On some pages a press has no immediate result. It takes effect on the page when
+the server has answered. These are pages that show a call with a key, also one
+of `agent`, because only the server can find the state for the current key, and
+pages that show a call whose result is a reference. The same holds for a page
+that embeds an instance whose page or returned values read a call, and for one
+that lists instances with `Members` when a pattern in the space that fits the
+list reads a call.
+
+Anybody who may change the row can make the call due, also a person who may only
+send events to the space. The call always runs as the creator of the instance.
+It reads what the creator may read, and its result has the readers of what it
+read. It is not a gesture of the creator, so it cannot call a verb that needs
+one.
+
+An `agent` call works for the person whose change made it due, with that
+person's access, and storing its result needs somebody who may write. If the
+person may only send events, the call therefore waits. The next change by
+somebody who may write starts it, and it works for whoever made that change.
 
 Write `once<PerUser<Result>>(send, event)` for a call that each person makes for
 themselves, such as filling in a page that they open for the first time. It is
@@ -1542,8 +1551,9 @@ that instance's own page or changes something in it.
 
 A creator who can no longer write to the space, or read the instance, stops, for
 everyone, the calls that run as the creator. An event that becomes due then is
-not sent. Its call has the `error` `creator-lost-access` and keeps it, because
-an event that was refused is not tried again. Other events are sent once the
+not sent. If it is still due at the next change by somebody who may write, its
+call gets the `error` `creator-lost-access`. It keeps the error, because an
+event that was refused is not tried again. Other events are sent once the
 creator has access. A creator who can no longer write to the space also stops
 the `agent` calls of the instance and the calls in the scope of a person, with
 the error `policy`. To go on without the creator, another person makes a new

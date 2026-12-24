@@ -6,8 +6,8 @@ use commonfabric_core_exec::{
     Datum, Refusal, Value,
     client::{
         Allocation, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedDelta,
-        ConfirmedRow, Event, First, Frame, Gesture, Outcome, PlanBytes, RowEdit, SessionFields,
-        Settlement,
+        ConfirmedRow, Event, First, Frame, Gesture, GestureMode, Outcome, PlanBytes, RowEdit,
+        SessionFields, Settlement,
     },
     subs::ViewWindow,
 };
@@ -76,10 +76,16 @@ impl Core {
                 handles: handles(&mut read)?,
                 payload: named_values(&mut read)?,
             };
+            let behind = read.u32()?;
             read.finish()?;
+            let mode = if preview {
+                GestureMode::Preview
+            } else {
+                GestureMode::Commit { behind }
+            };
             let mut output = self
                 .browser
-                .gesture_with(gesture, now_ms, preview, |result| {
+                .gesture_with(gesture, now_ms, mode, |result| {
                     encode_reply(|| {
                         let mut output = Writer::success();
                         render::commands(&mut output, &result.render, &result.children)?;
