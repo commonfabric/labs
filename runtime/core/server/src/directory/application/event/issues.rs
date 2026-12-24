@@ -74,7 +74,8 @@ struct Runner<'a> {
 /// The person whose act caused an evaluation, with their session.
 type Person<'a> = (PrincipalId, Option<&'a Peer>);
 
-/// Chooses who runs a rule, or none where that person cannot run it now.
+/// Chooses who runs a rule, or none where that person cannot run it now. There
+/// is no `person` where the one who caused the evaluation may not write.
 fn runner<'a>(
     rule: &RulePrincipal,
     creator: Option<(PrincipalId, &'a Peer)>,
@@ -151,12 +152,6 @@ const ISSUE_SCAN: u32 = u32::MAX - 4;
 const RESTRICTED_SCAN: u32 = u32::MAX - 3;
 
 impl Live {
-    /// Whether an act of `peer` starts the events that it makes due. That of
-    /// somebody who may not write starts none. A later evaluation finds them.
-    pub(super) fn starts_issues(&self, peer: &Peer) -> bool {
-        peer.access(self).is_some_and(Role::can_write)
-    }
-
     pub(super) fn stage_issues(
         &mut self,
         source: &QueuedEvent,
@@ -285,7 +280,6 @@ impl Live {
             let cause = scan.retained.as_ref().map(|scan| scan.writer.clone());
             let installed = self.installed_plan(key, hash)?;
             let readable = self.reads_instance(key, actor)?;
-            let mut outcome = "refused";
             // The events of a person need that person's access. The other
             // events of the instance run as its creator.
             let admitted = readable
@@ -296,6 +290,13 @@ impl Live {
                             && p.verified.live(now()).is_ok()
                     }))
                 && self.core.role(actor).is_some_and(Role::can_write);
+            // No event is due for a member who may not write (VIEW-90). Somebody
+            // whose access has ended since is refused.
+            let denied = !admitted && self.core.role(actor).is_none_or(Role::can_write);
+            let mut outcome = match &installed {
+                Some(_) if !denied => "delivered",
+                _ => "refused",
+            };
             if let Some(installed) = installed
                 && (admitted || runs(&installed.plan, false, |_| true))
             {
@@ -312,12 +313,12 @@ impl Live {
                 if !scan.unseen.is_empty() {
                     restore::settle_withdrawn(self.core.store().path(), batch, &scan.unseen)?;
                 }
-                outcome = if !admitted && runs(&installed.plan, true, |_| true) {
-                    "refused"
-                } else if scan.failed.is_empty() {
-                    "delivered"
-                } else {
+                outcome = if !scan.failed.is_empty() {
                     "failed"
+                } else if denied && runs(&installed.plan, true, |_| true) {
+                    "refused"
+                } else {
+                    "delivered"
                 };
                 if let Some(deadline) = deferred {
                     restore::defer_scan(
