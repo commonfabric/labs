@@ -1966,33 +1966,30 @@ export default Prices;
         rows.windows(text.len()).any(|at| at == text.as_bytes())
             || rows.windows(wide.len()).any(|at| at == wide)
     };
-    // The list is a view of its own beside the page.
-    let views: Vec<_> = lock.views.active.iter().collect();
-    let views: Vec<_> = views
-        .into_iter()
-        .filter(|(path, _)| path.contains("Prices"))
-        .collect();
+    let view = lock.views.active["entry#Prices.[UI]"];
     let mut pages = vec![];
     for (nonce, (verb, price)) in [("add", "9"), ("raise", "1200")].into_iter().enumerate() {
         invoke_unit(&mut owner, app, verb, nonce as u8 + 5).await;
-        let mut shown = [vec![], vec![]];
-        for (path, view) in &views {
-            for (who, socket) in [&mut owner, &mut reader].into_iter().enumerate() {
-                let response = read(socket, app, **view, vec![], None).await;
-                let ServerMessage::First(first) = response else {
-                    panic!("{verb}: {path} for reader {who}: {response:?}")
-                };
-                let shown = &mut shown[who];
-                // The cards are in the table that the rows refer to.
-                shown.push([first.rows, first.dictionaries.identifiers].concat());
-            }
+        let mut shown = vec![];
+        for person in [1, 3] {
+            let tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), person).await;
+            let (space, instance) = (app.0.to_vec(), app.1.to_vec());
+            let (_tab, first) = socket::subscription(tab, space, instance, false, view).await;
+            // The cards are in the table that the rows refer to.
+            shown.push((first.rows, first.dictionaries.identifiers));
         }
-        let [own, others] = shown;
-        assert!(own.iter().any(|rows| holds(rows, price)), "{verb}");
-        assert!(others.iter().any(|rows| holds(rows, "Pear")), "{verb}");
-        assert!(others.iter().any(|rows| holds(rows, "Dear Pear")), "{verb}");
-        assert!(!others.iter().any(|rows| holds(rows, "1200")), "{verb}");
-        pages.push(others);
+        let (own, _) = &shown[0];
+        assert!(holds(own, price), "{verb}");
+        let (rows, cards) = shown.remove(1);
+        assert!(holds(&rows, "Pear"), "{verb}");
+        assert!(holds(&cards, "Dear Pear"), "{verb}");
+        assert!(!holds(&rows, "1200") && !holds(&cards, "1200"), "{verb}");
+        // The same page for a reader without a browser.
+        let response = read(&mut reader, app, view, vec![], None).await;
+        let ServerMessage::First(first) = response else {
+            panic!("{verb}: {response:?}")
+        };
+        pages.push((rows, first.rows));
     }
     assert_eq!(pages[0], pages[1]);
     server.stop().await;

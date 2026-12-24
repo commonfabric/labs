@@ -1753,6 +1753,8 @@ fn replaced_arm(first: First, next: Option<First>) -> (u32, PlanHash, Vec<Comman
             _ => None,
         })
         .unwrap();
+    // `false` selects the other arm. A selector that expired selects none.
+    let other = next.is_some().then_some(0);
     if let Some(next) = next {
         core.first(next).unwrap();
     }
@@ -1760,7 +1762,8 @@ fn replaced_arm(first: First, next: Option<First>) -> (u32, PlanHash, Vec<Comman
     assert!(
         after
             .iter()
-            .any(|c| matches!(c, Command::Render(Change::SetRegion { arm: None, .. })))
+            .any(|c| matches!(c, Command::Render(Change::SetRegion { arm, .. }) if *arm == other)),
+        "{after:?}"
     );
     (nested, leaf, after)
 }
