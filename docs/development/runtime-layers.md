@@ -9,7 +9,7 @@ server, an agent or one particular pattern.
 The Contextual Flow Control (CFC) specification defines what labels mean. This
 document says where in the runtime each question is decided. The code does not
 follow it everywhere yet. [Bring the runtime in line with its
-layers](../plans/runtime-layers.md) lists the known differences and the order in
+layers](../plans/runtime-layers/README.md) lists the known differences and the order in
 which to repair them. Do not implement one statement of this document alone if
 the plan lists a step before it. Where a runtime specification under
 `docs/specs/` disagrees with this document, the specification needs the fix.
@@ -250,13 +250,15 @@ A run of an agent has the access of the person whose event led to it.
 Work inside the fabric that shows nothing to anybody new needs no permission. An
 act needs evidence that names it if it changes something outside, releases a
 value, gives a person access or takes it from them, deletes a space, or leaves a
-standing instruction. The evidence is a press on a control that shows the act, a
-command that the person typed or confirmed by a press, or a standing instruction
-that they gave and can take back. It can name a later time, as "Send tomorrow at
-nine" does. Leaving a space takes access away, so it is such an act. Installing
-a pattern, following its updates, joining, and withdrawing an invitation are not
-such acts. A question that shows an identifier or JSON is not evidence of
-anything.
+standing instruction. The evidence is a press on a control that shows the act,
+or a standing instruction that they gave and can take back. It can name a later
+time, as "Send tomorrow at nine" does. A command that the person typed is enough
+for a change outside. If the act releases a value, or gives or takes access, the
+agent prepares it and the person presses once, because typed words do not show
+which person, space or text is meant. Leaving a space takes access away, so it
+is such an act. Installing a pattern, following its updates, joining, and
+withdrawing an invitation are not such acts. A question that shows an identifier
+or JSON is not evidence of anything.
 
 ### The system
 

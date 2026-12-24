@@ -1,0 +1,247 @@
+# The same pattern behaves the same on every server, and its source is data
+
+Whether an invitation link works, whether a page says "Ada's agent wrote this",
+and whether one bad entry hides a whole list no longer depend on a file of the
+server's operator. The source of a pattern has a label, as other data has: an
+agent can repair a pattern after it read private data, and the person decides
+once who gets the result. A restored space keeps its authors. This carries out
+statements 2 to 6, 8, 10 and 12 of the guide.
+
+**Assumes:**
+
+- Anyone with a link may join once, until the link expires (SHARE-4). If not,
+  change 5 leaves `invitation_by_secret` out, and the shell stops offering it.
+- The eight rulings on pattern source of 2026-12-22 hold. Changes 7 to 10 carry
+  them out. They ask for one press for source stored before labels, and one if
+  an agent had read something private.
+
+## Today
+
+Paths are in `runtime/core/` unless they start with another directory.
+
+**Settings.** `CreationPolicy` (`server/src/directory/create.rs`) and `Config`
+(`server/src/launch.rs`) hold limits, addresses and keys, and also these:
+
+| Setting (default) | Read in | Effect | From now on | Change |
+| --- | --- | --- | --- | --- |
+| `require_plan_endorsement` (off), `endorsed_plans` | `CreationPolicy::surface` in `directory/gesture.rs` | On: a trusted control works only if the operator listed the hash of its plan | As with it off: the verified template declares the control | 6 |
+| `reviewed_actions` (empty) | `surface`, through `reviews` and `requires_review` | The operator makes a verb of one plan need a press, or changes the inputs of a control | A press is needed where the field or handler declares it | 6 |
+| No setting: `Supplied::proposals` (`directory/system.rs`) | `surface` | The decisions of the proposals pattern need a press | Gone with that pattern (plan 7, change 3) | 6 |
+| `outcome_policies` (empty) | `application/mod.rs`, `engine.rs`, then `check_delivery` in `exec_core.rs` | The operator gives the result of one handler an extra limit or grant | A result has the label of its values | 2 |
+| `release_by_gesture` (off) | Nowhere; `launch.rs` copies it into `CompositionPolicy` | None | The declared release | Plan 3, 4 |
+| `successor_trust` | In no configuration; only in tests of the kernel | None | Gone | 2 |
+| `record_delegate_authors` (off) | `application/mod.rs`, `application/event.rs` | Off: a field that shows authors stores nothing about what an agent wrote | On: `AuthoredFor { principal, delegate }` | 3 |
+| `skip_for_integrity` (off) | `application/compose.rs`, `exec_core/composition/members.rs` | Off: a list that declares `skip` fails as a whole if one row lacks the evidence | On: that row is left out where the list and its provider declare `skip` | 4 |
+| `invitation_by_secret` (off) | `exec/src/space_instance/invitations.rs`, `store/src/invitations/mod.rs` | Off: a link for anybody is refused, although the Members dialog offers it | On, once and until it expires | 5 |
+| `sender_role` (off) | A flag in about 35 calls of `SpaceInstance::open` and `create` | Off: a member entry `sender` counts as none | On; an owner gives the entry | 5, until plan 10 removes the role |
+
+A configuration with an unknown key stops the server from starting
+(`deny_unknown_fields`). `commonfabric/infra` (commit `13b53399`) sets only the
+last two keys, to `true`.
+
+**Trust by plan hash.** `kernel/src/succession.rs` decides whether a signed
+statement about one plan holds for the next. Production makes none. Following a
+release writes a row into `release_succession`, which only tests read.
+
+**Source.** A person who is not an owner gets source and guest files only for a
+plan that their open page has loaded (`Shared::plan_file` in
+`server/src/files/access.rs`, `FetchSource` in `directory/routing.rs`), so not
+with `cf`. An owner gets any pattern of the space, unless the session states a
+limit on what it reads (`Live::source_request` in `directory/source.rs`). A
+member's agent gets none. A stored revision has no label, so a session with such
+a limit may not save either (`Peer::permits_save`, `save_recorded`).
+
+**Recovery.** `Policy::prepare` (`store/src/history/policy.rs`) drops who wrote
+a restored value. `Policy::check` then refuses every table or field that asks
+for its author or its writers, and one refusal ends the whole recovery or undo.
+
+**Markers.** 234 `RULING-PENDING` comments name 69 requirements. By module 08, a
+proposal that allows more waits behind a setting that is off.
+
+## Target
+
+**No setting changes what a label or a declaration means.** A server's
+configuration holds limits, addresses, keys and services (plan 6).
+
+**One label for each saved revision.** It covers source, lock, debug section,
+plan, interface and the messages of the compiler.
+
+```rust
+// exec/src/space_instance/admin.rs
+pub enum SourceLabel { Unknown, Known(LabelClassId) }  // no record: Unknown
+pub struct Saved { /* as today */ pub label: SourceLabel }
+pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
+    -> Result<Option<Saved>>;
+```
+
+1. **What a save gets:** the label of the revision before it, of the plans it
+   links, and what the session's limit adds. A limit that names this space adds
+   nothing. An agent whose session states no limit adds its person. A person's
+   own save adds nothing and removes nothing.
+2. **Who reads a revision:** `readable_revision` alone decides, for source,
+   guest files, plans, descriptions, receipts and releases. The viewer satisfies
+   the label, and an instance of the pattern is visible to them or they are an
+   owner. Everybody else gets the answer for an unknown hash.
+3. **Where it is installed:** where every reader of the space, and everybody an
+   open invitation could add, satisfies the label. Rows then need no label from
+   the plan. The plan's label is joined to what the pattern sends to a service,
+   to another space, and to a person who may send but not read.
+4. **Otherwise it is a draft** that only its author sees and can run. A trusted
+   control says "Update for Family? Your agent read your calendar." One press by
+   the person whose data it was releases that revision and installs it. The
+   changes to the source can be opened there. A release for everyone shows them.
+5. **Adding a person:** in a space with one reader, a narrower revision is
+   installed at once. The control that invites somebody names it, and the same
+   press releases it. Otherwise the invitation is refused.
+6. **A release for members of a space** has that space's label. A space with
+   other readers does not install it, and the page says why. A fork keeps the
+   label of its original, so the same rules apply to it.
+7. **Source stored before labels is `Unknown`.** People and sessions without a
+   limit read and save as today. A session with a limit does neither until an
+   owner presses once for the whole space, on a list of its patterns that says
+   that an agent may have written them. The patterns keep working for agents.
+
+## Changes
+
+1. **Markers and the rule about them.** Move the decided requirements in
+   `tasks/check-ruling-markers.ts` to `ruled` and delete their comments. Module
+   08 loses the sentences about settings and about holding back the deployment,
+   and with changes 2 to 6 the settings table. `decisions.md` loses the last row
+   of its rulings. A marker whose refusal ends elsewhere goes with that change.
+   _A person notices:_ nothing. +80 −250.
+2. **Remove what no deployment sets or makes.** `outcome_policies`,
+   `OutcomePolicy`, `exec_core::Observation` (not the type of that name in
+   `directory/measurement.rs`), `guarded_outcomes`. `kernel/src/succession.rs`,
+   `trusted/succession.rs`, `Transaction::plan_trust`,
+   `verify/src/succession.rs` (keep `PlanSource`),
+   `exec/src/upgrade/succession/trust.rs`,
+   `store/src/space/follow/succession.rs`, `server/src/source/succession.rs`,
+   the evidence in `upgrade/follow/mod.rs` and `follow/stage/replay.rs`;
+   `Succession` and the types `Succession…` beside it in `ir/src/plan/`;
+   `record_succession`, `successions` and `stored_succession` in
+   `store/src/binding/source.rs`. The record of which plan replaced which stays:
+   `succession_history` and `exec::upgrade::Succession` (LIFE-62). _Tests:_
+   `exec/tests/follow/host.rs`: a followed release installs, replays, and its
+   writer list names the new handler only. New: when an owner saves changed
+   source, a field that names its writer keeps its rows and their author, and
+   the handler still writes. A caller outside a result's label does not read it.
+   _A person notices:_ nothing. +100 −2,900.
+3. **Agents are named as the writer.** Remove the flag in `event.rs` and
+   `application/mod.rs`; plan 8, change 2, adds shared text. _Tests:_
+   `client_server.rs`: a row says that the agent wrote it for Ada; it does not
+   satisfy a field that asks for Ada's own words; Bea's agent cannot write as
+   Ada's. _A person notices:_ "Ada's agent wrote this". +40 −60.
+4. **`skip` decides.** Remove the flag, then `CompositionPolicy` and
+   `/api/composition-policy` with plan 3. _Tests:_ `composition/members.rs`,
+   `workloads/chat-extensions`: with `skip` the other entries appear; without
+   it, or without it at the provider, the list says why it fails. _A person
+   notices:_ one incomplete entry no longer hides the chat. +60 −150.
+5. **Links and senders without a switch.** Three steps. (a) The code acts as
+   with `true`, ignores both keys, and logs one line for each. (b) When every
+   host runs (a), `commonfabric/infra` removes the keys. (c) When (b) is applied
+   on every host, the fields and the flag of `SpaceInstance::open` go, the error
+   for an unknown key says "remove this key", and (a) is the oldest build to go
+   back to. `check_sender_write_owner_readable` goes with (a). _Tests:_
+   `store/tests/invitations.rs`, `space_admin_wire.rs`: a link lets one person
+   in; the second person and an expired link are refused; a person with only an
+   entry `sender` sends to a verb that admits senders and nowhere else, and
+   reads nothing. _A person notices:_ links work on a server started with
+   `bin/cf start`. +120 −350.
+6. **The operator names no plan and no control.** First remove
+   `require_plan_endorsement`, `endorsed_plans`, `reviewed_actions` and their
+   lookups in `surface`. `reviews` and the lookup of `Supplied::proposals` stay
+   until plan 7, change 3, or its decisions would need no press. Then remove
+   them with `Surface`, `SurfaceKind`, `EndorsedSurface`, `ReviewNonce::kind`,
+   the branch of `Live::review_pattern` without a template,
+   `ReviewState::endorsements` and `Refusal::Endorsement`. _Tests:_
+   `reviewed_surfaces.rs`, `gesture_delivery.rs`, `t_tgt_15.rs`: a declared
+   control works on a server without settings; changed values, another person's
+   press and a control of another plan are refused. _A person notices:_ nothing.
+   +200 −900.
+7. **One function decides who reads source.** First take over the text of the
+   rulings of 2026-12-22 into `docs/plans/`: it is on a local branch. Then
+   `readable_revision`, with every revision `Unknown`: the answers stay as
+   today, except that a visible instance of the pattern replaces "the page has
+   loaded the plan". Remove both arms in `routing.rs`, `current_delivery` and
+   `can_read_lineage_source` as checks. _Tests:_ `server/tests/source.rs`,
+   `files.rs`, `cf/tests`: a reader with `cf` reads source, lock and debug
+   section of a pattern in use; an unused pattern only an owner; a stranger, a
+   removed member, a member's agent and a session with a limit get the bytes of
+   an unknown hash. _A person notices:_ `cf` and "New room" work for a member.
+   +250 −250.
+8. **Revisions have a label.** Items 1 to 3 and 7 of the target: the class in
+   the admin log, branch log and release material; the test of all readers at a
+   save, merge, follow, invitation, new member and restore; the join at
+   services, other spaces and senders; the owner's press. Then `bounded` goes
+   from `source_request`, `permits_save` and `save_recorded`. Until change 9 an
+   agent without a limit saves as `Unknown`, and a shared space refuses a
+   narrower save with the reason `label`. _Tests:_ `source.rs`: an agent limited
+   to the space saves, and Ben gets it; an agent limited to Ada saves in Ada's
+   private space, and an agent with a public limit gets nothing; a second save
+   of equal text keeps the label; two worlds that differ in one word of
+   restricted text give equal bytes to Ben in source, plan, description, rows,
+   compiler message, receipt, history, search and the result of a call. _A
+   person notices:_ an agent repairs a pattern without a press. +1,300 −250.
+9. **Drafts and "Update for Family".** The branch of one author
+   (`directory/branch.rs`) and the control, a declared release (plan 3, change
+   4). The press binds the digest of the source, the revision it replaces and
+   the readers. What the agent read comes from the harness's record of the run.
+   The person's clause for an agent without a limit starts here. _Tests:_
+   `branch.rs`, `runtime/shell`: the press installs for all; after a change of
+   source or readers it asks again; another owner, an agent and Ben neither see
+   nor release the draft. _A person notices:_ the question. +700 −100.
+10. **Adding people, publishing, following.** Items 5 and 6. The signed act of
+    plan 10 carries the revisions that it releases. `follow/exchange.rs` asks
+    `readable_revision`. _Tests:_ `space_admin_wire.rs`, `exec/tests/follow/`:
+    Ada invites Ben, the control names her diary, and Ben reads the source;
+    without the release nobody is added (so it is from change 8 on); a release
+    for members reaches no space with another reader. _A person notices:_ one
+    more line when they invite. +500 −100.
+11. **A restored value keeps its author.** `Action::Restore` keeps the recorded
+    evidence, joins today's limits as now, and tests that evidence against
+    today's requirements. A row that does not meet them, or a statement that
+    only its issuer may write (DATA-57), stays as it is and is listed in
+    `RecoveryReport` and `UndoReport`; the rest is restored. `Input::author`
+    goes. _Tests:_ `store/tests/history.rs`, `exec/tests/space_admin.rs`: Ada
+    restores a chat, and Ben's messages are Ben's; one entry that fails is
+    named; a person who may not restore changes nothing; a value that never had
+    an author gets none. _A person notices:_ restoring works for a chat. +250
+    −150.
+
+**Order.** 1 to 5, 7, 11 and the first part of 6 need nothing and can run at the
+same time; 7 follows labs#11075. The second part of 6 needs plan 7, change 3. 8
+needs 7, `Space(S)` of plan 2, change 1 of plan 3, changes 1 and 2 of plan 8,
+and the CFC text. 9 needs 8. 10 needs 9 and plan 10, change 2.
+
+## Stored data and running clients
+
+- A revision without a stored label is `Unknown`. No rewrite.
+- `release_succession`, the column `plan_history.statement` and
+  `Mutation::Succession` stay readable in files and logs and are ignored.
+
+## Cost
+
+Change 8 adds one label check to each delivery of a plan and one check for each
+reader to a save, and nothing to rows. Measure the time and processor time to
+load a room with 200 lineages, and to save in a space with 1,000 members.
+
+## Risks
+
+- **Text of a plan leaves by a way that change 8 forgot.** Add each new way to
+  its test with two worlds.
+- **Equal text with two labels.** A cache by hash must not answer for a revision
+  that the viewer may not read. The server calls `readable_revision` first.
+- **An agent that states no limit** needs a press in a shared space from change
+  9 on. The harness and `cf` state the space as the limit for work in it.
+
+## Specification
+
+- CFC §18.6.2 and a new section "Stored program text", before change 8. LIFE-19
+  and LIFE-24 change with 11; ask there whether kept evidence needs a ruling.
+- Withdrawn: LABEL-97, CLIENT-70, FOLLOW-37, SHARE-16, D41, and the trust
+  statements in PLAN-59. FOLLOW-36, 38, 56 to 58 and D42 keep what data can
+  name: the handlers of a field and the verbs of a delegation.
+- Without a setting: LABEL-92, LABEL-112, SPACE-10, SHARE-4, SHARE-14, CALL-15.
+- Source: LABEL-96, LIFE-59, FOLLOW-7, and three new LABEL requirements. The
+  number LABEL-112 in the text of the rulings is taken. LIFE-72 stays.
+- `EXPERIMENTAL_OPTIONS.md`, `cf.md`, `server/README.md` and module 16.

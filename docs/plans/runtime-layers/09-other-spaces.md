@@ -1,0 +1,271 @@
+# What works in one space works between spaces and between servers
+
+A person can press a button that adds an order to the bakery's list and to their
+own, attach a photo, and use a list that another server stores. Each space
+commits by itself, and a server can be away; nothing else differs. This carries
+out statements 4, 8, 11 and 12 of the guide for every connected server. The last
+section says what is missing to connect servers that do not know each other.
+
+**Assumes:**
+
+- **A server that a person opens may speak for them, in their own role, at any
+  other server.** Labels hold only on a server that respects them. So its
+  operator, or somebody who broke into it, can read what the person can read
+  elsewhere. "The decision about servers" shows the alternative.
+- One rule for time: an answer from a server counts for one day, and what a
+  person signed counts as long as their sign-in (30 days,
+  `session/chain.rs:44`). With shorter times, rules stop sooner.
+- The calling space commits first, and a refusal by the other space does not
+  take back the rest. Otherwise change 2 stores the caller's writes with the
+  calls, and a server that is away also blocks the person's own list.
+
+## Today
+
+Paths start in `runtime/core/server/src/` unless they name another crate.
+`calls.rs` is `directory/application/event/calls.rs`.
+
+**Calls.** `make_call` (`calls.rs:980`) commits a row in `outgoing_calls`.
+`deliver_along` (`directory/calls.rs:110`) takes the turn of the called space,
+`receive_call` (1152) runs the verb as an event of its own, and `settle_call`
+(1469) records the outcome.
+
+**Reads.** From another server, `peer_protocol/` sends images of exports over
+`cf-peer/1`. An image counts for 15 seconds (`LEASE`, `consumer/images.rs:36`).
+As evidence, `forwarded` (`interconnect.rs:751`) sends the client's signed
+`open`. It names the server it was opened on and the receiver's authority, so it
+counts only inside one authority, and it has no end.
+
+_Build_: infrastructure is missing. _Remove_: no label requires the restriction.
+
+| What | Where | Today | Kind |
+| --- | --- | --- | --- |
+| Two calls, or a call and a write | `calls.rs:423` | Refused | build |
+| Call from a rule, a response or a branch | `calls.rs:453` | `policy` | build |
+| Argument with a reference, file or vector | `portable`, `calls.rs:326` | `policy` | build |
+| Call of an agent or a device after a restart | `limited`, `calls.rs:1197` | `unavailable` | build |
+| Call to a verb that asks for a signed act | `calls.rs:1240` | `evidence` | build |
+| Any call to another server | `hosts`, `calls.rs:1707` | `not-found` | build |
+| Handler reads a value of another server | `project_remote`, `application/compose.rs:929` | Withheld | remove |
+| Role at another server | `peer_protocol/evidence.rs:96` | At most `reader` | remove |
+| Rows, parameters, a record with one failed field from another server | `directory/remote.rs`, `peer_protocol/stream.rs` | Nothing | build |
+| File of another space on a page | `fetch_from`, `directory/files.rs:376` | Needs a role in the file's space; never from another server | remove, build |
+| Storing a file of another space | `store/src/binding/files.rs:47` | Refused at commit | build |
+| Home on another server | `load_home`, `directory/create.rs:2296` | `busy` for the whole page | build |
+| Rule that reads another server | `directory/routing.rs:2530`, `2602` | Never runs | build |
+
+## Target
+
+**One mechanism for calls.** A call is an event of its own in the called space,
+run by `run_event` (plan 5) with the checks of a direct call. Within one space
+it joins the caller's commit. Otherwise it goes through `outgoing_calls`, and
+only `deliver_along` knows whether the next step is a turn or a message. A call
+carries the person's statement, the verb, the arguments with their labels, the
+key of the retry, the signed acts for the called space, and the count of steps,
+but not the caller's instance or space.
+
+**One mechanism for reads.** Pages, handlers, rules and agents read exports with
+their labels, from a local cut or from an image. A handler or a rule stores what
+it reads, so it takes only an image renewed within `LEASE`. Otherwise it asks
+again, waits five seconds at most (XSPACE-66), and then answers "unavailable". A
+page shows an older image with its time.
+
+| Step | What is stored | What the person sees |
+| --- | --- | --- |
+| 1. The handler runs | Its writes and a row for each call, in one commit. If a check here fails, nothing is stored or sent | Their own list changes. The button is ready again, and the order reads "Waiting for the bakery" |
+| 2. Each call runs | One commit in each space. Calls to one space run in the order of the handler, the second also if the first is refused. Spaces do not wait for each other | The bakery's list changes |
+| 3. An answer arrives | The receipt of that call | "Ordered", or "The bakery: closed today" |
+| A server is away | The row waits, for one day | "Waiting for the bakery's server". The rest of the page works |
+| The day has passed | The receipt says `expired` | "We don't know whether the bakery got this", or "Nothing was sent" if no attempt was made |
+
+The state is data of the caller. A call in a handler returns a receipt with
+`pending`, `error` and `result`, as `once` does in a view. The handler can store
+it: `orders.push({ cake, sent: bakery.order({ cake }) })`. If a handler ignores
+the receipt, the pressed control shows a refusal, as today.
+
+**Who asks.** One statement replaces both forms of `ViewerEvidence`:
+
+```rust
+/// Signed by the key of the session.
+struct CarriedSession {
+    signed_in: MlDsa65Did,       // every delegation names this server
+    through: Option<MlDsa65Did>, // the server that presents it; none: the page
+    at: MlDsa65Did,              // the server that receives it
+    space: Option<SpaceId>,      // none only where `at` is `signed_in`
+    until_ms: u64,
+    signer: SignedBy,            // the key, its delegations, the signature
+}
+```
+
+The receiver checks that `at` is its own key, that the connection has proved the
+key `through` (the session's key if there is none), and that every delegation
+names `signed_in` and ends no earlier than `until_ms`. It then opens an ordinary
+session with the person's own role. If the bakery's page reads a third server,
+`through` is the bakery's server. Without `through`, a page opens a session at
+another server itself (plan 12, change 6).
+
+**What was pressed.** The statement is no evidence of a press. A press on the
+caller's page counts for that page and is not forwarded. An act that changes who
+may use a space ("Invite Ben to Family as editor") is signed by itself, as the
+`SignedAct` of plan 10: the act, the space, the event and an end. `outgoing`
+adds it only to calls into the space that it names. That space checks the
+signature with the same key, compares the change with the act, and records the
+act as used. A server in between can withhold it, but cannot use it for another
+space, person or role, or twice.
+
+## The decision about servers
+
+One function answers it, on the server that gives a value or runs a call:
+
+```rust
+/// May this server talk to `server` at all? The operator's block list.
+fn admits_server(server: &MlDsa65Did) -> bool;
+```
+
+This is the decision about a whole server (statement 4 of the guide). It is
+asked before a value is sent to any server and before a call from one is run,
+also for servers of the same operator. Nodes of one deployment have one key and
+are one server. No other code compares servers. **The default answer is yes,**
+unless the operator blocked the server.
+
+**The alternative: values that not everybody may read go only to servers that
+the deployment, or the person, named.** The function then also needs the label
+and the person. It asks the kernel whether everybody may read the label
+(`is_public`, `kernel/src/dictionary.rs:321`), and looks in the configuration
+and in a list of the person. Change 6 grows by that list and a page (+250). On a
+friend's page, the bakery's private list reads "The bakery does not send this to
+friend.example", with a link to the bakery's own page. Ana allows it there once,
+with a press that the friend's page cannot make. Rules and agents wait for the
+same press. This stops a server that nobody named, but not a named one that
+somebody broke into. People have to judge a server by its name.
+
+**What limits the damage in both cases:**
+
+- The statement names both servers and one space. So a server that kept Ana's
+  statements reaches only the spaces that Ana used through it. The client signs
+  all that a page needs at once, without a question. The one cost: if a rule or
+  an agent reaches a new space while no page is open, it waits until the person
+  returns. With a statement for a whole server, it waits only for a new server.
+- It ends with the sign-in. The server that gives the value tests it at each
+  renewal and each call. Signing out ends it earlier only if the first server
+  passes that on.
+- [Later](#later), that server records every use, and the person can stop one.
+
+## Changes
+
+Tests are in `server/tests/`. Sizes are estimates. 10 can start now, and 1 after
+change 6 of plan 13.
+
+| Change | Needs | Lines | Tests | A person notices |
+| --- | --- | --- | --- | --- |
+| 1. One test, five places | Change 6 of plan 13 | +120 | It is the test | nothing |
+| 2. Several calls, and calls with writes | Change 4a of plan 5; signed acts: change 2 of plan 10 | +600, −250 | `support/cross_space_verbs.rs`: two boards and a write, the second refuses; a restart after each step; the same event twice; after stops at random, each call has one receipt; a person without access to the second board learns only "not found"; an act for one space is refused in another | "Order" fills both lists |
+| 3. Calls that no open page makes | 2 | +350, −200 | A waiting call by an agent runs after a restart, and is refused if the delegation was revoked; a rule calls a board once | A reminder reaches the family list |
+| 4. References and vectors as arguments | 2 | +300, −80 | A reference that returns equals the original; a person without access to the target sees "not found" there | A page can be shared by a button |
+| 5. Files | 2, the release of plan 3 | +450, −120 | Ana posts a photo from Home to a group, and Ben, who has no access to that Home, sees it; a photo that is not released is refused | Attaching works |
+| 6. The statement and the decision | The ruling below, changes 1 to 4 of plan 2; the router, in another repository, changes first | +400, −300 | `peer_protocol.rs`: another receiver, presenter or space, an ended statement and a changed byte are refused with equal bytes; an owner has an owner's role | nothing yet |
+| 7. Calls to another server | 2, 6 | +650, −100 | The connection ends before the call, the answer and the settlement; the space moves in between; a server sends a signed act a second time, and is refused | Ordering from a bakery on another server works |
+| 8. Complete reads | 6, plan 1, changes 7 and 8 of plan 5 | +650, −400 | The reading rows of the first table; a removed reader sees nothing after the renewal; a handler does not store a value older than `LEASE` | Totals and photos work with a list on another server |
+| 9. Rules that read another server | 8, labs#11112 | +300, −150 | The source changes while nobody is there; a restart in between; the creator loses access, and nothing runs | A rule runs while they are away |
+| 10. Remove the unused part of the old protocol | nothing | +50, −9,000 with tests | The tests of following stay green | nothing |
+| 11. A handler creates a space | 2, change 3 of plan 10 | +300, −1,000 | "New room" makes the room, invites Ben and lists the room; a restart after each step makes one room | One press instead of a dialog with seven steps |
+
+1. This change uses `places` of plan 13, change 6, and adds what it lacks: two
+   nodes of one deployment as a fifth place, and the list of the rows of the
+   first table that fail. Later changes empty the list.
+2. `run_event` returns `Vec<Outgoing>`. `outgoing_calls` gets an `ordinal`, also
+   in its unique key. A called verb may call on; the count of steps (VIEW-70)
+   ends a circle. Receipts stay for two days, because the clocks of two servers
+   differ. Changes to the tab still wait for the answers (`Edits`,
+   `calls.rs:71`), so a refused text is not lost.
+3. `outgoing` accepts every `Input`. A rule's call runs as the creator of its
+   instance, and a merge sends the calls of a branch. `Call` stores the signed
+   `open`, and `receive_call` verifies its delegations again. Remove `makers`
+   and `limited`.
+4. A translation replaces `portable`: a handle becomes `ExternalInstance`, and
+   in its own space a handle again. A reference to a row stays "not supported
+   yet", because it names a relation of the caller's plan.
+5. Before `receive_call`, `deliver_along` copies the bytes into the called space
+   (`store_file`), and the stored `BlobRef` names that space. In `fetch_from`,
+   remove `sent_from` and the role check: the value's label decides.
+6. The server asks the client for the statements that an evaluation lacks.
+   Inside one deployment the signed `open` is enough. Add `admits_server`.
+   Remove `capped_at_reader`, `ReadRole`, `ForwardedSession` and
+   `SignedReadProof`.
+7. `cf-peer/1` gets messages for calls, answers and files, on a stream of their
+   own. `deliver_along` sends the call where it now takes the turn. Remove
+   `hosts`: a space that no server is known to have is "not found", any other
+   waits.
+8. Remove `Pass::display` and the withheld instances. Rows go with a label each,
+   a record states each failed field, and `Watch` accepts arguments. An image
+   that cannot be renewed stays on the page for one day; one whose renewal is
+   refused goes at once. `load_home` delays only what needs Home.
+9. `rule_sources` keeps sources on other servers, and `remote_changed`
+   (`directory/remote.rs:627`) evaluates the rule with the creator's statement.
+   When that ends, the creator sees "Sign in to continue". A rule on one server
+   needs no statement (`application/event/issues.rs:662`) and goes on.
+10. Following needs only the releases and their source from `peers/`. First move
+    `Failure`, `Missing`, `Key` and `Outcome` from `exec/src/remote/` to
+    `peers/`, which use them. Then delete `directory/federation.rs`,
+    `exec/src/remote/`, `exec/src/mirror/`, `exec/src/across/read.rs`, in
+    `peers/` the files `membership`, `topology`, `watch`, `proxy` and
+    `federation`, `RuleWatch` in `directory/catalog.rs`, their arms in
+    `follow/exchange.rs`, the fence check (`application/event.rs:3418`), and
+    their tests `server/tests/two_servers.rs`, `d51_cross_server.rs` and
+    `exec/tests/remote_mirror.rs`.
+11. `createSpace(root)` replaces the steps in `lib-shell/src/row/space-run.ts`
+    and `shell/src/row/space-act.ts`. It signs the genesis with a new key, which
+    it discards, and returns the reference. The genesis is the first row for the
+    new space in `outgoing_calls`, so later calls wait for it, and a repeated
+    `create` changes nothing (SPACE-7). It needs no press, because nobody else
+    gets access.
+
+## Stored data, clients and cost
+
+- Waiting rows of `outgoing_calls` count as ordinal 0 when 2 is installed. A
+  server delivers them before it installs 3, or ends them. An open page needs a
+  reload after 6, and all servers need 6 before a client does.
+- A call into another space takes three commits, as now, and a further call adds
+  none in the caller. Another server adds one round trip. Measure both with 25
+  ms of delay (T-XSPACE-12), and the processor time.
+
+## Risks
+
+- _A server that somebody broke into_ can read and call as each person who has a
+  statement there, in the spaces that the statements name. While a person has
+  its page open, it delivers the script that uses the session's key. So it can
+  sign statements, presses and acts for all that the sign-in covers. Only a
+  narrower sign-in limits that.
+- _Double orders._ The button is ready while the bakery's server is away. The
+  page has to show the waiting order, or a person presses again.
+
+## Specification
+
+- `12`: replace XSPACE-67 to 70 by the table of steps, and XSPACE-17 by
+  `CarriedSession`. In XSPACE-66 a handler reads images. Remove XSPACE-20, 33 to
+  36 and 62 to 64.
+- `10`: EFFECT-56 and EFFECT-59 lose the condition on the file's space. `20`,
+  CALL-8: an event settles with its own commit, and each call has a receipt.
+  `21`, SPACE-4: a handler can create a space.
+- `22`, IDENT-30: "A session also counts at another server if every delegation
+  names the server where the person signed in, and the session's key signed a
+  statement that names the receiving server and who presents it."
+- **CFC ruling needed** (module 12, "A viewer's proof presented by a consumer
+  server"): "Such a statement is evidence of the acting principal. It carries
+  the session's limits and no evidence of an intent."
+
+## Later
+
+**A list of uses** (about +250), when a person asks what happened with their
+sign-in. The server that gives a value records each use. The person sees
+"friend.example read this for you, today 14:05" and "Stop" there, and in Home,
+which reads the records like any export.
+
+## Not in this plan: servers that do not know each other
+
+A link to a board on such a server reads "not supported yet" and opens that
+server's own page. Missing are: the authority under which a reference arrived,
+stored as a hint (ADDR-5 changes); a connector in `bin/cf start` that reads the
+server description there (CONN-3); and a proof of which server holds a space,
+because otherwise any server could claim that somebody is a member. The genesis
+names no server and its key is discarded (SPACE-1), so an owner has to sign
+that. Then following uses the same connection, and the rest of `peers/` goes.

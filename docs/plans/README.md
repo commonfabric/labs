@@ -10,10 +10,10 @@ a record: archive it to `docs/history/plans/` following the procedure in
 
 ## Current plans
 
-- [Bring the runtime in line with its layers](runtime-layers.md) lists where the
-  code and the specifications differ from
-  [Runtime layers](../development/runtime-layers.md), in the order in which to
-  repair them.
+- [Bring the runtime in line with its layers](runtime-layers/README.md) holds
+  fifteen plans for the places where the code and the specifications differ from
+  [Runtime layers](../development/runtime-layers.md). Its overview gives the
+  order of the pull requests, the open decisions and what to check first.
 - [Benchmarks for the Rust runtime](benchmarks.md) ranks the benchmarks to
   build after the switch and says how they run, how their timings stay
   comparable, and how a slowdown fails a check.

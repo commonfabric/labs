@@ -1,0 +1,258 @@
+# Any pattern can invite somebody, and one press on what it shows is enough
+
+An owner presses "Invite" on a control that shows "Ben · can read and change ·
+Family", in whatever pattern draws it, and Ben is a member. No dialog with
+identifiers follows. The sidebar shows Home, with a person's spaces, invitations
+and members. A stranger can send an offer to a person's Home, because its
+pattern declares that anyone may. This carries out statements 4, 6, 8, 9 and 12
+of the guide.
+
+**Assumes:**
+
+- A declared control in a pattern's own template is a trusted surface, also for
+  giving access (plan 3 assumes it for releases). If only some patterns may
+  invite, change 2 needs a list of them, and the rest stays.
+- A Home can have other members, as CFC §3.6.4 says. If not, the `is_home` tests
+  in `SpaceInstance::check`, `issue`, `preview` and `redeem_digest` stay. They
+  go only after changes 1 and 1b of plan 13: until then, a second reader could
+  read the thirteen lists that Home declares as private.
+
+## Today
+
+Paths are in `runtime/core/` unless they start with `shell/`, `lib-shell/` or
+`client/src/`, which are in `runtime/`, or with `patterns/`.
+
+**The space instance** (`exec/src/space_instance/`) holds the members and has 20
+verbs (`SPACE_VERBS` in `store/src/schema/admin.rs`). No pattern's handler can
+call them (LANG-125, SPACE-21). `SpaceInstance::invoke_in` decides:
+
+| Verb | Role | Evidence today |
+| --- | --- | --- |
+| `grant`, `revoke`, `invite`, `recover` | owner | the second kind |
+| `delete` | the only owner | the second kind, or none for a space that nobody else can read, from the person's own key (SPACE-26) |
+| `withdraw` | owner | none, but an agent is refused |
+| `leave` | an entry of one's own | none, but an agent is refused |
+| `redeem` | none | none, but an agent is refused |
+
+**Two kinds of evidence.** A press in a pattern gives `Authority::Reviewed`
+(`protocol/src/interaction.rs`), which `verify_gesture`
+(`server/src/directory/gesture.rs`) compares with the template and the values
+delivered. The second kind, `Authority::Space(1 | 2 | 3)` for shell, terminal
+and native, signs a verb and a digest of its arguments. `Live::signed_space`
+checks it, and `review_nonces` lets it count once. Nothing records what was
+displayed.
+
+**What a person sees.** A pattern draws `cf-space-act` with an act and the name
+of a "result verb". The shell opens its own dialog with 32-byte identifiers,
+performs the act, and then sends the result verb. If it stops in between, the
+space and the pattern's rows differ until a run that Home stores is resumed.
+`cf-principal-input` accepts only a typed identifier.
+
+| Where | What |
+| --- | --- |
+| `shell/src/row/members.ts`, `?panel=members` | List, grant, revoke, invite, withdraw, link |
+| `shell/src/row/space-act.ts`, `lib-shell/src/row/space-run.ts` | The dialog, creating a room in seven steps (shown as JSON), resuming |
+| `shell/src/row/panels.ts` (`populateSidebar`) | Spaces, leave, offers, pending runs, "Acting as" |
+| `shell/src/row/directory.ts`, `membership.ts`, `leave.ts` | Home's verbs by name, and two relation numbers of Home's plan |
+| `shell/src/row/join-link.ts` | Preview and join. The secret of a link never enters an event journal |
+| `mintPersona` in `lib-shell/src/row/connection.ts` | Creates a persona and a public profile space |
+| `client/src/boot/history.ts` | "Recover space to this point" |
+| `cf space …` (`cf/src/args.rs`, `client/src/calls.rs`) | All verbs, with "Type yes to confirm" for five |
+| `patterns/system/`: `loom`, `profile`, `home`, `fabrichat/main`, `fabrichat/manager` | Nine uses of `cf-space-act` |
+
+Home's page also lists offers and spaces, without buttons for them.
+
+**`sender`** is a fourth role, below `reader`. A verb declares it with
+`AdmitsSender<T>`, and the space needs an entry `everyone: sender`. No code in
+the shell or in `cf` adds that entry to a Home, so "Send offer" to a stranger
+fails. The role has its own read rule (`sender_may_read_row`, because a row of
+the space has an empty label today), its own write rule
+(`check_sender_write_owner_readable`), and tests in five more places. After
+change 1 of plan 5, two verbs need it: `offer` in Home, for strangers, and
+`join` in Loom, for readers.
+
+## Target
+
+**Members are data with a declared evidence.** The relation of members asks for
+the role `owner` and a press that names the act, as CFC §3.6.3 does. The kernel
+gets one function for all callers:
+
+```rust
+enum Act {
+    Give   { space: Id, to: Subject, role: Role },
+    Take   { space: Id, from: Subject },
+    Invite { space: Id, terms: Terms, id: Id, secret: Option<Digest> },
+    Delete { space: Id },
+    Leave  { space: Id },
+}
+/// What a `cf-access` in the pressed control showed, or what a person
+/// confirmed on a command line. Signed by the key of the session.
+struct SignedAct { act: Act, event: Id, until_ms: u64, signature: Vec<u8> }
+
+fn permits(change: &Act, role: Option<Role>, shown: &[SignedAct])
+    -> Result<(), Refusal>;
+```
+
+The change has to equal an act that was shown. The role is looked up at commit,
+as it was before the event. `review_nonces` records a used act in the commit of
+the change until the act ends, so a server that forwards it cannot send it
+again. It ends after one day, because a call may wait that long (plan 9).
+
+**What the control shows.** One component of the library, `cf-access`, draws one
+act, on a background of its own with readable colors. The compiler and the
+verifier require that each disclosed value of the type `Access` is the `value`
+of one `cf-access` inside the control.
+
+| Part | How it is drawn | Not enough |
+| --- | --- | --- |
+| Person | The face and name of labs#11033, from the viewer's own names or a proved profile. Otherwise "Not known to you" and the last six characters | A name in the pattern's own text |
+| Role | "can read", "can read and change", "can do everything, also remove you" | `writer` |
+| Space | The viewer's own name for it, otherwise its title | An address |
+| Audience | Fixed: "and everything already in it" | |
+| Link | "Whoever opens the link, up to 20 people, until Friday" | |
+| Other acts | "Remove Ben from Family", "Leave Family", "Delete Family, for all 5 members" | |
+
+Whether a press counts is the rule for every press (change 3 of plan 3): the
+component that names the act is inside the pressed control, and everything
+inside the control is visible, uncovered and unchanged for a short time before
+the press. A control may hold several acts.
+
+**How an act gets its person, role and space.** They are ordinary values.
+`cf-person-input` (labs#11033) finds a person by name or address and gives a
+`Principal` when one is picked. If nobody matches, the pattern offers a link.
+The space is a reference to any instance in it, or the pattern's own space.
+
+`space()` and `space(ref)` give a handler the verbs, as in
+`space().give(access)`. In one space the handler's other writes are in the same
+commit. The spellings are placeholders.
+
+**Evidence, whoever sends the event:**
+
+| Act | Needs |
+| --- | --- |
+| `give`, `take`, `invite`, `delete`, `leave` | The press that showed it, or the command that a person typed and confirmed in `cf`. An agent prepares it, and the person presses once (plan 7). The exception for a space that nobody else can read (SPACE-26) goes with plan 8 |
+| `redeem`, `withdraw`, `recover` | Nothing. The role decides, and an agent may do it within its delegation. `recover` changes no member (SPACE-9), and a further recovery undoes it |
+
+**A link** works as today. `cf-access` makes the secret and the identifier when
+the person presses, the signed act carries the digest, and the server stores
+only that. `invite` takes both from the signed act, so the pattern never sees
+the secret. The page shows the link once. To share again, the issuer makes
+another one. `redeem` in a handler takes an invitation that names the person. A
+link opens the shell's join page, so its secret enters no event journal.
+
+**Who may send to a verb.** A verb declares `"anyone"`, `"reader"` or `"owner"`;
+without that, the role follows from its writes. What arrives has the readers
+that the field declares: for an offer, the members of this space or the person
+who sent it. The limits on number, size and rate stay.
+
+**What no longer exists:** see "Removed" below. Creating a space in a handler
+belongs to plan 9. Until then `space-run.ts`, `cf-space-act` for creating, and
+Home's `protocolRuns` stay.
+
+## Changes
+
+| Change | Needs | Lines | Removed | Tests | A person notices |
+| --- | --- | --- | --- | --- | --- |
+| 1. Draw a person, a role and a space | labs#11033 | +650 | nothing | In the browser: a name in the pattern's text does not change what `cf-access` draws; an unknown person reads "Not known to you"; a theme variable and an inherited color change nothing | Names where they now read identifiers |
+| 2. One check for an act | Changes 1 and 3 of plan 3 | +600, −400 | `ReviewEvidence`, `SpaceProof` | `exec/tests/space_instance.rs`, `server/tests/space_admin_wire.rs`: another person, role or space is refused; a server that forwarded an act sends it again after a `take`, and is refused; a writer is refused with the reason `role`; `leave` without evidence is refused with `evidence`, from a person and from an agent; an agent redeems | "Leave" says what they leave |
+| 3. Handlers call the space | 1, 2, change 4a of plan 5. For another space, change 2 of plan 9; for another server, its change 7 | +1,000, −400 | The result verbs of `loom`, `profile` and `fabrichat/main` | With the place as a parameter: Ana invites Ben with one press, and Ben reads the space; in one space the roster row is in the same commit; Mallory presses the same button and nothing changes; a handler that gives another role than shown is refused with its roster row; a handler writes to a room and leaves it | "Invite", "Remove" and "Leave" are one press |
+| 4. The sidebar shows Home | 3, change 2 of plan 9, changes 1 and 3 of plan 12 | +1,000, −3,000 | `members.ts`, `leave.ts`, `membership.ts`, the lists in `panels.ts`, and in `space-act.ts` and `cf-space-act` every act except creating. `directory.ts` keeps `spaces`, `recordSpace` and `personas` | Those of `row-members.test.ts` and `row-shell-directory.ts` as pattern tests in `patterns/system/home/`. In the browser, also 390 pixels wide: another pattern than Home accepts an invitation; Home's server stops, the last list appears and opens a space, and "Try again" works; another person on the same browser does not see it; a link from before the change works | One list instead of two, and people with names |
+| 5. `sender` ends | Changes 1 and 2 of plan 2, change 1 of plan 5, changes 1 and 1b of plan 13, change 5a of plan 11; not 1 to 4 | +450, −900 | `space_instance/sender.rs` except the queue's shares, `project_sender`, `Role::Sender`. The settings `sender_role` and `invitation_by_secret` go with change 5 of plan 11 | T-SHARE-9 and T-SHARE-10 without an entry in the members: Ana reads Mallory's offer; Mallory reads their own offer and not Ben's, nor a count; a stranger's `join` in Loom gets "not found"; a verb without the declaration answers as if the space did not exist | An invitation by name arrives |
+
+1, 2 and 5 can run at the same time.
+
+1. **Draw.** `cf-access` in `runtime/ui`, `compiler/src/table.rs` and
+   `verify/src/plan/sections.rs`. The shell gives the `people` option of
+   labs#11033 a source: the viewer's own names, and the profiles that prove
+   their person.
+2. **Check.** `Review` in `protocol/src/interaction.rs` carries the acts of the
+   pressed control, and `signed_slice` compares them with the server's own view.
+   `Authority::Space` keeps its name and carries a `SignedAct` in place of the
+   digest; the shell's dialogs and `cf` sign it. `invoke_in`, `set_member` and
+   `invite` (`store/src/space.rs`) take a permitted act. `leave` needs one:
+   `leave.ts` asks, and `cf space leave` confirms like the other five. `recover`
+   needs none. Change 3 of plan 8 removes `acts_for`, before or after.
+3. **Call.** `space()` in the compiler, and the space as a participant in
+   `prepare` (`application/event.rs`) and in `application/event/calls.rs`. A
+   call to another server carries the signed act. A commit that changes members
+   also writes the restore journal, as `receipts.rs` does for `guarded` verbs.
+   The view `changes` names the pattern that sent the act. Convert `loom`,
+   `profile` and `fabrichat/main`. A control in an embedded pattern needs change
+   1 of plan 12.
+4. **Sidebar.** Home's page gets "Accept", "Dismiss" and "Leave", and for each
+   space a page "People" that reads `members(ref)` and offers `cf-access`
+   controls. These are ordinary patterns that an author can use elsewhere.
+   - The shell mounts Home's page in the sidebar, on a phone in the same drawer
+     as now. When Home is the open page, there is no sidebar.
+   - If Home cannot load, the sidebar says why, with "Try again" above the last
+     list that this browser received, as links with the time. The shell keeps
+     that list in `localStorage`, one for each person.
+   - `?panel=members` opens "People" in Home. `join-link.ts` stays, so every
+     link that was sent works, and its page draws the space, the role and the
+     inviter with `cf-access`.
+   - The shell keeps switching to a persona, because who signs is a matter of
+     the session. Home may list the personas.
+5. **Sender.** `AdmitsSender` becomes the declaration under [Target](#target) in
+   `compiler/src/types/annotations.rs`, and the plan's `owner_handlers` and
+   `sender_handlers` become one table. Home's `offer` declares `"anyone"`,
+   Loom's `join` `"reader"`. `routing.rs` admits a person without a role for
+   `redeem`, an invitation's preview, a verb that declares `"anyone"`, and a
+   subscription to an instance that has one. `resolve` gives that person the
+   views of the instance, and the kernel's ordinary check delivers only rows
+   whose label names them, because every other row carries `Space(here)`. No
+   test of a role remains in the read path. Everything else keeps the answer of
+   a missing space, in equal bytes. Remove the `is_home` tests in
+   `SpaceInstance::check`, `issue`, `preview` and `redeem_digest`
+   (`exec/src/space_instance/verbs.rs` and `invitations.rs`). Change 1b of plan
+   13 has to have run on every Home before this change is deployed: after the
+   first stranger's offer a Home has two writers, and 1b then leaves its old
+   rows as they are.
+
+## Stored data and running clients
+
+- Links and invitations keep working.
+- Entries `sender`: dropped when the space opens. A stored plan with
+  `sender_handlers` is read as `"reader"`, so no old verb opens to strangers.
+  Home accepts offers from strangers after its next update. From then on, a
+  space whose owner admitted one sender receives from everybody.
+- Joins and leaves that Homes record as unfinished: 4 lands when none are left
+  on the deployments that exist.
+- Pages from before 2 have to reload before they can change members.
+
+## Cost
+
+- One lookup of the role and one signature check for each act.
+
+- Every page also opens Home, where the shell now reads several of its views: on
+  a phone when the drawer opens, elsewhere after the page is drawn. Measure both
+  with 200 spaces, and "People" with 200 members.
+
+## Risks
+
+| What could go wrong | What prevents it, or shows it |
+| --- | --- |
+| A pattern hides the act, covers it, or swaps the person just before the press | Change 3 of plan 3, for every press. The words on the button stay the pattern's |
+| Mallory names a profile "Ben" | The face shows that the viewer does not know this person. The finder lists people whom the viewer knows first |
+| A pattern gives access that was not shown | `permits` compares each change with the acts shown, at commit |
+| A page makes a person join a space to which they were invited by name | Allowed. The person can leave |
+| A program that has the session's key signs an act that nobody saw | The server cannot tell. After 4 the browser signs `Authority::Space` only to create a space or a persona, and a test of the bundle checks that |
+| Two owners remove each other | One stays. The check for the last owner is unchanged |
+| An open verb fills a Home | The limits on number, size and rate |
+| A restore brings a removed member back | Change 3 writes the journal. `d52_restore_journal.rs` gets an event of a pattern |
+
+## Specification
+
+- Module 21: SPACE-10 loses `sender`, and SPACE-13 its rule for a Home. SPACE-17
+  and 18 say "a press that showed the act". SPACE-19: `leave` needs it too.
+  SPACE-21 allows a handler to change members through `space()`. SPACE-25
+  describes `SignedAct`. An owner's follows move from the evidence to "People".
+- Module 23: SHARE-14 to 18, 22 and 24 (one event instead of a run, except for
+  creating a space), T-SHARE-7, 9, 10 and 14.
+- CLIENT-93 describes `cf-access`. LANG-125: `space()` in a handler, and who may
+  send to a verb. LIFE-24: a recovery needs the role alone.
+- CFC §3.6.3 has the rule. Two additions. (1) "`AddMemberIntent` comes from a
+  press on a control that displayed the person, the role and the space. It
+  covers one change of that space, with access to what is already there.
+  Removing a member, leaving and deleting have an intent of the same form." (2)
+  "An event may be admitted from a principal without a role, if the receiving
+  code declares it. What it writes has the readers that the field declares."
