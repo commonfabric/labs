@@ -4186,6 +4186,14 @@ fn code_that_uses_too_many_values_is_refused_at_its_line() {
                 String::new(),
                 format!("{{add({arguments})}}"),
             ),
+            3 => (
+                String::new(),
+                String::new(),
+                format!(
+                    "{{s.xs.filter(x=>[{}].includes(1)).map(x=><li>{{x.n}}</li>)}}",
+                    numbered(count, ",", |k| format!("s.f{k}+x.n"))
+                ),
+            ),
             _ => (
                 String::new(),
                 format!("const save=handler<void,Input>((_,s)=>{{{handled}}});"),
@@ -4203,9 +4211,10 @@ export const App=pattern((s:PatternState<Input>)=>({{[UI]:<ul>
 </ul>}}));"#
         ))
     };
-    // The page, a row in it, a function and a handler. A row is one value for
-    // its callback, and an event and `sum` are two for the handler.
-    for (case, (line, most)) in [(6, 64), (7, 63), (4, 64), (5, 62)].into_iter().enumerate() {
+    // The page, a row in it, a function, a filter and a handler. A row is one
+    // value for its callback, and an event and `sum` are two for the handler.
+    let cases = [(6, 64), (7, 63), (4, 64), (7, 63), (5, 62)];
+    for (case, (line, most)) in cases.into_iter().enumerate() {
         accepted(&compile(most, case));
         let error = refused(&compile(most + 1, case), "PLAN-61");
         assert_eq!(error.line, line, "{error:?}");
