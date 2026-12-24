@@ -1967,20 +1967,22 @@ export default Prices;
             || rows.windows(wide.len()).any(|at| at == wide)
     };
     // The list is a view of its own beside the page.
-    let views = lock.views.active.iter();
-    let views: Vec<u32> = views
-        .filter_map(|(path, view)| path.contains("Prices").then_some(*view))
+    let views: Vec<_> = lock.views.active.iter().collect();
+    let views: Vec<_> = views
+        .into_iter()
+        .filter(|(path, _)| path.contains("Prices"))
         .collect();
     let mut pages = vec![];
     for (nonce, (verb, price)) in [("add", "9"), ("raise", "1200")].into_iter().enumerate() {
         invoke_unit(&mut owner, app, verb, nonce as u8 + 5).await;
         let mut shown = [vec![], vec![]];
-        for &view in &views {
-            for (socket, shown) in [&mut owner, &mut reader].into_iter().zip(&mut shown) {
-                let response = read(socket, app, view, vec![], None).await;
+        for (path, view) in &views {
+            for (who, socket) in [&mut owner, &mut reader].into_iter().enumerate() {
+                let response = read(socket, app, **view, vec![], None).await;
                 let ServerMessage::First(first) = response else {
-                    panic!("{verb}: {response:?}")
+                    panic!("{verb}: {path} for reader {who}: {response:?}")
                 };
+                let shown = &mut shown[who];
                 // The cards are in the table that the rows refer to.
                 shown.push([first.rows, first.dictionaries.identifiers].concat());
             }

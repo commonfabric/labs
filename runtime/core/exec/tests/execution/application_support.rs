@@ -270,12 +270,13 @@ fn either_clearance_can_withhold_a_row_or_a_field_with_its_descendants() {
         for (viewer, display) in [("reader", "other"), ("other", "reader")] {
             let mut packed = f.pack(viewer, display).unwrap();
             if !membership {
-                // The row stays without the field, and its links are not followed
-                // (VIEW-83).
+                // The row stays without the field (VIEW-83).
                 let row = packed.support.remove(&key(3)).unwrap();
                 let field = &row.fields[&KEY.0];
                 assert_eq!(field.reason, Some(UnavailableReason::Refused));
                 assert_eq!(field.value, None);
+                // The row that its public link names stays too.
+                assert!(packed.support.remove(&key(1)).is_some());
             }
             assert_eq!(packed, absent);
         }

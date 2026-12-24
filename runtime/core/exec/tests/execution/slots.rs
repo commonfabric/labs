@@ -1774,7 +1774,17 @@ fn replacing_a_region_arm_mounts_the_same_view_in_the_new_arm() {
     let mut next = nested_delivery(Selection::RegionArms);
     next.sequence += 1;
     next.request_id += 1;
-    next.policy.mounts.as_mut().unwrap()[1].template = TemplateId(2);
+    let mounts = next.policy.mounts.as_mut().unwrap();
+    mounts[1].template = TemplateId(2);
+    // The row now selects the other arm.
+    let mut image = views::Image::new();
+    views::apply(&mut image, &mounts[0].changes).unwrap();
+    for row in image.values_mut().flat_map(|output| &mut output.rows) {
+        let field = row.fields.get_mut(&KEY.0).unwrap();
+        field.value = Some(commonfabric_core_store::schema::Value::Bool(false));
+        field.labels = vec![Label::default()];
+    }
+    mounts[0].changes = views::diff(&Default::default(), &image);
     let (nested, leaf, after) = replaced_arm(nested_delivery(Selection::RegionArms), Some(next));
     let mounted = after
         .iter()

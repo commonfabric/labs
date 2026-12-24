@@ -514,7 +514,8 @@ impl Builder<'_, '_, '_> {
             } => {
                 let target = match node.holes.get(member).map(|datum| &*datum.value) {
                     Some(Value::Reference(crate::Reference::Handle(id))) => Some(*id),
-                    Some(Value::Undefined) | None => None,
+                    // A withheld instance leaves its place empty.
+                    Some(Value::Undefined | Value::Reason(_)) | None => None,
                     _ => return Err(Refusal::InvalidInput),
                 };
                 node.slots.push(Slot::Member(*interface, *view, target));

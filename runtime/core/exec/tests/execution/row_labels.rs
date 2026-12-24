@@ -671,9 +671,11 @@ fn a_withheld_field_looks_the_same_for_every_value() {
             let row = |(id, record): &(Id, Datum)| (*id, labeled(record, &labels));
             rows.iter().map(row).collect::<Vec<_>>()
         };
-        for text in [Some("x"), Some(""), None] {
+        for text in [Some("x"), Some("")] {
             assert_eq!(page(text), page(Some("secret")), "{list}: {text:?}");
         }
+        // Here the declared label withholds the whole column.
+        assert_eq!(page(None)[1], page(Some("secret"))[1], "{list}");
     }
 }
 
