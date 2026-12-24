@@ -245,10 +245,11 @@ source with the plan.
   Which rows need work follows from the plan the space runs alone, so a
   label that the compiler tightened still needs its rows rewritten. A
   looser declaration applies to stored rows too, and no row is rewritten
-  for it. A label that a row stores with its value stays. A check, a
-  rehearsal on a branch, and a merge decide as the save does, and the
-  report of a check or a rehearsal marks the changes that the compiler
-  made.
+  for it. A label that a row stores with its value stays. A handler that
+  computes the field's next value from such a value is refused, because the
+  result has a label that the field no longer allows. A check, a rehearsal
+  on a branch, and a merge decide as the save does, and the report of a
+  check or a rehearsal marks the changes that the compiler made.
 - **LIFE-97.** A release brings its plan and its bundle separately, so its
   statement does not show that one came from the other. Where a space keeps
   the bundle of a release it installed (FOLLOW-26), the server compiles

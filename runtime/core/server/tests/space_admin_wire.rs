@@ -6714,8 +6714,11 @@ async fn a_rehearsal_and_its_merge_judge_a_label_as_a_save_does() {
     notes.server.stop().await;
 }
 
+/// A value that a handler computed from the field itself carries the label that
+/// the field had. The runtime update does not remove that label, so the handler
+/// cannot store its next result in the field, and the reader sees nothing.
 #[tokio::test]
-async fn a_handler_that_reads_and_writes_a_field_still_runs_after_the_runtime_opens_it() {
+async fn a_value_written_back_before_the_runtime_opens_a_field_stays_closed() {
     let mut notes = Notes::install(86, stricter).await;
     let (app, done) = (notes.app, notes.view("isDone"));
     for nonce in [5, 6] {
@@ -6723,8 +6726,144 @@ async fn a_handler_that_reads_and_writes_a_field_still_runs_after_the_runtime_op
     }
     let changes = notes.update(&format!("{NOTES}// edited\n")).await.unwrap();
     assert!(changes.iter().all(|c| c.ends_with("(runtime update)")));
-    invoke_unit(&mut notes.owner, app, "flip", 7).await;
+
+    let flip = unit_event(&mut notes.owner, app, "flip", 7).await;
+    let frame = invoke(&mut notes.owner, flip).await;
+    let Outcome::Receipt(receipt) = &frame.replies[0].kind else {
+        panic!("{frame:?}")
+    };
+    assert!(
+        matches!(
+            &receipt.disposition,
+            Disposition::Refused { reason } if reason.class() == ReasonClass::Policy
+        ),
+        "{receipt:?}"
+    );
+    let shown = rows(&mut notes.owner, app, done, None).await;
+    assert_value(&shown, Value::Bool(false));
     let mut reader = notes.server.connect(3).await;
-    assert_value(&rows(&mut reader, app, done, None).await, Value::Bool(true));
+    assert_hidden(&mut reader, app, done).await;
     notes.server.stop().await;
+}
+
+/// A server from before requests had names in the lock could let a request
+/// continue the row of a removed one. The names in the lock do the same here
+/// (PLAN-12). The state on such a row keeps the readers it had, in later saves
+/// too.
+#[tokio::test]
+async fn a_request_on_the_row_of_another_one_opens_that_row_to_nobody() {
+    use commonfabric_core_compiler::PlanLock;
+    let secret = (
+        "const:hidden/once:keep",
+        "const hidden = once(store, {text: s.secret});",
+    );
+    let public = (
+        "const:open/once:say",
+        r#"const open = once(speak, {text: "hello"});"#,
+    );
+    let source = |(name, request): (&str, &str)| {
+        let state = if name.contains("open") {
+            "open"
+        } else {
+            "hidden"
+        };
+        format!(
+            r#"
+import {{
+    handler, once, pattern, type Confidential, type CurrentPrincipal, type Default, type PatternState,
+}} from '@commonfabric/pattern-language';
+type User = {{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}};
+type Private = Confidential<Default<string, "">, readonly [User]>;
+type State = {{secret: Private; kept: Private; log: Default<string, "">}};
+const keep = handler<{{text: string}}, State>(({{text}}, s) => {{ s.kept = text; }});
+const say = handler<{{text: string}}, State>(({{text}}, s) => {{ s.log = `${{s.log}}${{text}}`; }});
+const hide = handler<void, State>((_, s) => {{ s.secret = "a secret"; }});
+export const Requests = pattern((s: PatternState<State>) => {{
+    const store = keep(s);
+    const speak = say(s);
+    {request}
+    return {{store, speak, hide: hide(s), state: {state}.pending ? "waits" : "done"}};
+}});
+"#
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let done = || Value::text(&"done".into());
+    for (n, first, second) in [(10, secret, public), (11, public, secret)] {
+        let target = (id(n), create(&mut owner, &genesis(n, 1, 7)).await);
+        let join = SpaceVerb::Grant(person(3), Role::Reader);
+        commit(&mut owner, target, 3, join).await;
+        let new = options(1, Condition::First);
+        let (saved, _) = save(&mut owner, target, &source(first), None, new).await;
+        let SaveResult::Accepted { lock, .. } = saved else {
+            panic!("{saved:?}")
+        };
+        let lock = String::from_utf8(lock).unwrap();
+        let lineage = PlanLock::parse(&lock).unwrap();
+        let state = lineage.views.active["entry#Requests.state"];
+        let frame = invoke(
+            &mut owner,
+            instantiate(target, &lineage, Default::default()),
+        )
+        .await;
+        let Value::Bytes(instance) = result(&frame) else {
+            panic!("{frame:?}")
+        };
+        let app = (target.0, instance.as_slice().try_into().unwrap());
+        invoke_unit(&mut owner, app, "hide", 5).await;
+        while !contains_value(&rows(&mut owner, app, state, None).await, done()) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // The second save runs on the row that the first one left mixed up. The
+        // third gives the request a new key, so that it runs again.
+        let mut lock = lock.replace(first.0, second.0);
+        for revision in [1, 2, 3] {
+            let request = match revision {
+                3 => second.1.replace("});", "}, \"again\");"),
+                _ => second.1.to_owned(),
+            };
+            let mut reader = server.connect(3).await;
+            if first == secret {
+                assert_hidden(&mut reader, app, state).await;
+            } else {
+                assert_value(&rows(&mut reader, app, state, None).await, done());
+            }
+            let message = SourceMessage::SavePattern {
+                request_id: 4,
+                space: target.0.to_vec(),
+                expected_plan_hash: None,
+                lock_mode: LockMode::Update,
+                bundle: SourceBundle {
+                    entry: "main.tsx".into(),
+                    modules: [(
+                        "main.tsx".into(),
+                        format!("{}// {revision}\n", source((second.0, &request))),
+                    )]
+                    .into(),
+                    lock: Some(lock.into_bytes()),
+                },
+            };
+            let edit = options(5 + revision as u8, Condition::ExpectedRevision(revision));
+            let (saved, report) = save_message(&mut owner, message, edit).await;
+            let SaveResult::Accepted { lock: next, .. } = saved else {
+                panic!("{saved:?} {report:?}")
+            };
+            lock = String::from_utf8(next).unwrap();
+            invoke_unit(&mut owner, app, "hide", 8 + revision as u8).await;
+            while !contains_value(&rows(&mut owner, app, state, None).await, done()) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+        // The new run has a row of its own, with the label of its own input.
+        let mut reader = server.connect(3).await;
+        if second == secret {
+            assert_hidden(&mut reader, app, state).await;
+        } else {
+            assert_value(&rows(&mut reader, app, state, None).await, done());
+        }
+    }
+    server.stop().await;
 }
