@@ -714,6 +714,64 @@ which only the browser has: clear a draft in another handler. One handler run
 can store about 450,000 bytes of Markdown, which is far more than an ordinary
 page has. LANG-144 lists what is kept.
 
+## Take a text apart
+
+`match` gives the first match of a regular expression without the flag `g`, or
+`null`. Read its groups by number or by name:
+
+```tsx
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  year: Default<string, "">;
+  zone: Default<string, "">;
+  tags: Default<string[], []>;
+}
+
+const read = handler<{ text: string }, State>(({ text }, state) => {
+  const date = text.match(/^(\d{4})-\d\d-\d\d(?<zone>Z|[+-]\d+)?/);
+  if (date) {
+    state.year = date[1];
+    state.zone = date.groups?.zone ?? "unknown";
+  }
+  state.tags = [...text.matchAll(/#(\w+)/g)].map((tag) => tag[1]);
+});
+
+export default pattern((state: PatternState<State>) => ({
+  year: state.year,
+  zone: state.zone,
+  tags: state.tags,
+  read: read(state),
+}));
+```
+
+`date[1]` is a `string`, because every match has that group. A match can leave
+out the group `zone`, so its type is `string | undefined`. Write the number of
+a group as a constant.
+
+A regular expression reads a text of at most 4,096 UTF-16 code units, and a
+longer one ends the event. Split it first, for example by lines with
+`text.split("\n")`.
+
+`??` keeps `null`. For the array of all matched texts write
+`text.match(/a/g) || []`. After `?.` use `??`, as in
+`text.match(/a(b)/)?.[1] ?? ""`.
+
+`text[i]` is `undefined` if the text ends before, so its type is
+`string | undefined`. `text.charAt(i)` gives `""` there.
+
+`Math.exp`, `Math.log`, `Math.pow` and `Math.hypot` give the same digits on every
+device. The last digit can differ from the one that a browser gives.
+
+The [standard library table](../../specs/compiled-row-runtime/02-pattern-language.md#the-standard-library)
+lists the methods of texts, numbers, arrays and records, and which of them the
+compiler still refuses.
+
 ## Read a response and its headers
 
 In a pattern's body, a GET request with `fetch` gives the status, the text and

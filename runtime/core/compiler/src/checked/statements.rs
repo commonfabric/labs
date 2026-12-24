@@ -145,6 +145,9 @@ impl<'a> Builder<'_, 'a, '_> {
                 "*=" => "*",
                 "/=" => "/",
                 "%=" => "%",
+                "**=" => "**",
+                "<<=" => "<<",
+                ">>=" => ">>",
                 _ => return Err(fail("assignment operator")),
             };
             out.push(Step {

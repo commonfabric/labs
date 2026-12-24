@@ -309,8 +309,9 @@ Checks run in four places:
   evidence (LABEL-25), and it adds no authorship to a value. It does not
   attest that a row represents that person, because the handler chose which
   values the row holds. A value keeps the integrity it had: a field a person
-  authored keeps that authorship where a firing passes it on unchanged, and
-  text that a handler composes has the integrity of the handler's plan and no
+  authored keeps that authorship where a firing passes it on unchanged
+  (LABEL-116), also into an optional field or one of several types, and text
+  that a handler composes has the integrity of the handler's plan and no
   person's. A connector's response and a tool call the engine makes for a
   model follow the same rule. A request to an agent harness is judged by this
   ([EFFECT-62](10-effects-and-agents.md)).
@@ -408,6 +409,22 @@ the meaning. In summary:
   after that point carries the branch label, whether or not the branch
   assigned it. A value that an untaken arm would have assigned, an early
   return, and a failed assertion are therefore all covered.
+- **LABEL-116.** A value that a function passes on unchanged keeps its
+  integrity, however it was chosen (§8.4.3). This holds for an element read
+  by its position, a value of a `Map`, the result of an arm or of a loop,
+  an argument and a result of a call, and a value held in a local. What led
+  to the choice adds its confidentiality and takes no integrity away
+  (§8.9.2): the condition, the position, and the branch label. A text that
+  Ada wrote is therefore Ada's wherever a pattern shows it, stores it from
+  a firing (LABEL-108), or sends it. The value's integrity does not state
+  who made the choice. Evidence that an endorsed operation produced the
+  value (§8.7.2) covers what the operation read, so the value loses it
+  where a module policy governs what led to the choice (§3.8.4). A value
+  that an operation computes, from one operand or from several, is a new
+  value. It has only the integrity that all operands and the branch label
+  share and that LABEL-15 lets survive a computation. A constant chosen by
+  a condition has no author either, also where a person wrote what the
+  condition reads.
 - **LABEL-31.** Ending a branch's contribution where the branch ends is a
   narrowing, and this design has none (PLAN-40). A list of the values the
   arms assign is not enough to make one sound: an arm that returns, faults,
@@ -609,22 +626,24 @@ timing the engine reports, and an audit record.
   the viewer, and each is checked as any hole is, the address under the label
   its reference carries (DATA-12). An outside link is an egress. Following it
   sends the URL to its destination: the site an `http` or `https` URL names,
-  the mail program and the addressee for `mailto`, and the dialer for `tel`.
-  An inside link whose target is on another deployment sends that deployment
-  the address, as the person ([ADDR-5](18-addresses.md#the-authority)). The
-  label kernel decides each as it decides any release: the value is sent to
-  the client only where its label flows to the destination under the release
+  the mail program and the addressee for `mailto`, and the dialer for `tel`. An
+  inside link whose target is on another deployment sends that deployment the
+  address, as the person ([ADDR-5](18-addresses.md#the-authority)). The label
+  kernel decides each as it decides any release: the value is sent to the
+  client only where its label flows to the destination under the release
   ceiling that applies, and it is refused otherwise. What admits a release is
   the integrity of where the URL came from, and the person's activation is the
   act that sends it. A URL that is a constant of the plan carries the plan's
   integrity and no data. A URL that carries a person's authorship and reached
-  the hole unchanged is that person's own (LABEL-46). A URL that code composed
-  from other values, a search location built from a query included, is
-  released only by an exchange rule whose guard is intent stated upstream,
-  such as the authored query it was built from. The rules are those §13.13 of
-  the specification gives an agent's browser session for a navigation, read
-  for a person's own browser. No surface of the host reviews a URL, and
-  nothing is sent before the person acts
+  the hole unchanged is that person's own (LABEL-46), also where the view chose
+  it from several (LABEL-116). The label of what led to the choice is added to
+  the URL's, so a choice that depends on data the destination may not have is
+  refused. A URL that code composed from other values, a search location built
+  from a query included, is released only by an exchange rule whose guard is
+  intent stated upstream, such as the authored query it was built from. The
+  rules are those §13.13 of the specification gives an agent's browser session
+  for a navigation, read for a person's own browser. No surface of the host
+  reviews a URL, and nothing is sent before the person acts
   ([CLIENT-110](09-client-and-rendering.md#links-and-the-title)).
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states
@@ -969,6 +988,12 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 - **T-LABEL-7. Atom classes.** For each class in the atom registry, an atom
   of that class on an input is present or absent on a derived output as the
   registry says.
+  A text that a person wrote is passed on by position, through `map`,
+  `filter`, `find`, and `reduce`, through `?:`, `&&`, `??`, and `switch`,
+  through a loop, and through a helper. It keeps its author each time, and
+  so does a text that a condition on another person's row selects
+  (LABEL-116). The same text with a character added has no author, and
+  neither has a constant that a condition selects.
 - **T-LABEL-8. Lattice.** A plan that relies on a pair the kernel cannot
   derive is refused at installation. Renumbering identifiers changes no
   decision.
@@ -1167,7 +1192,9 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   or a model's result. A URL that holds a field above the release ceiling is
   refused whatever its link's text shows. An inside link whose reference was
   taken from a list the viewer may not read is refused though its target is
-  public. No request leaves the client for any of these before an activation.
+  public. A view can choose between URLs that a person typed. The link is
+  refused where the viewer alone may read what the choice depends on. No
+  request leaves the client for any of these before an activation.
 - **T-LABEL-33. Wishes.** A home offers, under the name a plan wishes
   for, a profile that represents another principal. The wisher's input,
   which requires a profile that represents the acting principal, is

@@ -237,7 +237,7 @@ code it tests.
 | Module | Tests | Count | Written in |
 | --- | --- | --- | --- |
 | [Targets and measurement](01-targets-and-measurement.md#tests) | `T-TGT-1` to `T-TGT-15` | 15 | M0, the benchmark work package of each milestone, M6 and M8 for multi-hop waves and signed bursts (T-TGT-15), and the large-store lane for the large store (T-TGT-14) |
-| [Pattern language](02-pattern-language.md#tests) | `T-LANG-1` to `T-LANG-31` | 31 | The language lane, then M7, M8 for the example in a browser, and M11 for parity, and the large-store lane (T-LANG-27) |
+| [Pattern language](02-pattern-language.md#tests) | `T-LANG-1` to `T-LANG-32` | 32 | The language lane, then M7, M8 for the example in a browser, and M11 for parity, and the large-store lane (T-LANG-27) |
 | [Compiler and plan](03-compiler-and-plan.md#tests) | `T-PLAN-1` to `T-PLAN-26` | 26 | The language lane for the checker and the static flow check, M1 for the plan format, M7 for lowering, and the large-store lane (T-PLAN-25) |
 | [Core execution](04-core-execution.md#tests) | `T-CORE-1` to `T-CORE-20` | 20 | M1, M3 for the executor, and M5 for one item of a list (T-CORE-17), and the large-store lane (T-CORE-18, T-CORE-19). No milestone holds T-CORE-20 yet |
 | [Data model](05-data-model.md#tests) | `T-DATA-1` to `T-DATA-24` | 24 | M1 for identity, M2 for events, M5 for composition, M6 for wishes |
@@ -265,7 +265,7 @@ code it tests.
 | [Harness targets and conformance](29-harness-targets-and-conformance.md#tests) | `T-HTEST-1` to `T-HTEST-8` | 8 | The harness lane: H.2 for behavior that is kept, H.4 for the adapters, H.5 for the kit's own tests, H.6, H.15 for the figures |
 | [Client replica](30-client-replica.md#tests) | `T-REPLICA-1` to `T-REPLICA-14` | 14 | No milestone of the implementation plan holds this work yet. It follows M8, and T-REPLICA-12 follows M11 |
 
-There are 562 tests in all. The six tests of this module run for every
+There are 563 tests in all. The six tests of this module run for every
 workload from the milestone in which the workload first exists.
 
 ## Interfaces to other modules
