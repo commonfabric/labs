@@ -519,8 +519,10 @@ fn reject_invalid_reviews(surface_kind: ReviewSurface) {
             matches!(s.reviews().issue_nonce(ID, verb, A, true, 100, 20),
             Err(ReviewError::Refused(reason)) if reason.class() == Evidence)
         );
+        // The device's clock is one ahead of the server's 110.
         let valid = Review {
             surface: surface_kind,
+            gesture_time_ms: 111,
             ..review(&mut s, A, verb, digest)
         };
         let other = if verb == SpaceVerbId::Grant {
@@ -587,7 +589,7 @@ fn reject_invalid_reviews(surface_kind: ReviewSurface) {
             ),
             signed(
                 Review {
-                    gesture_time_ms: 111,
+                    gesture_time_ms: 121,
                     ..valid
                 },
                 A,
