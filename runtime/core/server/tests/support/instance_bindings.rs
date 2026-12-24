@@ -7469,7 +7469,8 @@ export const Page = pattern(({card}:PatternState<{card:InstanceRef<CONTRACT>}>)=
 // LANG-61, XSPACE-37. A person who may not read the input of a wrapper gets the same
 // answers wherever it leads: to an instance of the space or of another one, to another
 // wrapper, to an instance that they may not know of, or to one behind a reference with a
-// label, which can be in a public input too. What they bind does not stop an upgrade of the wrapper or of their page.
+// label, which can be in a public input too. What they bind does not stop an upgrade of
+// the wrapper or of their page.
 #[tokio::test]
 async fn a_private_input_decides_neither_a_binding_nor_an_upgrade() {
     let page = |contract: &str, more: &str| {
@@ -7634,7 +7635,8 @@ export const Page = pattern(({card}:PatternState<State>)=>({...card}));
 
 // DATA-12. Someone who reads the space for the owner gets what the private
 // input of a wrapper leads to, as the owner does. The same holds if the policy
-// names the current person, and if the reader is no member of the space.
+// names the current person, and if the reader may only send or is no member. An
+// input for the reader alone needs their own right to read the space.
 #[tokio::test]
 async fn a_private_input_passes_on_its_fields_to_a_reader_for_its_owner() {
     let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
@@ -7645,11 +7647,18 @@ async fn a_private_input_passes_on_its_fields_to_a_reader_for_its_owner() {
     let current = private
         .replace(&fixed, "subject:CurrentPrincipal")
         .replace("import {", "import {type CurrentPrincipal,");
+    let own = private.replace(&fixed, &format!("subject:\"{}\"", did(&id(2))));
     assert_ne!(private, current);
+    assert_ne!(private, own);
     let content = r#"<p>{isUnavailable(s.card.title)?"gone":s.card.title}</p>"#;
     let mut n = 3;
     let mut pages = vec![];
-    for (source, direct) in [(&private, "gone"), (&current, "first")] {
+    let sources = [
+        (&private, "gone", "first"),
+        (&current, "first", "first"),
+        (&own, "first", "gone"),
+    ];
+    for (source, direct, delegated) in sources {
         let wrapper = pattern(&mut owner, near, source, n).await;
         let bound = [("card", Value::Ref(note.1))];
         let wrapper = instance(&mut owner, near, &wrapper, n + 1, &bound).await;
@@ -7661,22 +7670,28 @@ async fn a_private_input_passes_on_its_fields_to_a_reader_for_its_owner() {
             let app = instance(&mut owner, near, &page, n + 1, &bound).await;
             n += 2;
             shows(open(&server, 2, app, &page).await, direct);
-            pages.push((app, page));
+            pages.push((app, page, delegated));
         }
     }
     let url = format!("ws://{}/ws", server.addr);
     let grant = observations::read_grant(10, false);
-    for member in [true, false] {
-        if !member {
-            commit(&mut owner, near, n, SpaceVerb::Revoke(person(2))).await;
+    let changes = [
+        (None, true),
+        (Some(SpaceVerb::Grant(person(2), Role::Sender)), false),
+        (Some(SpaceVerb::Revoke(person(2))), false),
+    ];
+    for (change, reads) in changes {
+        if let Some(change) = change {
+            commit(&mut owner, near, n, change).await;
+            n += 1;
         }
-        for (app, page) in &pages {
+        for (app, page, delegated) in &pages {
             let kind = socket::browser();
             let (mut tab, _) = socket::open_with_reader(url.clone(), 2, kind, Some(&grant)).await;
             let view = page.views.active["entry#Page.[UI]"];
             shows(
                 open_view(&mut tab, subscription(app.0, app.1, view)).await,
-                "first",
+                if reads { "first" } else { delegated },
             );
         }
     }

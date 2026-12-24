@@ -59,8 +59,9 @@ impl<'a> PathReader<'a> {
     }
 
     /// The label of an input, if this person may read it: the audiences of its
-    /// policies and the class of the stored reference. A reference whose class they
-    /// may not read looks like an empty input. The flag tells whether to follow it.
+    /// policies and the class of the stored reference. The flag tells whether to
+    /// follow the reference. They may read nothing through one whose class they may
+    /// not read, as if the input were empty.
     pub(crate) fn input_label(
         &self,
         policies: &[&PolicyDef],
