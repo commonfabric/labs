@@ -114,7 +114,7 @@ describe("pictures from an address", () => {
     const base = new URL("https://rows.example/spaces/");
     return {
       requests,
-      session: fileSession(base, "token", file.space, "44".repeat(32)),
+      session: fileSession(base, () => "token", file.space, "44".repeat(32)),
     };
   }
 

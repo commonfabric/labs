@@ -13,15 +13,20 @@ const unavailable = (seconds = 1) =>
   });
 
 /** Reads one file from a server that gives these replies in order. */
-function read(replies: Response[], signal = new AbortController().signal) {
+function read(
+  replies: Response[],
+  signal = new AbortController().signal,
+  token = () => "token",
+) {
   const server = stub(
     globalThis,
     "fetch",
-    () => Promise.resolve(replies.shift() ?? unavailable()),
+    (_url: string | URL | Request, _init?: RequestInit) =>
+      Promise.resolve(replies.shift() ?? unavailable()),
   );
   const session = fileSession(
     new URL("http://localhost/"),
-    "token",
+    token,
     "space",
     "instance",
   );
@@ -41,6 +46,26 @@ describe("fileSession", () => {
     await time.tickAsync(1);
     expect(await result).toBe("picture");
     expect(server.calls.length).toBe(2);
+  });
+
+  it("repeats a read with the token of the session at that time", async () => {
+    using time = new FakeTime();
+    let token = "first";
+    const { result, server } = read(
+      [unavailable(), new Response("picture")],
+      undefined,
+      () => token,
+    );
+    using _server = server;
+    await time.tickAsync(0);
+    token = "second";
+    await time.tickAsync(1000);
+    expect(await result).toBe("picture");
+    expect(
+      server.calls.map(({ args: [, init] }) =>
+        new Headers(init?.headers).get("Authorization")
+      ),
+    ).toEqual(["Bearer first", "Bearer second"]);
   });
 
   it("waits longer each time and gives up after a minute", async () => {

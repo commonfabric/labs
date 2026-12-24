@@ -41,10 +41,14 @@ const PICTURES = new Map([
   ["image/webp", ".webp"],
 ]);
 
-/** Keeps the bearer token in the authenticated host for one mounted instance. */
+/**
+ * Keeps the bearer token in the authenticated host for one mounted instance.
+ * Each request, and each repeat of one, carries what `token` returns then. A
+ * view can move to a new session, and the server refuses the old one's token.
+ */
 export function fileSession(
   base: URL,
-  token: string,
+  token: () => string,
   space: string,
   instance: string,
 ) {
@@ -58,7 +62,7 @@ export function fileSession(
     fetch(new URL(path, origin), {
       method: "POST",
       headers: {
-        "Authorization": "Bearer " + token,
+        "Authorization": "Bearer " + token(),
         "Content-Type": contentType,
         "X-CF-Space": space,
       },

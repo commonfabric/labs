@@ -8,6 +8,7 @@ import {
   componentBindings,
   decodeClientMessage,
   type EndSession,
+  fileSession,
   FrameReader,
   openWorkerCore,
   type Reason,
@@ -35,7 +36,6 @@ import type { UnconfirmedAction } from "../../../client/src/host/pending-events.
 import type { HostTheme } from "../../../ui/src/v2/components/cf-theme/row.ts";
 import { connectDevice, type DeviceConnection } from "./connection.ts";
 import type { DeviceIdentity } from "./device-identity.ts";
-import { currentFileSession } from "./files.ts";
 import { type Deployment, RowSession, type VerifiedBuild } from "./reload.ts";
 
 export type { HostTheme };
@@ -153,7 +153,7 @@ export async function mountPattern(
     worker ??= startWorker();
     // Each request carries the token of the session the view is on now.
     const currentFiles = (instance: string) =>
-      currentFileSession(
+      fileSession(
         server.base,
         () => current.welcome.token.toHex(),
         sub.space,
