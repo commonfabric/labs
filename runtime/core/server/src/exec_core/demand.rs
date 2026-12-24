@@ -105,7 +105,7 @@ fn checked_destinations(plan: &ExecutablePlan) -> bool {
 
 /// Returns whether `plan` has a place for the view of a referenced instance.
 /// The instance can have any plan, which the browser may not hold.
-pub(crate) fn shows_members(plan: &ExecutablePlan) -> bool {
+fn shows_members(plan: &ExecutablePlan) -> bool {
     plan.templates
         .values()
         .flat_map(|template| client::projected::sites(&template.root))
@@ -550,9 +550,9 @@ impl Demand {
                     .then_some(hash)
             }))?
         };
-        // Only the server can resolve a wish that the page leaves to a part, or
-        // has the plan of an instance that a reference names. Only the browser
-        // has the fields that a part keeps.
+        // Only the server can resolve a wish that the page leaves to a part, and
+        // in a directory only it has the plan of an instance that a reference
+        // names. Only the browser has the fields that a part keeps.
         let parts = || children_plans.iter().chain(&providers);
         let keeps_field = |hash: &PlanHash| {
             let asset = &assets.entries[hash];
@@ -572,8 +572,9 @@ impl Demand {
         let looks_up_in_parts =
             page.is_some_and(|page| !page.lookups.is_empty()) || parts().any(looks_up);
         let keeps_field = page.is_some_and(|page| page.keep_field) || parts().any(keeps_field);
-        let shows_members = shows_members(plan)
-            || parts().any(|hash| shows_members(&assets.entries[hash].installed.verified()));
+        let shows_members = directory
+            && (shows_members(plan)
+                || parts().any(|hash| shows_members(&assets.entries[hash].installed.verified())));
         let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
             || (looks_up_in_parts || shows_members) && !keeps_field
             || parts().any(|hash| {

@@ -36,10 +36,9 @@ use commonfabric_core_store::events::PrincipalId;
 use futures_util::{FutureExt, StreamExt, stream::BoxStream};
 use std::{io, sync::Mutex};
 
-/// Paints a page's first delivery with the browser's core.
-fn paint(first: &ServerMessage) -> Vec<u8> {
-    let mut core = Core::default();
-    let reply = core.deliver(&first.encode().unwrap());
+/// Paints a delivery for a page with the browser's core.
+fn paint(core: &mut Core, message: &ServerMessage) -> Vec<u8> {
+    let reply = core.deliver(&message.encode().unwrap());
     assert!(reply.starts_with(b"CRAB\x01\0"), "{}", reply.escape_ascii());
     let page = core.tick(&[b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat());
     assert!(page.starts_with(b"CRAB\x01\0"), "{}", page.escape_ascii());
@@ -100,6 +99,20 @@ export const Home = pattern((s: PatternState<State>)=>({
         <cf-code-editor $value={s.open}/><cf-code-editor $value={s.secret}/>
         {s.profiles.map(row=><section>{row.profile}</section>)}
     </main>
+}));
+"#;
+
+/// A card that shows the name of a profile.
+const CARD: &str = r#"
+import {pattern, handler, isUnavailable, UI, type PatternState, type InstanceRef, type Default}
+    from "@commonfabric/pattern-language";
+type Entry = {profile: InstanceRef<{name: string}>};
+type State = {profiles: Default<Entry[], []>};
+const add = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
+export const Card = pattern((s: PatternState<State>)=>({
+    add: add(s), name: "Card",
+    [UI]: <ul>{s.profiles.map(row=>
+        <li>{isUnavailable(row.profile.name) ? "syncing" : row.profile.name}</li>)}</ul>
 }));
 "#;
 
@@ -476,9 +489,8 @@ impl Pair {
         self.open(session, *view).await;
     }
 
-    /// Opens the home's page as a browser does, and expects the views of
-    /// `instances`, and no other, in its first screen.
-    async fn draws(&self, instances: &[&Address]) {
+    /// Opens the home's page as a browser does.
+    async fn open_page(&self) -> Session {
         let browser = ClientKind::Engine(CoreSupport {
             formats: vec![1],
             profiles: vec![BOOTSTRAP_EXECUTION_PROFILE.0],
@@ -491,12 +503,19 @@ impl Pair {
             })
             .unwrap();
         self.open(&mut session, page.view).await;
+        session
+    }
+
+    /// Opens the home's page as a browser does, and expects the views of
+    /// `instances`, and no other, in its first screen.
+    async fn draws(&self, instances: &[&Address]) {
+        let mut session = self.open_page().await;
         loop {
             let message = session.receive().await;
             match ServerMessage::decode_positioned(&message).unwrap().0 {
                 ServerMessage::First(mut first) => {
                     first.seq = 1;
-                    paint(&ServerMessage::First(first.clone()));
+                    paint(&mut Core::default(), &ServerMessage::First(first.clone()));
                     let tables = first.dictionaries.identifiers;
                     let drawn = mount_delivery(&tables, false).unwrap();
                     assert_eq!(drawn.windows.len(), instances.len());
@@ -638,6 +657,37 @@ impl Session {
                         before.push(text);
                     }
                 }
+            }
+        }
+    }
+}
+
+/// A page in the browser's core.
+#[derive(Default)]
+struct Page {
+    core: Core,
+    received: u32,
+}
+
+impl Page {
+    /// Paints updates of the page until one paints `text`.
+    async fn shows(&mut self, session: &mut Session, text: &str) {
+        let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        loop {
+            let mut message = session.next().await;
+            self.received += 1;
+            match &mut message {
+                ServerMessage::First(first) => first.seq = self.received,
+                ServerMessage::Frame(frame) => frame.seq = self.received,
+                ServerMessage::Refusal(refusal) => panic!("No page: {:?}", refusal.reason),
+                _ => {
+                    self.received -= 1;
+                    continue;
+                }
+            }
+            let painted = paint(&mut self.core, &message);
+            if painted.windows(text.len()).any(|part| part == text) {
+                return;
             }
         }
     }
@@ -1064,6 +1114,29 @@ async fn boards_that_draw_each_other_end_somewhere() {
     show(&mut owner, &other, home, 51).await;
     show(&mut owner, &other, &other, 52).await;
     pair.draws(&[&other]).await;
+    drop(owner);
+    pair.stop().await;
+}
+
+/// CLIENT-41. A card whose source is away is drawn again when only the source
+/// comes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_board_shows_the_source_of_its_card_once_it_reopens() {
+    let mut pair = Pair::start_with("consumer", DRAWING, PROFILE).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    let card = pair.neighbor(&mut owner, 44, CARD).await;
+    show(&mut owner, &card, &pair.profile.instance, 50).await;
+    show(&mut owner, &pair.home.instance, &card, 51).await;
+    let name = pair.profile.name().to_owned();
+    pair.consumer.gate.seal(&name);
+    pair.consumer.spaces.evict_space(&name).await.unwrap();
+    let mut session = pair.open_page().await;
+    let mut page = Page::default();
+    page.shows(&mut session, "syncing").await;
+    pair.consumer.gate.open(&name, 1);
+    page.shows(&mut session, "Ada").await;
+    pair.rename(30).await;
+    page.shows(&mut session, "Grace").await;
     drop(owner);
     pair.stop().await;
 }
