@@ -126,19 +126,19 @@ fn an_import_preserves_the_consumers_declared_read_set() {
 }
 
 #[test]
-fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
+fn importing_plans_scan_stored_handle_relations_when_lock_present() {
     let mut plan = importing_plan();
-    let read = |plan: &ExecutablePlan, configured| {
+    let read = |plan: &ExecutablePlan, configured, with_lock: bool| {
         scanned(
             plan,
-            Some(lock().as_bytes()),
+            with_lock.then_some(lock().as_bytes()),
             Default::default(),
             configured,
             true,
         )
         .unwrap()
     };
-    assert!(!read(&plan, false).contains(&REL));
+    assert!(!read(&plan, false, true).contains(&REL));
     let value = TypeId(plan.types.len() as u32);
     plan.types.push(TypeDef::Reference {
         kind: RefKind::Instance {
@@ -155,8 +155,9 @@ fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
         .unwrap()
         .ty
         .ty = optional;
-    assert!(read(&plan, false).contains(&REL));
-    assert!(!read(&plan, true).contains(&REL));
+    assert!(read(&plan, false, true).contains(&REL));
+    assert!(read(&plan, true, true).contains(&REL));
+    assert!(!read(&plan, true, false).contains(&REL));
 }
 
 #[test]

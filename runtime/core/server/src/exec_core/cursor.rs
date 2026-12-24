@@ -1083,12 +1083,14 @@ fn scanned(
         named.extend(singletons(plan, &lock).map(|(_, _, relation, _)| relation));
     }
     // Composition discovers providers from stored handles, including on
-    // configured roots whose verbs store cross-space InstanceRefs. Their
-    // dependencies include the target space even when the selected view
-    // reads a different relation.
-    if !plan.interface.requires.is_empty() {
+    // configured roots with a saved lock whose verbs store cross-space
+    // InstanceRefs. Their dependencies include the target space even when the
+    // selected view reads a different relation.
+    if (!configured || lock.is_some()) && !plan.interface.requires.is_empty() {
         for (&id, relation) in &plan.relations {
-            if super::demand::carries_instances(plan, relation)? {
+            if matches!(relation.source, RelationSource::Stored)
+                && super::demand::carries_instances(plan, relation)?
+            {
                 named.insert(id);
             }
         }

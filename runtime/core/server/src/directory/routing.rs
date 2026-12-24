@@ -4335,7 +4335,10 @@ impl Shared {
                                                     },
                                                 ))
                                             && installed.plan.relations.values().any(|relation| {
-                                                crate::exec_core::demand::carries_instances(
+                                                matches!(
+                                                    relation.source,
+                                                    commonfabric_core_ir::plan::RelationSource::Stored
+                                                ) && crate::exec_core::demand::carries_instances(
                                                     &installed.plan,
                                                     relation,
                                                 ) == Some(true)
