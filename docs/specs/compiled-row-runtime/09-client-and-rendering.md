@@ -559,7 +559,13 @@ the only source of confirmed state.
   says so.
 - **CLIENT-48.** On a refusal the core removes the pending event and its
   dependents, computes the visible state again, and returns a `Refused`
-  change with the reason, so the view or the shell can show it.
+  change with the reason, so the view or the shell can show it. A handler
+  that ends with a `throw`, or with a library call that refuses its
+  argument, when the client runs it refuses the gesture there, and nothing
+  is sent. The change has the class `handler` and carries the message if
+  the clearances of the session and of the display both admit the label of
+  the failure and that of the branch it is in. Otherwise it has the class
+  `policy`.
 - **CLIENT-49.** A prediction covers what the client holds:
   - The plan lists, for each event binding in a template, the lookups its
     handler performs, with the binding's arguments as parameters. The server
@@ -1732,6 +1738,8 @@ run in a native application in place of a browser.
     person's edit to another field is pending. Both fields show.
   - An event names a dependency the server never saw. It is refused at once.
   - Two unrelated pending events: refusing the first leaves the second.
+  - A predicted handler throws. The page shows the handler's message, and
+    nothing is sent.
   - After any generated sequence of gestures by three clients, each client's
     visible state equals a fresh subscription's.
 - **T-CLIENT-5. Provisional identity.** A gesture creates a row and a second
