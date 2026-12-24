@@ -49,7 +49,8 @@ On the server, `release_links` (`core/exec/src/client/views.rs`) applies the
 kernel's answer. Its callers are `exec_core/links.rs` and, in
 `directory/application/`, `bindings.rs`, `windows.rs` and `subscription.rs`. A
 value of a private space has empty labels, so its label cannot say whether a
-composed address may leave.
+composed address may leave. Change 2 of plan 2 ends that, and opens a composed
+address that everyone may read.
 
 ## Target
 

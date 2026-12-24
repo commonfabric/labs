@@ -91,6 +91,9 @@ already has. Remove what passes `Atom::SpaceReader` on: `take_reader`,
 `with_release_reader`, `policy_space`. Every check for the empty label (see the
 table) asks one kernel function whether the label fits `Space(here)`. Plans 3
 and 6 replace those checks, and change 3 of plan 14 replaces `may_follow`.
+In `may_follow`, a typed address with the limit `Space(here)` leaves for whoever
+may read this space. An address that code composed leaves if its labels admit
+everyone, which then says something in a private space too.
 `sender_may_read_row` keeps using the stored label alone, because the `sender`
 role cannot read the space. Until
 change 4, the callers of `members_label` replace `Space(here)` by the list of
