@@ -1,49 +1,82 @@
 //! A space shows each person the requests that they made, and takes the steps
 //! of a harness that acts for them (EFFECT-84, EFFECT-85).
 
-use super::{
-    command::{Bench, bakery},
-    stock::{call, connect, request_queue::key, scoped},
+use super::stock::{
+    Deployment, address, call, connect, installed, instantiate, make_home, request_queue::*,
+    scoped, serve_work,
 };
-use commonfabric_core_client::{Client, Entity, Read, at};
+use commonfabric_core_client::{Address, Client, Entity, Read, at};
 use commonfabric_core_identity::{Covered, Scope};
-use commonfabric_core_server::protocol::Outcome;
+use commonfabric_core_server::directory::CreationPolicy;
 use commonfabric_core_store::{
     binding::Store,
-    schema::admin::{Role, Subject},
+    members::{Role, Subject},
 };
 use serde_json::{Value as Json, json};
 use tokio::time::{Duration, sleep};
 
-/// A served bakery that asked its owner's harness for one thing.
+/// A pattern that asks an agent once it has a wish.
+const SHOP: &str = r#"
+import { agent, handler, pattern, type Default, type PatternState, type PerUser } from "@commonfabric/pattern-language";
+interface State { wish: Default<string, "">; }
+const ask = handler<{ text: string }, State>(({ text }, s) => { s.wish = text; });
+export const Work = pattern((s: PatternState<State>) => {
+  const wish = s.wish;
+  const run = agent<{ answer: string }>(
+    wish === "" ? undefined : { prompt: ["Help the person.", wish], ceiling: [] },
+  );
+  return { ask: ask(s), run };
+});
+"#;
+
+/// A served shop that asked its owner's harness for one thing.
 struct Asked {
-    bench: Bench,
+    dir: tempfile::TempDir,
+    serving: Deployment,
+    requests: Address,
     /// The request in the form of an argument.
     id: String,
     next: u8,
 }
 
 impl Asked {
-    async fn new(changes: &[(&str, &str)]) -> Self {
-        let bench = Bench::start(&bakery(changes)).await;
-        let outcome = bench.press(1, &[], None).await;
-        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
-        let mut id = [0; 32];
+    async fn new(source: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("public")).unwrap();
+        let (plan, lineage) = install_work(root, source);
+        let queue = install_queue(root);
+        home(root);
+        let policy = CreationPolicy::default();
+        let serving = serve_work(root, &plan, queue, &[], policy).await;
+        let mut owner = connect(root, serving.addr, 1, 1, &[]).await;
+        let requests = address(serving.addr, queue, "requests");
+        make_home(&mut owner).await;
+        instantiate(&mut owner, &requests, &lineage, json!({}), 29).await;
+        let ask = at(&requests, Entity::Root, vec!["ask".into()]).unwrap();
+        let reply = call(&mut owner, ask, json!({"text": "Order bread"}), 30).await;
+        assert_eq!(reply["status"], "committed", "{reply}");
+        drop(owner);
+        stop(serving).await;
+
         // The connector opens no lease yet, so the test does.
-        let bench = bench.restart_after(|file| {
-            let outbox = rusqlite::Connection::open(file).unwrap();
-            let request = "SELECT idempotency_key FROM outbox";
-            id = outbox.query_row(request, [], |r| r.get(0)).unwrap();
-            drop(outbox);
-            let mut store = Store::open(file).unwrap();
-            store.write(|w| w.open_lease(id)).unwrap();
-            store
-                .set_member(Subject::Everyone, Some(Role::Reader))
-                .unwrap();
-            store.park().unwrap();
-        });
+        let file = installed::path(root, 10);
+        let outbox = rusqlite::Connection::open(&file).unwrap();
+        let request = "SELECT idempotency_key FROM outbox";
+        let id: [u8; 32] = outbox.query_row(request, [], |r| r.get(0)).unwrap();
+        drop(outbox);
+        let mut store = Store::open(&file).unwrap();
+        store.write(|w| w.open_lease(id)).unwrap();
+        store
+            .set_member(Subject::Everyone, Some(Role::Reader))
+            .unwrap();
+        drop(store);
+        let policy = CreationPolicy::default();
+        let serving = serve_work(root, &plan, queue, &[], policy).await;
         Self {
-            bench: bench.await,
+            requests: address(serving.addr, queue, "requests"),
+            serving,
+            dir,
             id: id.iter().map(|byte| format!("{byte:02x}")).collect(),
             next: 50,
         }
@@ -52,7 +85,7 @@ impl Asked {
     /// The columns of the request as `client` reads them, if it sees any.
     async fn seen(&self, client: &Client) -> Option<Json> {
         let view = at(
-            &self.bench.requests,
+            &self.requests,
             Entity::SpaceInstance,
             vec!["requests".into()],
         );
@@ -67,11 +100,7 @@ impl Asked {
             .as_object_mut()
             .unwrap()
             .extend(args.as_object().unwrap().clone());
-        let verb = at(
-            &self.bench.requests,
-            Entity::SpaceInstance,
-            vec![verb.into()],
-        );
+        let verb = at(&self.requests, Entity::SpaceInstance, vec![verb.into()]);
         let reply = call(client, verb.unwrap(), named, self.next).await;
         let status = reply["status"].as_str().unwrap();
         assert!(
@@ -82,15 +111,13 @@ impl Asked {
     }
 
     async fn worker(&self, signer: u8, issuer: u8, readers: &[u8]) -> Client {
-        connect(
-            self.bench.dir.path(),
-            self.bench.serving.addr,
-            signer,
-            issuer,
-            readers,
-        )
-        .await
+        connect(self.dir.path(), self.serving.addr, signer, issuer, readers).await
     }
+}
+
+async fn stop(serving: Deployment) {
+    serving.stop.send(()).unwrap();
+    serving.task.await.unwrap().unwrap();
 }
 
 /// Finds the first record that has the column `requestId`.
@@ -105,7 +132,7 @@ fn row(json: &Json) -> Option<&Json> {
 
 #[tokio::test]
 async fn t_effect_25_one_harness_of_the_person_carries_out_a_request() {
-    let mut asked = Asked::new(&[]).await;
+    let mut asked = Asked::new(SHOP).await;
     let mut owner = asked.worker(1, 1, &[]).await;
     let waiting = asked.seen(&owner).await.unwrap();
     assert_eq!(waiting["requestId"], asked.id, "{waiting}");
@@ -159,18 +186,19 @@ async fn t_effect_25_one_harness_of_the_person_carries_out_a_request() {
     // The pattern does not have its answer.
     assert!(!asked.send(&mut owner, "remove-request", json!({})).await);
     drop((owner, other, theirs, first, second));
-    asked.bench.stop().await;
+    stop(asked.serving).await;
 }
 
 /// The answer is only for the person, so a harness that may read only public
 /// values sees the prompt, and neither the state nor the result.
 #[tokio::test]
 async fn t_effect_26_a_session_sees_and_does_only_what_its_delegation_covers() {
-    let change = (
+    let source = SHOP.replace(
         "agent<{ answer: string }>",
         "agent<PerUser<{ answer: string }>>",
     );
-    let mut asked = Asked::new(&[change]).await;
+    assert_ne!(source, SHOP);
+    let mut asked = Asked::new(&source).await;
     let mut public = asked.worker(2, 1, &[]).await;
     let seen = asked.seen(&public).await.unwrap();
     assert!(
@@ -186,7 +214,7 @@ async fn t_effect_26_a_session_sees_and_does_only_what_its_delegation_covers() {
         verbs,
         ..Scope::ALL
     };
-    let (dir, addr) = (asked.bench.dir.path(), asked.bench.serving.addr);
+    let (dir, addr) = (asked.dir.path(), asked.serving.addr);
     let mut reader = scoped(dir, addr, 5, 1, &[1], scope).await;
     assert!(!asked.send(&mut reader, "claim-request", json!({})).await);
     assert_eq!(asked.seen(&reader).await.unwrap()["state"], "waiting");
@@ -201,13 +229,13 @@ async fn t_effect_26_a_session_sees_and_does_only_what_its_delegation_covers() {
     assert!(seen.get("result").is_none(), "{seen}");
     assert!(!asked.send(&mut public, "cancel-request", json!({})).await);
     drop((owner, private, public, reader));
-    asked.bench.stop().await;
+    stop(asked.serving).await;
 }
 
 /// The first of a cancellation and a result to commit stands.
 #[tokio::test]
 async fn t_effect_27_a_canceled_request_takes_no_result() {
-    let mut asked = Asked::new(&[]).await;
+    let mut asked = Asked::new(SHOP).await;
     let mut owner = asked.worker(1, 1, &[]).await;
     let mut worker = asked.worker(2, 1, &[]).await;
     assert!(asked.send(&mut worker, "claim-request", json!({})).await);
@@ -218,5 +246,5 @@ async fn t_effect_27_a_canceled_request_takes_no_result() {
     let canceled = asked.seen(&owner).await.unwrap();
     assert_eq!(canceled["state"], "canceled", "{canceled}");
     drop((owner, worker));
-    asked.bench.stop().await;
+    stop(asked.serving).await;
 }
