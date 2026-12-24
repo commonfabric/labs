@@ -15595,6 +15595,14 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         check_refused_run(Held::Replaced).await
     }
 
+    /// The rules do not run for the later change either, because the rows already
+    /// have another one. That is recorded beside the refused runs (VIEW-90).
+    #[tokio::test]
+    async fn a_change_whose_runs_never_start_is_recorded_after_the_earlier_ones() -> HostResult<()>
+    {
+        check_refused_run(Held::Unrun).await
+    }
+
     /// A later change adds a row while runs of an earlier one wait to be refused.
     /// Its run uses the allowance first, so the change after it does not refuse it.
     /// It also counts from its own change: the earlier one came from a chain that
@@ -15634,6 +15642,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Older,
         Overtaken,
         Replaced,
+        /// As before, and the rules do not run for the later change either.
+        Unrun,
     }
 
     /// Two of four runs start, or one of three if they all belong to one commit.
@@ -15706,7 +15716,10 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         // The server has no agent, so a run that starts ends at once.
         let [started, refused] =
             ["policy", "unavailable"].map(|reason| Value::text(&reason.into()));
-        if matches!(held, Held::Followed | Held::Overtaken | Held::Replaced) {
+        if matches!(
+            held,
+            Held::Followed | Held::Overtaken | Held::Replaced | Held::Unrun
+        ) {
             space.submit(shared, &mut turn, 1, &limited, "one")?;
             space.copies(shared, &mut turn, space.relation("text"), 0..3, true)?;
             let cause = |id| PendingRule {
@@ -15745,6 +15758,19 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             if held == Held::Followed {
                 replace(&mut turn, 7)?;
                 space.copies(shared, &mut turn, space.relation("text"), 3..4, true)?;
+                // The changed space is in use at first. That leaves the allowance
+                // to the run.
+                let mut busy = BTreeSet::new();
+                turn.slot.update(|mut live| {
+                    live.application.issue_time = Some(start + 4_000);
+                    let (none, peer) = (BTreeSet::new(), Some(&*limited));
+                    let live =
+                        live.fire_space_issues(&cause(8), peer, false, &none, &shared.policy)?;
+                    busy = live.2;
+                    Ok(live.0)
+                })?;
+                assert_eq!(busy, turns);
+                assert_eq!(read(&turn)?.0.len(), 2);
                 assert!(fire(&mut turn, 8, true, 2)?);
                 replace(&mut turn, 8)?;
                 assert!(fire(&mut turn, 9, true, 3)?);
@@ -15757,17 +15783,45 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             assert_eq!(read(&turn)?, (errors.clone(), 2));
             let (id, current) = match held {
                 Held::Replaced => (8, true),
+                Held::Unrun => (8, false),
                 _ => (7, false),
             };
-            if held == Held::Replaced {
+            if id == 8 {
                 replace(&mut turn, 7)?;
             }
             assert!(fire(&mut turn, id, current, 1)?);
             assert_eq!(read(&turn)?, (errors.clone(), 2));
-            for (interval, left) in [(2, true), (3, false)] {
+            let unrun = held == Held::Unrun;
+            for (interval, left) in [(2, true), (3, unrun)] {
                 assert_eq!(fire(&mut turn, id, current, interval)?, left);
                 errors.push(refused.clone());
                 assert_eq!(read(&turn)?, (errors.clone(), errors.len()));
+            }
+            // How often the log says that the rules did not run for a change.
+            let recorded = |turn: &Turn| {
+                use crate::directory::application::ISSUE_SCANS;
+                use commonfabric_core_store::{events::EventTarget, log};
+                use rusqlite::types::ValueRef;
+                let store = turn.slot.live.as_ref().unwrap().core.store();
+                store.read(|s| {
+                    let head = s.image_positions()?;
+                    let mut count = 0;
+                    for batch in 1..=head.batch {
+                        let record = log::read_batch(s, head.generation, batch)?.unwrap();
+                        let scans = record.events.iter().filter(|event| {
+                            matches!(event.outcome, log::EventOutcome::Refused(_))
+                                && EventTarget::decode(ValueRef::Blob(&event.target))
+                                    .is_ok_and(|target| ISSUE_SCANS.contains(&target.handler))
+                        });
+                        count += scans.count();
+                    }
+                    Ok(count)
+                })
+            };
+            assert_eq!(recorded(&turn)?, 0);
+            if unrun {
+                assert!(!fire(&mut turn, id, current, 4)?);
+                assert_eq!(recorded(&turn)?, 1);
             }
             return Ok(());
         }
