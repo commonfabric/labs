@@ -6594,7 +6594,10 @@ async fn a_root_reads_what_each_person_stored_in_a_row_after_a_restart() {
 import {handler,pattern,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
 type Item = {name:string;mine:PerUser<Default<string,"nothing">>};
 type State = {title:string;items:Default<Item[],[]>};
-const add = handler<{text:string},State>(({text},s)=>{s.items.push({name:"item",mine:text});});
+const add = handler<{text:string},State>(({text},s)=>{
+    s.items.push({name:"item"});
+    for (const item of s.items) item.mine = text;
+});
 export const Page = pattern((s:PatternState<State>)=>({
     title:s.items.map(i=>i.name+" "+i.mine).join(","), add:add(s)
 }));
