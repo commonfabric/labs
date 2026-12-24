@@ -1458,22 +1458,30 @@ async fn a_call_carries_data_stored_beside_the_view_with_its_label() {
     spaces.stop().await;
 }
 
-/// Two people can read the board, and `secret` only one of them. The space of the
-/// view has not stored a value with the readers of the board before.
+/// Persons 1 and 2 can read the board, and person 3 only the view. The space of
+/// the view has not stored a value with the readers of the board before.
 #[tokio::test]
 async fn an_event_stores_a_value_whose_label_is_new_to_its_space() {
     let mut spaces = Spaces::with(&keeping(), &storing()).await;
+    let nonce = spaces.next();
+    let grant = SpaceVerb::Grant(person(3), Role::Reader);
+    commit(&mut spaces.owner, spaces.view_home, nonce, grant).await;
+    let mut other = spaces.server.as_ref().unwrap().connect(3).await;
+    let secret = export(&spaces.view_shape, "secret").id;
+    let before = read_rows(&mut other, spaces.view, secret).await;
+    assert_value(&before, Value::Number(3f64.to_bits()));
     let added = spaces.verb("addOne", []).await;
     assert_eq!(refused(&added), None, "{added:?}");
     for _ in 0..2 {
         let kept = spaces.verb("keepShown", []).await;
         assert_eq!(refused(&kept), None, "{kept:?}");
     }
-    let secret = export(&spaces.view_shape, "secret").id;
-    let shown = read_rows(&mut spaces.tab, spaces.view, secret).await;
-    assert_value(&shown, Value::Number(1f64.to_bits()));
-    let owner = answered(&mut spaces.owner, spaces.view, secret).await;
-    assert!(matches!(owner, ServerMessage::Refusal(_)), "{owner:?}");
+    for reader in [&mut spaces.tab, &mut spaces.owner] {
+        let shown = read_rows(reader, spaces.view, secret).await;
+        assert_value(&shown, Value::Number(1f64.to_bits()));
+    }
+    let hidden = answered(&mut other, spaces.view, secret).await;
+    assert!(matches!(hidden, ServerMessage::Refusal(_)), "{hidden:?}");
     spaces.stop().await;
 }
 

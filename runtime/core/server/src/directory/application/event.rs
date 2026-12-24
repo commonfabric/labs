@@ -3558,9 +3558,11 @@ impl Execution<'_> {
             }
             // The space has not stored this label before, for example because the
             // value comes from another space. Stage the executor's exact label
-            // with the row and the consumed gesture. A certificate needs the
-            // review, also where the label has an author, unless a firing or a
-            // call brought it as evidence of its argument.
+            // with the row and the consumed gesture. A certificate of a policy
+            // needs the review, also where the label has an author, and one of an
+            // enforcer needs the author. Neither holds where a firing or a call
+            // brought the certificate as evidence of its argument, or where the
+            // value also has evidence of its ingestion.
             let reviewed = covered
                 && ceiling
                     .and_then(|id| plan.policies.get(&id))
