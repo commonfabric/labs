@@ -989,6 +989,11 @@ none. State `model` only if the pattern needs that model.
 | `Closed` | The service could not be reached, or it failed |
 | `Decode` | The answer is too long, or it does not have the form that the call asks for |
 
+Not every model can answer a `generateObject`. For example, on December 24,
+2026, one gateway accepted the schema for `gpt-5.6-luna` and `gemini-3.5-flash`,
+refused it for `claude-sonnet-5` (`Destination`), and returned plain text from
+`claude-opus-5` (`Decode`).
+
 A response is stored and used again, whatever its status is. This page asks
 again after a minute because it sets `freshness_interval_ms`.
 
