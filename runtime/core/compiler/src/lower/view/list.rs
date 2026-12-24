@@ -2387,6 +2387,13 @@ impl<'a> Lower<'a, '_> {
             let [param] = body.params.items.as_slice() else {
                 return Err(self.plan_error(&f.file, body.params.span, "use one item parameter"));
             };
+            self.graph.budget.charge(&f.file, pipe.trace.len())?;
+            let outer = self.item.replace(ListItem {
+                function: f.id,
+                row: row.id,
+                reads: Trace::new(),
+                membership: pipe.trace.clone(),
+            });
             self.bind_value(&mut f, &param.pattern, row.clone())?;
             for st in &body.body.statements[..body.body.statements.len() - 1] {
                 self.statement(&mut f, st)?
@@ -2396,6 +2403,8 @@ impl<'a> Lower<'a, '_> {
             f.branch.extend(pipe.trace.iter().cloned());
             let root = self.template_root(&mut f, &mut projection, body.returned())?;
             self.install_template(Some(&f), template, root, &mut projection)?;
+            self.record_public(&f.file, &mut projection)?;
+            self.item = outer;
             let fields = projection
                 .values
                 .iter()
