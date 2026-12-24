@@ -2275,6 +2275,38 @@ mod tests {
     };
     use harness_store::{Store, StoreOptions};
 
+    #[test]
+    fn agent_29_the_example_snapshots_give_the_reasons_the_loop_gives() {
+        for text in [
+            include_str!("../../records/examples/Snapshot.child.json"),
+            include_str!("../../records/examples/Snapshot.session.json"),
+        ] {
+            let snapshot: Snapshot = serde_json::from_str(text).unwrap();
+            for provider in &snapshot.providers {
+                let entries = &snapshot.profile.providers;
+                let place = entries
+                    .iter()
+                    .position(|entry| entry.name == provider.name)
+                    .unwrap();
+                for descriptor in &provider.tools {
+                    let described = DescribedTool {
+                        sink: None,
+                        descriptor: descriptor.clone(),
+                        label: Some(Label::default()),
+                    };
+                    let (reason, _) = offering(&snapshot.profile, place, &described);
+                    let name = descriptor.name.as_str();
+                    assert_eq!(
+                        reason,
+                        provider.not_offered.get(name).copied(),
+                        "{}: {name}",
+                        provider.name
+                    );
+                }
+            }
+        }
+    }
+
     struct FixedClock;
 
     impl Clock for FixedClock {
