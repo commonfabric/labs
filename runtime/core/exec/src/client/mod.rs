@@ -8,6 +8,7 @@ use commonfabric_core_kernel::{Atom, Clearance, LabelDictionary, MemoPosition, T
 
 use crate::{
     Datum, InstalledPlan, Refusal, Value, World,
+    across::receiver::callable,
     cfc::Session,
     eval::{EvalCounters, Evaluator, EventOrigin},
     render::{self, Change, InstanceRef, RenderBatch},
@@ -35,6 +36,7 @@ pub use image::{
     ConfirmedRow, RowEdit, decode_field, encode_field, materialize, session_key, storage_columns,
     update_rows, valid_input,
 };
+use session::calls_member;
 pub use session::{SessionResult, called_writes, returned_fields, session_values};
 
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
@@ -203,10 +205,23 @@ pub struct Event {
     pub target: Option<Target>,
     pub causes: PlanTable<Id, AllocationCause>,
     pub session_values: PlanTable<(crate::RowKey, FieldId), Datum>,
+    /// More of them, in the order of their importance. The browser does not know
+    /// whether the called verb reads them, and the message can be too small.
+    pub spare_values: Vec<SpareValue>,
     pub created_at: f64,
     pub owning_row: Option<[u8; 32]>,
     pub arguments: PlanTable<u32, Datum>,
     pub dependencies: Vec<Vec<u8>>,
+}
+
+/// A session field that an event can leave out.
+pub struct SpareValue {
+    pub row: crate::RowKey,
+    pub field: FieldId,
+    pub value: Datum,
+    /// The page draws the instance. The server then knows that the browser holds
+    /// the value, so an event without it need not say so.
+    pub drawn: bool,
 }
 
 // A sparse field stores absence separately from its declared type. Preserve
@@ -1694,6 +1709,7 @@ impl BrowserCore {
                 dependencies: vec![],
                 causes: Default::default(),
                 session_values: values,
+                spare_values: vec![],
             });
             self.session_local.push(SessionOverlay {
                 ordinal,
@@ -1742,10 +1758,28 @@ impl BrowserCore {
                 session_values.clone(),
                 &mut self.labels,
             )?;
-            if let Some(id) = running {
+            let mut spare_values = vec![];
+            if let Some(handler) = running {
                 // A part can show a button for a handler of the page's plan.
-                let plan = route.unwrap_or(plan);
-                payload.extend(self.called_fields(&request.space, &policy, plan, id)?);
+                let page;
+                let (plan, world) = match route {
+                    None => (plan, &world),
+                    Some(plan) => {
+                        let request = self.snapshots[&id].request.clone();
+                        let policy = self.delivery_policy(id)?;
+                        page = self.world(&request, &policy)?;
+                        (plan, &page)
+                    }
+                };
+                let source = self.plans[&plan].clone();
+                let source = source.verified();
+                if calls_member(source.executable(), handler) {
+                    let called = callable(source.executable(), handler, &args, world);
+                    let (needed, spare) =
+                        self.called_fields(&request.space, &policy, plan, handler, called)?;
+                    payload.extend(needed);
+                    spare_values = spare;
+                }
             }
             if !preview {
                 self.pending.push(Pending {
@@ -1807,6 +1841,7 @@ impl BrowserCore {
                 dependencies,
                 causes,
                 session_values: payload,
+                spare_values,
             })
         };
         // Without a handler to replay, the new pending event contributes no

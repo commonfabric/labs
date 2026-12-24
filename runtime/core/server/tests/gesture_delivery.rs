@@ -4295,6 +4295,60 @@ const local = handler<void, Pin>((_, s) => { s.mark = "local"; });"#,
     app.shutdown().await;
 }
 
+/// An event has a limited size. A press sends only what the called member can
+/// read, however many drafts the page holds.
+#[tokio::test]
+async fn a_press_sends_the_draft_of_the_member_that_it_calls() {
+    let source = MEMBERS
+        .replace("type PerUser,", "type PerUser, type PerSession,")
+        .replace(
+            "interface Pin { pinned: Default<boolean, false> }",
+            r#"interface Pin { pinned: Default<boolean, false>; copied: Default<string, "">; draft: PerSession<Default<string, "">> }
+const write = handler<void, Pin>((_, s) => { s.draft = "DRAFT"; });"#,
+        )
+        .replace("DRAFT", &"d".repeat(1024))
+        .replace("s.pinned = !s.pinned;", r#"s.copied = s.draft; s.draft = "";"#)
+        .replace(
+            r#"<strong>{s.pinned ? "Pinned" : "Note"}</strong>"#,
+            r#"<div><code>{s.copied}</code><em>{s.draft}</em>
+              <button type="button" onClick={write(s)}>Write</button></div>"#,
+        );
+    let members: u32 = std::env::var("MEMBERS").map_or(100, |n| n.parse().unwrap());
+    let mut app = Harness::crowd(compile(&source), &[1, 2], members - 1).await;
+    let count = |app: &Harness, tag| {
+        let shown = app.view(0).all(tag).filter(|e| e.text.len() == 1024);
+        shown.count()
+    };
+    let drawn = app.view(0).all("em").count();
+    eprintln!("drawn {drawn}");
+    for index in 0..drawn {
+        app.fire(0, click("Write").nth(index)).await;
+    }
+    assert_eq!(count(&app, "em"), drawn);
+    let title = if members > 1 { "Copy" } else { "Note" };
+    let gesture = if members > 1 {
+        click(title).nth(0)
+    } else {
+        click(title)
+    };
+    let start = std::time::Instant::now();
+    let pressed = app.submit(0, gesture);
+    let submitted = start.elapsed();
+    let sent = pressed.event.as_ref().unwrap().session_values.len();
+    let pressed = app.settle(pressed).await;
+    eprintln!(
+        "members {members} bytes {sent} press {submitted:?} settled {:?}",
+        start.elapsed()
+    );
+    assert!(
+        matches!(pressed.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        pressed.outcome
+    );
+    assert_eq!((count(&app, "code"), count(&app, "em")), (1, drawn - 1));
+    app.shutdown().await;
+}
+
 /// Presses each button of a page with members twice in one tab, and once in
 /// another tab of the same person.
 /// Returns the presses that did not read what the last one left in their tab.

@@ -18441,6 +18441,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                     target: None,
                     causes: Default::default(),
                     session_values: Default::default(),
+                    spare_values: vec![],
                     created_at: crate::lifecycle::now() as f64,
                     owning_row: None,
                     arguments: [(

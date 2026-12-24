@@ -473,7 +473,14 @@ impl Harness {
     /// Installs two independent roots under the reader's ordered member input.
     pub async fn members(plan: CompiledPlan, signers: &[u8], note_reader: Option<u8>) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        Self::members_in(dir, plan, signers, note_reader, None).await
+        Self::members_in(dir, plan, signers, note_reader, None, 0).await
+    }
+
+    /// Does the same with `copies` more instances of the first member.
+    #[allow(dead_code)]
+    pub async fn crowd(plan: CompiledPlan, signers: &[u8], copies: u32) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        Self::members_in(dir, plan, signers, None, None, copies).await
     }
 
     /// Does the same in a folder that can already hold other spaces. Without a
@@ -484,6 +491,7 @@ impl Harness {
         signers: &[u8],
         note_reader: Option<u8>,
         policy: Option<commonfabric_core_server::directory::CreationPolicy>,
+        copies: u32,
     ) -> Self {
         use commonfabric_core_ir::{
             identity::{Cause, Id, Partition, mint},
@@ -519,6 +527,7 @@ impl Harness {
         let mut providers = BTreeMap::new();
         let mut signers_for_rows = signers.iter();
         let mut members = vec![];
+        let mut first = None;
         for (i, link) in plan.links.iter().enumerate() {
             let mut provider = decode_executable(&link.plan_bytes).unwrap();
             if !provider.interface.provides.contains_key(&interface) {
@@ -526,6 +535,7 @@ impl Harness {
             }
             provider.header.lineage = LineageId([i as u8 + 10; 32]);
             let hash = executable_hash(&provider).unwrap();
+            first.get_or_insert_with(|| (provider.clone(), hash));
             let file = path.join(format!("{i}.plan"));
             fs::write(&file, encode_executable(&provider).unwrap()).unwrap();
             paths.push(file);
@@ -630,6 +640,66 @@ impl Harness {
                 ..Default::default()
             },
         );
+        if let Some((provider, hash)) = first.filter(|_| copies > 0) {
+            use commonfabric_core_exec::space_instance::{PrincipalId, Session, SpaceInstance};
+            use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
+            let lineage = provider.header.lineage;
+            let principal = PrincipalId(key(signers[0]).did().digest());
+            let session = Session {
+                principal,
+                session_signing_key: principal.0,
+                acts_for: false,
+            };
+            let mut store = Store::open(installed::path(path, SPACE)).unwrap();
+            // The server finds the inputs of an added instance by its lock.
+            let mut lock = plan.updated_lock.clone();
+            lock.lineage = lineage.0.iter().map(|byte| format!("{byte:02x}")).collect();
+            let files = SourceFiles {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), vec![])].into(),
+                lock: lock.to_json().unwrap().into_bytes(),
+            };
+            let member = SourcePlan {
+                plan: &provider,
+                entry: &files.entry,
+                export: "Note",
+                debug: None,
+            };
+            let record = files.record("test").unwrap();
+            store
+                .install_plans_with_source(&[member], &record, Some(&files))
+                .unwrap();
+            let mut core = SpaceInstance::open(store, false).unwrap();
+            let made = (0..copies)
+                .map(|n| {
+                    let event = [n.to_le_bytes(); 8].concat();
+                    let from = Some((&event[..], u64::from(n) + 1));
+                    let inputs = Default::default();
+                    let made = core.instantiate_event(session, lineage, &inputs, false, 8, from);
+                    made.unwrap().instance_id
+                })
+                .collect::<Vec<_>>();
+            let mut store = core.into_store().unwrap();
+            store
+                .write(|w| {
+                    for id in &made {
+                        let value = Stored::text(&Text::from("Copy"));
+                        let cell = InterfaceCell::Value(Labeled { label: 0, value });
+                        let row = InterfaceRow {
+                            instance: *id.as_bytes(),
+                            plan: hash.0,
+                            existence: 0,
+                            allow_skip: false,
+                            fields: [(title, cell)].into(),
+                        };
+                        let kinds = [(FieldId(title), Kind::Text)].into();
+                        w.put_interface(Id::from_bytes(collection), *id, &row, &kinds, &[])?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            store.park().unwrap();
+        }
         if let Some(reader) = note_reader {
             use commonfabric_core_kernel::{Atom, Label};
             use commonfabric_core_store::labels::LabelStore;

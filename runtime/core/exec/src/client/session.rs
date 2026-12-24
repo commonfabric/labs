@@ -269,13 +269,18 @@ impl BrowserCore {
     /// whose confidentiality the server could not add again stays here, and the
     /// event says so if the server may hold an older one. It also names the
     /// values that only an earlier session of the server had.
+    ///
+    /// `named` has the instances that the handler can call, if this browser knows
+    /// them. The second result has the values of the other instances, whose verbs
+    /// it can only call if one in `named` passes the call on.
     pub(super) fn called_fields(
         &mut self,
         space: &[u8],
         policy: &BrowserPolicy,
         plan: PlanHash,
         handler: HandlerId,
-    ) -> Result<Fields, Refusal> {
+        named: Option<Vec<[u8; 32]>>,
+    ) -> Result<(Fields, Vec<SpareValue>), Refusal> {
         let mut holders = PlanTable::<([u8; 32], PlanHash), Option<u32>>::new();
         for state in self.session_local.iter().filter(|s| s.space == space) {
             if let Ok(instance) = state.instance.as_slice().try_into() {
@@ -293,9 +298,45 @@ impl BrowserCore {
                 holders.insert((instance, request.plan), Some(id));
             }
         }
-        let called = self.called_reads(plan, handler, holders.keys().map(|h| h.1).collect());
+        let (called, onward) =
+            self.called_reads(plan, handler, holders.keys().map(|h| h.1).collect());
+        // An instance whose plan is not here can export the verb of another one.
+        let direct = named.as_ref().is_some_and(|named| {
+            named.iter().all(|named| {
+                let plans = holders.keys().filter(|(held, _)| held == named);
+                let mut plans = plans.map(|(_, hash)| hash).peekable();
+                plans.peek().is_some()
+                    && plans.all(|hash| self.plans.contains_key(hash) && !onward.contains(hash))
+            })
+        });
+        let is_named = |instance: &[u8; 32]| {
+            let named = named.as_ref();
+            named.is_some_and(|named| named.contains(instance))
+        };
+        let pages = self.snapshots.iter();
+        let pages = pages.filter(|(_, shown)| shown.request.space == space);
+        let pages: PlanSet<u32> = pages.map(|(&id, _)| id).collect();
+        // The person can have changed the reference since the page showed it. The
+        // server then refuses the event if the instance is drawn here. For any
+        // other instance, the event names the values that this browser holds.
+        let painted = self.trees.instances(|id| pages.contains(&id));
+        let mut unseen = PlanSet::new();
+        let settled = self.session_local.iter();
+        let settled = settled.map(|s| (&s.space, &s.instance, s.plan));
+        let sent = self.pending.iter().map(|e| (&e.space, &e.instance, e.plan));
+        for (from, instance, plan) in settled.chain(sent) {
+            if from == space && !painted.contains(&(plan, instance)) {
+                unseen.insert((plan, instance.clone()));
+            }
+        }
         let mut carried = PlanTable::new();
+        let (mut edits, mut defaults) = (vec![], vec![]);
         for ((instance, hash), page) in holders {
+            let needed = is_named(&instance);
+            let shown = page.is_some() || !unseen.contains(&(hash, instance.to_vec()));
+            if direct && !needed && shown {
+                continue;
+            }
             let Some(reads) = called.get(&hash).filter(|reads| !reads.is_empty()) else {
                 continue;
             };
@@ -307,11 +348,10 @@ impl BrowserCore {
                 }
                 None => None,
             };
-            let here = |id| {
-                let shown = self.snapshots.get(&id);
-                shown.is_some_and(|shown| shown.request.space == space)
-            };
-            let world = page.as_ref().or(self.trees.drawn(hash, &instance, here));
+            let world = page
+                .as_ref()
+                .or(self.trees.drawn(hash, &instance, |id| pages.contains(&id)));
+            let drawn = world.is_some();
             // The latest edit of each field, which a painted page can lack.
             let settled = self
                 .session_local
@@ -363,17 +403,37 @@ impl BrowserCore {
                     withheld.insert(at, Datum::new(reason, self.labels.public()));
                 }
             }
-            carried.extend(session_payload(&plan, fields, &mut self.labels)?);
+            let fields = session_payload(&plan, fields, &mut self.labels)?;
             carried.extend(withheld);
+            if needed {
+                carried.extend(fields);
+                continue;
+            }
+            if direct {
+                let reason = Value::Reason(UnavailableReason::Refused);
+                let lacking = Datum::new(reason, self.labels.public());
+                carried.extend(fields.into_keys().map(|at| (at, lacking.clone())));
+                continue;
+            }
+            for (at, value) in fields {
+                let spare = if edited.contains_key(&at) {
+                    &mut edits
+                } else {
+                    &mut defaults
+                };
+                let (row, field) = at;
+                spare.push(SpareValue {
+                    row,
+                    field,
+                    value,
+                    drawn,
+                });
+            }
         }
+        edits.append(&mut defaults);
         // Which of these fields the verbs read is not known without the plan.
         // The server refuses the event if they read one.
-        let calls = self.plans.get(&plan).is_some_and(|plan| {
-            let sends = &plan.verified().handlers[&handler].effects.sends;
-            let mut targets = sends.iter();
-            targets.any(|target| matches!(target, EventTarget::Member { .. }))
-        });
-        for ((of, instance, _), unshown) in self.unshown.iter().filter(|_| calls) {
+        for ((of, instance, _), unshown) in &self.unshown {
             if of != space {
                 continue;
             }
@@ -384,20 +444,26 @@ impl BrowserCore {
                 carried.insert((key, slot.field), value);
             }
         }
-        Ok(carried)
+        Ok((carried, edits))
     }
 
     /// The session fields of each plan in `held` that the verbs which a handler
     /// calls can read, directly or through further calls. This browser can lack
     /// the inputs of a called instance, so a field that a parameter of the verb
-    /// could stand for counts as read.
+    /// could stand for counts as read. The second result has the plans that can
+    /// pass a call on to another instance.
     fn called_reads(
         &self,
         plan: PlanHash,
         handler: HandlerId,
         held: PlanSet<PlanHash>,
-    ) -> PlanTable<PlanHash, PlanKeys<FieldUse>> {
+    ) -> (PlanTable<PlanHash, PlanKeys<FieldUse>>, PlanSet<PlanHash>) {
         let mut called = PlanTable::<PlanHash, PlanKeys<FieldUse>>::new();
+        let delegates = |hash: &&PlanHash| {
+            let plan = self.plans.get(*hash);
+            plan.is_some_and(|plan| plan.verified().interface.delegate.is_some())
+        };
+        let mut onward: PlanSet<_> = held.iter().filter(delegates).copied().collect();
         let mut seen = PlanSet::new();
         let mut pending = vec![(plan, handler, false)];
         while let Some((hash, id, sent)) = pending.pop() {
@@ -422,6 +488,9 @@ impl BrowserCore {
                     reads.fields.contains(slot) || columns.any(|c| c.contains(&slot.field))
                 });
                 called.entry(hash).or_default().extend(slots);
+                if calls_member(&reader, id) {
+                    onward.insert(hash);
+                }
             }
             for target in &def.effects.sends {
                 let EventTarget::Member { interface, verb } = *target else {
@@ -437,8 +506,14 @@ impl BrowserCore {
                 }
             }
         }
-        called
+        (called, onward)
     }
+}
+
+/// Whether the handler can call the verb of an instance that a reference names.
+pub(super) fn calls_member(plan: &ExecutablePlan, handler: HandlerId) -> bool {
+    let mut targets = plan.handlers[&handler].effects.sends.iter();
+    targets.any(|target| matches!(target, EventTarget::Member { .. }))
 }
 
 /// The handler of `provider` that a call of the verb can run. A caller finds the

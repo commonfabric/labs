@@ -2123,6 +2123,7 @@ async fn add_row(route: &mut impl Session, (space, instance): Target, n: u8) {
         target: None,
         causes: Default::default(),
         session_values: Default::default(),
+        spare_values: vec![],
         created_at: now() as f64,
         owning_row: None,
         arguments: [(

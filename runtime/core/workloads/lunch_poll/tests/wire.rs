@@ -168,6 +168,7 @@ impl Service {
             target: None,
             causes: Default::default(),
             session_values: Default::default(),
+            spare_values: vec![],
             created_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()

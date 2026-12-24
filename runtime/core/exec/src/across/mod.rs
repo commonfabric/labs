@@ -15,7 +15,6 @@ mod read;
 pub use read::*;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod page;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod receiver;
 
 /// Resolves DATA-34 once. A strict export can satisfy an optional reader.

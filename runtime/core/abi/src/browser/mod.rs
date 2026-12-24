@@ -7,7 +7,7 @@ use commonfabric_core_exec::{
     client::{
         Allocation, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedDelta,
         ConfirmedRow, Event, First, Frame, Gesture, Outcome, PlanBytes, RowEdit, SessionFields,
-        Settlement,
+        Settlement, SpareValue,
     },
     subs::ViewWindow,
 };
@@ -985,10 +985,7 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
         output_record(&mut args, &event.arguments, &event.causes)?;
     }
     blob_out(&mut output, &args.finish())?;
-    blob_out(
-        &mut output,
-        &session_values(&event.session_values, &event.causes)?,
-    )?;
+    blob_out(&mut output, &event_values(event)?)?;
     count(&mut output, event.dependencies.len())?;
     for dependency in &event.dependencies {
         blob_out(&mut output, dependency)?;
@@ -1003,6 +1000,38 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     let length = (bytes.len() - body) as u32;
     bytes[body - 4..body].copy_from_slice(&length.to_le_bytes());
     Ok(bytes)
+}
+
+/// Encodes the session fields of an event, with as many of those that it can
+/// leave out as fit.
+fn event_values(event: &Event) -> Result<Vec<u8>> {
+    let encode = |values: &SessionFields| session_values(values, &event.causes);
+    if event.spare_values.is_empty() {
+        return encode(&event.session_values);
+    }
+    let one = |spare: &SpareValue, value: Datum| {
+        let fields = SessionFields::from([((spare.row.clone(), spare.field), value)]);
+        Ok::<_, Error>((encode(&fields)?.len(), fields))
+    };
+    let mut kept = event.session_values.clone();
+    let mut size = encode(&kept)?.len();
+    // The server can hold an older value for an instance that the page does not
+    // draw. The event says so if it lacks the value.
+    for spare in event.spare_values.iter().filter(|spare| !spare.drawn) {
+        let reason = Value::Reason(UnavailableReason::Refused);
+        let (bytes, field) = one(spare, Datum::new(reason, spare.value.label.clone()))?;
+        size += bytes;
+        kept.extend(field);
+    }
+    for spare in &event.spare_values {
+        // Counts the length of the list once for each value.
+        let (bytes, field) = one(spare, spare.value.clone())?;
+        if size + bytes <= MAX_SESSION_VALUES {
+            size += bytes;
+            kept.extend(field);
+        }
+    }
+    encode(&kept)
 }
 
 /// Encodes the values that a new session gets. One that the message cannot hold
@@ -1583,6 +1612,53 @@ mod tests {
     }
 
     #[test]
+    fn an_event_leaves_out_spare_values_that_do_not_fit() {
+        use commonfabric_core_exec::RowKey;
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let text = Value::Text("d".repeat(1024).as_str().into());
+        let spare_values = (0..100).map(|n| SpareValue {
+            row: RowKey {
+                relation: RelationId(1),
+                id: id_from_bytes(&[n; 32]),
+            },
+            field: FieldId(2),
+            value: Datum::new(text.clone(), label.clone()),
+            drawn: n % 2 == 0,
+        });
+        let event = Event {
+            subscription: 1,
+            id: vec![1],
+            space: vec![1],
+            instance: vec![2],
+            plan: PlanHash([3; 32]),
+            handler: HandlerId(4),
+            target: None,
+            causes: Default::default(),
+            session_values: Default::default(),
+            spare_values: spare_values.collect(),
+            created_at: 0.0,
+            owning_row: None,
+            arguments: PlanTable::new(),
+            dependencies: vec![],
+        };
+        let bytes = event_values(&event).unwrap();
+        assert!(bytes.len() <= MAX_SESSION_VALUES);
+        let sent = Core::session_inputs(&bytes, &label, &Default::default()).unwrap();
+        let whole = sent.values().filter(|value| *value.value == text).count();
+        assert!((25..50).contains(&whole), "{whole}");
+        for (n, spare) in event.spare_values.iter().enumerate() {
+            let value = sent.get(&(spare.row.clone(), spare.field));
+            let value = value.map(|value| &*value.value);
+            let expected = match n {
+                _ if n < whole => Some(&text),
+                _ if spare.drawn => None,
+                _ => Some(&Value::Reason(UnavailableReason::Refused)),
+            };
+            assert_eq!(value, expected, "{n}");
+        }
+    }
+
+    #[test]
     fn event_records_round_trip_nested_arrays_and_reject_trailing_data() {
         let label = commonfabric_core_kernel::LabelDictionary::new().public();
         let datum = |v| Datum::new(v, label.clone());
@@ -1623,6 +1699,7 @@ mod tests {
             target: None,
             causes: Default::default(),
             session_values: Default::default(),
+            spare_values: vec![],
             created_at: 123.5,
             owning_row: None,
             arguments: PlanTable::new(),
@@ -1668,6 +1745,7 @@ mod tests {
             target: None,
             causes: [(id, cause)].into(),
             session_values: Default::default(),
+            spare_values: vec![],
             created_at: 1.,
             owning_row: Some(provisional),
             arguments: [(0, nested)].into(),

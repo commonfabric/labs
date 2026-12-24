@@ -1143,7 +1143,7 @@ async fn t_effect_20_a_button_cannot_pass_a_foreign_file_to_another_instance() {
         upload_lifetime_ms: 60_000,
         ..Default::default()
     };
-    let mut app = gesture::Harness::members_in(dir, shelves, &[1], None, Some(policy)).await;
+    let mut app = gesture::Harness::members_in(dir, shelves, &[1], None, Some(policy), 0).await;
     home.addr = app.addr;
     let (_picture, _) = add_picture(&home, 1, "choose").await;
     app.shows(0, "available").await;

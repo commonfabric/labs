@@ -776,10 +776,17 @@ server's durable store (DATA-24).
   holds for a verb of another instance that the handler calls: a call runs
   in the session of the event that causes it, so the verb reads the
   session-scope values that its instance has in that tab. The message
-  carries those of every instance whose values the browser holds, also when
-  a value is the default. If the browser draws an instance and the message
-  lacks a value that a called verb of that instance reads, the server
-  refuses the event as invalid: it does not read the default instead. If
+  carries those that a called verb of the instance can read, also when a
+  value is the default. The browser finds the instance in the event, or in
+  the input or row that the handler takes the reference from. It cannot do
+  so if the handler takes the reference from a list or an export, or if the
+  called instance can pass the call on to another one. Then the message
+  carries the values of the other instances too that the browser holds, as
+  far as they fit into the limit of 65,536 bytes for all these values, and
+  those that the person changed come first. If the browser draws an instance
+  and the message lacks a value that a called verb of that instance reads,
+  the server refuses the event as invalid: it does not read the default
+  instead. The server keeps the values with the event in its log. If
   the browser holds a value that it may not send, because the server could
   not restore its confidentiality from the declaration of the field, the
   message names the field without the value. The server refuses the event as
