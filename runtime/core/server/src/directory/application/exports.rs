@@ -14,7 +14,7 @@ use crate::{
     interconnect::GateRefusal,
 };
 use commonfabric_core_exec::client::views::Field;
-use commonfabric_core_kernel::Label;
+use commonfabric_core_kernel::{Label, join_confidentiality};
 use std::{collections::BTreeSet, sync::Weak};
 
 type SpaceId = [u8; 32];
@@ -242,13 +242,15 @@ impl SourceRead<'_> {
     pub(crate) fn exports(&self, instance: [u8; 32], names: &BTreeSet<String>) -> Option<Exports> {
         let read_at = crate::lifecycle::now();
         let isolated = Isolated::new(&self.live.application, self.path);
-        let audience = views::members_label(self.live);
+        let mut audience = views::members_label(self.live);
         // An empty clause admits no one.
         if audience.confidentiality.iter().any(Vec::is_empty) {
             return None;
         }
         let mut missing = BTreeMap::new();
-        let (owner, installed) = self.declaring(instance, names, &mut missing)?;
+        let (owner, installed, path) = self.declaring(instance, names, &mut missing)?;
+        audience.confidentiality =
+            join_confidentiality(&audience.confidentiality, &path.confidentiality);
         let projected = self.project(owner, &installed, &audience, names, &mut missing);
         self.live
             .application
@@ -321,41 +323,41 @@ impl SourceRead<'_> {
 
     /// Finds the instance and plan that declare the first of `names` that any
     /// plan does. A delegating instance inherits exports from others, and one
-    /// read covers one plan.
+    /// read covers one plan. The label is the one of the inputs that lead there.
     fn declaring(
         &self,
         instance: [u8; 32],
         names: &BTreeSet<String>,
         missing: &mut BTreeMap<String, Missing>,
-    ) -> Option<([u8; 32], InstancePlan)> {
+    ) -> Option<([u8; 32], InstancePlan, Label)> {
         let visible = |plan: &InstancePlan| plan.existence == Default::default();
         let installed = self
             .live
             .instance_plan(self.peer, instance, None)
             .filter(visible)?;
         if installed.plan.interface.delegate.is_none() {
-            return Some((instance, installed));
+            return Some((instance, installed, Label::default()));
         }
-        let mut declaring: Option<([u8; 32], InstancePlan)> = None;
+        let mut declaring: Option<([u8; 32], InstancePlan, Label)> = None;
         for name in names {
             let owner = self
                 .live
                 .member_owner(self.peer, instance, &export_name(name))
                 .ok()
                 .flatten()
-                .filter(|(_, plan)| visible(plan));
+                .filter(|(_, plan, _)| visible(plan));
             match (&declaring, owner) {
                 (_, None) => {
                     missing.insert(name.clone(), Missing::Unavailable);
                 }
                 (None, Some(owner)) => declaring = Some(owner),
-                (Some((first, _)), Some((owner, _))) if *first == owner => (),
+                (Some((first, ..)), Some((owner, ..))) if *first == owner => (),
                 (Some(_), Some(_)) => {
                     missing.insert(name.clone(), Missing::Separate);
                 }
             }
         }
-        Some(declaring.unwrap_or((instance, installed)))
+        Some(declaring.unwrap_or((instance, installed, Label::default())))
     }
 
     /// Evaluates the exports with the peer's session, as a consumer in this

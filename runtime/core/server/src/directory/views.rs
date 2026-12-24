@@ -464,6 +464,47 @@ impl Live {
         self.readable_instance(peer, id, branch)
     }
 
+    /// Whether a person may read what carries this label.
+    fn admits(
+        &self,
+        peer: &super::Peer,
+        label: &Label,
+        shape: &commonfabric_core_kernel::FactoredLabel,
+        labels: &commonfabric_core_store::labels::LabelStore,
+        branch: Option<u64>,
+    ) -> bool {
+        let direct = || {
+            peer.access(self).is_some()
+                && crate::describe::clearance(peer.session.principal, labels).allows(shape)
+        };
+        let delegated = || {
+            branch.is_none()
+                && peer.reader(self).is_some_and(|person| {
+                    peer.verified.admits_read_label(label)
+                        && crate::describe::clearance(person, labels).allows(shape)
+                })
+        };
+        peer.verified.admits_label(label) && (direct() || delegated())
+    }
+
+    /// The person of this session, who follows the delegated exports of an
+    /// instance.
+    pub(super) fn path_reader<'a>(
+        &'a self,
+        peer: &'a super::Peer,
+        branch: Option<u64>,
+    ) -> crate::resolve::PathReader<'a> {
+        crate::resolve::PathReader {
+            name: crate::auth::did(&peer.session.principal.0),
+            admits: Box::new(move |label, labels| {
+                label
+                    .clone()
+                    .try_into()
+                    .is_ok_and(|shape| self.admits(peer, label, &shape, labels, branch))
+            }),
+        }
+    }
+
     /// Checks current authority and existence labels on a retained instance.
     pub(super) fn readable_instance(
         &self,
@@ -484,17 +525,7 @@ impl Live {
                 confidentiality: l.confidentiality().to_vec(),
                 integrity: l.integrity().to_vec(),
             };
-            let direct = peer.access(self).is_some()
-                && crate::describe::clearance(peer.session.principal, &labels).allows(l);
-            let delegated = branch.is_none()
-                && peer.reader(self).is_some_and(|person| {
-                    peer.verified.admits_read_label(&label)
-                        && crate::describe::clearance(person, &labels).allows(l)
-                });
-            if !l.exchange_units().is_empty()
-                || !peer.verified.admits_label(&label)
-                || !(direct || delegated)
-            {
+            if !l.exchange_units().is_empty() || !self.admits(peer, &label, l, &labels, branch) {
                 return None;
             }
             label
@@ -722,7 +753,7 @@ impl Live {
                 };
                 let mut p = self.instance_plan(peer, entity, branch)?;
                 let kind = if let [name] = address.tokens() {
-                    let mut path = crate::resolve::ExportPath::default();
+                    let mut path = crate::resolve::ExportPath::new(self.path_reader(peer, branch));
                     loop {
                         let locks = crate::resolve::lock::retained(
                             self.core.store(),
@@ -736,7 +767,7 @@ impl Live {
                             break kind;
                         }
                         entity = path
-                            .next(self.core.store(), entity, p.hash, &p.plan)
+                            .next(self.core.store(), entity, p.hash, &p.plan, locks.first())
                             .ok()??;
                         p = self.instance_plan(peer, entity, branch)?;
                     }

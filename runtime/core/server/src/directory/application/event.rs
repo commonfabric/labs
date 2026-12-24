@@ -3337,10 +3337,14 @@ impl Execution<'_> {
                 .get(interface)
                 .and_then(|contract| contract.verbs.get(verb))
                 .ok_or(ReasonClass::Invalid)?;
-            let (id, owner) = live
+            let (id, owner, path) = live
                 .member_owner(peer, *id.as_bytes(), &contract_verb.name)
                 .map_err(|_| ReasonClass::Unavailable)?
                 .ok_or(ReasonClass::NotFound)?;
+            // The receiver would learn which instance a private input names.
+            if path != Label::default() {
+                return Err(ReasonClass::Policy);
+            }
             let forwarded = forwarded.insert(owner);
             let mut routed = entry.clone();
             let Change::SendMember(member, ..) = &mut routed.change else {

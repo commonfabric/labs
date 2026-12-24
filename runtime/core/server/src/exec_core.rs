@@ -953,7 +953,7 @@ fn row_classes(row: &image::Row) -> impl Iterator<Item = u32> + '_ {
         .filter(|&id| id != 0)
 }
 
-fn portable_class(labels: &LabelStore, id: u32) -> HostResult<Label> {
+pub(crate) fn portable_class(labels: &LabelStore, id: u32) -> HostResult<Label> {
     if id == 0 {
         return Ok(Label::default());
     }

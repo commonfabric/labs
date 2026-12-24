@@ -2,6 +2,7 @@
 //! same snapshot as their parent query.
 
 use super::*;
+use crate::directory::application::passed_on;
 use commonfabric_core_exec::{
     Datum, Reference, Refusal, VerifiedPlan,
     across::transfer,
@@ -785,13 +786,22 @@ impl BrowserBindings {
 
     /// Resolve a declared field against the authenticated input edges of
     /// this image. A lookup never changes the principal or the reader handle.
+    /// An input that the reader may not read ends it. The label of the inputs
+    /// that led to the provider belongs to everything that is read from it.
     fn field_provider<'a>(
         &'a self,
         mut edge: &'a commonfabric_core_store::instances::InstanceSource,
         token: &str,
         visible: &dyn Fn(Id) -> bool,
-    ) -> HostResult<Option<&'a commonfabric_core_store::instances::InstanceSource>> {
-        let mut path = crate::resolve::ExportPath::default();
+        reader: crate::resolve::PathReader<'_>,
+        labels: &LabelStore,
+    ) -> HostResult<
+        Option<(
+            &'a commonfabric_core_store::instances::InstanceSource,
+            Label,
+        )>,
+    > {
+        let mut path = crate::resolve::ExportPath::new(reader);
         loop {
             let id = Id::from_bytes(edge.instance);
             if !self
@@ -808,24 +818,39 @@ impl BrowserBindings {
             };
             let owner = program.declaration();
             let Some(input) = owner.plan.interface.delegate else {
-                return Ok(Some(edge));
+                return Ok(Some((edge, path.into_label())));
             };
             if crate::resolve::lock::owns_member(
                 &owner.plan,
                 std::slice::from_ref(owner.lock),
                 token,
             )? {
-                return Ok(Some(edge));
+                return Ok(Some((edge, path.into_label())));
             }
             if !path.visit(edge.instance) {
                 return Ok(None);
             }
             let Some(next) = self
                 .instance_inputs(edge.instance)
-                .find(|e| e.input == input.0 && e.consumer == edge.provider && e.label == 0)
+                .find(|e| e.input == input.0 && e.consumer == edge.provider)
             else {
                 return Ok(None);
             };
+            let state = &self.installations[&edge.instance];
+            let roles = || {
+                let directory = state.selection.directory.as_ref();
+                Some(directory.map(|d| d.roles.clone()).unwrap_or_default())
+            };
+            let Some(mut label) = path.declared(&owner.plan, state.inputs.get(&input), roles)
+            else {
+                return Ok(None);
+            };
+            label
+                .confidentiality
+                .extend(portable_class(labels, next.label)?.confidentiality);
+            if !path.enter(label, labels) {
+                return Ok(None);
+            }
             edge = next;
         }
     }
@@ -856,6 +881,19 @@ impl BrowserBindings {
         let root = self.root.as_ref().ok_or("Missing image")?;
         let identity = self.identity.as_ref().ok_or("Missing identity")?;
         let (caller, _) = checked(policy.session(browser, 0, &parent.dictionary))?;
+        let reads = || crate::resolve::PathReader {
+            name: subject(actor.principal),
+            admits: Box::new(|label, labels| {
+                FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
+                    crate::describe::clearance_at(actor.principal, labels, policy.time)
+                        .allows(&shape)
+                        && self
+                            .roots
+                            .check_shapes(actor, labels, std::iter::once(Some(&shape)))
+                            .is_ok()
+                })
+            }),
+        };
         for edge in self.instance_inputs(policy.instance) {
             let reader = self
                 .programs
@@ -1002,18 +1040,26 @@ impl BrowserBindings {
             };
             if delegated {
                 parent.world.member_queries.remove(&(id, interface));
-                let view = self
-                    .field_provider(edge, "[UI]", visible)?
-                    .and_then(|owner| self.programs.get(&PlanHash(owner.provider)))
-                    .map(|p| crate::http::web_view(&p.declaration().plan).is_some());
-                composition::Frame::project_view(&mut parent.world, id, interface, &audience, view);
+                let mut known = audience.clone();
+                let mut view = None;
+                if let Some((owner, path)) =
+                    self.field_provider(edge, "[UI]", visible, reads(), labels)?
+                    && let Some(p) = self.programs.get(&PlanHash(owner.provider))
+                {
+                    known = checked(passed_on(&mut parent.dictionary, &audience, path))?;
+                    view = Some(crate::http::web_view(&p.declaration().plan).is_some());
+                }
+                composition::Frame::project_view(&mut parent.world, id, interface, &known, view);
                 for (&field, required) in &contract.outputs {
                     let name = String::from_utf16(&required.name.current.to_utf16())?;
-                    let Some(owner) = self.field_provider(edge, &name, visible)? else {
+                    let Some((owner, path)) =
+                        self.field_provider(edge, &name, visible, reads(), labels)?
+                    else {
                         unavailable_field(parent, field);
                         continue;
                     };
-                    let (_, fields) = sources.entry(owner.instance).or_insert((owner, None));
+                    let (_, _, fields) =
+                        sources.entry(owner.instance).or_insert((owner, path, None));
                     fields
                         .get_or_insert_with(composition::MemberSelection::default)
                         .fields
@@ -1027,8 +1073,11 @@ impl BrowserBindings {
                         continue;
                     }
                     let name = String::from_utf16(&required.name.current.to_utf16())?;
-                    if let Some(owner) = self.field_provider(edge, &name, visible)? {
-                        let (_, members) = sources.entry(owner.instance).or_insert((owner, None));
+                    if let Some((owner, path)) =
+                        self.field_provider(edge, &name, visible, reads(), labels)?
+                    {
+                        let (_, _, members) =
+                            sources.entry(owner.instance).or_insert((owner, path, None));
                         members
                             .get_or_insert_with(composition::MemberSelection::default)
                             .queries
@@ -1036,9 +1085,9 @@ impl BrowserBindings {
                     }
                 }
             } else {
-                sources.insert(edge.instance, (edge, None));
+                sources.insert(edge.instance, (edge, Label::default(), None));
             }
-            for (edge, selected) in sources.into_values() {
+            for (edge, path, selected) in sources.into_values() {
                 let unavailable = |parent: &mut world::Projection| {
                     if let Some(members) = &selected {
                         for &field in &members.fields {
@@ -1137,7 +1186,7 @@ impl BrowserBindings {
                     handle: id,
                     interface,
                     selected,
-                    audience: audience.clone(),
+                    audience: checked(passed_on(&mut parent.dictionary, &audience, path))?,
                     role: nested.viewer_role.ok_or("Missing reader role")?,
                 };
                 // A query may run after this projection returns. Its dictionary

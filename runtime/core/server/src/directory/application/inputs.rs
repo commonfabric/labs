@@ -6,7 +6,7 @@ use crate::{exec_core, protocol::ReasonClass};
 use commonfabric_core_exec::space_instance::{
     AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
 };
-use commonfabric_core_kernel::{Clearance, FactoredLabel};
+use commonfabric_core_kernel::{Clearance, FactoredLabel, Label};
 use commonfabric_core_store::{
     instances::{ExternalInstance, Instance, InstanceSource},
     schema::Value,
@@ -915,13 +915,15 @@ pub fn attach(plan: &ExecutablePlan, policy: &BrowserPolicy, world: &mut World) 
 
 impl Live {
     /// Find the first declaring instance before checking the requested kind or
-    /// permission. A missing or ambiguous binding ends this member lookup.
+    /// permission. A missing or ambiguous binding ends this member lookup, and
+    /// so does an input that this person may not read. The label of the inputs
+    /// that led to the instance belongs to everything that is read from it.
     pub(super) fn member_owner(
         &self,
         peer: &Peer,
         mut id: [u8; 32],
         name: &ExportName,
-    ) -> Result<Option<([u8; 32], InstancePlan)>> {
+    ) -> Result<Option<([u8; 32], InstancePlan, Label)>> {
         let failure = |error: Box<dyn std::error::Error + Send + Sync>| {
             match error.downcast::<commonfabric_core_store::binding::Error>() {
                 Ok(e) => AdminError::Store(*e),
@@ -929,13 +931,13 @@ impl Live {
             }
         };
         let token = String::from_utf16(&name.current.to_utf16()).map_err(|_| invalid())?;
-        let mut path = crate::resolve::ExportPath::default();
+        let mut path = crate::resolve::ExportPath::new(self.path_reader(peer, None));
         loop {
             let Some(owner) = self.instance_plan(peer, id, None) else {
                 return Ok(None);
             };
             if owner.plan.interface.delegate.is_none() {
-                return Ok(Some((id, owner)));
+                return Ok(Some((id, owner, path.into_label())));
             }
             let locks = crate::resolve::lock::retained(
                 self.core.store(),
@@ -944,10 +946,16 @@ impl Live {
             )
             .map_err(failure)?;
             if crate::resolve::lock::owns_member(&owner.plan, &locks, &token).map_err(failure)? {
-                return Ok(Some((id, owner)));
+                return Ok(Some((id, owner, path.into_label())));
             }
             let Some(next) = path
-                .next(self.core.store(), id, owner.hash, &owner.plan)
+                .next(
+                    self.core.store(),
+                    id,
+                    owner.hash,
+                    &owner.plan,
+                    locks.first(),
+                )
                 .map_err(failure)?
             else {
                 return Ok(None);
@@ -1013,7 +1021,7 @@ fn validate_target(
             {
                 continue;
             }
-            let (_, owner) = live
+            let (_, owner, _) = live
                 .member_owner(peer, instance, &field.name)?
                 .ok_or_else(invalid)?;
             let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
@@ -1030,7 +1038,7 @@ fn validate_target(
             if matches!(reader.types[query.row_type.0 as usize], TypeDef::Row { .. }) {
                 continue;
             }
-            let (_, owner) = live
+            let (_, owner, _) = live
                 .member_owner(peer, instance, &query.name)?
                 .ok_or_else(invalid)?;
             let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
@@ -1039,7 +1047,7 @@ fn validate_target(
             crate::exec_core::diagnostics::query_cost(&provider, binding.result.view);
         }
         for verb in expected.verbs.values() {
-            let (_, owner) = live
+            let (_, owner, _) = live
                 .member_owner(peer, instance, &verb.name)?
                 .ok_or_else(invalid)?;
             if !owner
