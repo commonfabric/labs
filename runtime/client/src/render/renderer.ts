@@ -56,6 +56,8 @@ const SELECTION = ["from", "to", "version", "hasUnconfirmedBefore"];
  * Scalar fields a control can supply under CLIENT-30. Keep this in step with
  * the compiler's `sent_data`. Omitted events carry no data. In particular,
  * focus, blur and key presses can echo text the pattern put in the editor.
+ * Never add a property that `runtime/core/verify/src/plan/viewer.rs` lists as
+ * drawn, because it can hold a private value.
  */
 const EVENT_DATA = new Map<string, Map<string, readonly string[]>>([
   ["cf-checkbox", new Map([["cf-change", ["checked"]]])],

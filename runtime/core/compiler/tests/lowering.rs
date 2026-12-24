@@ -2370,7 +2370,7 @@ export const App=pattern((s:PatternState<Counter>)=>({[UI]:<Button count={s.coun
 }
 
 #[test]
-fn child_handler_keeps_the_parents_supplied_state() {
+fn child_handler_omits_a_field_it_does_not_use() {
     use commonfabric_core_ir::plan::{Binding, InputId, TemplateNode};
     let (app, plan) = linked(&request(
         r#"
@@ -2391,7 +2391,9 @@ fn child_handler_keeps_the_parents_supplied_state() {
     let handler = child.handlers.values().next().unwrap();
     let state =
         |name: &str| InputId(app.updated_lock.exports.active[&format!("state:entry#{name}.other")]);
-    assert!(handler.state.values().any(|&id| id == state("Button")));
+    assert!(!handler.state.values().any(|&id| id == state("Button")));
+    assert_eq!(handler.state.len(), 1);
+    // The parent's binding belongs to the child and not to the handler.
     assert_eq!(
         bindings[&state("Button")],
         Binding::Input {
@@ -6542,7 +6544,57 @@ fn captured_state_keeps_the_read_and_write_on_distinct_fields() {
 }
 
 #[test]
-fn session_handlers_keep_mandatory_bindings_and_evaluated_reads() {
+fn session_handlers_omit_every_kind_of_unused_input() {
+    use commonfabric_core_ir::plan::{InputId, Prediction, TemplateNode};
+    let src = r#"
+    import {handler,pattern,UI,type PatternState,type Default,type PerSession,type Wish,type Writable,
+        type Principal} from '@commonfabric/pattern-language';
+    interface Row {name:string}
+    type S={b:FIELD; rows:Row[]; draft:PerSession<Default<number,0>>};
+    const set=handler<void,S>((_,s)=>{BODY});
+    export const App=pattern((s:PatternState<S>)=>({[UI]:<button onClick={set(s)}>Set</button>}));
+    "#;
+    for field in [
+        "number",
+        "Principal",
+        "Default<Principal[],[]>",
+        "Row",
+        "Writable<Default<number,1>>",
+        "Wish<number,'home','x'>",
+    ] {
+        for body in [
+            "s.draft+=1;",
+            "if(s.draft!==1) s.draft=1;",
+            "s.draft=[1,2].reduce((sum,n)=>sum+n,0);",
+            "s.draft=[1,2].reduce((sum,n)=>sum+n,s.draft);",
+            "for(const n of [1,2,3]){if(n===2)continue;s.draft+=n;}",
+            "let n=0;while(true){n+=1;if(n>2)break;s.draft+=n;}",
+        ] {
+            let source = src.replace("FIELD", field).replace("BODY", body);
+            let (compiled, plan) = accepted(&request(&source));
+            let handler = plan.handlers.values().next().unwrap();
+            let draft = InputId(compiled.updated_lock.exports.active["state:entry#App.draft"]);
+            assert!(
+                handler.state.values().eq([&draft]),
+                "{field} {body} {:?}",
+                handler.state
+            );
+            let TemplateNode::Element { events, .. } =
+                &plan.templates.values().next().unwrap().root
+            else {
+                panic!()
+            };
+            assert_eq!(
+                events.values().next().unwrap().prediction,
+                Prediction::SessionLocal,
+                "{field} {body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn session_handlers_keep_evaluated_reads_and_required_integrity() {
     use commonfabric_core_ir::plan::{InputId, Prediction, TemplateNode};
     let src = r#"
     import {handler,pattern,UI,type PatternState,type Default,type PerSession,type Wish,type Writable,
@@ -6552,10 +6604,6 @@ fn session_handlers_keep_mandatory_bindings_and_evaluated_reads() {
     export const App=pattern((s:PatternState<S>)=>({set:set(s),[UI]:<button onClick={set(s)}>Set</button>}));
     "#;
     for (field, body) in [
-        ("number", ""),
-        ("Principal", ""),
-        ("Writable<Default<number,1>>", ""),
-        ("Wish<number,'home','x'>", ""),
         (
             "RequiresIntegrity<Default<number,1>,readonly [{kind:'authored-by';subject:CurrentPrincipal}]>",
             "",
@@ -6566,15 +6614,10 @@ fn session_handlers_keep_mandatory_bindings_and_evaluated_reads() {
         let (compiled, plan) =
             accepted(&request(&src.replace("FIELD", field).replace("BODY", body)));
         let handler = plan.handlers.values().next().unwrap();
-        let prefix = if field.starts_with("Wish") {
-            "input"
-        } else {
-            "state"
-        };
-        let other = InputId(compiled.updated_lock.exports.active[&format!("{prefix}:entry#App.b")]);
+        let other = InputId(compiled.updated_lock.exports.active["state:entry#App.b"]);
         assert_eq!(handler.state.len(), 2, "{field} {body}");
         assert!(handler.state.values().any(|&input| input == other));
-        if !body.is_empty() || prefix == "input" {
+        if !body.is_empty() {
             let TemplateNode::Element { events, .. } =
                 &plan.templates.values().next().unwrap().root
             else {
@@ -6585,6 +6628,24 @@ fn session_handlers_keep_mandatory_bindings_and_evaluated_reads() {
                 Prediction::SessionLocal
             );
         }
+    }
+}
+
+#[test]
+fn handlers_keep_a_member_that_requires_integrity() {
+    let src = r#"
+    import {handler,pattern,type PatternState,type Default,type InstanceRef,type PerSpace,
+        type RequiresIntegrity} from '@commonfabric/pattern-language';
+    type Certified=readonly [{type:'https://commonfabric.org/cfc/atom/PolicyCertified';policy:'first'}];
+    interface Board {title:TITLE; plain:string}
+    type S={board:InstanceRef<Board>; count:PerSpace<Default<number,0>>};
+    const add=handler<void,S>((_,s)=>{s.count+=1;});
+    export const App=pattern((s:PatternState<S>)=>({add:add(s)}));
+    "#;
+    for (title, inputs) in [("RequiresIntegrity<string,Certified>", 2), ("string", 1)] {
+        let (_, plan) = accepted(&request(&src.replace("TITLE", title)));
+        let handler = plan.handlers.values().next().unwrap();
+        assert_eq!(handler.state.len(), inputs, "{title} {:?}", handler.state);
     }
 }
 
@@ -7744,7 +7805,7 @@ fn only_handlers_replacing_an_instance_need_its_writable_input() {
         const update=handler<{next:Board},State>(({next}, s)=>{
             const alias=s;
             change(alias, next);
-            s.count=s.board.revision;
+            if (s.board===next) s.count=s.board.revision;
         });
         export const App=pattern((s:PatternState<State>)=>({update:update(s)}));
     "#;
@@ -9042,25 +9103,245 @@ fn guest_row_collections_must_be_unambiguous() {
 }
 
 #[test]
-fn guest_private_input_cannot_drive_a_public_row_write() {
-    let mut req = guest_row_request();
-    let source = req.modules[&req.entry]
-        .replace("type Default", "type Confidential, type CurrentPrincipal, type Default")
-        .replace("interface State {", r#"interface State { note: Confidential<Default<number,0>,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;"#)
-        .replace("<Pad ", "<Pad note={s.note} ");
-    req.modules.insert(req.entry.clone(), source);
-    let contract =
-        req.modules["contract.ts"].replace("items: Item[]", "items: Item[]; note: number");
-    req.modules.insert("contract.ts".into(), contract);
-    let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
-        panic!("accepted a private input on the row editor")
+fn every_drawn_property_belongs_to_its_component() {
+    let table = commonfabric_core_compiler::table::language();
+    for (tag, name) in commonfabric_core_verify::drawn_properties() {
+        if tag != "*" {
+            let component = &table.components[tag];
+            assert!(component.attributes.contains_key(name), "{tag} {name}");
+        }
+    }
+}
+
+#[test]
+fn private_values_reach_only_the_component_properties_that_stay_with_the_viewer() {
+    let page = |readers: &str, value: &str, jsx: &str| {
+        let library = value.starts_with("Label(");
+        let import = if library {
+            "import { Label } from \"./label\";"
+        } else {
+            ""
+        };
+        let mut page = request(&format!(
+            r#"
+import {{ type Confidential, type CurrentPrincipal, type Default, type InstanceRef, pattern, type PatternState, type Principal, UI, type UserRole }} from "@commonfabric/pattern-language";{import}
+type Me = {{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }};
+type Alice = {{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }};
+type State = {{
+  editors: Default<Principal[], []>;
+  open: Default<string, "open">;
+  note: Confidential<Default<string, "">, {readers}>;
+  notes: Confidential<Default<{{ text: string }}[], []>, {readers}>;
+  done: Confidential<Default<boolean, false>, {readers}>;
+  marks: Confidential<Default<{{ active: boolean; range: {{ from: number; to: number }} }}[], []>, {readers}>;
+  people: Confidential<Default<{{ displayName: string; principal: Principal }}[], []>, {readers}>;
+  rows: Default<{{ text: string; mine: Confidential<string, {readers}> }}[], []>;
+  links: Confidential<Default<{{ source: InstanceRef<Titled> }}[], []>, {readers}>;
+}};
+type Titled = {{ title: string; body: string }};
+const Copy = pattern((s: PatternState<{{ text: string }}>) => ({{ [UI]: <cf-copy-button text={{s.text}} /> }}));
+export default pattern((s: PatternState<State>) => {{
+  const value = {value};
+  return {{ [UI]: <div>{jsx}</div> }};
+}});
+type Two = {{ open: string; note: string }};
+const Pair = pattern((s: PatternState<Two>) => {{
+  const both = {{ open: s.open, note: s.note }};
+  return {{ [UI]: <p>{{both.note}}<cf-copy-button text={{both.open}} /><Copy text={{both.open}} /></p> }};
+}});
+const Source = pattern((s: PatternState<Two>) => ({{ title: s.open, body: s.note, [UI]: <p>{{s.note}}</p> }}));
+const Reader = pattern((s: PatternState<{{ source: InstanceRef<Titled> }}>) => ({{
+  [UI]: <p>{{s.source.body}}<cf-copy-button text={{s.source.title}} /></p>,
+}}));
+const Maybe = pattern((s: PatternState<{{ source?: InstanceRef<Titled> }}>) => ({{
+  [UI]: <cf-copy-button text={{s.source?.title ?? ""}} />,
+}}));
+function trimmed(text: string): string {{
+  let start = 0;
+  while (start < text.length && text.slice(start, start + 1) === " ") start++;
+  return text.slice(start);
+}}
+"#
+        ));
+        if library {
+            page.modules.insert(
+                "label.ts".into(),
+                r#"
+import { pattern, type PatternState } from "@commonfabric/pattern-language";
+export const Label = pattern((s: PatternState<{ open: string; note: string }>) => ({ short: s.open + "!", long: s.note }));
+"#
+                .into(),
+            );
+        }
+        page
     };
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.message.contains("note") && e.message.contains("count")),
-        "{errors:?}"
-    );
+    let mine = "readonly [Me]";
+    for readers in [mine, "readonly [Alice]", "readonly [UserRole<\"editors\">]"] {
+        let error = refused(
+            &page(readers, "s.note", "<cf-copy-button text={value} />"),
+            "D18",
+        );
+        for part in ["cf-copy-button text", "public data only", "note"] {
+            assert!(error.message.contains(part), "{error:?}");
+        }
+        assert_eq!(error.line, 20);
+    }
+    for (value, jsx) in [
+        ("`${s.open}: ${s.note}`", "<cf-copy-button text={value} />"),
+        (
+            "s.note === \"\" ? \"\" : s.open",
+            "<cf-copy-button text={value} />",
+        ),
+        ("trimmed(s.note)", "<cf-copy-button text={value} />"),
+        ("s.note", "<Copy text={value} />"),
+        ("s.note", "<cf-link-preview url={value} />"),
+        ("s.note", "<cf-button aria-label={value}>Go</cf-button>"),
+        ("s.done", "<cf-checkbox checked={value} />"),
+        ("s.note", "<cf-message-input value={value} />"),
+        ("s.note", "<cf-tabs value={value} />"),
+        (
+            "s.done",
+            "{value ? <cf-copy-button text={`${s.open}!`} /> : null}",
+        ),
+        (
+            "s.notes",
+            "{value.map((n) => <cf-copy-button text={n.text} />)}",
+        ),
+        (
+            "s.rows",
+            "{value.map((r) => <cf-copy-button text={r.mine} />)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <cf-copy-button text={r.text} />)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map(({ text }) => <cf-copy-button text={text} />)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <Copy text={r.text} />)}",
+        ),
+        (
+            "s.rows.toSorted((a, b) => a.mine < b.mine ? -1 : 1)",
+            "{value.map((r) => <cf-copy-button text={r.text} />)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <p>{s.rows.map((q) => <i>{q.text}</i>)}<cf-copy-button text={r.text} /></p>)}",
+        ),
+        (
+            "s.rows.at(0)?.mine",
+            "<cf-button aria-label={value}>Go</cf-button>",
+        ),
+        ("s.rows.map((r) => r.mine)", "<cf-tags tags={value} />"),
+        (
+            "s.open",
+            "<p><Copy text={value} />{s.rows.map((r) => <Copy text={r.mine} />)}</p>",
+        ),
+    ] {
+        refused(&page(mine, value, jsx), "D18");
+    }
+    for (value, jsx) in [
+        ("s.open", "<cf-copy-button text={value} />"),
+        (
+            "trimmed(s.note)",
+            "<p>{value}<cf-copy-button text={trimmed(s.open)} /></p>",
+        ),
+        ("s.note", "<cf-avatar name={value} />"),
+        ("s.note", "<cf-input value={value} />"),
+        ("s.note", "<cf-textarea value={value} />"),
+        (
+            "s.note.length",
+            "<cf-copy-button text={s.open} feedbackDuration={value} />",
+        ),
+        ("s.marks", "<cf-code-editor highlights={value} />"),
+        ("s.people", "<cf-code-editor profiles={value} />"),
+        ("s.note", "<cf-pattern-install patternTitle={value} />"),
+        (
+            "{ open: s.open, note: s.note }",
+            "<cf-copy-button text={value.open} />",
+        ),
+        (
+            "{ open: s.open, note: s.note }",
+            "<Copy text={value.open} />",
+        ),
+        ("s.open", "<Pair open={value} note={s.note} />"),
+        (
+            "s.open; const pair: [string, string] = [value, s.note]",
+            "<cf-copy-button text={pair[0]} />",
+        ),
+        (
+            "s.open; const pairs: [string, string][] = [[\"Note\", s.note]]",
+            "{pairs.map(([name, text]) => <p>{text}<cf-copy-button text={name} /></p>)}",
+        ),
+        ("[s.note]", "<cf-copy-button text={`${value.length}`} />"),
+        (
+            "Label({ open: s.open, note: s.note })",
+            "<p>{value.long}<cf-copy-button text={value.short} /></p>",
+        ),
+        (
+            "Source({ open: s.open, note: s.note })",
+            "<Reader source={value} />",
+        ),
+        (
+            "s.links",
+            "{value.map((r) => <Reader source={r.source} />)}",
+        ),
+        ("s.links.at(0)?.source", "<Maybe source={value} />"),
+        (
+            "s.rows",
+            "{value.map((r) => <cf-copy-button text={r.text} />)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <p>{r.text}<cf-copy-button text={s.open} /></p>)}",
+        ),
+        (
+            "s.rows.filter((r) => r.mine !== \"\")",
+            "{value.map((r) => <p>{r.text}<Copy text={s.open} /></p>)}",
+        ),
+        ("s.done", "{value ? <Copy text={s.open} /> : null}"),
+        (
+            "s.done",
+            "{value ? <cf-copy-button text={s.open} /> : null}",
+        ),
+        ("s.note", "<p title={value}>{value}</p>"),
+    ] {
+        let response = parity(&page(mine, value, jsx));
+        let CompileResponse::Analyzed { executable, .. } = &response else {
+            panic!("{value} in {jsx}: {response:?}")
+        };
+        assert!(executable.is_some(), "{value} in {jsx}");
+    }
+}
+
+#[test]
+fn guest_private_input_cannot_drive_a_public_row_write() {
+    for reader in [
+        r#"{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}"#,
+        r#"UserRole<"editors">"#,
+    ] {
+        let mut req = guest_row_request();
+        let source = req.modules[&req.entry]
+            .replace("type Default", "type Confidential, type CurrentPrincipal, type Principal, type UserRole, type Default")
+            .replace("interface State {", &format!("interface State {{ editors: Default<Principal[],[]>; note: Confidential<Default<number,0>,readonly [{reader}]>;"))
+            .replace("<Pad ", "<Pad note={s.note} ");
+        req.modules.insert(req.entry.clone(), source);
+        let contract =
+            req.modules["contract.ts"].replace("items: Item[]", "items: Item[]; note: number");
+        req.modules.insert("contract.ts".into(), contract);
+        let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+            panic!("accepted a private input of {reader} on the row editor")
+        };
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("note") && e.message.contains("count")),
+            "{errors:?}"
+        );
+    }
 }
 
 #[test]
