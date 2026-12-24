@@ -175,9 +175,11 @@ impl<'a> ExportPath<'a> {
             return Ok(Some(instance));
         }
         let labels = LabelStore::open(store)?;
-        label
-            .confidentiality
-            .extend(crate::exec_core::portable_class(&labels, class)?.confidentiality);
+        // A label that cannot leave its store does not go with the values.
+        let Ok(stored) = crate::exec_core::portable_class(&labels, class) else {
+            return Ok(None);
+        };
+        label.confidentiality.extend(stored.confidentiality);
         Ok(self.enter(label, &labels).then_some(instance))
     }
 }

@@ -841,13 +841,12 @@ impl BrowserBindings {
                 let directory = state.selection.directory.as_ref();
                 Some(directory.map(|d| d.roles.clone()).unwrap_or_default())
             };
-            let Some(mut label) = path.declared(&owner.plan, state.inputs.get(&input), roles)
+            let declared = path.declared(&owner.plan, state.inputs.get(&input), roles);
+            let (Some(mut label), Ok(stored)) = (declared, portable_class(labels, next.label))
             else {
                 return Ok(None);
             };
-            label
-                .confidentiality
-                .extend(portable_class(labels, next.label)?.confidentiality);
+            label.confidentiality.extend(stored.confidentiality);
             if !path.enter(label, labels) {
                 return Ok(None);
             }
