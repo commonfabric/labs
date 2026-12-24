@@ -628,19 +628,20 @@ fn a_run_tells_what_the_session_sent_from_what_the_space_stores() {
 }
 
 /// Types into a page whose saved plan passes an unused counter to the handler,
-/// as plans of earlier compilers do. The compiler keeps the counter only for an
-/// integrity requirement, which this takes out of the plan again.
+/// as plans of earlier compilers do. The source reads the counter. The edited
+/// plan has a constant in place of the read, and the counter stays an input.
 fn submit_with_kept_counter(ty: &str) -> Result<Submission, Refusal> {
     let source = r#"
     import {
       type Confidential, type CurrentPrincipal, type Default, handler, pattern, type PatternState,
-      type PerSession, type PerUser, type RequiresIntegrity, UI,
+      type PerSession, type PerUser, UI,
     } from "@commonfabric/pattern-language";
     type List = {
         draft: PerSession<Default<string, "">>;
         minted: TYPE;
     };
     const edit = handler<{ detail: { value: string } }, List>(({ detail }, s) => {
+        const next = s.minted + 1;
         s.draft = detail.value;
     });
     export const ListView = pattern((s: PatternState<List>) => ({
@@ -649,26 +650,28 @@ fn submit_with_kept_counter(ty: &str) -> Result<Submission, Refusal> {
     "#
     .replace("TYPE", ty);
     let (mut core, instance) = mount_draft(&source, |plan| {
-        let handler = plan.handlers.values().next().unwrap();
+        let handler = plan.handlers.values_mut().next().unwrap();
         assert_eq!(handler.state.len(), 2);
-        for input in plan.inputs.values_mut() {
-            input.requires_integrity = None;
-        }
-        for relation in plan.relations.values_mut() {
-            for column in relation.fields.values_mut() {
-                column.ty.requires_integrity = None;
+        let function = &mut plan.functions[handler.function.0 as usize];
+        let mut counter = None;
+        let instructions = &mut function.body.instructions;
+        let one = instructions.iter().find_map(|i| match &i.operation {
+            Operation::Constant { constant } => Some(*constant),
+            _ => None,
+        });
+        for instruction in instructions {
+            if let Operation::FieldGet { reference } = instruction.operation {
+                assert_eq!(counter.replace(reference), None);
+                let constant = one.unwrap();
+                instruction.operation = Operation::Constant { constant };
             }
         }
-        for ty in &mut plan.types {
-            if let TypeDef::Row { fields } = ty {
-                for field in fields.values_mut() {
-                    field.requires_integrity = None;
-                }
-            }
-        }
-        for policy in plan.policies.values_mut() {
-            policy.integrity = IntegrityExpr::None;
-        }
+        let counter = counter.expect("the source reads the counter");
+        assert!(handler.state.contains_key(&ParameterId(counter.0)));
+        let body = format!("{:?}", function.body);
+        assert!(!body.contains(&format!("{counter:?}")), "{body}");
+        handler.effects.reads.through_parameters.clear();
+        function.effects.reads.through_parameters.clear();
         for template in plan.templates.values_mut() {
             if let TemplateNode::Component { events, .. } | TemplateNode::Element { events, .. } =
                 &mut template.root
@@ -687,13 +690,10 @@ fn submit_with_kept_counter(ty: &str) -> Result<Submission, Refusal> {
 
 #[test]
 fn a_saved_plan_with_an_unused_input_types_locally_only_when_the_input_has_a_public_default() {
-    assert_local_typing(
-        submit_with_kept_counter(r#"PerUser<RequiresIntegrity<Default<number, 0>, ["Reviewed"]>>"#)
-            .unwrap(),
-    );
+    assert_local_typing(submit_with_kept_counter("PerUser<Default<number, 0>>").unwrap());
     for ty in [
-        r#"PerUser<RequiresIntegrity<number, ["Reviewed"]>>"#,
-        r#"PerUser<Confidential<RequiresIntegrity<Default<number, 0>, ["Reviewed"]>, readonly [{
+        "PerUser<number>",
+        r#"PerUser<Confidential<Default<number, 0>, readonly [{
           type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
         }]>>"#,
     ] {

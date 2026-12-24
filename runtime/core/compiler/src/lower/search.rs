@@ -601,7 +601,7 @@ impl<'a> Lower<'a, '_> {
                                 label == name && member.trace.iter().any(|read| read.input == input)
                             })
                         {
-                            self.held_member(f, member.clone(), &name, source.span())?;
+                            self.held_member(f, member.clone(), name, source.span())?;
                         }
                         let kind = if syncing {
                             LibraryOpId::MEMBER_SYNCING
