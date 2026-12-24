@@ -6566,10 +6566,10 @@ async fn a_private_input_looks_the_same_whether_it_is_set() {
     let mut wrong = vec![];
     for content in [
         "<p>{s.secret}</p>",
-        "{isUnavailable(s.secret)?<p>gone</p>:<p>{s.secret}</p>}",
+        "{isUnavailable(s.secret)?<p>{\"gone \"+s.log}</p>:<p>{s.secret}</p>}",
         "<p>{s.card?.title}</p>",
-        "{isUnavailable(s.card?.title)?<p>gone</p>:<p>{s.card?.title}</p>}",
-        "{s.card===undefined?<p>no</p>:isUnavailable(s.card.title)?<p>gone</p>:<p>{s.card.title}</p>}",
+        "{isUnavailable(s.card?.title)?<p>{\"gone \"+s.log}</p>:<p>{s.card?.title}</p>}",
+        "{s.card===undefined?<p>{\"no \"+s.log}</p>:isUnavailable(s.card.title)?<p>{\"gone \"+s.log}</p>:<p>{s.card.title}</p>}",
     ] {
         for editing in [false, true] {
             let source = owned_page(state, &format!("<p>{{s.log}}</p>{content}"), editing);
@@ -6580,7 +6580,7 @@ async fn a_private_input_looks_the_same_whether_it_is_set() {
                 let expected = if bound.is_empty() { "empty" } else { "first" };
                 shows(open(&server, 1, app, &page).await, expected);
                 answers.insert(match open(&server, 2, app, &page).await {
-                    ServerMessage::First(first) => ["empty", "first", "gone", "no"]
+                    ServerMessage::First(first) => ["empty", "first", "gone empty", "no empty"]
                         .map(|t| contains_value(&first.rows, text(t)))
                         .map(|shown| if shown { "yes" } else { "no" })
                         .join(" "),
