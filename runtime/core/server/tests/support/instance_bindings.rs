@@ -6536,6 +6536,85 @@ export const Page = pattern((s:PatternState<{title:string}>):{title:string;secre
     .await;
 }
 
+/// Declares `Owner`, the label of what only the first person may read.
+fn owned(source: &str) -> String {
+    let owner =
+        r#"type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type State"#
+            .replace("OWNER", &did(&id(1)));
+    assert_eq!(source.matches("\ntype State").count(), 1);
+    source
+        .replace("{handler,", "{handler,type Confidential,")
+        .replace("type State", &owner)
+}
+
+// The order of the fields must not matter, and nothing on the page may tell that
+// the private field names the same instance.
+#[tokio::test]
+async fn a_root_shows_an_instance_that_a_private_field_names_too() {
+    for private in ["aside", "zone"] {
+        each_front(move |rooted, elsewhere| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let source = owned(&FRONT.replace("s.shown=shown;", "s.shown=shown; s.PRIVATE=shown;"))
+                .replace(
+                    "shown?:InstanceRef<Titled>}",
+                    "shown?:InstanceRef<Titled>;PRIVATE?:Confidential<InstanceRef<Titled>,Owner>}",
+                )
+                .replace("PRIVATE", private);
+            let mut front = Front::new(dir.path(), &source, NOTE, rooted, elsewhere).await;
+            front.show_note(20).await;
+            for viewer in [1, 2] {
+                shows(front.open(viewer).await, "first");
+            }
+            let (mut reader, _) = front.read(2).await;
+            front.rename("second", 21).await;
+            follows(&mut reader, "second").await;
+        })
+        .await;
+    }
+}
+
+// An input reads a list without its handle, so the list keeps the label of that.
+#[tokio::test]
+async fn a_list_of_a_private_input_stays_private_when_a_public_field_names_its_instance() {
+    let local = tokio::task::LocalSet::new();
+    let read = async {
+        let note = r#"
+import {pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string;items:Default<{name:string}[],[{name:"listed"}]>}>)=>({
+    title:s.title, items:s.items.map(i=>({name:i.name}))
+}));
+"#;
+        let listed = "{title:string;items:{name:string}[]}";
+        let source = owned(&editing_front())
+            .replace("{title:string}", listed)
+            .replace(
+                "type State = {",
+                "type State = {card:Confidential<InstanceRef<Titled>,Owner>;",
+            );
+        let list = "<section><ul>{s.card.items.map(i=><li>{i.name}</li>)}</ul>";
+        let with_list = source.replace("<section>", list);
+        for (source, shared, private) in [(&source, "first", false), (&with_list, "listed", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut front = Front::new(dir.path(), FRONT, note, false, false).await;
+            let mut owner = front.server.connect(1).await;
+            let place = front.spaces[0];
+            let lock = pattern(&mut owner, place, source, 30).await;
+            let card = [("card", Value::Ref(front.note.1))];
+            let page = instance(&mut owner, place, &lock, 31, &card).await;
+            front.show(page, front.note, 20).await;
+            shows(open(&front.server, 1, page, &lock).await, shared);
+            let reply = open(&front.server, 2, page, &lock).await;
+            if private {
+                assert!(matches!(reply, ServerMessage::Refusal(_)), "{reply:?}");
+            } else {
+                shows(reply, shared);
+            }
+        }
+    };
+    local.run_until(read).await;
+}
+
 #[tokio::test]
 async fn a_root_keeps_its_page_when_the_instance_that_it_reads_is_gone() {
     each_front(|rooted, elsewhere| async move {
@@ -6680,8 +6759,9 @@ async fn a_root_reads_the_root_of_another_space() {
 async fn a_part_of_a_root_reads_the_instance_that_it_was_given() {
     each_front(|rooted, elsewhere| async move {
         let dir = tempfile::tempdir().unwrap();
+        // A browser draws the web view of a part that has one.
         let part = "const Card = pattern((c:PatternState<{note:InstanceRef<Titled>}>)=>({\
-                    [UI]:<b>{c.note.title}</b>}));\nexport const Page";
+                    [UI]:<b>note</b>, [UI.web]:<b>{c.note.title}</b>}));\nexport const Page";
         let source = FRONT
             .replace("export const Page", part)
             .replace("<p>{s.shown.title}</p>", "<Card note={s.shown}/>");
@@ -7034,7 +7114,9 @@ async fn an_input_of_a_page_with_a_text_editor_reads_through_another_instance() 
 async fn a_root_does_not_show_a_protected_instance_that_another_one_passes_on() {
     each_case("text editor", |rooted, editing| async move {
         let dir = tempfile::tempdir().unwrap();
-        let source = guarded(front_page(editing));
+        let source = guarded(front_page(editing))
+            .replace("{title:string}", "{title:string;own:string}")
+            .replace("<i>{s.own}</i>", "<i>{s.own}</i><em>{s.shown?.own}</em>");
         let mut front = Front::new(dir.path(), &source, NOTE, rooted, false).await;
         let mut owner = front.server.connect(1).await;
         let place = front.spaces[0];
@@ -7047,7 +7129,9 @@ async fn a_root_does_not_show_a_protected_instance_that_another_one_passes_on() 
         let protect = || protect(dir.path(), (place.0, note));
         for page in front.restarted_after(dir.path(), [1, 2], protect).await {
             let page = shows(page, "gone");
-            assert_value(&page.rows, text("mine"));
+            for expected in ["mine", "own"] {
+                assert_value(&page.rows, text(expected));
+            }
             for rows in [&page.rows, &page.support_rows] {
                 assert!(!contains_value(rows, text("first")));
             }
@@ -7103,10 +7187,13 @@ export const Page = pattern((s:PatternState<{shown:InstanceRef<{title:string}>}>
         }
         let server = Server::start(dir.path(), 99).await;
         let expected = if protected { "gone" } else { "first" };
-        let opened = shows(open(&server, 2, app, &page).await, expected);
-        assert_value(&opened.rows, text("mine"));
-        for rows in [&opened.rows, &opened.support_rows] {
-            assert_eq!(contains_value(rows, text("first")), !protected, "{editing}");
+        // The first person may read the instance through a handle with its label.
+        for viewer in [1, 2] {
+            let opened = shows(open(&server, viewer, app, &page).await, expected);
+            assert_value(&opened.rows, text("mine"));
+            for rows in [&opened.rows, &opened.support_rows] {
+                assert_eq!(contains_value(rows, text("first")), !protected, "{editing}");
+            }
         }
         server.stop().await;
     }
