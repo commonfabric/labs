@@ -2037,6 +2037,7 @@ fn current_metadata(db: &Database) -> Result<bool> {
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='sender_rows' AND type='table')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='file_refs' AND type='table')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='event_provenance' AND type='table')
+         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='waiting_batch' AND type='index')
          AND (SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN
               ('publications','release_statements','follows','standing_follows','upgrade_records','follow_log'))=6",
         [],

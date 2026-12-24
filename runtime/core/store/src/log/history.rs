@@ -86,7 +86,6 @@ pub fn trim_batch_log(store: &mut Store, keep_from: u64) -> Result<u64> {
 
 /// A retry remains admissible at exactly the configured age. Keep its
 /// entire batch until both admission and the durable batch time have aged.
-/// A batch also stays while a request that it sent is unfinished.
 pub(crate) fn trim_one(
     db: &Database,
     keep_from: u64,
@@ -116,7 +115,6 @@ pub(crate) fn trim_one(
                         |_| Ok(()),
                     )?
                     .is_empty()
-                || crate::outbox::needs_batch(db, floor)?
             {
                 return Ok((floor, true));
             }

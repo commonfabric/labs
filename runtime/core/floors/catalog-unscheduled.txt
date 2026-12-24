@@ -24,6 +24,11 @@ T-CLIENT-36
 # any package.
 T-CLIENT-37
 
+# Client and rendering: a long burst of events (CLIENT-136). Written in
+# runtime/client/src/host/pending-events.test.ts and
+# runtime/lib-shell/test/row-shell.test.ts, outside any package.
+T-CLIENT-38
+
 # Labels and policy: what a delegate writes for a principal (LABEL-112).
 T-LABEL-45
 

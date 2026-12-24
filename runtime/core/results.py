@@ -919,7 +919,7 @@ def main(argv=None):
                         help="Full Git commit hash of main pinned for the control measurements.")
     parser.add_argument("--sqlite-vectors", choices=["vec0", "ordinary"], default="vec0")
     parser.add_argument("--smoke", "--floors-only", dest="smoke", action="store_true",
-                        help="Check local floors, including dirty or unstamped builds, outside publication.")
+                        help="Check local floors, including dirty or unrecorded revisions, outside publication.")
     parser.add_argument("--check-targets", action="store_true")
     args = parser.parse_args(argv)
     if args.check_matched and (args.floor or args.control or args.figures or args.run_floor

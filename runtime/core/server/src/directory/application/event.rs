@@ -3880,6 +3880,8 @@ struct Response {
 impl Response {
     // Only the durable internal event can reach a private receiver. Resolve
     // the plan through its causing batch, independent of any live socket.
+    // One transaction writes an answer with its event, and one writes a
+    // request with its batch, so every error here means a damaged store.
     fn pending(dispatcher: &OutboxDispatcher) -> HostResult<Vec<Self>> {
         let outbox = dispatcher.outbox();
         let mut reader = outbox.store().reader()?;
@@ -3901,24 +3903,32 @@ impl Response {
             {
                 return Err("Mismatched effect response".into());
             }
-            let origin = reader
-                .read(|s| {
-                    commonfabric_core_store::log::read_batch(
-                        s,
-                        s.image_positions()?.generation,
-                        request.batch,
-                    )
-                })?
-                .ok_or("Missing effect batch")?;
-            let [source] = origin.events.as_slice() else {
-                return Err("Ambiguous effect batch".into());
+            let (origin, floor) = reader.read(|s| {
+                use commonfabric_core_store::log::{history_floor, read_batch};
+                let generation = s.image_positions()?.generation;
+                let origin = read_batch(s, generation, request.batch)?;
+                Ok((origin, history_floor(s)?))
+            })?;
+            let plan_hash = match origin {
+                Some(origin) => {
+                    // `prepare_setter` admits no edit in a plan with effects,
+                    // so a batch that sends a request holds a single event.
+                    let [source] = origin.events.as_slice() else {
+                        return Err("Ambiguous effect batch".into());
+                    };
+                    if !source.outcome.applied()
+                        || source.principal != request.principal.0
+                        || !source.target.starts_with(&target.instance)
+                    {
+                        return Err("Invalid effect origin".into());
+                    }
+                    source.plan_hash
+                }
+                // Without its origin the answer has no plan to run in. No plan
+                // has this hash, so the answer does not run and settles alone.
+                None if request.batch < floor => [0; 32],
+                None => return Err("Missing effect batch".into()),
             };
-            if !source.outcome.applied()
-                || source.principal != request.principal.0
-                || !source.target.starts_with(&target.instance)
-            {
-                return Err("Invalid effect origin".into());
-            }
             let mut random_seed = [0; 32];
             getrandom::fill(&mut random_seed)?;
             let queued = QueuedEvent {
@@ -3926,7 +3936,7 @@ impl Response {
                 principal: event.principal().0,
                 target: target.encode(),
                 retry_key: None,
-                plan_hash: source.plan_hash,
+                plan_hash,
                 arguments: vec![result.argument()?],
                 evidence: None,
                 // Set when the event runs, after those before it.
@@ -3941,6 +3951,33 @@ impl Response {
             });
         }
         Ok(replies)
+    }
+
+    /// Finds the plan that settles the row of an answer whose own plan is
+    /// gone. The row then shows an error, and its view can ask again.
+    fn lose(&mut self, live: &Live, registry: &Registry) -> HostResult<Delayed> {
+        let id = commonfabric_core_ir::identity::Id::from_bytes(self.target.instance);
+        let Some(instance) = live.reader.borrow_mut().read(|s| s.instance(id))? else {
+            return Ok(Delayed::Gone);
+        };
+        let sent = std::mem::replace(&mut self.queued.plan_hash, instance.plan.0);
+        let installed = self.installation(live, registry)?;
+        if !matches!(installed, Delayed::Ready(_)) {
+            self.queued.plan_hash = sent;
+        }
+        Ok(installed)
+    }
+
+    /// Whether this build refuses the plan that the answer runs in, or the one
+    /// that shows its row that the answer is lost.
+    fn waits(&mut self, live: &Live, registry: &Registry) -> HostResult<bool> {
+        let mut installed = self.installation(live, registry)?;
+        if matches!(installed, Delayed::Gone) && self.target.owning_row.is_some() {
+            let sent = self.queued.plan_hash;
+            installed = self.lose(live, registry)?;
+            self.queued.plan_hash = sent;
+        }
+        Ok(matches!(installed, Delayed::Refused))
     }
 
     fn installation(&self, live: &Live, registry: &Registry) -> HostResult<Delayed> {
@@ -4226,13 +4263,13 @@ impl Live {
                 .transpose()?
                 .is_some_and(|ids| !ids.is_empty());
         let mut ready = Vec::with_capacity(replies.len());
-        for reply in replies {
+        for mut reply in replies {
             if single && !ready.is_empty() {
                 self.application.pending = true;
                 break;
             }
             // A response to a plan that this build refuses stays pending.
-            if !matches!(reply.installation(&self, &registry)?, Delayed::Refused) {
+            if !reply.waits(&self, &registry)? {
                 ready.push(reply);
             }
         }
@@ -4290,7 +4327,11 @@ impl Live {
             // A fetched value is read by the clock that decides its freshness.
             reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
             self.application.response_writer = Some(PrincipalId(reply.queued.principal));
-            let installed = reply.installation(&self, registry)?.ready();
+            let mut installed = reply.installation(&self, registry)?.ready();
+            let lost = installed.is_none() && reply.target.owning_row.is_some();
+            if lost {
+                installed = reply.lose(&self, registry)?.ready();
+            }
             if let Some(row) = reply.target.owning_row
                 && let Some(installed) = &installed
                 && let Some((site, _, binding)) = installed.plan.rules.keys().find_map(|&id| {
@@ -4329,6 +4370,7 @@ impl Live {
                     &mut outbox,
                     reply.queued,
                     &overlay.rule_firings,
+                    lost,
                 )?;
                 let store = Self::install_batch(
                     &mut self.engine,
@@ -4350,7 +4392,7 @@ impl Live {
                 self.application.sequencing.event_time(self.core.store())?;
             let mut prepared = match &installed {
                 Some(installed) if reply.target.owning_row.is_some() => {
-                    reply.finish_agent(&self, installed)
+                    reply.finish_agent(&self, installed, lost)
                 }
                 Some(installed) => self.execution().run(
                     Input::Response(&reply.result),

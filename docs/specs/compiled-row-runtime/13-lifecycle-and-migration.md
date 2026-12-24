@@ -288,12 +288,12 @@ source with the plan.
   reply wait as long as the lineage keeps that plan, and run when a build of
   the core runs it. Of several changes of one other space, only the last one
   fires the rule. It no longer does if that space has changed again without a
-  person's event, for example by a release that it follows. The space keeps its
-  history from the batch that sent a request as long as the request or its
-  reply waits. An upgrade of the lineage treats
-  waiting work as it treats that of any instance: a reply to the replaced
-  plan is refused, and its result is not delivered. A rule on new members
-  does not run for those who join while its plan cannot run.
+  person's event, for example by a release that it follows. History keeps the
+  batch of a request only until the request expires (STORE-64), so a reply that
+  waits longer can be lost. An upgrade of the lineage treats waiting work as it
+  treats that of any instance: a reply to the replaced plan is refused, and its
+  result is not delivered. A rule on new members does not run for those who
+  join while its plan cannot run.
 
   An owner can save a new version of an unavailable instance, or of one that
   is bound to it. The comparison (LIFE-10) needs the replaced plan and its

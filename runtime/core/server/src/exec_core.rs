@@ -3312,13 +3312,14 @@ struct PeerProjection {
 }
 
 /// All active spaces share the same bounded set of auxiliary workers.
-fn projection_pool() -> Option<&'static rayon_core::ThreadPool> {
+pub(crate) fn projection_pool() -> Option<&'static rayon_core::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon_core::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let count = std::thread::available_parallelism().ok()?.get().min(8);
         rayon_core::ThreadPoolBuilder::new()
             .num_threads(count)
             .thread_name(|_| "row-projection".into())
+            .stack_size(crate::launch::EVALUATION_STACK_BYTES)
             .build()
             .ok()
     })
