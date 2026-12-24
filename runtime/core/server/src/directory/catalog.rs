@@ -1004,6 +1004,27 @@ impl Catalog {
         Ok(())
     }
 
+    /// Removes those of the rules `older` that an earlier change of the same
+    /// source queued for the same consumer as rule `id`. Returns the removed
+    /// ones.
+    pub(super) fn supersede_rules(&self, id: i64, older: &[i64]) -> HostResult<Vec<i64>> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let mut removed = Vec::new();
+        for &old in older {
+            let changed = tx.execute(
+                "DELETE FROM rule_queue WHERE id=?1 AND id<?2 AND (consumer,source)=
+                 (SELECT consumer,source FROM rule_queue WHERE id=?2)",
+                [old, id],
+            )?;
+            if changed == 1 {
+                removed.push(old);
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
     pub(super) fn triggers_rule(&self, source: SpaceId, consumer: SpaceId) -> HostResult<bool> {
         Ok(self
             .db()
