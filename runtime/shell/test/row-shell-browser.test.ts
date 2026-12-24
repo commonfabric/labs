@@ -8,6 +8,7 @@ import { dirname, join } from "@std/path";
 import { didFromDigest } from "@commonfabric/lib-shell/row";
 
 import {
+  decodeClientMessage,
   decodeServerMessage,
   FrameReader,
 } from "@commonfabric/client/protocol";
@@ -21,6 +22,7 @@ import {
 import { RowDriver } from "../../client/src/driver/mod.ts";
 import { commitGesture } from "../../client/scripts/browser-transfers.ts";
 import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
+import { decodeSigned } from "../../client/src/trusted/interaction.ts";
 import { rowLocation } from "../src/row/mod.ts";
 import {
   installBuild,
@@ -196,6 +198,106 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
 });
 
 /** Saves source with its imported siblings and opens a new instance in a fresh space or beside the installed root. */
+/** Diagnosis, not for main: what the page and the server exchange. */
+async function record(page: Page): Promise<string[]> {
+  const show = (value: unknown) =>
+    (JSON.stringify(
+      value,
+      (_, v) =>
+        typeof v === "bigint"
+          ? String(v)
+          : v instanceof Uint8Array
+          ? `${v.length}:${v.slice(0, 160).toHex()}`
+          : v,
+    ) ?? "none").slice(0, 1200);
+  const log: string[] = [];
+  const start = Date.now();
+  const note = (text: string) => log.push(`${Date.now() - start}ms ${text}`);
+  const sent = (bytes: Uint8Array<ArrayBuffer>) => {
+    // deno-lint-ignore no-explicit-any
+    const m = decodeClientMessage(bytes) as any;
+    if (m.kind !== "unknown") {
+      return `${m.kind} sub ${m.subId ?? ""} req ${m.requestId ?? ""}`;
+    }
+    if (m.tag !== 41) return `tag ${m.tag}`;
+    // deno-lint-ignore no-explicit-any
+    const e = decodeSigned(bytes) as any;
+    return `event ${e.clientEventId.toHex().slice(-24)} ${
+      show(e.target)
+    } values ${e.sessionScopeValues.toHex().slice(-40)}`;
+  };
+  const received = (bytes: Uint8Array<ArrayBuffer>) => {
+    // deno-lint-ignore no-explicit-any
+    const m = decodeServerMessage(bytes) as any;
+    if (m.kind === "unknown") {
+      return `tag ${m.tag} ${bytes.slice(0, 60).toHex()}`;
+    }
+    if (m.kind === "first") {
+      return `first seq ${m.seq} sub ${m.subId} req ${m.requestId} rows ${
+        show(m.rows)
+      }`;
+    }
+    return `${m.kind} ${show(m)}`;
+  };
+  page.on("console", (m) => note(`console ${m.type()} ${m.text()}`));
+  page.on("pageerror", (e) => note(`page error ${e}`));
+  let sockets = 0;
+  page.on("websocket", (socket) => {
+    const n = ++sockets;
+    note(`#${n} open`);
+    socket.on("close", () => note(`#${n} close`));
+    const handle = (
+      arrow: string,
+      payload: string | Uint8Array,
+      decode: (bytes: Uint8Array<ArrayBuffer>) => string,
+    ) => {
+      if (typeof payload === "string") return;
+      try {
+        note(`#${n} ${arrow} ${decode(new Uint8Array(payload))}`);
+      } catch (e) {
+        note(`#${n} ${arrow} ? ${e}`);
+      }
+    };
+    socket.on("framesent", ({ payload }) => handle("->", payload, sent));
+    socket.on(
+      "framereceived",
+      ({ payload }) => handle("<-", payload, received),
+    );
+  });
+  await page.addInitScript(() => {
+    const seen = (text: string) => console.log("PAGE " + text);
+    document.addEventListener("input", (e) => {
+      const t = e.composedPath()[0] as HTMLInputElement;
+      seen("input " + JSON.stringify(t.value));
+    }, true);
+    new MutationObserver((records) => {
+      for (const r of records) {
+        for (
+          const [what, nodes] of [
+            ["removed", r.removedNodes],
+            ["added", r.addedNodes],
+          ] as const
+        ) {
+          for (const n of nodes) {
+            if (
+              n instanceof Element &&
+              (n.matches("section") || n.querySelector("section"))
+            ) seen(`${what} ${n.outerHTML.slice(0, 300)}`);
+          }
+        }
+        if (r.type === "characterData" || r.target instanceof HTMLSpanElement) {
+          seen(`text ${JSON.stringify(r.target.textContent?.slice(0, 40))}`);
+        }
+      }
+    }).observe(document, {
+      childList: true,
+      characterData: true,
+      subtree: true,
+    });
+  });
+  return log;
+}
+
 async function exerciseInstance(
   source: URL,
   visit: (page: Page) => Promise<void>,
@@ -264,9 +366,22 @@ async function exerciseInstance(
               if (message.kind === "editorClosed") closed.push(message.subId);
             });
           });
-          await page.goto(route.href);
-          await page.getByLabel("Identity key file").setInputFiles(key);
-          await visit(page);
+          const log = await record(page);
+          try {
+            await page.goto(route.href);
+            await page.getByLabel("Identity key file").setInputFiles(key);
+            await visit(page);
+          } catch (error) {
+            const state = await page.evaluate(() => ({
+              input: document.querySelector("cf-input")?.shadowRoot
+                ?.querySelector("input")?.value,
+              body: document.body.innerText.slice(0, 600),
+            }));
+            console.log(
+              `DIAG ${JSON.stringify(state)}\n${log.join("\n")}\nDIAG end`,
+            );
+            throw error;
+          }
           expect(closed).toEqual([]);
           if (await page.locator("cf-code-editor").count()) {
             expect(admitted).toBe(true);
