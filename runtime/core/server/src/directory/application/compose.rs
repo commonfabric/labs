@@ -1067,7 +1067,9 @@ impl Live {
             } else {
                 let labels = &mut LabelDictionary::new();
                 let Some(trail) = trail.enter(owner) else {
-                    return ended();
+                    let reference = (site.handle, site.interface);
+                    unavailable_fields(world, reference, &fields, &site.audience);
+                    continue;
                 };
                 nested = self
                     .execution()
@@ -1867,6 +1869,20 @@ pub(crate) fn unavailable_member(
         .insert(slot, Datum::new(missing, label));
 }
 
+/// Marks the fields that a reference takes from an instance that its trail does
+/// not reach. The other fields of the reference stay.
+fn unavailable_fields(
+    world: &mut World,
+    (id, interface): (Id, InterfaceId),
+    selected: &MemberSelection,
+    label: &commonfabric_core_kernel::TimedLabel,
+) {
+    for &field in &selected.fields {
+        let slot = (id, interface, Some(field));
+        unavailable_member(world, slot, label.clone(), UnavailableReason::Error);
+    }
+}
+
 pub(crate) fn unavailable_instance(
     world: &mut World,
     plan: &ExecutablePlan,
@@ -2192,7 +2208,7 @@ impl Live {
             current.labels = nested.labels;
             current.provider_expiry.include(nested.provider_expiry);
             current.dependencies.extend(nested.dependencies);
-            'edges: for (row, field, interface) in edges {
+            for (row, field, interface) in edges {
                 let contract = d.plan.interface.requires.get(&interface)?;
                 let input = host.world.inputs.iter().find_map(|(i, (k, f))| {
                     (*k == row && *f == field)
@@ -2277,15 +2293,9 @@ impl Live {
                                 execution.composed(peer, &installed, true, labels, &trail)
                             });
                             let Some(mut projection) = projection else {
-                                let reason = UnavailableReason::Error;
-                                let world = &mut host.world;
-                                let known = existence.clone();
-                                unavailable_instance(world, &d.plan, id, interface, known, reason);
-                                let labels = &mut current.labels;
-                                program
-                                    .external_arguments(id, interface, labels, world)
-                                    .ok()?;
-                                continue 'edges;
+                                let reference = (id, interface);
+                                unavailable_fields(&mut host.world, reference, &fields, &existence);
+                                continue;
                             };
                             extra = projection.frame(installed.hash)?;
                             current.labels = projection.labels;

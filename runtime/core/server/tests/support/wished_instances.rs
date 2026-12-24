@@ -536,3 +536,54 @@ export const Page = pattern((s:PatternState<{title:string;card?:Wish<InstanceRef
     let texts = ["Ada", "end", "found", "nothing"].map(|text| times(&page, text));
     assert_eq!(texts, [1, 1, 0, 0]);
 }
+
+/// Takes `finds` from another card, and has a title of its own.
+const WRAPPER: &str = r#"
+import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type State = {page:InstanceRef<{finds:string}>;title:string};
+export const Page = pattern(({page,title}:PatternState<State>)=>({...page, title}));
+"#;
+
+/// A page that reads a wrapper of itself, found and stored, keeps the title that the
+/// wrapper has of its own.
+#[tokio::test]
+async fn a_wrapper_keeps_its_own_fields_where_the_trail_ends() {
+    let shown = |card: &str| {
+        let field = |name| format!("(isUnavailable({card}.{name}) ? \".\" : {card}.{name})");
+        format!("{}+\", \"+{}", field("title"), field("finds"))
+    };
+    let page = |_: &str| {
+        r#"
+import {pattern,handler,UI,isUnavailable,type PatternState,type InstanceRef,type Default,type Wish} from "@commonfabric/pattern-language";
+type Card = {title:string;finds:string};
+type Entry = {card:InstanceRef<Card>};
+type State = {title:string;found?:Wish<InstanceRef<Card>,"home","c1">;cards:Default<Entry[],[]>};
+const add = handler<Entry,State>(({card},s)=>{s.cards.push({card});});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), title:s.title, finds:"itself",
+    [UI]: <ol>
+        <li>{s.found===undefined ? "nothing" : "found "+FOUND}</li>
+        {s.cards.map(row=><li>{"stored "+STORED}</li>)}
+    </ol>
+}));
+"#
+        .replace("FOUND", &shown("s.found"))
+        .replace("STORED", &shown("row.card"))
+    };
+    let mut cards = Cards::of(&[(1, "Ada", "c1")], page).await;
+    let (app, lock) = cards.cards[0].clone();
+    let space = (cards.home.0, app.1);
+    let wrapper = pattern(&mut cards.owner, space, WRAPPER, 70).await;
+    let bindings = [
+        ("page", Value::Ref(app.1)),
+        ("title", Value::text(&"Grace".into())),
+    ];
+    let wrapper = instance(&mut cards.owner, space, &wrapper, 71, &bindings).await;
+    cards.offer(wrapper, 1).await;
+    let card = vec![("card", Argument::Handle(wrapper.1))];
+    call(&mut cards.owner, app, "add", 72, card).await;
+    let (_, page) = Tab::open(&cards.server, "a wrapper", app, &lock).await;
+    for shown in ["found Grace, .", "stored Grace, ."] {
+        assert_eq!(times(&page, shown), 1, "{shown}");
+    }
+}
