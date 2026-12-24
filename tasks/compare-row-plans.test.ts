@@ -5,6 +5,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { compilerPath } from "./check-row-patterns.ts";
 import {
+  checkVersion,
   type Compared,
   compareRowPlans,
   type Difference,
@@ -56,6 +57,16 @@ async function withTree(
   } finally {
     await Deno.remove(root, { recursive: true });
   }
+}
+
+/** Writes the compiler's version list, with `lines` between its brackets. */
+async function writeList(root: string, lines: string[]) {
+  const path = join(root, "runtime/core/compiler/src/version.rs");
+  await Deno.mkdir(dirname(path), { recursive: true });
+  await Deno.writeTextFile(
+    path,
+    ["const PLAN_CHANGES: &[&str] = &[", ...lines, "];", ""].join("\n"),
+  );
 }
 
 /**
@@ -357,6 +368,54 @@ describe("compare-row-plans", () => {
         expect(await planChanges(root)).toEqual([]);
       });
     });
+
+    it("returns each line, also one with quotes or brackets in it", async () => {
+      await withTree(async (root) => {
+        await writeList(root, ['    "One.",', '    "Two `a[0];` \\"b\\".",']);
+        expect(await planChanges(root)).toEqual([
+          "One.",
+          'Two `a[0];` \\"b\\".',
+        ]);
+      });
+    });
+
+    it("refuses a list with anything but one string on each line", async () => {
+      await withTree(async (root) => {
+        for (
+          const line of [
+            '    // "Two.",',
+            "    // Takes back a change.",
+            '    "Two, \\',
+            '    r#"Two."#,',
+            '    "Two.", "Three.",',
+            "",
+          ]
+        ) {
+          await writeList(root, ['    "One.",', line]);
+          await expect(planChanges(root)).rejects.toThrow("one string");
+        }
+      });
+    });
+  });
+
+  describe("checkVersion()", () => {
+    it("compares the lists of two trees", async () => {
+      await withTree(async (base) => {
+        await withTree(async (changed) => {
+          const differ = [compared("a/main.ts", [{}])];
+          await writeList(base, ['    "One.",']);
+          await writeList(changed, ['    "One.",']);
+          await expect(checkVersion(base, changed, differ)).rejects.toThrow(
+            "add a line",
+          );
+          await writeList(changed, ['    "One.",', '    "Two.",']);
+          await checkVersion(base, changed, differ);
+          await expect(checkVersion(changed, base, [])).rejects.toThrow(
+            'The line "Two."',
+          );
+        });
+      });
+    });
   });
 
   describe("versionFault()", () => {
@@ -373,7 +432,7 @@ describe("compare-row-plans", () => {
     });
 
     it("asks for a line where a plan differs and none was added", () => {
-      expect(versionFault(["a"], ["a"], differ)).toContain("Add a line");
+      expect(versionFault(["a"], ["a"], differ)).toContain("add a line");
     });
 
     it("asks for a line where a pattern or an earlier plan is refused", () => {
@@ -385,7 +444,7 @@ describe("compare-row-plans", () => {
         ]
       ) {
         const refused = [{ ...compared("a/main.ts", []), ...found }];
-        expect(versionFault(["a"], ["a"], refused)).toContain("Add a line");
+        expect(versionFault(["a"], ["a"], refused)).toContain("add a line");
         expect(versionFault(["a"], ["a", "b"], refused)).toBeUndefined();
       }
     });

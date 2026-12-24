@@ -5,9 +5,10 @@
  *
  * A difference fails nothing by itself. A compiler change may relax a label,
  * and a reviewer has to see that it does. The task fails where it cannot
- * compare, and where the comparison finds something and the compiler has no
- * higher version. Only the version tells whether an installed plan comes from
- * an earlier compiler, also where the change is in the verifier.
+ * compare, where the comparison finds something and the compiler has no higher
+ * version, and where an earlier version no longer has its line. Only the
+ * version tells whether an installed plan comes from an earlier compiler, also
+ * where the change is in the verifier.
  *
  *   deno task compare-row-plans [BASE]
  *
@@ -303,15 +304,29 @@ export function warnings(compared: Compared[]): string[] {
 
 /**
  * Returns the lines of the compiler's version list in the sources under `root`,
- * one for each change of plans. Sources from before the list have none.
+ * one for each change of plans. Sources from before the list have none. Refuses
+ * a list that holds anything else, since a comment there could pass for a line.
  */
 export async function planChanges(root: string): Promise<string[]> {
   const path = join(root, VERSIONS);
   if (!await exists(path)) return [];
   const source = await Deno.readTextFile(path);
-  const list = source.match(/const PLAN_CHANGES[^=]*= &\[([^]*?)\n?\];/)?.[1];
-  if (list === undefined) throw new Error(`${VERSIONS} has no PLAN_CHANGES`);
-  return [...list.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map(([, line]) => line);
+  const list = source.match(
+    /const PLAN_CHANGES[^=]*= &\[\n([^]*?)\n\];/,
+  )?.[1];
+  if (list === undefined) {
+    throw new Error(`\`${VERSIONS}\` has no \`PLAN_CHANGES\``);
+  }
+  return list.split("\n").map((line) => {
+    const change = line.match(/^ {4}"((?:[^"\\]|\\.)*)",$/)?.[1];
+    if (change === undefined) {
+      throw new Error(
+        `\`PLAN_CHANGES\` in \`${VERSIONS}\` holds \`${line.trim()}\`. ` +
+          "Write each change as one string on one line, and nothing else.",
+      );
+    }
+    return change;
+  });
 }
 
 /**
@@ -325,9 +340,9 @@ export function versionFault(
 ): string | undefined {
   const lost = before.find((line, index) => after[index] !== line);
   if (lost !== undefined) {
-    return `The line "${lost}" of PLAN_CHANGES in ${VERSIONS} is missing, ` +
-      "changed or moved. Stored plans can name its version, so lines are only " +
-      "ever added at the end.";
+    return `The line "${lost}" of \`PLAN_CHANGES\` in \`${VERSIONS}\` is ` +
+      "missing, changed or moved. Stored plans can name its version, so lines " +
+      "are only ever added at the end, also by a revert.";
   }
   const found = compared.some((entry) =>
     entry.differences.length > 0 || entry.refused.length > 0 ||
@@ -335,9 +350,23 @@ export function versionFault(
   );
   if (found && after.length === before.length) {
     return "This change gives other plans for unchanged patterns, or refuses " +
-      `them. Add a line to PLAN_CHANGES in ${VERSIONS} that says what it ` +
-      "changes.";
+      "them. If that is not intended, correct the compiler. If it is, add a " +
+      `line to \`PLAN_CHANGES\` in \`${VERSIONS}\` that says what changes.`;
   }
+}
+
+/** Throws where `versionFault()` finds one between two trees of sources. */
+export async function checkVersion(
+  base: string,
+  changed: string,
+  compared: Compared[],
+) {
+  const fault = versionFault(
+    await planChanges(base),
+    await planChanges(changed),
+    compared,
+  );
+  if (fault !== undefined) throw new Error(fault);
 }
 
 /**
@@ -401,12 +430,7 @@ async function main() {
         console.log(`::warning title=Plans of unchanged patterns::${warning}`);
       }
     }
-    const fault = versionFault(
-      await planChanges(tree),
-      await planChanges(REPO_ROOT),
-      compared,
-    );
-    if (fault !== undefined) throw new Error(fault);
+    await checkVersion(tree, REPO_ROOT, compared);
   } finally {
     await Deno.remove(tree, { recursive: true });
   }
