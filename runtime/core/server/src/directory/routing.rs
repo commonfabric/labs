@@ -7295,6 +7295,7 @@ export const Title = pattern((s: PatternState<{ title: Default<string, "Untitled
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         let designate = ClientMessage::DesignateRoot {
             client_event_id: vec![7; 32],
@@ -10973,6 +10974,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         shared.serve(
             &mut turn.slot,
