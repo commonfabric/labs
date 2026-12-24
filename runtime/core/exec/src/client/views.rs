@@ -653,10 +653,17 @@ fn pack_output(
                     || !crate::cfc::readable(datum, display, labels)
                         .map_err(|_| Refusal::Refused)?
                 {
-                    if !display_only.contains(&FieldId(id)) {
-                        return Err(crate::cfc::Cause::Clearance.refused());
-                    }
-                    fields.insert(id, withheld());
+                    let field = if display_only.contains(&FieldId(id)) {
+                        withheld()
+                    } else {
+                        // The row stays, and its reader learns that this value
+                        // is withheld, and nothing about it (VIEW-83).
+                        let place = &row.record.label;
+                        let datum = crate::cfc::withheld(place, evaluator.session, labels)
+                            .map_err(|_| Refusal::Refused)?;
+                        Field::pack(plan, ty, &datum, labels)?
+                    };
+                    fields.insert(id, field);
                     continue;
                 }
                 let blank;
