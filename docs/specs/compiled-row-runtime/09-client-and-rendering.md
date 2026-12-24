@@ -579,6 +579,9 @@ instance of the sub-pattern's template per item.
   carries the labels of the reference, so a person who may not read the
   reference gets no address. A person who may read it gets the address also when
   the instance is deleted, or is one that they may not read.
+  The delivery does not list these places. A place whose reference has no
+  address shows the same text, except for an optional reference that is absent,
+  whose place stays empty.
   If the instance's pattern shows who is present, opening it tells the readers
   of its space that the page has the reference. The page then opens it without
   asking only if those readers may read everything that selected the place: the
