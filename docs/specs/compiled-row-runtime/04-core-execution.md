@@ -473,9 +473,10 @@ branch label, and what the callee adds stays after it returns.
   for the value and the destination the evidence names and for nothing
   else (LABEL-76), so a gesture on one instance's surface can release a
   write that another instance's handler makes for it (LABEL-94). The
-  runtime does not support this yet. It refuses as `policy` an event that
-  a press with evidence sends to another instance, and as `evidence` an
-  event for a verb that the deployment lists as reviewed (CLIENT-70). A
+  runtime does not support this yet. A sent event runs without the
+  evidence of the event that caused it. The runtime therefore refuses it
+  as `evidence` if the deployment lists its verb as reviewed (CLIENT-70),
+  and as `policy` if it writes a value that needs a person's gesture. A
   sent event whose target is in another space is a separate event there,
   and the event that sent it settles with its outcome
   ([XSPACE-67](12-across-spaces-and-servers.md#writes-across-spaces)). This
