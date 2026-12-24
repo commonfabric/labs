@@ -2,6 +2,7 @@
 
 use super::*;
 use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_ir::{identity::Id, plan::HandlerId};
 use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_store::{binding::Store, labels::LabelStore};
 
@@ -3169,6 +3170,226 @@ async fn a_mounted_child_reads_the_instance_its_parent_passes() {
     server.stop().await;
 }
 
+const SIGNED: &str = r#"
+import {handler,pattern,type Default,type PatternState,UI} from "@commonfabric/pattern-language";
+type State={signs:Default<{name:string}[],[]>;last:Default<string,"none">};
+const sign=handler<{from:string},State>((event,s)=>{s.last=event.from;});
+export const Page=pattern((s:PatternState<State>)=>({
+    last:s.last, sign:sign(s), [UI]:<p>last {s.last}</p>
+}));
+"#;
+
+const SIGNER: &str = r#"
+import {type InstanceRef,pattern,type PatternState,UI,type Verb} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{last:string;sign:Verb<{from:string}>}>;
+export const Page=pattern((s:PatternState<{board?:Board}>)=>{
+    const {board}=s;
+    return {[UI]:<div>{board!==undefined&&
+        <button onClick={()=>board.sign({from:"view"})}>Sign there</button>}</div>};
+});
+"#;
+
+/// A page of `SIGNER`, whose only content is a button that calls the board.
+struct Signer {
+    app: Space,
+    plan: commonfabric_core_ir::plan::PlanHash,
+    view: u32,
+    /// The input that names the board.
+    input: u32,
+    handler: HandlerId,
+    fields: Vec<(u32, bool)>,
+}
+
+impl Signer {
+    async fn new(owner: &mut Socket, target: Space, board: Space) -> Self {
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        use commonfabric_core_ir::plan::{TypeDef, decode_hashed_executable};
+        let lock = pattern(owner, target, SIGNER, 21).await;
+        let given = [("board", Value::Ref(board.1))];
+        let app = instance(owner, target, &lock, 22, &given).await;
+        let compiled = compile_in_process(&CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), SIGNER.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        });
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = compiled
+        else {
+            panic!("{compiled:?}")
+        };
+        let (plan, _) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+        let named = |lock: &PlanLock| {
+            let mut handlers = lock.handlers.active.iter();
+            let found = handlers.find(|(name, _)| name.ends_with(".sign"));
+            HandlerId(*found.unwrap_or_else(|| panic!("{lock:?}")).1)
+        };
+        let argument = plan.handlers[&named(&compiled.updated_lock)].argument_row_type;
+        let TypeDef::Row { fields } = &plan.types[argument.0 as usize] else {
+            panic!("The button takes no record")
+        };
+        let reference = |ty: commonfabric_core_ir::plan::TypeId| {
+            matches!(plan.types[ty.0 as usize], TypeDef::Reference { .. })
+        };
+        Self {
+            app,
+            plan: describe_app(owner, app).await.plan_hash,
+            view: lock.views.active["entry#Page.[UI]"],
+            input: lock.exports.active["input:entry#Page.board"],
+            handler: named(&lock),
+            fields: fields
+                .iter()
+                .map(|(id, f)| (id.0, reference(f.ty)))
+                .collect(),
+        }
+    }
+
+    async fn page(&self, server: &Server, member: u8) -> Socket {
+        let socket = socket::authenticate_url(format!("ws://{}/ws", server.addr), member).await;
+        let (space, instance) = (self.app.0.to_vec(), self.app.1.to_vec());
+        socket::subscription(socket, space, instance, false, self.view)
+            .await
+            .0
+    }
+
+    /// Presses the button of a page that shows `board`.
+    async fn press(&self, page: &mut Socket, board: Space, n: u8) -> Outcome {
+        use commonfabric_core_exec::{Datum, Reference, Value as V};
+        let public = commonfabric_core_kernel::LabelDictionary::new().public();
+        let mut input = socket::browser_event(page, 10, self.plan, &[n; 32]);
+        input.handler = self.handler;
+        let arguments = self.fields.iter().map(|&(id, reference)| {
+            let value = if reference {
+                V::Reference(Reference::Handle(Id::from_bytes(board.1)))
+            } else {
+                V::Text("view".into())
+            };
+            (id, Datum::new(value, public.clone()))
+        });
+        input.arguments = arguments.collect();
+        let bytes = commonfabric_core_abi::Core::encode_event(&input).unwrap();
+        let ClientMessage::Event(mut event) = ClientMessage::decode(&bytes).unwrap() else {
+            panic!("Expected an event")
+        };
+        event.space = self.app.0.to_vec();
+        let id = event.client_event_id.clone();
+        let bytes = ClientMessage::Event(event).encode().unwrap();
+        page.send(Message::Binary(bytes.into())).await.unwrap();
+        // An update of the page can arrive before the answer.
+        loop {
+            let ServerMessage::Frame(frame) = socket::receive(page).await else {
+                continue;
+            };
+            let mut outcomes = frame.outcomes.into_iter();
+            if let Some(outcome) = outcomes.find(|o| o.client_event_id == id) {
+                return outcome.kind;
+            }
+        }
+    }
+}
+
+// T-CALL-1. A page that shows nothing of an instance can still call it.
+#[tokio::test]
+async fn a_button_calls_an_instance_that_its_page_does_not_show() {
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    for (n, member, role) in [(230, 2, Role::Writer), (231, 3, Role::Reader)] {
+        commit(&mut owner, space, n, SpaceVerb::Grant(person(member), role)).await;
+    }
+    let board = pattern(&mut owner, space, SIGNED, 1).await;
+    let last = board.views.active["entry#Page.last"];
+    let old = instance(&mut owner, space, &board, 2, &[]).await;
+    let new = instance(&mut owner, space, &board, 3, &[]).await;
+    let signer = Signer::new(&mut owner, space, old).await;
+
+    // Only a person who may write in the space can press the button.
+    let mut reader = signer.page(&server, 3).await;
+    let refused = signer.press(&mut reader, old, 31).await;
+    assert!(
+        matches!(&refused, Outcome::Refused { reason } if reason.class() == ReasonClass::NotFound),
+        "{refused:?}"
+    );
+    let unsigned = rows(&mut owner, old, last, None).await;
+    assert_value(&unsigned, text("none"));
+    let mut writer = signer.page(&server, 2).await;
+    let signed = signer.press(&mut writer, old, 32).await;
+    assert!(matches!(signed, Outcome::Committed { .. }), "{signed:?}");
+    let signed = rows(&mut owner, old, last, None).await;
+    assert_value(&signed, text("view"));
+
+    // The page can call only the board that it holds, which can change while
+    // the page is open.
+    let absent = |outcome: &Outcome| matches!(outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::NotFound);
+    let foreign = signer.press(&mut writer, new, 33).await;
+    assert!(absent(&foreign), "{foreign:?}");
+    let (app, input) = (signer.app.1, signer.input);
+    bind_input(&mut owner, space, app, input, 34, Value::Ref(new.1)).await;
+    let signed = signer.press(&mut writer, new, 35).await;
+    assert!(matches!(signed, Outcome::Committed { .. }), "{signed:?}");
+    let signed = rows(&mut owner, new, last, None).await;
+    assert_value(&signed, text("view"));
+
+    // A removed board is not found, and the page works again with another one.
+    let remove = event(space, 36, SpaceVerbId::Remove, one(new.1), None);
+    assert_eq!(result(&invoke(&mut owner, remove).await), &Value::Unit);
+    let missing = signer.press(&mut writer, new, 37).await;
+    assert!(absent(&missing), "{missing:?}");
+    bind_input(&mut owner, space, app, input, 38, Value::Ref(old.1)).await;
+    let signed = signer.press(&mut writer, old, 39).await;
+    assert!(matches!(signed, Outcome::Committed { .. }), "{signed:?}");
+    server.stop().await;
+}
+
+// T-CALL-1. The button of a page calls the instance that the page was created
+// with, and that instance keeps the rows that its verb creates.
+#[tokio::test]
+async fn a_button_calls_the_instance_that_its_page_was_created_with() {
+    let shelf = r#"
+import {handler,pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
+type State={notes:Default<{text:string}[],[]>};
+const note=handler<void,State>((_,s)=>{s.notes.push({text:"Noted"});});
+export const Page=pattern((s:PatternState<State>)=>({note:note(s),count:s.notes.length}));
+"#;
+    let bell = r#"
+import {handler,pattern,type InstanceRef,type PatternState,UI,type Verb} from "@commonfabric/pattern-language";
+type State={shelf:InstanceRef<{note:Verb<void>}>};
+const ring=handler<void,State>((_,s)=>{s.shelf.note();});
+export const Page=pattern((s:PatternState<State>)=>({[UI]:<button onClick={ring(s)}>Ring</button>}));
+"#;
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let shelf = pattern(&mut owner, space, shelf, 1).await;
+    let called = instance(&mut owner, space, &shelf, 2, &[]).await;
+    let bell = pattern(&mut owner, space, bell, 3).await;
+    let given = [("shelf", Value::Ref(called.1))];
+    let page = instance(&mut owner, space, &bell, 4, &given).await;
+    let request = Describe {
+        space: page.0,
+        instance: page.1,
+        request_id: 1,
+    };
+    let reply = exchange(&mut owner, request.encode().unwrap()).await;
+    let plan = Described::decode(&reply).unwrap().plan_hash;
+
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    let view = bell.views.active["entry#Page.[UI]"];
+    let (mut browser, _) =
+        socket::subscription(browser, page.0.to_vec(), page.1.to_vec(), false, view).await;
+    let mut ring = event(page, 8, SpaceVerbId::Leave, vec![0; 4], None);
+    ring.plan = Some(plan.0);
+    ring.handler = bell.handlers.active["entry#ring"];
+    let rung = invoke(&mut browser, ring).await;
+    assert_eq!(result(&rung), &Value::Unit);
+    let count = shelf.views.active["entry#Page.count"];
+    let count = rows(&mut owner, called, count, None).await;
+    assert_value(&count, Value::number(1.));
+    server.stop().await;
+}
+
 // VIEW-79 to VIEW-81 inside a mounted child.
 #[tokio::test]
 async fn a_mounted_child_can_replace_an_unavailable_member() {
@@ -4859,6 +5080,84 @@ async fn a_page_shows_instances_of_its_own_pattern_when_the_root_runs_it_too() {
     let mut owner = server.connect(1).await;
     let app = instance(&mut owner, space, &lock, 6, &[]).await;
     check_own_notes(&server, &mut owner, app, &lock, 6).await;
+    server.stop().await;
+}
+
+/// Subscribes to a view and waits until it shows `expected`.
+async fn sees(server: &Server, viewer: u8, app: Space, view: u32, expected: &str) {
+    let reader = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
+    let (space, instance) = (app.0.to_vec(), app.1.to_vec());
+    let (mut reader, first) = socket::subscription(reader, space, instance, false, view).await;
+    if !contains_value(&first.rows, text(expected)) {
+        updates(&mut reader, expected).await;
+    }
+}
+
+// PLAN-12. The marker of `hidden` is private to the owner, and the marker of
+// `open` is not. An update that removes one request leaves the other its own.
+#[tokio::test]
+async fn a_request_keeps_its_readers_when_an_update_removes_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let source = |hidden: &str, output: &str| {
+        format!(
+            r#"
+import {{handler,once,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState}} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T,readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}}]>;
+type State = {{secret:Private<Default<string,"">>;kept:Private<Default<string,"">>;log:Default<string,"">}};
+const keep = handler<{{text:string}},State>(({{text}},s)=>{{s.kept=text;}});
+const say = handler<{{text:string}},State>(({{text}},s)=>{{s.log=`${{s.log}}${{text}};`;}});
+const start = handler<void,State>((_,s)=>{{s.log="start;";}});
+export const Page = pattern((s:PatternState<State>)=>{{
+    const store = keep(s);
+    const speak = say(s);
+    {hidden}
+    const open = once(speak,{{text:"hello"}});
+    return {{start:start(s),store,speak,{output}open:open.pending?"waiting":"done",[UI]:<p>{{s.log}}</p>}};
+}});
+"#
+        )
+    };
+    let both = source(
+        "const hidden = once(store,{text:s.secret});",
+        r#"hidden:hidden.pending?"waiting":"done","#,
+    );
+    let before = pattern(&mut owner, target, &both, 1).await;
+    let app = instance(&mut owner, target, &before, 2, &[]).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 3, grant).await;
+    // Only a commit that writes a row lets a request run (EFFECT-61).
+    invoke_unit(&mut owner, app, "start", 5).await;
+    let view = |lock: &PlanLock, name: &str| lock.views.active[&format!("entry#Page.{name}")];
+    let (hidden, open) = (view(&before, "hidden"), view(&before, "open"));
+    for (viewer, view) in [(1, hidden), (1, open), (2, open)] {
+        sees(&server, viewer, app, view, "done").await;
+    }
+    let mut reader = server.connect(2).await;
+    assert_hidden(&mut reader, app, hidden).await;
+
+    let updated = upgrade(&mut owner, target, &source("", ""), &before, 4, 1).await;
+    let SaveResult::Accepted { lock, .. } = updated else {
+        panic!("{updated:?}")
+    };
+    let after = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let marker = |name: &str| format!("entry#Page/const:{name}");
+    let markers = |lock: &PlanLock, name: &str| {
+        let relations = lock.relations.active.iter();
+        let own = relations.filter(|(path, _)| path.starts_with(&marker(name)));
+        own.map(|(_, id)| *id).collect::<Vec<_>>()
+    };
+    assert_eq!(markers(&after, "open"), markers(&before, "open"));
+    assert!(markers(&after, "hidden").is_empty());
+    for id in markers(&before, "hidden") {
+        assert!(after.relations.retired.contains(&id));
+    }
+    for viewer in [1, 2] {
+        sees(&server, viewer, app, view(&after, "open"), "done").await;
+        sees(&server, viewer, app, view(&after, "[UI]"), "start;hello;").await;
+    }
+    assert_hidden(&mut reader, app, hidden).await;
     server.stop().await;
 }
 

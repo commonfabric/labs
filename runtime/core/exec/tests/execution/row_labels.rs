@@ -72,6 +72,14 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         RelationId(self.lock.relations.active["entry#Work.tasks"])
     }
 
+    /// The query of the list. A request in the list has views of its own.
+    fn query(&self) -> QueryId {
+        let views = self.lock.views.active.iter();
+        let lists = views.filter(|(name, _)| name.starts_with("entry#Work."));
+        let view = lists.map(|(_, &id)| id).min().unwrap();
+        self.plan.views[&ViewId(view)].query
+    }
+
     /// Adds a task whose text has `label`. Its other fields are public.
     pub fn insert(&mut self, id: u16, label: Label, text: &str, parent: Option<u16>) {
         let relation = self.relation();
@@ -118,7 +126,7 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
     /// it and those tasks.
     pub fn skip(&mut self) -> (QueryOutput, Vec<Id>) {
         let relation = self.relation();
-        let query = self.plan.views.values().next().unwrap().query;
+        let query = self.query();
         self.plan.relations.get_mut(&relation).unwrap().allow_skip = true;
         self.plan.queries.get_mut(&query).unwrap().row_set_mode = RowSetMode::Skip;
         let verified = verify_plan(&self.plan).unwrap();
@@ -159,7 +167,7 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
             &bindings,
             &authority,
         );
-        let query = self.plan.views.values().next().unwrap().query;
+        let query = self.query();
         let mut run = |evaluator: &Evaluator<'_>| {
             let mut counts = EvalCounters::default();
             evaluator.query(query, &[], &mut self.labels, 1_000_000, &mut counts)
@@ -449,7 +457,7 @@ fn a_first_match_covers_the_rows_that_an_earlier_filter_rejected() {
     let mut seen = vec![];
     for secret in ["a", "b"] {
         let mut tasks = with_secret(list, secret);
-        let query = tasks.plan.views.values().next().unwrap().query;
+        let query = tasks.query();
         let nodes = &mut tasks.plan.queries.get_mut(&query).unwrap().nodes;
         let Operator::Project { first, .. } = &mut nodes[2].operator else {
             panic!("{:?}", nodes[2]);
@@ -489,7 +497,7 @@ fn a_row_that_a_window_of_a_view_shows_covers_the_whole_list() {
     let (bindings, authority) = Default::default();
     let world = &tasks.world;
     let evaluator = Evaluator::new(&verified, world, &alice, &identity, &bindings, &authority);
-    let query = tasks.plan.views.values().next().unwrap().query;
+    let query = tasks.query();
     let (labels, counts) = (&mut tasks.labels, &mut EvalCounters::default());
     let shown = evaluator
         .template_window(query, &window, &[], &output, labels, 1_000_000, counts)
@@ -582,7 +590,7 @@ fn a_fault_has_the_label_of_every_row_read() {
         "{ list: s.tasks.map((t) => ({ v: `${t.text}!` })) }",
     ] {
         let mut tasks = with_secret(list, "a");
-        let query = tasks.plan.views.values().next().unwrap().query;
+        let query = tasks.query();
         let function = query_reader(&mut tasks.plan, query);
         let verified = verify_plan(&tasks.plan).unwrap();
         let alice = session(&tasks.labels, "alice", 1);

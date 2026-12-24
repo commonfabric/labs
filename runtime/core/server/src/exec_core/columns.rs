@@ -225,6 +225,21 @@ impl Viewer<'_, '_> {
         self.access.map(|(_, id, _)| id)
     }
 
+    /// A viewer without a host reads only stored rows.
+    pub fn user_defaults(
+        &self,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        labels: &LabelStore,
+        held: impl Fn(RelationId) -> bool,
+    ) -> HostResult<Vec<ConfirmedRow>> {
+        let Some((host, _, _)) = self.access else {
+            return Ok(vec![]);
+        };
+        let identity = host.identity.as_ref().ok_or("Missing identity")?;
+        host.user_defaults(identity, plan, policy, &self.reader, labels, held)
+    }
+
     /// Restore labels and values together before the normal row decoder
     /// resolves references and admits classes into the projection.
     pub fn restore(
