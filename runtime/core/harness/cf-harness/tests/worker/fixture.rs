@@ -17,7 +17,7 @@ use commonfabric_core_identity::{Delegation, Kind, Scope, SigningKey};
 use commonfabric_core_ir::plan::{LineageId, Number, PlanHash, Text, WorkCounts};
 use commonfabric_core_kernel::{IntegrityAtom, Label};
 use commonfabric_core_protocol::{
-    argument::{Argument, encode_arguments},
+    argument::{Argument, encode_arguments, encode_parameters},
     describe::{Callable, Describe, Described, Export, ExportKind, Field, Type},
     interaction,
     lifecycle::{PROTOCOL, sign_description, welcome_bytes},
@@ -44,6 +44,7 @@ pub const CLAIM: u32 = 1;
 pub const RENEW: u32 = 2;
 pub const RESULT: u32 = 3;
 pub const PROGRESS: u32 = 4;
+const HOPS: u32 = 5;
 pub const PROMPT: &str = "Order two loaves.";
 const INSTANCE: [u8; 32] = [9; 32];
 const PLAN: PlanHash = PlanHash([7; 32]);
@@ -72,6 +73,10 @@ pub struct Pattern {
     pub result: Option<String>,
     /// The requester has canceled the request.
     pub canceled: bool,
+    /// Whether the queue has the export that states the count of a request
+    /// (VIEW-70). An earlier queue has none.
+    pub counted: bool,
+    pub count: Option<f64>,
 }
 
 impl Pattern {
@@ -91,6 +96,8 @@ impl Pattern {
             until: 0,
             result: None,
             canceled: false,
+            counted: false,
+            count: None,
         }
     }
 
@@ -186,6 +193,7 @@ impl Pattern {
             anchor,
             seq: 0,
             sub: 0,
+            counted: self.counted,
         };
         worker.subscribe(self);
         if self.trigger.is_some() {
@@ -483,7 +491,7 @@ fn send(ws: &mut Socket, bytes: Vec<u8>) {
     ws.send(Message::Binary(bytes.into())).unwrap()
 }
 
-fn exports() -> Vec<Export> {
+fn exports(counted: bool) -> Vec<Export> {
     let verb = |id, name: &str, fields: &[&str]| Export {
         id,
         name: name.into(),
@@ -527,13 +535,17 @@ fn exports() -> Vec<Export> {
         effects: vec![],
         ..verb(id, name, &[])
     };
-    vec![
+    let mut exports = vec![
         query(0, "requests"),
         verb(CLAIM, "claim", &["requestId", "leaseMs"]),
         verb(RENEW, "renew", &["requestId", "leaseMs"]),
         verb(RESULT, "recordResult", &["requestId", "result"]),
         verb(PROGRESS, "reportProgress", &["requestId", "message"]),
-    ]
+    ];
+    if counted {
+        exports.push(query(HOPS, "hops"));
+    }
+    exports
 }
 
 pub struct Worker {
@@ -546,6 +558,8 @@ pub struct Worker {
     anchor: [u8; 32],
     seq: u64,
     sub: u32,
+    /// Whether the queue states counts.
+    counted: bool,
 }
 
 impl Drop for Worker {
@@ -644,7 +658,7 @@ impl Worker {
                     lineage: LineageId(INSTANCE),
                     plan_hash: PLAN,
                     system: false,
-                    exports: exports(),
+                    exports: exports(self.counted),
                     existence: Some(ObservationLabel {
                         id: 1,
                         label: Default::default(),
@@ -707,6 +721,35 @@ impl Worker {
         assert_eq!(sub.window.cursor, [after; 32]);
         self.sub = sub.sub_id;
         self.first(sub, pattern.projection(false));
+    }
+
+    /// Answers the read of the request's count, which comes before the claim.
+    pub fn count(&mut self, pattern: &Pattern) {
+        let ClientMessage::Subscribe(sub) = self.next() else {
+            panic!("Expected a read of the count")
+        };
+        assert_eq!(sub.view, HOPS);
+        let request = Argument::Text(pattern.id().as_str().into());
+        assert_eq!(sub.parameters, encode_parameters(&[request]).unwrap());
+        let mut w = Writer::payload();
+        for n in [0, 1, HOPS, 0, u32::from(pattern.count.is_some())] {
+            w.u32(n).unwrap();
+        }
+        if let Some(count) = pattern.count {
+            w.byte(2).unwrap();
+            w.bytes(&pattern.row_id()).unwrap();
+            w.byte(1).unwrap();
+            w.u32(0).unwrap();
+            evidence::encode(&mut w, &Label::default()).unwrap();
+            // The only field, and its value without a label or a reference.
+            w.u32(1).unwrap();
+            w.u32(0).unwrap();
+            w.bytes(&[1, 0, 1]).unwrap();
+            server::values(&mut w, &Data::number(count), 0).unwrap();
+            w.u32(0).unwrap();
+            w.u32(0).unwrap();
+        }
+        self.first(sub, w.finish());
     }
 
     pub fn event(&mut self, handler: u32) -> EventMessage {

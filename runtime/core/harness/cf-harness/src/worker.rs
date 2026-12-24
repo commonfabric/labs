@@ -1873,6 +1873,57 @@ mod stock_tests {
     }
 
     #[test]
+    fn an_input_of_a_request_names_what_the_run_can_read() {
+        let key = commonfabric_core_identity::SigningKey::from_seed(&[1; 32]);
+        let base = format!("cf://127.0.0.1:8000/{}", key.did());
+        let base = commonfabric_core_address::parse_strict(&base).unwrap();
+        let space = base.space().unwrap();
+        let (bound, id) = (Label::default(), "07".repeat(32));
+        let named = |value| input_handle(&base, &value, &bound);
+        for (value, kind, shape, path) in [
+            (json!({"instance": id}), "instance", "instance", ""),
+            (
+                json!({"instance": id, "collection": 4, "path": "orders"}),
+                "collection",
+                "relation/4",
+                "/orders",
+            ),
+            (
+                json!({"row": id, "relation": 4, "space": space}),
+                "row",
+                "relation/4",
+                "",
+            ),
+        ] {
+            let referent = named(value).unwrap();
+            assert_eq!((&*referent.kind, &*referent.shape), (kind, shape));
+            assert_eq!(referent.space.as_deref(), Some(space));
+            assert_eq!(referent.label, Some(bound.clone()));
+            assert!(referent.identity.ends_with(&format!("{id}{path}")));
+        }
+        for (value, problem) in [
+            (json!({}), "Missing input reference"),
+            (json!({"instance": "07"}), "Expected 64 hex digits"),
+            (json!({"row": id}), "Missing row relation"),
+            (
+                json!({"row": id, "relation": 4, "space": "did:key:other"}),
+                "Invalid row space",
+            ),
+            (
+                json!({"instance": id, "collection": "orders"}),
+                "Invalid collection relation",
+            ),
+            (
+                json!({"instance": id, "collection": 4, "path": ""}),
+                "Missing collection path",
+            ),
+        ] {
+            let error = named(value).unwrap_err().to_string();
+            assert!(error.contains(problem), "{error}");
+        }
+    }
+
+    #[test]
     fn a_different_profile_leaves_the_request_unclaimed() {
         let mut field = fixture();
         let Some(Value::Record(row)) = &mut field.value else {
