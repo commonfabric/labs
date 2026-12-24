@@ -10,6 +10,7 @@ use crate::{
     HostResult,
     exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, install},
     http::PlanAssets,
+    plans::verified::SpacePlans,
     protocol::{ClientMessage, ServerMessage, with_generation},
     queue::{EventBatch, FrameDelivery, Limits, Paused, Queue, Running, SpaceConfig},
     session::{Outbound, Session},
@@ -303,19 +304,11 @@ impl Engine {
         self.paused.as_mut().expect("paused engine")
     }
 
-    /// What the parts of an installed plan look up for themselves.
-    pub(super) fn part_lookups(
-        &self,
-        hash: commonfabric_core_ir::plan::PlanHash,
-    ) -> Option<Vec<crate::exec_core::lookups::Lookup>> {
-        self.core.borrow().part_lookups(hash).map(<[_]>::to_vec)
-    }
-
     pub(super) fn plan(
         &self,
         hash: commonfabric_core_ir::plan::PlanHash,
         bytes: &[u8],
-    ) -> Option<std::cell::Ref<'_, commonfabric_core_ir::plan::ExecutablePlan>> {
+    ) -> Option<std::cell::Ref<'_, crate::plans::verified::PlanAsset>> {
         std::cell::Ref::filter_map(self.core.borrow(), |core| core.matching_plan(hash, bytes)).ok()
     }
 }
@@ -1027,7 +1020,12 @@ pub(super) fn invocation(
             .executable_bytes(commonfabric_core_ir::plan::PlanHash(hash))
             .ok()
             .flatten()
-            .and_then(|bytes| commonfabric_core_ir::plan::decode_executable(&bytes).ok())
+            .and_then(|bytes| {
+                let hash = commonfabric_core_ir::plan::PlanHash(hash);
+                live.application
+                    .plans
+                    .declared(live.core.store(), hash, &bytes)
+            })
             // An unknown version can still name a mounted handler. Let its
             // session report PlanChanged before interpreting its arguments.
             .map_or_else(
@@ -1073,7 +1071,7 @@ pub(super) fn invocation(
         || references
         || event.evidence.is_some()
         || peer.verified.paired_bytes(event).is_some()
-        || policy.requires_review(&installed, handler)
+        || policy.requires_review(installed.hash, &installed.plan, handler)
         || installed.plan.interface.opened_handlers.contains(&handler)
         || live.calls_elsewhere(peer, event, instance, &installed))
     .then_some(Invocation::Action)
@@ -1120,11 +1118,14 @@ pub(super) fn upgraded_plan(
                 || peer.verified.paired_bytes(event).is_some()
                 || current.plan.interface.reviewed_writers.contains(&handler)))
         && let Some(bytes) = live.core.executable_bytes(PlanHash(previous))?
-        && let Ok(old) = commonfabric_core_ir::plan::decode_executable(&bytes)
+        && let Some(old) =
+            live.application
+                .plans
+                .declared(live.core.store(), PlanHash(previous), &bytes)
         && let Some(verb) = old.handlers.get(&handler).and_then(|h| h.exported_verb)
         && crate::describe::same_call(&old, &current.plan, verb)
         && current.plan.interface.verbs[&verb].handler == handler
-        && !policy.requires_review(&current, handler)
+        && !policy.requires_review(current.hash, &current.plan, handler)
         && !current.plan.interface.opened_handlers.contains(&handler)
     {
         return Ok(Some(current.hash));
@@ -1138,7 +1139,7 @@ pub(super) fn any_provider(
     peer: &Peer,
     instance: SpaceId,
     plan: &ExecutablePlan,
-    matches: impl Fn(PlanHash, &ExecutablePlan) -> bool,
+    matches: impl Fn(&crate::plans::verified::PlanAsset) -> bool,
 ) -> bool {
     use commonfabric_core_ir::{
         identity::Id,
@@ -1178,7 +1179,7 @@ pub(super) fn any_provider(
             let Some(provider) = live.instance_plan(peer, edge.instance, None) else {
                 continue;
             };
-            if matches(provider.hash, &provider.plan) {
+            if matches(&provider.plan) {
                 return true;
             }
             if has_edges(&provider.plan) {
@@ -1201,7 +1202,7 @@ impl Live {
         };
         engine.open_directory(self.core.store(), id)?;
         if self.application.home {
-            engine.directory_home(&self.core, &directory.homes)?;
+            engine.directory_home(&self.core, &directory.homes, &self.application.plans)?;
         }
         directory.heads.insert(id, engine.head_reader());
         self.application.pages.replace(engine.pages());
@@ -1361,6 +1362,7 @@ impl Live {
                 peer.limits.clone(),
                 self.generation,
                 self.application.space.get_mut().take(),
+                &self.application.plans,
             )?;
             engine.journal_gap_gen = self.journal_gap_gen;
             store = writer;
@@ -1847,6 +1849,7 @@ impl Live {
 }
 
 impl Engine {
+    #[allow(clippy::too_many_arguments)]
     fn open(
         mut store: Store,
         directory: &Shared,
@@ -1855,11 +1858,12 @@ impl Engine {
         limits: Limits,
         generation: u64,
         existing: Option<ExecSpaceCore>,
+        plans: &SpacePlans,
     ) -> HostResult<(Self, Store)> {
         let policy = &directory.policy;
         let founder = store.root_founder()?.unwrap_or(actor);
         let space = SpaceInstance::open(store, policy.sender_role)?;
-        let assets = PlanAssets::directory(&space, root)?;
+        let assets = PlanAssets::directory(&space, root, plans)?;
         let seed = match root.and_then(|r| assets.root(r.plan)) {
             Some(asset) => {
                 install::bindings(space.store(), asset.installed.verified().executable())?
@@ -2379,6 +2383,7 @@ impl Interrupted {
             self.limits.clone(),
             generation,
             None,
+            &SpacePlans::new(directory.plans.clone()),
         )?;
         engine.core.get_mut().retry_subscriptions(
             self.subscriptions
@@ -3546,6 +3551,15 @@ mod recovery {
         }
         store.park()?;
         let shared = &directory.shared;
+        if matches!(case, Case::Linked) {
+            // The home runs the copies that its space keeps.
+            shared.load_home(id)?;
+            let home = shared.homes.get(id).unwrap();
+            let turn = shared.available(id).unwrap();
+            let plans = &turn.slot.live.as_ref().unwrap().application.plans;
+            let kept = plans.verified(hash, &home.asset().bytes);
+            assert!(Arc::ptr_eq(home.asset(), &kept.unwrap()));
+        }
         if matches!(case, Case::Edits) {
             let mut writer = shared.available(id).unwrap();
             writer.slot.wake(shared, id)?;

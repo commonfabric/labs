@@ -8,7 +8,7 @@ publish = false
 commonfabric-core-protocol = { path = "../protocol", features = ["tooling"] }
 
 [features]
-measure = ["commonfabric-core-identity/measure", "commonfabric-core-store/measure"]
+measure = ["commonfabric-core-identity/measure", "commonfabric-core-store/measure", "commonfabric-core-verify/measure"]
 embed-assets = []
 
 [[bin]]

@@ -6,7 +6,7 @@
 
 use super::*;
 use commonfabric_core_exec::{client::projected, instances::contains_instance_handle};
-use commonfabric_core_ir::plan::{SubPlanTarget, TemplateNode, WishSource, WishSpec};
+use commonfabric_core_ir::plan::{SubPlanTarget, TemplateNode, WishSpec};
 
 /// One wish that nothing binds, apart from the plan that declares it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,12 +14,6 @@ pub(crate) struct Lookup {
     pub wish: WishSpec,
     /// Whether the wish can return an instance.
     pub instance: bool,
-}
-
-impl Lookup {
-    pub fn reads_home(&self) -> bool {
-        self.wish.source == WishSource::Home
-    }
 }
 
 /// The wishes of `part` that `bound` does not supply.

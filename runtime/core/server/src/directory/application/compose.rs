@@ -706,8 +706,12 @@ impl Live {
                 reader.hash(),
                 interface,
             );
-            if let Some(source) = worker.foreign.borrow().get(&key)
-                && let Some(head) = worker.directory.upgrade()?.heads.get(address.space)
+            let directory = worker.directory.upgrade()?;
+            let elsewhere = directory.elsewhere(address.space);
+            // The files of a space that left can still be open here.
+            if !elsewhere
+                && let Some(source) = worker.foreign.borrow().get(&key)
+                && let Some(head) = directory.heads.get(address.space)
                 && source.current(Some(&head))
                 && source.exports.as_ref().is_none_or(|exports| {
                     !exports.dependencies_only
@@ -801,8 +805,7 @@ impl Live {
                 }
                 return Some(Ok(source.expiry));
             }
-            let directory = worker.directory.upgrade()?;
-            if directory.elsewhere(address.space) {
+            if elsewhere {
                 return self
                     .project_remote(
                         &directory,
@@ -1251,8 +1254,7 @@ impl Live {
         let mut cacheable = true;
         let mut exports = PreparedExports::default();
         if external.is_some()
-            && (!target.plan.interface.requires.is_empty()
-                || live.reads_home(target.hash, &target.plan))
+            && (!target.plan.interface.requires.is_empty() || target.plan.reads_home())
         {
             for person in [Some(peer.session.principal), peer.verified.read_home()]
                 .into_iter()
@@ -2771,6 +2773,21 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
 /// its request ended too early.
 #[cfg(test)]
 const LATE: &str = "The interval ended before the page was open";
+
+#[tokio::test]
+async fn demand_stays_warm_in_a_pattern_that_renders_another() -> HostResult<()> {
+    foreign_windows(
+        r#"
+import {pattern, generateText, UI, type PatternState, type Default} from "@commonfabric/pattern-language";
+const Badge=pattern((s:PatternState<{name:string}>)=>({[UI]:<b>{s.name}</b>}));
+export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
+    const answer=generateText({prompt:s.name});
+    return {title:answer.result??s.name,[UI]:<div><Badge name={s.name}/></div>};
+});
+"#,
+        Check::Clock,
+    ).await
+}
 
 #[tokio::test]
 async fn configured_demand_refreshes_at_the_next_freshness_bucket() -> HostResult<()> {

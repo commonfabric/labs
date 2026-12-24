@@ -10,6 +10,7 @@ use super::{
 use crate::{
     describe::Delivery,
     directory::{Peer, application::ProviderExpiry},
+    plans::verified::PlanAsset,
     protocol::{Dictionaries, Positions, ReadOptions, ServerMessage, SubscribeMessage, call},
 };
 use commonfabric_core_exec::{
@@ -39,7 +40,7 @@ type Evaluation = (
 pub(crate) struct Window {
     pub lease: super::WindowLease,
     revision: u64,
-    pub plan: Arc<ExecutablePlan>,
+    pub plan: Arc<PlanAsset>,
     pub session_independent: bool,
     pub delivery: Option<Delivery>,
     pub recipient: Recipient,
@@ -56,7 +57,7 @@ impl ExecSpaceCore {
         &self,
         session: BrowserSession,
         hash: PlanHash,
-        plan: Arc<ExecutablePlan>,
+        plan: Arc<PlanAsset>,
         request: &mut SubscribeMessage,
         options: &ReadOptions,
         browser: bool,
@@ -706,7 +707,7 @@ impl super::Worlds {
     pub(crate) fn project_window(
         &mut self,
         owner: Arc<()>,
-        installed: Arc<commonfabric_core_verify::InstalledPlan>,
+        installed: Arc<PlanAsset>,
         identity: Arc<commonfabric_core_ir::identity::SpaceIdentity>,
         mut labels: LabelDictionary,
         inputs: Inputs,

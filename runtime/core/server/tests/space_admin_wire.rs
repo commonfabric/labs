@@ -6072,6 +6072,8 @@ mod cross_space_verbs;
 mod instance_bindings;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
+#[path = "support/plan_loads.rs"]
+mod plan_loads;
 #[path = "support/removed_instances.rs"]
 mod removed_instances;
 

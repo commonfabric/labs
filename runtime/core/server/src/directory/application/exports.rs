@@ -443,8 +443,8 @@ impl SourceRead<'_> {
 
     /// The homes a wish in the instance or its children can read.
     fn homes(&self, installed: &InstancePlan) -> BTreeMap<SpaceId, Option<Weak<Snapshot>>> {
-        let reads_home = !installed.plan.interface.requires.is_empty()
-            || self.live.reads_home(installed.hash, &installed.plan);
+        let reads_home =
+            !installed.plan.interface.requires.is_empty() || installed.plan.reads_home();
         [
             Some(self.peer.session.principal),
             self.peer.verified.read_home(),

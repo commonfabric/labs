@@ -775,6 +775,11 @@ impl Snapshot {
             .lineage
     }
 
+    #[cfg(test)]
+    pub(crate) fn asset(&self) -> &Arc<crate::plans::verified::PlanAsset> {
+        &self.assets.entries[&self.hash]
+    }
+
     pub(super) fn matches(&self, root: &Instance) -> bool {
         self.hash == root.plan && self.policy.instance == *root.id.as_bytes()
     }
@@ -1252,12 +1257,10 @@ impl BrowserBindings {
     pub(super) fn root_required(&self) -> bool {
         self.publication.tracks_exports()
             || self.principals.contains(&PrincipalId(self.roots.space))
-            || self.assets.installed_plans().any(|(_, asset)| {
-                let plan = asset.installed.verified();
-                let own = plan.inputs.values().filter_map(|i| i.wish.as_ref());
-                own.chain(asset.parts.lookups.iter().map(|lookup| &lookup.wish))
-                    .any(|wish| wish.source == WishSource::Space)
-            })
+            || self
+                .assets
+                .installed_plans()
+                .any(|(_, asset)| asset.wishes().any(|wish| wish.source == WishSource::Space))
     }
 
     fn export_reads(&self, plan: &ExecutablePlan, id: ViewId) -> BTreeSet<RelationId> {
