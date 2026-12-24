@@ -6888,14 +6888,15 @@ export const Page = pattern((s:PatternState<{shown:InstanceRef<Titled>}>)=>({sho
 }
 
 // LABEL-32, LANG-125. Whatever a page reads of an instance that only one person may
-// know of tells that it is there: a value, a list, whether a value is available, the
-// person's role, the members and the result of a query. No handler makes it public.
+// know of tells that it is there: a value, a list or one of its elements, whether a
+// value is available, the person's role, the members and the result of a query. No
+// handler makes it public.
 #[tokio::test]
 async fn nothing_that_is_read_of_a_protected_instance_becomes_public() {
     let titled = r#"
 import {pattern,type PatternState} from "@commonfabric/pattern-language";
-export const Page=pattern((s:PatternState<{title:string}>)=>({
-    title:s.title, items:[{name:s.title}], found:(q:{limit:number})=>[{name:s.title}].slice(0,q.limit)
+export const Page=pattern((s:PatternState<{title:string;kept:{name:string}[]}>)=>({
+    title:s.title, items:[{name:s.title}], kept:s.kept, found:(q:{limit:number})=>[{name:s.title}].slice(0,q.limit)
 }));
 "#;
     let between = r#"
@@ -6912,11 +6913,17 @@ export const Page=pattern((s:PatternState<State>)=>({
 "#;
     let source = r#"
 import {handler,isUnavailable,pattern,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
-type Card={title:string;items:{name:string}[]};
+type Card={title:string;items:{name:string}[];kept:{name:string}[]};
 type Between={role:string;people:number;first:string;found:number;name:string};
 type State={card:InstanceRef<Card>;between:InstanceRef<Between>;log:Default<string,"empty">;body:Default<Text,"">};
 const title=handler<void,State>((_,s)=>{s.log=s.card.title;});
 const list=handler<void,State>((_,s)=>{s.log=s.card.items.length===1?"one":"other";});
+const item=handler<void,State>((_,s)=>{s.log=s.card.items.at(0)?.name??"none";});
+const sought=handler<void,State>((_,s)=>{s.log=s.card.items.find(i=>i.name==="first")?.name??"none";});
+const each=handler<void,State>((_,s)=>{for(const i of s.card.items){s.log=i.name;}});
+const keptItem=handler<void,State>((_,s)=>{s.log=s.card.kept.at(0)?.name??"none";});
+const keptSought=handler<void,State>((_,s)=>{s.log=s.card.kept.find(i=>i.name==="first")?.name??"none";});
+const keptEach=handler<void,State>((_,s)=>{for(const i of s.card.kept){s.log=i.name;}});
 const asks=handler<void,State>((_,s)=>{s.log=isUnavailable(s.card.title)?"gone":"there";});
 const role=handler<void,State>((_,s)=>{s.log=s.between.role;});
 const people=handler<void,State>((_,s)=>{s.log=s.between.people===1?"one":"other";});
@@ -6925,7 +6932,8 @@ const found=handler<void,State>((_,s)=>{s.log=s.between.found===1?"one":"other";
 const name=handler<void,State>((_,s)=>{s.log=s.between.name;});
 export const Page=pattern((s:PatternState<State>)=>({
     title:title(s),list:list(s),asks:asks(s),role:role(s),people:people(s),first:first(s),
-    found:found(s),name:name(s),
+    found:found(s),name:name(s),item:item(s),sought:sought(s),each:each(s),
+    keptItem:keptItem(s),keptSought:keptSought(s),keptEach:keptEach(s),
     [UI]:<div>EDITOR<p>{s.log}</p></div>
 }));
 "#;
@@ -6936,7 +6944,11 @@ export const Page=pattern((s:PatternState<State>)=>({
         let mut owner = server.connect(1).await;
         let place = space_for_root(&mut owner).await;
         let lock = pattern(&mut owner, place, titled, 11).await;
-        let note = instance(&mut owner, place, &lock, 12, &[("title", text("first"))]).await;
+        let relation = lock.relations.active["entry#Page.kept"];
+        let field = lock.fields[&relation].active["name"];
+        let kept = Value::Array(vec![Some(Value::Record([(field, text("first"))].into()))]);
+        let bound = [("title", text("first")), ("kept", kept)];
+        let note = instance(&mut owner, place, &lock, 12, &bound).await;
         let lock = pattern(&mut owner, place, between, 13).await;
         let named = Value::Ref(note.1);
         let bound = [("named", named.clone()), ("read", named.clone())];
@@ -6959,10 +6971,23 @@ export const Page=pattern((s:PatternState<State>)=>({
             let server = Server::start(dir.path(), 99).await;
             let mut owner = server.connect(1).await;
             let verbs = [
-                "title", "list", "asks", "role", "people", "first", "found", "name",
+                "title",
+                "list",
+                "asks",
+                "role",
+                "people",
+                "first",
+                "found",
+                "name",
+                "item",
+                "sought",
+                "each",
+                "keptItem",
+                "keptSought",
+                "keptEach",
             ];
             for (n, verb) in (20..).zip(verbs) {
-                let event = unit_event(&mut owner, app, verb, n + 10 * u8::from(protected)).await;
+                let event = unit_event(&mut owner, app, verb, n + 20 * u8::from(protected)).await;
                 let reply = invoke(&mut owner, event).await;
                 let outcome = &reply.outcomes[0].kind;
                 let expected = match outcome {
