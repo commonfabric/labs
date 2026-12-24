@@ -914,6 +914,72 @@ async fn mixed_write_finalizes_a_captured_draft_even_when_the_handler_only_write
     app.shutdown().await;
 }
 
+#[tokio::test]
+async fn handlers_keep_their_session_writes_beside_an_input_they_do_not_use() {
+    // The view shows none of these inputs, so the browser does not hold them.
+    for unused in [
+        "",
+        "bakers: Default<Principal[], []>;",
+        "place: Default<string, \"Oven 2\">;",
+        "since?: number;",
+    ] {
+        let source = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession,
+  type PerSpace, type Principal, UI } from "@commonfabric/pattern-language";
+interface Line { text: string }
+type State = {
+  UNUSED
+  log: PerSpace<Default<Line[], []>>;
+  count: PerSession<Default<number, 0>>;
+  words: PerSession<Default<string, "old">>;
+};
+const more = handler<void, State>((_, s) => { s.count = s.count + 1; });
+const branch = handler<void, State>((_, s) => {
+  if (s.count === 1) s.words = "new";
+  s.count = s.count + 1;
+});
+const record = handler<void, State>((_, s) => {
+  s.log.push({ text: `count was ${s.count}` });
+  s.count = s.count + 1;
+});
+export const Log = pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <span>{s.count} {s.words}</span>
+    <button onClick={more(s)}>More</button>
+    <button onClick={branch(s)}>Branch</button>
+    <button onClick={record(s)}>Record</button>
+    {s.log.map((line) => <p>{line.text}</p>)}
+  </main>,
+}));
+"#
+        .replace("UNUSED", unused);
+        let mut app = Harness::install(compile(&source), &[1]).await;
+        for (button, shown) in [("More", "1 old"), ("Branch", "2 new")] {
+            let local = app.fire(0, click(button)).await;
+            assert!(!app.view(0).refused, "{unused} {button}");
+            assert!(local.submission.event.is_none(), "{unused} {button}");
+            assert_eq!(app.view(0).one("span").text, shown, "{unused} {button}");
+        }
+        for shown in ["3 new", "4 new"] {
+            let recorded = app.fire(0, click("Record")).await;
+            assert!(
+                matches!(recorded.outcome, Some(Outcome::Committed { .. })),
+                "{unused} {:?}",
+                recorded.outcome
+            );
+            assert_eq!(app.view(0).one("span").text, shown, "{unused}");
+        }
+        assert!(
+            app.view(0)
+                .all("p")
+                .map(|line| line.text.as_str())
+                .eq(["count was 2", "count was 3"]),
+            "{unused}"
+        );
+        app.shutdown().await;
+    }
+}
+
 fn predicted_editor() -> CompiledPlan {
     let source = EDITOR.replace(
         r#"s, { issuer }) => {

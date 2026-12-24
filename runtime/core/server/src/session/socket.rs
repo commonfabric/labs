@@ -737,33 +737,31 @@ impl Routing {
             Request::Source(commonfabric_core_abi::source::SourceMessage::SavePattern { .. })
         ) || matches!(&request, Request::View(crate::protocol::ClientMessage::Event(m), _)
                 if m.handler == commonfabric_core_exec::space_instance::SpaceVerbId::Merge as u32);
-        let (request, extensions, compiled) = if prepare
-            && let Some(turn) = directory.route(&peer, &request, permit.take()).await
-        {
-            let host = directory.clone();
-            let sender = peer.clone();
-            let compiler = state.compiler.clone();
-            let (request, extensions, work) = state
-                .lookup(move || {
-                    let work = host.prepare_source(turn, &sender, &request, &extensions, &compiler);
-                    (request, extensions, work)
-                })
-                .await
-                .map_err(|_| Closing::Restart)?;
-            let compiled = match work.map_err(|_| Closing::Restart)? {
-                Some(work) => work.finish(&state.compiler, &peer).await,
-                None => Default::default(),
+        let (request, extensions, compiled) =
+            if prepare && let Some(turn) = directory.route(&peer, &request, permit.take()).await {
+                let host = directory.clone();
+                let sender = peer.clone();
+                let (request, extensions, work) = state
+                    .lookup(move || {
+                        let work = host.prepare_source(turn, &sender, &request, &extensions);
+                        (request, extensions, work)
+                    })
+                    .await
+                    .map_err(|_| Closing::Restart)?;
+                let compiled = match work.map_err(|_| Closing::Restart)? {
+                    Some(work) => work.finish(&state.compiler, &peer).await,
+                    None => Default::default(),
+                };
+                // The snapshot's permit settled with its turn, so that a slow
+                // compilation does not hold up a seal.
+                permit = match Self::admit(state, &peer, scope, &request) {
+                    Ok(permit) => permit,
+                    Err(refusal) => return Self::refuse(&peer, scope, &request, refusal),
+                };
+                (request, extensions, compiled)
+            } else {
+                (request, extensions, Default::default())
             };
-            // The snapshot's permit settled with its turn, so that a slow
-            // compilation does not hold up a seal.
-            permit = match Self::admit(state, &peer, scope, &request) {
-                Ok(permit) => permit,
-                Err(refusal) => return Self::refuse(&peer, scope, &request, refusal),
-            };
-            (request, extensions, compiled)
-        } else {
-            (request, extensions, Default::default())
-        };
         if !prepare
             && extensions.branch.is_none()
             && matches!(&request, Request::View(ClientMessage::Event(_), _))

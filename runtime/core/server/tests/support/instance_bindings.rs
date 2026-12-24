@@ -3345,6 +3345,68 @@ async fn a_button_calls_an_instance_that_its_page_does_not_show() {
     server.stop().await;
 }
 
+// SHARE-22. A reader can send a declared verb from a page. A session that acts
+// for that reader gets no page, and cannot send the page's event without one.
+#[tokio::test]
+async fn a_session_that_acts_for_a_reader_presses_no_button() {
+    let source = r#"
+import {type AdmitsSender,handler,pattern,type Default,type PatternState,UI} from "@commonfabric/pattern-language";
+type State={votes:Default<{text:string}[],[]>};
+const vote=handler<AdmitsSender<void>,State>((_,s)=>{s.votes.push({text:"Voted"});});
+export const Page=pattern((s:PatternState<State>)=>{
+    const press=vote(s);
+    return {vote:press,count:s.votes.length,[UI]:<button onClick={press}>Vote</button>};
+});
+"#;
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, source, 1).await;
+    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    let plan = describe_app(&mut owner, app).await.plan_hash;
+    let start = now() / 1000 * 1000;
+    let link = Delegation::issue(
+        &key(2),
+        key(3).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::ActsFor,
+        Scope::ALL,
+        start,
+        Some(start + 55_000),
+    );
+    let chain = vec![link.unwrap().encode().unwrap()];
+    let kind = ClientKind::Engine(commonfabric_core_abi::session::CoreSupport {
+        formats: vec![1],
+        profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+    });
+    let base = vec!["base".into()];
+    let (mut agent, control, _) =
+        open_enrolled(server.addr, 3, kind, chain, None, vec![], base, None).await;
+    assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
+    let reader = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    assert_hidden(&mut agent, app, view).await;
+    let (space, instance) = (app.0.to_vec(), app.1.to_vec());
+    let (mut page, _) = socket::subscription(reader, space, instance, false, view).await;
+    let mut outcomes = vec![];
+    for (n, socket) in [(11, &mut agent), (12, &mut page)] {
+        let mut press = event(app, n, SpaceVerbId::Leave, vec![0; 4], None);
+        press.plan = Some(plan.0);
+        press.handler = lock.handlers.active["entry#vote"];
+        outcomes.push(invoke(socket, press).await.outcomes.remove(0).kind);
+    }
+    assert!(
+        matches!(&outcomes[0], Outcome::Refused { reason } if reason.class() == ReasonClass::NotFound),
+        "{outcomes:?}"
+    );
+    assert!(
+        matches!(outcomes[1], Outcome::Committed { .. }),
+        "{outcomes:?}"
+    );
+    let count = lock.views.active["entry#Page.count"];
+    let count = rows(&mut owner, app, count, None).await;
+    assert_value(&count, Value::number(1.));
+    server.stop().await;
+}
+
 // T-CALL-1. The button of a page calls the instance that the page was created
 // with, and that instance keeps the rows that its verb creates.
 #[tokio::test]
@@ -5080,6 +5142,84 @@ async fn a_page_shows_instances_of_its_own_pattern_when_the_root_runs_it_too() {
     let mut owner = server.connect(1).await;
     let app = instance(&mut owner, space, &lock, 6, &[]).await;
     check_own_notes(&server, &mut owner, app, &lock, 6).await;
+    server.stop().await;
+}
+
+/// Subscribes to a view and waits until it shows `expected`.
+async fn sees(server: &Server, viewer: u8, app: Space, view: u32, expected: &str) {
+    let reader = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
+    let (space, instance) = (app.0.to_vec(), app.1.to_vec());
+    let (mut reader, first) = socket::subscription(reader, space, instance, false, view).await;
+    if !contains_value(&first.rows, text(expected)) {
+        updates(&mut reader, expected).await;
+    }
+}
+
+// PLAN-12. The marker of `hidden` is private to the owner, and the marker of
+// `open` is not. An update that removes one request leaves the other its own.
+#[tokio::test]
+async fn a_request_keeps_its_readers_when_an_update_removes_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let source = |hidden: &str, output: &str| {
+        format!(
+            r#"
+import {{handler,once,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState}} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T,readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}}]>;
+type State = {{secret:Private<Default<string,"">>;kept:Private<Default<string,"">>;log:Default<string,"">}};
+const keep = handler<{{text:string}},State>(({{text}},s)=>{{s.kept=text;}});
+const say = handler<{{text:string}},State>(({{text}},s)=>{{s.log=`${{s.log}}${{text}};`;}});
+const start = handler<void,State>((_,s)=>{{s.log="start;";}});
+export const Page = pattern((s:PatternState<State>)=>{{
+    const store = keep(s);
+    const speak = say(s);
+    {hidden}
+    const open = once(speak,{{text:"hello"}});
+    return {{start:start(s),store,speak,{output}open:open.pending?"waiting":"done",[UI]:<p>{{s.log}}</p>}};
+}});
+"#
+        )
+    };
+    let both = source(
+        "const hidden = once(store,{text:s.secret});",
+        r#"hidden:hidden.pending?"waiting":"done","#,
+    );
+    let before = pattern(&mut owner, target, &both, 1).await;
+    let app = instance(&mut owner, target, &before, 2, &[]).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 3, grant).await;
+    // Only a commit that writes a row lets a request run (EFFECT-61).
+    invoke_unit(&mut owner, app, "start", 5).await;
+    let view = |lock: &PlanLock, name: &str| lock.views.active[&format!("entry#Page.{name}")];
+    let (hidden, open) = (view(&before, "hidden"), view(&before, "open"));
+    for (viewer, view) in [(1, hidden), (1, open), (2, open)] {
+        sees(&server, viewer, app, view, "done").await;
+    }
+    let mut reader = server.connect(2).await;
+    assert_hidden(&mut reader, app, hidden).await;
+
+    let updated = upgrade(&mut owner, target, &source("", ""), &before, 4, 1).await;
+    let SaveResult::Accepted { lock, .. } = updated else {
+        panic!("{updated:?}")
+    };
+    let after = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let marker = |name: &str| format!("entry#Page/const:{name}");
+    let markers = |lock: &PlanLock, name: &str| {
+        let relations = lock.relations.active.iter();
+        let own = relations.filter(|(path, _)| path.starts_with(&marker(name)));
+        own.map(|(_, id)| *id).collect::<Vec<_>>()
+    };
+    assert_eq!(markers(&after, "open"), markers(&before, "open"));
+    assert!(markers(&after, "hidden").is_empty());
+    for id in markers(&before, "hidden") {
+        assert!(after.relations.retired.contains(&id));
+    }
+    for viewer in [1, 2] {
+        sees(&server, viewer, app, view(&after, "open"), "done").await;
+        sees(&server, viewer, app, view(&after, "[UI]"), "start;hello;").await;
+    }
+    assert_hidden(&mut reader, app, hidden).await;
     server.stop().await;
 }
 
