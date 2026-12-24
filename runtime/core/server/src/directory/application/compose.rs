@@ -338,6 +338,7 @@ impl Foreign {
                 .keys()
                 .chain(e.homes.keys())
                 .chain(&e.remote)
+                .chain(&e.read)
                 .copied()
         })
     }
@@ -1346,6 +1347,11 @@ impl Live {
                 return None;
             }
             exports.record_sources(&self.application, address.space)?;
+            // Nothing tells a reader of the prepared values when a space that gave
+            // no cut can be read again.
+            let known =
+                |space| exports.sources.contains_key(space) || exports.homes.contains_key(space);
+            cacheable &= exports.read.iter().all(known);
             let Some(projection) = projection else {
                 return Some(Err("Provider composition failed".into()));
             };
