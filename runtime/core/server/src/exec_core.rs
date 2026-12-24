@@ -258,6 +258,9 @@ pub struct BrowserBindings {
     session_results: BTreeMap<commonfabric_core_store::events::IngressId, client::SessionResult>,
     /// Invocation sites whose outcomes have delivery requirements.
     guarded_outcomes: BTreeSet<[u8; 32]>,
+    /// Exported verbs that need a reviewed press. A call from another instance
+    /// does not carry the evidence of one.
+    reviewed: BTreeSet<(PlanHash, VerbId)>,
     identity: Option<SpaceIdentity>,
     connections: Arc<SpaceIdentity>,
     installations: BTreeMap<[u8; 32], install::State>,
@@ -568,6 +571,7 @@ impl BrowserBindings {
             session_edits: Default::default(),
             session_results: Default::default(),
             guarded_outcomes: Default::default(),
+            reviewed: Default::default(),
             identity: None,
             installations: Default::default(),
             root: None,
@@ -4108,6 +4112,11 @@ impl ExecSpaceCore {
     pub fn set_outcome_policy(&mut self, target: [u8; 32], policy: OutcomePolicy) {
         self.bindings.guarded_outcomes.insert(target);
         self.receipts.policies.insert(target, policy);
+    }
+
+    /// Names the exported verbs that the deployment reviews (CLIENT-70).
+    pub(crate) fn require_reviews(&mut self, verbs: BTreeSet<(PlanHash, VerbId)>) {
+        self.bindings.reviewed = verbs;
     }
 
     /// Provides the deployment key for standalone deliveries without a directory.
