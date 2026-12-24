@@ -121,11 +121,17 @@ const EDITING_EVENTS = new Set([
 interface TemplateEntry {
   readonly definition: TemplateDef;
   readonly constants: ReadonlyMap<number, unknown>;
-  blueprint?: Blueprint | string;
+
+  /** The blueprint, or why there is none, outside and inside a drawing. */
+  readonly blueprints: Map<boolean, Blueprint | string>;
 }
 
 interface MountSlot {
   readonly anchor: DomNode;
+
+  /** Whether the content is part of a drawing. */
+  readonly drawing: boolean;
+
   child?: Mounted;
 }
 
@@ -144,6 +150,10 @@ interface Region extends MountSlot {
 interface List {
   readonly windowId: number;
   readonly anchor: DomNode;
+
+  /** Whether the items are parts of a drawing. */
+  readonly drawing: boolean;
+
   readonly items: Map<ListKey, Mounted>;
 }
 
@@ -438,7 +448,11 @@ export class Renderer {
     let plan = this.#templates.get(key.planHash);
     if (!plan) this.#templates.set(key.planHash, plan = new Map());
     if (!plan.has(key.templateId)) {
-      plan.set(key.templateId, { definition, constants });
+      plan.set(key.templateId, {
+        definition,
+        constants,
+        blueprints: new Map(),
+      });
     }
   }
 
@@ -623,20 +637,23 @@ export class Renderer {
       templateKey.templateId,
     );
     if (!entry) return "unknown-target";
-    if (entry.blueprint === undefined) {
+    const { drawing = false } = destination.slot ?? destination.list ?? {};
+    let blueprint = entry.blueprints.get(drawing);
+    if (blueprint === undefined) {
       try {
-        entry.blueprint = compileTemplate(
+        blueprint = compileTemplate(
           this.#document,
           entry.definition,
           entry.constants,
+          drawing,
         );
       } catch (error) {
-        entry.blueprint = error instanceof TemplateCompileError
+        blueprint = error instanceof TemplateCompileError
           ? error.message
           : "Could not compile template";
       }
+      entry.blueprints.set(drawing, blueprint);
     }
-    const blueprint = entry.blueprint;
     if (typeof blueprint === "string") {
       report({ kind: "invalid-template", templateKey, message: blueprint });
       return;
@@ -856,21 +873,24 @@ export class Renderer {
       }
     }
     const regions = blueprint.regions.map((
-      { path, arms, fallback },
+      { path, arms, fallback, drawing },
     ): Region => ({
       kind: "region",
       anchor: atPath(fragment, path),
+      drawing,
       arms,
       fallback,
     }));
-    const lists = blueprint.lists.map(({ path, windowId }) => ({
+    const lists = blueprint.lists.map(({ path, windowId, drawing }) => ({
       windowId,
       anchor: atPath(fragment, path),
+      drawing,
       items: new Map<ListKey, Mounted>(),
     }));
     const slots = blueprint.slots.map((path): Slot => ({
       kind: "slot",
       anchor: atPath(fragment, path),
+      drawing: false,
     }));
     for (
       const [bindingIndex, { path, eventType, handles, payload, review, guest }]
