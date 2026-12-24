@@ -666,7 +666,7 @@ impl Session {
 #[derive(Default)]
 struct Page {
     core: Core,
-    received: u32,
+    received: u64,
 }
 
 impl Page {

@@ -1125,6 +1125,15 @@ For example, render pins in one list and map `present(s.pointer)` to a
 separate overlay of coordinates. Test with a second tab while a pointer
 is visible and again after it leaves.
 
+**Browser limitation for shared editors in a shown instance.**
+A page can show another instance whose view has a
+[shared editor](../../specs/compiled-row-runtime/02-pattern-language.md#views),
+`<cf-code-editor $value={note.body} />`. The page shows its text, but a person
+cannot change it there, and the editor says so. The address of an editor does
+not name an instance, so the server could store the change in a field of the
+page. Give the instance a page of its own, and link to it, so that people can
+edit the text there. Other fields, such as a `cf-input`, can be changed in place.
+
 **Browser limitation for wishes in a part.**
 A part that a page applies can declare a
 [wish](../../specs/compiled-row-runtime/02-pattern-language.md#composition)

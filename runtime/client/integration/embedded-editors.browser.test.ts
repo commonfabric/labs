@@ -9,38 +9,37 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { emptyPlanLockForTestingOnly as emptyPlanLock } from "@commonfabric/pattern-language/for-testing-only";
 
 import { RowDriver } from "../src/driver/mod.ts";
-import {
-  decodeClientMessage,
-  FrameWriter,
-  textHandler,
-} from "../src/protocol/mod.ts";
-import { decodeSigned } from "../src/trusted/interaction.ts";
+import { FrameWriter } from "../src/protocol/mod.ts";
 import { mountSurvey } from "../test/chat-extensions/editor.ts";
 import { instantiatePlan } from "../test/chat-extensions/instantiate.ts";
 import { deployment, type Person } from "../test/chat-extensions/server.ts";
 import { chrome, run, unitOnly } from "./browser.ts";
 import { createSpace } from "./directory.ts";
 
-/** The argument tags of a reference to an instance of the same space, and of any. */
-const localInstance = 22, externalInstance = 29;
+/** The argument tags of a string, and of a reference to an instance of the same space, and of any. */
+const textArgument = 4, localInstance = 22, externalInstance = 29;
 
 /** What a place shows when its instance cannot be drawn (CLIENT-41). */
 const unavailable = "This item is not available.";
 
 /**
- * A card with a public text and a private one, which shows the cards that it
- * lists. Its editors have the same view and the same holes in every card.
+ * A card with a name, a public text and a private one, which shows the cards
+ * that it lists. Its editors have the same view and the same holes in every
+ * card.
  */
 const source = `
 import {handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type InstanceRef,type PatternState,type Text} from "@commonfabric/pattern-language";
 type Private = Confidential<Default<Text,"">,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
 type Entry = {card: InstanceRef<{title: string}>};
-type State = {title: Default<string,"Card">; open: Default<Text,"">; secret: Private; cards: Default<Entry[],[]>};
-const add = handler<Entry,State>(({card},s)=>{s.cards.push({card});});
+type State = {title: Default<string,"Card">; name: Default<string,"">; open: Default<Text,"">; secret: Private; cards: Default<Entry[],[]>};
+const add = handler<Entry,Pick<State,"cards">>(({card},s)=>{s.cards.push({card});});
+const write = handler<{text: string},Pick<State,"open">>(({text},s)=>{s.open=text;});
+const rename = handler<{detail: {value: string}},Pick<State,"name">>(({detail},s)=>{s.name=detail.value;});
 export const Card = pattern((s: PatternState<State>)=>({
-  title: s.title, add: add(s),
+  title: s.title, add: add(s), write: write(s),
   [UI]: <main>
-    <h2>{s.title}</h2><cf-code-editor $value={s.open}/><cf-code-editor $value={s.secret}/>
+    <h2>{s.title}</h2><cf-input value={s.name} oncf-input={rename(s)}/><em>{s.name}</em>
+    <cf-code-editor $value={s.open}/><cf-code-editor $value={s.secret}/>
     {s.cards.map((entry)=><section>{entry.card}</section>)}
   </main>
 }));
@@ -83,6 +82,27 @@ async function board(url: string, identity: string, person: Person) {
   return { space, driver, create, root: await create(true) };
 }
 
+/** Calls a verb whose event is a record of one field, which `write` encodes. */
+async function call(
+  driver: RowDriver,
+  instance: string,
+  name: string,
+  write: (w: FrameWriter) => void,
+) {
+  const target = await driver.describe(instance);
+  const verb = target.exports.find((e) => e.name === name);
+  if (verb?.kind !== "verb" || verb.event.kind !== "record") {
+    throw new Error("Missing verb");
+  }
+  const w = new FrameWriter("payload");
+  w.u32(1);
+  w.u32(verb.event.fields[0].id);
+  write(w);
+  const options = { instance, planHash: target.planHash };
+  const reply = await driver.call(verb.id, w.finish(), options);
+  expect(reply.kind).toBe("committed");
+}
+
 /** Adds the card `shown` of `space` to the cards that `card` shows. */
 async function show(
   driver: RowDriver,
@@ -92,20 +112,11 @@ async function show(
 ) {
   // The session can name an instance only after it has seen it.
   await (space ? driver.forSpace(space) : driver).describe(shown);
-  const target = await driver.describe(card);
-  const verb = target.exports.find((e) => e.name === "add");
-  if (verb?.kind !== "verb" || verb.event.kind !== "record") {
-    throw new Error("Missing verb");
-  }
-  const w = new FrameWriter("payload");
-  w.u32(1);
-  w.u32(verb.event.fields[0].id);
-  w.u8(space ? externalInstance : localInstance);
-  if (space) w.bytes(Uint8Array.fromHex(space));
-  w.bytes(Uint8Array.fromHex(shown));
-  const options = { instance: card, planHash: target.planHash };
-  const reply = await driver.call(verb.id, w.finish(), options);
-  expect(reply.kind).toBe("committed");
+  await call(driver, card, "add", (w) => {
+    w.u8(space ? externalInstance : localInstance);
+    if (space) w.bytes(Uint8Array.fromHex(space));
+    w.bytes(Uint8Array.fromHex(shown));
+  });
 }
 
 /** Runs `visit` with a board and a way to open its page. */
@@ -180,44 +191,42 @@ describe("A page with editors that shows other cards", {
       },
     ));
 
-  it("never saves what is typed in a shown card in its own fields", () =>
+  it("shows the texts of another card read-only, and saves its name there", () =>
     withBoard(async ({ own: { driver, root, create }, open }) => {
-      await show(driver, root, await create(false));
+      const card = await create(false);
+      await call(driver, card, "write", (w) => {
+        w.u8(textArgument);
+        w.text("Bring plates");
+      });
+      await show(driver, root, card);
       await chrome(async (page) => {
-        const targets: string[] = [];
-        page.on(
-          "websocket",
-          (socket) =>
-            socket.on("framesent", ({ payload }) => {
-              if (typeof payload === "string") return;
-              const bytes = new Uint8Array(payload);
-              if (bytes[5] === 41) {
-                const signed = decodeSigned(bytes);
-                if (
-                  signed.kind === "event" &&
-                  signed.target.handler === textHandler
-                ) targets.push(signed.target.instance.toHex());
-                return;
-              }
-              const message = decodeClientMessage(bytes);
-              if (message.kind === "event" && message.handler === textHandler) {
-                targets.push(message.instance);
-              }
-            }),
-        );
-        await open(page);
-        await page.locator("section h2").waitFor();
+        const { errors } = await open(page);
+        const shown = page.locator("main > section");
+        await shown.locator("h2").waitFor();
         await saved(page, 0, ["", ""]);
-        const shown = page.locator("section cf-code-editor textarea");
-        expect(await shown.count()).toBe(2);
-        // The editors of the shown card take the text or stay read-only.
-        for (const editor of await shown.all()) {
-          if (await editor.isEditable()) await editor.fill("typed inside");
+        const editors = shown.locator("cf-code-editor");
+        expect(await editors.count()).toBe(2);
+        for (const [n, text] of ["Bring plates", ""].entries()) {
+          const input = editors.nth(n).locator("textarea");
+          await input.focus();
+          await page.keyboard.type("typed inside");
+          expect(await input.inputValue()).toBe(text);
+          expect(await editors.nth(n).getByRole("note").innerText())
+            .toContain("This text cannot be edited here.");
         }
-        // An edit of the page's own text follows the others on the socket.
-        await own(page).first().locator("textarea").fill("typed outside");
-        await saved(page, 1, ["typed outside", ""]);
-        expect(targets.filter((target) => target === root)).toEqual([root]);
+        await shown.locator("cf-input input").fill("Ada");
+        await shown.locator("em", { hasText: "Ada" }).waitFor();
+        const texts = ["for everyone", "for me"];
+        for (const [n, text] of texts.entries()) {
+          await own(page).nth(n).locator("textarea").fill(text);
+        }
+        await saved(page, 1, texts);
+        const again = await page.context().newPage();
+        await open(again);
+        await saved(again, 1, texts);
+        await again.locator("section em", { hasText: "Ada" }).waitFor();
+        expect(await again.locator("em").allInnerTexts()).toEqual(["", "Ada"]);
+        expect(errors).toEqual([]);
       });
     }));
 });
