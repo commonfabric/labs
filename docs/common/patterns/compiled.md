@@ -1837,6 +1837,18 @@ yet.
 say how labels cross and which calls the runtime does not support yet, such as
 several calls in one handler and calls to a space on another server.
 
+## Act on a row that was just created
+
+A handler can create a row and select it, as in
+`s.lines.push({ text }); s.selected = s.lines.at(-1);`. A person can then press
+a second button that changes the selected row before the server has answered the
+first press. The server applies the second press to the row that the same `push`
+created on the same way through the handler. If the first press took another way,
+for example because another person changed what the handler checks, the second
+press changes nothing, and the person is asked to check the page and to try
+again. The same happens for a row that the handler created in a loop. Such a row
+can be used as soon as the server has answered.
+
 ## Show a pending action
 
 The browser shows the result of some events before the server answers. For each

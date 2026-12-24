@@ -794,7 +794,7 @@ impl RelationImage {
             let allocated = self
                 .lifetime
                 .next_slot
-                .fetch_update(Relaxed, Relaxed, |next| {
+                .try_update(Relaxed, Relaxed, |next| {
                     u32::try_from(next).ok().map(|slot| u64::from(slot) + 1)
                 })
                 .map_err(|_| Error::Format("Relation slots exhausted"))?;

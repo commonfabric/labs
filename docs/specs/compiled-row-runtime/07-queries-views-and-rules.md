@@ -1138,9 +1138,10 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   principal, and each person's partition holds one value. A person whose role
   is revoked after their write and before the firing causes a refusal that is
   recorded and no write. A row added through a session with an `acts-for` link
-  gives a user-scope event that records the delegate and is refused a verb the
-  delegation does not cover. A firing carries no evidence of a gesture, and a
-  verb that requires it refuses the event. A user-scope issue sends nothing for
+  gives a user-scope event that records the delegate. The event is admitted
+  also if the delegation covers only the verb that added the row (IDENT-14). A
+  firing carries no evidence of a gesture, and a verb that requires it refuses
+  the event. A user-scope issue sends nothing for
   a person who has neither written nor read. It sends one event for a person on
   their first read, as that person, and none on their second read or on another
   person's read or write. Each person's marker is in that person's partition.
