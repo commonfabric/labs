@@ -1416,9 +1416,11 @@ export class RowClientHost {
         ? message
         : undefined;
     if (response) {
+      // A view can end while its new baseline is still queued.
+      const ends = response.kind === "refusal" && response.reason === "busy";
       if (
         !this.#matchesRequest(response) ||
-        this.#recoveryReplies.has(response.subId)
+        !ends && this.#recoveryReplies.has(response.subId)
       ) return;
       if (
         this.#recoveringSubs.has(response.subId) &&
