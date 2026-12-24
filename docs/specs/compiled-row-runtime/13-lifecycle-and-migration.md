@@ -325,11 +325,13 @@ that space's queue.
     function is given;
   - a label is loosened, on confidentiality or on integrity, other than by
     a runtime update (LIFE-90);
-  - a verb or an exported view that a bound consumer relies on, a field it is
-    linked to, or a list that its creator gave it changes in a way the
-    consumer's contract does not accept
+  - a verb or an exported view that a bound consumer relies on changes in a
+    way the consumer's contract does not accept
     ([XSPACE-37](12-across-spaces-and-servers.md#contracts-at-binding)), and
     the consumer is not upgraded in the same event;
+  - an instance is linked to a field, or has a list from its creator, and the
+    type of that field or the scope of the field or the list changes in a way
+    that the link or the instance does not accept (DATA-23);
   - the lock is missing, or the plan was compiled against another
     lock than the one the space's current plan extends;
   - a migration function fails verification;

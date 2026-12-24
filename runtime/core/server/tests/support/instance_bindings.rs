@@ -1189,7 +1189,7 @@ pub(super) async fn only_row(
 }
 
 /// A link gives every reader one value, so an update cannot give each person a
-/// value of the linked field.
+/// value of the linked field, or a list of their own.
 #[tokio::test]
 async fn an_update_cannot_make_a_linked_field_personal() {
     let dir = tempfile::tempdir().unwrap();
@@ -1217,16 +1217,19 @@ export const Page = pattern((s:PatternState<State>)=>({add:add(s), items:s.items
     let linked = (target.0, created(&reply));
     shows(open(&server, 1, linked, &reader).await, "item");
 
-    let personal = source.replace(
-        "{title:string}",
-        "{title:PerUser<Default<string,\"none\">>}",
-    );
-    let updated = upgrade(&mut owner, target, &personal, &page, 6, 1).await;
-    let SaveResult::Rejected { diagnostics } = updated else {
-        panic!("{updated:?}");
-    };
-    assert!(diagnostics[0].message.starts_with("ConsumerContractBroken"));
-    shows(open(&server, 1, linked, &reader).await, "item");
+    let shared = "Default<{title:string}[],[]>";
+    for (nonce, personal) in [
+        (6, "Default<{title:PerUser<Default<string,\"none\">>}[],[]>"),
+        (7, "PerUser<Default<{title:string}[],[]>>"),
+    ] {
+        let personal = source.replace(shared, personal);
+        let updated = upgrade(&mut owner, target, &personal, &page, nonce, 1).await;
+        let SaveResult::Rejected { diagnostics } = updated else {
+            panic!("{updated:?}");
+        };
+        assert!(diagnostics[0].message.starts_with("ConsumerContractBroken"));
+        shows(open(&server, 1, linked, &reader).await, "item");
+    }
     server.stop().await;
 }
 

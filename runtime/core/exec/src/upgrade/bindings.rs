@@ -337,6 +337,10 @@ fn provider_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBi
             let Some((a, b)) = old.relations.get(&id).zip(new.relations.get(&id)) else {
                 return false;
             };
+            // The rows of a list stay in the partitions of its old scope.
+            if a.scope != b.scope {
+                return false;
+            }
             std::iter::once(&link.field)
                 .chain(edge.binding.fields.values())
                 .all(|&f| {
