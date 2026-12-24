@@ -488,7 +488,7 @@ pub(super) fn declarations<'a>(
         let mut sites = Map::new();
         let mut references = Vec::new();
         let span = body.body.span;
-        let state_param = sites::state(&body.params);
+        let state_param = sites::state(body.params);
         let static_application = |position: &(String, u32)| {
             graph.facts.applications.get(position).is_some_and(|key| {
                 let Some(Expression::CallExpression(call)) = graph.initializer(key) else {
