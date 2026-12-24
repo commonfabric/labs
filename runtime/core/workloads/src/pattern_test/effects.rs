@@ -176,6 +176,8 @@ pub(super) struct Requests {
     time: u64,
     refused: Refused,
     asked: RefCell<Map<DerivedRequestKey, Projected>>,
+    /// The stored responses without an answer that the projection reads.
+    pub(super) pending: RefCell<Set<Id>>,
 }
 
 impl Host for Requests {
@@ -224,10 +226,14 @@ impl Host for Requests {
         Ok(())
     }
 
-    fn unsettled(&self, asked: Asked) {
+    fn unsettled(&self, asked: Asked, pending: bool) {
         if let Some(request) = self.asked.borrow_mut().get_mut(&asked.key) {
             request.owners.push(asked.owner);
             request.unsettled = true;
+        }
+        if pending {
+            let mut pending = self.pending.borrow_mut();
+            pending.insert(*asked.response.as_bytes());
         }
     }
 }
@@ -377,16 +383,18 @@ impl Runner<'_> {
             time: self.time as u64,
             refused,
             asked: Default::default(),
+            pending: Default::default(),
         })))
     }
 
     /// Sends the requests that one projection for `consumer` computed. Returns
-    /// the ones that the dispatcher refused.
+    /// the ones that the dispatcher refused. A rule waits for the answers on
+    /// behalf of the session in `cause`.
     pub(super) fn send_requests(
         &mut self,
         actor: usize,
         index: usize,
-        consumer: Consumer,
+        (consumer, cause): (Consumer, Option<usize>),
         snap: &Snapshot,
         projected: &Requests,
     ) -> Result<Refused> {
@@ -498,6 +506,12 @@ impl Runner<'_> {
             };
             refused.insert(*key, error);
         }
+        if let Some(cause) = cause {
+            let asked = asked.iter().filter(|(_, request)| request.absent);
+            for (key, _) in asked.filter(|(key, _)| !refused.contains_key(key)) {
+                self.rules.wait(key.row_id(&snap.identity), cause);
+            }
+        }
         Ok(refused)
     }
 
@@ -607,7 +621,7 @@ impl Runner<'_> {
                     .map_err(debug)?;
                     self.advance_dialog((index, RuleId(effect.0)))?;
                 }
-                self.fire_for(req.principal, index)?;
+                self.fire_for(&req, index)?;
             }
             self.rules.waits(waits);
             if !answered {
