@@ -183,6 +183,29 @@ async function saved(card: Locator, version: number, texts: string[]) {
   }
 }
 
+/**
+ * Waits until editor `n` in `place` shows `text`, saved it and accepts typing.
+ * The page can replace the editor while this waits, so `place` has to be an
+ * element that stays.
+ */
+async function shows(place: Locator, n: number, text: string) {
+  await place.evaluate(async (place, { n, text }) => {
+    const end = performance.now() + 30_000;
+    while (true) {
+      const editor = place.querySelectorAll<HTMLElement>("cf-code-editor")[n];
+      const input = editor?.shadowRoot?.querySelector("textarea");
+      const { value, readOnly } = input ?? {};
+      const pending = editor?.dataset.pending;
+      if (value === text && !readOnly && pending === "false") return;
+      if (performance.now() > end) {
+        const state = JSON.stringify({ value, readOnly, pending });
+        throw new Error(`Editor ${n} has to show "${text}" and has ${state}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }, { n, text });
+}
+
 describe("A page with editors that shows other cards", {
   ignore: unitOnly,
 }, () => {
@@ -239,32 +262,22 @@ describe("A page with editors that shows other cards", {
             await input.pressSequentially(text);
           }
         };
-        /** Waits until both places show `texts` and nothing is unsaved. */
-        const shows = async (page: Page, texts: string[]) => {
-          const sections = page.locator("main > section");
+        /** Waits until both places on `page` show `texts`. */
+        const bothShow = async (page: Page, texts: string[]) => {
           for (const place of [0, 1]) {
+            const section = page.locator("main > section").nth(place);
             for (const [n, text] of texts.entries()) {
-              const editor = sections.nth(place).locator("cf-code-editor")
-                .nth(n);
-              await editor.evaluate(
-                async (node: HTMLElement, text) => {
-                  const input = node.shadowRoot!.querySelector("textarea")!;
-                  while (
-                    input.value !== text || node.dataset.pending !== "false"
-                  ) await new Promise(requestAnimationFrame);
-                },
-                text,
-              );
+              await shows(section, n, text);
             }
           }
         };
 
-        await shows(page, ["Bring plates", ""]);
+        await bothShow(page, ["Bring plates", ""]);
         await type(upper!, [" and cups", "for me"]);
-        await shows(page, ["Bring plates and cups", "for me"]);
+        await bothShow(page, ["Bring plates and cups", "for me"]);
         await type(lower!, [" today", " alone"]);
         const both = ["Bring plates and cups today", "for me alone"];
-        await shows(page, both);
+        await bothShow(page, both);
         await saved(own(page), 0, ["", ""]);
 
         await sections.first().locator("cf-input input").fill("Ada");
@@ -278,7 +291,7 @@ describe("A page with editors that shows other cards", {
         const again = await page.context().newPage();
         await open(again);
         await saved(own(again), 1, texts);
-        await shows(again, both);
+        await bothShow(again, both);
         expect(await again.locator("em").allInnerTexts())
           .toEqual(["", "Ada", "Ada"]);
         expect(errors).toEqual([]);
@@ -290,34 +303,29 @@ describe("A page with editors that shows other cards", {
       await chrome(async (page) => {
         const { errors } = await open(page);
         const turn = page.getByRole("button", { name: "Turn" });
-        const part = page.locator("header textarea");
-        const items = page.locator("section textarea");
-        /** Waits until the editor shows its saved text. */
-        const text = (editor: Locator, value: string) =>
-          editor.evaluate(async (node: HTMLTextAreaElement, value) => {
-            while (node.value !== value || node.readOnly) {
-              await new Promise(requestAnimationFrame);
-            }
-          }, value);
+        const header = page.locator("header");
+        const part = header.locator("textarea");
+        const sections = page.locator("section");
+        const items = sections.locator("textarea");
 
         for (const count of [1, 2]) {
           await page.getByRole("button", { name: "Add" }).click();
           await items.nth(count - 1).waitFor();
         }
         // The button can close the part before the letters are confirmed.
-        await text(part, "");
+        await shows(header, 0, "");
         await part.pressSequentially("left");
         await turn.click();
-        await text(part, "");
+        await shows(header, 0, "");
         await part.pressSequentially("right");
         await turn.click();
-        await text(part, "left");
-        for (const item of await items.all()) await text(item, "right");
+        await shows(header, 0, "left");
+        for (const n of [0, 1]) await shows(sections.nth(n), 0, "right");
         await items.last().press("End");
         await items.last().pressSequentially("!");
-        await text(items.first(), "right!");
+        await shows(sections.first(), 0, "right!");
         await turn.click();
-        await text(part, "right!");
+        await shows(header, 0, "right!");
         expect(errors).toEqual([]);
       });
     }, conditional));

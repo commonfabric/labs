@@ -45,6 +45,23 @@ async fn next(s: &mut Socket) -> Update {
     }
 }
 
+/// The outcome of the edit that the person on `s` sent.
+async fn outcome(s: &mut Socket) -> Outcome {
+    let reply = async {
+        loop {
+            let ServerMessage::Frame(mut frame) = socket::receive(s).await else {
+                panic!("Unexpected message")
+            };
+            if let Some(reply) = frame.outcomes.pop() {
+                return reply.kind;
+            }
+        }
+    };
+    tokio::time::timeout(socket::LIMIT, reply)
+        .await
+        .expect("waiting for the outcome of an edit")
+}
+
 fn selection() -> Selection {
     Selection {
         version: 0,
@@ -264,10 +281,7 @@ async fn exercise_editors(source: &str) {
                 ..
             }
         ));
-        let ServerMessage::Frame(f) = socket::receive(author).await else {
-            panic!("Missing outcome")
-        };
-        assert!(matches!(f.outcomes[0].kind, Outcome::Committed { .. }));
+        assert!(matches!(outcome(author).await, Outcome::Committed { .. }));
     }
     send(&mut bob, edit(66)).await;
     assert_eq!(
@@ -290,10 +304,7 @@ async fn exercise_editors(source: &str) {
             ..
         }
     ));
-    assert!(matches!(
-        socket::receive(&mut bob).await,
-        ServerMessage::Frame(_)
-    ));
+    assert!(matches!(outcome(&mut bob).await, Outcome::Committed { .. }));
     send(&mut bob, request(Action::Snapshot)).await;
     assert_eq!(
         next(&mut bob).await,
@@ -339,7 +350,11 @@ async fn exercise_editors(source: &str) {
     );
     drop((alice, bob));
     stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
+    let ended = tokio::time::timeout(socket::LIMIT, task).await;
+    ended
+        .expect("waiting for the server to stop")
+        .unwrap()
+        .unwrap();
     // Only the two edits advance the durable queue.
     installed::wait_for_park(installed::path(dir.path(), 1));
     assert_eq!(durable_batch(), before + 2);
