@@ -1527,7 +1527,8 @@ impl SpaceInstance {
                 },
             )?
         } else {
-            crate::upgrade::broken_binding(&self.store, verified, &candidate)?
+            let removed = |id| self.removed_instance(id);
+            crate::upgrade::broken_binding(&self.store, &removed, verified, &candidate)?
         };
         let comparison = broken.map_or(comparison, Err);
         let (changes, mut refusal) = match comparison {

@@ -6,12 +6,15 @@ use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_store::instances::{RetainedBinding, VerbSource};
 use commonfabric_core_verify::{PlanSchema, StoredPlan};
 
+/// `removed` tells which instances an event has removed. Their records and their
+/// links stay in the store.
 pub(crate) fn broken_binding(
     store: &Store,
+    removed: &dyn Fn(Id) -> bool,
     old: &PlanSchema<'_>,
     new: &VerifiedPlan<'_>,
 ) -> binding::Result<Option<UpgradeRejection>> {
-    check_bindings(store, View::Home, old, new, |instance| {
+    check_bindings(store, View::Home { removed }, old, new, |instance| {
         (instance.plan, None)
     })
 }
@@ -104,7 +107,9 @@ pub(crate) fn broken_branch_binding<'a>(
 }
 
 enum View<'a> {
-    Home,
+    Home {
+        removed: &'a dyn Fn(Id) -> bool,
+    },
     Cutover {
         snapshot: Option<&'a binding::Snapshot<'a>>,
         moving: &'a BTreeSet<Id>,
@@ -161,6 +166,12 @@ fn check_bindings<'a>(
             let external = edge.consumer_moves && !edge.provider_moves
                 && matches!(edge.binding.source,Source::Instance(_))
                 && view.find(home, |s| s.external_instance(edge.provider))?.is_some();
+            // A removed instance has nothing left that an update can break.
+            if let View::Home { removed } = view
+                && (removed(edge.child.id) || removed(edge.provider))
+            {
+                return Ok(true);
+            }
             if let View::Branch {
                 space,
                 base,
@@ -329,7 +340,7 @@ fn check_bindings<'a>(
                 },
                 accepts,
             ),
-            View::Home => home.retained_bindings_fit(old.header.lineage, accepts),
+            View::Home { .. } => home.retained_bindings_fit(old.header.lineage, accepts),
         }
     })?;
     Ok((!fits).then_some(UpgradeRejection::ConsumerContractBroken(consumer)))
@@ -829,16 +840,18 @@ fn minimum_fits(
         let Some(v) = provider.interface.verbs.get(&key) else {
             return false;
         };
+        // The provider can then take less or give more than it did, since only
+        // what this reader sends and expects counts.
         if !accepts_arguments(
             reader,
             verb.argument_row_type,
             provider,
             v.argument_row_type,
         ) || !reader.accepts_export(verb.result, provider, v.result)
+            || !same_callers(bound, provider, key)
         {
             return false;
         }
-        contract.verbs.insert(key);
     }
     for query in minimum.queries.values() {
         if let Some(binding) = reader.member_query(query, provider) {

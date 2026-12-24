@@ -641,8 +641,9 @@ fields may carry.
   consumer's plan expects fails the binding. If a provider passes on the
   exports of an input ([LANG-61](02-pattern-language.md)) that leads out of
   the space, or that the check cannot follow for another reason, an upgrade
-  is checked against what the provider declares for that input. A reference
-  that a row or an event holds is no binding. Neither an upgrade nor the
+  is checked against what the provider declares for that input. An upgrade
+  does not check a binding if either of its two instances has been removed. A
+  reference that a row or an event holds is no binding. Neither an upgrade nor the
   event checks its interface. A field that the plan asks for and that such an
   instance does not give is unavailable where the plan reads it (VIEW-79),
   also if the plan calls the field optional and the instance has it with

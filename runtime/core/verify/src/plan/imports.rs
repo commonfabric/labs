@@ -1,6 +1,10 @@
 //! Checks the types of bindings across separately interned plan schemas.
 
-use super::{reasons::*, schema::scan_work, *};
+use super::{
+    reasons::*,
+    schema::{contract, scan_work},
+    *,
+};
 
 impl<'a> Schema<'a> {
     pub fn imported(&self, hash: PlanHash) -> Check<&'a ExecutablePlan> {
@@ -149,6 +153,19 @@ impl<'a> Schema<'a> {
     }
 }
 
+/// The types that a comparison still has to look at. The first type of each
+/// pair is what one plan asks for, and the second is what the other one gives.
+struct Pairs<'a> {
+    /// Applies to the pairs that are added as well.
+    contracts: Contracts,
+    /// Whether the names of record fields count.
+    named: bool,
+    asked: &'a mut Vec<(TypeId, TypeId)>,
+    /// What the plan that asks has to supply itself, such as the event of a verb.
+    /// The other plan asks for it, so its type is the first one here.
+    supplied: &'a mut Vec<(TypeId, TypeId)>,
+}
+
 // Compare two already admitted tables without rebuilding the reader's
 // function, relation, and reachability indexes for every member plan.
 fn compatible(
@@ -192,36 +209,66 @@ fn alike(
     named: bool,
     contracts: Contracts,
 ) -> Check<bool> {
-    let mut pairs = vec![(local, remote)];
-    while let Some((local, remote)) = pairs.pop() {
-        budget.charge(1)?;
-        if accepted.insert((local, remote), true).is_some() {
-            continue;
-        }
-        // The key of a record field is its position in one plan, so two plans
-        // can give one key to different fields (XSPACE-38). A tuple has no
-        // names, and a plan can state none at all.
-        let (ours, theirs) = (
-            &plan.interface.record_names,
-            &imported.interface.record_names,
-        );
-        if named && !ours.is_empty() && !theirs.is_empty() {
-            let (ours, theirs) = (ours.get(&local), theirs.get(&remote));
-            budget.charge(ours.map_or(0, |names| names.len()))?;
-            if ours != theirs {
+    let mut turned = TypePairs::new();
+    let (mut asked, mut supplied) = (vec![(local, remote)], Vec::new());
+    loop {
+        if let Some(pair) = asked.pop() {
+            budget.charge(1)?;
+            let pairs = Pairs {
+                contracts,
+                named,
+                asked: &mut asked,
+                supplied: &mut supplied,
+            };
+            if accepted.insert(pair, true).is_none() && !fits(budget, plan, imported, pair, pairs)?
+            {
                 return Ok(false);
             }
+        } else if let Some(pair) = supplied.pop() {
+            budget.charge(1)?;
+            let pairs = Pairs {
+                contracts,
+                named,
+                asked: &mut supplied,
+                supplied: &mut asked,
+            };
+            if turned.insert(pair, true).is_none() && !fits(budget, imported, plan, pair, pairs)? {
+                return Ok(false);
+            }
+        } else {
+            return Ok(true);
         }
-        let local = plan.types.get(local.0 as usize).ok_or(UnknownType(local))?;
-        let remote = imported
-            .types
-            .get(remote.0 as usize)
-            .ok_or(UnknownType(remote))?;
-        if !shape(budget, plan, local, imported, remote, contracts, &mut pairs)? {
+    }
+}
+
+/// Compares two types, apart from the types in them, which it adds to `pairs`.
+fn fits(
+    budget: &schema::Budget,
+    plan: &ExecutablePlan,
+    imported: &ExecutablePlan,
+    (local, remote): (TypeId, TypeId),
+    mut pairs: Pairs<'_>,
+) -> Check<bool> {
+    // The key of a record field is its position in one plan, so two plans
+    // can give one key to different fields (XSPACE-38). A tuple has no
+    // names, and a plan can state none at all.
+    let (ours, theirs) = (
+        &plan.interface.record_names,
+        &imported.interface.record_names,
+    );
+    if pairs.named && !ours.is_empty() && !theirs.is_empty() {
+        let (ours, theirs) = (ours.get(&local), theirs.get(&remote));
+        budget.charge(ours.map_or(0, |names| names.len()))?;
+        if ours != theirs {
             return Ok(false);
         }
     }
-    Ok(true)
+    let local = plan.types.get(local.0 as usize).ok_or(UnknownType(local))?;
+    let remote = imported
+        .types
+        .get(remote.0 as usize)
+        .ok_or(UnknownType(remote))?;
+    shape(budget, plan, local, imported, remote, &mut pairs)
 }
 
 fn shape(
@@ -230,18 +277,17 @@ fn shape(
     local: &TypeDef,
     imported: &ExecutablePlan,
     remote: &TypeDef,
-    contracts: Contracts,
-    pairs: &mut Vec<(TypeId, TypeId)>,
+    pairs: &mut Pairs<'_>,
 ) -> Check<bool> {
     match (local, remote) {
         (TypeDef::Array { element: l }, TypeDef::Array { element: r })
         | (TypeDef::Set { element: l }, TypeDef::Set { element: r })
         | (TypeDef::Optional { value: l }, TypeDef::Optional { value: r })
         | (TypeDef::Available { value: l }, TypeDef::Available { value: r }) => {
-            pairs.push((*l, *r))
+            pairs.asked.push((*l, *r))
         }
         (TypeDef::Map { key: lk, value: lv }, TypeDef::Map { key: rk, value: rv }) => {
-            pairs.extend([(*lk, *rk), (*lv, *rv)])
+            pairs.asked.extend([(*lk, *rk), (*lv, *rv)])
         }
         (
             TypeDef::Signature {
@@ -256,14 +302,18 @@ fn shape(
             if l.len() != r.len() {
                 return Ok(false);
             }
-            pairs.extend(l.iter().copied().zip(r.iter().copied()));
-            pairs.push((*lr, *rr));
+            pairs
+                .supplied
+                .extend(r.iter().copied().zip(l.iter().copied()));
+            pairs.asked.push((*lr, *rr));
         }
         (TypeDef::Union { cases: l }, TypeDef::Union { cases: r }) => {
             if !l.keys().eq(r.keys()) {
                 return Ok(false);
             }
-            pairs.extend(l.values().copied().zip(r.values().copied()));
+            pairs
+                .asked
+                .extend(l.values().copied().zip(r.values().copied()));
         }
         (TypeDef::Record { fields: l }, TypeDef::Record { fields: r }) => {
             return Ok(fields(l, r, pairs));
@@ -286,7 +336,7 @@ fn shape(
             TypeDef::Reference {
                 kind: RefKind::PatternRef { .. },
             },
-        ) if contracts == Contracts::CheckAtUse => {}
+        ) if pairs.contracts == Contracts::CheckAtUse => {}
         (TypeDef::Reference { kind: l }, TypeDef::Reference { kind: r }) => {
             return reference(budget, plan, l, imported, r, pairs);
         }
@@ -305,7 +355,7 @@ fn shape(
 fn fields<K: Ord>(
     local: &PlanTable<K, FieldType>,
     remote: &PlanTable<K, FieldType>,
-    pairs: &mut Vec<(TypeId, TypeId)>,
+    pairs: &mut Pairs<'_>,
 ) -> bool {
     if !local.keys().eq(remote.keys()) {
         return false;
@@ -314,7 +364,7 @@ fn fields<K: Ord>(
         if l.optional != r.optional {
             return false;
         }
-        pairs.push((l.ty, r.ty));
+        pairs.asked.push((l.ty, r.ty));
     }
     true
 }
@@ -325,14 +375,16 @@ fn reference(
     local: &RefKind,
     imported: &ExecutablePlan,
     remote: &RefKind,
-    pairs: &mut Vec<(TypeId, TypeId)>,
+    pairs: &mut Pairs<'_>,
 ) -> Check<bool> {
     match (local, remote) {
         (RefKind::RowRef { row_type: l }, RefKind::RowRef { row_type: r })
         | (RefKind::Collection { row_type: l }, RefKind::Collection { row_type: r })
         | (RefKind::Output { row_type: l }, RefKind::Output { row_type: r })
         | (RefKind::Query { signature: l }, RefKind::Query { signature: r })
-        | (RefKind::Verb { signature: l }, RefKind::Verb { signature: r }) => pairs.push((*l, *r)),
+        | (RefKind::Verb { signature: l }, RefKind::Verb { signature: r }) => {
+            pairs.asked.push((*l, *r))
+        }
         (
             RefKind::FieldRef {
                 row_type: l,
@@ -352,7 +404,7 @@ fn reference(
                 row_type: r,
                 field: rf,
             },
-        ) if lf == rf => pairs.push((*l, *r)),
+        ) if lf == rf => pairs.asked.push((*l, *r)),
         (
             RefKind::PerRowRef {
                 interface: li,
@@ -362,38 +414,49 @@ fn reference(
                 interface: ri,
                 owner: r,
             },
-        ) if li == ri => pairs.push((*l, *r)),
+        ) if li == ri => pairs.asked.push((*l, *r)),
         (RefKind::Instance { interface: li }, RefKind::Instance { interface: ri }) => {
             return compatible_interface(budget, plan, *li, imported, *ri, pairs);
+        }
+        (RefKind::PatternRef { interface: li }, RefKind::PatternRef { interface: ri }) => {
+            return Ok(
+                compatible_interface(budget, plan, *li, imported, *ri, pairs)?
+                    && names_inputs(plan, *li, imported, *ri),
+            );
         }
         _ => return Ok(local == remote),
     }
     Ok(true)
 }
 
-/// Checks an instance reference contract across independently interned plans.
+/// Whoever gets a pattern reference supplies the inputs that are left. So its
+/// contract has to name each one that the pattern requires (DATA-73, DATA-74).
+fn names_inputs(
+    plan: &ExecutablePlan,
+    local: InterfaceId,
+    imported: &ExecutablePlan,
+    remote: InterfaceId,
+) -> bool {
+    let (Ok(expected), Ok(supplied)) = (contract(plan, local), contract(imported, remote)) else {
+        return local == remote;
+    };
+    supplied.inputs.values().all(|have| {
+        let mut named = expected.inputs.values();
+        have.ty.optional || named.any(|want| have.name.accepts(&want.name))
+    })
+}
+
+/// Checks the contract of an instance or pattern reference across independently
+/// interned plans.
 fn compatible_interface(
     budget: &schema::Budget,
     plan: &ExecutablePlan,
     local: InterfaceId,
     imported: &ExecutablePlan,
     remote: InterfaceId,
-    pairs: &mut Vec<(TypeId, TypeId)>,
+    pairs: &mut Pairs<'_>,
 ) -> Check<bool> {
-    let Some(expected) = plan
-        .interface
-        .requires
-        .get(&local)
-        .or_else(|| plan.interface.provides.get(&local))
-    else {
-        return Ok(local == remote);
-    };
-    let Some(supplied) = imported
-        .interface
-        .requires
-        .get(&remote)
-        .or_else(|| imported.interface.provides.get(&remote))
-    else {
+    let (Ok(expected), Ok(supplied)) = (contract(plan, local), contract(imported, remote)) else {
         return Ok(local == remote);
     };
     // An expected export can be compared with every supplied one of its kind.
@@ -433,9 +496,9 @@ fn compatible_interface(
     if !text_ok {
         return Ok(false);
     }
-    for (ours, theirs) in [
-        (&expected.inputs, &supplied.inputs),
-        (&expected.outputs, &supplied.outputs),
+    for (ours, theirs, supplied_by_us) in [
+        (&expected.inputs, &supplied.inputs, true),
+        (&expected.outputs, &supplied.outputs, false),
     ] {
         for want in ours.values() {
             let Some(have) = theirs.values().find(|have| {
@@ -449,7 +512,11 @@ fn compatible_interface(
             }) else {
                 return Ok(false);
             };
-            pairs.push((want.ty.ty, have.ty.ty));
+            if supplied_by_us {
+                pairs.supplied.push((have.ty.ty, want.ty.ty));
+            } else {
+                pairs.asked.push((want.ty.ty, have.ty.ty));
+            }
         }
     }
     for want in expected.queries.values() {
@@ -464,13 +531,9 @@ fn compatible_interface(
         }) else {
             return Ok(false);
         };
-        pairs.extend(
-            want.parameters
-                .iter()
-                .zip(&have.parameters)
-                .map(|(l, r)| (l.ty, r.ty)),
-        );
-        pairs.push((want.row_type, have.row_type));
+        let parameters = want.parameters.iter().zip(&have.parameters);
+        pairs.supplied.extend(parameters.map(|(l, r)| (r.ty, l.ty)));
+        pairs.asked.push((want.row_type, have.row_type));
     }
     for want in expected.verbs.values() {
         let Some(have) = supplied.verbs.values().find(|have| {
@@ -482,8 +545,10 @@ fn compatible_interface(
         }) else {
             return Ok(false);
         };
-        pairs.push((want.argument_row_type, have.argument_row_type));
-        pairs.push((want.result, have.result));
+        pairs
+            .supplied
+            .push((have.argument_row_type, want.argument_row_type));
+        pairs.asked.push((want.result, have.result));
     }
     Ok(true)
 }
@@ -539,7 +604,7 @@ impl PlanSchema<'_> {
     ) -> Admission<InputId> {
         let budget = schema::Budget::default();
         let check = || -> Check<_> {
-            let expected = schema::contract(self.plan, interface)?
+            let expected = contract(self.plan, interface)?
                 .outputs
                 .get(&field)
                 .ok_or(InvalidBinding)?;
@@ -713,7 +778,7 @@ impl PlanSchema<'_> {
                 text_contract_fits(self.plan, provider.plan, interface),
                 InvalidBinding,
             )?;
-            let expected = schema::contract(self.plan, interface)?
+            let expected = contract(self.plan, interface)?
                 .queries
                 .get(&ExportQueryId(view.0))
                 .ok_or(UnknownView(view))?;
@@ -786,7 +851,7 @@ impl PlanSchema<'_> {
     ) -> Admission<HandlerId> {
         let budget = schema::Budget::default();
         let check = || -> Check<_> {
-            let expected = schema::contract(self.plan, interface)?
+            let expected = contract(self.plan, interface)?
                 .verbs
                 .get(&verb)
                 .ok_or(UnknownVerb(verb))?;

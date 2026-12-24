@@ -302,7 +302,8 @@ fn retained(
 
 impl Writer<'_> {
     /// Advances authenticated addresses, their one-shot capture records and
-    /// the instances themselves in the plan publication transaction.
+    /// the instances themselves in the plan publication transaction. The caller
+    /// has checked the bindings of every instance that is not removed.
     pub fn advance_instances(&self, plan: &ExecutablePlan, hash: PlanHash) -> Result<()> {
         // Writes under this executable can skip the postings of another.
         self.reset_text(plan.header.lineage, |site| Ok(!site.starts_with(&hash.0)))?;
@@ -329,8 +330,9 @@ impl Writer<'_> {
                 if edge.consumer_moves {
                     target.consumer = hash.0;
                     // Signature and collection type numbers are local to the consumer.
+                    // A removed instance keeps a binding that no longer fits.
                     let Some(slot) = plan.inputs.get(&edge.input) else {
-                        return Ok(false);
+                        return Ok(true);
                     };
                     let ty = match plan.types.get(slot.ty.0 as usize) {
                         Some(TypeDef::Optional { value }) => *value,
@@ -346,7 +348,7 @@ impl Writer<'_> {
                         Some(TypeDef::Reference {
                             kind: RefKind::Collection { row_type },
                         }) => row_type.0,
-                        _ => return Ok(false),
+                        _ => return Ok(true),
                     };
                 }
                 if edge.provider_moves {

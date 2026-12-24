@@ -39,8 +39,12 @@ pub use succession::{UpgradeEngine, can_upgrade_plan};
 pub use bindings::rehearsal_bindings_fit;
 pub(crate) use bindings::{broken_binding, broken_branch_binding};
 
-fn require_bindings(store: &Store, input: &UpgradeCheckInput<'_>) -> Result<()> {
-    if let Some(reason) = broken_binding(store, input.current, input.candidate)? {
+fn require_bindings(
+    store: &Store,
+    removed: &dyn Fn(Id) -> bool,
+    input: &UpgradeCheckInput<'_>,
+) -> Result<()> {
+    if let Some(reason) = broken_binding(store, removed, input.current, input.candidate)? {
         return Err(Error::Rejected(reason));
     }
     Ok(())
