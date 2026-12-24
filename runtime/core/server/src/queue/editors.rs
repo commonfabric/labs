@@ -497,7 +497,7 @@ impl Running {
     ) -> HostResult<bool> {
         let key = (session.acting.id, control.editor.clone());
         if !self.subscribed.editors.streams.contains_key(&key) {
-            core.load_editor(&mut self.store, &key.1)?;
+            core.load_editor(&self.store, &key.1)?;
         }
         self.subscribed.editors.request(session, control);
         let sequencer = Sequencer::resume(&mut self.store, &mut self.sequencing);

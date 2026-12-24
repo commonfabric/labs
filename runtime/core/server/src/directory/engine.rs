@@ -2524,7 +2524,7 @@ impl Live {
         }
         let root = self.reader.borrow_mut().read(|s| s.root_instance())?;
         if !connected {
-            self.retire_replaced_root(root.clone())?;
+            self.retire_replaced_root(root)?;
         }
         let opening = self.engine.is_none();
         let (mut store, resume) = self.core.pause_rows()?;

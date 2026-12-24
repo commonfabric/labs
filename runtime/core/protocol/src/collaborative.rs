@@ -55,7 +55,8 @@ pub struct Occurrence {
     pub row: Option<[u8; 32]>,
     /// The client's number for one mounted element. Each row of a list mounts
     /// the same template, and a conditional part mounts it again each time it
-    /// opens.
+    /// opens. It only tells the streams of one session apart. The server did
+    /// not choose it, so no check may depend on it.
     pub mount: u32,
 }
 
