@@ -278,6 +278,13 @@ export class PendingEvents {
     );
   }
 
+  /** Forgets the last send of an event that never left the page. */
+  unsent(id: string): void {
+    // The outcome made for it here says nothing about the events before it.
+    const index = this.#unread.findLastIndex((send) => send.id === id);
+    if (index >= 0) this.#unread = this.#unread.toSpliced(index, 1);
+  }
+
   /** Finds the journaled invocation without copying the rest of the queue. */
   beginQuery(id: string) {
     const attempt = this.#events.get(id)?.transmission;
@@ -712,6 +719,11 @@ export class PendingEventsStore {
   reconnect(): void {
     this.#queue.uncertain();
     this.#queue.resend();
+  }
+
+  /** Forgets a send that failed in the page, before it is settled. */
+  unsent(id: string): void {
+    this.#queue.unsent(id);
   }
 
   /** Removes terminal receipts and rejected dependencies, retaining busy events. */

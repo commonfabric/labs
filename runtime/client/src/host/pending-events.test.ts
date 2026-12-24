@@ -167,6 +167,19 @@ describe("pending-events", () => {
       expect(flush().sent).toEqual(ids.slice(EVENT_WINDOW, EVENT_WINDOW + 6));
     });
 
+    it("frees one place for an event that failed before it was sent", () => {
+      const { queue, flush } = waiting();
+      flush();
+      const failed = ids[5];
+      queue.unsent(failed);
+      queue.settle([{
+        kind: "rejected",
+        clientEventId: failed,
+        reason: { class: "invalid" },
+      }], 1);
+      expect(flush().sent).toEqual([ids[EVENT_WINDOW]]);
+    });
+
     it("counts a canceled event until the server has read it", () => {
       const { queue, flush } = waiting();
       flush();

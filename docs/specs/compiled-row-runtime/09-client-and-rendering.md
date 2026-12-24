@@ -356,7 +356,7 @@ states what a committed outcome and a refusal carry:
   server had already admitted returns its recorded outcome. The server
   answers `busy`, and not a refusal, to an event that depends on one it
   answered `busy`.
-- **CLIENT-134.** The shell sends a gesture's events at most 16 ahead of what
+- **CLIENT-136.** The shell sends a gesture's events at most 16 ahead of what
   the server has read. The server reads the messages of a session in the
   order they were sent, so a reply to an event shows that it has read every
   event sent before it on that connection. Later events wait and are sent as
@@ -1653,7 +1653,7 @@ presence.
 | A subscription's clearance is checked when it starts and never again | CLIENT-21 | T-CLIENT-11 | C-166 |
 | A guest frame's policy is a string that is applied to no frame | CLIENT-74 | T-CLIENT-16 | C-166 |
 | The shell's page runs a script that neither the server nor the page's own HTML supplies | CLIENT-133 | T-CLIENT-37 | |
-| A person types or holds a key faster than a space answers, the server's queue for the session fills, and the page sends the whole backlog again after each reconnection and never recovers | CLIENT-134 | T-CLIENT-38 | |
+| A person types or holds a key faster than a space answers, the server's queue for the session fills, and the page sends the whole backlog again after each reconnection and never recovers | CLIENT-136 | T-CLIENT-38 | |
 | A guest keys what it keeps about a person by a display name, so two people with one name share a color, a score, or an ownership | CLIENT-103 | T-CLIENT-30 | |
 | A guest reads its inputs one at a time and acts on a state that never existed, and two writes that belong together commit apart | CLIENT-99, CLIENT-101 | T-CLIENT-29 | |
 | A page shipped with the runtime names the caller in the request body | CLIENT-13, LABEL-24 | T-CLIENT-14 | C-167 |

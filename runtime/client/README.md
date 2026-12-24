@@ -288,7 +288,7 @@ during recovery can settle after recovery, and a `plan-changed` outcome can
 still reload mounted views in the same space.
 
 While it is open, a page sends at most `EVENT_WINDOW` events ahead of what the
-server has read (CLIENT-134). A reply to an event shows that the server has read
+server has read (CLIENT-136). A reply to an event shows that the server has read
 all events sent before it. Later events wait. With `recoverEvents`, the
 transport keeps a journal and applies the limit itself, so the host hands it
 every event at once. When the page closes, `RowSession` sends more of the

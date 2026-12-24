@@ -323,6 +323,7 @@ export class RowSession {
           if (event.kind !== "event") throw error;
           const { clientEventId } = event;
           this.#receipts.get(clientEventId)?.reject(error);
+          this.#store.unsent(clientEventId);
           const saved = this.settle({
             kind: "rejected",
             clientEventId,
