@@ -321,6 +321,17 @@ impl<'a> Checker<'a, '_> {
                     }
                     if let Some(o) = origin {
                         c.named(o, &args, s)?
+                    } else if let TSTypeName::QualifiedName(q) = &r.type_name
+                        && let TSTypeName::IdentifierReference(id) = &q.left
+                        && id.name == "Temporal"
+                        && c.symbol(id).is_none()
+                        && args.is_empty()
+                    {
+                        let name = q.right.name.as_str();
+                        T::Temporal(
+                            Temporal::named(name)
+                                .ok_or_else(|| c.error(s, &temporal::missing(name)))?,
+                        )
                     } else if let TSTypeName::IdentifierReference(id) = &r.type_name {
                         c.intrinsic(id.name.as_str(), &args, s)?
                     } else {
@@ -566,6 +577,7 @@ impl<'a> Checker<'a, '_> {
                         | T::Literal(_)
                         | T::Numeric(_)
                         | T::Boolean(_)
+                        | T::Temporal(_)
                         | T::Undefined => {}
                         _ => {
                             return Err(Diagnostic::at(
@@ -913,9 +925,11 @@ impl<'a> Checker<'a, '_> {
                         T::Function(vec![].into(), T::Number.into(), Effect::PURE),
                     ),
                 ]),
-                ("PatternContext", []) => {
-                    T::record([("viewer", T::Principal), ("utcDay", T::Number)])
-                }
+                ("PatternContext", []) => T::record([
+                    ("viewer", T::Principal),
+                    ("utcDay", T::Number),
+                    ("time", T::Author("time".into())),
+                ]),
                 (
                     "PerUser"
                     | "PerSpace"
