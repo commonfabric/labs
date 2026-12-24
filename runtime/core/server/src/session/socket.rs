@@ -651,12 +651,16 @@ impl Routing {
                         .ok()?
                         .resolve(&event, r, now, auth.validity)
                 });
+                // A review is judged by the delivery it names. An act on a space
+                // names none, so the time that the device signed bounds it.
+                // Admission refuses a time too far ahead (CALL-6).
                 let stale = !recorded
-                    && event.evidence.is_some()
-                    && (now
-                        .checked_sub(event.created_at_ms as u64)
-                        .is_none_or(|age| age > auth.validity)
-                        || verified.review.is_some() && render.is_none());
+                    && if verified.review.is_some() {
+                        render.is_none()
+                    } else {
+                        event.evidence.is_some()
+                            && now.saturating_sub(event.created_at_ms as u64) > auth.validity
+                    };
                 if stale || error == Some(BurstError::Expired) {
                     use commonfabric_core_protocol::interaction::{Failure, Reason};
                     *seq = seq.checked_add(1).ok_or(Closing::Restart)?;
