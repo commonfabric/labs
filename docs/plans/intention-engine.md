@@ -67,17 +67,23 @@ Two things stay out of the harness on purpose:
 
 1. Dana's message arrives. CFS stores a signal in the pattern in Ana's Home, as
    Ana.
-2. A model reads the signal together with Ana's intentions and their open items.
-   It names the intentions that matter here, weighs them, and writes one set of
-   instructions. If none matters, it says so, and nothing else happens. The
-   answer is stored as a row, so Ana can read why something was done.
-3. A run starts with these instructions as its prompt. The rules that always
-   hold, stances included, are in the `instructions` of its profile. The run may
-   give parts of the work to child runs. It records items and progress through
-   the verbs of the pattern while it works.
+2. A run with tools that only read gets the signal together with Ana's
+   intentions and their open items. It names the intentions that matter here,
+   weighs them, and writes one set of instructions. If none matters, it says so,
+   and nothing else happens. The answer is stored as a row, so Ana can read why
+   something was done.
+3. A second run starts with these instructions as its prompt. Dana's message
+   goes along as a quote, so the run can tell Dana's words from Ana's. The rules
+   that always hold, stances included, are in the `instructions` of its profile.
+   The run may give parts of the work to child runs. It records items and
+   progress through the verbs of the pattern while it works.
 4. The run ends with a judgment for each intention that has an end: "done", "not
    yet" with what is missing or awaited, or "cannot tell", each with what it
    relies on. The pattern stores the judgment, and Ana can overrule it.
+
+Whether step 2 needs a run of its own is not certain. CFS first tries both forms
+on the same cases: these two runs, and one agent that gets everything and does
+everything. The harness needs the same for either.
 
 A run does not wait for days. "Ask again if Dana has not answered by Wednesday"
 is an item with a date, and the date starts a new run.
@@ -170,7 +176,9 @@ a profile in the mode `observe`.
 ## Changes
 
 They are ordered by when the engine needs them. The first version starts without
-any of them. Each is one pull request.
+any of them. Each is one pull request. An open pull request whose title names an
+item, such as "intention engine, item 5", means that somebody has it. Look for
+one before you start.
 
 1. [ ] **Requests in the mode `observe`, and a count of the gaps.** No test
    covers a request run whose profile observes. `cf-harness audit` reads the
@@ -196,10 +204,10 @@ any of them. Each is one pull request.
 3. [ ] **Several profiles for one person.** A harness follows the requests of a
    person with one profile. It refuses a second queue for the same person, and a
    request that names another profile stays pending with no reason. The engine
-   has at least two: one without tools that writes the instructions, and one for
-   the work. Ana's other patterns use a third. A queue should list profiles. A
-   request names one of them or gets the first. A request for a profile that is
-   not in the list ends with an error that names it.
+   has at least two: one that only reads and writes the instructions, and one
+   for the work. Ana's other patterns use a third. A queue should list profiles.
+   A request names one of them or gets the first. A request for a profile that
+   is not in the list ends with an error that names it.
    _Done when_ one harness serves two requests of one person with two profiles,
    and a wrong name reaches the pattern as an error.
 4. [ ] **The reason of a failure.** The worker records a failed run as an empty
@@ -252,10 +260,12 @@ any of them. Each is one pull request.
    prepares a message and Ana presses "Send". If the run needs an answer, it
    asks in Home. These are change 8.5
    ([labs#11150](https://github.com/commonfabric/labs/pull/11150)) and changes
-   7.1 and 7.2. Until then the pattern of the engine shows both itself.
+   7.1 and 7.2. Until then CFS shows what was prepared, with the press that
+   sends it, and the pattern of the engine shows the questions.
 
-`generateObject` on a server (change 6.1) can then write the instructions of
-step 2 from the pattern. Until it does, a harness run without tools writes them.
+When a typed result needs no tools, such as reading a new intention, the pattern
+can ask for it with `generateObject` once servers have it (change 6.1). Until
+then a harness run does that too.
 
 The first version does not need these:
 
@@ -278,8 +288,9 @@ The cases and the bar belong to CFS. The harness has to make them possible:
 - **Compare two versions.** The export holds the profile, the calls, the cost
   and the end of each run. Items 1 and 6 above add the gaps and what was read.
 - **Compare with an ordinary agent.** The same cases with one agent that gets
-  all intentions in its instructions and no engine around it. If the engine is
-  not better, it is not worth its cost.
+  all intentions in its instructions and no engine around it. This comes first,
+  before the pattern of the engine is built. If the engine is not better, it is
+  not worth its cost.
 - **Check the judgments.** A second model reads the exported run of a case and
   says whether "done" was right. This costs nothing in daily use, and it shows
   whether a second judge would find anything there.
