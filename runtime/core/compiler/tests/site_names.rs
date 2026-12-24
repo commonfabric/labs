@@ -1145,6 +1145,14 @@ fn a_fetch_in_a_handler_has_its_method_and_its_address_as_name() {
             "fetch:POST:{hook}?594d0d94a0b1324f",
         ),
         (
+            post("`/a/${s.item}secret`"),
+            "fetch:POST:%2Fa%2F{item}?75509947437a3899",
+        ),
+        (
+            post(r#"s.hook + (text === "" ? "secret" : "/save")"#),
+            "fetch:POST:{hook}{|%2Fsave}?6105d695466c3f7c",
+        ),
+        (
             post(r#""https://me:secret@example.com/save""#),
             "fetch:POST:?087548a68cbb628c",
         ),
@@ -1154,11 +1162,11 @@ fn a_fetch_in_a_handler_has_its_method_and_its_address_as_name() {
         ),
         (
             post(r#"["/a", "/secret"].join("")"#),
-            "fetch:POST:{join}?3885d9703f14a6e9",
+            "fetch:POST:{join()}?20366d8d7b3fccbf",
         ),
         (
             format!("const url = s.hook.trim(); {}", post("url")),
-            "fetch:POST:{hook}?f83f3214ef584b38",
+            "fetch:POST:{hook}?cd768520945c0030",
         ),
         (
             post("`/items/${s.item}/done`"),
@@ -1264,13 +1272,67 @@ fn fetches_to_different_addresses_have_different_names() {
         ],
         [choice("SAVE", "\"\""), choice("SAVE", "\"|\"")],
         ["s.hook.trim()", "s.hook"].map(String::from),
+        ["s.hook.trim()", "s.hook.toLowerCase()"].map(String::from),
+        ["item()", "s.item"].map(String::from),
         ["`/${text}`.slice(1)", "`/${text}`.slice(2)"].map(String::from),
     ] {
         let body = [&*one, &two].map(post).concat();
+        let body = format!("const item = () => \"/a\"; {body}");
         let lock = first(&saves(&body)).updated_lock;
         let sites = lock.derived_sites.active.into_keys();
         let names = sites.filter(|site| site.contains("/fetch:"));
         assert_eq!(names.count(), 2, "{one} and {two}");
+    }
+}
+
+/// The digest covers the whole address, so it also differs for a part that the
+/// name leaves out.
+#[test]
+fn addresses_that_look_the_same_in_the_lock_have_different_names() {
+    let long = |end: &str| format!("\"/{}{end}\"", "a".repeat(130));
+    let pairs = [
+        ["\"/a?key=1\"", "\"/a?key=2\""],
+        ["s.hook + \"one\"", "s.hook + \"two\""],
+        ["`${s.hook}one/a`", "`${s.hook}one/b`"],
+        ["`/${text.length - 1}/a`", "`/${text.length - 1}/b`"],
+        [
+            "s.hook + (text === \"\" ? \"one\" : \"\")",
+            "s.hook + (text === \"\" ? \"\" : \"one\")",
+        ],
+        [
+            "\"https://me:one@a.example/\"",
+            "\"https://me:one@b.example/\"",
+        ],
+    ]
+    .map(|pair| pair.map(String::from));
+    for [one, two] in pairs.into_iter().chain([[long("1"), long("2")]]) {
+        let body = [&*one, &two].map(post).concat();
+        let lock = first(&saves(&body)).updated_lock;
+        let sites = lock.derived_sites.active.into_keys();
+        let names: Vec<_> = sites.filter(|site| site.contains("/fetch:")).collect();
+        let [one, two] = &names[..] else {
+            panic!("{names:?}")
+        };
+        let shown = |name: &str| name.split('?').next().unwrap().to_owned();
+        assert_eq!(shown(one), shown(two));
+    }
+}
+
+/// The compiler does not read what a function returns or what a record holds.
+#[test]
+fn an_address_can_change_in_a_function_or_a_record_and_keep_its_name() {
+    for (declaration, address, name) in [
+        ("const to = () => \"/a\";", "to()", "{to()}"),
+        ("const to = {save: \"/a\"};", "to.save", "{to.save}"),
+        ("let to = \"/a\";", "to", "{to}"),
+    ] {
+        let source = saves(&format!("{declaration} {}", post(address)));
+        let base = first(&source).updated_lock;
+        let site = format!("entry#save/fetch:POST:{name}");
+        assert!(base.derived_sites.active.contains_key(&site), "{base:?}");
+        let moved = source.replace("\"/a\"", "\"/b\"");
+        let moved = compiled(compile(&moved, Some(&base), LockMode::Check));
+        assert_eq!(moved.updated_lock, base, "{declaration}");
     }
 }
 

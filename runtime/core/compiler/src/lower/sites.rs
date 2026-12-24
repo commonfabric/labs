@@ -400,6 +400,7 @@ fn read_address<'a>(
                     .and_then(MemberExpression::static_property_name)
                     .unwrap_or_default(),
             };
+            let function = format!("{function}()");
             let object = member.map(|member| member.object());
             let arguments = call.arguments.iter().filter_map(Argument::as_expression);
             let operands: Vec<_> = object
@@ -411,7 +412,7 @@ fn read_address<'a>(
                 none if none == "{}" => format!("{{{function}}}"),
                 shown => shown,
             };
-            Address::computed(function, &operands, shown)
+            Address::computed(&function, &operands, shown)
         }
         E::Identifier(id) => {
             let key = graph.target(file, id);
