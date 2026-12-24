@@ -636,9 +636,7 @@ impl DeliveryKind {
                     .any(|query| query.name.current.index_key() == b"[UI]")
             });
         let instance = part_lookups.iter().any(|lookup| lookup.instance);
-        if (member_view || instance || plan.reads_member_exports())
-            && !shared_editors
-        {
+        if (member_view || instance || plan.reads_member_exports()) && !shared_editors {
             Self::Directory
         } else {
             Self::Session

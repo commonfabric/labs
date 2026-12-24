@@ -10,7 +10,7 @@ use commonfabric_core_store::{
     schema::{RelationKey, Value},
     sequencer::text::Field,
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Weak};
 
 type Room = (RelationKey, [u8; 32], u32);
 
@@ -43,7 +43,8 @@ impl Recipient for Session {
 }
 
 /// Which streams a refresh reads again. It also reads each stream that has
-/// something to answer, and those of a room whose carets it is about to send.
+/// something to answer, and one of each session in a room whose carets it is
+/// about to send.
 enum Reads<K> {
     All,
     /// Those of the texts in the written rows.
@@ -237,6 +238,8 @@ impl<S: Recipient> Relay<S> {
 
     /// Rechecks every member of a room before assembling any sibling list so
     /// that an expired sender cannot appear in another session's next delivery.
+    /// A member is a session. One of its streams shows whether it still belongs
+    /// to the room.
     fn refresh_with(
         &mut self,
         reads: &Reads<S::Key>,
@@ -259,14 +262,35 @@ impl<S: Recipient> Relay<S> {
             &mut read,
         );
         loop {
-            let dirty = self.dirty.clone();
-            let again = |_: &_, s: &Subscription<S>| {
-                !s.read && s.field.is_some_and(|field| dirty.contains(&field))
-            };
-            if !self.streams.iter().any(|(key, s)| again(key, s)) {
+            let mut rooms = self.dirty.clone();
+            let mut checked = BTreeSet::new();
+            for ((id, _), s) in &self.streams {
+                if s.joined
+                    && let Some(field) = s.field
+                {
+                    if s.joining {
+                        rooms.insert(field);
+                    }
+                    if s.read {
+                        checked.insert((field, *id));
+                    }
+                }
+            }
+            let mut found = false;
+            self.read_streams(
+                |(id, _), s| {
+                    let due = s.joined
+                        && s.field.is_some_and(|field| {
+                            rooms.contains(&field) && checked.insert((field, *id))
+                        });
+                    found |= due;
+                    due
+                },
+                &mut read,
+            );
+            if !found {
                 break;
             }
-            self.read_streams(again, &mut read);
         }
         for s in self.streams.values_mut() {
             s.read = false;
@@ -277,7 +301,7 @@ impl<S: Recipient> Relay<S> {
     /// Reads the streams that `due` selects and sends what is new in them.
     fn read_streams(
         &mut self,
-        due: impl Fn(&(S::Key, Editor), &Subscription<S>) -> bool,
+        mut due: impl FnMut(&(S::Key, Editor), &Subscription<S>) -> bool,
         read: &mut impl FnMut(
             &S,
             &Editor,
@@ -324,9 +348,6 @@ impl<S: Recipient> Relay<S> {
                 }
             };
             let field = address(stream.field);
-            if std::mem::take(&mut s.joining) {
-                self.dirty.insert(field);
-            }
             s.field = Some(field);
             s.version = Some(stream.version);
             for mut update in stream.updates {
@@ -360,9 +381,10 @@ impl<S: Recipient> Relay<S> {
         });
     }
 
-    /// Sends the carets of each room that has changed to its other members.
+    /// Sends the carets of each room that has changed to its other members, and
+    /// those of a room that an editor joins to that editor.
     fn send_carets(&mut self) {
-        if self.dirty.is_empty() {
+        if self.dirty.is_empty() && !self.streams.values().any(|s| s.joining) {
             return;
         }
         let mut members = BTreeMap::new();
@@ -375,8 +397,10 @@ impl<S: Recipient> Relay<S> {
             }
         }
         self.records.retain(|key, _| members.contains_key(key));
-        for ((id, editor), s) in &self.streams {
-            let Some(field) = s.field.filter(|f| s.joined && self.dirty.contains(f)) else {
+        for ((id, editor), s) in &mut self.streams {
+            let joins = std::mem::take(&mut s.joining);
+            let sends = |field: &Room| s.joined && (joins || self.dirty.contains(field));
+            let Some(field) = s.field.filter(sends) else {
                 continue;
             };
             let Some(session) = members.get(&(field, *id)) else {
@@ -473,10 +497,10 @@ impl Running {
     ) -> HostResult<bool> {
         let key = (session.acting.id, control.editor.clone());
         if !self.subscribed.editors.streams.contains_key(&key) {
-            core.load_editor(self.writer.store_mut()?, &key.1)?;
+            core.load_editor(&mut self.store, &key.1)?;
         }
         self.subscribed.editors.request(session, control);
-        let sequencer = Sequencer::resume(self.writer.store_mut()?, &mut self.sequencing);
+        let sequencer = Sequencer::resume(&mut self.store, &mut self.sequencing);
         self.subscribed.editors.refresh(
             core,
             CoreRead {
@@ -486,28 +510,24 @@ impl Running {
             },
             Reads::One(key.0, key.1.clone()),
         );
-        Ok(self
-            .subscribed
-            .editors
-            .streams
-            .get(&key)
-            .is_some_and(|s| s.joined))
+        let streams = &self.subscribed.editors.streams;
+        Ok(streams.get(&key).is_some_and(|s| s.joined))
     }
+
     /// Reads the streams of the rows that the directory has written.
     pub(crate) fn directory_wrote(
         &mut self,
         core: &mut ExecSpaceCore,
         worlds: &mut crate::exec_core::Worlds,
-    ) -> HostResult<()> {
+    ) {
         Worker {
             core,
             worlds,
-            sequencer: &mut Sequencer::resume(self.writer.store_mut()?, &mut self.sequencing),
+            sequencer: &mut Sequencer::resume(&mut self.store, &mut self.sequencing),
             labels: &mut self.labels,
             subscribed: &mut self.subscribed,
         }
         .settle_editors(&[], &[]);
-        Ok(())
     }
 }
 
@@ -523,10 +543,17 @@ mod tests {
     use super::*;
     use commonfabric_core_abi::collaborative::Occurrence;
     use commonfabric_core_ir::plan::{LineageId, RelationId};
-    use std::sync::Mutex;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     #[derive(Default)]
-    struct Client(Mutex<Vec<Delivery>>);
+    struct Client {
+        sent: Mutex<Vec<Delivery>>,
+        /// How many times the server has read a stream for this session.
+        reads: AtomicUsize,
+    }
 
     impl Recipient for Client {
         type Key = u32;
@@ -540,7 +567,7 @@ mod tests {
             false
         }
         fn deliver_editor(&self, delivery: Delivery) {
-            self.0.lock().unwrap().push(delivery);
+            self.sent.lock().unwrap().push(delivery);
         }
     }
 
@@ -571,7 +598,8 @@ mod tests {
     ) -> Vec<Update> {
         let one = Reads::One(1, editor.clone());
         relay.request(client, Control { editor, action });
-        relay.refresh_with(&one, |_, _, cursor| {
+        relay.refresh_with(&one, |client, _, cursor| {
+            client.reads.fetch_add(1, Ordering::Relaxed);
             let text = Update::Snapshot {
                 version: 8,
                 value: vec![65],
@@ -593,8 +621,20 @@ mod tests {
                     .collect(),
             })
         });
-        let sent = std::mem::take(&mut *client.0.lock().unwrap());
+        let sent = std::mem::take(&mut *client.sent.lock().unwrap());
         sent.into_iter().map(|delivery| delivery.update).collect()
+    }
+
+    #[test]
+    fn a_page_with_many_editors_of_one_text_reads_it_once_for_each_request() {
+        let (mut relay, client) = (Relay::default(), Arc::<Client>::default());
+        for mount in 0..100 {
+            for action in [Action::Snapshot, Action::Join] {
+                let answer = ask(&mut relay, &client, editor(mount), action);
+                assert_eq!(answer.len(), 1);
+            }
+        }
+        assert_eq!(client.reads.load(Ordering::Relaxed), 200);
     }
 
     #[test]

@@ -87,6 +87,12 @@ const EVENT_DATA = new Map<string, Map<string, readonly string[]>>([
   ],
   ["cf-markdown", new Map([["cf-checkbox-change", ["checked", "index"]]])],
   ["cf-message-input", new Map([["cf-send", ["message"]]])],
+  [
+    "cf-person-input",
+    new Map([["cf-pick-address", ["address"]], ["cf-pick-principal", [
+      "value",
+    ]]]),
+  ],
   ["cf-principal-input", new Map([["cf-change", ["value"]]])],
   ["cf-select", new Map([["cf-change", ["value"]], ["change", ["value"]]])],
   ["cf-submit-input", new Map([["submit", ["text", "value"]]])],
@@ -1417,6 +1423,23 @@ export class Renderer {
       (event.type !== "cf-change" || !Object.is(event.target, element) ||
         typeof payload.value !== "string" || !parseDid(payload.value))
     ) return;
+    // A finder's pick is one reference and nothing else: a principal, or
+    // the address the viewer matched or typed.
+    // It is read from the event, not from what the handler takes of it: a
+    // handler that takes nothing is still called for a pick, and only one.
+    if (element.localName === "cf-person-input") {
+      const principal = event.type === "cf-pick-principal";
+      const picked = payloadValue(
+        this.#options.components,
+        element,
+        event,
+        principal ? "value" : "address",
+      );
+      if (
+        typeof picked !== "string" ||
+        !(principal ? parseDid(picked) : picked)
+      ) return;
+    }
     const gesture: RenderEvent = {
       instance,
       bindingIndex,
