@@ -5036,7 +5036,7 @@ export const Page = pattern((s:PatternState<{board:InstanceRef<Board>}>)=>({
 /// shows the board in one case and only calls it in the other.
 #[tokio::test]
 async fn a_verb_of_another_instance_uses_the_values_of_the_calling_tab() {
-    use super::gesture::{Harness, Outcome, click};
+    use super::gesture::{Harness, click};
     let board = r#"
 import {handler,pattern,type Default,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
 type State={free:Default<string,"in use">;note:Default<string,"">;held:PerSession<Default<string,"held">>};
@@ -5153,18 +5153,9 @@ export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
         ("finish", "free", "held"),
         ("copy", "free", "held"),
     ] {
-        let reply = owner
-            .call(&at(board, &[verb]), &json!({}), [next(); 32], &mut |_| {
-                Ok(false)
-            })
-            .await
-            .unwrap();
-        assert_eq!(reply["status"], "committed", "{verb}: {reply}");
-        let rows = owner
-            .read_typed(&at(board, &[]), Read::default())
-            .await
-            .unwrap();
-        assert!(contains(&rows, free) && contains(&rows, note), "{rows:?}");
+        invoke_unit(&mut owner, board, verb, next()).await;
+        let page = shows(open(&server, 1, board, &lock).await, free);
+        assert_value(&page.rows, text(note));
     }
     server.stop().await;
 }

@@ -1702,17 +1702,18 @@ impl BrowserBindings {
                             _ => None,
                         },
                     ));
-                    let own = checked(
-                        columns::carry(
-                            &carried,
-                            None,
-                            plan,
-                            &policy,
-                            &mut parent.world,
-                            &mut parent.dictionary,
-                        )
-                        .ok_or("Invalid session value"),
-                    )?;
+                    let own = columns::carry(
+                        &carried,
+                        None,
+                        plan,
+                        &policy,
+                        &mut parent.world,
+                        &mut parent.dictionary,
+                    );
+                    let Some(own) = own else {
+                        worlds.invalidate_instance(request.target.instance);
+                        return decline(ReasonClass::Invalid);
+                    };
                     supplied.extend(own);
                     for ((key, field), value) in values {
                         if let Some(row) = parent.world.rows.get_mut(&key) {
@@ -1771,6 +1772,7 @@ impl BrowserBindings {
                 .stage_fields(actor.id, request.ingress(), key, fields);
         }
         if !self.columns.fits(actor.id, overlay, &self.directory_links) {
+            worlds.invalidate_instance(request.target.instance);
             return decline(ReasonClass::Budget);
         }
         if !session_fields.is_empty() {
@@ -3582,7 +3584,7 @@ impl BrowserBindings {
                         self.guarded_outcomes.contains(target)
                     })?
                 {
-                    let plan = request.message.plan.map(PlanHash).unwrap_or_default();
+                    let plan = PlanHash(request.message.plan.unwrap_or_default());
                     let origin = (request.target.instance, plan);
                     for result in results {
                         peer.give_back(origin, result);

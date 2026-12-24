@@ -638,15 +638,16 @@ impl Transaction<'_, '_> {
                     &mut projection.dictionary,
                 )?;
                 let source = &participants[&root].projection.dictionary;
-                let supplied = columns::carry(
+                let Some(supplied) = columns::carry(
                     carried,
                     Some(source),
                     definition,
                     &policy,
                     &mut projection.world,
                     &mut projection.dictionary,
-                )
-                .ok_or("Invalid session value")?;
+                ) else {
+                    return Ok(Err(refused(ReasonClass::Invalid)));
+                };
                 supplied_fields.extend(supplied);
                 let participant = Participant {
                     projection,
@@ -718,9 +719,7 @@ impl Transaction<'_, '_> {
                         && !supplied_fields.contains(key)
                 })
             {
-                return Ok(Err(Disposition::Declined {
-                    class: ReasonClass::Invalid,
-                }));
+                return Ok(Err(refused(ReasonClass::Invalid)));
             }
             supplied_fields.extend(next.changes.iter().filter_map(|entry| match &entry.change {
                 Change::Set(key, field, _) => Some((key.clone(), *field)),
