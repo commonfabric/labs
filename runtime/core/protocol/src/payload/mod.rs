@@ -235,10 +235,16 @@ pub fn stored(read: &mut Reader<'_>, depth: usize) -> Result<schema::Value> {
 }
 
 pub fn read_cause(read: &mut Reader) -> Result<schema::projection::AllocationCause> {
+    let event = identifier(read)?.to_vec();
+    let site = SiteId(read.fixed()?);
+    let (place, ordinal) = schema::projection::Place::split(read.u64()?);
     Ok(schema::projection::AllocationCause {
-        event: identifier(read)?.to_vec(),
-        site: SiteId(read.fixed()?),
-        ordinal: read.u64()?,
+        event,
+        creation: schema::projection::Creation {
+            site,
+            ordinal,
+            place,
+        },
     })
 }
 
