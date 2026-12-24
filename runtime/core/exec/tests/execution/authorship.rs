@@ -2759,6 +2759,7 @@ pub(super) fn differential(
         .unwrap();
     assert_eq!(run.bound, None);
     assert_eq!(run.fuel_used, expected.fuel_used);
+    assert_eq!(run.fuel_label, expected.fuel_label);
     match (run.result, expected.result) {
         (Ok(result), Ok(expected)) => {
             assert_eq!(oracle_value(&result), expected);

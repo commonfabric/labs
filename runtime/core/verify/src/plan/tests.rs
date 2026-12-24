@@ -6987,6 +6987,40 @@ fn static_component_properties_check_preview_urls_and_guest_capabilities() {
 }
 
 #[test]
+fn concat_takes_an_optional_element_but_no_optional_list() {
+    for (nested, valid) in [(false, true), (true, false)] {
+        let mut plan = fixture();
+        let mut ty = |def| {
+            plan.types.push(def);
+            TypeId(plan.types.len() as u32 - 1)
+        };
+        let value = if nested {
+            ty(TypeDef::Array { element: NUMBER })
+        } else {
+            NUMBER
+        };
+        let optional = ty(TypeDef::Optional { value });
+        let list = ty(TypeDef::Array { element: optional });
+        let body = &mut plan.functions[2].body;
+        let first = (body.parameters.len() + body.instructions.len()) as u32;
+        body.instructions
+            .push(instruction(Some(optional), Operation::OptionalNone));
+        let elements = vec![ValueId(first)];
+        body.instructions
+            .push(instruction(Some(list), Operation::ArrayNew { elements }));
+        body.instructions.push(instruction(
+            Some(list),
+            Operation::Library {
+                op: LibraryOpId(BootstrapLibraryOp::ArrayConcat as u32),
+                arguments: vec![ValueId(first + 1), ValueId(first)],
+                regex: None,
+            },
+        ));
+        assert_eq!(verify_plan(&plan).err(), (!valid).then_some(OperandType));
+    }
+}
+
+#[test]
 fn t_lang_3_verifies_unicode_sets_and_only_numeric_predicates() {
     use BootstrapLibraryOp::*;
     let mut plan = fixture();

@@ -179,9 +179,9 @@ impl BootstrapLibraryOp {
 
     /// For an operation that only chooses and orders the elements of an array,
     /// the position of the first argument after the array that is an element or
-    /// holds some. The arguments before it are numbers. The operation gives the
-    /// same choice for numbers that stand for the elements. Only `ArrayToSorted`
-    /// needs their values, see [`collections::sorted_positions`].
+    /// holds some. The arguments before it are numbers. The list holds the
+    /// operations that the compiler emits for texts. An element that another
+    /// such operation gives back is a new value without an author.
     pub fn elements_from(id: u32) -> Option<usize> {
         let ops = [
             (Self::ArrayConcat, 1),
@@ -192,6 +192,20 @@ impl BootstrapLibraryOp {
         ];
         let op = ops.into_iter().find(|(op, _)| *op as u32 == id);
         op.map(|(_, from)| from)
+    }
+
+    /// Runs an operation of [`Self::elements_from`] on numbers that stand for
+    /// the elements. It gives the same choice for them. Only `ArrayToSorted`
+    /// needs the elements themselves, and gives their positions.
+    pub fn choose(id: u32, mut args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
+        match args.as_mut_slice() {
+            [array] if id == Self::ArrayToSorted as u32 => {
+                collections::sorted_positions(std::mem::replace(array, Data::Null), fuel)
+            }
+            _ => operation(id)
+                .ok_or(Error::UnknownOperation)?
+                .run(args, None, fuel),
+        }
     }
 }
 

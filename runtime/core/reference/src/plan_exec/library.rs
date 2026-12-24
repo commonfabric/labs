@@ -111,23 +111,11 @@ impl LibraryOp {
     }
 }
 
-/// Runs an operation that only chooses and orders elements on numbers that
-/// stand for them. Sorting takes their values and gives their positions.
-pub(super) fn choose(
-    id: LibraryOpId,
-    mut args: Vec<Data>,
-    fuel: &mut Fuel,
-) -> Result<Data, RunFault> {
+/// Runs an operation that only chooses and orders elements, see
+/// [`BootstrapLibraryOp::choose`].
+pub(super) fn choose(id: LibraryOpId, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data, RunFault> {
     fuel.charge(1).map_err(fault)?;
-    match args.as_mut_slice() {
-        [array] if id.0 == BootstrapLibraryOp::ArrayToSorted as u32 => {
-            collections::sorted_positions(std::mem::replace(array, Data::Null), fuel)
-        }
-        _ => operation(id.0)
-            .ok_or(RunFault::UnknownLibraryOperation)?
-            .run(args, None, fuel),
-    }
-    .map_err(library_fault)
+    BootstrapLibraryOp::choose(id.0, args, fuel).map_err(library_fault)
 }
 
 /// Runs a JSON operation whose constant operand is the shape of its type.

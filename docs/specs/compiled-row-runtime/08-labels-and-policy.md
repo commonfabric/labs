@@ -411,7 +411,8 @@ the meaning. In summary:
   return, and a failed assertion are therefore all covered.
 - **LABEL-116.** A value that a function passes on unchanged keeps its
   integrity, however it was chosen (§8.4.3). This holds for an element read by
-  its position, a value of a `Map`, the result of an arm or of a loop, an
+  its position, an element of a list made with `concat`, `with`, `toSpliced`,
+  or `toSorted`, a value of a `Map`, the result of an arm or of a loop, an
   argument and a result of a call, a value held in a local, and a value that
   an instance reads from the output of another one. What led to the choice
   adds its confidentiality and takes no integrity away (§8.9.2): the
@@ -991,7 +992,8 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   of that class on an input is present or absent on a derived output as the
   registry says.
   A text that a person wrote is passed on by position, through `map`,
-  `filter`, `find`, and `reduce`, through `?:`, `&&`, `??`, and `switch`,
+  `filter`, `find`, and `reduce`, through `concat`, `with`, `toSpliced`, and
+  `toSorted`, through `?:`, `&&`, `??`, and `switch`,
   through a loop, and through a helper. It keeps its author each time, and
   so does a text that a condition on another person's row selects
   (LABEL-116). A text that an instance reads from another one keeps it too.
