@@ -163,7 +163,7 @@ describe("A page with editors that shows other cards", {
         await chrome(async (page) => {
           const { errors } = await open(page);
           await saved(page, 0, ["", ""]);
-          expect(await page.locator("section").allInnerTexts())
+          expect(await page.locator("main > section").allInnerTexts())
             .toEqual([unavailable, unavailable]);
           // The card of the other space has no editor here to type in.
           expect(await page.locator("cf-code-editor").count()).toBe(2);
@@ -205,27 +205,19 @@ describe("A page with editors that shows other cards", {
               }
             }),
         );
-        // The browser core does not open such a page yet. Once it does, the
-        // editors of the shown card take the text or stay read-only.
-        const failed = page.waitForEvent("console", {
-          predicate: (message) => message.type() === "error",
-        }).then(() => false);
         await open(page);
-        const opened = page.locator("section h2").waitFor().then(() => true);
-        const isOpen = await Promise.race([opened, failed]);
-        if (isOpen) {
-          await saved(page, 0, ["", ""]);
-          const shown = page.locator("section cf-code-editor textarea");
-          expect(await shown.count()).toBe(2);
-          for (const editor of await shown.all()) {
-            if (await editor.isEditable()) await editor.fill("typed inside");
-          }
-          // An edit of the page's own text follows the others on the socket.
-          await own(page).first().locator("textarea").fill("typed outside");
-          await saved(page, 1, ["typed outside", ""]);
+        await page.locator("section h2").waitFor();
+        await saved(page, 0, ["", ""]);
+        const shown = page.locator("section cf-code-editor textarea");
+        expect(await shown.count()).toBe(2);
+        // The editors of the shown card take the text or stay read-only.
+        for (const editor of await shown.all()) {
+          if (await editor.isEditable()) await editor.fill("typed inside");
         }
-        const outside = targets.filter((target) => target === root);
-        expect(outside).toEqual(isOpen ? [root] : []);
+        // An edit of the page's own text follows the others on the socket.
+        await own(page).first().locator("textarea").fill("typed outside");
+        await saved(page, 1, ["typed outside", ""]);
+        expect(targets.filter((target) => target === root)).toEqual([root]);
       });
     }));
 });

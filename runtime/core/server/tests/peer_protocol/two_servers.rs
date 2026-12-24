@@ -84,6 +84,25 @@ export const Home = pattern((s: PatternState<State>)=>({
 }));
 "#;
 
+/// A board with a public text and a private one of its own. Another engine
+/// prepares the page of a pattern with a text editor.
+const WRITING: &str = r#"
+import {pattern, handler, UI, type PatternState, type InstanceRef, type Default, type Text,
+    type Confidential, type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Entry = {profile: InstanceRef<{name: string}>};
+type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
+type State = {profiles: Default<Entry[], []>; note: Default<string, "none">;
+    open: Default<Text, "">; secret: Confidential<Default<Text, "">, Own>};
+const add = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
+export const Home = pattern((s: PatternState<State>)=>({
+    add: add(s), note: s.note, name: s.note,
+    [UI]: <main>
+        <cf-code-editor $value={s.open}/><cf-code-editor $value={s.secret}/>
+        {s.profiles.map(row=><section>{row.profile}</section>)}
+    </main>
+}));
+"#;
+
 /// An instance that exports no view.
 const BLANK: &str = r#"
 import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
@@ -1045,6 +1064,27 @@ async fn boards_that_draw_each_other_end_somewhere() {
     show(&mut owner, &other, home, 51).await;
     show(&mut owner, &other, &other, 52).await;
     pair.draws(&[&other]).await;
+    drop(owner);
+    pair.stop().await;
+}
+
+/// CLIENT-41. A page with text editors draws the same instances as one without.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_board_with_editors_draws_the_instances_that_it_lists() {
+    let pair = Pair::start_with("source", WRITING, DRAWN).await;
+    pair.draws(&[]).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    let home = &pair.home.instance;
+    let far = pair.consumer.install(&mut owner, 40, DRAWN).await;
+    show(&mut owner, home, &far.instance, 50).await;
+    show(&mut owner, home, home, 51).await;
+    pair.draws(&[]).await;
+    let other = pair.neighbor(&mut owner, 44, DRAWN).await;
+    show(&mut owner, home, &other, 52).await;
+    pair.draws(&[&other]).await;
+    let same = pair.neighbor(&mut owner, 46, WRITING).await;
+    show(&mut owner, home, &same, 53).await;
+    pair.draws(&[&other, &same]).await;
     drop(owner);
     pair.stop().await;
 }

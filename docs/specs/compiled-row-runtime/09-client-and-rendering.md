@@ -2205,7 +2205,9 @@ run in a native application in place of a browser.
   its text and every other instance. The slot of each of the three shows the
   text of CLIENT-41, and shows the instance once it can be drawn. An instance
   inside a drawn instance fails the same way. Two instances that show each
-  other, and one that shows itself, are drawn once on each way down.
+  other, and one that shows itself, are drawn once on each way down. All of
+  this holds for a page with a text editor too. Text typed into the editor of
+  a shown instance is never saved in the instance around it.
 
 ## Interfaces to other modules
 
