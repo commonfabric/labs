@@ -14021,6 +14021,125 @@ export const Form = pattern((s: PatternState<State>) => ({
         check_principal_admission(true)
     }
 
+    /// LIFE-21. A page whose pattern shows another pattern opens on a branch and
+    /// takes an event there.
+    #[test]
+    fn a_branch_serves_a_pattern_that_shows_another_one() -> HostResult<()> {
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        let source = r#"
+import {handler, pattern, UI, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = {entries: Default<{name: string}[], []>};
+const Entry = pattern((s: PatternState<{name: string}>) => ({[UI]: <b>{s.name}</b>}));
+const add = handler<void, State>((_, s) => { s.entries.push({name: "Added"}); });
+export const List = pattern((s: PatternState<State>) => ({
+    [UI]: <div>
+        <button onClick={add(s)}>Add</button>
+        {s.entries.map(entry => <Entry name={entry.name}/>)}
+    </div>
+}));
+"#;
+        let request = CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        };
+        let response = compile_in_process(&request);
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = response
+        else {
+            panic!("{response:?}")
+        };
+        assert_eq!(compiled.links.len(), 1);
+        let plans = 2u32.to_le_bytes();
+        let handler = compiled.updated_lock.handlers.active["entry#add"];
+        let view = compiled.updated_lock.views.active["entry#List.[UI]"];
+        let hash = compiled.plan_hash;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, mut peer, mut output) = connect(&host);
+        Arc::get_mut(&mut peer).unwrap().engine = true;
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let (instance, branch) = fork_form(live, peer.session, request, compiled)?;
+        for branch in [None, Some(branch)] {
+            let mut serve = |message| {
+                shared.serve(
+                    &mut turn.slot,
+                    &peer,
+                    Request::View(message, Default::default()),
+                    Options {
+                        branch,
+                        ..Default::default()
+                    },
+                    Default::default(),
+                    Default::default(),
+                    &mut false,
+                )
+            };
+            let sub_id = 1 + u32::from(branch.is_some());
+            serve(ClientMessage::Subscribe(SubscribeMessage {
+                sub_id,
+                request_id: sub_id,
+                space: id.to_vec(),
+                instance: instance.as_bytes().to_vec(),
+                view,
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 10,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![0; 4],
+            }))?;
+            let first = ServerMessage::decode(&output.try_recv()?.0)?;
+            let ServerMessage::First(first) = first else {
+                panic!("{branch:?} {first:?}")
+            };
+            // The browser needs the linked plan to draw the page.
+            assert_eq!(first.dictionaries.plans[..4], plans, "{branch:?}");
+            serve(ClientMessage::Event(crate::protocol::EventMessage {
+                space: id.to_vec(),
+                instance: instance.as_bytes().to_vec(),
+                handler,
+                plan: Some(hash),
+                arguments: commonfabric_core_protocol::argument::encode_arguments(
+                    &Default::default(),
+                )
+                .unwrap(),
+                ..setter_message(sub_id as u8, "")
+            }))?;
+            let (frame, _) = FrameMessage::decode_batch(&output.try_recv()?.0)?;
+            let [outcome] = frame.outcomes.as_slice() else {
+                panic!("{branch:?} {frame:?}")
+            };
+            assert!(
+                matches!(outcome.kind, Outcome::Committed { .. }),
+                "{branch:?} {frame:?}"
+            );
+            assert!(!frame.deltas.is_empty(), "{branch:?} {frame:?}");
+        }
+        Ok(())
+    }
+
     fn check_principal_admission(on_branch: bool) -> HostResult<()> {
         use crate::protocol::ReasonClass;
         use commonfabric_core_compiler::{
