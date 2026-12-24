@@ -819,7 +819,7 @@ fn captured(
         let value = match *binding {
             Capture::Column { field } => row.field(field).ok()?.clone(),
             Capture::Input { input } => {
-                let value = eval.input(input, labels).ok()?;
+                let value = eval.passed_input(input, labels).ok()?;
                 if let Value::Reference(Reference::Field { row, field, .. }) = &*value.value
                     && !matches!(
                         child.types[child.inputs.get(&id)?.ty.0 as usize],

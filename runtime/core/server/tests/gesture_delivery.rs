@@ -465,8 +465,8 @@ export default pattern((s: PatternState<State>) => ({
     app.shutdown().await;
 }
 
-/// Only the owner of a price may read it. The row, its heading and its child stay
-/// for everyone else. The browser draws the first child, and the server the
+/// Only the owner of a price and of the note may read them. The page, the row, its
+/// heading and the children stay for everyone else. The browser draws the first child, and the server the
 /// second one, because it takes a handler.
 #[tokio::test]
 async fn a_withheld_field_leaves_the_rest_of_its_row_and_of_its_child() {
@@ -478,12 +478,17 @@ import {
 } from "@commonfabric/pattern-language";
 type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
 interface Item { name: string; price: Confidential<string, Owner> }
-interface State { items: PerSpace<Default<Item[], []>> }
+interface State {
+  items: PerSpace<Default<Item[], []>>;
+  note: PerSpace<Confidential<Default<string, "">, Owner>>;
+}
 const add = handler<void, State>((_, s) => {
   s.items.push({ name: "Pear", price: "ninety" });
+  s.note = "ninety";
 });
 const raise = handler<void, State>((_, s) => {
   for (const item of s.items) item.price = "twelve";
+  s.note = "twelve";
 });
 const Card = pattern((s: PatternState<{ name: string; price: string; TAKES }>) => ({
   [UI]: <section>
@@ -493,11 +498,16 @@ const Card = pattern((s: PatternState<{ name: string; price: string; TAKES }>) =
 const Label = pattern((s: PatternState<{ item: Item }>) => ({
   [UI]: <h3 title={s.item.price}>{s.item.name}: {s.item.price}</h3>,
 }));
+const Note = pattern((s: PatternState<{ text: string; TAKES }>) => ({
+  [UI]: <h4>Note: {s.text}</h4>,
+}));
 export default pattern((s: PatternState<State>) => ({
   [UI]: <main>
     <button onClick={add(s)}>Add</button>
     <button onClick={raise(s)}>Raise</button>
     <h2>{s.items.length} fruits</h2>
+    <p title={s.note}>{s.note}</p>
+    <Note text={s.note} GIVES />
     <ul>{s.items.map((item) => <li>
       <span>{item.name}</span><code title={item.price}>{item.price}</code>
       {isRefused(item.price) && <strong>Ask the owner</strong>}
@@ -523,7 +533,8 @@ export default pattern((s: PatternState<State>) => ({
                 assert_eq!(view.one("em").text, "Dear Pear", "{takes}");
                 assert_eq!(texts(view, "b"), [size], "{takes}");
                 assert_eq!(view.one("h3").text, format!("Pear: {shown}"), "{takes}");
-                for tag in ["code", "i"] {
+                assert_eq!(view.one("h4").text, format!("Note: {shown}"), "{takes}");
+                for tag in ["p", "code", "i"] {
                     let place = view.one(tag);
                     assert_eq!(place.text, shown, "{takes}");
                     let title = place.attributes.get("title").map(String::as_str);

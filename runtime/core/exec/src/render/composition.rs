@@ -703,7 +703,7 @@ impl Frame<'_> {
         let value = match *binding {
             Binding::Input { input } => match source.inputs.get(&input) {
                 Some(value) => value.clone(),
-                None => evaluator.input(input, self.labels)?,
+                None => evaluator.passed_input(input, self.labels)?,
             },
             Binding::Column { field } => row.ok_or(Refusal::Missing)?.field(field)?.clone(),
             Binding::Constant { constant } => evaluator.constant(constant, self.labels)?,

@@ -899,7 +899,27 @@ impl<'a> Evaluator<'a> {
             .unwrap_or_else(|| Datum::new(Value::Undefined, labels.public()));
         value.label = cfc::declare(labels, &value.label, declared)?;
         value.label = cfc::observe(labels, &value.label, &binding)?;
+        // A view goes on without an input that its reader may not read. Whether
+        // the instance is there, its label says itself (VIEW-83).
+        if self.isolated {
+            let clearance = self.session.clearance();
+            let refused = |_| Refusal::Refused;
+            if labels.can_access_id(clearance, &binding).map_err(refused)?
+                && !cfc::readable(&value, clearance, labels).map_err(refused)?
+            {
+                return cfc::withheld(&binding, self.session, labels).map_err(refused);
+            }
+        }
         Ok(with_presence(self.plan(), def.ty, value))
+    }
+
+    /// Reads an input that a view passes to its child.
+    pub fn passed_input(
+        &self,
+        id: InputId,
+        labels: &mut LabelDictionary,
+    ) -> Result<Datum, Refusal> {
+        self.as_view().input(id, labels)
     }
 
     /// Reads an input that holds a list, for a view that shows its elements.
@@ -910,6 +930,7 @@ impl<'a> Evaluator<'a> {
             Value::Array(_) => return Ok(input),
             Value::Some(list) => list.clone(),
             Value::Undefined => Datum::new(Value::Array(vec![]), input.label.clone()),
+            Value::Reason(_) => return Err(Refusal::Refused),
             _ => return Err(Refusal::InvalidInput),
         };
         list.label = cfc::observe(labels, &list.label, &input.label)?;
