@@ -68,8 +68,8 @@ pub(super) use subscription::{Fanout, Preview, Released};
 
 pub(crate) use crate::exec_core::columns::SessionColumns;
 
-/// A rule of an instance, its writer, and whether the writer's own session
-/// ran it. Work without that session can load less.
+/// A rule of an instance, the principal it runs as, and whether that
+/// principal's own session ran it. Work without that session can load less.
 pub(super) type RuleRun = (
     [u8; 32],
     RuleId,
@@ -90,11 +90,16 @@ pub(super) struct Worker {
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
+    /// The server's own session for each creator whose rules have run.
+    pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
     /// The plan and the cause that the operator was told of each failed rule.
     pub(super) failed_triggers: BTreeMap<RuleRun, (PlanHash, String)>,
     /// The rules that have no event left to send, and what can change that.
     pub(super) settled_rules: BTreeMap<event::RuleKey, event::Settled>,
-    pub(super) response_writer: Option<commonfabric_core_store::events::PrincipalId>,
+    /// Who caused the changes of a commit that no connected session makes, for
+    /// the spaces that read this one.
+    pub(super) response_writer: Option<super::routing::RuleWriter>,
+    pub(super) supplied: Arc<super::system::Supplied>,
     // Only a contiguous row batch can carry a destination check forward.
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
     assets: RefCell<Option<crate::http::RetainedPlans>>,
@@ -452,8 +457,10 @@ impl Worker {
             pages: RefCell::new(core.pages()),
             space: RefCell::new(Some(core)),
             response_writer: None,
+            supplied: policy.supplied.clone(),
             writer: Default::default(),
             issue_deadlines: Default::default(),
+            creators: Default::default(),
             failed_triggers: Default::default(),
             settled_rules: Default::default(),
             #[cfg(test)]

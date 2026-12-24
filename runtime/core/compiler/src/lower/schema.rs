@@ -14,7 +14,7 @@ pub(super) struct Row {
     /// Whether the input declares a read floor itself, for the collection of
     /// another pattern.
     input_floor: bool,
-    key: Option<Key>,
+    pub(super) key: Option<Key>,
 }
 
 pub(super) fn attribute<'a>(field: &'a Field, name: &str) -> Option<&'a Ty> {
@@ -1270,6 +1270,7 @@ impl Lower<'_, '_> {
             Ty::Array(element, _) => TypeDef::Array {
                 element: self.scalar(element)?,
             },
+            Ty::Match(groups) => return self.match_type(groups),
             Ty::Record(fields) | Ty::Headers(fields) => {
                 let mut names = Vec::with_capacity(fields.len());
                 let mut slots = Map::new();

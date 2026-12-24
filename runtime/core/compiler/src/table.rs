@@ -339,6 +339,20 @@ pub fn language() -> Table {
             },
         )]),
     );
+    members.insert(
+        "PatternContext",
+        Names::from([(
+            "time",
+            Member {
+                signature: concat!(
+                    "readonly time: ( period: ",
+                    "| { readonly minutes: number; readonly hours?: never } ",
+                    "| { readonly hours: number; readonly minutes?: never }, ) => number;"
+                ),
+                writes: false,
+            },
+        )]),
+    );
     let bind = concat!(
         "bind<const Bound extends object>( inputs: Bound & BoundInputs<Input, Bound>, ",
         "): PatternRef<Omit<Input, keyof Bound>, Output>;"
@@ -887,12 +901,7 @@ pub fn language() -> Table {
         (
             "cf-avatar",
             "CFAvatar",
-            vec![
-                ("src", "?string"),
-                ("name", "?string"),
-                ("alt", "?string"),
-                ("size", "?string"),
-            ],
+            vec![("name", "?string"), ("alt", "?string"), ("size", "?string")],
         ),
         (
             "cf-profile-badge",

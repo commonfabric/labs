@@ -19,6 +19,7 @@ use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityPattern, Label, LabelDictionary, MemoPosition, make_principal,
 };
 use commonfabric_core_verify::{InstalledPlan, verify_plan, verify_plan_with_imports};
+use std::collections::BTreeSet;
 
 #[path = "../../../compiler/tests/fixtures/composites.rs"]
 mod composites;
@@ -237,6 +238,7 @@ struct Survey {
     labels: LabelDictionary,
     root: String,
     ingress: u64,
+    viewer: &'static str,
 }
 
 fn text(s: &str) -> Value {
@@ -451,15 +453,16 @@ impl Survey {
             labels,
             root,
             ingress: 0,
+            viewer: "alice",
         }
     }
 
     fn session(&self) -> Session {
         Session::authenticated(
-            "alice".into(),
+            self.viewer.into(),
             self.labels.public(),
             Clearance::new(
-                &make_principal(0, &[Atom::User("alice".into())]),
+                &make_principal(0, &[Atom::User(self.viewer.into())]),
                 &[],
                 MemoPosition::default(),
             ),
@@ -4683,8 +4686,221 @@ fn t_label_38_neither_writer_can_commit_without_a_reviewed_event() {
     }
 }
 
+/// Who may read a text that an event holds.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Readers {
+    Everyone,
+    /// Only Carol, by the label of the event that holds the text.
+    CarolByEvent,
+    /// Only Carol, by the text's own label.
+    Carol,
+}
+
+/// Returns the texts that the events of a rule hold, each with its authors and
+/// with who may read it. `form` writes the text to send as
+/// `<<text>>`. Alice wrote the first task's text, Bob the second one's, and
+/// Carol what the conditions read, which is private to Carol.
+fn sent_texts(helper: &str, form: &str) -> BTreeSet<(String, String, Readers)> {
+    use commonfabric_core_exec::issues::Candidates;
+    let form = form
+        .replace("<<", "once(send,{text:")
+        .replace(">>", "}).pending");
+    let mut app = Survey::source(&format!(
+        r#"import {{pattern,once,handler,type PatternState}} from "@commonfabric/pattern-language";
+interface Task {{ text:string; note?:string; kind:"a"|"b"; ready:boolean }}
+interface State {{ tasks:Task[]; log:{{text:string}}[] }}
+const keep=handler<{{text:string}},State>(({{text}},s)=>{{s.log.push({{text}});}});
+{helper}
+export const Work=pattern((s:PatternState<State>)=>{{
+ const send=keep(s);
+ return {{send,out:{form}}};
+}});"#
+    ));
+    let (&id, rule) = app.plan.rules.iter().next().unwrap();
+    let query = rule.query;
+    let candidates = Candidates::new(id);
+    app.world.issues = Some(candidates.clone());
+    app.viewer = "carol";
+    let private = vec![vec![Atom::User("carol".into())]];
+    for (row, body, author) in [(1, "go", "alice"), (2, "stop", "bob")] {
+        let fields = [
+            ("text", text(body), author),
+            ("kind", Value::Enum(0), "carol"),
+            ("ready", Value::Bool(true), "carol"),
+        ]
+        .map(|(name, value, author)| {
+            let label = Label {
+                integrity: vec![IntegrityAtom::AuthoredBy {
+                    sender: author.into(),
+                    message_id: None,
+                }],
+                confidentiality: match author {
+                    "carol" => private.clone(),
+                    _ => vec![],
+                },
+            };
+            (name, Datum::new(value, app.labels.intern(label).unwrap()))
+        });
+        app.supply("tasks", row, &fields);
+    }
+    app.query(query);
+    let events = candidates.events.take();
+    let mut pending: Vec<_> = events.values().map(|(_, event)| (event, false)).collect();
+    let mut found = BTreeSet::new();
+    while let Some((datum, private_outside)) = pending.pop() {
+        let label = app.labels.resolve(&datum.label).unwrap();
+        let own = label.confidentiality() == private;
+        if let Value::Text(body) = &*datum.value {
+            let readers = match (own, private_outside) {
+                (true, _) => Readers::Carol,
+                (false, true) => Readers::CarolByEvent,
+                (false, false) => Readers::Everyone,
+            };
+            let authors: Vec<_> = label
+                .integrity()
+                .iter()
+                .filter_map(|atom| match atom {
+                    IntegrityAtom::AuthoredBy { sender, .. } => Some(sender.as_str()),
+                    _ => None,
+                })
+                .collect();
+            found.insert((
+                String::from_utf16(&body.to_utf16()).unwrap(),
+                authors.join(","),
+                readers,
+            ));
+        }
+        let inner = match &*datum.value {
+            Value::Record(fields) => fields.values().collect::<Vec<_>>(),
+            Value::Array(items) => items.iter().collect(),
+            Value::Some(inner) | Value::Union { payload: inner, .. } => vec![inner],
+            _ => vec![],
+        };
+        pending.extend(
+            inner
+                .into_iter()
+                .map(|datum| (datum, own || private_outside)),
+        );
+    }
+    found
+}
+
 #[test]
-#[ignore = "a prompt built from a row of a list loses its author, against T-EFFECT-21"]
+fn a_text_that_a_rule_passes_on_keeps_its_author() {
+    let (first, last) = (("go", "alice"), ("stop", "bob"));
+    let both = [first, last];
+    let (first, last, both) = (&[first][..], &[last][..], &both[..]);
+    use Readers::{Carol, Everyone};
+    let mut wrong = vec![];
+    for (helper, form, expected, readers) in [
+        ("", "s.tasks.map(t=><<t.text>>)", both, Everyone),
+        ("", "<<s.tasks.at(0)?.text??'none'>>", first, Everyone),
+        (
+            "",
+            "<<s.tasks.at(s.tasks.filter(t=>t.ready).length-1)?.text??'none'>>",
+            last,
+            Carol,
+        ),
+        ("", "s.tasks.map(t=><<t.ready?t.text:'none'>>)", both, Carol),
+        (
+            "",
+            "s.tasks.map(t=><<!t.ready?'none':t.text>>)",
+            both,
+            Carol,
+        ),
+        ("", "s.tasks.map(t=><<t.note??t.text>>)", both, Everyone),
+        ("", "s.tasks.map(t=><<t.note||t.text>>)", both, Everyone),
+        ("", "s.tasks.map(t=><<t.text&&t.text>>)", both, Everyone),
+        (
+            "",
+            "s.tasks.filter(t=>t.ready).map(t=><<t.text>>)",
+            both,
+            Carol,
+        ),
+        (
+            "",
+            "<<s.tasks.find(t=>t.ready)?.text??'none'>>",
+            first,
+            Carol,
+        ),
+        (
+            "",
+            "<<s.tasks.reduce((a,t)=>t.ready?t.text:a,'none')>>",
+            last,
+            Carol,
+        ),
+        (
+            "const pick=(t:Task)=>t.text;",
+            "s.tasks.map(t=><<pick(t)>>)",
+            both,
+            Everyone,
+        ),
+        (
+            "const pick=(t:Task)=>{if(t.kind==='a')return t.text;return 'none';};",
+            "s.tasks.map(t=><<pick(t)>>)",
+            both,
+            Carol,
+        ),
+        (
+            "const pick=(ts:Task[])=>{let last='none';for(const t of ts){if(t.ready)last=t.text;}return last;};",
+            "<<pick(s.tasks)>>",
+            last,
+            Carol,
+        ),
+        (
+            "const pick=(ts:Task[])=>{for(const t of ts){if(t.ready)return t.text;}return 'none';};",
+            "<<pick(s.tasks)>>",
+            first,
+            Carol,
+        ),
+        (
+            "const pick=(ts:Task[])=>{const m=new Map<string,string>();for(const t of ts)m.set(t.text,t.text);return m.get('go')??'none';};",
+            "<<pick(s.tasks)>>",
+            first,
+            Everyone,
+        ),
+        (
+            "const pick=(ts:Task[])=>{const m=new Map<string,string>();for(const t of ts)m.set(t.text,t.text);const n=ts.filter(t=>t.ready).length;return m.get(n>1?'stop':'go')??'none';};",
+            "<<pick(s.tasks)>>",
+            last,
+            Carol,
+        ),
+    ] {
+        let mut found = sent_texts(helper, form);
+        found.retain(|(_, authors, _)| !authors.is_empty());
+        let expected = expected.iter();
+        let expected = expected.map(|&(text, author)| (text.into(), author.into(), readers));
+        let expected: BTreeSet<_> = expected.collect();
+        if found != expected {
+            wrong.push(format!("{helper} {form}: {found:?}, not {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_text_that_a_rule_composes_has_no_author() {
+    use Readers::{Carol, Everyone};
+    for (form, expected, readers) in [
+        ("s.tasks.map(t=><<t.text+'!'>>)", "go!", Everyone),
+        ("s.tasks.map(t=><<`${t.text} on`>>)", "go on", Everyone),
+        ("s.tasks.map(t=><<t.text.toUpperCase()>>)", "GO", Everyone),
+        // Carol decided it and did not write it.
+        ("s.tasks.map(t=><<t.ready?'yes':'no'>>)", "yes", Carol),
+    ] {
+        let found = sent_texts("", form);
+        assert!(
+            found.contains(&(expected.into(), String::new(), readers)),
+            "{form} {found:?}"
+        );
+        assert!(
+            found.iter().all(|(_, authors, _)| authors.is_empty()),
+            "{form} {found:?}"
+        );
+    }
+}
+
+#[test]
 fn guarded_agent_preserves_only_unchanged_authored_prompt_parts() {
     use commonfabric_core_exec::issues::Candidates;
     let mut app = Survey::source(

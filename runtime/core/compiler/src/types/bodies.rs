@@ -406,7 +406,7 @@ impl<'a> Checker<'a, '_> {
         for (path, ty) in prior.facts.iter() {
             let (root, fields) = path;
             if fields.is_empty() && self.sources[root.0.as_str()].stable.contains(&root.1)
-                || self.in_event(path)
+                || self.fixed(path)
             {
                 self.flow.facts.insert(path.clone(), ty.clone());
             }

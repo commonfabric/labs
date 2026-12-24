@@ -24,6 +24,31 @@ pub fn validate_regexp(source: &[u16], flags: &[u16]) -> std::result::Result<(),
     parse_literal(source, flags).map(|_| ())
 }
 
+/// A group of a regexp that captures text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegExpGroup {
+    pub name: Option<Vec<u16>>,
+    /// Whether the group takes part in every match. Another one can be
+    /// undefined in a match, as `b` is when `/a(b)?/` matches "a".
+    pub certain: bool,
+}
+
+/// Lists the capturing groups of a valid literal, in the order of their numbers
+/// from 1.
+pub fn regexp_groups(
+    source: &[u16],
+    flags: &[u16],
+) -> std::result::Result<Vec<RegExpGroup>, Fault> {
+    let (node, _, names) = parse_literal(source, flags)?;
+    let mut certain = vec![false; names.len()];
+    node.mark_certain(&mut certain);
+    Ok(names
+        .into_iter()
+        .zip(certain)
+        .map(|(name, certain)| RegExpGroup { name, certain })
+        .collect())
+}
+
 type RegExpSearch = dyn Fn(&[u16], &mut Fuel) -> Result<Option<usize>> + Send + Sync;
 
 impl Text {
