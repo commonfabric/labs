@@ -1422,7 +1422,7 @@ pub(super) fn held_calls(
 /// and so does a read whose session ends before the event is sent. The next act
 /// or read of the same person then sends the event with the authority of its own
 /// session. `reads` tells whether an open session waits to send what its read
-/// left. Returns the depth of the event.
+/// left. Returns the depth of the event, whose pin the caller then replaces.
 fn release_pin(
     tx: &rusqlite::Transaction<'_>,
     key: &[u8],
@@ -1439,27 +1439,30 @@ fn release_pin(
         if pin.call.is_none() {
             // An older server did not take the event from a scan that had ended.
             let scans = super::application::ISSUE_SCANS.map(|scan| scan.to_le_bytes());
-            tx.execute(
+            tx.prepare_cached(
                 "DELETE FROM issue_sources WHERE target=?1 AND NOT EXISTS(
                    SELECT 1 FROM events e WHERE e.batch=source AND e.outcome IS NULL
                    AND substr(e.target,1,32)=substr(?1,1,32)
                    AND substr(e.target,33,4) IN (?2,?3))",
-                params![key, scans[0], scans[1]],
-            )?;
+            )?
+            .execute(params![key, scans[0], scans[1]])?;
         }
-        let waits = "SELECT EXISTS(SELECT 1 FROM issue_sources WHERE target=?1)
-            OR EXISTS(SELECT 1 FROM queued_issues WHERE target=?1)";
+        let mut waits = tx.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM issue_sources WHERE target=?1)
+             OR EXISTS(SELECT 1 FROM queued_issues WHERE target=?1)",
+        )?;
         // An event that this writer left is then stored as one of the new act.
         let stays = match pin.is(writer) {
             true => pin.call.is_some(),
             false => reads(&pin.writer()),
         };
-        if stays || tx.query_row(waits, [key], |r| r.get::<_, bool>(0))? {
+        if stays || waits.query_row([key], |r| r.get::<_, bool>(0))? {
             return Ok(None);
         }
-    }
-    for table in ["issue_sources", "queued_issues", "issue_writers"] {
-        tx.execute(&format!("DELETE FROM {table} WHERE target=?"), [key])?;
+    } else {
+        for table in ["issue_sources", "queued_issues"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE target=?"), [key])?;
+        }
     }
     Ok(Some(pin.depth))
 }
@@ -1477,41 +1480,42 @@ pub(super) fn issue_writers(
 ) -> HostResult<Vec<(IssueWriter, bool)>> {
     let mut connection = space_writer(database)?;
     let tx = connection.transaction()?;
+    // A read can leave many events, and each later read of the same session finds
+    // them again. The pin of such an event is already the one of this writer.
+    let mut set_pin = tx.prepare_cached(
+        "INSERT INTO issue_writers VALUES(?1,?2) ON CONFLICT(target)
+         DO UPDATE SET writer=excluded.writer WHERE ?3 AND writer<>excluded.writer",
+    )?;
+    let mut hold_batch = tx.prepare_cached("INSERT OR IGNORE INTO issue_sources VALUES(?,?)")?;
+    let mut hold_cause = tx.prepare_cached("INSERT INTO queued_issues VALUES(?,?,?,?,?)")?;
+    // Even the same principal can have several cuts in flight. A
+    // response scan cannot take ownership of an earlier rule cause.
+    let mut get_pin = tx.prepare_cached(
+        "SELECT writer,
+            NOT EXISTS(SELECT 1 FROM issue_sources WHERE target=?1 AND source IS NOT ?2)
+            AND NOT EXISTS(SELECT 1 FROM queued_issues WHERE target=?1 AND cause IS NOT ?3)
+         FROM issue_writers WHERE target=?1",
+    )?;
     let mut writers = Vec::new();
     for (target, call) in targets {
         let key = target.encode();
         let released = release_pin(&tx, &key, (writer, creator), &reads)?;
+        let free = released.is_some();
         let pin = IssueWriter::new(writer, released.unwrap_or(depth), creator, call);
-        if tx.execute(
-            "INSERT OR IGNORE INTO issue_writers VALUES(?,?)",
-            params![key, rmp_serde::to_vec(&pin)?],
-        )? == 1
-        {
+        if set_pin.execute(params![key, rmp_serde::to_vec(&pin)?, free])? == 1 || free {
             if let Some(batch) = batch {
-                tx.execute(
-                    "INSERT OR IGNORE INTO issue_sources VALUES(?,?)",
-                    params![key, batch],
-                )?;
+                hold_batch.execute(params![key, batch])?;
             }
             if let Some(id) = cause {
-                tx.execute(
-                    "INSERT INTO queued_issues VALUES(?,?,?,?,?)",
-                    params![key, id, target.instance, target.handler, target.owning_row],
-                )?;
+                let row = params![key, id, target.instance, target.handler, target.owning_row];
+                hold_cause.execute(row)?;
             }
         }
-        // Even the same principal can have several cuts in flight. A
-        // response scan cannot take ownership of an earlier rule cause.
-        let (stored, owns): (Vec<u8>, bool) = tx.query_row(
-            "SELECT writer,
-                NOT EXISTS(SELECT 1 FROM issue_sources WHERE target=?1 AND source IS NOT ?2)
-                AND NOT EXISTS(SELECT 1 FROM queued_issues WHERE target=?1 AND cause IS NOT ?3)
-             FROM issue_writers WHERE target=?1",
-            params![key, batch, cause],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let (stored, owns): (Vec<u8>, bool) =
+            get_pin.query_row(params![key, batch, cause], |r| Ok((r.get(0)?, r.get(1)?)))?;
         writers.push((rmp_serde::from_slice(&stored)?, owns));
     }
+    drop((set_pin, hold_batch, hold_cause, get_pin));
     tx.commit()?;
     Ok(writers)
 }
