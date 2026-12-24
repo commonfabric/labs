@@ -4,7 +4,7 @@
 
 use commonfabric_core_ir::{identity::Id, plan::RelationId};
 use commonfabric_core_store::{
-    binding::{Result, Store, Writer},
+    binding::{Result, Snapshot, Store, Writer},
     kept::{Definition, Element},
     schema::{RelationKey, Value},
 };
@@ -61,12 +61,14 @@ pub(super) fn publish(w: &Writer<'_>, number: u32, rows: Rows) -> Result<()> {
 }
 
 pub(super) fn get(store: &Store, number: u32, id: [u8; 32]) -> Result<Option<Element>> {
+    store.read(|s| get_in(s, number, id))
+}
+
+pub(super) fn get_in(s: &Snapshot<'_>, number: u32, id: [u8; 32]) -> Result<Option<Element>> {
     let def = definition(number);
-    store.read(|s| {
-        if s.kept_ready(&def)? {
-            s.kept_get(&def, Id::from_bytes(id))
-        } else {
-            Ok(None)
-        }
-    })
+    if s.kept_ready(&def)? {
+        s.kept_get(&def, Id::from_bytes(id))
+    } else {
+        Ok(None)
+    }
 }

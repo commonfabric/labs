@@ -385,6 +385,10 @@ impl<'a> PlanSchema<'a> {
         if hash != expected {
             return Err(PlanRejection::HashMismatch);
         }
+        #[cfg(feature = "measure")]
+        if UNDECLARED.lock().expect("refused plans").contains(&hash) {
+            return Err(PlanRejection::SizeLimit);
+        }
         let budget = schema::Budget::default();
         check_sections(plan, imports, &budget, true)
             .map_err(|failure| budget.rejection(failure))?;
@@ -547,6 +551,33 @@ impl<'a> VerifiedPlan<'a> {
     }
 }
 
+/// An owned plan that passed the checks for a stored predecessor, which leave
+/// out some that a running plan must pass. It has no way to run, so it can
+/// stand for a plan that this build refuses.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct StoredPlan {
+    plan: ExecutablePlan,
+    hash: PlanHash,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StoredPlan {
+    /// Decodes a stored frame and checks its hash and declarations.
+    pub fn read(bytes: &[u8], expected: PlanHash, imports: &[&StoredPlan]) -> Admission<Self> {
+        let (plan, hash) = decode_hashed_executable(bytes).map_err(|error| error.rule)?;
+        let imports = imports.iter().map(|p| (p.hash, &p.plan)).collect();
+        PlanSchema::stored_schema(&plan, expected, imports)?;
+        Ok(Self { plan, hash })
+    }
+
+    pub fn schema(&self) -> PlanSchema<'_> {
+        PlanSchema {
+            plan: &self.plan,
+            hash: self.hash,
+        }
+    }
+}
+
 /// An owned executable plan admitted against a supplied content hash.
 #[derive(Debug)]
 pub struct InstalledPlan {
@@ -586,7 +617,7 @@ impl InstalledPlan {
         if hash != expected {
             return Err(PlanRejection::HashMismatch);
         }
-        let checks = Checks::Owned(check_plan(&plan, imports)?);
+        let checks = Checks::Owned(check_plan(&plan, hash, imports)?);
         Ok(Self { plan, hash, checks })
     }
 
@@ -691,14 +722,33 @@ pub fn verify_plan_with_imports<'a>(
     imports: &[&InstalledPlan],
 ) -> Admission<VerifiedPlan<'a>> {
     let hash = executable_hash(plan)?;
-    let checks = Checks::Owned(check_plan(plan, imports)?);
+    let checks = Checks::Owned(check_plan(plan, hash, imports)?);
     Ok(VerifiedPlan {
         schema: PlanSchema { plan, hash },
         checks,
     })
 }
 
-fn check_plan(plan: &ExecutablePlan, imports: &[&InstalledPlan]) -> Admission<Artifacts> {
+/// Plans that a test has this build refuse, as a build with a stricter rule
+/// would. A stored plan still supplies its declarations to an upgrade.
+#[cfg(feature = "measure")]
+pub static REFUSED: std::sync::Mutex<std::collections::BTreeSet<PlanHash>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Plans whose declarations a test has this build refuse as well.
+#[cfg(feature = "measure")]
+pub static UNDECLARED: std::sync::Mutex<std::collections::BTreeSet<PlanHash>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn check_plan(
+    plan: &ExecutablePlan,
+    #[cfg_attr(not(feature = "measure"), expect(unused_variables))] hash: PlanHash,
+    imports: &[&InstalledPlan],
+) -> Admission<Artifacts> {
+    #[cfg(feature = "measure")]
+    if REFUSED.lock().expect("refused plans").contains(&hash) {
+        return Err(PlanRejection::SizeLimit);
+    }
     let budget = schema::Budget::default();
     check_sections(plan, installed_schemas(imports), &budget, false)
         .map_err(|failure| budget.rejection(failure))
