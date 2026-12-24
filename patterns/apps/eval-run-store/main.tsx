@@ -158,13 +158,11 @@ function escapeMarkdownText(raw: string): string {
 
 function pillStyle(passed: number, failed: number): string {
   const base =
-    "display:inline-flex;align-items:center;padding:3px 10px;border-radius:9999px;font-size:0.85rem;font-weight:600;white-space:nowrap;border:1px solid var(--cf-theme-border, currentColor);";
+    "display:inline-flex;align-items:center;padding:3px 10px;border-radius:9999px;font-size:0.85rem;font-weight:600;white-space:nowrap;border-width:1px;border-style:solid;border-color:var(--cf-theme-border);background-color:var(--cf-theme-surface-muted);";
   if (failed === 0 && passed > 0) {
-    return base +
-      "background-color:var(--cf-theme-surface-muted, transparent);color:var(--cf-theme-success, var(--cf-theme-text, inherit));";
+    return base + "color:var(--cf-theme-success);";
   }
-  return base +
-    "background-color:var(--cf-theme-surface-muted, transparent);color:var(--cf-theme-warning, var(--cf-theme-text, inherit));";
+  return base + "color:var(--cf-theme-warning);";
 }
 
 const recordRunHandler = handler<RecordRunEvent, EvalRunStoreState>(
