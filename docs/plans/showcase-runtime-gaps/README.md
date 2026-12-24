@@ -31,7 +31,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 26 | A button in another view can use an action that also writes a tab value | SHOW-4 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | after its work on SIDE-31; decided: the value belongs to the tab in which the button is pressed; still broken after #10874 |
 | 27 | A refused press leaves the page as it is | SHOW-32 | | | ☐ | | | ☐ | ☐ | not started; happens in every run of the script |
 | 28 | A row that uses many shared values is not refused as too large | SHOW-45 | session of #10885 | | ☐ | | | ☐ | ☐ | asked on 23 December; since #10885, not #10882 |
-| 29 | A list that uses an unavailable value is missing only at its own place | SHOW-46 | | | ☐ | | | ☐ | ☐ | free; after item 23, before item 24. Found by the builder |
+| 29 | A list that uses an unavailable value is missing only at its own place | SHOW-46 | Showcase builder | `claude/showcase-list-unavailable` | ☐ | | | ☐ | ☐ | reproduced with a wish that does not fit; on top of #11056; before item 24 |
 
 ### Items that already have an owner
 
@@ -568,6 +568,8 @@ It is not the work limit of #10882. The most that a finished showcase uses of th
 ### 29. A list that uses an unavailable value is missing only at its own place
 
 Test pattern: [`cases/29-list-with-unavailable`](cases/29-list-with-unavailable).
+
+**Files:** `exec/src/eval/query.rs`, `exec/src/eval/member.rs`, `exec/tests/execution/failures.rs` and `wishes.rs`.
 
 **Fault.** `s.saved.filter((r) => r.note === s.profile?.name).map(…)` takes the whole page away when `s.profile` is
 unavailable. The list is a query of its own, and a query without one of its inputs ends the view. This holds for every
