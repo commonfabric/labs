@@ -61,8 +61,14 @@ async fn read(
             }
             stream.write_all(reply).await.unwrap();
         }
+        std::future::pending().await
     };
-    let (result, ()) = tokio::join!(picture(&stub, URL, max, Arc::new(())), serve);
+    // The host stops once the client has its result, so that a client that
+    // fails before it connects does not leave the host waiting.
+    let result = tokio::select! {
+        result = picture(&stub, URL, max, Arc::new(())) => result,
+        never = serve => never,
+    };
     let connects = stub.connects.lock().unwrap().len();
     (result, connects)
 }

@@ -92,7 +92,9 @@ A person's session can instead send `{"address":"https://…"}` to
 server downloads a PNG, JPEG, GIF or WebP picture of at most `max_file_bytes`
 from that address and returns the receipt of an upload. It connects only to
 public addresses, also after a redirect, and sends no cookie, credential or
-referrer. A host with no direct route to the internet answers 422, since the
+referrer. An address that is malformed or not public, more than five redirects,
+a host that does not answer within 30 seconds, and a reply with an error status
+all get 422. A host with no direct route to the internet answers 422, since the
 server uses no proxy.
 
 | Status | Meaning                                                                        |
@@ -102,7 +104,7 @@ server uses no proxy.
 | 403    | Uploads are off, the role is below `writer`, or the session acts for a person. |
 | 413    | The picture is larger than `max_file_bytes`.                                   |
 | 415    | The reply is not a picture of a listed type.                                   |
-| 422    | The address is not public or could not be loaded within 30 seconds.            |
+| 422    | No picture came from the address. The answer does not say why.                 |
 | 429    | The person's quota is used, a download for them is running, or 16 are in all.  |
 | 503    | The space is busy. Repeat the request.                                         |
 
