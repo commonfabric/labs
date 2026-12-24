@@ -786,10 +786,11 @@ impl BrowserBindings {
     }
 
     /// Loads the state of this space's instances that references of these
-    /// pages can lead to, if the pages show values of other instances. A projection reads an ordinary list from the store,
-    /// but only the image completes inputs and personal or collaborative
-    /// fields. An instance of any accepted pattern can be the next target, if
-    /// its plan is the one that this engine holds for its lineage.
+    /// pages can lead to, for the pages that show a value of another instance.
+    /// A projection reads an ordinary list from the store, but only the image
+    /// completes inputs and personal or collaborative fields. An instance of any
+    /// accepted pattern can be the next target, if its plan is the one that this
+    /// engine holds for its lineage.
     pub(super) fn promote_neighbors<'a>(
         &self,
         image: &mut MemoryImage,
