@@ -1,7 +1,10 @@
 //! Directory instances opened by browser clients in a space with multiple bindings.
 
 use super::*;
-use super::{cross_space_verbs::refused, observations::created};
+use super::{
+    cross_space_verbs::{holds, refused},
+    observations::created,
+};
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::{
     identity::Id,
@@ -1316,6 +1319,72 @@ pub(super) async fn link(
         event(target, n, SpaceVerbId::Instantiate, args, None),
     )
     .await
+}
+
+/// A handler gives the scoped fields of a new row their values with the row.
+#[tokio::test]
+async fn a_new_row_keeps_the_scoped_fields_that_its_caller_gave() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 10, grant).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Confidential,type CurrentPrincipal,type Default,type PerUser,type PerSession,UI} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T, readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+type Item = {title:string;note:PerUser<Default<string,"nothing">>;draft:PerSession<Default<string,"empty">>;
+    secret:PerUser<Private<Default<string,"unset">>>};
+type State = {items:Default<Item[],[]>;own:PerUser<Private<Default<string,"secret">>>;copy:Default<string,"none">};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"item",note:"given",draft:"typed"});});
+const reveal = handler<void,State>((_,s)=>{s.items.push({title:"item",secret:s.own});});
+const keep = handler<void,State>((_,s)=>{for(const item of s.items) item.secret=s.own;});
+const publish = handler<void,State>((_,s)=>{for(const item of s.items) s.copy=item.secret;});
+const again = handler<void,State>((_,s)=>{
+    s.items.push({title:"item",note:"first"});
+    for(const item of s.items) item.note="second try";
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), reveal:reveal(s), keep:keep(s), publish:publish(s), again:again(s), secrets:s.items.map(item=>({secret:item.secret})),
+    notes:s.items.map(item=>({note:item.note,draft:item.draft})),
+    [UI]: <div>{s.items.map(item=><p>{item.note}{item.draft}</p>)}</div>
+}));
+"#;
+    let page = pattern(&mut owner, target, source, 1).await;
+    let app = instance(&mut owner, target, &page, 2, &[]).await;
+    invoke_unit(&mut owner, app, "add", 3).await;
+    let notes = page.views.active["entry#Page.notes"];
+    let own = rows(&mut owner, app, notes, None).await;
+    assert!(holds(&own, "given") && holds(&own, "typed"));
+    let other_tab = shows(open(&server, 1, app, &page).await, "given");
+    assert_value(&other_tab.rows, text("empty"));
+    let other_person = shows(open(&server, 2, app, &page).await, "nothing");
+    assert_value(&other_person.rows, text("empty"));
+
+    // Everyone would see that the new row exists, so it can hold no private
+    // value from the start. A later assignment keeps the value's label.
+    let refuse = async |owner: &mut Socket, name, nonce| {
+        let event = unit_event(owner, app, name, nonce).await;
+        let frame = invoke(owner, event).await;
+        let class = refused(&frame.replies[0].kind);
+        assert_eq!(class, Some(ReasonClass::Policy), "{name}");
+    };
+    refuse(&mut owner, "reveal", 4).await;
+    invoke_unit(&mut owner, app, "keep", 5).await;
+    let secrets = page.views.active["entry#Page.secrets"];
+    let mut other = server.connect(2).await;
+    let mine = rows(&mut owner, app, secrets, None).await;
+    assert!(holds(&mine, "secret"));
+    let others = rows(&mut other, app, secrets, None).await;
+    assert!(!holds(&others, "secret"));
+    refuse(&mut owner, "publish", 6).await;
+
+    // An assignment in the same event replaces the value given at the start.
+    invoke_unit(&mut owner, app, "again", 7).await;
+    let mine = rows(&mut owner, app, notes, None).await;
+    assert!(holds(&mine, "second try") && !holds(&mine, "first"));
+    let others = rows(&mut other, app, notes, None).await;
+    assert!(holds(&others, "nothing") && !holds(&others, "second try"));
+    server.stop().await;
 }
 
 const SPACE_WISH: &str = r#"
