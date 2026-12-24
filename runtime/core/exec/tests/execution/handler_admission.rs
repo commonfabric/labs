@@ -337,15 +337,14 @@ export const Card = pattern((s: PatternState<{ info: Info }>) => ({
   [UI]: <p>{s.info.grid.length}</p>,
 }));
 type CardRef = InstanceRef<{ count: number }>;
-type State = { cards: Default<{ card: CardRef }[], []> };
-const add = handler<{ text: string }, State>(({ text }, s) => {
+type State = { made: Default<number, 0> };
+const add = handler<{ text: string }, State>(({ text }, _s) => {
   const row: string[] = [];
   const grid: string[][] = [row];
   BODY
   const card: CardRef = Card({ info });
-  s.cards.push({ card });
 });
-export default pattern((s: PatternState<State>) => ({ add: add(s), count: s.cards.length }));
+export default pattern((s: PatternState<State>) => ({ add: add(s), made: s.made }));
 "#;
         let compiled = compile_pattern(&source.replace("BODY", body));
         let [child] = compiled.links.as_slice() else {
@@ -368,6 +367,21 @@ export default pattern((s: PatternState<State>) => ({ add: add(s), count: s.card
             &mut world,
         )
         .unwrap();
+        // The host sets this ceiling.
+        let &site = plan.sub_plans.keys().next().unwrap();
+        let (ceiling, integrity) = (labels.public(), None);
+        let policy = WritePolicy {
+            ceiling: ceiling.clone(),
+            integrity: None,
+        };
+        world
+            .destinations
+            .insert(Destination::Instance(site), policy);
+        let mut reference = oracle_world(&world);
+        reference.destinations.insert(
+            oracle::Destination::Instance(site),
+            oracle::WritePolicy { ceiling, integrity },
+        );
         let viewer = session(&labels, "alice", 0);
         let identity = SpaceIdentity::new(&[2; 32]);
         let (bindings, authority) = Default::default();
@@ -389,7 +403,7 @@ export default pattern((s: PatternState<State>) => ({ add: add(s), count: s.card
         let environment = Environment {
             delegate: None,
             origin: Default::default(),
-            world: &oracle_world(&world),
+            world: &reference,
             clearance: viewer.clearance(),
             reader: None,
             library: &BTreeMap::new(),
@@ -405,28 +419,39 @@ export default pattern((s: PatternState<State>) => ({ add: add(s), count: s.card
             .unwrap();
         assert_eq!(run.fuel_used, expected.fuel_used, "{body}");
 
-        // The host takes a creation only if these three labels are public.
-        let created = run.changes.iter().find_map(|staged| match &staged.change {
-            commonfabric_core_exec::runtime::Change::CreateInstance { target, instance } => {
-                Some((target, [&staged.label, &target.label, &instance.label]))
-            }
-            _ => None,
-        });
-        let created = created
-            .filter(|(_, own)| own.iter().all(|label| labels.is_public(label)))
-            .map(|(target, _)| target);
-        assert_eq!(created.is_some(), public, "{body}");
-        if let Some(target) = created {
-            let whole = target.joined_label(&mut labels).unwrap();
-            assert!(labels.is_public(&whole), "{body}");
+        if !public {
+            let fault = run.result.unwrap_err().fault;
+            assert!(matches!(fault, RunFault::WriteRefused(_)), "{body}");
+            let fault = expected.result.unwrap_err().fault;
+            let refused = matches!(fault, oracle::RunFault::WriteRefused(_));
+            assert!(refused, "{body}");
+            continue;
         }
-        let expected = expected.changes.iter().any(|staged| {
-            matches!(&staged.change, oracle::Change::CreateInstance { target, instance }
-                if [&staged.label, &target.label, &instance.label]
-                    .iter()
-                    .all(|label| labels.is_public(label)))
-        });
-        assert_eq!(expected, public, "{body}");
+        run.result.expect(body);
+        expected.result.expect(body);
+
+        // The host takes a creation only if these labels are public.
+        let [staged] = run.changes.as_slice() else {
+            panic!("expected one change: {body}")
+        };
+        let commonfabric_core_exec::runtime::Change::CreateInstance { target, instance } =
+            &staged.change
+        else {
+            panic!("expected a creation: {body}")
+        };
+        let whole = target.joined_label(&mut labels).unwrap();
+        for label in [&staged.label, &whole, &instance.label] {
+            assert!(labels.is_public(label), "{body}");
+        }
+        let [staged] = expected.changes.as_slice() else {
+            panic!("expected one change: {body}")
+        };
+        let oracle::Change::CreateInstance { target, instance } = &staged.change else {
+            panic!("expected a creation: {body}")
+        };
+        for label in [&staged.label, &target.label, &instance.label] {
+            assert!(labels.is_public(label), "{body}");
+        }
     }
 }
 

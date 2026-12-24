@@ -701,6 +701,36 @@ mod tests {
         assert!(labels.is_public(&value));
     }
 
+    #[test]
+    fn a_container_keeps_the_evidence_of_what_is_added_and_none_of_its_readers() {
+        use crate::IntegrityAtom::PolicyCertified;
+        let mut labels = LabelDictionary::new();
+        let certified = |policy: &str| PolicyCertified {
+            policy_id: policy.into(),
+            enforcer: None,
+        };
+        let shared = certified("shared");
+        let list = Label {
+            integrity: vec![shared.clone(), certified("list")],
+            ..readers(&[Atom::User("did:alice".into())])
+        };
+        let list = labels.intern(list).unwrap();
+        let added = Label {
+            integrity: vec![shared.clone(), certified("added")],
+            ..readers(&[Atom::User("did:bob".into())])
+        };
+        let added = labels.intern(added).unwrap();
+
+        let kept = labels.shared_integrity(&list, &added).unwrap();
+        let readers = labels.resolve(&list).unwrap().confidentiality().to_vec();
+        let kept = labels.resolve(&kept).unwrap();
+        assert_eq!(kept.confidentiality(), readers);
+        assert_eq!(kept.integrity(), [shared]);
+
+        let public = labels.public();
+        assert_eq!(labels.shared_integrity(&public, &added), Ok(public));
+    }
+
     fn readers(facts: &[Atom]) -> Label {
         Label {
             confidentiality: vec![facts.to_vec()],

@@ -686,6 +686,57 @@ fn a_lookup_has_the_label_of_the_value_it_looks_up() {
     }
 }
 
+/// Which rows match is as private as what was pushed into the list that they
+/// are compared with. The number of its elements stays public (LABEL-117).
+#[test]
+fn a_comparison_with_a_list_has_the_labels_of_its_elements() {
+    for (body, private) in [
+        (
+            "return s.tasks.filter((t) => own.includes(t.name)).length;",
+            true,
+        ),
+        (
+            "return s.tasks.filter((t) => own.some((name) => name === t.name)).length;",
+            true,
+        ),
+        (
+            "return s.tasks.find((t) => own.includes(t.name)) === undefined ? 0 : 1;",
+            true,
+        ),
+        (
+            "const first = own[0] ?? ''; return s.tasks.filter((t) => t.name === first).length;",
+            true,
+        ),
+        (
+            "return s.tasks.filter((t) => t.number < own.length).length;",
+            false,
+        ),
+    ] {
+        let handler =
+            format!("({{ key }}, s) => {{ const own: string[] = []; own.push(key.name); {body} }}");
+        let mut lookup = Lookup::new("{ name: string }", &handler, 8);
+        let label = Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        };
+        let secret = lookup.labels.intern(label).unwrap();
+        let name = Datum::new(text("t", FOUND), secret.clone());
+        let sent = Value::Record([(0, name)].into());
+        let run = lookup.run(sent.clone());
+        let result = run.result.unwrap();
+        let label = if private {
+            secret
+        } else {
+            lookup.labels.public()
+        };
+        assert_eq!(*result.value, Value::Number(Number::new(1.)), "{body}");
+        assert_eq!(result.label, label, "{body}");
+        let expected = lookup.expected(sent).result;
+        let expected = expected.unwrap_or_else(|e| panic!("{body}: {e:?}"));
+        assert_eq!(oracle_value(&result), expected, "{body}");
+    }
+}
+
 #[test]
 fn a_lookup_reads_its_value_first_and_fails_when_that_row_is_gone() {
     for test in BY_FIELD {

@@ -442,8 +442,12 @@ the meaning. In summary:
     an argument of an event, and an argument of a new instance. An array inside
     a record counts with what it holds then, not with what it held when the
     record was made.
+  - What a view shows has the label of everything that was read for it, not only
+    of its result. A page that counts such an array is still refused for a
+    person who may not read an element.
   - A value that is too deep to go into another fails with the label of
-    everything in it.
+    everything in it and of everything that the function has read. An element
+    that `pop` or `shift` took away still counts toward the depth.
   - A value that is added takes away the container's own integrity that it does
     not have too.
   - CFC §8.5.6.1 keeps the confidentiality of a container's members apart from

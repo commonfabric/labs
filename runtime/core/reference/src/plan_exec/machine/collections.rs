@@ -593,8 +593,7 @@ impl Machine<'_, '_, '_> {
             return Err(RunFault::ResourceLimit.into());
         }
         if !child.fits_child() {
-            self.inspect(child, true)?;
-            return Err(RunFault::ResourceLimit.into());
+            return self.too_deep(child);
         }
         let (old, width) = match &*local.datum.value {
             Value::Array(v) | Value::Set(v) => (v.len(), 64),

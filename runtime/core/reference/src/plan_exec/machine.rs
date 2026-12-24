@@ -314,25 +314,7 @@ impl<'p> Machine<'p, '_, '_> {
             datum.label = self.labels.observe(&current.label, &datum.label)?;
         }
         self.operand(&datum.label)?;
-        if !datum.fits_child() {
-            self.measure(&mut datum)?;
-        }
         Ok(datum)
-    }
-
-    /// Measures a value whose recorded height is the largest there can be. The
-    /// record can still count an element that is gone.
-    fn measure(&mut self, value: &mut Datum) -> Step<()> {
-        let mut height = 0;
-        let mut parts = vec![(&*value, 0)];
-        while let Some((part, depth)) = parts.pop() {
-            self.observe(&part.label)?;
-            self.charge(1)?;
-            height = height.max(depth);
-            parts.extend(part.children().map(|child| (child, depth + 1)));
-        }
-        value.set_height(height);
-        Ok(())
     }
 
     fn arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
@@ -424,13 +406,19 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(())
     }
 
+    /// Refuses to put `child` into another value. What is nested in it decided
+    /// its depth, or an element that is gone again, which the run has read.
+    fn too_deep(&mut self, child: &Datum) -> Step<()> {
+        if let Some(seen) = self.fuel_label.clone() {
+            self.operand(&seen)?;
+        }
+        self.inspect(child, true)?;
+        Err(RunFault::ResourceLimit.into())
+    }
+
     fn allocate_value(&mut self, value: &Value) -> Step<()> {
-        if value.exceeds_depth() {
-            // Every value nested in the child can have decided its depth.
-            for child in value.children().filter(|child| !child.fits_child()) {
-                self.inspect(child, true)?;
-            }
-            return Err(RunFault::ResourceLimit.into());
+        if let Some(child) = value.children().find(|child| !child.fits_child()) {
+            return self.too_deep(child);
         }
         self.allocate(value.allocation_bytes())
     }

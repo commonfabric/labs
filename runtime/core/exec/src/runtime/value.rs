@@ -286,10 +286,6 @@ impl Datum {
         self.height < commonfabric_core_oplib::collections::MAX_DEPTH
     }
 
-    pub(super) fn set_height(&mut self, height: usize) {
-        self.height = height;
-    }
-
     pub(super) fn refresh_shape(&mut self) {
         (self.height, self.nested_aliases) = self.value.shape();
     }
@@ -450,12 +446,6 @@ impl Value {
                 }
             }
         }
-    }
-
-    /// Bounds the height of newly assembled trees before they can be nested again.
-    pub(super) fn exceeds_depth(&self) -> bool {
-        self.children()
-            .any(|child| child.height >= commonfabric_core_oplib::collections::MAX_DEPTH)
     }
 }
 

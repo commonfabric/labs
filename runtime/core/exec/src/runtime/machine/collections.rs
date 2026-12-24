@@ -710,8 +710,7 @@ impl Machine<'_, '_, '_> {
             return Err(Failure::elements());
         }
         if !child.fits_child() {
-            self.inspect(child, false)?;
-            return Err(Failure::value_depth());
+            return self.too_deep(child);
         }
         let (old, width) = match &*local.datum.value {
             Value::Array(v) | Value::Set(v) => (v.len(), 64),

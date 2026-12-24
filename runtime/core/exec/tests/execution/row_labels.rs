@@ -783,7 +783,8 @@ fn a_nested_element_decides_whether_a_value_is_too_deep() {
         let first = format!("const a0 = {inner};");
         (1..=levels).fold(first, |all, i| format!("{all} const a{i} = [a{}];", i - 1))
     };
-    // Each has a text of one character 33 levels deep, or an empty array 32.
+    // Each has a text of one character 33 levels deep, or an empty array 32. In
+    // the second, `pop` takes the text away, but its depth still counts.
     let bodies = [
         format!("{} return a32.length;", nested(r#"text.split("")"#, 32)),
         format!(
@@ -796,7 +797,7 @@ fn a_nested_element_decides_whether_a_value_is_too_deep() {
         (&bodies[0], "", true),
         (&bodies[0], "a", false),
         (&bodies[1], "", true),
-        (&bodies[1], "a", true),
+        (&bodies[1], "a", false),
     ] {
         let mut app = super::json::App::new(&format!(
             "import {{ handler, pattern, type Default, type PatternState }}
