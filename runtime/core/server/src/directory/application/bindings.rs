@@ -27,8 +27,7 @@ use std::{
 pub(in crate::directory) struct Ui {
     pub(super) inputs: Option<Vec<[u32; 3]>>,
     pub(super) edits: std::cell::RefCell<Controls>,
-    /// What the last run leaves in the tab of its event, if the browser
-    /// cannot compute it (CLIENT-54).
+    /// What the last run leaves in the tab of its event (CLIENT-54).
     pub(super) returned: std::cell::RefCell<Option<Vec<(FieldUse, views::Field)>>>,
 }
 
@@ -564,12 +563,18 @@ pub(super) fn collection<'a>(
                             let mut data = execution
                                 .project_for(principal, Some(peer), row.instance, &child, false)
                                 .ok_or_else(unavailable)?;
-                            let checked;
-                            let verified = match asset {
-                                Some(asset) => asset.verified(),
-                                None => {
-                                    checked = child.checked().ok_or_else(unavailable)?;
+                            let (checked, linked);
+                            let verified = match (asset, child.checked()) {
+                                (Some(asset), _) => asset.verified(),
+                                (None, Some(plan)) => {
+                                    checked = plan;
                                     checked.verified()
+                                }
+                                (None, None) => {
+                                    let assets = live.application.assets(store, child.hash);
+                                    linked = assets.map_err(|_| unavailable())?;
+                                    let root = linked.root(child.hash);
+                                    root.ok_or_else(unavailable)?.verified()
                                 }
                             };
                             let (session, _) = data
@@ -1758,7 +1763,7 @@ impl Browser {
                         bytes: encode_executable(code).ok()?,
                     });
                 }
-                if installed.branch.is_none() && !plan.sub_plans.is_empty() {
+                if !plan.sub_plans.is_empty() {
                     for link in code.sub_plans.values() {
                         if let SubPlanTarget::Plan { hash } = link.target {
                             pending.push((
