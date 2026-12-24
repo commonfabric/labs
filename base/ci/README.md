@@ -173,22 +173,25 @@ tests: a repository whose libraries hold doctests runs `cargo test --doc` as a
 check.
 
 A batch of such a suite is one run of the driver `src/cargo/run.ts`. It builds
-the batch's targets with one `cargo test --no-run --no-fail-fast` that selects
-every package of the suite and turns on its features, so that every batch
-resolves its tests' features alike and reuses one set of dependency builds. A
-`cargo build` step takes only the suite's `cargoArgs`, and its own arguments
-choose what it builds. Cargo chooses targets by kind and name across the
-packages it selects, so a batch also builds, without running them, the other
-packages' targets of the kinds it chose, such as every library's tests where it
-runs one. A target Cargo built no binary for fails with the compiler's errors in
-it, or with every error of the build where none was in the target itself. It
-asks each test binary for its tests with `--list`, records each test the skip
-list names as skipped, and runs every other test in a process of its own, from
-its package's directory, with the variables and library search path `cargo test`
-would give it, in the order the run's seed shuffles them into and one for each
-processor at a time (`jobs` sets another number). Each result is in the spool as
-soon as its test ends. Where the batch measures a member, the driver builds the
-workspace's own crates with `-C instrument-coverage` through a
+the batch's targets with one `cargo test --no-run --no-fail-fast --workspace`
+that turns on the suite's features. A `cargo build` step selects the whole
+workspace too, takes the suite's `cargoArgs`, and builds the binaries it names.
+Cargo resolves features over the packages a command selects, so selecting the
+whole workspace makes a batch's test build resolve features as
+`cargo test --workspace` does, plus the suite's own features, and makes its
+build steps resolve them as a plain `cargo build --workspace` does. A batch then
+reuses what those commands and every other batch built. Cargo chooses targets by
+kind and name across the packages it selects, so a batch also builds, without
+running them, the other packages' targets of the kinds it chose, such as every
+library's tests where it runs one. A target Cargo built no binary for fails with
+the compiler's errors in it, or with every error of the build where none was in
+the target itself. It asks each test binary for its tests with `--list`, records
+each test the skip list names as skipped, and runs every other test in a process
+of its own, from its package's directory, with the variables and library search
+path `cargo test` would give it, in the order the run's seed shuffles them into
+and one for each processor at a time (`jobs` sets another number). Each result
+is in the spool as soon as its test ends. Where the batch measures a member, the
+driver builds the workspace's own crates with `-C instrument-coverage` through a
 `RUSTC_WORKSPACE_WRAPPER` kept in the workspace's target directory, so the
 dependencies are the ones an uninstrumented build uses and both builds stay
 cached side by side. It then writes an LCOV report of the member's measured

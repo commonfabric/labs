@@ -21,6 +21,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A lock keeps its number for the input of a response.",
     "A derived value can read the start of a period with `time`.",
     "A function in a pattern body takes only the context values that it uses.",
+    "A child cannot take a list whose rows have no fields and no `interface`.",
     "The lock names requests and applied references by what holds them.",
 ];
 

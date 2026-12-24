@@ -2669,8 +2669,6 @@ describe("host", () => {
           "run",
           "--locked",
           "-q",
-          "-p",
-          "commonfabric-core-abi",
           "--example",
           "browser_vectors",
         ),

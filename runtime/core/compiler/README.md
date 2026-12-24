@@ -11,7 +11,7 @@ frames.
 From `runtime/core`, run the compiler on a trusted local entry.
 
 ```sh
-cargo run --offline -p commonfabric-core-compiler --bin commonfabric-compiler -- \
+cargo run --offline --bin commonfabric-compiler -- \
   --compile compiler/tests/fixtures/tasting.tsx \
   --out-dir /tmp/tasting
 ```
@@ -345,11 +345,10 @@ applications.
 
 ## Survey coverage
 
-Run `cargo test --offline -p commonfabric-core-compiler --test survey` from
-`runtime/core`. The tests read the survey files from
-`base/pattern-language/survey`. Topics has two entry points. Each run collects
-and checks the selected entry's reachable modules. The compiler rejects a bundle
-with surplus modules under PLAN-91.
+Run `cargo test --offline --workspace --test survey` from `runtime/core`. The
+tests read the survey files from `base/pattern-language/survey`. Topics has two
+entry points. Each run collects and checks the selected entry's reachable
+modules. The compiler rejects a bundle with surplus modules under PLAN-91.
 
 Lunch Poll (`main.tsx`), Topics (`main.ts`), and Topics UI (`ui.tsx`) require a
 single declaration of each field and its policies. Put `WriteAuthorizedBy`
@@ -364,11 +363,11 @@ mode. The checked-in Lunch Poll, Topics, Home and FabriChat fixture locks have
 different declarations. Check mode rejects them with PLAN-11. Migrating those
 declarations requires explicit decisions about identity and retirement.
 
-Run `cargo test -p commonfabric-core-workloads --test compiled_execution` from
-`runtime/core` to execute the plans in the native evaluator. The compiler does
-not depend on the evaluator, so the tests are in the `workloads` crate, which
-links both. The tests supply an authenticated in-memory snapshot, apply admitted
-changes, and read back projections. Lunch Poll exercises profile integrity, host
+Run `cargo test --workspace --test compiled_execution` from `runtime/core` to
+execute the plans in the native evaluator. The compiler does not depend on the
+evaluator, so the tests are in the `workloads` crate, which links both. The
+tests supply an authenticated in-memory snapshot, apply admitted changes, and
+read back projections. Lunch Poll exercises profile integrity, host
 authorization, public write ceilings, vote authorship, tallies, and vote
 removal. Topics exercises tagged actions, comment counts, and text search.
 Topics UI files a batch, selects a topic, posts a reply, and filters the
@@ -555,7 +554,7 @@ For the single-plan example under “Compiling local files”, run this command 
 `runtime/core`.
 
 ```sh
-cargo run --offline -p commonfabric-core-compiler --example flow_demand -- /tmp/tasting/root.plan
+cargo run --offline --example flow_demand -- /tmp/tasting/root.plan
 ```
 
 Each row gives the parameters the verifier sees used by a multi-argument pure

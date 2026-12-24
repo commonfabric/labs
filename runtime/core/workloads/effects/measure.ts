@@ -10,8 +10,7 @@ const command = new Deno.Command("cargo", {
   args: [
     "test",
     "--locked",
-    "-p",
-    "commonfabric-core-workloads",
+    "--workspace",
     "--test",
     "effects-workload",
     "--",
