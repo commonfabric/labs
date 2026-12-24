@@ -70,6 +70,7 @@ kind of session:
 | `prepare_setter`, `Group::new`, `Peer::wait_for_tick`, `read_metadata`, `cached` in `routing.rs` | Nothing. A slower path | Compare clearances, not kinds |
 | `write_bound`, `requires_write_bound` in `client/src/session.rs` | A write that cannot take the read limit as its label | Goes with change 5 of plan 3 |
 | `client/src/calls.rs`; `runtime/lib-shell/src/row/device-identity.ts` | A verb that "requires a person"; a shell session with an agent's key | The server decides; the host supplies the chain |
+| `application/mod.rs`: the general load of a view | The whole view, if the label of one row is above the read limit. So by reading, not tried, a harness under a read limit cannot use a queue that holds one result above it | Goes with change 1: only that row is left out, as for a person who may not read it |
 
 **A command.** `agent<Result>(request)` lowers to the sink `harness`
 (`compiler/src/lower/issue.rs`). `agent_bytes` in
@@ -280,8 +281,9 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    of a private space by rows, the length of a list, a count, search, page,
    file, receipt, reason text, the exports of another instance, a call from
    another space, another server (the limit is in the `chain` of plan 9), `cf`
-   export, backup, or the description of the space. One limited to its person
-   sees all that the person sees. +400 −500.
+   export, backup, or the description of the space. In a view it reads the rows
+   within its limit beside one above it. One limited to its person sees all that
+   the person sees. +400 −500.
 2. **Pages for every session.** _First, on its own:_ `Authority::Export` marks
    an event that calls a verb. `protocol/src/interaction.rs` allows it with an
    owning row, and `client/src/journal.rs`, which signs `Ordinary` today, sets
