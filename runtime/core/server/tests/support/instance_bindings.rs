@@ -6790,9 +6790,9 @@ type State={named?:InstanceRef<{}>;read?:InstanceRef<Card>};
 export const Page=pattern((s:PatternState<State>)=>({
     role:s.named===undefined?"none":myRole(s.named)==="owner"?"mine":"other",
     people:s.named===undefined?0:members(s.named).length,
-    first:s.named===undefined?"none":members(s.named)[0]?.role==="owner"?"owner":"other",
+    first:s.named===undefined?"none":members(s.named).at(0)?.role==="owner"?"owner":"other",
     found:s.read===undefined?0:s.read.found({limit:1}).length,
-    name:s.read===undefined?"none":s.read.found({limit:1})[0]?.name??"none"
+    name:s.read===undefined?"none":s.read.found({limit:1}).at(0)?.name??"none"
 }));
 "#;
     let source = r#"
