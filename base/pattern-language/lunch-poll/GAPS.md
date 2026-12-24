@@ -83,7 +83,7 @@ out=$(mktemp -d)
 deno check --frozen "$P"/*.ts*
 deno fmt --check "$P"
 deno lint "$P"
-(cd runtime/core && cargo build --offline --locked -p commonfabric-core-compiler --bin commonfabric-compiler)
+(cd runtime/core && cargo build --offline --locked --bin commonfabric-compiler)
 compiler=runtime/core/target/debug/commonfabric-compiler
 "$compiler" --compile "$P/main.tsx" --out-dir "$out/cli"
 "$compiler" --compile "$P/main.tsx" --check-lock "$out/cli/root.lock" --out-dir "$out/replay"

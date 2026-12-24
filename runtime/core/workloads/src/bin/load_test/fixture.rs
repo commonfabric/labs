@@ -280,13 +280,8 @@ pub fn seed(root: &Path, pattern: &str, users: usize, spaces: usize) -> Result<(
             "data_dir": root, "creation": {}
         }))?,
     )?;
-    fixture.rooms = tokio::runtime::Runtime::new()?.block_on(install(
-        &root,
-        rooms,
-        &bundle,
-        &fixture,
-        setup.lineage.0,
-    ))?;
+    fixture.rooms =
+        launch::runtime()?.block_on(install(&root, rooms, &bundle, &fixture, setup.lineage.0))?;
     fs::write(root.join("fixture.json"), serde_json::to_vec(&fixture)?)?;
     Ok(())
 }

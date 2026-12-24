@@ -43,7 +43,7 @@ A sink's declaration holds:
 | --- | --- |
 | Name and connector | Which connector handles a request |
 | Request and response types | What the core encodes and decodes at the boundary |
-| Ceiling | The most confidential label a request to this sink may carry |
+| Ceiling | The most confidential label a request to this sink may carry. The integrity of a request, such as who typed a text in it, does not count |
 | Response label | The integrity and the confidentiality a response carries, beyond what the request carried |
 | Repeatable | Whether issuing a request again changes nothing outside |
 | Idempotency | Whether the sink honors an idempotency key |
@@ -324,26 +324,28 @@ leaves from a handler's commit.
   event has a value and no marker exists for its key. An issue is in the space
   scope or the user scope ([LANG-136](02-pattern-language.md)). The rule of a
   space-scope issue fires for the latest state, on written rows and never on
-  demand, and runs as its writer (VIEW-90). The rule of a user-scope issue
-  fires for one user at a time, on that user's own act: a commit of theirs
-  after which the event has a value for them, or a subscription of theirs
-  becoming the first of theirs to read the call's value while it has one,
-  which is the demand transition of VIEW-63 taken for that user alone. It runs
-  as that user. Its handler writes the marker and sends the event, in one
-  commit, with an identifier minted from the marker (DATA-17), so the event is
-  admitted once however often the firing is delivered (VIEW-65). The key is
-  the instance, the call site, the owning row, the user in the user scope, and
-  the author's key. It holds no digest of the event and no label class: the
-  event is computed once, by the firing's handler, as the firing's acting
-  principal. A marker is owned by the instance or the row its call belongs to
-  (DATA-77). It is removed with its owner and returns with it on an undo or a
-  recovery, and nothing else removes one, so no retention makes a key send
-  twice. A marker whose key names a user is in that user's partition. A firing
-  is held to the budget and the hop limit of every rule (VIEW-69, VIEW-70).
-  A firing past the hop limit is refused, and so is one that its refusal
-  causes, until no call has an event left to send. Each firing carries the
-  label of what triggered it (VIEW-68), so the verb's handler writes only where
-  that label may flow.
+  demand, and runs as the creator of the instance, or for an `agent` call as
+  the person whose event began the chain (VIEW-90). The rule of a user-scope
+  issue fires for one user at a time, on that user's own act: a commit of
+  theirs after which the event has a value for them, or a subscription of
+  theirs that starts to read the call's value while it has one and they may
+  write to the space. That is the demand transition of VIEW-63 taken for that
+  user alone. A subscription reads the calls of every list in its template,
+  including one that a condition hides at the time. The rule runs as that user.
+  Its handler writes the marker and sends the event, in one commit, with an
+  identifier minted from the marker (DATA-17), so the event is admitted once
+  however often the firing is delivered (VIEW-65). The key is the instance, the
+  call site, the owning row, the user in the user scope, and the author's key.
+  It holds no digest of the event and no label class: the event is computed
+  once, by the firing's handler, as the firing's acting principal. A marker is
+  owned by the instance or the row its call belongs to (DATA-77). It is removed
+  with its owner and returns with it on an undo or a recovery, and nothing else
+  removes one, so no retention makes a key send twice. A marker whose key names
+  a user is in that user's partition. A firing is held to the budget and the
+  hop limit of every rule (VIEW-69, VIEW-70). A firing past the hop limit is
+  refused, and so is one that its refusal causes, until no call has an event
+  left to send. Each firing carries the label of what triggered it (VIEW-68),
+  so the verb's handler writes only where that label may flow.
 - **EFFECT-62.** An `agent` call ([LANG-137](02-pattern-language.md)) compiles
   to an event issued once, sent to a handler the compiler emits, and to a
   response relation as a generation has. That handler enqueues one request to
@@ -543,7 +545,13 @@ declared input and result types.
   no template. The verb's number is the action node of the evidence, the
   proposal ID and the settlement reference are its inputs, and it discloses
   no binding. The server accepts it only from a delivery of the `proposals`
-  view.
+  view. Every verb except `propose` is such a decision. These rules hold for
+  each release of the pattern that the deployment had published when the
+  server started, since a Home can run an earlier one. The newest release can
+  differ from the plan in the server's code as well, because its lock reserves
+  the numbers of all earlier releases. Where the deployment has lost the plan
+  or the lock of a release, the server starts, logs this, and refuses every
+  verb of that release.
 
 ### The agent harness
 
@@ -854,7 +862,10 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   each decision together with its event. Evidence for another proposal, for
   another verb, or from another view is refused. So is a decision by an
   agent whose scope admits the verb, and a second use of the same evidence,
-  before and after a restart.
+  before and after a restart. A Home that runs an earlier release refuses
+  the same calls. It accepts no verb once the deployment has lost the lock or
+  the plan of that release. A signed decision that names no argument is refused
+  as well.
 - **T-EFFECT-19. Harness delivery.** A handler enqueues a person's prompt.
   Check the local row's sink and authorship integrity, with no outgoing
   connection. Two worker clients race to claim it. Only the winner

@@ -658,8 +658,20 @@ pub(super) fn declarations<'a>(
                 if name == "agent" {
                     decl.policies.push(format!("{path}:MaxConfidentiality"));
                 }
+                // Only a dialog has an input for its response. A lock can list one
+                // for another request, made by an earlier compiler. Its number
+                // stays taken while the request is there, so that the author has
+                // no decision to make about a name that is not in the source.
+                let response = format!("response:{path}");
+                if name == "llmDialog"
+                    || req
+                        .lock
+                        .as_ref()
+                        .is_some_and(|lock| lock.exports.active.contains_key(&response))
+                {
+                    decl.exports.push(response);
+                }
                 if name == "llmDialog" {
-                    decl.exports.push(format!("response:{path}"));
                     decl.handlers.extend([
                         format!("{path}/add"),
                         format!("{path}/stop"),
@@ -1342,7 +1354,7 @@ impl<'a> Lower<'a, '_> {
                 trace.clone(),
                 &RelationPolicies::default(),
                 None,
-            )
+            )?
             .dynamic = true;
             return Ok(f.push(
                 ty,
@@ -1403,7 +1415,8 @@ impl<'a> Lower<'a, '_> {
             let v = if let Some(Binding::Field(source)) = self.binding(f, &p.value)
                 && self.state[&source].field.is_none()
             {
-                self.lent_collection(f, &app.target, &name, &source, p.value.span())?
+                let span = p.value.span();
+                self.lent_collection(f, &app.target, &name, &field.ty, &source, span)?
             } else if let Some(value) = self.first_rows(f, &app.target, &name, &p.value)? {
                 value
             } else {
@@ -1443,7 +1456,7 @@ impl<'a> Lower<'a, '_> {
                 trace.clone(),
                 &RelationPolicies::default(),
                 None,
-            )
+            )?
             .dynamic = true;
             Ok(f.push(ty, Operation::InstanceCreate { sub_plan, bindings }, trace))
         }
