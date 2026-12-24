@@ -13,8 +13,8 @@ use harness_loop::{ContextItem, Fault, ModelResponse, TurnStart, made_from};
 use harness_records::{
     Attachment, Attribution, AttributionValue, Boundary, Check, Class, Content, Destination,
     Digest, Disposition, Ending, EndpointAddress, EnforcementMode, EventBody, EventKind, HeldValue,
-    IngestSource, Label, LimitName, LoopClass, LoopTool, MessageSource, NoticeBody, Owed,
-    PartContent, Profile, ProfileChoice, ProfileOwed, PromptPart, PromptRole, ProviderSource,
+    IngestSource, Label, LimitName, LoopClass, LoopTool, MessageSource, NotOffered, NoticeBody,
+    Owed, PartContent, Profile, ProfileChoice, ProfileOwed, PromptPart, PromptRole, ProviderSource,
     ReducedAssurance, RunOutcome, RunStatus, SchemaPlace, SecretDigest, SecretValue, SessionId,
     ShownView, StatedOrigin, ToolEffect, ToolEndpoint, TrustKind, Usage, Verdict,
     profile::{AttachmentBounds, CostLimit},
@@ -726,6 +726,49 @@ fn run_13_a_snapshot_from_before_a_place_holds_a_schema_as_its_value() {
     *shown = Some(SchemaPlace::Instructions);
     assert!(made_from(&held, &owing(encoded, "one secret")));
     assert!(!made_from(&held, &owing(written, "one secret")));
+}
+
+#[tokio::test]
+async fn agent_16_a_result_that_a_tool_declares_is_held_to_the_tools_schema() {
+    let owing = |name: &str, schema: Value| {
+        let mut descriptor = descriptor(name, ToolEffect::Read);
+        descriptor.owes = vec![Owed::Result { schema }];
+        tool_with(descriptor, |_| {
+            Ok(outcome("measured", Some(Label::default())))
+        })
+    };
+    let world = World::new(
+        submitting_or_finishing(vec![]),
+        vec![
+            owing("measure", json!({ "type": "integer" })),
+            owing("guess", json!({ "dependentRequired": {} })),
+        ],
+    );
+    let submit = |result: Value| calls(&[("submit_result", json!({ "result": result }))]);
+    world.script.push([
+        submit(json!(7)),
+        calls(&[("measure", json!({}))]),
+        submit(json!("seven")),
+        submit(json!(7)),
+        says("done"),
+    ]);
+    let session = world.open("one").await;
+
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "count")])
+        .await;
+
+    assert!(matches!(
+        report.outcome,
+        RunOutcome::Completed { result: Some(result), .. } if result == json!(7)
+    ));
+    let seen = world.script.seen();
+    // A tool that declares a result the loop could not check is not offered.
+    assert_eq!(seen[0].tools, ["measure", "finish", "submit_result"]);
+    assert!(seen[1].shown.contains("This run owes no result."));
+    assert!(!seen[2].shown.contains("invalid_result:"));
+    assert!(seen[3].shown.contains("invalid_result:"));
+    assert_eq!(seen.len(), 5);
 }
 
 #[tokio::test]
@@ -4226,6 +4269,48 @@ async fn agent_29_a_changing_tool_with_nothing_to_bound_its_change_is_not_offere
     assert_eq!(
         offered(TrustKind::Unvouched, None, EnforcementMode::Observe).await,
         ["change", "look", "finish"]
+    );
+}
+
+#[tokio::test]
+async fn agent_29_the_snapshot_says_why_a_tool_is_not_offered() {
+    let mut hidden = tool("hidden", ToolEffect::Read, "x");
+    hidden.label = Some(secret("alice"));
+    let unchecked = json!({ "dependentRequired": {} });
+    let mut asking = descriptor("asking", ToolEffect::Read);
+    asking.input_schema = unchecked.clone();
+    let mut owing = descriptor("owing", ToolEffect::Read);
+    owing.owes = vec![Owed::Result { schema: unchecked }];
+    let plain = |descriptor| tool_with(descriptor, |_| Ok(outcome("x", None)));
+    let mut unvouched = profile();
+    unvouched.providers[0].trust = TrustKind::Unvouched;
+    unvouched.providers[0].default_label = Some(Label::default());
+    let world = World::new(
+        unvouched,
+        vec![look(), hidden, change(), plain(asking), plain(owing)],
+    );
+    // A tool that the profile does not allow is not a tool of the session.
+    let other = tool("other", ToolEffect::Change, "x");
+    world.kit.tools.lock().unwrap().push(other);
+
+    let session = world.open("one").await;
+
+    let snapshot = world.store.session(&session).unwrap().unwrap().snapshot;
+    let offered: Vec<_> = snapshot.tools.iter().map(|tool| tool.as_str()).collect();
+    assert_eq!(offered, ["look", "finish"]);
+    let not_offered: Vec<_> = snapshot.providers[0]
+        .not_offered
+        .iter()
+        .map(|(tool, why)| (tool.as_str(), *why))
+        .collect();
+    assert_eq!(
+        not_offered,
+        [
+            ("asking", NotOffered::InputSchema),
+            ("change", NotOffered::UnboundedChange),
+            ("hidden", NotOffered::DescriptionLabel),
+            ("owing", NotOffered::ResultSchema),
+        ]
     );
 }
 

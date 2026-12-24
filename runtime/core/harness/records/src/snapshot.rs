@@ -87,6 +87,22 @@ pub enum ProviderState {
     },
 }
 
+/// Why the model of a session is not offered a tool that the profile allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotOffered {
+    /// The label of the tool's description is above the ceiling, or is not
+    /// known (AGENT-28).
+    DescriptionLabel,
+    /// The tool changes something, and nothing bounds the change (AGENT-29).
+    UnboundedChange,
+    /// The loop cannot check an input against the tool's schema (AGENT-29).
+    InputSchema,
+    /// The loop cannot check a result against a schema that the tool declares
+    /// (AGENT-15, AGENT-29).
+    ResultSchema,
+}
+
 /// A provider as the session was accepted with it (AGENT-7). Its entry, with
 /// its trust kind, is in the snapshot's profile under the same name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -101,6 +117,10 @@ pub struct ProviderSnapshot {
     /// The tools it described.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolDescriptor>,
+    /// Those of its tools that the profile allows and the session's model is
+    /// not offered, each with why.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub not_offered: BTreeMap<String, NotOffered>,
     /// The authority its tools that run outside the sandbox use (TOOL-11,
     /// AH-TOOL-7).
     #[serde(default, skip_serializing_if = "Option::is_none")]

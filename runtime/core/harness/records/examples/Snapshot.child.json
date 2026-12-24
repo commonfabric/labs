@@ -38,7 +38,11 @@
         "required": true,
         "tools": [
           "fetch",
-          "submit_form"
+          "submit_form",
+          "read_draft",
+          "post_comment",
+          "search",
+          "count_words"
         ],
         "default_label": {
           "confidentiality": [],
@@ -140,8 +144,107 @@
           "effect": "external",
           "concurrent": false,
           "runs_in": "process"
+        },
+        {
+          "name": "read_draft",
+          "title": "Read a draft",
+          "description": "Reads a page that is not published.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "url"
+            ]
+          },
+          "effect": "read",
+          "concurrent": true,
+          "runs_in": "process"
+        },
+        {
+          "name": "post_comment",
+          "title": "Post a comment",
+          "description": "Posts a comment under a page.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "url"
+            ]
+          },
+          "effect": "external",
+          "concurrent": false,
+          "runs_in": "process"
+        },
+        {
+          "name": "search",
+          "title": "Search",
+          "description": "Searches the web.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "query": {
+                "type": "string"
+              },
+              "sites": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "query"
+            ]
+          },
+          "effect": "read",
+          "concurrent": true,
+          "runs_in": "process"
+        },
+        {
+          "name": "count_words",
+          "title": "Count words",
+          "description": "Counts the words of a page.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "url"
+            ]
+          },
+          "effect": "read",
+          "concurrent": true,
+          "runs_in": "process",
+          "owes": [
+            {
+              "result": {
+                "schema": {
+                  "type": "integer",
+                  "multipleOf": 1
+                }
+              }
+            }
+          ]
         }
-      ]
+      ],
+      "not_offered": {
+        "count_words": "result-schema",
+        "post_comment": "unbounded-change",
+        "read_draft": "description-label",
+        "search": "input-schema"
+      }
     },
     {
       "name": "browser",

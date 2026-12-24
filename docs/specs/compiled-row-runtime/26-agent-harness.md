@@ -224,14 +224,15 @@ of a session of its own (AGENT-39).
   `finish` takes a message for the caller and how the turn ended: `completed`,
   `question`, or `gave-up`. Each of the three completes the run, and the report
   says which: a model that gives up has not failed the harness. `submit_result`
-  takes any value as the result, and the loop checks it against the schema the
-  run owes. A result that does not match is a failure the model can correct
-  (AGENT-14). The failure begins with `invalid_result`, names each place that
-  does not match and what the schema wants there, and holds nothing of the
-  submitted value. When a profile offers `submit_result` without `finish`, an
-  accepted submission completes the run once the step ends, the run owes
-  nothing else, and no caller message is waiting (AGENT-11). The description of
-  `submit_result` then says so to the model.
+  takes any value as the result, and the loop checks it against the schema of
+  each result that the profile or a called tool declared (AGENT-15). A result
+  that does not match is a failure the model can correct (AGENT-14). The failure
+  begins with `invalid_result`, names each place that does not match and what
+  the schema wants there, and holds nothing of the submitted value. When a
+  profile offers `submit_result` without `finish`, an accepted submission
+  completes the run once the step ends, the run owes nothing else, and no caller
+  message is waiting (AGENT-11). The description of `submit_result` then says so
+  to the model.
   `report_progress` takes a message. `delegate` takes a goal, the name of a
   child profile, and the handles the child is to hold (AGENT-40).
   The schema of each input is in the records crate. `finish`, `submit_result`,
@@ -388,6 +389,10 @@ word _provider_ alone always means a tool provider.
   ([CALL-2](20-invocation-and-outcomes.md#one-invocation)). Its mediator
   is the server, under the rule the first row of
   [What this asks of the engine](#what-this-asks-of-the-engine) proposes.
+  Under any mode, a tool is not offered when the loop does not apply a keyword
+  of its input schema or of the schema of a result it declares (AGENT-15). The
+  snapshot names each tool that the profile allows and the model is not
+  offered, with the reason.
 - **AGENT-56.** A provider's entry in the profile says whether a tool's input
   leaves the deployment, and to which destination: the open internet, a tool
   endpoint, a site. Such a call is sent only when the kernel finds that the

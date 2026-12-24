@@ -973,16 +973,8 @@ impl Run {
     /// declared, less the result it was given and the receipts its outcomes
     /// supplied (AGENT-15).
     pub(crate) fn owed(&self) -> Vec<Owed> {
-        let declared = self
-            .live
-            .profile()
-            .owes
-            .iter()
-            .cloned()
-            .map(Owed::from)
-            .chain(self.state.owed.iter().cloned());
         let mut owed: Vec<Owed> = Vec::new();
-        for item in declared {
+        for item in self.declared() {
             let supplied = match &item {
                 Owed::Result { .. } => self.state.result.is_some(),
                 Owed::Receipt { name } => self.state.receipts.contains(name),
@@ -992,6 +984,17 @@ impl Run {
             }
         }
         owed
+    }
+
+    /// What the run's profile and the tools it called declared (AGENT-15).
+    pub(crate) fn declared(&self) -> impl Iterator<Item = Owed> {
+        self.live
+            .profile()
+            .owes
+            .iter()
+            .cloned()
+            .map(Owed::from)
+            .chain(self.state.owed.iter().cloned())
     }
 
     /// Decides, after a step, whether the run has ended (AGENT-11,

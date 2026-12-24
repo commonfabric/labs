@@ -4134,6 +4134,31 @@
         }
       ]
     },
+    "NotOffered": {
+      "description": "Why the model of a session is not offered a tool that the profile allows.",
+      "oneOf": [
+        {
+          "const": "description-label",
+          "description": "The label of the tool's description is above the ceiling, or is not known (AGENT-28).",
+          "type": "string"
+        },
+        {
+          "const": "unbounded-change",
+          "description": "The tool changes something, and nothing bounds the change (AGENT-29).",
+          "type": "string"
+        },
+        {
+          "const": "input-schema",
+          "description": "The loop cannot check an input against the tool's schema (AGENT-29).",
+          "type": "string"
+        },
+        {
+          "const": "result-schema",
+          "description": "The loop cannot check a result against a schema that the tool declares (AGENT-15, AGENT-29).",
+          "type": "string"
+        }
+      ]
+    },
     "Notice": {
       "description": "A notice: sent to the callers that follow at that moment, not stored, and with no position (RUN-8). Everything a notice says is in a stored event that follows it or in `session.get`.",
       "oneOf": [
@@ -5086,6 +5111,13 @@
         "name": {
           "$ref": "#/$defs/ProviderName",
           "description": "The provider's name in the profile."
+        },
+        "not_offered": {
+          "additionalProperties": {
+            "$ref": "#/$defs/NotOffered"
+          },
+          "description": "Those of its tools that the profile allows and the session's model is not offered, each with why.",
+          "type": "object"
         },
         "sinks": {
           "additionalProperties": {

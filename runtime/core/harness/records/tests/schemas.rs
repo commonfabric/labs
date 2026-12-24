@@ -1809,7 +1809,9 @@ fn t_run_14_an_example_snapshot_describes_every_tool_it_offers() {
                 .collect();
             for tool in entry["tools"].as_array().unwrap().iter().map(text) {
                 assert!(described.contains(tool), "{file}: no descriptor of {tool}");
-                offered.insert(tool);
+                if provider["not_offered"].get(tool).is_none() {
+                    offered.insert(tool);
+                }
             }
         }
         assert_eq!(

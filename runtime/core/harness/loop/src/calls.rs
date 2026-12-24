@@ -6,7 +6,7 @@ use harness_records::{
     Attachment, Awaited, CallContext, CallId, CallInFlight, Check, Class, Content, Cut, Decision,
     DecisionBasis, DescribedTool, Disposition, EffectClass, Ending, EnforcementMode, EventBody,
     FinishInput, HELD_KIND, HandleSource, HeldValue, Label, LabelRole, LimitName, LoopClass,
-    LoopTool, ModelView, Notice, NoticeBody, Referent, ReportProgressInput, ResponseId,
+    LoopTool, ModelView, Notice, NoticeBody, Owed, Referent, ReportProgressInput, ResponseId,
     ShownOutcome, ShownView, Span, Subject, Timestamp, ToolCallOutcome, ToolCallRaw,
     ToolCallRecord, ToolDescribed, ToolEffect, ToolOutcome, TrustKind, UsageRecord, Verdict,
     run::ComparedLabel, usage::UsageSource,
@@ -21,7 +21,7 @@ use crate::{
     provider::{Call, Progress, Reference},
     run::{CallFiles, ResponseCall, Run, owed_text},
     schema_check,
-    session::{Source, Tool, enforcing, lock, owed_result},
+    session::{Source, Tool, enforcing, lock},
     signal::{BoxFuture, try_join_all},
 };
 
@@ -1253,15 +1253,29 @@ impl Run {
                     _ => Shown::ok(TURN_ENDED),
                 }
             }
-            LoopTool::SubmitResult => match owed_result(self.live.profile()) {
-                None => Shown::failed(Class::invalid(), true, NO_RESULT_OWED),
-                Some((schema, _)) => match schema_check::check(schema.value(), &input["result"]) {
-                    Ok(()) => Shown::ok(RESULT_ACCEPTED),
-                    Err(found) => {
-                        Shown::failed(Class::invalid(), true, unmatched(RESULT_REFUSED, &found))
-                    }
-                },
-            },
+            LoopTool::SubmitResult => {
+                let checks: Vec<_> = self
+                    .declared()
+                    .filter_map(|owed| match owed {
+                        Owed::Result { schema } => Some(schema),
+                        Owed::Receipt { .. } => None,
+                    })
+                    .map(|schema| schema_check::check(&schema, &input["result"]))
+                    .collect();
+                let owes_result = !checks.is_empty();
+                let found: Vec<_> = checks
+                    .into_iter()
+                    .filter_map(Result::err)
+                    .flatten()
+                    .collect();
+                if !owes_result {
+                    Shown::failed(Class::invalid(), true, NO_RESULT_OWED)
+                } else if found.is_empty() {
+                    Shown::ok(RESULT_ACCEPTED)
+                } else {
+                    Shown::failed(Class::invalid(), true, unmatched(RESULT_REFUSED, &found))
+                }
+            }
             LoopTool::ReportProgress => {
                 if let Ok(report) = serde_json::from_value::<ReportProgressInput>(input.clone()) {
                     self.progress(prepared).report(&report.message);
@@ -1454,13 +1468,13 @@ impl Run {
             // A description that arrives during a run passes the tests a
             // description passes when the session is opened, and a tool
             // that was not offered stays so.
-            let (offered, label) = crate::session::offering(self.live.profile(), entry, &described);
+            let (reason, label) = crate::session::offering(self.live.profile(), entry, &described);
             let sink_changed = self
                 .live
                 .snapshot
                 .command(described.descriptor.name.as_str())
                 .is_some_and(|(_, sink)| sink.is_some() && sink != described.sink.as_ref());
-            tool.offered = tool.offered && offered && !sink_changed;
+            tool.offered = tool.offered && reason.is_none() && !sink_changed;
             tool.descriptor = described.descriptor.clone();
             let offered = tool.offered;
             drop(tools);

@@ -13,11 +13,11 @@ use harness_records::{
     Attribution, CallInFlight, CallerRecord, CancelRequested, Check, Class, Decision,
     DecisionBasis, DescribedTool, Digest, EnforcementMode, Event, EventBody, EventLabels, Failure,
     IdempotencyKey, Label, LabelRole, LoopClass, LoopTool, MessageSource, ModelSnapshot,
-    NetworkPosture, ParentRef, Profile, ProfileChoice, ProfileName, ProfileOwed, PromptEvidence,
-    PromptPart, ProviderName, ProviderSnapshot, ProviderState, RecordedPart, RecordedPartRaw,
-    ReducedAssurance, ResultSchema, RunId, RunStatus, SchemaPlace, SecretDigest, SecretValue,
-    SessionClosed, SessionId, SessionOpened, SessionStatus, Snapshot, SnapshotProfile, Stamp,
-    Subject, TerminalReport, ToolDescriptor, ToolEffect, TrustKind, TurnId, TurnMessage,
+    NetworkPosture, NotOffered, Owed, ParentRef, Profile, ProfileChoice, ProfileName, ProfileOwed,
+    PromptEvidence, PromptPart, ProviderName, ProviderSnapshot, ProviderState, RecordedPart,
+    RecordedPartRaw, ReducedAssurance, ResultSchema, RunId, RunStatus, SchemaPlace, SecretDigest,
+    SecretValue, SessionClosed, SessionId, SessionOpened, SessionStatus, Snapshot, SnapshotProfile,
+    Stamp, Subject, TerminalReport, ToolDescriptor, ToolEffect, TrustKind, TurnId, TurnMessage,
     TurnStarted, Verdict, run::ComparedLabel,
 };
 use harness_store::{Created, NewEvent, NewSession, StoreError, StoredSession, digest};
@@ -584,16 +584,27 @@ impl Harness {
                 .providers
                 .iter()
                 .zip(&assembled.states)
-                .map(|(entry, (state, described, authority))| ProviderSnapshot {
-                    name: entry.name.clone(),
-                    state: state.clone(),
-                    sinks: sinks(described),
-                    tools: described
-                        .iter()
-                        .map(|described| described.descriptor.clone())
-                        .collect(),
-                    authority: authority.clone(),
-                })
+                .enumerate()
+                .map(
+                    |(place, (entry, (state, described, authority)))| ProviderSnapshot {
+                        name: entry.name.clone(),
+                        state: state.clone(),
+                        sinks: sinks(described),
+                        tools: described
+                            .iter()
+                            .map(|described| described.descriptor.clone())
+                            .collect(),
+                        not_offered: described
+                            .iter()
+                            .filter(|described| entry.tools.contains(&described.descriptor.name))
+                            .filter_map(|described| {
+                                let (reason, _) = offering(&digests, place, described);
+                                Some((described.descriptor.name.as_str().to_owned(), reason?))
+                            })
+                            .collect(),
+                        authority: authority.clone(),
+                    },
+                )
                 .collect(),
             tools: tools
                 .iter()
@@ -1155,8 +1166,8 @@ impl Harness {
                     label: stated,
                 };
                 let entry = assembled.providers[place].entry;
-                let (offered, _) = offering(&snapshot.profile, entry, &described);
-                tool.offered = tool.offered && offered;
+                let (reason, _) = offering(&snapshot.profile, entry, &described);
+                tool.offered = tool.offered && reason.is_none();
                 tool.descriptor = described.descriptor;
             }
         }
@@ -2119,16 +2130,14 @@ fn description_label(
     }
 }
 
-/// Whether a session's model is offered a tool as the provider at `entry`
-/// of the profile describes it, and the label of the description. A tool is
-/// not offered where its description is above the ceiling or has no label,
-/// where it changes something and nothing bounds the change, and where its
-/// schema holds a keyword the loop cannot check (AGENT-28, AGENT-29).
+/// Why a session's model is not offered a tool as the provider at `entry` of
+/// the profile describes it, or nothing where it is, and the label of the
+/// description (AGENT-28, AGENT-29).
 pub(crate) fn offering(
     profile: &SnapshotProfile,
     entry: usize,
     described: &DescribedTool,
-) -> (bool, Option<Label>) {
+) -> (Option<NotOffered>, Option<Label>) {
     let mode = profile.enforcement;
     let entry = &profile.providers[entry];
     let descriptor = &described.descriptor;
@@ -2144,10 +2153,23 @@ pub(crate) fn offering(
         Some(label) => !enforcing(mode) || labels::within(label, &profile.ceiling),
         None => !enforcing(mode),
     };
-    let offered = shown
-        && (!enforcing(mode) || !changes || bounded)
-        && schema_check::unsupported(&descriptor.input_schema).is_none();
-    (offered, label)
+    let unsupported = |schema: &serde_json::Value| schema_check::unsupported(schema).is_some();
+    let reason = if !shown {
+        Some(NotOffered::DescriptionLabel)
+    } else if enforcing(mode) && changes && !bounded {
+        Some(NotOffered::UnboundedChange)
+    } else if unsupported(&descriptor.input_schema) {
+        Some(NotOffered::InputSchema)
+    } else if descriptor
+        .owes
+        .iter()
+        .any(|owed| matches!(owed, Owed::Result { schema } if unsupported(schema)))
+    {
+        Some(NotOffered::ResultSchema)
+    } else {
+        None
+    };
+    (reason, label)
 }
 
 /// The tools of a session, with which of them its model is offered, and the
@@ -2186,7 +2208,8 @@ fn tools(profile: &SnapshotProfile, assembled: &Assembled) -> Result<(Vec<Tool>,
                     "Two providers of the profile describe a tool of one name.",
                 ));
             }
-            let (offered, label) = offering(profile, opened.entry, described);
+            let (reason, label) = offering(profile, opened.entry, described);
+            let offered = reason.is_none();
             if offered && let Some(label) = &label {
                 conversation = labels::join(&conversation, label);
             }
