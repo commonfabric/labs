@@ -1365,7 +1365,8 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   nothing has neither a result nor an error, and `pending` is then false. A
   call that names no type for its result reads `true` once its event ran, or,
   if the verb returns a boolean, what it returned. That `true` carries only
-  the label of what decided that the handler ran to its end. A row of a list that cannot be evaluated does not hold back
+  the label of what decided that the handler ran to its end. A row of a list
+  that cannot be evaluated does not hold back
   the events of the other rows where each callback reads only its own row
   ([VIEW-110](07-queries-views-and-rules.md#rules)). An event that reads a
   session-scope or a presence field is a compile error (CLIENT-56). So is
