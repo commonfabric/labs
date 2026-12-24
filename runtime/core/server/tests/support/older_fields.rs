@@ -182,7 +182,7 @@ impl Stopped {
     /// the fields that the installed plan gives them.
     fn stored(&self, relation: &str) -> (Vec<Row>, BTreeMap<String, u32>) {
         let relation = self.lock.relations.active[relation];
-        let store = Store::open(&self.space.join("space.sqlite")).unwrap();
+        let store = Store::open(self.space.join("space.sqlite")).unwrap();
         let card = Id::from_bytes(self.card);
         let head = store.read(|s| s.instance(card)).unwrap().unwrap();
         let key = RelationKey {
@@ -229,7 +229,7 @@ async fn an_older_instance_writes_rows_that_have_a_field_from_a_later_save() {
     let (rows, fields) = stopped.stored("entry#Page.lines");
     let color = fields["color"];
     let colors: Vec<_> = rows.iter().map(|row| row.fields[&color].clone()).collect();
-    assert_eq!(colors, ["red", "red", "blue"].map(|name| text(name)));
+    assert_eq!(colors, ["red", "red", "blue"].map(text));
     let labels = rows.iter().map(|row| row.field_labels[&color]);
     assert_eq!(labels.collect::<std::collections::BTreeSet<_>>().len(), 1);
     assert_eq!(rows[0].fields[&fields["rank"]], Value::number(8.0));
