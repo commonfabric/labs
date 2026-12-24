@@ -1369,17 +1369,20 @@ impl Live {
                         );
                         // A branch holds no row of a relation that declares
                         // authorship or writers. The check precedes any write.
-                        if let Err(AdminError::History(HistoryError::PolicyUnavailable(_))) =
-                            committed
-                        {
+                        // This server may not decode the plan that declares
+                        // the rows (LIFE-98).
+                        let refused = match &committed {
+                            Err(AdminError::History(HistoryError::PolicyUnavailable(_))) => {
+                                Some(ReasonClass::Policy)
+                            }
+                            Err(AdminError::History(HistoryError::Undecoded(_))) => {
+                                Some(ReasonClass::Unavailable)
+                            }
+                            _ => None,
+                        };
+                        if let Some(class) = refused {
                             release(&mut self.application)?;
-                            return Ok((self, Some(rejected(ReasonClass::Policy)), None));
-                        }
-                        // LIFE-98. The event writes a part that has another
-                        // version, which this server cannot decode.
-                        if let Err(AdminError::History(HistoryError::Undecoded(_))) = committed {
-                            release(&mut self.application)?;
-                            return Ok((self, Some(rejected(ReasonClass::Unavailable)), None));
+                            return Ok((self, Some(rejected(class)), None));
                         }
                         committed.map_err(|_| "Branch commit failed")?;
                         // The store can refuse a proposed overlay under live floors.

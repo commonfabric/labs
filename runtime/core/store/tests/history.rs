@@ -248,8 +248,8 @@ fn location(id: u8, field: Option<u32>) -> Location {
     }
 }
 
-/// LIFE-98. The rows are those of a linked part, which has no running plan of
-/// its own. Another version of it can declare them differently.
+/// LIFE-98. The rows are those of a pattern that is not installed on its own, so
+/// it has no running plan. Another version of it can declare them differently.
 #[test]
 fn an_undo_needs_only_the_plans_of_the_lineage_that_it_writes() {
     let dir = tempfile::tempdir().unwrap();
