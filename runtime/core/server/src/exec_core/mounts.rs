@@ -621,6 +621,7 @@ fn mount<'a>(
     let single_capture = matches!(node, TemplateNode::Application {sub_plan,bindings}
         if matches!(host.sub_plans[sub_plan].target,SubPlanTarget::Plan{..})
             && host.sub_plans[sub_plan].bindings.len()+bindings.len()==1);
+    let shows_reasons = source.list_reasons();
     let cache = if trail.depth() == 0
         && single_capture
         && !dynamic
@@ -660,7 +661,7 @@ fn mount<'a>(
         || window(&child, &sub, display, labels),
         |image| Ok(image.clone()),
     ) {
-        Ok(image) if !views::has_reason(&image) || source.list_reasons() => image,
+        Ok(image) if shows_reasons || !views::has_reason(&image) => image,
         // A failed lookup empties only the part that reads it (LANG-92).
         // What a part looks up is another instance's to choose, so the
         // same holds for any error of such a part.
