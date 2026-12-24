@@ -232,7 +232,11 @@ impl<'a> Checker<'a, '_> {
             }
         }
         let mut attributes = std::mem::replace(&mut self.attributes, outer);
-        let takes_list = match &callee {
+        let method = match &callee {
+            T::Optional(target) => target,
+            target => target,
+        };
+        let takes_list = match method {
             T::Method(owner, name) => match &**owner {
                 T::Builtin(owner) => owner == "Math" && matches!(name.as_str(), "min" | "max"),
                 T::Array(_, Mode::Mutable) => name == "push",

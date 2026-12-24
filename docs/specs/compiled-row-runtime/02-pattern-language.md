@@ -1808,16 +1808,18 @@ declarations. Compiling a pattern requires no TypeScript type check.
   fractional one.
   - An editor gives `list[i]` the type `T` unless its project sets
     `noUncheckedIndexedAccess`, so the compiler refuses code here that the
-    editor accepts. The author writes `const row = rows[i]; if (row) …`,
-    `rows[i]?.name` or `rows[i] ?? other`. A test of `rows[i]` says nothing
-    about the next `rows[i]`, so the tested value needs a name.
+    editor accepts. The author writes
+    `const row = rows[i]; if (row !== undefined) …`, `rows[i]?.name` or
+    `rows[i] ?? other`. A test of `rows[i]` says nothing about the next
+    `rows[i]`, so the tested value needs a name.
   - `list[i]!` is a compile error, because nothing checks `!` when the pattern
     runs.
   - `const [first, ...others] = list` reads elements in the same way, and
     `const [first = "none"] = list` gives a value for an absent one. The first
     segment of a text, as in `text.split(",", 1)[0]`, is always there. So is
     the first row of a group (LANG-128) if the groups are the distinct values
-    of the field in the same rows, and nothing has changed before.
+    of the field in the same rows, and nothing has changed before. A field that
+    can be a number gives no such certainty, because no row equals `NaN`.
 - **LANG-154.** Code can change an array that it made: with `push`, `pop`,
   `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill` and
   `list[i] = value`. A helper can change the array that its caller made and

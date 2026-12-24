@@ -41,6 +41,14 @@ fn a_change_of_an_array_shows_through_every_name_of_it() {
         ),
         ("for (const x of a) { if (x === 3) a.pop(); }", "[3,1]"),
         (
+            "for (const i of a.keys()) { if (i < 2) a.push(i); }",
+            "[3,1,2,0,1]",
+        ),
+        (
+            "a.forEach((x) => { if (x === 3) a.splice(0, 0, 9); });",
+            "[9,9,9,3,1,2]",
+        ),
+        (
             "const b = a; switch (a.length) { case 2: a.shift(); break; case 3: case 4: b.pop(); a.push(4); break; default: a.shift(); }",
             "[3,1,4]",
         ),

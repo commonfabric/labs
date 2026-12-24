@@ -1009,9 +1009,9 @@ impl<'a> Checker<'a, '_> {
     /// The type of what `target` holds before a change by `+=` or `++`. An
     /// array can have no element at the position.
     fn element_or(&self, target: &SimpleAssignmentTarget<'a>, ty: &Ty) -> Ty {
-        match target {
-            SimpleAssignmentTarget::ComputedMemberExpression(_) => ty.clone().optional(),
-            _ => ty.clone(),
+        match self.written_array(target) {
+            Some(_) => ty.clone().optional(),
+            None => ty.clone(),
         }
     }
     /// Ends the narrowing of what an assignment changes. A variable keeps it if

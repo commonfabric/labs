@@ -816,7 +816,7 @@ const load = handler<{ lines: string[] }, State>(({ lines }, state) => {
   const queue = lines.slice();
   queue.sort();
   const next = queue.shift();
-  if (next) state.next = next;
+  if (next !== undefined) state.next = next;
   state.waiting = queue;
 
   const counts = new Map<string, number>();
@@ -836,16 +836,17 @@ export default pattern((state: PatternState<State>) => ({
 ```
 
 `list[i]` can be `undefined`, and the compiler asks for a check, as in
-`const row = list[i]; if (row) …` or `list[i] ?? other`. An editor does not ask
-for it. `list[i]!` is refused, because nothing checks it.
+`const row = list[i]; if (row !== undefined) …` or `list[i] ?? other`. An editor
+does not ask for it. `list[i]!` is refused, because nothing checks it.
 
 As in JavaScript, two names can hold the same array, and a change through one
 shows in the other. A function can change an array that its caller made and
 passed. `[...list]` and `list.slice()` make a copy. An assignment to the state
 stores what the array holds at that moment.
 
-`pop` and `shift` take one element without a copy of the rest, so a queue of
-4,096 entries, the most that an array holds, is no problem.
+`pop` takes one element and leaves the rest where it is. `shift` moves the rest
+by one place, which costs a sixty-fourth of its length: taking all of 4,096
+entries, the most that an array holds, costs about 14% of the fuel of a handler.
 
 A local record is not changed. Write a new one, as in `{ ...record, count: 2 }`,
 and leave a field out with `const { count, ...others } = record`. For the state

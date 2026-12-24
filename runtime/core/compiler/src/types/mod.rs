@@ -348,6 +348,15 @@ impl Ty {
         }
         ty
     }
+    /// Whether a value of this type can be a number.
+    fn has_number(&self) -> bool {
+        match self {
+            Self::Number => true,
+            Self::Optional(ty) | Self::Nullable(ty) => ty.has_number(),
+            Self::Union(types) => types.iter().any(Self::has_number),
+            _ => false,
+        }
+    }
     fn wide(&self) -> Self {
         match self {
             Self::Literal(_) | Self::Text => Self::String,
