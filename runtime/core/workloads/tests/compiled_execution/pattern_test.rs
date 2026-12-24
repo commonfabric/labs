@@ -1002,7 +1002,7 @@ const add=handler<{text:string},State>(({text},s)=>{s.orders.push({text});});
 export default pattern((s:PatternState<State>)=>{
  const send=take(s);
  const first=s.orders.at(0);
- const sent=once(send,first===undefined?undefined:{text:`${first.text} ${s.shop} ${s.orders.length}`});
+ const sent=once(send,first===undefined?undefined:{text:`${first.text} ${s.shop} ${s.orders.length}`},s.orders.length);
  return {send,add:add(s),got:s.got,[UI]:<div>{s.shop}{sent.pending}</div>};
 });"#,
         r#"import {test} from "@commonfabric/pattern-language/test";
