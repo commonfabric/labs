@@ -906,7 +906,8 @@ pub(crate) struct Shared {
     pub(super) hold_fences: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(super) issue_busy: tokio::sync::Notify,
-    /// How often each space was refreshed for a source.
+    /// How many refreshes of each space for a source have started. The gate
+    /// can still refuse one of them.
     #[cfg(test)]
     pub(super) refreshes: Mutex<BTreeMap<SpaceId, usize>>,
     #[cfg(test)]
@@ -914,6 +915,9 @@ pub(crate) struct Shared {
     pub(super) federation: super::federation::Federation,
     pub(super) waves: Arc<Mutex<super::routing::Waves>>,
     pub(super) failed_effects: Mutex<BTreeSet<SpaceId>>,
+    /// The refreshes that wait until the gate admits their reader, by the
+    /// reader and the source.
+    pub(super) awaiting_gate: Mutex<BTreeSet<(SpaceId, SpaceId)>>,
     /// Per-space cancellation tokens triggered when a space is unmounted or
     /// permanently closed/evicted from this host so deferred work stops waiting.
     departed: Mutex<BTreeMap<SpaceId, tokio_util::sync::CancellationToken>>,
@@ -1252,6 +1256,7 @@ impl Directory {
         let cold = Mutex::new(super::catchup::Mounted::new()?);
         let shared = Arc::new_cyclic(|weak| Shared {
             failed_effects: Default::default(),
+            awaiting_gate: Default::default(),
             departed: Default::default(),
             departed_consumers: Default::default(),
             revocations_read: Default::default(),

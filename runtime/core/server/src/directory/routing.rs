@@ -2629,8 +2629,9 @@ impl Shared {
         if let Some(engine) = &live.engine {
             engine.watches(leases, id, &mut next);
         }
-        // A view that waits for a provider also waits for the spaces behind
-        // it, so a change of one of them refreshes the view.
+        // A view that waits for a provider keeps watching it, and the spaces
+        // behind it, until it has read them. Later turns do not read the view
+        // again, so they would not know what it waits for.
         for read in live
             .subscribers
             .values_mut()
@@ -2641,6 +2642,7 @@ impl Shared {
                 .iter()
                 .filter(|(provider, _)| read.dependencies.contains(*provider));
             read.upstream.extend(waits.flat_map(|(_, b)| &b.asked));
+            read.upstream.extend(read.dependencies.intersection(&busy));
         }
         use super::catalog::EdgeKind;
         let mut edges: BTreeMap<_, _> = next
@@ -2660,7 +2662,6 @@ impl Shared {
                     .iter()
                     .filter_map(|t| leases.get(t))
                     .chain(&read.upstream)
-                    .chain(read.dependencies.intersection(&busy))
                 {
                     if trigger {
                         edges.insert(source, EdgeKind::RuleTrigger);
@@ -2768,7 +2769,7 @@ impl Shared {
 
     /// Refreshes the views of `id` that read `source`, and reserves `spaces`
     /// for them. If the gate refuses `id` itself, waits until it admits the
-    /// space or the space departs. The caller holds the turn of `id`.
+    /// space or the space departs.
     fn retry_source(self: &Arc<Self>, id: SpaceId, source: SpaceId, spaces: BTreeSet<SpaceId>) {
         let shared = self.clone();
         let departed = self.departed_token(id);
@@ -2777,10 +2778,18 @@ impl Shared {
                 .refresh_sources(id, [source].into(), None, spaces.clone(), false, None)
                 .await
             {
-                tokio::select! {
-                    _ = shared.stop.cancelled() => return,
-                    _ = departed.cancelled() => return,
-                    () = changed => (),
+                // A refresh that already waits will read the same state.
+                if !shared.awaiting_gate.lock().unwrap().insert((id, source)) {
+                    return;
+                }
+                let admitted = tokio::select! {
+                    _ = shared.stop.cancelled() => false,
+                    _ = departed.cancelled() => false,
+                    () = changed => true,
+                };
+                shared.awaiting_gate.lock().unwrap().remove(&(id, source));
+                if !admitted {
+                    return;
                 }
             }
         });
@@ -3181,6 +3190,7 @@ impl Shared {
                         };
                         Some((
                             id,
+                            inputs.clone(),
                             directory.refresh_sources(
                                 id,
                                 inputs,
@@ -3192,7 +3202,7 @@ impl Shared {
                         ))
                     })
                     .collect::<Vec<_>>();
-                for (id, turn) in turns {
+                for (id, inputs, turn) in turns {
                     let result = turn.await;
                     // A maintenance turn can fence a participant after reservation.
                     // Keep its cause and dependent causes for recovery.
@@ -3209,7 +3219,16 @@ impl Shared {
                                 was_known,
                                 changed,
                             }) => {
-                                refused.get_or_insert((space, was_known, changed));
+                                // Only a queued rule holds the wave back. A
+                                // view can wait for the gate on its own, and
+                                // the readers in later ranks go on.
+                                if cut.is_some() {
+                                    refused.get_or_insert((space, was_known, changed));
+                                } else {
+                                    for &input in &inputs {
+                                        directory.retry_source(id, input, inputs.clone());
+                                    }
+                                }
                             }
                             Ok(Refreshed::Failed) | Err(_) => failed = true,
                         }
@@ -6897,13 +6916,20 @@ pub(super) mod tests {
             shared.refresh_sources(reader, [source].into(), None, [source].into(), false, None);
         assert!(matches!(refresh.await?, Refreshed::Done));
 
+        // Of two refreshes that the gate refuses, one waits for it.
         gate.seal(&name(5));
-        shared.retry_source(reader, source, [source].into());
-        assert!(ends(Duration::from_millis(100)).await.is_err());
-        assert_eq!(refreshes(), 2);
+        for _ in 0..2 {
+            shared.retry_source(reader, source, [source].into());
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while refreshes() < 3 || shared.tasks.len() > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
         gate.open(&name(5), 2);
         ends(Duration::from_secs(10)).await?;
-        assert_eq!(refreshes(), 3);
+        assert_eq!(refreshes(), 4);
 
         gate.seal(&name(5));
         shared.retry_source(reader, source, [source].into());

@@ -369,11 +369,11 @@ states what a committed outcome and a refusal carry:
   views. Events beyond that are lost with the page.
 - **CLIENT-25.** A `subscribe` or a `window` can also be answered `busy`
   when a space is over its memory budget, or when a space that the view
-  reads, such as the viewer's home, is in use. The client keeps what it
-  shows, marks the view as loading, and asks again after the stated time. A
-  `busy` that names the `subscribe` of an open view ends that view, for
-  example because its space moves to another server. The client then
-  subscribes again in the same way.
+  reads, such as the viewer's home, is in use or cannot be read at the
+  moment. The client keeps what it shows, marks the view as loading, and
+  asks again after the stated time. A `busy` that names the `subscribe` of
+  an open view ends that view, for example because its space moves to
+  another server. The client then subscribes again in the same way.
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
   naming the plans it holds, and the `first` message carries the new plan.
   Views whose template hash changed are mounted again. The client does not

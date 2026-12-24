@@ -4659,6 +4659,13 @@ export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)
                 assert_eq!(quiet().await, next);
             };
 
+            // Checks that the page has read both shelves.
+            let shown = async || {
+                let mut turn = shared.turn(consumer).await.unwrap();
+                let live = turn.slot.live.as_mut().unwrap();
+                assert_eq!(live.application.foreign.get_mut().len(), 2);
+            };
+
             // A request that finds the leaf in use does not refresh the page.
             // Such a refresh would now wait for the leaf. The turn of the last
             // request has ended once the next one starts.
@@ -4698,7 +4705,7 @@ export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)
                 "{frame:?}"
             );
 
-            // A refresh of the page waits for the gate.
+            // The page waits for the gate, but no refresh of it does.
             refresh(&providers).await?;
             let waiting = quiet().await;
             assert!(
@@ -4710,19 +4717,51 @@ export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)
             // The page reads the shelves again once the gate admits the leaf.
             gate.table.open(&did(&leaf), 2);
             refreshed(waiting).await;
-            {
+            shown().await;
+
+            // It waits in the same way for a shelf that it has not shown yet,
+            // also after another request of the page.
+            let shelf = space(&providers[0])?;
+            clear().await?;
+            gate.table.seal(&did(&shelf));
+            let leases = {
                 let mut turn = shared.turn(consumer).await.unwrap();
                 let live = turn.slot.live.as_mut().unwrap();
-                assert_eq!(live.application.foreign.get_mut().len(), 2);
+                let leases = live.application.leases.clone();
+                live.application.leases.retain(|_, source| *source != shelf);
+                leases
+            };
+            refresh(&providers[..1]).await?;
+            refresh(&[]).await?;
+            let waiting = quiet().await;
+            gate.table.open(&did(&shelf), 2);
+            refreshed(waiting).await;
+            shown().await;
+            {
+                let mut turn = shared.turn(consumer).await.unwrap();
+                turn.slot.live.as_mut().unwrap().application.leases = leases;
             }
 
-            // It waits in the same way for a shelf itself.
-            let shelf = did(&space(&providers[0])?);
-            gate.table.seal(&shelf);
-            refresh(&providers[..1]).await?;
-            let waiting = quiet().await;
-            gate.table.open(&shelf, 2);
-            refreshed(waiting).await;
+            // A change of the gate also reaches the page if the gate refuses
+            // the page's own space at that time.
+            gate.table.seal(&did(&leaf));
+            clear().await?;
+            refresh(&providers).await?;
+            quiet().await;
+            gate.table.seal(&did(&consumer));
+            gate.table.open(&did(&leaf), 3);
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+            let awaits = || {
+                let waiting = shared.awaiting_gate.lock().unwrap();
+                waiting.iter().any(|&(reader, _)| reader == consumer)
+            };
+            while !awaits() {
+                assert!(tokio::time::Instant::now() < deadline, "the page forgot");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            gate.table.open(&did(&consumer), 2);
+            quiet().await;
+            shown().await;
 
             // An event is refused after the leaf has left. A later one waits
             // until the first has its answer.
