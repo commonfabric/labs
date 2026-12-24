@@ -597,16 +597,41 @@ impl Projection {
     }
 }
 
+/// The turn of another space for one read. A turn that the evaluation was lent
+/// goes back to it, because a later read can need the same space.
+pub(super) struct SourceTurn<'a> {
+    turn: Option<super::super::create::Turn>,
+    lender: Option<&'a Worker>,
+}
+
+impl std::ops::Deref for SourceTurn<'_> {
+    type Target = super::super::create::Turn;
+
+    fn deref(&self) -> &Self::Target {
+        self.turn.as_ref().expect("source turn")
+    }
+}
+
+impl Drop for SourceTurn<'_> {
+    fn drop(&mut self) {
+        if let Some(lender) = self.lender
+            && let Some(turn) = self.turn.take()
+        {
+            lender.sources.borrow_mut().insert(turn.id, turn);
+        }
+    }
+}
+
 impl Live {
-    // A cold miss may need installation metadata. The turn belongs to
-    // the lookup and drops before evaluating the consumer, even on refusal.
-    pub(super) fn source(&self, space: Space) -> Option<super::super::create::Turn> {
-        let (turn, _) = self.acquire_source(space)?;
+    // A cold miss may need installation metadata. The lookup gives the turn
+    // back before the consumer is evaluated, even on refusal.
+    pub(super) fn source(&self, space: Space) -> Option<SourceTurn<'_>> {
+        let source = self.acquire_source(space)?;
         self.observe(space)?;
-        Some(turn)
+        Some(source)
     }
 
-    fn acquire_source(&self, space: Space) -> Option<(super::super::create::Turn, bool)> {
+    fn acquire_source(&self, space: Space) -> Option<SourceTurn<'_>> {
         let worker = &self.application;
         worker.remote_dependencies.borrow_mut().insert(space);
         let directory = worker.directory.upgrade()?;
@@ -622,6 +647,7 @@ impl Live {
                 // silently reading it as absent and committing wrong state.
                 Err(_) => {
                     worker.busy_sources.borrow_mut().insert(space);
+                    worker.remote.borrow_mut().lacking.insert(space);
                     return None;
                 }
             },
@@ -630,7 +656,10 @@ impl Live {
             worker.remote.borrow_mut().closed.insert(space);
             return None;
         }
-        Some((turn, reserved))
+        Some(SourceTurn {
+            turn: Some(turn),
+            lender: reserved.then_some(worker),
+        })
     }
 
     pub(super) fn observe(&self, space: Space) -> Option<Arc<PublishedSpaceHead>> {
@@ -780,7 +809,7 @@ impl Live {
                     )
                     .map(Ok);
             }
-            let (remote, reserved) = self.acquire_source(address.space)?;
+            let remote = self.acquire_source(address.space)?;
             let live = remote.slot.live.as_deref()?;
             let result = self.project_provider(
                 peer,
@@ -792,12 +821,7 @@ impl Live {
             );
             // Loading a cold relation can republish the same batch. Record
             // the resulting head while we still own the provider turn.
-            let observed = self.observe(address.space);
-            // Another edge in this refresh may need the same cold source.
-            if reserved {
-                worker.sources.borrow_mut().insert(address.space, remote);
-            }
-            observed?;
+            self.observe(address.space)?;
             result
         } else {
             self.project_provider(peer, host, reader, edge, None, (labels, dependencies))
@@ -1271,11 +1295,11 @@ impl Live {
             exports.height = live.application.height.replace(height);
             self.application.rise(exports.height);
             exports.sources = live.application.observed.replace(previous);
-            if !live.application.busy_sources.replace(busy).is_empty() {
-                self.application
-                    .busy_sources
-                    .borrow_mut()
-                    .insert(address.space);
+            let mut waits = live.application.busy_sources.replace(busy);
+            if !waits.is_empty() {
+                waits.insert(address.space);
+                let mut busy = self.application.busy_sources.borrow_mut();
+                busy.append(&mut waits);
                 return None;
             }
             exports.record_sources(&self.application, address.space)?;
@@ -1360,11 +1384,11 @@ impl Live {
             exports
                 .sources
                 .extend(live.application.observed.replace(previous));
-            if !live.application.busy_sources.replace(busy).is_empty() {
-                self.application
-                    .busy_sources
-                    .borrow_mut()
-                    .insert(live.core.space_id());
+            let mut waits = live.application.busy_sources.replace(busy);
+            if !waits.is_empty() {
+                waits.insert(live.core.space_id());
+                let mut busy = self.application.busy_sources.borrow_mut();
+                busy.append(&mut waits);
                 return None;
             }
             exports.record_sources(&self.application, live.core.space_id())?;
@@ -2598,13 +2622,12 @@ pub(super) fn capture(
     })
 }
 
-#[tokio::test]
-async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
+#[cfg(test)]
+fn two_spaces(root: &std::path::Path) -> (crate::directory::Directory, [Space; 2]) {
     use commonfabric_core_abi::space::{CreateResult, Genesis};
     use commonfabric_core_identity::SigningKey;
-    let root = tempfile::tempdir().unwrap();
     let directory = crate::directory::Directory::open(
-        root.path(),
+        root,
         CreationPolicy {
             default: Some(2),
             ..Default::default()
@@ -2629,8 +2652,14 @@ async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
         ));
         id
     };
-    let target = create(1);
-    let provider = create(2);
+    let spaces = [1, 2].map(create);
+    (directory, spaces)
+}
+
+#[tokio::test]
+async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
+    let root = tempfile::tempdir().unwrap();
+    let (directory, [target, provider]) = two_spaces(root.path());
     let mut turn = directory.shared.turn(target).await.unwrap();
     let held = directory.shared.turn(provider).await.unwrap();
     let live = turn.slot.live.as_mut().unwrap();
@@ -2645,6 +2674,21 @@ async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
     drop(held);
     assert_eq!(live.source(provider).unwrap().id, provider);
     assert!(directory.shared.available(provider).is_ok());
+}
+
+#[tokio::test]
+async fn a_read_gives_back_the_turn_it_was_lent() {
+    let root = tempfile::tempdir().unwrap();
+    let (directory, [target, provider]) = two_spaces(root.path());
+    let lent = directory.shared.turn(provider).await.unwrap();
+    let mut turn = directory.shared.turn(target).await.unwrap();
+    let live = turn.slot.live.as_mut().unwrap();
+    live.application.sources.get_mut().insert(provider, lent);
+    for _ in 0..2 {
+        assert_eq!(live.source(provider).unwrap().id, provider);
+        assert!(directory.shared.available(provider).is_err());
+    }
+    live.application.sources.get_mut().clear();
 }
 
 #[cfg(test)]
@@ -4448,4 +4492,28 @@ export const App = pattern((s: PatternState<Counter>) => ({
         Some("entry#Button")
     );
     Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_waits_long_for_a_space_holds_no_other() {
+    let root = tempfile::tempdir().unwrap();
+    let (directory, spaces) = two_spaces(root.path());
+    let shared = &directory.shared;
+    let spaces = std::collections::BTreeSet::from(spaces);
+    let (&first, &last) = (spaces.first().unwrap(), spaces.last().unwrap());
+    let second = std::time::Duration::from_secs(1);
+    let held = shared.turn(last).await.unwrap();
+    let mut read = std::pin::pin!(shared.ordered_turns(&spaces));
+    assert!(tokio::time::timeout(second, &mut read).await.is_err());
+    assert!(shared.available(first).is_ok());
+
+    // The read keeps its place before a later writer.
+    let mut writer = std::pin::pin!(shared.turn(last));
+    assert!(tokio::time::timeout(second, &mut writer).await.is_err());
+    drop(held);
+    let turns = read.await.unwrap();
+    assert!(turns.keys().eq(&spaces));
+    assert!(tokio::time::timeout(second, &mut writer).await.is_err());
+    drop(turns);
+    assert!(writer.await.is_ok());
 }

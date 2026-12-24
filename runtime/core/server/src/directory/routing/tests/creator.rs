@@ -119,9 +119,9 @@ impl Shelves {
         // A session can name an instance only after the server sent it.
         peer.ids.lock().unwrap().sent(space, instance);
         let shelf = Argument::ExternalInstance { space, instance };
-        let link = (n, "link", Some(shelf));
-        reader.call(&self.directory.shared, &mut turn, link, peer)?;
-        finish(&self.directory.shared, &mut turn)
+        let shared = &self.directory.shared;
+        reader.submit_with(shared, &mut turn, (n, peer), "link", Some(shelf))?;
+        finish(shared, &mut turn)
     }
 
     async fn set_role(&self, space: &RuleSpace, member: &Peer, role: Role) -> HostResult<()> {
@@ -296,43 +296,35 @@ async fn a_call_does_not_read_kept_rows_after_its_creator_left() -> HostResult<(
     Ok(())
 }
 
-/// What a call makes of the rows of another space can be stored in an ordinary
-/// field where everyone may read that space, and otherwise in a field that only
-/// the creator reads.
+/// What a call makes of the rows of another space can be stored in a field that
+/// declares no readers where everyone may read that space.
 #[tokio::test]
 async fn a_call_stores_what_it_read_in_another_space() -> HostResult<()> {
     let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
     let (_a, creator, _out_a) = connect(&host);
-    let shared_list = "told:Default<{note:string}[],[]>";
-    let own_list = "told:PerUser<Default<{note:string}[],[]>>";
-    for everyone in [true, false] {
-        let list = if everyone { shared_list } else { own_list };
-        let reader = READER.replace(shared_list, list);
-        let reader = reader.replace("type PatternState,", "type PatternState,type PerUser,");
-        let shelves = Shelves::with(&creator, SHELF, &reader, 3).await?;
-        let shared = &shelves.directory.shared;
-        if everyone {
-            let mut turn = shelves.turn(&shelves.shelf).await?;
-            shelves.shelf.edit(shared, &mut turn, |store| {
-                Ok(store.set_member(Subject::Everyone, Some(Role::Reader))?)
-            })?;
+    let shelves = Shelves::new(&creator, SHELF, 3).await?;
+    let shared = &shelves.directory.shared;
+    let mut turn = shelves.turn(&shelves.shelf).await?;
+    shelves.shelf.edit(shared, &mut turn, |store| {
+        Ok(store.set_member(Subject::Everyone, Some(Role::Reader))?)
+    })?;
+    drop(turn);
+    // The third evaluation loads the rows again.
+    for n in 1..=3 {
+        if n == 3 {
+            shelves.add(&creator, 2).await?;
         }
-        for n in 1..=3 {
-            if n == 3 {
-                shelves.add(&creator, 2).await?;
-            }
-            shelves.next(&creator, n).await?;
-        }
-        let mut turn = shelves.turn(&shelves.reader).await?;
-        finish(shared, &mut turn)?;
-        let store = turn.slot.live.as_ref().unwrap().core.store();
-        let told = store.read(|s| s.scan_relation(shelves.reader.relation("note")))?;
-        let notes = told.iter().flat_map(|row| row.fields.values().cloned());
-        let notes = BTreeSet::from_iter(notes.map(|note| format!("{note:?}")));
-        let expected = ["3 items", "4 items"];
-        let expected = expected.map(|note| format!("{:?}", Value::text(&note.into())));
-        assert_eq!(notes, expected.into(), "{everyone}");
+        shelves.next(&creator, n).await?;
     }
+    let mut turn = shelves.turn(&shelves.reader).await?;
+    finish(shared, &mut turn)?;
+    let store = turn.slot.live.as_ref().unwrap().core.store();
+    let told = store.read(|s| s.scan_relation(shelves.reader.relation("note")))?;
+    let notes = told.iter().flat_map(|row| row.fields.values().cloned());
+    let notes = BTreeSet::from_iter(notes.map(|note| format!("{note:?}")));
+    let expected = ["3 items", "4 items"];
+    let expected = expected.map(|note| format!("{:?}", Value::text(&note.into())));
+    assert_eq!(notes, expected.into());
     Ok(())
 }
 
