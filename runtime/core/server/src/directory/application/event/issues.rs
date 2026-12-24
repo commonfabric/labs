@@ -526,7 +526,9 @@ impl Live {
     /// causes. They run as the creators of their instances (VIEW-90). The caller
     /// has the turns of `held`. If a rule or its handler has to read another
     /// space that has no turn to give, the rule waits, and the result names the
-    /// space (VIEW-95).
+    /// space (VIEW-95). Otherwise this then refuses events that will not be sent, as
+    /// far as the allowance permits, and evaluates the rules again, which can read
+    /// the errors.
     pub(in crate::directory) fn fire_space_issues(
         mut self,
         cause: &PendingRule,
@@ -543,10 +545,17 @@ impl Live {
             unrun,
         } = evaluated;
         // The events that the change made due use the allowance first. The rest is
-        // for the refusals.
+        // for the refusals. A rule that waits for a turn has not said yet what is
+        // due, and the allowance can have renewed since an event was held back.
+        let time = self.issue_time()?;
+        if !busy.is_empty() || retry.is_some_and(|at| i64::try_from(at).is_ok_and(|at| at <= time))
+        {
+            return Ok((self, retry, busy));
+        }
         let path = self.core.store().path();
-        let left = if retry.is_some() || !busy.is_empty() {
-            restore::replaced_issues(path, cause.id)?
+        let earlier = restore::replaced_issues(path, cause.id)?;
+        let left = if retry.is_some() {
+            earlier.clone()
         } else {
             if !self.core.store().queued_issues(cause.id)?.is_empty() {
                 restore::release_issues(path, Holder::Cause(cause.id))?;
@@ -562,6 +571,8 @@ impl Live {
             }
             left
         };
+        // What the refusals of earlier changes record says nothing about this one.
+        let unrecorded = unrun && left.len() == earlier.len();
         let refusals;
         (self, refusals) = self.refuse_issues(&cause.writer, left, settings)?;
         if !refusals.instances.is_empty() {
@@ -578,7 +589,9 @@ impl Live {
             (self, evaluated) = self.evaluate_cause(&after, peer, current, held, settings)?;
             Evaluated { retry, busy, .. } = evaluated;
             // Another space can have its turn before this one refuses more.
-            if retry.is_none() && !self.core.store().queued_issues(cause.id)?.is_empty() {
+            if retry.is_none()
+                && (unrecorded || !self.core.store().queued_issues(cause.id)?.is_empty())
+            {
                 retry = Some(refusals.deadline.unwrap_or_else(now));
             }
         }
