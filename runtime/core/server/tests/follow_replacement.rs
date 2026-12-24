@@ -262,8 +262,8 @@ fn a_map_the_followed_publisher_signed_installs_its_release_beside_the_deprecate
     let manual = s.create(1);
     follow(&s, &manual, &source, lineage, &AUTO);
     follow(&s, &manual, &next, replacement, &AUTO);
-    s.call(1, &["wake-followers", &source, lineage]);
-    s.call(1, &["wake-followers", &next, replacement]);
+    s.wake(&source, lineage, &json!({"current": 2, "staged": 1}));
+    s.wake(&next, replacement, &json!({"current": 1}));
     s.call(1, &["apply", &review, lineage, "1"]);
     let grant = |space: &str, n: u8, role: &str| {
         s.call(1, &["grant", space, &did(n), role, "--confirm-stdin"]);
@@ -277,7 +277,7 @@ fn a_map_the_followed_publisher_signed_installs_its_release_beside_the_deprecate
     // FOLLOW-49. A pointer without a map installs nothing, and the follows
     // view shows it to owners and to no writer.
     deprecate(&s, &source, lineage, pointer, None);
-    s.call(1, &["wake-followers", &source, lineage]);
+    s.wake(&source, lineage, &json!({"current": 3}));
     assert_eq!(lineages(&s, &auto), deprecated);
     assert_eq!(lineages(&s, &review), deprecated);
     let shown = deprecation(&only(follows(&s, &auto, lineage)));
@@ -322,7 +322,7 @@ fn a_map_the_followed_publisher_signed_installs_its_release_beside_the_deprecate
         let refused = s.refusal(1, &strs(&args));
         assert_eq!(refused["status"], "refused", "{refused}");
     }
-    s.call(1, &["wake-followers", &source, lineage]);
+    s.wake(&source, lineage, &json!({"current": 3}));
     assert_eq!(lineages(&s, &auto), deprecated);
     assert_eq!(digest(&only(follows(&s, &auto, lineage))), before);
     assert!(follows(&s, &auto, replacement).is_empty());
@@ -333,7 +333,7 @@ fn a_map_the_followed_publisher_signed_installs_its_release_beside_the_deprecate
         "verbs": [[add, mark]],
     });
     deprecate(&s, &source, lineage, pointer, Some(map));
-    s.call(1, &["wake-followers", &source, lineage]);
+    s.wake(&source, lineage, &json!({"current": 3}));
     let both = BTreeMap::from([
         (lineage.to_owned(), first["plan_hash"].clone()),
         (replacement.to_owned(), other["plan_hash"].clone()),
@@ -393,7 +393,7 @@ fn a_map_the_followed_publisher_signed_installs_its_release_beside_the_deprecate
     assert_eq!(again[field::FOLLOW_ID], reviewed[field::FOLLOW_ID]);
 
     // The replacement's follow takes its later release under `auto`.
-    s.call(1, &["wake-followers", &next, replacement]);
+    s.wake(&next, replacement, &json!({"current": 2, "staged": 1}));
     let successor = s.instantiate(&auto, replacement);
     assert_eq!(plan(&s, &successor), later["plan_hash"]);
     assert_eq!(lineages(&s, &review)[replacement], other["plan_hash"]);
@@ -414,7 +414,7 @@ fn a_map_the_followed_publisher_signed_installs_its_release_beside_the_deprecate
     // map does not install a second time.
     let app = s.instantiate(&auto, lineage);
     let upgraded = release(&s, root, &source, &first, "list.tsx", "({title:title+'!'})");
-    s.call(1, &["wake-followers", &source, lineage]);
+    s.wake(&source, lineage, &json!({"current": 2, "staged": 1}));
     assert_eq!(plan(&s, &app), upgraded["plan_hash"]);
     let last = only(follows(&s, &auto, replacement));
     assert_eq!(last[field::FOLLOW_ID], new[field::FOLLOW_ID]);
@@ -436,13 +436,13 @@ fn a_map_naming_another_publishers_publication_waits_for_an_owner_apply() {
     let replacement = other["lineage"].as_str().unwrap();
     let space = s.create(1);
     follow(&s, &space, &source, lineage, &AUTO);
-    s.call(1, &["wake-followers", &source, lineage]);
+    s.wake(&source, lineage, &json!({"current": 1}));
     let deprecated = BTreeMap::from([(lineage.to_owned(), first["plan_hash"].clone())]);
     assert_eq!(lineages(&s, &space), deprecated);
 
     let map = json!({"publisher": did(2), "number": 1});
     deprecate(&s, &source, lineage, (&next, replacement), Some(map));
-    s.call(1, &["wake-followers", &source, lineage]);
+    s.wake(&source, lineage, &json!({"current": 1}));
     assert_eq!(lineages(&s, &space), deprecated);
     assert!(follows(&s, &space, replacement).is_empty());
 
@@ -485,7 +485,7 @@ fn a_restore_from_before_the_replacement_installs_it_again() {
         lineage,
         &["--mode", "review", "--hold-ms", "0"],
     );
-    s.call(1, &["wake-followers", &source, lineage]);
+    s.wake(&source, lineage, &json!({"current": 1, "staged": 1}));
     s.call(1, &["apply", &review, lineage, "1"]);
     let app = s.instantiate(&auto, lineage);
     let add = |s: &Server<'_>, app: &str| s.call(1, &strs(&invocation(s, app, "add")));
@@ -506,7 +506,7 @@ fn a_restore_from_before_the_replacement_installs_it_again() {
         [&source, &next, &auto, &review, &app].map(|a| s.address(a));
     let map = json!({"publisher": did(1), "number": 1});
     deprecate(&s, &source, lineage, (&next, replacement), Some(map));
-    s.call(1, &["wake-followers", &source, lineage]);
+    s.wake(&source, lineage, &json!({"current": 2}));
     let shown = only(follows(&s, &review, lineage));
     s.call(1, &apply(&review, lineage, &digest(&shown)));
     let both = BTreeMap::from([
@@ -536,7 +536,7 @@ fn a_restore_from_before_the_replacement_installs_it_again() {
         assert_eq!(held(path).1, BTreeSet::from([lineage.to_owned()]));
     }
     let s = Server::start(root, &cli);
-    s.call(1, &["wake-followers", &s.address(&next), replacement]);
+    s.wake(&s.address(&next), replacement, &json!({"current": 2}));
     for (space, installed) in [&auto, &review].into_iter().zip(&installed) {
         let space = s.address(space);
         assert_eq!(lineages(&s, &space), both);
