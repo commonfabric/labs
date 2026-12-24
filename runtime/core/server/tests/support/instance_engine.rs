@@ -37,13 +37,22 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 const SCOPED: &str = r#"
-import {pattern,handler,type PatternState,type Default,type PerUser,type PerSession,UI} from "@commonfabric/pattern-language";
-type State = {title:string;items:Default<{name:string;selected:PerUser<Default<boolean,false>>;open:PerSession<Default<boolean,false>>}[],[]>};
+import {pattern,handler,type PatternState,type Default,type PerUser,type PerSession,type Text,UI} from "@commonfabric/pattern-language";
+type Item = {name:string;selected:PerUser<Default<boolean,false>>;open:PerSession<Default<boolean,false>>;
+  note:PerUser<Default<string,"nothing">>;draft:PerSession<Default<string,"nothing">>;
+  body:PerUser<Default<Text,"nothing">>;sketch:PerSession<Default<Text,"nothing">>};
+type State = {title:string;items:Default<Item[],[]>};
 const change = handler<{},State>((_,s)=>{
   s.items.push({name:"item"});
   for (const item of s.items) {
     item.selected=true;
     item.open=true;
+    for (const text of ["private", "private text"]) {
+      item.note=text;
+      item.draft=text;
+      item.body=text;
+      item.sketch=text;
+    }
   }
 });
 export const Page = pattern((s:PatternState<State>)=>({
@@ -488,11 +497,16 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
         assert_eq!(rows[0].owner, instances[1]);
         if source == SCOPED {
             let fields = &lock.fields[&lock.relations.active["entry#Page.items"]].active;
-            for name in ["selected", "open"] {
-                assert_eq!(
-                    rows[0].fields[&fields[name]],
-                    commonfabric_core_store::schema::Value::Bool(false)
-                );
+            use commonfabric_core_store::schema::Value;
+            for (name, default) in [
+                ("selected", Value::Bool(false)),
+                ("open", Value::Bool(false)),
+                ("note", Value::Text(b"nothing".to_vec())),
+                ("draft", Value::Text(b"nothing".to_vec())),
+                ("body", Value::Text(b"nothing".to_vec())),
+                ("sketch", Value::Text(b"nothing".to_vec())),
+            ] {
+                assert_eq!(rows[0].fields[&fields[name]], default, "{name}");
             }
         }
     }
