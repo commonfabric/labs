@@ -3,7 +3,9 @@
 use std::{borrow::Cow, fmt};
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned, de::Error as _};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned, de::Error as _,
+};
 use serde_json::{Value, value::RawValue};
 
 /// Decodes an optional member that holds any JSON value. A member that is
@@ -77,6 +79,85 @@ impl JsonSchema for RawJson {
 
     fn schema_name() -> Cow<'static, str> {
         "RawJson".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        Schema::from(true)
+    }
+}
+
+/// The JSON Schema of a result, with the text its author wrote. The model is
+/// shown the text (AGENT-15), and the loop checks a result against the value.
+/// Decoding and encoding keep the text byte for byte.
+#[derive(Clone)]
+pub struct ResultSchema {
+    text: RawJson,
+    value: Value,
+}
+
+impl ResultSchema {
+    /// The schema as its author wrote it.
+    pub fn text(&self) -> &str {
+        self.text.text()
+    }
+
+    /// The schema as a value.
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+}
+
+impl TryFrom<RawJson> for ResultSchema {
+    type Error = serde_json::Error;
+
+    /// Refuses a text that JSON admits and a value cannot hold, such as a
+    /// number that is out of range.
+    fn try_from(text: RawJson) -> Result<Self, serde_json::Error> {
+        let value = text.decode()?;
+        Ok(Self { text, value })
+    }
+}
+
+impl From<Value> for ResultSchema {
+    fn from(value: Value) -> Self {
+        let text = RawJson::encode(&value).expect("a JSON value encodes as JSON");
+        Self { text, value }
+    }
+}
+
+impl PartialEq for ResultSchema {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for ResultSchema {}
+
+impl fmt::Debug for ResultSchema {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.text.fmt(formatter)
+    }
+}
+
+impl Serialize for ResultSchema {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.text.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ResultSchema {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::try_from(RawJson::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
+}
+
+impl JsonSchema for ResultSchema {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "ResultSchema".into()
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {

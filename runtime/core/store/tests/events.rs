@@ -11,6 +11,8 @@ use commonfabric_core_store::{
         EventOutcome, EventTarget, IngressReservations, PrincipalId, ReadAdmission,
         complete_internal, enqueue_internal, pending_internal, reserved_bound,
     },
+    outbox::{Outbox, oldest_unanswered},
+    park::{ParkedSpace, SpaceLifecycle},
 };
 use rusqlite::{Connection, params};
 
@@ -874,4 +876,84 @@ fn malformed_bound_and_event_fields_report_the_failed_decode() {
         error.to_string(),
         "The event outcome must be a BLOB at byte 0"
     );
+}
+
+#[test]
+fn the_oldest_unanswered_request_is_found_without_reading_answered_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space.sqlite");
+    drop(Outbox::open(open(&path, 4)).unwrap());
+    // Three answers wait, for batches 40, 700 and 900. The event of batch 3
+    // waits too, but it is no answer. Batch 40 is below the floor, and the
+    // requests of batches 700 and 950 expire at 50. A store without the index
+    // receives it when it opens.
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000)
+         INSERT INTO events SELECT 1000+i, zeroblob(32), zeroblob(40), NULL, i, x'00' FROM n;
+         INSERT INTO outbox_responses
+            SELECT CAST(ingress AS BLOB), ingress, x'00', 0 FROM events;
+         UPDATE events SET outcome=NULL WHERE batch IN (40, 700, 900);
+         INSERT INTO outbox(idempotency_key, batch, sink, payload, digest, label, principal,
+                            expires_at_ms, state, binding)
+            SELECT CAST(ingress AS BLOB), batch, x'', x'', x'', 0, x'',
+                   CASE batch WHEN 700 THEN 50 ELSE 100 END, 3, x'00' FROM events;
+         INSERT INTO outbox(idempotency_key, batch, sink, payload, digest, label, principal,
+                            expires_at_ms, state, binding)
+            VALUES (x'01', 30, x'', x'', x'', 0, x'', 100, 0, x'00'),
+                   (x'02', 950, x'', x'', x'', 0, x'', 50, 1, x'00'),
+                   (x'03', 960, x'', x'', x'', 0, x'', 200, 2, x'00');
+         INSERT OR REPLACE INTO meta VALUES ('history_floor', x'2900000000000000');
+         INSERT INTO events VALUES (5000, zeroblob(32), zeroblob(40), NULL, 3, NULL);
+         DROP INDEX waiting_batch;",
+    )
+    .unwrap();
+    drop(db);
+    let mut space = SpaceLifecycle::new(ParkedSpace::new(&path));
+    let open = space.open_space(0, |_| Ok(())).unwrap();
+    for (now, expected) in [
+        (49, Some(700)),
+        (50, Some(900)),
+        (100, Some(960)),
+        (200, None),
+    ] {
+        let (oldest, work) = open.read(|s| oldest_unanswered(s, now)).unwrap();
+        assert_eq!(oldest, expected, "{now}");
+        // Fewer steps than one for each of the 2,000 answered requests.
+        assert!(work.read_steps < 1000, "{work:?}");
+    }
+}
+
+#[test]
+fn many_expired_requests_cost_each_lookup_a_bounded_amount() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space.sqlite");
+    drop(Outbox::open(open(&path, 4)).unwrap());
+    // Two requests of each of 1,000 batches have expired without an answer,
+    // and the one of batch 1,001 still waits.
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<2002)
+         INSERT INTO outbox(idempotency_key, batch, sink, payload, digest, label, principal,
+                            expires_at_ms, state, binding)
+            SELECT CAST(i AS BLOB), i/2, x'', x'', x'', 0, x'',
+                   CASE i WHEN 2002 THEN 100 ELSE 50 END, 0, x'00' FROM n;",
+    )
+    .unwrap();
+    let (mut floor, mut lookups) = (1_u64, 0);
+    while floor < 1001 {
+        db.execute(
+            "INSERT OR REPLACE INTO meta VALUES ('history_floor', ?)",
+            [floor.to_le_bytes()],
+        )
+        .unwrap();
+        let mut space = SpaceLifecycle::new(ParkedSpace::new(&path));
+        let open = space.open_space(0, |_| Ok(())).unwrap();
+        let (oldest, work) = open.read(|s| oldest_unanswered(s, 60)).unwrap();
+        let oldest = oldest.unwrap();
+        assert!(oldest > floor, "{oldest} after {floor}");
+        assert!(work.read_steps < 3000, "{work:?}");
+        (floor, lookups) = (oldest, lookups + 1);
+    }
+    assert_eq!((floor, lookups), (1001, 16));
 }

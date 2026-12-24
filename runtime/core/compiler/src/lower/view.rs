@@ -197,7 +197,7 @@ impl<'a> Lower<'a, '_> {
             }
             let target = values.remove(&receiver).unwrap();
             let event = self.event_record(&mut inner, ty, values);
-            self.send_member(&mut inner, m.span, target, interface, verb, event);
+            self.send_member(&mut inner, m.span, target, interface, verb, event)?;
             let result = self.ty(TypeDef::Unit);
             let function = self.finish(inner, result, true)?;
             let effects = self.plan.functions[function.0 as usize].effects.clone();
@@ -2150,20 +2150,29 @@ impl<'a> Lower<'a, '_> {
                 |(_, t, _)| matches!(t, Ty::Author(name) if name == "myRole" || name == "members"),
             )
         {
-            for (name, definition, source, input) in [
+            let mut context = vec![
                 (
-                    "viewer",
+                    "viewer".to_owned(),
                     TypeDef::Principal,
                     ParameterSource::Viewer,
                     ViewInput::Viewer,
                 ),
                 (
-                    "utcDay",
+                    "utcDay".to_owned(),
                     TypeDef::Date,
                     ParameterSource::CurrentDate,
                     ViewInput::CurrentDate,
                 ),
-            ] {
+            ];
+            context.extend(self.periods()?.into_iter().map(|seconds| {
+                (
+                    period::name(seconds),
+                    TypeDef::Time,
+                    ParameterSource::TimeBucket { seconds },
+                    ViewInput::TimeBucket { seconds },
+                )
+            }));
+            for (name, definition, source, input) in context {
                 let ty = self.ty(definition);
                 let v = f.param(ty);
                 parameters.push(Parameter {
@@ -2172,7 +2181,7 @@ impl<'a> Lower<'a, '_> {
                     ty,
                 });
                 inputs.insert(input);
-                f.context.insert(name.into(), v);
+                f.context.insert(name, v);
             }
         }
         // Allocate caller arguments before the body emits instructions. Each
@@ -2705,6 +2714,7 @@ impl<'a> Lower<'a, '_> {
                 name: format!("output {name}"),
                 value,
                 branch: f.branch.clone(),
+                earlier: f.earlier.clone(),
                 ceiling,
                 dynamic,
             });
@@ -3068,6 +3078,9 @@ fn compact_with_caller(
                 ParameterSource::Input { input } => inputs.remove(&ViewInput::Binding { input }),
                 ParameterSource::Viewer => inputs.remove(&ViewInput::Viewer),
                 ParameterSource::CurrentDate => inputs.remove(&ViewInput::CurrentDate),
+                ParameterSource::TimeBucket { seconds } => {
+                    inputs.remove(&ViewInput::TimeBucket { seconds })
+                }
                 _ => false,
             };
             false
@@ -3255,6 +3268,14 @@ fn needs_iteration(block: &Block) -> bool {
         Operation::Block { arm } => needs_iteration(&arm.body),
         _ => false,
     })
+}
+
+/// Whether a loop starts each pass with the arguments of the pass before. No
+/// argument bounds the passes of such a loop, so it can run until the fuel ends.
+fn repeats(body: &Block) -> bool {
+    matches!(&body.exit, Exit::Branch { target }
+        if target.kind == BranchKind::Continue
+            && target.arguments.iter().zip(0..).all(|(arg, i)| arg.0 == i))
 }
 
 fn compact_block(
@@ -3524,7 +3545,9 @@ fn retain_projection(
                     || matches!(&ins.operation, Operation::ArraySort { array, .. } if array == id))
         };
         let used = match &ins.operation {
-            Operation::Loop { body, .. } if ins.result.is_none() => needs_iteration(body),
+            Operation::Loop { body, .. } if ins.result.is_none() => {
+                needs_iteration(body) || repeats(body)
+            }
             Operation::Call { .. } if ins.result.is_none() => false,
             _ => ins.result.is_none() || live.contains(&ValueId(next)),
         } || effects.operation(&ins.operation, &private).is_break();

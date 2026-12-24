@@ -18,14 +18,6 @@ pub fn event(
 }
 
 #[cfg(target_arch = "wasm32")]
-const BUILD_STAMP: &str = concat!(env!("CF_FLOORS_REVISION"), "\n", env!("CF_FLOORS_DIRTY"));
-
-#[cfg(target_arch = "wasm32")]
-#[used]
-#[unsafe(link_section = "commonfabric.floor-build")]
-static BUILD: [u8; BUILD_STAMP.len()] = *BUILD_STAMP.as_bytes().first_chunk().unwrap();
-
-#[cfg(target_arch = "wasm32")]
 static MEMO: [bool; 16] = [
     true, false, false, false, false, true, false, false, false, false, true, false, false, false,
     false, true,
