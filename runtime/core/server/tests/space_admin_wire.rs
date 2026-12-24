@@ -6048,8 +6048,6 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
 mod instance_bindings;
 #[path = "support/plan_loads.rs"]
 mod plan_loads;
-#[path = "support/plan_loads.rs"]
-mod plan_loads;
 #[path = "support/refused_plans.rs"]
 mod refused_plans;
 #[path = "support/removed_instances.rs"]
