@@ -87,7 +87,12 @@ named features.
   who creates a space
   ([SPACE-5](21-spaces-and-membership.md#what-a-space-is)) and decides
   nothing else about a principal: a principal that authenticates is refused
-  a session for no reason outside CONN-11. A server that lacks what the
+  a session for no reason outside CONN-11. There is one exception: an
+  operator can stop a key, or a person with every key that acts for them,
+  until a time that the operator states. Until then the deployment refuses
+  their sessions with `authentication`, and ends their open ones with
+  `closing` and `authority`. It refuses none of their waiting events for
+  that reason, so the client keeps them. A server that lacks what the
   handshake needs, such as the deployment's signing key, does not start. The
   operator's own routes report the state of the process and stop it. None of
   them changes a member relation, a delegation, a revocation, or a row: an
@@ -646,7 +651,12 @@ struct Welcome {
   binary does not start without its signing key. The list of
   configuration keys holds none that names an owner, a member, a space, a
   plan, or a root instance, and no route of the operator's changes a member
-  relation, a delegation, a revocation, or a row.
+  relation, a delegation, a revocation, or a row. An operator stops one key
+  while an event of it waits: its session ends with `authority`, the event
+  gets no refusal, and a new `open` is refused with `authentication`. Another
+  key of the same person is still served, until the operator stops the
+  person. After the stated time each key opens a session again, and the event
+  settles once.
 - **T-CONN-14. Several sessions on one connection.** On one connection a
   client opens a session as a person and a second as a profile of that
   person. Each gets its own `welcome` and number. A subscription on one is
