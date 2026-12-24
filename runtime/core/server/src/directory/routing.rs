@@ -12857,8 +12857,8 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         Ok(())
     }
 
-    /// The stored source shows which request has which number in a lock that
-    /// numbers requests by their order (PLAN-12).
+    /// The stored source shows which request or search has which number in a lock
+    /// that numbers them by their order (PLAN-12).
     #[tokio::test]
     async fn a_save_names_the_requests_that_the_stored_lock_numbers() -> HostResult<()> {
         use commonfabric_core_abi::{
@@ -12869,15 +12869,18 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         use compiler::PlanLock;
         const FIRST: &str = "const first = once(send, {text: \"one\"});";
         const SECOND: &str = "const second = once(send, {text: \"two\"});";
+        const SEARCH: &str = "/const:found/searchText:items";
         let source = |requests: &str, shown: &str| {
             format!(
-                r#"import {{handler, once, pattern, type Default, type PatternState}} from "@commonfabric/pattern-language";
-type State = {{log: Default<string, "">}};
+                r#"import {{handler, once, pattern, searchText, type Default, type PatternState}} from "@commonfabric/pattern-language";
+interface Item {{title: string}}
+type State = {{log: Default<string, "">; items: Default<Item[], []>}};
 const say = handler<{{text: string}}, State>(({{text}}, s) => {{ s.log = text; }});
 export default pattern((s: PatternState<State>) => {{
   const send = say(s);
+  const found = searchText(s.items, s.log, {{fields: (row) => [row.title]}}).map((hit) => hit.row.title);
   {requests}
-  return {{send, shown: {shown}}};
+  return {{send, found, shown: {shown}}};
 }});"#
             )
         };
@@ -12888,7 +12891,7 @@ export default pattern((s: PatternState<State>) => {{
         let directory = super::super::Directory::open(
             root.path(),
             super::super::CreationPolicy {
-                default: Some(4),
+                default: Some(6),
                 ..Default::default()
             },
         )?;
@@ -12922,7 +12925,10 @@ export default pattern((s: PatternState<State>) => {{
             let numbered = PlanLock::parse(
                 &named
                     .replace("/const:first/once:say", "/request/0")
-                    .replace("/const:second/once:say", "/request/1"),
+                    .replace("/const:second/once:say", "/request/1")
+                    .replace(SEARCH, "/searchText/0")
+                    .replace("/const:one/searchText:items", "/searchText/1")
+                    .replace("/const:two/searchText:items", "/searchText/2"),
             )
             .unwrap();
             assert!(numbered.numbers_sites());
@@ -13097,6 +13103,56 @@ export default pattern((s: PatternState<State>) => {{
         let same = check(&single, None, &edited_single, LockMode::Check).await?;
         assert_eq!(same.as_ref(), Ok(&single.1));
 
+        // Two searches of a stored source can have one name. They keep their
+        // numbers while nobody edits the source: when it is saved as it is,
+        // when another space starts it, and when the server compiles it again.
+        // The author of an edit then has to give them constants.
+        let search = |n| {
+            format!(
+                "searchText(s.items, s.log, {{fields: (row) => [row.title]}}).slice(0, {n}).length"
+            )
+        };
+        let [one, two] = [1, 2].map(search);
+        let constants = format!("const one = {one}; const two = {two};");
+        let alike = source("", &format!("{one} + {two}"));
+        let (id, lock, _) = install_with(&source(&constants, "one + two"), &alike)?;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_ref().unwrap();
+        let lineage = crate::auth::decode_hex(&lock.lineage).unwrap();
+        let lineage = commonfabric_core_ir::plan::LineageId(lineage);
+        let (_, stored) = live.core.source(peer.session.principal, lineage).unwrap();
+        drop(turn);
+        let again = compiler::compile_in_process(&crate::source::stored_request(&stored).unwrap());
+        let compiler::CompileResponse::Analyzed {
+            executable: Some(again),
+            ..
+        } = again
+        else {
+            panic!("{again:?}")
+        };
+        assert_eq!(again.updated_lock, lock);
+        let hash = commonfabric_core_ir::plan::PlanHash(again.plan_hash);
+        let version = crate::source::compiled_plan(&pool, peer.session.principal, &stored, hash);
+        assert!(version.await.unwrap().is_some());
+        let space_of_two = (id, lock.clone(), again.plan_hash);
+        let same = check(&space_of_two, None, &alike, LockMode::Check).await?;
+        assert_eq!(same.as_ref(), Ok(&lock));
+        let room = (new_space()?.0, lock.clone(), again.plan_hash);
+        let (started, result) = send(&room, None, &alike, LockMode::Check, true, true).await?;
+        assert!(
+            matches!(result, Some(SaveResult::Accepted { .. })),
+            "{result:?}"
+        );
+        assert_eq!(started.as_ref(), Ok(&lock));
+        let other_order = source("", &format!("{two} + {one}"));
+        for lock_mode in [LockMode::Check, LockMode::Update] {
+            assert_eq!(
+                check(&space_of_two, None, &other_order, lock_mode).await?,
+                Err("PLAN-12".to_owned())
+            );
+        }
+
         // A stored source that does not compile shows no names, so the author
         // decides, also about a single request.
         let unnamed = install_with(&edited_single, "export default 1;")?;
@@ -13114,6 +13170,9 @@ export default pattern((s: PatternState<State>) => {{
             assert_eq!(new[name], old["entry#default/request/1"]);
             let removed = old["entry#default/request/0"];
             assert!(updated.relations.retired.contains(&removed));
+            let site =
+                |lock: &PlanLock, name| lock.derived_sites.active[&format!("entry#default{name}")];
+            assert_eq!(site(updated, SEARCH), site(&space.1, "/searchText/0"));
             assert!(!updated.numbers_sites());
         };
         named(&keep(&space, None, &second).await?);

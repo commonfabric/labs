@@ -385,8 +385,8 @@ pub(crate) fn build(
                         diff.added.len(),
                         diff.retired.len(),
                         if numbered {
-                            ". It numbers requests or children by their order. Update it once, \
-                             so that it names them"
+                            ". It numbers requests, children or other calls by their order. \
+                             Update it once, so that it names them"
                         } else {
                             ""
                         }
