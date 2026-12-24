@@ -782,8 +782,12 @@ fn a_request_that_only_a_function_reads_keeps_its_identifier() {
     assert_ne!(one, two);
 
     let lock = accepted(&one).updated_lock.clone();
-    let name = "Work/const:sent/once:take";
-    let number = lock.relations.active[name];
+    let number = |lock: &PlanLock| {
+        let mut names = lock.relations.active.iter();
+        let found = names.find(|(name, _)| name.ends_with("/const:sent/once:take"));
+        *found.expect("the request has a name").1
+    };
+    let first = number(&lock);
     let compiled = compile_in_process(&CompileRequest {
         lock: Some(lock),
         lock_mode: LockMode::Update,
@@ -796,7 +800,7 @@ fn a_request_that_only_a_function_reads_keeps_its_identifier() {
     else {
         panic!("{compiled:?}")
     };
-    assert_eq!(compiled.updated_lock.relations.active[name], number);
+    assert_eq!(number(&compiled.updated_lock), first);
     let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
     assert_eq!(plan.rules.len(), 2);
     for (&id, rule) in &plan.rules {
@@ -808,7 +812,7 @@ fn a_request_that_only_a_function_reads_keeps_its_identifier() {
                 ..
             }
         );
-        assert_eq!(shared, id == RuleId(number));
+        assert_eq!(shared, id == RuleId(first));
     }
 }
 
