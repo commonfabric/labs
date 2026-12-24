@@ -4551,9 +4551,9 @@ impl Live {
                 .application
                 .directory
                 .upgrade()
-                .map(|d| d.catalog.rule_wakes(space, true))
+                .map(|d| d.catalog.causes_rules(space))
                 .transpose()?
-                .is_some_and(|ids| !ids.is_empty());
+                .unwrap_or_default();
         if more {
             replies.truncate(1);
         }

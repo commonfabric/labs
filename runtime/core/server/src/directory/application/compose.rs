@@ -3205,6 +3205,8 @@ enum Check {
     Diamond,
     Triangle,
     Between,
+    /// As above, where a rule of the space in the middle copies the title.
+    Rule,
 }
 
 // The reader reaches the leaf through a page in a third space. Its last value
@@ -3218,6 +3220,18 @@ const rename=handler<void,State>((_,s)=>{s.name="After";});
 export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.name}));
 "#;
     foreign_windows(leaf, Check::Between).await
+}
+
+/// Nobody has a page of the space in the middle open. Its rule copies the title.
+#[tokio::test]
+async fn a_page_follows_what_a_rule_of_another_space_changes() -> HostResult<()> {
+    let leaf = r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State={name:Default<string,"Before">};
+const rename=handler<void,State>((_,s)=>{s.name="After";});
+export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.name}));
+"#;
+    foreign_windows(leaf, Check::Rule).await
 }
 
 #[tokio::test]
@@ -3633,7 +3647,7 @@ export const Rooms = pattern((s:PatternState<State>)=>{
         server.await??;
         return Ok(());
     }
-    if matches!(check, Check::Between) {
+    if matches!(check, Check::Between | Check::Rule) {
         async fn install_bound(
             client: &mut Client,
             n: u8,
@@ -3657,12 +3671,29 @@ export const Rooms = pattern((s:PatternState<State>)=>{
         let (between, _) = install_bound(
             &mut client,
             20,
-            r#"
+            match check {
+                Check::Rule => {
+                    r#"
+import {pattern, handler, once, type PatternState, type InstanceRef, type Default} from "@commonfabric/pattern-language";
+interface State {card?:InstanceRef<{title:string}>; saved:Default<string,"">}
+const save=handler<{text:string},State>(({text},s)=>{s.saved=text;});
+export const Page=pattern((s:PatternState<State>)=>{
+    const {card}=s;
+    const send=save(s);
+    const title=card===undefined?"":card.title;
+    return {title:s.saved, send, saving:once(send,title!==""?{text:title}:undefined,`${title}`).pending};
+});
+"#
+                }
+                _ => {
+                    r#"
 import {pattern, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
 export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
     title:s.card.title+" here"
 }));
-"#,
+"#
+                }
+            },
             &note,
         )
         .await?;
@@ -3681,6 +3712,16 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
         let Some(Entity::Row(instance)) = page.entity() else {
             panic!()
         };
+        if matches!(check, Check::Rule) {
+            // The first commit after the one that made the instance runs its rule.
+            let send = parse_lenient(&format!("{between}/send"), None)?;
+            let reply = client
+                .call(&send, json!({"text": "Before"}), [59; 32], &mut |_| {
+                    Ok(false)
+                })
+                .await?;
+            assert_eq!(reply["status"], "committed", "{reply}");
+        }
         let reader = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
         let (mut reader, first) = socket::subscription(
             reader,
@@ -3690,11 +3731,30 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             lock.views.active["entry#Page.[UI]"],
         )
         .await;
+        let rename = parse_lenient(&format!("{note}/rename"), None)?;
+        if matches!(check, Check::Rule) {
+            assert!(has_text(&first.rows, false, "Before"));
+            let reply = client
+                .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(reply["status"], "committed", "{reply}");
+            loop {
+                let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
+                    panic!("Expected the renamed title")
+                };
+                let mut deltas = update.deltas.iter();
+                if deltas.any(|delta| has_text(&delta.delta, true, "After")) {
+                    break;
+                }
+            }
+            stop.cancel();
+            server.await??;
+            return Ok(());
+        }
         assert!(has_text(&first.rows, false, "Before here"));
 
         let held = shared.turn(space(&between)?).await.unwrap();
         let mut consumer = shared.turn(space(&page)?).await.unwrap();
-        let rename = parse_lenient(&format!("{note}/rename"), None)?;
         let reply = client
             .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
             .await?;

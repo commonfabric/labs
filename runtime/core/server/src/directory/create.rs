@@ -901,6 +901,9 @@ pub(crate) struct Shared {
     pub(super) awaiting_projection: tokio::sync::Notify,
     #[cfg(test)]
     pub(super) awaited_sources: tokio::sync::watch::Sender<BTreeSet<SpaceId>>,
+    /// The runs of rules that wait for the gate.
+    #[cfg(test)]
+    pub(super) refused_runs: tokio::sync::watch::Sender<BTreeSet<(SpaceId, SpaceId)>>,
     /// Keeps the sweeper from reopening fenced spaces.
     #[cfg(test)]
     pub(super) hold_fences: std::sync::atomic::AtomicBool,
@@ -941,6 +944,9 @@ pub(crate) struct Shared {
     pub(super) view_timers: Mutex<super::clock::Timers>,
     /// Limits the spaces that wait for `deliveries` at the end of a period.
     pub(super) view_refreshes: Arc<tokio::sync::Semaphore>,
+    /// Limits the rules that run outside the waves at one time. They have places
+    /// of their own, so that `deliveries` stays free for the pages.
+    pub(super) rule_runs: Arc<tokio::sync::Semaphore>,
     /// Host-level files: the catalog, the writer lock, parking and follow
     /// settings, file jobs. A space's own files (its record, data
     /// directory and restore journal) live here too unless it has a root
@@ -1271,6 +1277,8 @@ impl Directory {
             #[cfg(test)]
             awaited_sources: Default::default(),
             #[cfg(test)]
+            refused_runs: Default::default(),
+            #[cfg(test)]
             hold_fences: Default::default(),
             #[cfg(test)]
             issue_busy: Default::default(),
@@ -1295,6 +1303,7 @@ impl Directory {
             calling: Default::default(),
             view_timers: Default::default(),
             view_refreshes: Arc::new(tokio::sync::Semaphore::new(workers.div_ceil(2))),
+            rule_runs: Arc::new(tokio::sync::Semaphore::new(workers.div_ceil(2))),
             preview_bytes: Arc::new(tokio::sync::Semaphore::new(16 * 1024 * 1024)),
             previews: Mutex::new(super::routing::preview_quota(&policy)),
             root,
@@ -2056,9 +2065,9 @@ impl Shared {
 
     /// Waits for the writer on behalf of work the gate has already admitted,
     /// whose permit the turn then holds.
-    // A source cannot publish the next writer's rows until its rule
-    // consumers have evaluated the current cut. Projection reads still
-    // need the source turn while that wave is in flight.
+    // A source cannot publish the next writer's rows until the spaces of its
+    // wave have read the current cut. Projection reads still need the source
+    // turn while that wave is in flight.
     pub(super) async fn turn_holding(&self, id: SpaceId, permit: Option<WritePermit>) -> Turn {
         self.adopt_runtime();
         let mut turn = loop {
@@ -2078,6 +2087,13 @@ impl Shared {
         let lease = self.lease(id);
         let guard = lease.slot.clone().lock_owned().await;
         lease.turn(guard)
+    }
+
+    /// The turn of `id`, if nobody has it or waits for it.
+    pub(super) fn free_turn(&self, id: SpaceId) -> Option<Turn> {
+        let lease = self.lease(id);
+        let guard = lease.slot.clone().try_lock_owned().ok()?;
+        Some(lease.turn(guard))
     }
 
     /// The turns of `spaces` for one read. Returns `None` if the gate refuses a
@@ -2199,9 +2215,7 @@ impl Shared {
     }
 
     pub(super) fn available(&self, id: SpaceId) -> Result<Turn, Unavailable> {
-        let lease = self.lease(id);
-        let guard = lease.slot.clone().try_lock_owned();
-        let mut turn = lease.turn(guard.map_err(|_| Unavailable::Busy)?);
+        let mut turn = self.free_turn(id).ok_or(Unavailable::Busy)?;
         turn.permit = self.admit_local(id).map_err(Unavailable::Refused)?;
         Ok(turn)
     }
@@ -2649,7 +2663,8 @@ impl Shared {
     pub(super) fn reopen_fenced(self: &Arc<Self>, mut turn: Turn) {
         let id = turn.id;
         // A wave settles its causes by whether a participant is fenced when it
-        // ends, so a participant fenced during a wave stays so until then.
+        // ends, so a participant fenced during a wave stays so until then. A run
+        // of rules learns from each attempt whether a fence ended it.
         if !turn.slot.fenced() || self.waves.lock().unwrap().reserved.contains_key(&id) {
             return;
         }

@@ -1,10 +1,7 @@
 //! Keeps the other spaces that each trigger query reads in the catalog, so that
 //! a commit in one of them evaluates the rule while nobody has a page open.
 use super::*;
-use crate::directory::{
-    catalog::{RuleCut, RuleSources},
-    create::Shared,
-};
+use crate::directory::{catalog::RuleSources, create::Shared};
 use commonfabric_core_ir::plan::{RuleDef, ViewInput};
 
 /// Whether a change in another space evaluates `rule`. A call in the user scope
@@ -127,8 +124,7 @@ impl Live {
     /// `occupied` spaces, and those of the spaces `added` to the record that
     /// changed after the query read them: that commit found no rule to run. For
     /// the others that were `added`, the catalog gets the cut that was read. Each
-    /// has the writer and the depth of the evaluation here, unless the rules here
-    /// already wait for the same change in a wave of its own.
+    /// has the writer and the depth of the evaluation here.
     pub(super) fn evaluate_later(
         &self,
         added: &BTreeSet<SpaceId>,
@@ -172,14 +168,8 @@ impl Live {
                 generation,
                 position,
             };
-            let consumer = [space].into();
-            let cause = (generation, position);
-            if directory
-                .catalog
-                .queue_chain(source, cause, chain, &consumer)?
-            {
-                directory.resume_consumer(cut, space, self.application.writer.upgrade())?;
-            }
+            directory.catalog.queue_later(space, cut, chain)?;
+            directory.watch_run(space, cut, self.application.writer.upgrade());
         }
         Ok(())
     }

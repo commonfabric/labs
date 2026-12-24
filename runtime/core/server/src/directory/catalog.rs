@@ -63,6 +63,26 @@ pub(super) struct PendingRule {
     pub depth: u32,
 }
 
+impl PendingRule {
+    fn read(mut rows: rusqlite::Rows<'_>) -> HostResult<Vec<Self>> {
+        let mut rules = Vec::new();
+        while let Some(row) = rows.next()? {
+            rules.push(Self {
+                id: row.get(0)?,
+                consumer: row.get(1)?,
+                cut: RuleCut {
+                    source: row.get(2)?,
+                    generation: row.get(3)?,
+                    position: row.get(4)?,
+                },
+                writer: rmp_serde::from_slice(&row.get::<_, Vec<u8>>(5)?)?,
+                depth: row.get(6)?,
+            });
+        }
+        Ok(rules)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Active {
     pub id: SpaceId,
@@ -120,6 +140,9 @@ impl Catalog {
         let migrate_charged = !db
             .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='charged'")?
             .exists([])?;
+        let migrate_watching = !db
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='watching_rules'")?
+            .exists([])?;
         let tx = db.transaction()?;
         for table in ["rule_intents", "rule_queue"] {
             let columns =
@@ -152,6 +175,8 @@ impl Catalog {
                 PRIMARY KEY(consumer,source_space,kind)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS parked_rules ON dep_edges(source_space,consumer)
                 WHERE kind=1 OR rule_backed=1;
+            CREATE INDEX IF NOT EXISTS watching_rules ON dep_edges(source_space,consumer)
+                WHERE kind=2;
             CREATE TABLE IF NOT EXISTS export_consumers (
                 source_space BLOB,export_key BLOB,consumer BLOB,
                 PRIMARY KEY(source_space,export_key,consumer)) WITHOUT ROWID;
@@ -181,6 +206,18 @@ impl Catalog {
                 INSERT OR IGNORE INTO dep_edges(consumer,source_space,kind)
                 SELECT space_id,source_space,0 FROM follows;",
             )?;
+        }
+        if migrate_watching {
+            // An open page with a rule had the kind of a mounted rule.
+            tx.execute_batch(
+                "UPDATE view_sources SET kind=2 WHERE kind=1;
+                DELETE FROM dep_edges WHERE kind=1 AND (consumer,source_space) NOT IN
+                    (SELECT consumer,source_space FROM mounted_sources WHERE kind=1);
+                INSERT OR IGNORE INTO dep_edges(consumer,source_space,kind)
+                SELECT consumer,source_space,kind FROM view_sources WHERE kind=2;",
+            )?;
+        }
+        if migrate || migrate_watching {
             mark_backed(&tx)?;
         }
         if migrate_charged {
@@ -825,7 +862,12 @@ pub(super) type RuleSources = BTreeMap<RuleKey, BTreeSet<SpaceId>>;
 #[repr(u8)]
 pub enum EdgeKind {
     DerivedExport = 0,
+    /// A rule of the consumer reads an export that the consumer keeps a copy of.
+    /// The delivery that updates the copy also evaluates the rule.
     RuleTrigger = 1,
+    /// The trigger query of a rule of the consumer reads the source itself. The
+    /// rule runs after the source has published its change (VIEW-95).
+    WatchingRule = 2,
 }
 
 // UNION visits each ancestor once, including in reciprocal rule graphs.
@@ -847,7 +889,7 @@ fn rebuild_edges(db: &Connection, id: SpaceId) -> HostResult<()> {
         "INSERT OR IGNORE INTO dep_edges(consumer,source_space,kind)
         SELECT consumer,source_space,kind FROM mounted_sources WHERE consumer=?1
         UNION ALL SELECT consumer,source_space,kind FROM view_sources WHERE consumer=?1
-        UNION ALL SELECT consumer,source_space,1 FROM rule_sources WHERE consumer=?1
+        UNION ALL SELECT consumer,source_space,2 FROM rule_sources WHERE consumer=?1
         UNION ALL SELECT consumer,source_space,0 FROM export_consumers WHERE consumer=?1
         UNION ALL SELECT space_id,source_space,0 FROM follows WHERE space_id=?1",
         [id],
@@ -1001,28 +1043,20 @@ impl Catalog {
     }
 
     /// As `queue_rules`, for a change that a chain of `depth` rule firings made.
-    /// Returns whether the queue had none of these rules for this cut before.
     pub(super) fn queue_chain(
         &self,
         source: SpaceId,
         cut: (u64, u64),
         (writer, depth): (&super::routing::RuleWriter, u32),
         targets: &BTreeSet<SpaceId>,
-    ) -> HostResult<bool> {
+    ) -> HostResult<()> {
         if targets.is_empty() {
-            return Ok(true);
+            return Ok(());
         }
         let bytes = rmp_serde::to_vec(writer)?;
         let mut db = self.db();
         let tx = db.transaction()?;
-        let mut new = true;
         for target in targets {
-            new &= !tx
-                .prepare_cached(
-                    "SELECT 1 FROM rule_queue
-                     WHERE consumer=? AND source=? AND generation=? AND position=?",
-                )?
-                .exists(params![target, source, cut.0, cut.1])?;
             tx.execute(
                 "INSERT INTO rule_intents(consumer,source,generation,position,writer,depth)
                  VALUES(?,?,?,?,?,?)
@@ -1042,8 +1076,34 @@ impl Catalog {
         // The intent survives a failed queue insertion. Keep the first
         // writer even if another notification retries the same cut.
         tx.commit()?;
-        Self::enqueue_intents(&mut db, Some(source))?;
-        Ok(new)
+        Self::enqueue_intents(&mut db, Some(source))
+    }
+
+    /// Queues the rules of `consumer` for the change `cut` because of a later act
+    /// in `consumer` itself. If they already wait for that change, they now run
+    /// for this act, which is the last one that the rows contain. The caller has
+    /// the turn of `consumer`.
+    pub(super) fn queue_later(
+        &self,
+        consumer: SpaceId,
+        cut: RuleCut,
+        chain @ (writer, depth): (&super::routing::RuleWriter, u32),
+    ) -> HostResult<()> {
+        let change = (cut.generation, cut.position);
+        self.queue_chain(cut.source, change, chain, &[consumer].into())?;
+        self.db().execute(
+            "UPDATE rule_queue SET writer=?,depth=min(depth,?)
+             WHERE consumer=? AND source=? AND generation=? AND position=?",
+            params![
+                rmp_serde::to_vec(writer)?,
+                depth,
+                consumer,
+                cut.source,
+                cut.generation,
+                cut.position
+            ],
+        )?;
+        Ok(())
     }
 
     /// Whether a later change of the same source also waits to run the rules of
@@ -1099,26 +1159,34 @@ impl Catalog {
             "SELECT id,consumer,source,generation,position,writer,depth FROM rule_queue
              WHERE ?1 IS NULL OR (source=?1 AND generation=?2 AND position=?3) ORDER BY id",
         )?;
-        let mut rows = stmt.query(params![
+        PendingRule::read(stmt.query(params![
             cut.map(|c| c.source),
             cut.map(|c| c.generation),
             cut.map(|c| c.position)
-        ])?;
-        let mut causes = Vec::new();
-        while let Some(row) = rows.next()? {
-            causes.push(PendingRule {
-                id: row.get(0)?,
-                consumer: row.get(1)?,
-                cut: RuleCut {
-                    source: row.get(2)?,
-                    generation: row.get(3)?,
-                    position: row.get(4)?,
-                },
-                writer: rmp_serde::from_slice(&row.get::<_, Vec<u8>>(5)?)?,
-                depth: row.get(6)?,
-            });
-        }
-        Ok(causes)
+        ])?)
+    }
+
+    /// The rules of `consumer` that wait for a change of `source`, the last change
+    /// last.
+    pub(super) fn waiting_rules(
+        &self,
+        consumer: SpaceId,
+        source: SpaceId,
+    ) -> HostResult<Vec<PendingRule>> {
+        let db = self.db();
+        let mut stmt = db.prepare_cached(
+            "SELECT id,consumer,source,generation,position,writer,depth FROM rule_queue
+             WHERE consumer=? AND source=? ORDER BY generation,position",
+        )?;
+        PendingRule::read(stmt.query([consumer, source])?)
+    }
+
+    /// Records that the rule with this ID waits again, for the last of several
+    /// changes, whose least depth is `depth`.
+    pub(super) fn keep_depth(&self, id: i64, depth: u32) -> HostResult<()> {
+        let update = "UPDATE rule_queue SET depth=min(depth,?) WHERE id=?";
+        self.db().execute(update, params![depth, id])?;
+        Ok(())
     }
 
     pub(super) fn finish_rules(&self, ids: &[i64]) -> HostResult<()> {
@@ -1175,6 +1243,30 @@ impl Catalog {
         Ok(stmt
             .query_map(params![source, cut.0, cut.1], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The spaces with a rule whose trigger query reads `source` itself.
+    pub(super) fn watching_rules(&self, source: SpaceId) -> HostResult<BTreeSet<SpaceId>> {
+        let db = self.db();
+        let mut stmt = db.prepare_cached(
+            "SELECT consumer FROM dep_edges INDEXED BY watching_rules
+             WHERE source_space=? AND kind=2",
+        )?;
+        Ok(stmt
+            .query_map([source], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whether a change of `source` evaluates a rule of another space.
+    pub(super) fn causes_rules(&self, source: SpaceId) -> HostResult<bool> {
+        Ok(self
+            .db()
+            .prepare_cached(
+                "SELECT 1 FROM dep_edges INDEXED BY watching_rules WHERE source_space=?1 AND kind=2
+                 UNION ALL SELECT 1 FROM dep_edges INDEXED BY parked_rules
+                 WHERE source_space=?1 AND (kind=1 OR rule_backed=1)",
+            )?
+            .exists([source])?)
     }
 
     pub fn parked_wakes(&self, source: SpaceId) -> HostResult<Vec<SpaceId>> {
@@ -1427,7 +1519,8 @@ mod tests {
             rules.collect()
         };
         let catalog = Catalog::open(dir.path(), false).unwrap();
-        let wakes = |catalog: &Catalog, source| catalog.rule_wakes(source, true).unwrap();
+        let wakes =
+            |catalog: &Catalog, source| Vec::from_iter(catalog.watching_rules(source).unwrap());
         let all = reads(&[
             (rule(4), &[board]),
             (rule(5), &[board, other]),
@@ -1495,6 +1588,40 @@ mod tests {
         assert_eq!(depths.collect::<Vec<_>>(), [0, 4, 4, 9]);
     }
 
+    /// The rules of a space wait for a change of another one, and somebody changes
+    /// their own space meanwhile.
+    #[test]
+    fn rules_that_wait_run_for_the_last_act_in_their_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let [space, board] = [[1u8; 32], [2u8; 32]];
+        let catalog = Catalog::open(dir.path(), false).unwrap();
+        let person = |n| crate::directory::routing::RuleWriter::ended(PrincipalId([n; 32]));
+        let (first, second) = (person(8), person(9));
+        let cut = |position| RuleCut {
+            source: board,
+            generation: 0,
+            position,
+        };
+        catalog
+            .queue_chain(board, (0, 5), (&first, 3), &[space].into())
+            .unwrap();
+        catalog.queue_later(space, cut(5), (&second, 7)).unwrap();
+        catalog.queue_later(space, cut(6), (&second, 7)).unwrap();
+        // Another notification of a change keeps its writer.
+        catalog
+            .queue_chain(board, (0, 6), (&first, 0), &[space].into())
+            .unwrap();
+        let waiting = catalog.waiting_rules(space, board).unwrap();
+        let waits = waiting
+            .iter()
+            .map(|rule| (rule.cut.position, rule.writer == second, rule.depth));
+        assert_eq!(waits.collect::<Vec<_>>(), [(5, true, 3), (6, true, 7)]);
+        catalog.keep_depth(waiting[1].id, 3).unwrap();
+        catalog.keep_depth(waiting[1].id, 4).unwrap();
+        let waiting = catalog.waiting_rules(space, board).unwrap();
+        assert_eq!(waiting[1].depth, 3);
+    }
+
     /// After a restart the rules run for a change only if nothing evaluated them
     /// since. A trigger that belongs to an open page is not a rule of its space.
     #[test]
@@ -1504,7 +1631,7 @@ mod tests {
         let catalog = Catalog::open(dir.path(), false).unwrap();
         let rules = RuleSources::from([(([4; 32], RuleId(0), None), BTreeSet::from([board]))]);
         catalog.replace_rule_sources(space, &rules).unwrap();
-        let trigger = BTreeMap::from([(board, EdgeKind::RuleTrigger)]);
+        let trigger = BTreeMap::from([(board, EdgeKind::WatchingRule)]);
         catalog.replace_views(page, &trigger).unwrap();
         let left = |position| catalog.unqueued_rules(board, (0, position)).unwrap();
         assert_eq!(left(5), [space].into());
@@ -1521,6 +1648,26 @@ mod tests {
         // Another rule of the space can start to read the board.
         catalog.first_rule_cut(space, board, (0, 7)).unwrap();
         assert_eq!(left(7), [space].into());
+    }
+
+    #[test]
+    fn an_upgraded_catalog_keeps_the_rules_of_open_pages_out_of_the_waves() {
+        let dir = tempfile::tempdir().unwrap();
+        let [page, copy, board] = [[1u8; 32], [2u8; 32], [3u8; 32]];
+        let catalog = Catalog::open(dir.path(), false).unwrap();
+        let trigger = [(board, EdgeKind::RuleTrigger)];
+        catalog.replace_views(page, &trigger.into()).unwrap();
+        catalog.replace_edges(copy, &trigger).unwrap();
+        assert_eq!(catalog.rule_wakes(board, true).unwrap(), [page, copy]);
+        catalog
+            .db()
+            .execute("DROP INDEX watching_rules", [])
+            .unwrap();
+        drop(catalog);
+
+        let catalog = Catalog::open(dir.path(), false).unwrap();
+        assert_eq!(catalog.rule_wakes(board, true).unwrap(), [copy]);
+        assert_eq!(catalog.watching_rules(board).unwrap(), [page].into());
     }
 
     /// Regression test for 1.A7: upgrading a pre-`charged` catalog that holds a

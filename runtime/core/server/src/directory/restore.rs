@@ -1260,6 +1260,27 @@ pub(super) fn release_creator_issues(database: &Path, holder: Holder) -> HostRes
     Ok(())
 }
 
+/// Whose act `target` waits for.
+pub(super) fn pinned_writer(
+    database: &Path,
+    target: EventTarget,
+) -> HostResult<Option<super::routing::RuleWriter>> {
+    use rusqlite::OptionalExtension;
+    let query = "SELECT writer FROM issue_writers WHERE target=?";
+    let pin: Option<Vec<u8>> = reader(database)?
+        .query_row(query, [target.encode()], |r| r.get(0))
+        .optional()?;
+    let Some(pin) = pin else {
+        return Ok(None);
+    };
+    let pin: IssueWriter = rmp_serde::from_slice(&pin)?;
+    Ok(Some(super::routing::RuleWriter {
+        actor: pin.actor,
+        session: pin.session,
+        proof: pin.proof,
+    }))
+}
+
 /// Gives up the pin of an event that runs as the creator where a server stored
 /// it that ran such an event as the person who caused it. Only the scan of that
 /// person's act could send the event, and that scan can have ended. Returns the

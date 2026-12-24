@@ -5,6 +5,7 @@ use super::super::demand::Reader;
 use super::*;
 use crate::{
     directory::{
+        catalog::{PendingRule, RuleCut},
         restore::{self, DeferredScan, Holder},
         routing::{HeldBy, RuleWriter},
     },
@@ -415,8 +416,8 @@ struct Remote<'a> {
     depth: u32,
     /// Whose commit changed it.
     writer: &'a RuleWriter,
-    /// The space that has changed.
-    source: SpaceId,
+    /// The change.
+    cut: RuleCut,
     /// The spaces whose turns this evaluation has.
     held: &'a BTreeSet<SpaceId>,
     /// The other spaces that the rules have to read and that had no turn to
@@ -432,7 +433,7 @@ impl Live {
     /// space (VIEW-95).
     pub(in crate::directory) fn fire_space_issues(
         mut self,
-        cause: &crate::directory::catalog::PendingRule,
+        cause: &PendingRule,
         peer: Option<&Peer>,
         current: bool,
         held: &BTreeSet<SpaceId>,
@@ -440,13 +441,13 @@ impl Live {
     ) -> HostResult<(Self, Option<u64>, BTreeSet<SpaceId>)> {
         let writer = &cause.writer;
         let actor = writer.actor;
-        // The rows can hold a later change, which is not this person's.
-        let admitted = current
-            && self.core.role(actor).is_some_and(Role::can_write)
+        let may_write = self.core.role(actor).is_some_and(Role::can_write)
             && (writer.session.is_none() || peer.is_some())
             && peer.is_none_or(|p| {
                 p.access(&self).is_some_and(Role::can_write) && p.verified.live(now()).is_ok()
             });
+        // The rows can hold a later change, which is not this person's.
+        let admitted = current && may_write;
         let mut retry = None;
         let mut unrun = !current;
         let mut busy = BTreeSet::new();
@@ -468,6 +469,11 @@ impl Live {
             let person = (admitted && readable).then_some((actor, peer));
             let personal = runs(&installed.plan, true, |scope| scope == Scope::PerSpace);
             unrun |= personal && !admitted;
+            // A writer can be between its commit and the queue. This is certain
+            // with the turn of the source.
+            if personal && may_write && !current && !held.contains(&cause.cut.source) {
+                busy.insert(cause.cut.source);
+            }
             let by_person = personal && person.is_some();
             if !by_person && !runs(&installed.plan, false, |_| true) {
                 continue;
@@ -485,7 +491,7 @@ impl Live {
                         cause: cause.id,
                         depth: cause.depth,
                         writer,
-                        source: cause.cut.source,
+                        cut: cause.cut,
                         held,
                         busy: &mut busy,
                     }),
@@ -527,21 +533,57 @@ impl Live {
         let mut waits = busy.clone();
         waits.retain(|space| {
             !remote.held.contains(space)
-                && (*space == remote.source || directory.admit_local(*space).is_ok())
+                && (*space == remote.cut.source || directory.admit_local(*space).is_ok())
         });
         let waiting = !waits.is_empty();
         remote.busy.append(&mut waits);
         waiting
     }
 
+    /// Whether this evaluation read the rows that `cut` left in its space, or no
+    /// rows of that space.
+    fn read_at(&self, cut: RuleCut) -> bool {
+        let observed = self.application.observed.borrow();
+        observed.get(&cut.source).is_none_or(|read| {
+            read.cut.head().is_some_and(|head| {
+                let p = head.root.positions();
+                (p.generation, p.space_position) == (cut.generation, cut.position)
+            })
+        })
+    }
+
+    /// Settles what is left of `causes`, which a later change of the same space
+    /// has replaced (VIEW-95). The evaluation for that change sends the events of
+    /// the creators that they still held back.
+    pub(in crate::directory) fn replace_causes(
+        mut self,
+        causes: &[PendingRule],
+        settings: &CreationPolicy,
+    ) -> HostResult<Self> {
+        for cause in causes {
+            if self.core.store().queued_issues(cause.id)?.is_empty() {
+                continue;
+            }
+            let holder = Holder::Cause(cause.id);
+            restore::release_creator_issues(self.core.store().path(), holder)?;
+            let remaining = self.core.store().queued_issues(cause.id)?;
+            self = self.refuse_issues(&cause.writer, remaining, settings)?;
+        }
+        Ok(self)
+    }
+
+    /// Refuses `targets`, each for the person whose act it waited for. That is
+    /// `writer` for those without a record.
     fn refuse_issues(
         mut self,
         writer: &RuleWriter,
         targets: Vec<EventTarget>,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
-        let actor = writer.actor;
         for target in targets {
+            let pinned = restore::pinned_writer(self.core.store().path(), target)?;
+            let writer = pinned.as_ref().unwrap_or(writer);
+            let actor = writer.actor;
             self = self.with_ingress()?;
             let time = self.application.sequencing.event_time(self.core.store())?;
             let Some(Admission::New(entry)) = self.application.reserved()?.admit(
@@ -850,10 +892,16 @@ impl Live {
                     let chain = (causer, passes.depth().saturating_sub(1));
                     self.evaluate_later(&added, occupied, chain)?;
                 }
-                if let Some(remote) = &mut remote
-                    && self.waits(remote, &busy)
-                {
-                    continue;
+                if let Some(remote) = &mut remote {
+                    let mut missing = busy.clone();
+                    // What a person's change made due is in the rows that this
+                    // change left. A later change is not theirs.
+                    if firing::personal(&rule.principal) && !self.read_at(remote.cut) {
+                        missing.insert(remote.cut.source);
+                    }
+                    if self.waits(remote, &missing) {
+                        continue;
+                    }
                 }
                 self.application.busy_sources.get_mut().extend(busy);
                 let Some((mut projected, sent)) = rows else {
