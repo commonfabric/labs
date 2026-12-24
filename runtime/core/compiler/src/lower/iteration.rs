@@ -1347,6 +1347,9 @@ impl<'a> Lower<'a, '_> {
                 let trigger = RuleTrigger::Schedule { minutes };
                 return self.issue_value(f, c, &args[1..], false, trigger);
             }
+            if n == "time" {
+                return self.period_start(f, c);
+            }
             if matches!(
                 n.as_str(),
                 "fetch" | "fetchText" | "fetchJson" | "generateText" | "generateObject"

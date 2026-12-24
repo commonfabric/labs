@@ -55,7 +55,8 @@ the same pull request.
    period
    ([VIEW-71](../specs/compiled-row-runtime/07-queries-views-and-rules.md)). An
    event at a time runs as the creator of the instance and sends what the data
-   says then.
+   says then. The end of a period that an event reads with `time` (LANG-47) does
+   not send that event.
    _Done when_ a reminder fires in a parked space and sends the data as it then
    is, a period repeats, a wake missed while the server was down fires once, the
    run has the authority of the instance's creator, a creator who lost access

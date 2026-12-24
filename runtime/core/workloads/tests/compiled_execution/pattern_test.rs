@@ -618,6 +618,39 @@ export const check=test("digest",t=>{
 }
 
 #[test]
+fn a_view_reads_the_start_of_the_current_period() {
+    let report = run(
+        r#"import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={at:Default<number,0>};
+const mark=handler<void,State>((_,s,{time})=>{s.at=time;});
+export default pattern((s:PatternState<State>,{time})=>{
+ const now=time({minutes:15});
+ return {
+  mark:mark(s), whole:now%900===0, begun:now<=s.at, ended:now>s.at,
+  nextHour:time({hours:1})>s.at,
+  hour:Temporal.Instant.fromEpochMilliseconds(now*1000).toZonedDateTimeISO("UTC").hour===Math.floor(now/3600)%24,
+ };
+});"#,
+        r#"import {test,wait} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const check=test("clock",t=>{
+ const a=t.owner("ada");
+ const p=P({});
+ return [
+  a.sends(p.mark,undefined),a.sees(p.whole,true),a.sees(p.begun,true),a.sees(p.ended,false),
+  a.sees(p.hour,true),
+  wait(900000),a.sees(p.whole,true),a.sees(p.begun,false),a.sees(p.ended,true),
+  a.sees(p.nextHour,false),
+  wait(2700000),a.sees(p.nextHour,true),
+ ];
+});"#,
+        1,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn dialog_tool_cannot_supply_a_persons_review() {
     let report = run(
         r#"import {pattern,handler,llmDialog,type PatternState,type Default,type TrustedActionWriteWithIntegrity} from "@commonfabric/pattern-language";
