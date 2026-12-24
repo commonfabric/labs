@@ -252,6 +252,11 @@ export default pattern((state: PatternState<State>) => ({
 }));
 ```
 
+A function that you declare in the handler can create the instance too, and can
+return the reference to it. There too, the new instance needs a constant with a
+declared type, such as `bakery` above. A function outside the handler cannot
+create an instance.
+
 A list that you write out for a collection holds the first rows of the new
 instance. They belong to it, and its own handlers change them. As with `push`,
 you can leave out a column that has a default. The list can also come from a

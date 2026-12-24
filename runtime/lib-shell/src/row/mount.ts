@@ -49,6 +49,7 @@ import {
   RowSession,
   type VerifiedBuild,
 } from "./reload.ts";
+import { describeSettled, resolveSettled } from "./settle.ts";
 
 export type { HostTheme };
 
@@ -746,14 +747,15 @@ export async function mountAddress(
         const renewal = renewals;
         const connection = await connect();
         try {
-          const result = await connection.driver.resolve(view);
+          const result = await resolveSettled(connection.driver, view);
           if (result.kind === "unavailable") {
             throw new Error("Server unavailable");
           }
           if (result.kind === "notFound") throw new Error("Address not found");
           const sub = interfaceView(
             result,
-            await connection.driver.describe(
+            await describeSettled(
+              connection.driver,
               result.target.kind === "row" && result.target.instance ||
                 result.entity,
             ),

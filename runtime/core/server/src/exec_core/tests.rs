@@ -1122,9 +1122,6 @@ fn a_change_without_a_writer_declines_its_event_and_keeps_the_rest_of_the_batch(
         protocol::ClientMessage,
         queue::{Running, SpaceConfig},
     };
-    use commonfabric_core_compiler::{
-        CompileRequest, CompileResponse, LockMode, compile_in_process,
-    };
     use commonfabric_core_store::members::Subject;
     // Only the directory writer creates instances. The per-session column
     // lets the machine stage one here, after its other checks.
@@ -1149,21 +1146,7 @@ export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}<
  {s.marks.map(m=><p>{m.name}{m.open?"open":"shut"}</p>)}
 </div>}));
 "#;
-    let response = compile_in_process(&CompileRequest {
-        entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), source.into())].into(),
-        lock: None,
-        edits: Default::default(),
-        lock_mode: LockMode::Init,
-        limits: Default::default(),
-    });
-    let CompileResponse::Analyzed {
-        executable: Some(compiled),
-        ..
-    } = response
-    else {
-        panic!("{response:?}")
-    };
+    let compiled = compile(source);
     let dir = tempfile::tempdir()?;
     let plan = decode_executable(&compiled.plan_bytes)?;
     let hash = write(dir.path(), &plan);
@@ -1277,6 +1260,122 @@ export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}<
     assert!(read("piece")?.is_empty());
     // The refused handler wrote a title that no later event may read.
     assert_eq!(read("text")?, vec![Stored::Text(b"!".to_vec()); 2]);
+    Ok(())
+}
+
+/// Compiles a module that needs no import of another module.
+pub(super) fn compile(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan> {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    let response = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    match response {
+        CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } => compiled,
+        response => panic!("{response:?}"),
+    }
+}
+
+/// Opens a page with `content` in a space whose root offers a profile, and
+/// returns whether the page follows that profile.
+fn follows_profile(content: &str) -> HostResult<bool> {
+    const PROFILE: [u8; 32] = [7; 32];
+    let root = compile(
+        r#"
+import {pattern,UI,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+type ProfileView = {displayName:string};
+type State = {profiles:Default<{target:InstanceRef<ProfileView>}[],[]>};
+export const Root = pattern((s:PatternState<State>)=>({
+    profile:s.profiles.at(0)?.target, [UI]:<p>Root</p>
+}));
+"#,
+    );
+    let page = compile(&format!(
+        r#"
+import {{pattern,UI,type PatternState,type Wish,type InstanceRef}} from "@commonfabric/pattern-language";
+type ProfileView = {{displayName:string}};
+type State = {{profile?:Wish<InstanceRef<ProfileView>,"space","profile">}};
+export const Page = pattern((s:PatternState<State>)=>({{[UI]:<main>{content}</main>}}));
+"#
+    ));
+    let dir = tempfile::tempdir()?;
+    let plans = [&root, &page].map(|compiled| decode_executable(&compiled.plan_bytes).unwrap());
+    let paths = plans.each_ref().map(|plan| {
+        let hash = write(dir.path(), plan);
+        dir.path()
+            .join(format!("{}.plan", crate::auth::hex(&hash.0)))
+    });
+    let assets = Arc::new(PlanAssets::load(&paths)?);
+    let actor = ActingSession {
+        id: SessionId(1),
+        principal: PrincipalId(SigningKey::from_seed(&[1; 32]).did().digest()),
+    };
+    let mut store = Store::open(dir.path().join("db"))?;
+    store.set_member(
+        commonfabric_core_store::members::Subject::Principal(actor.principal),
+        Some(Role::Owner),
+    )?;
+    let open = |store: &mut Store| -> HostResult<_> {
+        let mut core =
+            ExecSpaceCore::new(assets.clone(), vec![actor.principal], Bootstrap::default());
+        core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
+        core.open(store)?;
+        Ok(core)
+    };
+    drop(open(&mut store)?);
+
+    let [root_instance, page_instance] = plans
+        .each_ref()
+        .map(|plan| store.configured_instance(plan.header.lineage).unwrap());
+    let lock = &root.updated_lock;
+    let (relation, field) = lock
+        .fields
+        .iter()
+        .find_map(|(relation, fields)| Some((*relation, *fields.active.get("target")?)))
+        .ok_or("Missing field")?;
+    let relation = key(&plans[0], RelationId(relation));
+    let indexes = store.indexes(relation)?;
+    let mut row = empty([8; 32], actor.principal.0, 0, &indexes);
+    row.version = 1;
+    row.fields.insert(field, Stored::Ref(PROFILE));
+    store.write(|w| {
+        w.upsert(relation, &row)?;
+        w.set_root(Some(root_instance))
+    })?;
+
+    let mut core = open(&mut store)?;
+    let mut labels = LabelStore::open(&store)?;
+    let mut request = scan_request(page_instance);
+    request.view = page.updated_lock.views.active["entry#Page.[UI]"];
+    core.prepare_view(&mut store, &labels, actor, &request)?;
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let read = CoreRead {
+        worlds: &mut Worlds::default(),
+        sequencer: &sequencer,
+        labels: &mut labels,
+    };
+    let ViewReply::Delivery(_) = core.subscribe(read, actor, request)? else {
+        panic!("Missing delivery")
+    };
+    let demand = &core.bindings.peers[&actor.id].demand[&1];
+    Ok(demand.targets_read.contains(&Target::Handle(PROFILE)))
+}
+
+#[test]
+fn a_page_follows_a_profile_only_if_it_reads_its_lookup() -> HostResult<()> {
+    assert!(follows_profile(
+        "{s.profile===undefined ? <p>None</p> : <p>Some</p>}"
+    )?);
+    assert!(!follows_profile("<p>Nothing</p>")?);
     Ok(())
 }
 

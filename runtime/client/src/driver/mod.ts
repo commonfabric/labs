@@ -40,6 +40,7 @@ import {
   outcomeQuery,
   type Positions,
   type ReadableExport,
+  type RefusalMessage,
   type Resolve,
   type ResultValue,
   type SavePattern,
@@ -86,11 +87,21 @@ type CallOptions = Pick<EventMessage, "branch" | "planHash" | "evidence"> & {
 /** A directory lookup or view unavailable to this session. */
 export class RowUnavailable extends Error {}
 
-/** A directory request that the server had no capacity to answer yet. */
+/**
+ * A lookup or view that the server cannot serve yet, because it has no capacity
+ * or the space is moving or waking. The same request can succeed later.
+ */
 export class DirectoryBusy extends Error {
   constructor() {
     super("Directory busy");
   }
+}
+
+/** Returns the error for a view that the server refused or cannot serve yet. */
+function refusedView({ reason }: Pick<RefusalMessage, "reason">) {
+  return reason === "busy"
+    ? new DirectoryBusy()
+    : new RowUnavailable("View unavailable");
 }
 
 /** One retained main batch. */
@@ -447,9 +458,7 @@ export class RowDriver {
       view,
       once: true,
     });
-    if (first.kind === "refusal" && first.reason === "refused") {
-      throw new RowUnavailable("View unavailable");
-    }
+    if (first.kind === "refusal") throw refusedView(first);
     if (first.kind !== "first") throw new Error("Missing read baseline");
     const rows = decodeRows(
       first,
@@ -635,6 +644,7 @@ export class RowDriver {
   async *follow(instance: string, view: number) {
     const subId = 0xffff_ffff - this.#transcript.request;
     const first = await this.subscribe(subId, undefined, { instance, view });
+    if (first.kind === "refusal") throw refusedView(first);
     if (first.kind !== "first") throw new RowUnavailable("View unavailable");
     try {
       yield { subId, message: first };
@@ -644,6 +654,13 @@ export class RowDriver {
         const message = await this.receive(index++);
         if (message.kind === "first" && message.subId === subId) {
           yield { subId, message };
+        } else if (
+          message.kind === "refusal" && message.subId === subId &&
+          message.requestId === first.requestId
+        ) {
+          // A space that moves ends the subscriptions it had answered. The
+          // refusal of a later window request leaves the view open.
+          throw refusedView(message);
         } else if (message.kind === "frame") {
           if (message.refusals?.some((r) => r.subId === subId)) {
             throw new RowUnavailable("View unavailable");
@@ -1183,7 +1200,8 @@ export class RowDriver {
     while (true) {
       const message = await this.receive(index++);
       if (
-        (request.kind === "describe" || request.kind === "resolve") &&
+        (request.kind === "describe" || request.kind === "resolve" ||
+          request.kind === "source") &&
         message.kind === "refusal" && message.requestId === request.requestId &&
         message.subId === 0
       ) {
