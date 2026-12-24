@@ -102,6 +102,8 @@ pub(super) struct Worker {
     /// the spaces that read this one.
     pub(super) response_writer: Option<super::routing::RuleWriter>,
     pub(super) supplied: Arc<super::system::Supplied>,
+    /// The exported verbs that need a reviewed press in this deployment.
+    pub(super) reviewed: std::collections::BTreeSet<(PlanHash, VerbId)>,
     // Only a contiguous row batch can carry a destination check forward.
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
     pub(super) plans: SpacePlans,
@@ -360,6 +362,7 @@ impl Worker {
                 *ceiling,
             );
         }
+        core.require_reviews(policy.reviewed_verbs());
         Ok(core)
     }
 
@@ -384,6 +387,7 @@ impl Worker {
             space: RefCell::new(Some(core)),
             response_writer: None,
             supplied: policy.supplied.clone(),
+            reviewed: policy.reviewed_verbs(),
             writer: Default::default(),
             issue_deadlines: Default::default(),
             creators: Default::default(),

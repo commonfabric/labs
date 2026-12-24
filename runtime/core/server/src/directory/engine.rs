@@ -1906,6 +1906,7 @@ impl Engine {
                 *ceiling,
             );
         }
+        core.require_reviews(policy.reviewed_verbs());
         // Recovery also opens a new engine to replay admitted events.
         core.bind_effects(directory.effects_for(id));
         core.bind_columns(directory.columns.clone());
