@@ -9,7 +9,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -101,6 +101,9 @@ pub struct Channel {
     outgoing: mpsc::UnboundedSender<Outgoing>,
     next: AtomicU64,
     pending: Arc<Mutex<Option<Pending>>>,
+    /// Whether the channel ended because its link did, rather than because
+    /// the host ended the scope or sent what the harness cannot read.
+    lost: Arc<AtomicBool>,
     /// The features the host listed.
     pub features: Vec<String>,
 }
@@ -265,12 +268,14 @@ impl Channel {
     ) -> Result<Self, Unusable> {
         let pending: Arc<Mutex<Option<Pending>>> = Arc::new(Mutex::new(Some(BTreeMap::new())));
         let (outgoing, queued) = mpsc::unbounded_channel();
+        let lost = Arc::new(AtomicBool::new(false));
         // A channel that does not open ends its link as one that closes does.
-        tokio::spawn(write(link, queued, pending.clone()));
+        tokio::spawn(write(link, queued, pending.clone(), lost.clone()));
         let channel = Self {
             outgoing,
             next: AtomicU64::new(1),
             pending,
+            lost,
             features: Vec::new(),
         };
         channel
@@ -290,17 +295,22 @@ impl Channel {
         {
             return Err(Unusable::Unsupported);
         }
-        tokio::spawn(dispatch(incoming, channel.pending.clone()));
+        tokio::spawn(dispatch(
+            incoming,
+            channel.pending.clone(),
+            channel.lost.clone(),
+        ));
         Ok(Self {
             features,
             ..channel
         })
     }
 
-    /// Whether the channel is still open: an ended one settles every
+    /// Whether the channel ended because its link did, as a connection that
+    /// drops ends it. One the host ended stays ended, and settles every
     /// request as `session-ended`.
-    pub fn open(&self) -> bool {
-        self.pending.lock().unwrap().is_some()
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
     }
 
     /// Whether the host listed `feature`.
@@ -398,10 +408,17 @@ async fn write(
     link: Arc<dyn Link>,
     mut queued: mpsc::UnboundedReceiver<Outgoing>,
     pending: Arc<Mutex<Option<Pending>>>,
+    lost: Arc<AtomicBool>,
 ) {
     while let Some((bytes, went)) = queued.recv().await {
         let sent = link.send(bytes).await;
         let failed = sent.is_err();
+        // The channel ends before its sender hears of the failure, so that
+        // no request made after it is taken.
+        if failed {
+            lost.store(true, Ordering::SeqCst);
+            pending.lock().unwrap().take();
+        }
         if let Some(went) = went {
             let _ = went.send(sent);
         }
@@ -419,7 +436,10 @@ async fn write(
 async fn dispatch(
     mut incoming: mpsc::UnboundedReceiver<Vec<u8>>,
     pending: Arc<Mutex<Option<Pending>>>,
+    lost: Arc<AtomicBool>,
 ) {
+    // The link ended where its messages did.
+    let mut ended = true;
     while let Some(bytes) = incoming.recv().await {
         match ToHarness::decode(&bytes) {
             Received::Known(ToHarness::Result(answer)) => {
@@ -434,9 +454,15 @@ async fn dispatch(
             }
             // A host that ends the scope, or that sends what the harness
             // cannot read, ends the channel.
-            Received::Known(ToHarness::Ended(_)) | Received::Unreadable(_) => break,
+            Received::Known(ToHarness::Ended(_)) | Received::Unreadable(_) => {
+                ended = false;
+                break;
+            }
             Received::Known(ToHarness::Hello { .. }) | Received::Unknown => {}
         }
+    }
+    if ended {
+        lost.store(true, Ordering::SeqCst);
     }
     // Dropping every sender settles each request as `session-ended`.
     pending.lock().unwrap().take();

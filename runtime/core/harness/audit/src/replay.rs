@@ -26,17 +26,34 @@ pub(super) fn admitted(value: &Label, ceiling: &Label) -> bool {
     within(&value, ceiling)
 }
 
-/// `label` without the alternatives the loop adds to a direct command's
-/// words: AGENT-58's of the profile's task class `task`, and AGENT-61's of
-/// an anonymous fetch. Each only widens a clause, so the label a caller
-/// stated and the declared prompt label are judged against what is left.
-fn without_task_alternatives(label: &Label, task: Option<&str>) -> Label {
+/// `label` without the alternatives the loop adds to the words of a direct
+/// command that `subject` gave in `session`: AGENT-58's of the profile's
+/// task class `task`, and AGENT-61's of an anonymous fetch. Each only widens
+/// a clause, so the label a caller stated and the declared prompt label are
+/// judged against what is left, and any other such atom stays to be judged.
+fn without_task_alternatives(
+    label: &Label,
+    task: Option<&str>,
+    subject: &str,
+    session: &str,
+) -> Label {
+    let added = |atom: &kernel::Atom| {
+        let kernel::Atom::Resource {
+            class,
+            subject: whose,
+            scope,
+        } = atom
+        else {
+            return false;
+        };
+        let names = |key: &str| scope.len() == 1 && scope.get(key).is_some_and(|s| s == session);
+        whose == subject
+            && (task == Some(class.as_str()) && names("browsingScope")
+                || class == "web-fetch-task" && names("conversation"))
+    };
     let mut label = label.clone();
     for clause in &mut label.0.confidentiality {
-        clause.retain(|atom| {
-            !matches!(atom, kernel::Atom::Resource { class, .. }
-                if task == Some(class.as_str()) || class == "web-fetch-task")
-        });
+        clause.retain(|atom| !added(atom));
     }
     label
 }
@@ -442,10 +459,16 @@ impl Records {
                     let mut combined: Option<Label> = None;
                     for part in parts {
                         let raw = part.raw.as_ref().ok_or("AUD-9: missing prompt record")?;
-                        let given = if part.role == PromptRole::DirectCommand {
-                            without_task_alternatives(&raw.label, profile.task.as_deref())
-                        } else {
-                            raw.label.clone()
+                        let given = match (&raw.evidence, part.role) {
+                            (Some(evidence), PromptRole::DirectCommand) => {
+                                without_task_alternatives(
+                                    &raw.label,
+                                    profile.task.as_deref(),
+                                    &evidence.influence.0.subject,
+                                    event.session.as_str(),
+                                )
+                            }
+                            _ => raw.label.clone(),
                         };
                         require(
                             prompt.as_ref().is_none_or(|p| within(p, &given))
@@ -464,8 +487,8 @@ impl Records {
                             part.role != PromptRole::DirectCommand || raw.evidence.is_some(),
                             "AUD-22: command without evidence",
                         )?;
-                        // Words a delegate wrote for the person take no
-                        // alternative of R-fetch-prompt (CFC §18.3.4, §4.9.6).
+                        // Words a delegate wrote for the person are no
+                        // command of theirs (CFC §4.9.6).
                         // SPEC-PENDING https://github.com/commonfabric/specs/pull/167
                         let delegated = raw.stated_label.as_ref().is_some_and(|label| {
                             label.0.integrity.iter().any(|atom| {
@@ -473,12 +496,8 @@ impl Records {
                             })
                         });
                         require(
-                            !delegated
-                                || raw.label.0.confidentiality.iter().flatten().all(|atom| {
-                                    !matches!(atom, kernel::Atom::Resource { class, .. }
-                                        if class == "web-fetch-task")
-                                }),
-                            "AGENT-61: a delegate's words released to a fetch",
+                            !delegated || raw.evidence.is_none(),
+                            "AGENT-50: a delegate's words taken as a command",
                         )?;
                         // No model is shown a card number the person wrote,
                         // and no record holds one (AGENT-59): from the

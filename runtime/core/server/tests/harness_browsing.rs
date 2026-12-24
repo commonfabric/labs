@@ -208,9 +208,10 @@ fn capturing(mut step: Value, name: &str, of: usize, pointer: Option<&str>) -> V
 /// which passage of it holds the request. The research agent reads the page,
 /// selects "purchase" and "button", and answers with the first. The run's
 /// main agent cites that passage, and `ends` are the steps of the job's
-/// agent once the run has answered. A `typed` job owes a result with a
-/// string `answer`.
-fn browse(ends: Vec<Value>, declared: bool) -> (World, Row, TempDir) {
+/// agent once the run has answered. A job that `observes` admits both of a
+/// page's caveats in its observation policy; a `declared` job declares its
+/// prompt's label as the person's.
+fn browse(ends: Vec<Value>, observes: bool, declared: bool) -> (World, Row, TempDir) {
     let dir = TempDir::new("browsing").unwrap();
     let row = Row::start(&dir.path().join("row"));
     write_identity(dir.path());
@@ -271,6 +272,13 @@ fn browse(ends: Vec<Value>, declared: bool) -> (World, Row, TempDir) {
         profile
     };
     let mut job = profile("job", &["start_browsing"]);
+    if observes {
+        let settings = match &mut job.providers.last_mut().unwrap().source {
+            harness_records::ProviderSource::BuiltIn { settings, .. } => settings,
+            _ => unreachable!(),
+        };
+        settings.insert("observes".into(), json!(OBSERVED));
+    }
     job.child_profiles = vec!["run".into()];
     // The person's words may go to the sites of its runs (AGENT-58).
     job.task = Some("browser-task".into());
@@ -330,7 +338,7 @@ fn audited(world: &World, mut serving: Serving, session: &SessionId) -> std::pat
 
 #[test]
 fn the_runs_answer_cites_the_passage_its_research_agent_selected_and_no_other() {
-    let (world, _row, _dir) = browse(vec![found()], false);
+    let (world, _row, _dir) = browse(vec![found()], true, false);
     answered(&world);
 }
 
@@ -338,9 +346,28 @@ fn the_runs_answer_cites_the_passage_its_research_agent_selected_and_no_other() 
 /// person's words keep the alternative that lets them go to the run's sites.
 #[test]
 fn a_job_that_declares_its_prompts_label_browses_all_the_same() {
-    let (world, _row, _dir) = browse(vec![found()], true);
+    let (world, _row, _dir) = browse(vec![found()], true, true);
     answered(&world);
 }
+
+/// A job whose observation policy admits no page caveat, the strictest,
+/// holds its run's answer by reference, and its model is not shown it.
+#[test]
+fn a_job_that_observes_no_page_caveat_holds_its_runs_answer_by_reference() {
+    let (world, _row, _dir) = browse(vec![says("Done.")], false, false);
+    let cited = cited(&world);
+    assert_eq!(cited.iter().filter(|r| !r.passages.is_empty()).count(), 1);
+    let job = asked(&world, 8);
+    assert!(job.contains("withheld"), "{job}");
+    assert!(!job.contains("The page asks"), "{job}");
+}
+
+/// The caveat kinds of a web page that a job observes where it may be shown
+/// its run's answer.
+const OBSERVED: [&str; 2] = [
+    "https://commonfabric.org/cfc/concepts/prompt-injection-risk-unscreened",
+    "https://commonfabric.org/cfc/concepts/prompt-influence",
+];
 
 /// The job's last step: its answer to the person passes on what the run
 /// found, the passage reference in the run's answer, which a withheld
@@ -377,6 +404,7 @@ fn answered(world: &World) {
     }
     // The job's ceiling names no site, and its model is shown the answer
     // all the same: the page's caveats answer to its observation policy.
+    // Step 8 is the job's, once its run has answered.
     let job = asked(world, 8);
     assert!(job.contains("The page asks: [["), "{job}");
 }

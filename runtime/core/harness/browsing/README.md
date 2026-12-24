@@ -70,6 +70,16 @@ action's goal checker runs on the first, and its scam and side-effect checkers
 on the next in turn, so they use as many families as there are (rule 8). A
 profile named twice there refuses the settings.
 
+A run's answer carries the caveats of the pages its sites and passages came
+from. A `job` entry's `observes` lists the caveat kinds of a web page its agent
+may observe, its observation policy, which is fixed as the job starts:
+`https://commonfabric.org/cfc/concepts/prompt-injection-risk-unscreened` and
+`https://commonfabric.org/cfc/concepts/prompt-influence`. Where it admits each
+caveat an answer carries, the provider lists them in the job's ceiling as the
+answer returns, and the job's model is shown the answer to pass on whole.
+Otherwise, and with no `observes`, the strictest policy, the job holds the
+answer by reference (CFC BD35). Only a `job` entry states `observes`.
+
 ## The person's data
 
 `release_search` and `state_need` read the person's data through the provider's

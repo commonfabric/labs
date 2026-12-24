@@ -436,3 +436,15 @@ mod tests {
         }
     }
 }
+
+/// Whether a part whose sender stated the label `stated` says a delegate
+/// wrote it for the person (CFC §4.9.6).
+pub(crate) fn delegated(stated: Option<&Label>) -> bool {
+    stated.is_some_and(|label| {
+        label
+            .0
+            .integrity
+            .iter()
+            .any(|atom| matches!(atom, kernel::IntegrityAtom::AuthoredFor { .. }))
+    })
+}

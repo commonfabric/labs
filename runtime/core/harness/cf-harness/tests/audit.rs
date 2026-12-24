@@ -933,6 +933,14 @@ fn a_card_number_the_person_wrote_is_masked_and_the_audit_checks_the_binding_min
         forged(&|p| p["text"] = json!(text)),
         "AGENT-59: card number in a prompt"
     );
+    // Words a delegate wrote for the person are taken as no command of theirs.
+    assert_eq!(
+        forged(
+            &|p| p["raw"]["stated_label"] = json!({"confidentiality": [],
+            "integrity": [{"authored_for": {"principal": "p", "delegate": "agent"}}]})
+        ),
+        "AGENT-50: a delegate's words taken as a command"
+    );
 }
 
 #[test]

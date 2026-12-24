@@ -429,13 +429,16 @@ async fn start(b: &Browsing, call: Call<'_>, returns: &[ChildReturn]) -> Result<
             // turn cancels it (AGENT-18).
             if let [returned] = returns {
                 // The run's answer carries the caveats of the pages its sites
-                // and passages came from, which every browsing role's
-                // observation policy admits (§13.13.19.4): its main agent
-                // saw sites, whose material-risk caveat stays, since a
-                // domain name can spell words. So the job lists them
-                // (AGENT-60), and its model may be shown the answer to pass
-                // it on whole (BD34).
-                b.list(page_caveats(&returned.label));
+                // and passages came from: its main agent saw sites, whose
+                // material-risk caveat stays, since a domain name can spell
+                // words. The job observes the answer only where its own
+                // observation policy admits each of them (BD35), which its
+                // ceiling's listing stands for (AGENT-60); otherwise it holds
+                // the answer by reference.
+                b.list(page_caveats(&returned.label).into_iter().filter(|atom| {
+                    matches!(atom, commonfabric_core_kernel::Atom::Caveat { kind, .. }
+                        if b.settings.observes.contains(kind))
+                }));
                 return Ok(done(match (&returned.message, &returned.failed) {
                     (Some(answer), None) => {
                         // The run's answer is the answer to the person, and the

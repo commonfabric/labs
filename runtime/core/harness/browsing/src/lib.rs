@@ -25,7 +25,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use commonfabric_core_kernel::Atom;
+use commonfabric_core_kernel::{Atom, WEB_PAGE_CAVEATS};
 use harness_loop::{
     BoxFuture, Call, ChildRequest, ChildReturn, Consulted, Fault, Opening, Provider,
 };
@@ -417,6 +417,13 @@ pub struct Settings {
     pub connect: Option<Connect>,
     #[serde(default)]
     pub children: Children,
+    /// For a job, the caveat kinds of a web page its agent may observe: its
+    /// observation policy, fixed as it starts. A job observes its run's
+    /// answer only where this admits every caveat the answer carries, and
+    /// otherwise holds it by reference (BD35). None by default, the
+    /// strictest policy.
+    #[serde(default)]
+    pub observes: BTreeSet<String>,
 }
 
 /// Opens channels to the person's host.
@@ -581,6 +588,14 @@ impl Browsing {
         if entry.trust != TrustKind::Mediator {
             return Err(fault("Browsing labels what it returns, as a mediator."));
         }
+        if !settings
+            .observes
+            .iter()
+            .all(|kind| WEB_PAGE_CAVEATS.contains(&kind.as_str()))
+            || settings.role != Role::Job && !settings.observes.is_empty()
+        {
+            return Err(fault("Only a job states the page caveats it observes."));
+        }
         let checkers = &settings.children.checkers;
         if checkers.iter().collect::<BTreeSet<_>>().len() != checkers.len() {
             return Err(fault(
@@ -644,8 +659,8 @@ impl Browsing {
         let bytes = self.scope_bytes(name);
         let mut channels = self.channels.lock().await;
         // A channel whose link ended, as a connection that dropped between
-        // turns ends it, is reached again.
-        if let Some(channel) = channels.get(&bytes).filter(|channel| channel.open()) {
+        // turns ends it, is reached again; one the host ended is not.
+        if let Some(channel) = channels.get(&bytes).filter(|channel| !channel.lost()) {
             return Ok(channel.clone());
         }
         let reading =

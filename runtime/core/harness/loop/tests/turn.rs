@@ -3508,10 +3508,13 @@ async fn agent_61_a_direct_command_gains_its_runs_fetch_release_and_context_does
     // Words an agent wrote for alice, which a surface passed on as hers.
     let mut delegated = captured_command("and the agent's idea", "capture-delegated");
     let mut written = alice.clone();
-    written.0.integrity.push(kernel::IntegrityAtom::AuthoredFor {
-        principal: "alice".into(),
-        delegate: "agent".into(),
-    });
+    written
+        .0
+        .integrity
+        .push(kernel::IntegrityAtom::AuthoredFor {
+            principal: "alice".into(),
+            delegate: "agent".into(),
+        });
     delegated.label = Some(written);
     world
         .harness
@@ -3565,6 +3568,10 @@ async fn agent_61_a_direct_command_gains_its_runs_fetch_release_and_context_does
         "the command that starts the run"
     );
     assert!(!holds(1, &release(conversation)), "context gains none");
+    // Words a delegate wrote for the person are no command of theirs.
+    let delegated = parts[2].raw.as_ref().unwrap();
+    assert_eq!(parts[2].role, PromptRole::Context);
+    assert!(delegated.evidence.is_none());
     assert!(
         !holds(2, &release(conversation)),
         "nor words a delegate wrote for the person"

@@ -101,4 +101,5 @@ async fn a_server_that_relays_no_browser_host_is_refused_before_any_reach() {
     let client = server.connect(Journal(dir.path().join("agent")), 1).await;
     // A reach it sent would have no answer, so none is sent.
     assert!(client.browser().is_err());
+    server.stop().await;
 }

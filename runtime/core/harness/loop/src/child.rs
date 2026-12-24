@@ -452,20 +452,21 @@ impl Run {
             }
             label
         });
-        let base = stated.as_ref().unwrap_or(&head.conversation);
+        // A part a provider states carries its own label (AGENT-57), which
+        // holds what the parent's declared prompt label put on the words it
+        // comes from, AGENT-58's alternative included; joining the declared
+        // label again would take that alternative away. So only a goal
+        // taken from the parent's context takes the declared label, and the
+        // label is complete wherever the parent's is.
+        let declared = parent.prompt_confidentiality.as_ref();
         let mut inherited = labels::write_label(
-            base,
-            parent.prompt_confidentiality.as_ref(),
+            stated.as_ref().unwrap_or(&head.conversation),
+            declared.filter(|_| stated.is_none()),
             head.label_assumed,
             &[],
         );
-        // A part a provider states carries its own label (AGENT-57), which
-        // holds what the parent's prompt label put on the words it comes
-        // from, AGENT-58's alternative included; joining the parent's
-        // declared label again would take that alternative away. Only a
-        // goal taken from the parent's context takes the declared label.
-        if stated.is_some() {
-            inherited.label = labels::write_label(base, None, false, &[]).label;
+        if declared.is_some() && !head.label_assumed {
+            inherited.complete = None;
         }
         let inherited = labels::write_label(
             &inherited.label,

@@ -1419,8 +1419,14 @@ impl Harness {
             }
             // A slot binding must come from a configured surface, cover the
             // bytes of this part, and name a capture unused by other turns.
+            // Words a delegate wrote for the person are not the person's
+            // (CFC §4.9.6), so they are no command of theirs, whatever a
+            // surface says of them: neither R-prompt nor R-fetch-prompt
+            // releases them, and they are no consent.
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/167
             let evidence = part
                 .evidence
+                .filter(|_| !labels::delegated(part.label.as_ref()))
                 .filter(|evidence| {
                     evidence
                         .capture()
@@ -1456,12 +1462,9 @@ impl Harness {
             // And in the requests of the run's anonymous fetches, once their
             // card numbers are masked, where the run has a fetch: guarded by
             // the evidence minted for the masked words (R-fetch-prompt, CFC
-            // §18.3.4). Words a delegate wrote for the person are not the
-            // person's (§4.9.6), and take none.
-            // SPEC-PENDING https://github.com/commonfabric/specs/pull/167
+            // §18.3.4).
             if fetches
                 && commands
-                && !delegated(part.label.as_ref())
                 && let Some(evidence) = &evidence
                 && let Some(capture) = evidence.capture()
             {
@@ -2582,16 +2585,4 @@ mod tests {
         ));
         assert!(lock(&harness.shared.active_deadlines).is_empty());
     }
-}
-
-/// Whether a part whose sender stated the label `stated` says a delegate
-/// wrote it for the person (CFC §4.9.6).
-fn delegated(stated: Option<&Label>) -> bool {
-    stated.is_some_and(|label| {
-        label
-            .0
-            .integrity
-            .iter()
-            .any(|atom| matches!(atom, commonfabric_core_kernel::IntegrityAtom::AuthoredFor { .. }))
-    })
 }

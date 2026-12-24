@@ -495,7 +495,11 @@ async fn a_channel_whose_link_ended_is_reached_again_for_the_next_call() {
     let first = connects();
     // The link breaks under a call, which ends the channel.
     host.log.lock().unwrap().broken = true;
-    assert_ne!(open().await.0.disposition, Disposition::Ok, "the link broke");
+    assert_ne!(
+        open().await.0.disposition,
+        Disposition::Ok,
+        "the link broke"
+    );
     host.log.lock().unwrap().broken = false;
     open_shop(&agent).await;
     assert_eq!(connects(), first + 1, "a new channel");
