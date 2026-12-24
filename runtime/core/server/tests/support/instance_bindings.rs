@@ -6535,6 +6535,76 @@ async fn a_private_input_keeps_the_fields_of_its_instance_private() {
     server.stop().await;
 }
 
+// DATA-12. A page that is open while its owner lets a private input name another
+// instance tells other people nothing of either instance.
+#[tokio::test]
+async fn an_open_page_sends_nothing_when_a_private_input_changes() {
+    let (_dir, server, mut owner, [near, far, _]) = three_spaces().await;
+    let mut n = 0;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    let mut notes = vec![];
+    for space in [near, far] {
+        let lock = pattern(&mut owner, space, TITLED, next()).await;
+        for title in ["first", "second"] {
+            let title = [("title", text(title))];
+            notes.push(instance(&mut owner, space, &lock, next(), &title).await);
+        }
+    }
+    let state = "card:Confidential<InstanceRef<Titled>,Owner>";
+    let reads = [
+        "<p>{s.card.title}</p>",
+        "<p>{isUnavailable(s.card.title)?\"gone\":s.card.title}</p>",
+    ];
+    let mut wrong = vec![];
+    for read in reads {
+        for editing in [false, true] {
+            let content = format!("<p>{{s.log}}</p>{read}");
+            let source = owned_page(state, &content, editing);
+            let page = pattern(&mut owner, near, &source, next()).await;
+            for (elsewhere, _) in REACHES.iter().filter(|r| r.1 == editing) {
+                let named = |i: usize| match elsewhere {
+                    true => address(&server, notes[2 + i]),
+                    false => Value::Ref(notes[i].1),
+                };
+                let bound = [("card", named(0))];
+                let app = instance(&mut owner, near, &page, next(), &bound).await;
+                let mut open_page = watch(&server, 1, app, &page, "first").await;
+                let case = (read, *elsewhere, editing);
+                let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+                let view = page.views.active["entry#Page.[UI]"];
+                let reply = open_view(&mut tab, subscription(app.0, app.1, view)).await;
+                let shown = matches!(&reply, ServerMessage::First(_));
+                eprintln!("OPEN {case:?} second person {shown}");
+
+                let card = page.exports.active["input:entry#Page.card"];
+                bind_input(&mut owner, near, app.1, card, next(), named(1)).await;
+                updates(&mut open_page, "second").await;
+                invoke_unit(&mut owner, app, "copy", next()).await;
+                if !shown {
+                    continue;
+                }
+                loop {
+                    let bytes = receive(&mut tab).await;
+                    let (frame, _) = FrameMessage::decode_batch(&bytes).unwrap();
+                    eprintln!("FRAME {case:?} {} deltas", frame.deltas.len());
+                    let mut deltas = frame.deltas.iter();
+                    if deltas.any(|d| contains_value(&d.delta, text("none"))) {
+                        break;
+                    }
+                    if !frame.deltas.is_empty() {
+                        wrong.push((case, frame));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
+
 /// Labels the existence of an instance as Alice's, while no server runs.
 fn protect(dir: &Path, instance: Space) {
     let class = intern(dir, instance.0, alice());
