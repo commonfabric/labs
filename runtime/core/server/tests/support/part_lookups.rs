@@ -133,7 +133,7 @@ export const Profile = pattern((s:PatternState<State>,{viewer})=>({
 /// The text that the pages of these tests can show.
 const SHOWN: [&str; 12] = [
     "Ada",
-    "Hedy",
+    "Second",
     "Lovelace",
     "Grace",
     "Hopper",
@@ -252,11 +252,11 @@ const PAGES: [Page; 15] = [
         without_home: &["no profile"],
     },
     Page {
-        name: "a name that one row looks up and another is given",
+        name: "a name that one use of a part looks up and another is given",
         lookup: "",
-        content: "<ByName/><ByName name=\"Hedy\"/><ByName/>",
-        shows: &["Ada", "Hedy"],
-        without_home: &["no name", "Hedy"],
+        content: "<ByName/>{s.rows.map(row=><ByName name={row.text}/>)}",
+        shows: &["Ada", "Second"],
+        without_home: &["Second", "no name"],
     },
     // The browser composes this page, because only it has the part's field. It
     // cannot look anything up.
@@ -285,15 +285,15 @@ const PAGES: [Page; 15] = [
         name: "both in each row",
         lookup: "",
         content: "{s.rows.map(row=><Row text={row.text}/>)}",
-        shows: &["Ada", "Grace"],
-        without_home: &["no name", "no profile"],
+        shows: &["Ada", "Ada", "Second", "Grace", "Grace"],
+        without_home: &["Second", "no name", "no name", "no profile", "no profile"],
     },
     Page {
         name: "both, which the page looks up too",
         lookup: "name?:Wish<string,\"home\",\"title\">;profile?:Wish<InstanceRef<ProfileView>,\"home\",\"profile\">;",
         content: "<ByName/><ByProfile/><p>{s.name ?? \"no name\"}</p>",
-        shows: &["Ada", "Grace"],
-        without_home: &["no name", "no profile"],
+        shows: &["Ada", "Ada", "Grace"],
+        without_home: &["no name", "no name", "no profile"],
     },
     Page {
         name: "both, which the page passes on",
@@ -315,14 +315,14 @@ const PAGES: [Page; 15] = [
         lookup: "",
         content: "<i>Kept</i><Number/><Guarded/>",
         shows: &["unavailable", "Kept"],
-        without_home: &["no name", "Kept"],
+        without_home: &["no name", "no name", "Kept"],
     },
     Page {
         name: "a value of another type, passed on",
         lookup: "",
         content: "<i>Kept</i><Passing/>",
         shows: &["Kept"],
-        without_home: &["no name", "empty", "Kept"],
+        without_home: &["no name", "no name", "empty", "Kept"],
     },
     Page {
         name: "a value below the floor of the part",
@@ -336,7 +336,7 @@ const PAGES: [Page; 15] = [
         lookup: "",
         content: "<i>Kept</i><ByProfile/><Passing/>",
         shows: &["Grace", "Kept"],
-        without_home: &["no name", "no profile", "empty", "Kept"],
+        without_home: &["no name", "no name", "no profile", "empty", "Kept"],
     },
     Page {
         name: "a profile beside a space without a root",
@@ -425,14 +425,22 @@ impl Tab {
 }
 
 fn paints(render: &[u8], text: &str) -> bool {
-    let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    render.windows(text.len()).any(|part| part == text)
+    times(render, text) > 0
 }
 
-/// The painted texts that say what the lookups of a page found.
+fn times(render: &[u8], text: &str) -> usize {
+    let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let parts = render.windows(text.len());
+    parts.filter(|part| *part == text).count()
+}
+
+/// The painted texts that say what the lookups of a page found, each as often
+/// as it is painted.
 fn shown(render: &[u8]) -> Vec<&'static str> {
-    let mut shown = SHOWN.to_vec();
-    shown.retain(|text| paints(render, text));
+    let mut shown = vec![];
+    for text in SHOWN {
+        shown.extend(std::iter::repeat_n(text, times(render, text)));
+    }
     shown
 }
 
