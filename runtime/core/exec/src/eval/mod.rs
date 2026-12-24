@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::runtime::{ExecutionOrigin, Limit, Run, SnapshotReader, Staged, execute};
+use crate::runtime::{ExecutionOrigin, Limit, Run, RunFault, SnapshotReader, Staged, execute};
 use crate::{
     Datum, Refusal, RowKey, Value, VerifiedPlan, World,
     cfc::{self, Session},
@@ -631,7 +631,9 @@ impl<'a> Evaluator<'a> {
         Ok(run)
     }
 
-    /// Preserves observations of unavailable support without publishing partial writes.
+    /// Runs a handler for a caller that acts on some failures. A run that lacks
+    /// support, or that ended with a `throw` or a refused library call, is
+    /// returned without its writes, if the session may know why it ended.
     pub(crate) fn predict_handler(
         &self,
         handler: HandlerId,
@@ -642,11 +644,14 @@ impl<'a> Evaluator<'a> {
     ) -> Result<Run, Refusal> {
         let (mut run, shared) = self.execute_handler(handler, args, ingress, labels, budget)?;
         if let Err(fault) = &run.result
-            && fault.fault == crate::runtime::RunFault::MissingRow
-            && run.observations.rows.iter().any(|key| {
-                !self.world.rows.contains_key(key)
-                    && !run.observations.allocations.contains_key(&key.id)
-            })
+            && match fault.fault {
+                RunFault::MissingRow => run.observations.rows.iter().any(|key| {
+                    !self.world.rows.contains_key(key)
+                        && !run.observations.allocations.contains_key(&key.id)
+                }),
+                RunFault::FailedAssertion(_) => true,
+                _ => false,
+            }
             && [&fault.label, &run.fuel_label]
                 .iter()
                 .all(|label| labels.can_access_id(self.session.clearance(), label) == Ok(true))

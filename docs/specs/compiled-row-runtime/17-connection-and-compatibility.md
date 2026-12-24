@@ -486,7 +486,8 @@ struct Welcome {
     Its own wait starts at 250 ms and doubles with each attempt up to 10 s.
     Each session that a client keeps has its own, which starts again only
     after that session has stayed open for more than 10 s. A program can ask
-    during a wait, and the client then tries at once.
+    during a wait, and the client then tries at once. A program can limit how
+    long its client goes on, as the command line does for one command.
   - _Otherwise it stops_, or loads a newer build (CONN-21), and connects again
     only when its program asks. An interactive program asks only when its
     person asks. Any other program waits in the same way between its requests.
@@ -494,7 +495,7 @@ struct Welcome {
     reason, or with `unknown`. When it stops, and before it loads its page
     again, it writes them to storage that it reads when it starts. Where it
     cannot, it tells the person which actions were not confirmed. For a page
-    that the person closes,
+    that the person closes or loads again,
     [CLIENT-136](09-client-and-rendering.md#the-protocol) applies.
 
   A `closing` ends only the session it names.
@@ -742,8 +743,8 @@ CONN-27 and CONN-28 are not built.
   program asks. A `closing` with the number 4 is read as `protocol`, and
   another session on the same connection continues.
   After each end, a client with an event that was not sent and one that was
-  sent and not answered returns both. After the page has loaded again, it
-  still has both, or the person was told which they are. The browser shell, an
+  sent and not answered returns both. After the client has loaded its page
+  again, it still has both, or the person was told which they are. The browser shell, an
   embedded shell and the native client each pass.
 - **T-CONN-18. Answers the client does not know.** A `refusal` and a
   `rejected` with a reason that no version defines each end their own request
@@ -751,7 +752,9 @@ CONN-27 and CONN-28 are not built.
   An outcome of a kind that no version defines, and such an answer to an
   `outcome` query, each leave the event uncertain, and it is not sent again on
   that session. A later event to the same space settles. On the next session
-  the client learns the outcome of the first one. After each of these, the
+  a client that knows the kind learns the outcome of the first one. One that
+  does not still holds it as uncertain, and reports it as `Unknowable` after
+  the retry window. After each of these, the
   session serves another request. The three clients of T-CONN-17 each pass.
 
 ## Interfaces to other modules
