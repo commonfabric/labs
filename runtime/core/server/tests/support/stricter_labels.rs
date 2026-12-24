@@ -85,6 +85,13 @@ struct Shelf {
     _dir: tempfile::TempDir,
 }
 
+/// Whether a message holds `text`, in either of its two encodings.
+fn holds(bytes: &[u8], text: &str) -> bool {
+    let units: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let holds = |text: &[u8]| bytes.windows(text.len()).any(|v| v == text);
+    holds(&units) || holds(text.as_bytes())
+}
+
 /// Installs `source` in the space with this number. Returns the instance, its
 /// lock, and the directory of the space.
 async fn install(
@@ -143,9 +150,7 @@ impl Shelf {
             }) => return false,
             other => panic!("{other:?}"),
         }
-        let units: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let holds = |text: &[u8]| bytes.windows(text.len()).any(|v| v == text);
-        holds(&units) || holds(text.as_bytes())
+        holds(&bytes, text)
     }
 
     async fn fork(&mut self, n: u8) -> u64 {
@@ -195,6 +200,62 @@ impl Shelf {
         let notices = diagnostics.into_iter().filter(|d| d.rule == "stored-rows");
         notices.map(|d| d.message).collect()
     }
+
+    /// Installs a `Book` in another space. Its list links to the shelf, and it
+    /// keeps a copy of the title. Returns the instance, its view of the titles,
+    /// and a call that copies the title again.
+    async fn book(&mut self) -> (Space, u32, EventMessage) {
+        use commonfabric_core_protocol::argument::{Argument, encode_arguments};
+        use commonfabric_core_protocol::describe::Type;
+        let (book, book_lock, _) = install(&self.server, 10, BOOK).await;
+        let describe = Describe {
+            request_id: 1,
+            space: book.0,
+            instance: book.1,
+        };
+        let bytes = exchange(&mut self.other, describe.encode().unwrap()).await;
+        let described = Described::decode(&bytes).unwrap();
+        let call = |name: &str, n| {
+            let verb = described.exports.iter().find(|e| e.name == name).unwrap();
+            let Some(Type::Record(fields)) = &verb.event else {
+                panic!()
+            };
+            let piece = Argument::ExternalInstance {
+                space: self.shelf.0,
+                instance: self.shelf.1,
+            };
+            let bytes = encode_arguments(&[(fields[0].id, piece)].into()).unwrap();
+            let mut message = event(book, n, SpaceVerbId::Leave, bytes, None);
+            message.handler = verb.id;
+            message.plan = Some(described.plan_hash.0);
+            message
+        };
+        let calls = [call("append", 5), call("copy", 6), call("copy", 7)];
+        let address = format!(
+            "cf://{}/{}/cfrow1:{}",
+            self.server.addr,
+            did(&self.shelf.0),
+            hex::encode(self.shelf.1)
+        );
+        assert!(matches!(
+            lookup_address(&mut self.other, address).await,
+            Resolved::Found { .. }
+        ));
+        // `Book` keeps a copy for all its readers, so the title has to be public.
+        let public = SpaceVerb::Grant(Subject::Everyone, Role::Reader);
+        commit(&mut self.owner, self.space, 19, public).await;
+        let [append, before, after] = calls;
+        for message in [append, before] {
+            let frame = invoke(&mut self.other, message).await;
+            assert_eq!(result(&frame), &Value::Unit);
+        }
+        let titles = book_lock.views.active["entry#Book.titles"];
+        assert_value(
+            &rows(&mut self.other, book, titles, None).await,
+            Value::text(&"alpha".into()),
+        );
+        (book, titles, after)
+    }
 }
 
 #[tokio::test]
@@ -224,56 +285,8 @@ async fn a_stricter_label_closes_stored_rows() {
 
 #[tokio::test]
 async fn a_stricter_label_closes_stored_rows_for_another_space() {
-    use commonfabric_core_protocol::argument::{Argument, encode_arguments};
-    use commonfabric_core_protocol::describe::Type;
     let mut shelf = Shelf::start("").await;
-    let (book, book_lock, _) = install(&shelf.server, 10, BOOK).await;
-    let describe = Describe {
-        request_id: 1,
-        space: book.0,
-        instance: book.1,
-    };
-    let bytes = exchange(&mut shelf.other, describe.encode().unwrap()).await;
-    let described = Described::decode(&bytes).unwrap();
-    let call = |name: &str, n| {
-        let verb = described.exports.iter().find(|e| e.name == name).unwrap();
-        let Some(Type::Record(fields)) = &verb.event else {
-            panic!()
-        };
-        let piece = Argument::ExternalInstance {
-            space: shelf.shelf.0,
-            instance: shelf.shelf.1,
-        };
-        let bytes = encode_arguments(&[(fields[0].id, piece)].into()).unwrap();
-        let mut message = event(book, n, SpaceVerbId::Leave, bytes, None);
-        message.handler = verb.id;
-        message.plan = Some(described.plan_hash.0);
-        message
-    };
-    let calls = [call("append", 5), call("copy", 6), call("copy", 7)];
-    let address = format!(
-        "cf://{}/{}/cfrow1:{}",
-        shelf.server.addr,
-        did(&shelf.shelf.0),
-        hex::encode(shelf.shelf.1)
-    );
-    assert!(matches!(
-        lookup_address(&mut shelf.other, address).await,
-        Resolved::Found { .. }
-    ));
-    // `Book` keeps a copy for all its readers, so the title has to be public.
-    let public = SpaceVerb::Grant(Subject::Everyone, Role::Reader);
-    commit(&mut shelf.owner, shelf.space, 19, public).await;
-    let [append, before, after] = calls;
-    for message in [append, before] {
-        let frame = invoke(&mut shelf.other, message).await;
-        assert_eq!(result(&frame), &Value::Unit);
-    }
-    let titles = book_lock.views.active["entry#Book.titles"];
-    assert_value(
-        &rows(&mut shelf.other, book, titles, None).await,
-        Value::text(&"alpha".into()),
-    );
+    let (book, titles, after) = shelf.book().await;
 
     shelf.restrict(&["Title"], &[]).await;
     assert_value(
@@ -286,6 +299,48 @@ async fn a_stricter_label_closes_stored_rows_for_another_space() {
         matches!(frame.outcomes[0].kind, Outcome::Refused { .. }),
         "{frame:?}"
     );
+    shelf.server.stop().await;
+}
+
+/// A page that is open during the save loses the value too, also one in another
+/// space that links to the instance.
+#[tokio::test]
+async fn a_stricter_label_withdraws_the_value_from_open_pages() {
+    let mut shelf = Shelf::start(LIST).await;
+    let (book, titles, _) = shelf.book().await;
+    let mut pages = Vec::new();
+    for (target, view) in [
+        (shelf.shelf, shelf.view("title")),
+        (shelf.shelf, shelf.view("[UI]")),
+        (book, titles),
+    ] {
+        let url = format!("ws://{}/ws", shelf.server.addr);
+        let mut page = socket::authenticate_url(url, OTHER).await;
+        let bytes = exchange(&mut page, subscription(target.0, target.1, view)).await;
+        assert!(holds(&bytes, "alpha"), "view {view} before the save");
+        pages.push((view, page));
+    }
+    shelf.restrict(&["Title", "Words"], &[]).await;
+    invoke_unit(&mut shelf.owner, shelf.shelf, "add", 6).await;
+    for (view, page) in &mut pages {
+        loop {
+            let message = timeout(LIMIT, page.next()).await;
+            let message = message.unwrap_or_else(|_| panic!("view {view} keeps the value"));
+            // An installation ends the sessions of its space.
+            let Some(Ok(Message::Binary(bytes))) = message else {
+                break;
+            };
+            assert!(!holds(&bytes, "alpha"), "view {view} after the save");
+            if let ServerMessage::Refusal(_) = ServerMessage::decode(&bytes).unwrap() {
+                break;
+            }
+            let (frame, ended) = FrameMessage::decode_batch(&bytes).unwrap();
+            let mut deltas = frame.deltas.iter();
+            if !ended.is_empty() || deltas.any(|d| instance_bindings::removes(&d.delta)) {
+                break;
+            }
+        }
+    }
     shelf.server.stop().await;
 }
 

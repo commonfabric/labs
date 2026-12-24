@@ -3071,7 +3071,7 @@ async fn updates(page: &mut Socket, expected: &str) {
     .await;
 }
 
-fn removes(delta: &[u8]) -> bool {
+pub(super) fn removes(delta: &[u8]) -> bool {
     use commonfabric_core_protocol::payload::{Edit, decode_projection};
     decode_projection(delta, true)
         .unwrap()
