@@ -8996,6 +8996,11 @@ const Reader = pattern((s: PatternState<{{ source: InstanceRef<Titled> }}>) => (
 const Maybe = pattern((s: PatternState<{{ source?: InstanceRef<Titled> }}>) => ({{
   [UI]: <cf-copy-button text={{s.source?.title ?? ""}} />,
 }}));
+function trimmed(text: string): string {{
+  let start = 0;
+  while (start < text.length && text.slice(start, start + 1) === " ") start++;
+  return text.slice(start);
+}}
 "#
         ));
         if library {
@@ -9027,6 +9032,7 @@ export const Label = pattern((s: PatternState<{ open: string; note: string }>) =
             "s.note === \"\" ? \"\" : s.open",
             "<cf-copy-button text={value} />",
         ),
+        ("trimmed(s.note)", "<cf-copy-button text={value} />"),
         ("s.note", "<Copy text={value} />"),
         ("s.note", "<cf-avatar src={value} />"),
         ("s.note", "<cf-button aria-label={value}>Go</cf-button>"),
@@ -9079,6 +9085,10 @@ export const Label = pattern((s: PatternState<{ open: string; note: string }>) =
     }
     for (value, jsx) in [
         ("s.open", "<cf-copy-button text={value} />"),
+        (
+            "trimmed(s.note)",
+            "<p>{value}<cf-copy-button text={trimmed(s.open)} /></p>",
+        ),
         ("s.note", "<cf-avatar name={value} />"),
         ("s.note", "<cf-input value={value} />"),
         ("s.note", "<cf-textarea value={value} />"),
