@@ -843,7 +843,7 @@ impl Runner<'_> {
         let query = self.instances[index].plan.verified().views[&view].query;
         projection
             .remove(&(query, 0))
-            .and_then(Result::ok)
+            .and_then(|delivered| delivered.ok())
             .map(|output| (output, snapshot))
             .ok_or_else(|| "missing delivered view".into())
     }
