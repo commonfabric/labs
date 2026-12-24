@@ -17,6 +17,7 @@ use crate::{
     },
     exec_core::{ExecSpaceCore, Retry},
     lifecycle::now,
+    plans::verified::{SpacePlans, declared},
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, call},
     queue::rejected,
 };
@@ -130,7 +131,7 @@ impl super::Worker {
                 m.instance.as_slice().try_into()?,
                 m.outcome_target().ok_or("Invalid invocation site")?,
                 receipt,
-                self.assets.borrow().as_ref(),
+                Some(&self.plans),
             )?;
         }
         Ok(())
@@ -287,7 +288,7 @@ impl Live {
             })
             || !configured && (!plan.interface.requires.is_empty()
                 || plan.inputs.values().any(|i| i.wish.is_some()))
-            || settings.requires_review(&installed, handler)
+            || settings.requires_review(installed.hash, &installed.plan, handler)
             || plan.interface.opened_handlers.contains(&handler)
             || plan
                 .relations
@@ -298,9 +299,8 @@ impl Live {
         {
             return Err(ReasonClass::Invalid);
         }
-        if !self
-            .application
-            .checked(&installed)
+        if !installed
+            .checked()
             .ok_or(ReasonClass::Invalid)?
             .verified()
             .speculative_setter(handler)
@@ -404,14 +404,9 @@ impl Live {
         origin: DeliveryOrigin,
     ) -> HostResult<(Store, crate::directory::engine::BrowserFrames)> {
         // Only a contiguous application batch preserves the provider set.
-        if let Some((generation, batch, version)) = application.asset_position.get()
-            && generation == report.durable.generation
-            && batch.checked_add(1) == Some(report.durable.batch)
-        {
-            application
-                .asset_position
-                .set(Some((generation, report.durable.batch, version)));
-        }
+        application
+            .plans
+            .advance(report.durable.generation, report.durable.batch);
         if !report.removed.is_empty()
             && let Some(directory) = application.directory.upgrade()
         {
@@ -536,7 +531,7 @@ impl Live {
                 .access(&self)
                 .is_none_or(|r| !r.can_write() || r < role)
                 || !self.core.admits_verb(actor, Some(role))
-                || settings.requires_review(&installed, handler)
+                || settings.requires_review(installed.hash, &installed.plan, handler)
             {
                 break;
             }
@@ -773,12 +768,7 @@ impl Live {
         if peer.access(&self).is_none_or(|r| r < required)
             || !self.core.admits_verb(actor, Some(required))
         {
-            let class =
-                if required == Role::Owner && peer.access(&self).is_some_and(Role::can_write) {
-                    ReasonClass::Policy
-                } else {
-                    ReasonClass::NotFound
-                };
+            let class = missing_role(required, peer.access(&self));
             return Ok((self, Some(rejected(class)), None));
         }
         let mut staged_issues = false;
@@ -1100,7 +1090,13 @@ impl Live {
                             .executable_bytes(PlanHash(hash))
                             .ok()
                             .flatten()
-                            .and_then(|b| decode_executable(&b).ok())
+                            .and_then(|bytes| {
+                                self.application.plans.declared(
+                                    self.core.store(),
+                                    PlanHash(hash),
+                                    &bytes,
+                                )
+                            })
                             .is_some_and(|old| {
                                 crate::describe::same_call(
                                     &old,
@@ -1205,8 +1201,8 @@ impl Live {
                     time,
                     seed,
                 );
-                let missing_evidence =
-                    message.evidence.is_none() && settings.requires_review(&installed, handler);
+                let missing_evidence = message.evidence.is_none()
+                    && settings.requires_review(installed.hash, &installed.plan, handler);
                 let prepared = if missing_evidence || branch.is_some() && message.evidence.is_some()
                 {
                     Err(ReasonClass::Evidence)
@@ -1437,7 +1433,7 @@ impl Live {
                             signed: signed.as_ref(),
                             replay: None,
                         });
-                        let plan = Some(&*installed.plan);
+                        let plan = Some(&**installed.plan);
                         // How much a handler wrote depends on what it read
                         // (LABEL-34). A caller who may not learn whether the
                         // event committed does not learn why it did not.
@@ -1594,7 +1590,7 @@ impl Live {
                     self.core = resume(store)?;
                 } else {
                     if creates_child {
-                        self.application.asset_position.set(None);
+                        self.application.plans.forget_roots();
                     }
                     self.core = SpaceInstance::open(store, settings.sender_role)?;
                     settings.configure(&mut self.core);
@@ -1799,7 +1795,7 @@ impl Live {
             &mut external,
         )
         .ok_or(ReasonClass::Invalid)?;
-        let mut assets = None;
+        let reader = p.plan.verified();
         for (handle, interface) in edges {
             let Some(&target) = external.get(&handle) else {
                 continue;
@@ -1810,14 +1806,6 @@ impl Live {
             {
                 continue;
             }
-            // A plan that links to others verifies only together with them.
-            if assets.is_none() {
-                let loaded = worker.assets(self.core.store(), p.hash);
-                assets = Some(loaded.map_err(|_| ReasonClass::Unavailable)?);
-            }
-            let plans = &assets.as_ref().expect("loaded plans").entries;
-            let reader = plans.get(&p.hash).ok_or(ReasonClass::NotFound)?;
-            let reader = reader.installed.verified();
             if self
                 .argument_image(&directory, peer, &reader, interface, target)?
                 .is_some()
@@ -1897,8 +1885,10 @@ impl Live {
     /// The least role that may send an event from a page. A handler that the
     /// pattern exports admits whoever its verb admits, if that person can read
     /// the page. An exported handler captures nothing from a list row, so the
-    /// row that the event names does not matter here. Any other handler needs a
-    /// writer, whatever its type declares, because no verb offers it.
+    /// row that the event names does not matter here. A handler that can only
+    /// call other instances needs no writer here, unless it requires the owner,
+    /// because each of them checks the person who presses. Any other handler
+    /// needs a writer, whatever its type declares, because no verb offers it.
     pub(in crate::directory) fn page_role(
         &self,
         peer: &Peer,
@@ -1911,10 +1901,14 @@ impl Live {
             .get(&handler)
             .and_then(|def| verb_access(peer, def.exported_verb?.0, plan, Some(&self.core)))
             .filter(|&(target, _)| target == handler);
-        match exported {
-            Some((_, role)) => role.max(Role::Reader),
+        let declared = match exported {
+            Some((_, role)) => role,
             None => verb_role(plan, handler).max(Role::Writer),
+        };
+        if declared == Role::Writer && only_calls(plan, handler) {
+            return Role::Reader;
         }
+        declared.max(Role::Reader)
     }
 
     /// Checks a bound action without interpreting a colliding verb number.
@@ -2189,6 +2183,64 @@ struct Acting<'a> {
     signer: &'a str,
 }
 
+/// Why a verb that needs the role `required` refuses a person who has `role`.
+/// Only a person who may write learns that the verb is there for owners.
+fn missing_role(required: Role, role: Option<Role>) -> ReasonClass {
+    if required == Role::Owner && role.is_some_and(Role::can_write) {
+        ReasonClass::Policy
+    } else {
+        ReasonClass::NotFound
+    }
+}
+
+/// Whether a handler calls other instances and can change nothing in its own
+/// space except the person's session state.
+fn only_calls(plan: &ExecutablePlan, handler: HandlerId) -> bool {
+    let Some(definition) = plan.handlers.get(&handler) else {
+        return false;
+    };
+    let effects = &definition.effects;
+    let in_session = |id: &RelationId| {
+        let relation = plan.relations.get(id);
+        relation.is_some_and(|relation| relation.scope == Scope::PerSession)
+    };
+    // A reference names a row of one of the relations with its row type.
+    let refers_to_session = |parameter: &ParameterId| {
+        let input = definition.state.get(parameter);
+        let input = input.and_then(|input| plan.inputs.get(input));
+        let Some(TypeDef::Reference {
+            kind:
+                RefKind::Writable { row_type, .. }
+                | RefKind::FieldRef { row_type, .. }
+                | RefKind::RowRef { row_type },
+        }) = input.and_then(|input| plan.types.get(input.ty.0 as usize))
+        else {
+            return false;
+        };
+        let relations = plan.relations.values();
+        let relations = relations.filter(|relation| relation.row_type == *row_type);
+        let scopes: Vec<_> = relations.map(|relation| relation.scope).collect();
+        !scopes.is_empty() && scopes.iter().all(|&scope| scope == Scope::PerSession)
+    };
+    let member = |target: &_| {
+        matches!(
+            target,
+            commonfabric_core_ir::plan::EventTarget::Member { .. }
+        )
+    };
+    !effects.sends.is_empty()
+        && effects.sends.iter().all(member)
+        && effects.writes.iter().all(|used| in_session(&used.relation))
+        && effects.creates.iter().all(in_session)
+        && effects.removes.iter().all(in_session)
+        && effects
+            .writes_through_parameters
+            .keys()
+            .all(refers_to_session)
+        && effects.creates_instances.is_empty()
+        && effects.effects.is_empty()
+}
+
 fn verb_access(
     peer: &Peer,
     handler: u32,
@@ -2289,10 +2341,7 @@ impl Execution<'_> {
                 .installed
                 .verified()
         } else {
-            checked = self
-                .application
-                .checked(installed)
-                .ok_or(ReasonClass::Invalid)?;
+            checked = installed.checked().ok_or(ReasonClass::Invalid)?;
             checked.verified()
         };
         let actor = PrincipalId(event.principal);
@@ -3337,11 +3386,14 @@ impl Execution<'_> {
                 verb_access(peer, verb.0, &forwarded.plan, self.core).ok_or(ReasonClass::Policy)?;
             if peer.access(live).is_none_or(|r| r < role)
                 || !live.core.admits_verb(actor, Some(role))
-                || forwarded
-                    .plan
-                    .interface
-                    .trusted_actions
-                    .contains_key(&handler)
+            {
+                return Err(missing_role(role, peer.access(live)));
+            }
+            if forwarded
+                .plan
+                .interface
+                .trusted_actions
+                .contains_key(&handler)
                 || !forwarded.plan.effects.is_empty()
             {
                 return Err(ReasonClass::Policy);
@@ -4193,7 +4245,7 @@ impl Response {
             return Ok(None);
         }
         let hash = PlanHash(self.queued.plan_hash);
-        let Some(installed) = installation(&mut live.reader.borrow_mut(), id, actor, hash)? else {
+        let Some(installed) = live.installation(id, actor, hash)? else {
             return Ok(None);
         };
         if !installed.plan.effects.iter().any(|(&id, effect)| {
@@ -4211,15 +4263,57 @@ impl Response {
     }
 }
 
+impl Live {
+    pub(super) fn installation(
+        &self,
+        id: commonfabric_core_ir::identity::Id,
+        actor: PrincipalId,
+        hash: PlanHash,
+    ) -> HostResult<Option<InstancePlan>> {
+        installation(
+            &mut self.reader.borrow_mut(),
+            self.core.store(),
+            &self.application.plans,
+            id,
+            actor,
+            hash,
+        )
+    }
+
+    fn installed_plan(
+        &self,
+        id: commonfabric_core_ir::identity::Id,
+        hash: PlanHash,
+    ) -> HostResult<Option<InstancePlan>> {
+        installed_plan(
+            &mut self.reader.borrow_mut(),
+            self.core.store(),
+            &self.application.plans,
+            id,
+            hash,
+        )
+    }
+
+    fn reads_instance(
+        &self,
+        id: commonfabric_core_ir::identity::Id,
+        actor: PrincipalId,
+    ) -> HostResult<bool> {
+        reads_instance(&mut self.reader.borrow_mut(), id, actor)
+    }
+}
+
 /// Resolves delayed inputs against the current instance, plan and clearance.
 pub(super) fn installation(
     reader: &mut binding::Reader,
+    store: &Store,
+    plans: &SpacePlans,
     id: commonfabric_core_ir::identity::Id,
     actor: PrincipalId,
     hash: PlanHash,
 ) -> HostResult<Option<InstancePlan>> {
     match reads_instance(reader, id, actor)? {
-        true => installed_plan(reader, id, hash),
+        true => installed_plan(reader, store, plans, id, hash),
         false => Ok(None),
     }
 }
@@ -4242,6 +4336,8 @@ fn reads_instance(
 /// The plan of an instance, where it still is the one that `hash` names.
 fn installed_plan(
     reader: &mut binding::Reader,
+    store: &Store,
+    plans: &SpacePlans,
     id: commonfabric_core_ir::identity::Id,
     hash: PlanHash,
 ) -> HostResult<Option<InstancePlan>> {
@@ -4251,8 +4347,12 @@ fn installed_plan(
     let bytes = reader
         .read(|s| s.plan_bytes(hash))?
         .ok_or("Missing application plan")?;
-    let plan = decode_executable(&bytes)?;
-    if plan.header.lineage != row.lineage || executable_hash(&plan)? != hash {
+    let Some(plan) = plans.plan(store, hash, &bytes)? else {
+        // Nothing can run from an intact plan that does not pass the checks.
+        declared(hash, &bytes).ok_or("Invalid application plan")?;
+        return Ok(None);
+    };
+    if plan.header.lineage != row.lineage {
         return Err("Invalid application plan".into());
     }
     let lock = reader
@@ -4261,7 +4361,7 @@ fn installed_plan(
         .map(|f| f.lock);
     Ok(Some(InstancePlan {
         existence: Default::default(),
-        plan: plan.into(),
+        plan,
         ui: None,
         hash,
         lock,
@@ -4287,8 +4387,7 @@ impl Live {
             let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
                 continue;
             };
-            let Some(installed) = installation(&mut self.reader.borrow_mut(), id, actor, row.plan)?
-            else {
+            let Some(installed) = self.installation(id, actor, row.plan)? else {
                 continue;
             };
             let plan = &installed.plan;
@@ -4476,6 +4575,23 @@ impl Live {
         Ok(self)
     }
 
+    /// Advances the image past administrative commits, which take a batch
+    /// outside the row queue. A cached plan set, link destination or append
+    /// position holds across a row batch alone, so an installed batch clears
+    /// all three.
+    pub(in crate::directory) fn advance_image(
+        mut self,
+        settings: &CreationPolicy,
+    ) -> HostResult<Self> {
+        let before = self.application.changed.as_ref().map(|c| c.0);
+        self = self.sync_external(settings)?;
+        if self.application.changed.as_ref().map(|c| c.0) != before {
+            self.application.clear_page();
+            self.application.sequencing.positions.clear();
+        }
+        Ok(self)
+    }
+
     fn apply_responses(
         mut self,
         settings: &CreationPolicy,
@@ -4627,7 +4743,7 @@ impl Live {
                 &mut store,
                 &mut self.application.sequencing,
                 registry,
-                installed.as_ref().map(|p| p.plan.as_ref()),
+                installed.as_ref().map(|p| &**p.plan),
                 reply.queued,
                 prepared,
                 None,
@@ -4881,7 +4997,7 @@ fn commit_batch(
         effects
             .destination
             .as_ref()
-            .map(|(_, p)| p.plan.as_ref())
+            .map(|(_, p)| &**p.plan)
             .or(plan),
         effects
             .destination
@@ -5136,9 +5252,16 @@ impl super::Worker {
                 .map_err(|_| binding::Error::Format("Cannot record a delegate's label"))?;
         }
         let reader = std::cell::RefCell::new(store.reader()?);
-        let mut installed = installation(&mut reader.borrow_mut(), id, actor, hash)
-            .map_err(|_| binding::Error::Format("Cannot read replay installation"))?
-            .ok_or(ReasonClass::NotFound)?;
+        let mut installed = installation(
+            &mut reader.borrow_mut(),
+            store,
+            &self.plans,
+            id,
+            actor,
+            hash,
+        )
+        .map_err(|_| binding::Error::Format("Cannot read replay installation"))?
+        .ok_or(ReasonClass::NotFound)?;
         let (&number, owner) = verb.split_first_chunk::<4>().ok_or(ReasonClass::Invalid)?;
         let verb = u32::from_le_bytes(number);
         let owning_row = match owner {

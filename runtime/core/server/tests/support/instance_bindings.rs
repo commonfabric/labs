@@ -24,7 +24,7 @@ fn text(s: &str) -> Value {
     Value::text(&s.into())
 }
 
-async fn pattern(owner: &mut Socket, target: Space, source: &str, n: u8) -> PlanLock {
+pub(super) async fn pattern(owner: &mut Socket, target: Space, source: &str, n: u8) -> PlanLock {
     let (saved, _) = if source == CARD {
         let bundle = SourceBundle {
             entry: "main.tsx".into(),
@@ -58,7 +58,7 @@ async fn pattern(owner: &mut Socket, target: Space, source: &str, n: u8) -> Plan
     PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap()
 }
 
-async fn instance(
+pub(super) async fn instance(
     owner: &mut Socket,
     target: Space,
     lock: &PlanLock,
@@ -3307,7 +3307,7 @@ async fn a_button_calls_an_instance_that_its_page_does_not_show() {
     let new = instance(&mut owner, space, &board, 3, &[]).await;
     let signer = Signer::new(&mut owner, space, old).await;
 
-    // Only a person who may write in the space can press the button.
+    // The board needs a person who may write in the space.
     let mut reader = signer.page(&server, 3).await;
     let refused = signer.press(&mut reader, old, 31).await;
     assert!(
@@ -3342,6 +3342,36 @@ async fn a_button_calls_an_instance_that_its_page_does_not_show() {
     bind_input(&mut owner, space, app, input, 38, Value::Ref(old.1)).await;
     let signed = signer.press(&mut writer, old, 39).await;
     assert!(matches!(signed, Outcome::Committed { .. }), "{signed:?}");
+    server.stop().await;
+}
+
+// SHARE-22. The called instance decides whom its verb admits, also in the space
+// of the page.
+#[tokio::test]
+async fn a_readers_button_calls_an_instance_that_admits_readers() {
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    commit(
+        &mut owner,
+        space,
+        230,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    let source = SIGNED
+        .replace("import {", "import {type AdmitsSender,")
+        .replace(
+            "handler<{from:string},",
+            "handler<AdmitsSender<{from:string}>,",
+        );
+    let lock = pattern(&mut owner, space, &source, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let signer = Signer::new(&mut owner, space, board).await;
+    let mut reader = signer.page(&server, 3).await;
+    let signed = signer.press(&mut reader, board, 31).await;
+    assert!(matches!(signed, Outcome::Committed { .. }), "{signed:?}");
+    let last = lock.views.active["entry#Page.last"];
+    let signed = rows(&mut owner, board, last, None).await;
+    assert_value(&signed, text("view"));
     server.stop().await;
 }
 
