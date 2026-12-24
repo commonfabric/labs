@@ -4556,3 +4556,53 @@ export const Page = pattern((s:PatternState<{board:InstanceRef<Board>}>)=>({
     shows(open(&server, 1, app, &page).await, "second");
     server.stop().await;
 }
+
+/// PROBE item 26, not for commit.
+#[tokio::test]
+async fn probe_tab_values_on_a_directory_page() {
+    use super::gesture::{Harness, click};
+    let board = r#"
+import {handler,pattern,type Default,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
+type State={free:Default<string,"in use">;held:PerSession<Default<string,"held">>};
+const local=handler<void,State>((_,s)=>{s.held="local";});
+const finish=handler<void,State>((_,s)=>{s.free="free";s.held="called";});
+export const Page=pattern((s:PatternState<State>)=>({
+    free:s.free, finish:finish(s),
+    [UI]:<section><strong>{s.free}</strong><em>{s.held}</em><button onClick={local(s)}>Local</button><button onClick={finish(s)}>Own</button></section>
+}));
+"#;
+    let view = r#"
+import {type InstanceRef,pattern,type PatternState,UI,type Verb} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{free:string;finish:Verb<void>}>;
+export const Page=pattern((s:PatternState<{board:Board}>)=>({
+    [UI]:<div>{s.board}<button onClick={()=>s.board.finish()}>There</button></div>
+}));
+"#;
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, board, 1).await;
+    let first = instance(&mut owner, space, &lock, 2, &[]).await;
+    let second = instance(&mut owner, space, &lock, 3, &[]).await;
+    let paper = pattern(&mut owner, space, view, 4).await;
+    for (n, board) in [(5, first), (6, second)] {
+        let page = instance(&mut owner, space, &paper, n, &[("board", Value::Ref(board.1))]).await;
+        let at = |lock: &PlanLock| lock.views.active["entry#Page.[UI]"];
+        let mut app = Harness::visit(
+            server.addr,
+            &[(page, at(&paper), 1), (page, at(&paper), 1), (board, at(&lock), 1)],
+        )
+        .await;
+        let show = |app: &Harness| {
+            (0..3).map(|i| {
+                let view = app.view(i);
+                let get = |tag| view.all(tag).next().map(|e| e.text.clone());
+                (get("strong"), get("em"))
+            }).collect::<Vec<_>>()
+        };
+        eprintln!("PROBE board {n}: [page, second tab, board alone] {:?}", show(&app));
+        for (who, name) in [(2, "Local"), (2, "Own"), (0, "Local"), (0, "Own"), (0, "There")] {
+            let result = app.fire(who, click(name)).await;
+            eprintln!("PROBE viewer={who} {name}: outcome={:?} {:?}", result.outcome, show(&app));
+        }
+    }
+    server.stop().await;
+}

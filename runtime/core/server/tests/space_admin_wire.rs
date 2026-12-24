@@ -6377,3 +6377,10 @@ export const Heading = pattern((s:PatternState<{item:Item}>)=>({[UI]:<h1>{s.item
             .contains(first["plan_hash"].as_str().unwrap())
     );
 }
+
+#[path = "support/bundle.rs"]
+mod bundle;
+#[path = "support/gesture.rs"]
+mod gesture;
+#[path = "support/installed.rs"]
+mod installed;

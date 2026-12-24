@@ -590,6 +590,31 @@ impl Harness {
         self.viewers.len() - 1
     }
 
+    /// Opens one viewer for each address of a server that another fixture runs.
+    #[allow(dead_code)]
+    pub(super) async fn visit(
+        addr: SocketAddr,
+        pages: &[(([u8; 32], [u8; 32]), u32, u8)],
+    ) -> Self {
+        let mut viewers = vec![];
+        for &((space, instance), view, signer) in pages {
+            let socket = authenticate_url(format!("ws://{addr}/ws"), signer).await;
+            let (socket, first) =
+                subscription(socket, space.to_vec(), instance.to_vec(), false, view).await;
+            viewers.push(Viewer::start(socket, first, signer));
+        }
+        Self {
+            addr,
+            hash: PlanHash([0; 32]),
+            root: 0,
+            viewers,
+            providers: Default::default(),
+            stop: oneshot::channel().0,
+            task: tokio::spawn(async { Ok(()) }),
+            _dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
     pub(super) async fn start(dir: tempfile::TempDir, plan: CompiledPlan, signers: &[u8]) -> Self {
         Self::start_with_policy(dir, plan, signers, None).await
     }

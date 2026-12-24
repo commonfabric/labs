@@ -3607,3 +3607,39 @@ export const App = pattern((s: PatternState<State>) => ({ content: s.content, re
         }
     }
 }
+
+/// PROBE item 26, not for commit.
+#[tokio::test]
+async fn probe_tab_values_of_an_embedded_instance() {
+    let source = MEMBERS
+        .replace("type PerUser,", "type PerUser, type PerSession,")
+        .replace(
+            "interface Pin { pinned: Default<boolean, false> }",
+            r#"interface Pin { pinned: Default<boolean, false>; mark: PerSession<Default<string, "none">> }
+const local = handler<void, Pin>((_, s) => { s.mark = "local"; });"#,
+        )
+        .replace("s.pinned = !s.pinned;", r#"s.pinned = !s.pinned; s.mark = "called";"#)
+        .replace(
+            r#"<strong>{s.pinned ? "Pinned" : "Note"}</strong>"#,
+            r#"<div><strong>{s.pinned ? "Pinned" : "Free"}</strong><em>{s.mark}</em>
+              <button type="button" onClick={local(s)}>Local</button>
+              <button type="button" onClick={toggle(s)}>Own</button></div>"#,
+        );
+    let mut app = Harness::members(compile(&source), &[1, 2], None).await;
+    let direct = app.watch_provider("Note", 1).await;
+    let show = |app: &Harness, i: usize| {
+        let view = app.view(i);
+        (view.all("strong").next().unwrap().text.clone(), view.one("em").text.clone())
+    };
+    eprintln!("PROBE start embedded={:?} direct={:?}", show(&app, 0), show(&app, direct));
+    for (who, name) in [
+        (direct, "Local"), (direct, "Own"), (0, "Local"), (0, "Own"), (0, "Note"),
+    ] {
+        let result = app.fire(who, click(name)).await;
+        eprintln!(
+            "PROBE viewer={who} {name}: outcome={:?} embedded={:?} other person={:?} direct={:?}",
+            result.outcome, show(&app, 0), show(&app, 1), show(&app, direct),
+        );
+    }
+    app.shutdown().await;
+}
