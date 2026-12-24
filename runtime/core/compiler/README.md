@@ -52,6 +52,11 @@ Choose one flag for a durable lock. Its path may be the output directory's
   overwrite an existing lock.
 - `--lock FILE` reconciles an existing lock and saves changes.
 - `--check-lock FILE` rejects declaration changes and leaves the lock untouched.
+- `--stored-lock FILE` compiles the source that the lock was made from. It also
+  leaves the lock untouched, and it accepts a lock that numbers requests and
+  child patterns by their order. The compiler cannot check that the lock belongs
+  to the source. With the lock of another source, a request can take the stored
+  state of a different one, so use the two only as they were stored together.
 
 For independent saves, pass `LockMode::InitWithLineage([u8; 32])` with a fresh
 identity from the caller. Reusing that input reproduces the same plan. Use
