@@ -15590,16 +15590,17 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             })
         }
 
-        /// Calls the verb `name` on a branch of `owner`, who then merges it.
+        /// `author` calls the verb `name` on a branch of `owner`, and `merger` merges
+        /// it.
         fn submit_through_branch(
             &self,
             shared: &Shared,
             turn: &mut Turn,
-            (n, peer): (u8, &Arc<Peer>),
-            name: &str,
-            owner: &Arc<Peer>,
+            (n, name): (u8, &str),
+            [owner, author, merger]: [&Arc<Peer>; 3],
         ) -> HostResult<()> {
             use commonfabric_core_exec::space_instance::Replay;
+            use commonfabric_core_store::log::EventOutcome;
             let message = self.message(n, name, None);
             let now = crate::lifecycle::now() as i64;
             turn.slot.update(|mut live| {
@@ -15611,13 +15612,13 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 let effects = live.application.effects.clone();
                 let branched = Some(branch);
                 (live, _, _) =
-                    live.application_event(peer, &message, &shared.policy, &effects, branched)?;
+                    live.application_event(author, &message, &shared.policy, &effects, branched)?;
                 let (application, generation) = (&mut live.application, live.generation);
                 let report = live
                     .core
-                    .merge_branch(owner.session, branch, now, |input| match input {
+                    .merge_branch(merger.session, branch, now, |input| match input {
                         Replay::Event(store, event) => {
-                            application.replay(store, owner, event, branch, generation)
+                            application.replay(store, merger, event, branch, generation)
                         }
                         _ => panic!("The branch has one event"),
                     })
@@ -16662,35 +16663,41 @@ export const Relay=pattern((s:PatternState<State>)=>{
             Ok(sent)
         }
 
-        /// Whose work the agents here have started, as the delegate of a session or
-        /// `None` for the person alone.
-        async fn agents(&self, shared: &Arc<Shared>) -> HostResult<Vec<Option<PrincipalId>>> {
+        /// For whom the agents here have started, with the delegate of the session
+        /// or `None` for the person alone.
+        async fn agents(
+            &self,
+            shared: &Arc<Shared>,
+        ) -> HostResult<Vec<(PrincipalId, Option<PrincipalId>)>> {
             use commonfabric_core_store::{log::read_batch, outbox::Outbox, schema::Value};
             let mut turn = shared.turn(self.id).await.unwrap();
             turn.slot.wake(shared, self.id)?;
             let store = turn.slot.live.as_ref().unwrap().core.store();
-            let mut delegates = vec![];
+            let mut agents = vec![];
             for (id, rule) in &self.plan.rules {
                 if !commonfabric_core_exec::firing::personal(&rule.principal) {
                     continue;
                 }
                 for marker in store.read(|s| s.scan_relation(self.key(id.0)))? {
-                    let Value::Bytes(request) = &marker.fields[&5] else {
+                    let [Value::Bytes(request), Value::Bytes(person)] =
+                        [5, 7].map(|field| &marker.fields[&field])
+                    else {
                         panic!("{marker:?}")
                     };
                     if request.is_empty() {
                         continue;
                     }
+                    let person = PrincipalId(person.as_slice().try_into()?);
                     let request = Outbox::lookup(store, request.as_slice().try_into()?)?.unwrap();
                     let batch = store.read(|s| {
                         let generation = s.image_positions()?.generation;
                         read_batch(s, generation, request.batch)
                     })?;
                     let started = store.event_provenance(batch.unwrap().events[0].ingress)?;
-                    delegates.push(started.map(|session| session.delegate));
+                    agents.push((person, started.map(|session| session.delegate)));
                 }
             }
-            Ok(delegates)
+            Ok(agents)
         }
 
         /// How many events the first rule here has sent, with those that were
@@ -17243,7 +17250,8 @@ export const Reader=pattern((s:PatternState<State>)=>{
             assert_eq!(*asked.lock().unwrap(), [7]);
             assert_eq!(reader.events(dir.path())?, [2, agents], "writer {n}");
             let session = session.and_then(|(_, peer, _)| peer.provenance());
-            let started = vec![session.map(|session| session.delegate); agents];
+            let started = (person(&peer), session.map(|session| session.delegate));
+            let started = vec![started; agents];
             assert_eq!(reader.agents(shared).await?, started, "writer {n}");
         }
         Ok(())
@@ -17348,7 +17356,7 @@ export const Reader=pattern((s:PatternState<State>)=>{
             assert_eq!(*asked.lock().unwrap(), [7], "{case}");
             assert_eq!(space.events(dir.path())?, [1, agents], "{case}");
             let session = peer.provenance().map(|session| session.delegate);
-            let started = vec![session; agents];
+            let started = vec![(peer.session.principal, session); agents];
             assert_eq!(space.agents(&directory.shared).await?, started, "{case}");
         }
         Ok(())
@@ -17360,6 +17368,8 @@ export const Reader=pattern((s:PatternState<State>)=>{
         Handler,
         /// A handler on a branch, which the creator merges.
         Branch,
+        /// The session merges a branch, on which the creator ran a handler.
+        Merge,
         View,
     }
 
@@ -17379,7 +17389,7 @@ export const Tasks=pattern((s:PatternState<State>)=>({
  run:agent<string>(s.tasks.length>1?{prompt:"Sort the tasks"}:undefined).pending,
  [UI]:<p>{generateText({prompt:"Name a fruit"}).result}</p>
 }));"#;
-        use AuthorityCase::{DelegateWriter, Device};
+        use AuthorityCase::{DelegateWriter, Device, Direct};
         // The sessions belong to the creator, or to another person.
         for (asks, limits, person, ends, agents) in [
             (Asks::Handler, DelegateWriter, 2, false, 1),
@@ -17388,10 +17398,16 @@ export const Tasks=pattern((s:PatternState<State>)=>({
             // The merge makes the request, and the session has no part in that.
             (Asks::Branch, DelegateWriter, 2, false, 0),
             (Asks::Branch, Device, 2, false, 1),
+            (Asks::Merge, DelegateWriter, 2, false, 1),
+            (Asks::Merge, DelegateWriter, 2, true, 0),
+            (Asks::Merge, Device, 2, true, 1),
+            // The agent works for who wrote the event, and not for who merges.
+            (Asks::Merge, DelegateWriter, 5, false, 0),
+            (Asks::Merge, Direct, 5, false, 1),
             (Asks::View, DelegateWriter, 2, false, 1),
             (Asks::View, DelegateWriter, 2, true, 0),
             (Asks::View, Device, 2, true, 1),
-            // The request of a view works for the creator of the instance.
+            // The request of a view is sent in the name of the creator here.
             (Asks::View, DelegateWriter, 5, true, 1),
         ] {
             let case = format!("{asks:?}, {limits:?} of {person}, ends: {ends}");
@@ -17416,8 +17432,17 @@ export const Tasks=pattern((s:PatternState<State>)=>({
                     8
                 }
                 Asks::Branch => {
-                    let event = (2, &peer);
-                    space.submit_through_branch(shared, &mut turn, event, "post", &creator)?;
+                    let people = [&creator, &peer, &creator];
+                    space.submit_through_branch(shared, &mut turn, (2, "post"), people)?;
+                    8
+                }
+                Asks::Merge => {
+                    space.edit(shared, &mut turn, |store| {
+                        let merger = Subject::Principal(peer.session.principal);
+                        Ok(store.set_member(merger, Some(Role::Owner))?)
+                    })?;
+                    let people = [&creator, &creator, &peer];
+                    space.submit_through_branch(shared, &mut turn, (2, "post"), people)?;
                     8
                 }
                 Asks::View => {
@@ -17437,7 +17462,8 @@ export const Tasks=pattern((s:PatternState<State>)=>({
             assert_eq!(*asked.lock().unwrap(), [service], "{case}");
             assert_eq!(space.events(dir.path())?[1], agents, "{case}");
             let session = peer.provenance().filter(|_| !ends);
-            let started = vec![session.map(|session| session.delegate); agents];
+            let session = session.map(|session| session.delegate);
+            let started = vec![(creator.session.principal, session); agents];
             assert_eq!(space.agents(shared).await?, started, "{case}");
         }
         Ok(())

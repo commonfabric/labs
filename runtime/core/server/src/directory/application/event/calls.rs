@@ -1013,6 +1013,7 @@ impl Live {
             generation: self.generation,
             principal: queued.principal,
             session_key: did(&peer.session.session_signing_key),
+            // The call also reads what the session alone may read.
             limited: peer.has_limits() || peer.verified.has_read_grant(),
             provenance: peer.provenance(),
             delegate: peer.creator_delegate(),

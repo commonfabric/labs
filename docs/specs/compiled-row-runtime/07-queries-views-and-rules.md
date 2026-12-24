@@ -780,15 +780,20 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   the view, in a session with less access than they have (IDENT-14), the host
   records the session too. What the answer makes due for that person then has
   the limits of the session, and nothing is due for them once the session has
-  ended. The chain is then that of the next who waits. Who opens the view after
-  the request was made is not recorded. A merge (LIFE-23) makes the requests of
-  the branch's events anew, and the session that wrote such an event has ended
-  for them. A chain that was begun by
-  someone who may not write to the space sends no event of an `agent` call in
-  it. The record that fixes the principal (LABEL-99) is the record of the
-  instance's creation, or the causing event's own record, beside which the
-  firing is written (VIEW-65), so no party chooses it afterwards. The check of
-  VIEW-67 is made for that principal when the firing runs. A person whose
+  ended. The chain is then that of the next who waits. Where a rule has yet to
+  run for a change, the host also records the session of a person's device, and
+  nothing is due for that person if it ends first. Who opens the view after the
+  request was made is not recorded. A merge (LIFE-23) makes the requests of the
+  branch's events anew, within the limits of the session that merges. If a
+  delegated session wrote such an event, or somebody else did than the person
+  whose limited session merges, the answer makes nothing due for its author.
+  The branch does not record other limits of the session that wrote an event. A
+  chain that was begun by someone who may not write to the space sends no event
+  of an `agent` call in it. The record that fixes the principal (LABEL-99) is
+  the record of the instance's creation, or the causing event's own record,
+  beside which the firing is written (VIEW-65), so no party chooses it
+  afterwards. The check of VIEW-67 is made for that principal when the firing
+  runs. A person whose
   access ended between the write and the firing causes a refusal, which is
   recorded. Where the instance's creator may no longer write to the space or
   read the instance, an event that would run as the creator is refused at the

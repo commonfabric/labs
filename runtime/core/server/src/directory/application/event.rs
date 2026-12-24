@@ -4935,14 +4935,18 @@ struct Caller<'a> {
 
 impl Caller<'_> {
     /// Who waits for the answer to a request of this event, if its session has
-    /// limits. The session that wrote an event of a branch has no part in the
-    /// merge, and the person who merges does not lend it their authority.
+    /// limits. A merge makes the requests of a branch's events within the limits of
+    /// the session that merges. It cannot use the authority of a delegate who
+    /// wrote an event, and lends its own to nobody else.
     fn waiter(&self) -> Option<Waiter> {
-        let Some(event) = self.replay else {
-            return Waiter::limited(self.peer);
-        };
-        let limits = event.provenance.is_some() || self.peer.has_limits();
-        limits.then(|| RuleWriter::ended(PrincipalId(event.principal)).waiter(None))
+        if let Some(event) = self.replay {
+            let author = PrincipalId(event.principal);
+            let other = author != self.peer.session.principal && self.peer.has_limits();
+            if event.provenance.is_some() || other {
+                return Some(RuleWriter::ended(author).waiter(None));
+            }
+        }
+        Waiter::limited(self.peer)
     }
 }
 
