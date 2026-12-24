@@ -307,7 +307,8 @@ runs.
 - **STORE-17.** An event carries the time its client created it. The server
   refuses an event created longer ago than the retry window, so an outcome
   that retention has removed is never the reason an old action runs twice.
-  The client's time is used for this refusal, for the bound of
+  The client's time is used for this refusal, for the end of the window in
+  which the event's record is kept, for the bound of
   [CALL-6](20-invocation-and-outcomes.md) on a time ahead of the server's
   clock, and for the age of an act on a space
   ([SPACE-25](21-spaces-and-membership.md)), and for nothing else.

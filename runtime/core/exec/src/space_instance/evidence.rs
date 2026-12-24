@@ -115,8 +115,8 @@ impl SpaceInstance {
         {
             return Err(field(4));
         }
-        // `now_ms` is within the life of the claim. The signed time is the
-        // device's and decides nothing here (SPACE-25).
+        // `now_ms` is within the life of the claim, on the server's clock. The
+        // signed time is the device's and decides nothing here.
         bytes.extend_from_slice(&evidence.signature);
         Ok(VerifiedReview {
             nonce: review.nonce,

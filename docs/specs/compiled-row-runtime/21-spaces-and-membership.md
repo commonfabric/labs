@@ -269,7 +269,9 @@ struct MembershipChange {
   device's clock, which is no more than `render_validity_ms` behind the
   server's and no further ahead of it than
   [CALL-6](20-invocation-and-outcomes.md) lets any event be, and the
-  kind of surface that showed the arguments. The tags are 1 for `shell`, 2
+  kind of surface that showed the arguments. An answer to a challenge that
+  the server issued has the life of the challenge on the server's clock in
+  place of that bound. The tags are 1 for `shell`, 2
   for `terminal`, and 3 for `native` (proposed, pending Q22). No pre-flight
   `review` or `nonce` message is sent, and no space-instance verb carries a
   `sealed_burst` attachment ([CALL-2](20-invocation-and-outcomes.md): any
