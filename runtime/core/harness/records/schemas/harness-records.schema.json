@@ -4519,6 +4519,15 @@
           },
           "type": "array"
         },
+        "child_runs_at_once": {
+          "description": "How many child runs that only read may go on at the same time. Absent, `DEFAULT_CHILD_RUNS_AT_ONCE` may (AGENT-13).",
+          "format": "uint32",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "context_replacement": {
           "$ref": "#/$defs/ContextReplacement",
           "description": "When the loop replaces the context."
@@ -7627,6 +7636,15 @@
             "$ref": "#/$defs/ProfileName"
           },
           "type": "array"
+        },
+        "child_runs_at_once": {
+          "description": "How many child runs that only read may go on at the same time. Absent, `DEFAULT_CHILD_RUNS_AT_ONCE` may (AGENT-13).",
+          "format": "uint32",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "context_replacement": {
           "$ref": "#/$defs/ContextReplacement",

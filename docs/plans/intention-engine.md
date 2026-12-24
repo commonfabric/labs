@@ -224,18 +224,15 @@ one before you start.
    after an outage, and asks Ana after a limit.
    _Done when_ a pattern shows the class for a run that reached a limit, a run
    whose model service failed, and a canceled one.
-5. [ ] **Child runs beside each other.** A run waits for each child before it
-   starts the next. To prepare a trip, one child reads mail, one looks for
-   trains and one reads the calendar, and Ana waits for the sum. A child whose
-   profile only reads should run beside others, as reading tools do (AGENT-13).
-   A child that can change something keeps its place in the order. The profile
-   says how many run at once, and four are enough for the engine. The limits of
-   the parent count all of them. If one fails, the others go on. The parent gets
-   each result or failure as it gets one today, and decides whether it can do
+5. [x] **Child runs beside each other.** To prepare a trip, one child reads mail,
+   one looks for trains and one reads the calendar, and Ana waits for the
+   slowest and not for the sum. Children whose profiles only read run at the
+   same time, as reading tools do (AGENT-13). A child that can change something
+   keeps its place in the order. The profile's `child_runs_at_once` says how
+   many run at once, and four do where it says nothing. All of them count toward
+   the parent's limits on cost and elapsed time. If one fails, the others go on.
+   The parent gets each result or failure, and decides whether it can do
    without.
-   _Done when_ three reading children overlap in a scripted run, one of them
-   fails and the parent gets two results and one failure, a canceled parent ends
-   all three, and together they cannot pass the parent's cost limit.
 6. [ ] **What a run read.** The record holds each call and its output, but no
    list of sources. A person who checks a run needs one ("which message says
    that the table is booked?"), and so does every later check of a citation. A

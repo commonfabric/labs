@@ -800,6 +800,7 @@ pub fn profile() -> Profile {
         attachments: None,
         idle_ms: None,
         pending_ms: None,
+        child_runs_at_once: None,
     }
 }
 
