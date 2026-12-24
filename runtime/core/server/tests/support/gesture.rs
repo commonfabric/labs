@@ -30,7 +30,7 @@ use commonfabric_core_store::{
     binding::Store,
     members::{Role, Subject},
 };
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
@@ -356,6 +356,10 @@ impl Viewer {
         }
     }
 }
+
+/// A page whose device has no connection.
+#[allow(dead_code)]
+pub struct Offline(Viewer);
 
 /// A single installed space with independently authenticated viewers in caller order.
 pub struct Harness {
@@ -875,7 +879,8 @@ impl Harness {
     pub async fn reconnect_holding(&mut self, index: usize, plans: Vec<[u8; 32]>) {
         let values = self.resumed_values(index);
         let viewer = &mut self.viewers[index];
-        viewer.socket.close(None).await.unwrap();
+        // The server can have ended the connection already.
+        let _ = viewer.socket.close(None).await;
         let positions = values.is_none().then_some(viewer.positions);
         let session_values = values.unwrap_or_default();
         let mut socket = authenticate(self.addr, SPACE, viewer.signer).await;
@@ -921,6 +926,38 @@ impl Harness {
         let bytes = ServerMessage::First(first).encode().unwrap();
         let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
         bytes.windows(text.len()).any(|part| part == text)
+    }
+
+    /// Waits until the server ends a page's connection. The page must get
+    /// nothing before that.
+    #[allow(dead_code)]
+    pub async fn ended(&mut self, index: usize) {
+        let socket = &mut self.viewers[index].socket;
+        loop {
+            match timeout(LIMIT, socket.next())
+                .await
+                .expect("The connection stayed open")
+            {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                None | Some(Ok(Message::Close(_)) | Err(_)) => return,
+                message => panic!("Expected the end of the connection, got {message:?}"),
+            }
+        }
+    }
+
+    /// Takes the last viewer off the network, and keeps its page.
+    #[allow(dead_code)]
+    pub async fn go_offline(&mut self) -> Offline {
+        let mut viewer = self.viewers.pop().unwrap();
+        viewer.socket.close(None).await.unwrap();
+        Offline(viewer)
+    }
+
+    /// Continues the page of a viewer that was offline, as the last one.
+    #[allow(dead_code)]
+    pub async fn come_back(&mut self, viewer: Offline) {
+        self.viewers.push(viewer.0);
+        self.reconnect(self.viewers.len() - 1).await;
     }
 
     /// Closes the last viewer's connection.

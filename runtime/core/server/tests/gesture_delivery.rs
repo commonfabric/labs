@@ -1416,6 +1416,63 @@ async fn a_new_session_takes_no_draft_from_a_tab_without_the_plan() {
     app.shutdown().await;
 }
 
+const NAMES: &str = r#"
+import { handler, pattern, UI, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface Person { name: string }
+interface State { people: Default<Person[], []> }
+const add = handler<void, State>((_, s) => { s.people.push({ name: "Ada" }); });
+export const Names = pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    <button type="button" onClick={add(s)}>Add</button>
+    {s.people.map((person) => <p>{person.name}</p>)}
+  </div>
+}));
+"#;
+
+/// CLIENT-26: a page keeps its rows and their positions while it has no
+/// connection. The changes since then belong to the version that is saved now,
+/// so a page of an earlier version gets the whole view.
+#[tokio::test]
+async fn a_page_shows_the_version_that_was_saved_while_it_had_no_connection() {
+    let compiled = compile(NAMES);
+    let lock = compiled.updated_lock.clone();
+    let app = Harness::install(compiled, &[1]).await;
+    // The next save extends this one. The server starts again so that the
+    // views open after it.
+    let (revision, lock) = socket::save_pattern(app.addr, installed::id(7), &lock, 1, NAMES).await;
+    let mut app = app.restart(compile(NAMES), &[1, 2]).await;
+    let texts = |app: &Harness, index: usize, tag: &str| {
+        let elements = app.view(index).all(tag);
+        elements.map(|e| e.text.clone()).collect::<Vec<_>>()
+    };
+    let added = app.fire(0, click("Add")).await;
+    assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(texts(&app, 1, "p"), ["Ada"]);
+
+    let offline = app.go_offline().await;
+    let edited = NAMES
+        .replace("{ name: string }", "{ name: string; nick?: string }")
+        .replace("name: \"Ada\"", "name: \"Grace\", nick: \"Amazing\"")
+        .replace(
+            "<p>{person.name}</p>",
+            "<b>{person.nick ?? person.name}</b>",
+        );
+    socket::save_pattern(app.addr, installed::id(7), &lock, revision, &edited).await;
+
+    // The save ends the connection of an open page, which connects again.
+    app.ended(0).await;
+    app.reconnect(0).await;
+    assert_eq!(texts(&app, 0, "b"), ["Ada"]);
+    let added = app.fire(0, click("Add")).await;
+    assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+    app.come_back(offline).await;
+    for index in 0..2 {
+        assert_eq!(texts(&app, index, "b"), ["Ada", "Amazing"]);
+        assert!(texts(&app, index, "p").is_empty());
+    }
+    app.shutdown().await;
+}
+
 /// The page sends session values without their labels. It therefore keeps a
 /// draft that only one person may read, and the server refuses the handler.
 #[tokio::test]
