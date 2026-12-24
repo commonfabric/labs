@@ -141,22 +141,16 @@ function isValidIsoTimeSuffix(timePart: string): boolean {
   return true;
 }
 
-function normalizeIsoDate(raw: string, fallbackTime: number): string {
+function parseIsoDateKey(raw: string): string {
   const trimmed = raw.trim();
-  if (trimmed === "") {
-    return new Date(fallbackTime).toISOString().slice(0, 10);
-  }
+  if (trimmed === "") return "";
   const tIdx = trimmed.indexOf("T");
   if (tIdx >= 0 && !isValidIsoTimeSuffix(trimmed.slice(tIdx + 1))) {
-    throw new Error(
-      "date must be a valid YYYY-MM-DD calendar date or ISO-8601 timestamp.",
-    );
+    return "";
   }
   const datePart = tIdx >= 0 ? trimmed.slice(0, tIdx) : trimmed;
   const parts = datePart.split("-");
-  if (parts.length !== 3) {
-    throw new Error("date must be a valid YYYY-MM-DD calendar date.");
-  }
+  if (parts.length !== 3) return "";
   const yStr = parts.at(0) ?? "";
   const mStr = parts.at(1) ?? "";
   const dStr = parts.at(2) ?? "";
@@ -166,17 +160,31 @@ function normalizeIsoDate(raw: string, fallbackTime: number): string {
     dStr.length < 1 || dStr.length > 2 ||
     !isDigits(yStr) || !isDigits(mStr) || !isDigits(dStr)
   ) {
-    throw new Error("date must be a valid YYYY-MM-DD calendar date.");
+    return "";
   }
   const year = Number(yStr);
   const month = Number(mStr);
   const day = Number(dStr);
   if (month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month)) {
-    throw new Error("date must be a valid YYYY-MM-DD calendar date.");
+    return "";
   }
   const mm = month < 10 ? `0${month}` : `${month}`;
   const dd = day < 10 ? `0${day}` : `${day}`;
   return `${yStr}-${mm}-${dd}`;
+}
+
+function normalizeIsoDate(raw: string, fallbackTime: number): string {
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    return new Date(fallbackTime).toISOString().slice(0, 10);
+  }
+  const parsed = parseIsoDateKey(trimmed);
+  if (parsed === "") {
+    throw new Error(
+      "date must be a valid YYYY-MM-DD calendar date or ISO-8601 timestamp.",
+    );
+  }
+  return parsed;
 }
 
 function escapeMarkdownText(raw: string): string {
@@ -293,7 +301,9 @@ const removeRunHandler = handler<RemoveRunEvent, EvalRunStoreState>(
 );
 
 function compareRunsNewestFirst(a: EvalRunRow, b: EvalRunRow): number {
-  if (a.date !== b.date) return a.date > b.date ? -1 : 1;
+  const aDate = parseIsoDateKey(a.date);
+  const bDate = parseIsoDateKey(b.date);
+  if (aDate !== bDate) return aDate > bDate ? -1 : 1;
   if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
   return a.key < b.key ? 1 : a.key > b.key ? -1 : 0;
 }
@@ -320,13 +330,18 @@ function projectRun(row: EvalRunRow): EvalRunItem {
 function formatLatestSummaryMarkdown(rows: readonly EvalRunItem[]): string {
   if (rows.length === 0) return "No eval runs recorded yet.";
   const latestOnly = rows.filter(
-    (row, idx) => rows.findIndex((other) => other.suite === row.suite) === idx,
+    (row, idx) =>
+      rows.findIndex(
+        (other) => normalizeSuite(other.suite) === normalizeSuite(row.suite),
+      ) === idx,
   );
   return latestOnly
     .map((r) => {
-      const earlier = rows.filter((x) => x.suite === r.suite).length - 1;
+      const suiteKey = normalizeSuite(r.suite);
+      const earlier = rows.filter((x) => normalizeSuite(x.suite) === suiteKey)
+        .length - 1;
       const hist = earlier > 0 ? ` (+${earlier} earlier)` : "";
-      const safeSuite = escapeMarkdownText(r.suite.toUpperCase());
+      const safeSuite = escapeMarkdownText(suiteKey.toUpperCase());
       const safeLabel = escapeMarkdownText(r.runLabel);
       const safeDate = escapeMarkdownText(r.date);
       const safeCommit = escapeMarkdownText(r.commit);
@@ -352,7 +367,7 @@ export const EvalRunStore = pattern(
       runItems,
       bySuite: (q: { suite: string }) =>
         state.runs
-          .filter((r) => r.suite === normalizeSuite(q.suite))
+          .filter((r) => normalizeSuite(r.suite) === normalizeSuite(q.suite))
           .toSorted(compareRunsNewestFirst)
           .map(projectRun),
       activity: state.activity,

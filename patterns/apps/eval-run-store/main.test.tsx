@@ -224,3 +224,58 @@ export const upsertAndReaderAcl = test(
     ];
   },
 );
+
+export const seededUnpaddedDatesOrderBehindNewerRuns = test(
+  "orders seeded unpadded ISO dates behind newer runs in bySuite, runItems, and latestSummaryMarkdown",
+  (t) => {
+    const owner = t.owner("Gideon");
+    const writer = t.writer("Runner");
+    const reader = t.reader("Viewer");
+    const store = EvalRunStore({
+      runs: [
+        {
+          key: "s2:seeded-feb",
+          suite: "S2",
+          runId: "seeded-feb",
+          runLabel: "Feb",
+          date: "2026-2-01",
+          commit: "1111111",
+          passed: 0,
+          failed: 1,
+          notReached: 0,
+          notJudged: 0,
+          durationMin: 1,
+          costUsd: 0.1,
+          summary: "Seeded unpadded Feb.",
+          updatedAt: 5000,
+        },
+      ],
+    });
+    return [
+      owner.sees(store.runCount, 1),
+      writer.sends(store.recordRun, {
+        suite: "s2",
+        runId: "dec-pass",
+        runLabel: "Dec",
+        date: "2026-12-22",
+        commit: "2222222",
+        passed: 12,
+        failed: 0,
+        summary: "Passing Dec.",
+      }),
+      reader.sees(store.runCount, 2),
+      reader.sees(store.runItems, [
+        { key: "s2:dec-pass", date: "2026-12-22", passed: 12, failed: 0 },
+        { key: "s2:seeded-feb", date: "2026-2-01", passed: 0, failed: 1 },
+      ]),
+      reader.sees(store.bySuite, [
+        { key: "s2:dec-pass", date: "2026-12-22", passed: 12, failed: 0 },
+        { key: "s2:seeded-feb", date: "2026-2-01", passed: 0, failed: 1 },
+      ]).given({ suite: "s2" }),
+      reader.sees(
+        store.latestSummaryMarkdown,
+        "- **S2** · Dec (2026-12-22) — **12 pass / 0 fail** (+1 earlier) · `2222222` — Passing Dec.",
+      ),
+    ];
+  },
+);
