@@ -248,6 +248,8 @@ pub struct BrowserBindings {
     peers: BTreeMap<SessionId, Peer>,
     retry: Option<Arc<RetrySubscriptions>>,
     revisions: BTreeMap<RelationKey, u64>,
+    /// The batch at which the image was last loaded from the store.
+    loaded: u64,
     sites: text::Sites,
     columns: columns::Pending,
     sessions: Arc<columns::Sessions>,
@@ -565,6 +567,7 @@ impl BrowserBindings {
             peers: BTreeMap::new(),
             retry: None,
             revisions: BTreeMap::new(),
+            loaded: 0,
             sites: Default::default(),
             columns: Default::default(),
             sessions: Default::default(),
@@ -670,14 +673,15 @@ impl BrowserBindings {
         })
     }
 
-    fn register_principals(
+    /// Lists the label classes that the store must hold before a policy of an
+    /// installed plan is bound for a reader, and before a row of a writer is
+    /// attested.
+    fn principal_classes(
         &self,
-        store: &mut Store,
-        labels: &mut LabelStore,
         principals: &[PrincipalId],
         writers: &[PrincipalId],
-    ) -> HostResult<()> {
-        let mut initial = Vec::new();
+    ) -> HostResult<Vec<Label>> {
+        let mut initial = vec![Label::default()];
         for (_, asset) in self.assets.installed_plans() {
             let plan = asset.installed.verified().executable();
             for &writer in writers {
@@ -709,18 +713,18 @@ impl BrowserBindings {
                 }
             }
         }
-        labels.write(store, |tx| {
-            tx.intern_class(Label::default())?;
-            for label in initial {
-                tx.intern_class(label)?;
-            }
-            for &principal in writers {
-                for label in principal_labels(principal) {
-                    tx.intern_class(label)?;
-                }
-            }
-            Ok(())
-        })?;
+        initial.extend(writers.iter().flat_map(|&p| principal_labels(p)));
+        Ok(initial)
+    }
+
+    fn register_principals(
+        &self,
+        store: &mut Store,
+        labels: &mut LabelStore,
+        principals: &[PrincipalId],
+        writers: &[PrincipalId],
+    ) -> HostResult<()> {
+        labels.intern_labels(store, &self.principal_classes(principals, writers)?)?;
         // Admission can use a supplier class only after the dictionary commits.
         let mut supplied = self
             .supplied
@@ -2830,6 +2834,7 @@ impl Bindings for BrowserBindings {
                 world::load(store)?
             }
         };
+        self.loaded = image.sequenced().positions().batch;
         if self.root_required() {
             self.prepare_exports(store, &mut image)?;
             self.publish_roots(store, &LabelStore::open(store)?, image.sequenced(), None)?;

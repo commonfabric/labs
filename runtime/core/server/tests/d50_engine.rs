@@ -560,6 +560,7 @@ fn t_view_28_shared_handles_and_wishes_retarget_by_revision() {
         generation: 1,
         plan: PlanHash([1; 32]),
         export_rev: 1,
+        loaded: 0,
         authority: Default::default(),
         roles: 0,
         clock: 0,
@@ -572,6 +573,8 @@ fn t_view_28_shared_handles_and_wishes_retarget_by_revision() {
     assert_eq!(deps.position(input), position);
     assert!(deps.bind(input, Some(stamp.clone())));
     assert!(!deps.bind(input, Some(stamp.clone())));
+    stamp.loaded += 1;
+    assert!(deps.bind(input, Some(stamp.clone())));
     stamp.space = [2; 32];
     assert!(deps.bind(input, Some(stamp.clone())));
     stamp.authority.grants += 1;
@@ -1966,6 +1969,140 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
     let after = reader.load().unwrap();
     assert!(after.reader_fact(principal).is_none());
     assert!(read(&after).is_err());
+    Ok(())
+}
+
+/// A producer keeps its own count of revisions. After a restart of the server
+/// it can be lower than the batch that the image was loaded at.
+#[test]
+fn a_home_wish_follows_a_producer_whose_count_is_below_the_loaded_batch() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let signer = SigningKey::from_seed(&[34; 32]);
+    let principal = PrincipalId(signer.did().digest());
+    let actor = ActingSession {
+        id: SessionId(3),
+        principal,
+    };
+    let plan = producer_plan();
+    let mut db = Store::open(dir.path().join("home"))?;
+    db.set_member(Subject::Principal(principal), Some(Role::Owner))?;
+    let open = |db: &mut Store| -> HostResult<SpaceEngine> {
+        let seed =
+            serde_json::from_value(serde_json::json!({"rows":[{"relation":0,"fields":{"0":42}}]}))?;
+        let mut home = SpaceEngine::new(install(dir.path(), &plan)?, vec![principal], seed)
+            .with_space(principal.0);
+        home.open(db)?;
+        Ok(home)
+    };
+    let mut home = open(&mut db)?;
+    let root = db.configured_instance(plan.header.lineage)?;
+    let mut labels = LabelStore::open(&db)?;
+    assert!(home.designate(&mut db, &labels, actor, b"root", Some(root.as_bytes()))?);
+    let key = RelationKey {
+        lineage: plan.header.lineage,
+        relation: REL,
+    };
+    let mut row = db.read(|s| s.scan_relation(key))?.pop().unwrap();
+    let mut write = |seq: &mut Sequencer, ingress| {
+        row.fields.insert(0, Value::Int(ingress as i64));
+        let event = QueuedEvent {
+            ingress,
+            principal: principal.0,
+            target: row.owner.to_vec(),
+            retry_key: None,
+            plan_hash: executable_hash(&plan).unwrap().0,
+            arguments: vec![],
+            evidence: None,
+            admitted_at_ms: 0,
+            random_seed: [0; 32],
+        };
+        seq.submit(
+            vec![event],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                overlay.upserts.push((key, row.clone()));
+                Ok(overlay)
+            },
+            Default::default(),
+        )
+    };
+    let mut seq = Sequencer::open(&mut db, Default::default())?;
+    for ingress in 1..=4 {
+        write(&mut seq, ingress)?;
+    }
+    drop(seq);
+    let mut home = open(&mut db)?;
+    let mut seq = Sequencer::open(&mut db, Default::default())?;
+    assert!(seq.durable().batch > 2);
+
+    let consumer = wish_views(WishSource::Home);
+    let local = tempfile::tempdir()?;
+    let mut destination = Store::open(local.path().join("consumer"))?;
+    destination.set_member(Subject::Principal(principal), Some(Role::Owner))?;
+    let seed = serde_json::json!({"rows":[{"relation":0,"fields":{"0":0}}]});
+    let mut client = SpaceEngine::new(
+        install(local.path(), &consumer)?,
+        vec![principal],
+        serde_json::from_value(seed)?,
+    )
+    .with_space([8; 32]);
+    client.bind_deployment(&signer);
+    client.mount_home(principal, home.head_reader());
+    client.open(&mut destination)?;
+    // The page shows as many rows as the wish says.
+    let rows = RelationKey {
+        lineage: consumer.header.lineage,
+        relation: REL,
+    };
+    let mut shown = destination.read(|s| s.scan_relation(rows))?.pop().unwrap();
+    destination.write(|writer| {
+        for n in 1..10 {
+            shown.id = [n; 32];
+            writer.upsert(rows, &shown)?;
+        }
+        Ok(())
+    })?;
+    let page = destination.configured_instance(consumer.header.lineage)?;
+    let request = request(*page.as_bytes());
+    let mut local_labels = LabelStore::open(&destination)?;
+    client.prepare_view(&mut destination, &local_labels, actor, &request)?;
+    let local_seq = Sequencer::open(&mut destination, Default::default())?;
+    let mut worlds = Worlds::default();
+    assert!(matches!(
+        client.subscribe(
+            CoreRead {
+                sequencer: &local_seq,
+                labels: &mut local_labels,
+                worlds: &mut worlds,
+            },
+            actor,
+            request
+        )?,
+        ViewReply::Delivery(_)
+    ));
+    for export_rev in 1..=2 {
+        let report = write(&mut seq, 4 + export_rev)?;
+        let output = Ok(Default::default());
+        home.row_committed(
+            SpaceResources {
+                sequencer: &mut seq,
+                labels: &mut labels,
+                worlds: &mut Worlds::default(),
+                admission_work: Default::default(),
+            },
+            &report,
+            [(Text::from("count"), PublishedExport { export_rev, output })].into(),
+        )?;
+        let delivery = client.source_changed(
+            CoreRead {
+                sequencer: &local_seq,
+                labels: &mut local_labels,
+                worlds: &mut worlds,
+            },
+            actor.id,
+        )?;
+        assert_eq!(delivery.frames[&actor.id].deltas.len(), 1);
+    }
     Ok(())
 }
 
