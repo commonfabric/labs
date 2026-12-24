@@ -1075,14 +1075,14 @@ pub(super) fn indexed(
     session: &BrowserSession,
     identity: &SpaceIdentity,
     root: &image::Root,
-    actor: ActingSession,
+    viewer: columns::Viewer,
 ) -> HostResult<bool> {
     let plan = verified.executable();
     if collaborative::enabled(plan) {
         return Ok(false);
     }
     let mut worlds = Worlds::default();
-    let projection = &mut *worlds.project(verified, actor.principal, policy, labels, root, None)?;
+    let projection = &mut *worlds.project(verified, viewer, policy, labels, root, None)?;
     projection.classes.insert(0, projection.dictionary.public());
     let (reader, _) = checked(policy.session(session, 0, &projection.dictionary))?;
     let bindings = BTreeMap::new();
@@ -1339,11 +1339,13 @@ impl ExecSpaceCore {
         )?;
         policy.mounts = mounts;
         let inputs = policy.inputs.clone();
-        let mut rows = world::rows(
+        let mut rows = host.reader_rows(
             old.sequenced(),
             plan,
-            host.reader(actor.principal, policy.instance),
-            demand.relations.iter().copied(),
+            &policy,
+            actor.principal,
+            read.labels,
+            &demand.relations,
         )?;
         rows.extend(demand.prediction_rows(
             Release {
@@ -1352,7 +1354,7 @@ impl ExecSpaceCore {
                 session: &peer.session,
             },
             old.sequenced(),
-            host.reader(actor.principal, policy.instance),
+            &host.viewer(actor, policy.instance, columns::Source::Store(read.store())),
             read.labels,
             &views,
         )?);
@@ -1422,11 +1424,13 @@ impl ExecSpaceCore {
         }
         policy.inputs = inputs;
         let root = host.root.as_ref().ok_or("Missing current image")?;
-        let mut rows = world::rows(
+        let mut rows = host.reader_rows(
             root,
             plan,
-            host.reader(actor.principal, policy.instance),
-            current.relations.iter().copied(),
+            &policy,
+            actor.principal,
+            read.labels,
+            &current.relations,
         )?;
         rows.extend(current.prediction_rows(
             Release {
@@ -1435,7 +1439,7 @@ impl ExecSpaceCore {
                 session: &peer.session,
             },
             root,
-            host.reader(actor.principal, policy.instance),
+            &host.viewer(actor, policy.instance, columns::Source::Store(read.store())),
             read.labels,
             next_views,
         )?);
@@ -1485,6 +1489,7 @@ impl ExecSpaceCore {
         let frame = client::Frame {
             sequence: 1,
             deltas: vec![client::ConfirmedDelta {
+                session: vec![],
                 subscription: sub,
                 request_id: None,
                 window: None,
