@@ -339,13 +339,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                 }
                 _ => ",ceiling:[]",
             };
-            let request = format!(r#"{{prompt:["Summarize",{command},s.command+"!"],inputs:{{list:s.tasks}},progress:true{options}}}"#);
-            // The agent waits for the copy, whatever the order of their rules.
-            let request = match scenario {
-                Scenario::Fired | Scenario::PassedOn => format!(r#"s.command!==""?{request}:undefined"#),
-                _ => request,
-            };
-            format!("const run=agent<{result}>({request});")
+            format!(r#"const run=agent<{result}>({{prompt:["Summarize",{command},s.command+"!"],inputs:{{list:s.tasks}},progress:true{options}}});"#)
         }
     };
     let follow = !per_user && scenario != Scenario::Inputs;
@@ -360,7 +354,9 @@ export const Work=pattern((s:PatternState<State>)=>{
             },
         );
     let source = if matches!(scenario, Scenario::Fired | Scenario::PassedOn) {
-        // A rule copies the message into the text of the prompt.
+        // The names of the requests decide the order of their rules in the scan.
+        // The rule of `copy` comes before the agent's. Check the actual prompt
+        // below as well as its label.
         let message = if scenario == Scenario::Fired {
             r#"message:Default<string,"">;"#
         } else {
@@ -368,8 +364,8 @@ export const Work=pattern((s:PatternState<State>)=>{
         };
         source.replace("interface State {", &format!("interface State {{ {message}"))
             .replace("const set=handler", "const post=handler<{text:string},State>(({text},s)=>{s.message=text;});\nconst set=handler")
-            .replace(" REQUEST", " const addTask=add(s);\n const copied=once<PerUser<boolean>>(addTask,{text:s.message});\n REQUEST")
-            .replace("add:add(s)", "add:addTask,post:post(s),copied,copies:{count:s.tasks.length}")
+            .replace(" REQUEST", " const addTask=add(s);\n const copy=once<PerUser<boolean>>(addTask,{text:s.message});\n REQUEST")
+            .replace("add:add(s)", "add:addTask,post:post(s),copied:copy,copies:{count:s.tasks.length}")
     } else {
         source
     };

@@ -12268,6 +12268,8 @@ export default pattern((s: PatternState<State>) => {{
             per_minute: 100,
             ..Default::default()
         })?;
+        let seed = std::cell::Cell::new(3);
+        let new_space = || create_seeded(&directory, &peer, seed.replace(seed.get() + 1));
         // Installs the plan of `source` in a new space with a lock that has
         // numbers. The space stores the source `stored`.
         let install_with = |source: &str, stored: &str| -> HostResult<_> {
@@ -12296,7 +12298,7 @@ export default pattern((s: PatternState<State>) => {{
             assert!(numbered.numbers_sites());
             compiled.updated_lock = numbered.clone();
             let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes).unwrap();
-            let (id, _) = create_space(&directory, &peer)?;
+            let (id, _) = new_space()?;
             let mut turn = shared.available(id).unwrap();
             turn.slot.wake(shared, id)?;
             let live = turn.slot.live.as_mut().unwrap();
@@ -12434,7 +12436,7 @@ export default pattern((s: PatternState<State>) => {{
         }
 
         // Another space does not have the source of this lock.
-        let (other, _) = create_space(&directory, &peer)?;
+        let (other, _) = new_space()?;
         let other = (other, space.1.clone(), space.2);
         for lock_mode in [LockMode::Check, LockMode::Update] {
             assert_eq!(check(&other, None, &both, lock_mode).await?, refused);
