@@ -12,6 +12,7 @@ use crate::{
     describe::verb_role,
     directory::{
         CreationPolicy, SpaceId,
+        gesture::{TemplatePress, verify_gesture},
         routing::{Publication, RuleWriter, press_id},
         views::InstancePlan,
     },
@@ -2650,17 +2651,21 @@ impl Execution<'_> {
                 None => settings.surface(installed.hash, definition.exported_verb?.0, None),
             });
             if surface.is_some() || target.is_some() || message.evidence.is_some() {
-                let approval = crate::directory::gesture::verify_gesture(
+                let approval = verify_gesture(
                     &mut self.reader.borrow_mut(),
                     peer,
                     message,
                     surface.as_ref(),
                     &mut caller,
                     target,
-                    template
-                        .as_ref()
-                        .map(|(action, t)| (t, action, installed.hash, handler, event.ingress)),
-                    self.application.space_id,
+                    template.as_ref().map(|(binding, state)| TemplatePress {
+                        state,
+                        binding,
+                        plan: installed.hash,
+                        handler,
+                        space: self.application.space_id,
+                        ingress: event.ingress,
+                    }),
                 );
                 let approval = approval
                     .map_err(|_| review_failure(peer, message))?

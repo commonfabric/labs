@@ -238,6 +238,8 @@ pub(super) struct ReadLane {
 }
 
 type Readers = Arc<Mutex<Option<ReadLane>>>;
+/// Presses, each with the generation and position of the change it began.
+type Presses = BTreeSet<((u64, u64), String)>;
 
 pub(crate) struct SpaceSlot {
     readers: Readers,
@@ -946,7 +948,7 @@ pub(crate) struct Shared {
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     /// The presses that began the changes of a space that its readers have not
     /// been told of yet, by the position of the change.
-    pub(super) pressed: Mutex<BTreeMap<SpaceId, BTreeSet<((u64, u64), String)>>>,
+    pub(super) pressed: Mutex<BTreeMap<SpaceId, Presses>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
     /// What follows the gate for each space in `watchers`. Locked after it.
     pub(super) followed: Mutex<BTreeMap<SpaceId, tokio_util::sync::DropGuard>>,

@@ -13831,7 +13831,6 @@ export default pattern((s: PatternState<State>) => {{
                 &mut session,
                 None,
                 None,
-                [1; 32],
             );
             assert_eq!(refused.err(), Some(expected));
         }

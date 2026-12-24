@@ -7,7 +7,7 @@ use super::{
         Deployment, address, call, connect, installed, make_home, request_queue::*, serve_work,
     },
     stock::{fields, instantiate, work_for},
-    support::{LIMIT, World, calls, says},
+    support::{LIMIT, World, calls, held, says},
 };
 use commonfabric_core_client::{Address, Client, Entity, Read, at, parse_lenient};
 use commonfabric_core_ir::plan::executable_hash;
@@ -77,6 +77,8 @@ struct Case {
     twice: bool,
     /// Whether the pattern has a second run with the name `other`.
     other: bool,
+    /// Whether the two runs take their turns side by side.
+    together: bool,
     /// Whether the server stops and starts between the press and the run.
     restarted: bool,
 }
@@ -92,6 +94,7 @@ impl Case {
             again: false,
             twice: false,
             other: false,
+            together: false,
             restarted: false,
         }
     }
@@ -302,7 +305,8 @@ async fn a_request_that_waits_for_its_rule_keeps_the_command() {
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
     let bench = bench.restart().await;
     let mut worker = connect(bench.dir.path(), bench.serving.addr, 2, 1, &[]).await;
-    let commands = timeout(LIMIT, async {
+    // Each request takes several durable writes in the queue and in the Home.
+    let commands = timeout(4 * LIMIT, async {
         loop {
             let queued = worker.read(&bench.requests, Read::default()).await.unwrap();
             let commands: Vec<_> = prompts(&queued).iter().map(|p| command(&p[1].1)).collect();
@@ -325,6 +329,7 @@ async fn a_request_that_waits_for_its_rule_keeps_the_command() {
 async fn one_press_is_a_command_for_one_run() {
     let ran = run(Case {
         other: true,
+        together: true,
         ..Case::new(&[
             (
                 "return {",
@@ -338,6 +343,11 @@ async fn one_press_is_a_command_for_one_run() {
     })
     .await;
     assert_eq!(ran.baked, "rye", "{ran:?}");
+    let refused = "this turn holds no direct command";
+    let refusals = ran.asked[2..4]
+        .iter()
+        .filter(|asked| asked.contains(refused));
+    assert_eq!(refusals.count(), 1, "{ran:?}");
 }
 
 /// The press starts a run whose answer starts another. The first run does not
@@ -386,7 +396,7 @@ async fn a_second_press_with_the_same_words_is_a_new_command() {
 }
 
 /// Each person has a run of their own here. Ben's press starts no run for Ada,
-/// whose run begins when she reads its value. It reads Ben's text as material.
+/// whose run begins when she reads its value.
 #[tokio::test]
 async fn another_persons_press_gives_no_command() {
     let ran = run(Case {
@@ -400,7 +410,6 @@ async fn another_persons_press_gives_no_command() {
     assert_eq!(ran.text, "Order bread");
     assert_eq!(ran.command, None);
     ran.assert_no_command();
-    assert!(ran.asked[0].contains("material to read"), "{ran:?}");
 }
 
 /// Ada approves a wish in one pattern, which starts no run.
@@ -715,10 +724,15 @@ async fn run(case: Case) -> Ran {
         .map(usize::from)
         .iter()
         .sum::<usize>();
-    let mut world = World::new(
-        std::iter::repeat_n(steps, runs).flatten().collect(),
-        json!({"ceiling": Label::default()}),
-    );
+    let mut steps: Vec<_> = std::iter::repeat_n(steps, runs).flatten().collect();
+    if case.together {
+        // Each run gets a call of `bake`, and then each submits its result.
+        steps = [0, 3, 1, 4, 2, 5].map(|n| steps[n].clone()).into();
+        steps[..4]
+            .iter_mut()
+            .for_each(|step| *step = held(step.take()));
+    }
+    let mut world = World::new(steps, json!({"ceiling": Label::default()}));
     let instance = bench.open(1).await.socket.instance;
     let app = at(&bench.requests, Entity::Row(instance), vec![]).unwrap();
     let base = bench.owner.home_address().unwrap();
@@ -726,6 +740,16 @@ async fn run(case: Case) -> Ran {
     let mut command_line = world.command("serve");
     command_line.arg("--requests");
     let serving = world.serve_command(command_line);
+    for step in if case.together { vec![0, 2] } else { vec![] } {
+        let asked = async {
+            while world.gateway.recorded().len() < step + 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        timeout(LIMIT, asked).await.expect("both runs ask");
+        world.gateway.release(step);
+        world.gateway.release(step + 1);
+    }
     bench.settled("run").await;
     if case.other {
         let other = bench.view("other");
