@@ -548,10 +548,11 @@ type State = {
   board: Board; score: Default<number, 0>;
   names: Default<{ name: string }[], []>; copies: Default<{ name: string; score: number }[], []>;
 };
+type Names = { names: Default<{ name: string }[], []> };
 function current(board: Board): number { return board.score; }
 const copy = handler<void, State>((_, s) => { s.score = s.board.score; });
 const help = handler<void, State>((_, s) => { s.score = current(s.board); });
-const add = handler<{ name: string }, State>(({ name }, s) => { s.names.push({ name }); });
+const add = handler<{ name: string }, Names>(({ name }, s) => { s.names.push({ name }); });
 const copyName = handler<{ name: string }, State>(({ name }, s) => {
   s.copies.push({ name, score: s.board.score });
 });

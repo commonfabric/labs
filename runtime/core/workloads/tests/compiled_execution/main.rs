@@ -2057,7 +2057,6 @@ fn open_member_sends_reveal_the_note_text_and_poll_votes() {
             },
         );
         let sender = HandlerId(app.lock.handlers.active["entry#reveal"]);
-        // The handler reads no member, so the reference is its only state.
         let args = vec![app.value(app.record(vec![])), handle];
         let staged = Evaluator::new(
             &reader,
