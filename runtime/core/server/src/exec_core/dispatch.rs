@@ -1,8 +1,5 @@
 //! Delivers verified member calls inside the originating event’s overlay.
 
-#[path = "outbox.rs"]
-mod outbox;
-
 use super::*;
 use crate::directory::application::Controls;
 use commonfabric_core_exec::{
@@ -104,7 +101,8 @@ pub(super) struct Edits {
     edited: BTreeSet<commonfabric_core_exec::RowKey>,
     written: BTreeSet<(commonfabric_core_exec::RowKey, FieldId)>,
     structural: bool,
-    enqueues: Vec<Staged>,
+    /// Whether a change is a request to a service.
+    requests: bool,
     text: Vec<Staged>,
 }
 
@@ -178,7 +176,7 @@ impl Edits {
                 Change::MoveAfter(row, _) => {
                     reordered.insert(row.relation);
                 }
-                Change::Enqueue(..) => self.enqueues.push(entry.clone()),
+                Change::Enqueue(..) => self.requests = true,
                 Change::SendMember(..) => {}
                 _ => return Err("Unsupported effect destination".into()),
             }
@@ -234,8 +232,8 @@ impl Edits {
         projection: &world::Projection,
         result: &mut EventOverlay,
     ) -> HostResult<()> {
-        if !self.enqueues.is_empty() {
-            return Err("Missing checked outbox".into());
+        if self.requests {
+            return Err("A queued event cannot send a request to a service".into());
         }
         let RowContext {
             instance,
