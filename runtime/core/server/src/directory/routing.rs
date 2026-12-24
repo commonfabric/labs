@@ -16592,19 +16592,26 @@ export const Relay=pattern((s:PatternState<State>)=>{
         Evicted,
     }
 
+    /// A server whose gate can seal the space of the rule and the board.
+    fn open_gated(
+        dir: &std::path::Path,
+    ) -> HostResult<(super::super::Directory, Arc<LocationGate>)> {
+        let gate = Arc::new(LocationGate::default());
+        for seed in [3, 9] {
+            let key = SigningKey::from_seed(&[seed; 32]);
+            gate.table.open(&crate::auth::did(&key.did().digest()), 1);
+        }
+        let directory = super::super::Directory::gated(dir, three_spaces(), Some(gate.clone()))?;
+        Ok((directory, gate))
+    }
+
     /// The board changes after the rule has read it and before the catalog has
     /// the edge, so the commit finds no rule to run.
     async fn change_before_the_edge(then: AfterChange) -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, _output) = connect(&host);
         let dir = tempfile::tempdir()?;
-        let gate = Arc::new(LocationGate::default());
-        for seed in [3, 9] {
-            let key = SigningKey::from_seed(&[seed; 32]);
-            gate.table.open(&crate::auth::did(&key.did().digest()), 1);
-        }
-        let directory =
-            super::super::Directory::gated(dir.path(), three_spaces(), Some(gate.clone()))?;
+        let (directory, gate) = open_gated(dir.path())?;
         let watcher = RuleSpace::install(&directory, &peer, WATCHER, |_| {}).await?;
         let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
         let shared = &directory.shared;
@@ -16664,6 +16671,39 @@ export const Relay=pattern((s:PatternState<State>)=>{
     {
         change_before_the_edge(AfterChange::Sealed).await?;
         change_before_the_edge(AfterChange::Evicted).await
+    }
+
+    /// An act in the space of the rule evaluates it while the board is sealed. The
+    /// rule runs without the board, and again when the board changes.
+    #[tokio::test]
+    async fn a_rule_does_not_wait_for_a_sealed_space_that_did_not_change() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let (directory, gate) = open_gated(dir.path())?;
+        let watcher = RuleSpace::install(&directory, &peer, &started_watcher(), |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(watcher.id).await.unwrap();
+        watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+        drop(turn);
+        assert_eq!(
+            shared.catalog.watching_rules(board.id)?,
+            [watcher.id].into()
+        );
+        let did = crate::auth::did(&board.id);
+        gate.table.seal(&did);
+        let mut turn = shared.turn(watcher.id).await.unwrap();
+        watcher.act(shared, &mut turn, (2, &peer), "start", None)?;
+        drop(turn);
+        assert!(shared.catalog.pending_rules(None)?.is_empty());
+        gate.table.open(&did, 2);
+        let mut turn = shared.turn(board.id).await.unwrap();
+        board.act(shared, &mut turn, (3, &peer), "add", None)?;
+        drop(turn);
+        rules_have_run(shared).await?;
+        assert_eq!(watcher.sent(dir.path())?, 1);
+        Ok(())
     }
 
     /// The rule reads a value that its source computes from a third space, and
