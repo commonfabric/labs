@@ -174,8 +174,9 @@ impl SpaceInstance {
     pub fn begin_release<'a>(
         &mut self,
         input: &'a commonfabric_core_verify::upgrade::UpgradeCheckInput<'a>,
+        restored: bool,
     ) -> crate::upgrade::Result<Option<crate::upgrade::follow::Migration<'a>>> {
-        crate::upgrade::follow::Migration::begin(&mut self.store, input)
+        crate::upgrade::follow::Migration::begin(&mut self.store, input, restored)
     }
 
     pub fn migrate_release(
@@ -441,8 +442,11 @@ impl SpaceInstance {
             (None, None) => [0; 32],
             (Some(saved), Some(previous))
                 if saved.plan_hash == previous.hash()
-                    && crate::upgrade::broken_binding(&self.store, previous, offer.plan)?
-                        .is_none() =>
+                    // FOLLOW-46 installs an accepted release again without
+                    // asking the readers of an older backup.
+                    && (offer.restored_position.is_some()
+                        || crate::upgrade::broken_binding(&self.store, previous, offer.plan)?
+                            .is_none()) =>
             {
                 saved.plan_hash.0
             }
