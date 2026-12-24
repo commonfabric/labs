@@ -1,7 +1,7 @@
 {
   "schema": {
     "name": "Snapshot",
-    "revision": 6
+    "revision": 7
   },
   "session": "ses_91c2",
   "opened": 1797238825800,
@@ -38,7 +38,9 @@
         "required": true,
         "tools": [
           "fetch",
-          "submit_form"
+          "submit_form",
+          "search",
+          "count_words"
         ],
         "default_label": {
           "confidentiality": [],
@@ -73,6 +75,62 @@
         "destination": {
           "kind": "site",
           "site": "example.com"
+        }
+      },
+      {
+        "name": "drafts",
+        "source": {
+          "tool_endpoint": {
+            "connect": {
+              "loopback": "127.0.0.1:7802"
+            },
+            "secret": {
+              "digest": "6666666666666666666666666666666666666666666666666666666666666666"
+            }
+          }
+        },
+        "trust": "unvouched",
+        "required": false,
+        "tools": [
+          "read_draft"
+        ],
+        "default_label": {
+          "confidentiality": [
+            [
+              {
+                "user": "did:key:z6MkAda"
+              }
+            ]
+          ],
+          "integrity": []
+        },
+        "destination": {
+          "kind": "tool-endpoint"
+        }
+      },
+      {
+        "name": "comments",
+        "source": {
+          "tool_endpoint": {
+            "connect": {
+              "loopback": "127.0.0.1:7803"
+            },
+            "secret": {
+              "digest": "7777777777777777777777777777777777777777777777777777777777777777"
+            }
+          }
+        },
+        "trust": "unvouched",
+        "required": false,
+        "tools": [
+          "post_comment"
+        ],
+        "default_label": {
+          "confidentiality": [],
+          "integrity": []
+        },
+        "destination": {
+          "kind": "tool-endpoint"
         }
       }
     ],
@@ -140,14 +198,133 @@
           "effect": "external",
           "concurrent": false,
           "runs_in": "process"
+        },
+        {
+          "name": "search",
+          "title": "Search",
+          "description": "Searches the web.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "query": {
+                "type": "string"
+              },
+              "sites": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "query"
+            ]
+          },
+          "effect": "read",
+          "concurrent": true,
+          "runs_in": "process"
+        },
+        {
+          "name": "count_words",
+          "title": "Count words",
+          "description": "Counts the words of a page.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "url"
+            ]
+          },
+          "effect": "read",
+          "concurrent": true,
+          "runs_in": "process",
+          "owes": [
+            {
+              "result": {
+                "schema": {
+                  "type": "integer",
+                  "multipleOf": 1
+                }
+              }
+            }
+          ]
         }
-      ]
+      ],
+      "not_offered": {
+        "count_words": "result-schema",
+        "search": "input-schema"
+      }
     },
     {
       "name": "browser",
       "state": {
         "state": "left-out",
         "reason": "The browser host refused the connection."
+      }
+    },
+    {
+      "name": "drafts",
+      "state": {
+        "state": "opened"
+      },
+      "tools": [
+        {
+          "name": "read_draft",
+          "title": "Read a draft",
+          "description": "Reads a page that is not published.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "url"
+            ]
+          },
+          "effect": "read",
+          "concurrent": true,
+          "runs_in": "service"
+        }
+      ],
+      "not_offered": {
+        "read_draft": "description-label"
+      }
+    },
+    {
+      "name": "comments",
+      "state": {
+        "state": "opened"
+      },
+      "tools": [
+        {
+          "name": "post_comment",
+          "title": "Post a comment",
+          "description": "Posts a comment under a page.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "url"
+            ]
+          },
+          "effect": "external",
+          "concurrent": false,
+          "runs_in": "service"
+        }
+      ],
+      "not_offered": {
+        "post_comment": "unbounded-change"
       }
     }
   ],
@@ -160,6 +337,14 @@
     {
       "reason": "unvouched-provider",
       "provider": "browser"
+    },
+    {
+      "reason": "unvouched-provider",
+      "provider": "drafts"
+    },
+    {
+      "reason": "unvouched-provider",
+      "provider": "comments"
     },
     {
       "reason": "general-network"
