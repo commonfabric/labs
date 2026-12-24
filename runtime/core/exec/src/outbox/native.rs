@@ -128,10 +128,6 @@ pub fn disclosure(data: &Datum, labels: &mut LabelDictionary) -> Option<TimedLab
     data.joined_label(labels).ok()
 }
 
-fn public_data(data: &Datum, labels: &LabelDictionary) -> bool {
-    labels.is_public(&data.label) && data.children().all(|child| public_data(child, labels))
-}
-
 fn present(data: &Datum) -> &Value {
     match &*data.value {
         Value::Some(inner) => &inner.value,
@@ -168,7 +164,7 @@ impl Request {
 
     /// HTTP requests require a public payload, including all nested fields.
     pub fn public(payload: &Datum, labels: &LabelDictionary, demand: bool) -> Option<Vec<u8>> {
-        if !public_data(payload, labels) || (demand && Self::idle(payload)) {
+        if !crate::cfc::is_public(payload, labels) || (demand && Self::idle(payload)) {
             return None;
         }
         let Value::Record(fields) = present(payload) else {
