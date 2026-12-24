@@ -155,6 +155,9 @@ struct Sequencing {
     positions: BTreeMap<(RelationKey, [u8; 32]), u64>,
     /// The plans of recent commits that index rows by functions of them.
     checked: crate::exec_core::Checked,
+    /// The plans of the instances that the space could not hold. The log
+    /// names each once.
+    misfits: std::collections::BTreeSet<PlanHash>,
 }
 
 impl Sequencing {

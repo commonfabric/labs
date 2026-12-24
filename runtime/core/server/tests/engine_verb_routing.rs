@@ -1412,7 +1412,8 @@ fn stored(
 /// Saves the source of the installed pattern and returns its new revision.
 /// Creating an instance needs the saved source of the pattern it links.
 async fn save(addr: std::net::SocketAddr, lock: &PlanLock, revision: u64, source: &str) -> u64 {
-    socket::save_pattern(addr, installed::id(7), lock, revision, source).await
+    let saved = socket::save_pattern(addr, installed::id(7), lock, revision, source);
+    saved.await.0
 }
 
 /// The plan that the root of the space runs now.
@@ -1547,9 +1548,10 @@ async fn a_click_that_creates_an_instance_runs_once_across_an_upgrade() {
     );
 }
 
-/// Creates an instance, saves the edited source, and creates another one.
-/// Returns the second outcome with the number of instances.
-async fn create_after_an_edit(source: &str, edited: &str) -> (Outcome, usize) {
+/// Creates an instance, saves the edited source, and creates another one. If
+/// that is refused, it saves the first source again and creates the instance.
+/// Returns the outcome of the creation after the edit.
+async fn create_after_an_edit(source: &str, edited: &str) -> Outcome {
     assert_ne!(edited, source);
     let (dir, hash, lock) = seed_pattern(source);
     let (addr, stop, task) = installed::serve(dir.path()).await;
@@ -1559,50 +1561,81 @@ async fn create_after_an_edit(source: &str, edited: &str) -> (Outcome, usize) {
     let make = click(&page, hash, &lock, "make", 1);
     let made = settle(&mut page, &make).await;
     assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
-    save(addr, &lock, revision, edited).await;
     drop(page);
+    let saved = socket::save_pattern(addr, installed::id(7), &lock, revision, edited);
+    let (revision, edited_lock) = saved.await;
     let hash = current_plan(addr).await;
     let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let (mut other, _) = socket::connect_view(addr, 7, hash, 2, false, view).await;
     let make = click(&page, hash, &lock, "make", 2);
     let second = settle(&mut page, &make).await;
     assert_eq!(settle(&mut page, &make).await, second);
-    // The space answers the next event.
-    let add = click(&page, hash, &lock, "add", 3);
-    let added = settle(&mut page, &add).await;
-    assert!(matches!(added, Outcome::Committed { .. }), "{added:?}");
-    drop(page);
+    // Neither page loses its connection, and other buttons work.
+    for (tab, id) in [(&mut other, 3), (&mut page, 4)] {
+        let add = click(tab, hash, &lock, "add", id);
+        let added = settle(tab, &add).await;
+        assert!(matches!(added, Outcome::Committed { .. }), "{added:?}");
+    }
+    drop((page, other));
+    if !matches!(second, Outcome::Committed { .. }) {
+        let restored = socket::save_pattern(addr, installed::id(7), &edited_lock, revision, source);
+        restored.await;
+        let hash = current_plan(addr).await;
+        let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+        let make = click(&page, hash, &lock, "make", 5);
+        let made = settle(&mut page, &make).await;
+        assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
+        drop(page);
+    }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
-    assert_eq!(stored(dir.path(), &lock, "count"), [number(1)]);
-    (second, stored(dir.path(), &lock, "piece").len())
+    assert_eq!(stored(dir.path(), &lock, "count"), [number(2)]);
+    assert_eq!(stored(dir.path(), &lock, "piece").len(), 2);
+    second
+}
+
+/// `Note` with a list, and a button that gives the list its first row.
+fn noted_line() -> String {
+    notes_with_lines(
+        r#"  const piece: InstanceRef<Shown> = Note({ title: "New", lines: [{ text: "one" }] });
+  s.topics.push({ name: "New", piece });
+"#,
+    )
+}
+
+#[track_caller]
+fn expect_unavailable(outcome: &Outcome) {
+    assert!(
+        matches!(outcome, Outcome::Refused { reason, .. } if reason.class == ReasonClass::Unavailable),
+        "{outcome:?}"
+    );
 }
 
 /// The space keeps the tables that the first instance brought.
 #[tokio::test]
-async fn an_instance_that_needs_other_tables_is_refused() {
+async fn an_instance_whose_pattern_got_a_field_is_refused() {
     let field = NOTES.replace(
         r#"type NoteInput = { title: Default<string, "Note"> };"#,
         r#"type NoteInput = { title: Default<string, "Note">; color: Default<string, "red"> };"#,
     );
-    let lines = notes_with_lines(
-        r#"  const piece: InstanceRef<Shown> = Note({ title: "New", lines: [{ text: "one" }] });
-  s.topics.push({ name: "New", piece });
-"#,
-    );
+    expect_unavailable(&create_after_an_edit(NOTES, &field).await);
+}
+
+#[tokio::test]
+async fn an_instance_with_rows_whose_list_got_a_field_is_refused() {
+    let lines = noted_line();
     let column = lines.replace("by?: string };", "by?: string; tone?: string };");
-    let ranked = lines.replace("text: string;", "text: string; rank: Default<number, 0>;");
+    expect_unavailable(&create_after_an_edit(&lines, &column).await);
+}
+
+#[tokio::test]
+async fn an_instance_whose_list_got_another_order_is_refused() {
+    let ranked = noted_line().replace("text: string;", "text: string; rank: Default<number, 0>;");
     let sorted = ranked.replace(
         "s.lines.map(",
         "s.lines.toSorted((a, b) => b.rank - a.rank).map(",
     );
-    for (source, edited) in [(NOTES, &field), (&lines, &column), (&ranked, &sorted)] {
-        let (second, instances) = create_after_an_edit(source, edited).await;
-        assert!(
-            matches!(&second, Outcome::Refused { reason, .. } if reason.class == ReasonClass::Policy),
-            "{second:?}"
-        );
-        assert_eq!(instances, 1);
-    }
+    expect_unavailable(&create_after_an_edit(&ranked, &sorted).await);
 }
 
 #[tokio::test]
@@ -1616,9 +1649,8 @@ async fn an_instance_can_bring_another_table() {
             "<p>{s.title}</p>\n",
             "<p>{s.title}{s.tags.map(tag => <i>{tag.tag}</i>)}</p>\n",
         );
-    let (second, instances) = create_after_an_edit(NOTES, &edited).await;
+    let second = create_after_an_edit(NOTES, &edited).await;
     assert!(matches!(second, Outcome::Committed { .. }), "{second:?}");
-    assert_eq!(instances, 2);
 }
 
 /// One member's button creates an instance, and both members keep working.

@@ -515,11 +515,11 @@ pub async fn save_pattern(
     lock: &commonfabric_core_compiler::PlanLock,
     revision: u64,
     source: &str,
-) -> u64 {
+) -> (u64, commonfabric_core_compiler::PlanLock) {
     use commonfabric_core_abi::{
         administration::{Condition, Options},
         session::ClientKind,
-        source::{LockMode, SourceBundle, SourceMessage},
+        source::{LockMode, SaveResult, SourceBundle, SourceMessage},
     };
     use futures_util::StreamExt;
     let (mut owner, _) = open_kind(format!("ws://{addr}/ws"), 1, ClientKind::Row).await;
@@ -543,5 +543,13 @@ pub async fn save_pattern(
     owner.send(Message::Binary(save.into())).await.unwrap();
     let reply = owner.next().await.unwrap().unwrap().into_data();
     let (message, options) = SourceMessage::decode_with(&reply).unwrap();
-    options.revision.unwrap_or_else(|| panic!("{message:?}"))
+    let SourceMessage::SavePatternResult {
+        result: SaveResult::Accepted { lock, .. },
+        ..
+    } = &message
+    else {
+        panic!("{message:?}")
+    };
+    let lock = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(lock).unwrap());
+    (options.revision.unwrap(), lock.unwrap())
 }

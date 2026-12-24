@@ -186,8 +186,9 @@ of its changes are saved.
 The first instance of a pattern gives the space the tables for all its later
 instances. If you then add, change or remove a field in the created pattern, or
 its view sorts a list by another column, an event that creates an instance is
-refused with `policy`. A new list is no problem, because it gets a table of its
-own.
+refused with `unavailable`. The server's log names the list or the fields that
+changed. Creation works again when you save the earlier fields and order. A new
+list is no problem, because it gets a table of its own.
 
 ```tsx
 // Shown as a compiled pattern.
