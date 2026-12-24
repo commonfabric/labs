@@ -1295,55 +1295,148 @@ export const Page = pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
-/// A row stores the labels that its values brought along, and not the readers that
-/// its pattern declares. These hold for a link to the field as well.
+/// Whether the labels that are stored with a row restrict no reader.
+fn stored_open(store: &Store, row: &commonfabric_core_store::binding::Row) -> bool {
+    let classes = LabelStore::open(store).unwrap();
+    let labels = row.labels;
+    [
+        labels.declared,
+        labels.derived,
+        labels.existence,
+        labels.link,
+    ]
+    .into_iter()
+    .chain(row.field_labels.values().copied())
+    .all(|id| classes.is_public(id))
+}
+
+/// Whether an answer gives the reader a value. A page that the server refuses
+/// gives none.
+fn gives(answer: &ServerMessage, title: &str) -> bool {
+    match answer {
+        ServerMessage::First(first) => contains_value(&first.rows, text(title)),
+        ServerMessage::Refusal(_) => false,
+        _ => panic!("{answer:?}"),
+    }
+}
+
+/// Calls a verb whose only argument is a text.
+async fn send_text(socket: &mut Socket, target: Space, verb: &str, value: &str, nonce: u8) {
+    use commonfabric_core_protocol::{
+        argument::{Argument, encode_arguments},
+        describe::Type,
+    };
+    let describe = Describe {
+        space: target.0,
+        instance: target.1,
+        request_id: 1,
+    };
+    let bytes = exchange(socket, describe.encode().unwrap()).await;
+    let exports = Described::decode(&bytes).unwrap().exports;
+    let export = exports.iter().find(|e| e.name == verb).unwrap();
+    let Some(Type::Record(fields)) = &export.event else {
+        panic!("{export:?}")
+    };
+    let mut call = unit_event(socket, target, verb, nonce).await;
+    let value = Argument::Text(value.into());
+    call.arguments = encode_arguments(&[(fields[0].id, value)].into()).unwrap();
+    assert_eq!(result(&invoke(socket, call).await), &Value::Unit);
+}
+
+/// A row stores the labels that its values brought along, and not what its pattern
+/// declares. A link to a field joins the declaration, as a direct read does.
+///
+/// For each declaration, the test tells which of three people read the value
+/// through the link, and which of them can copy it into a list without readers.
+/// The copy is refused because it would not keep the value's label. Change 2.5 of
+/// `docs/plans/runtime-layers` lets a copy keep it.
 #[tokio::test]
 async fn a_linked_field_has_the_readers_that_its_pattern_declares() {
-    let source = r#"
+    const SOURCE: &str = r#"
 import {
     pattern, handler, type PatternState, type Default, type Confidential, type CurrentPrincipal, type Principal,
-    type UserRole, UI,
+    type AuthoredByCurrentUser, type MaxConfidentiality, type RequiresIntegrity, type UserRole,
+    type WriteAuthorizedBy, UI,
 } from "@commonfabric/pattern-language";
 type Person<P> = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: P}];
 type State = {guest: Principal; items: ITEMS};
-const write = handler<void, State>((_, s) => { s.items.push({title: "item"}); });
+const write = handler<{title: string}, State>(({title}, s) => { s.items.push({title}); });
 export const Page = pattern((s: PatternState<State>) => ({write: write(s), [UI]: <p>{s.items.length}</p>}));
 "#;
-    let items = "Default<{title: string}[], []>";
-    let title =
-        |readers: &str| items.replace("string", &format!("Confidential<string, {readers}>"));
-    let (first, current) = (r#"Person<"OWNER">"#, "Person<CurrentPrincipal>");
-    for (items, readers) in [
-        (items.to_owned(), [true; 3]),
-        (title(first), [true, false, false]),
+    const COPY: &str = r#"
+import {pattern, handler, type PatternState, type Default, type Text, UI} from "@commonfabric/pattern-language";
+type State = {title: Text; copies: Default<{text: string}[], []>};
+const copy = handler<void, State>((_, s) => { s.copies.push({text: s.title}); });
+export const Page = pattern((s: PatternState<State>) => ({copy: copy(s), [UI]: <p>{s.title}</p>}));
+"#;
+    let list = "Default<{title: string}[], []>";
+    let title = |ty: &str| list.replace("string", ty);
+    let first = r#"Person<"OWNER">"#;
+    let (all, none) = ([true; 3], [false; 3]);
+    let only = |person| std::array::from_fn(|i| i + 1 == person);
+    for (items, private, reads, copies) in [
+        (list.to_owned(), false, all, all),
         (
-            title(r#"readonly [UserRole<"guest">]"#),
-            [false, true, false],
+            title(&format!("Confidential<string, {first}>")),
+            false,
+            only(1),
+            none,
         ),
-        (title(current), [true; 3]),
         (
-            format!("Confidential<{items}, {first}>"),
-            [true, false, false],
+            title(r#"Confidential<string, readonly [UserRole<"guest">]>"#),
+            false,
+            only(2),
+            none,
         ),
+        (
+            title("Confidential<string, Person<CurrentPrincipal>>"),
+            false,
+            all,
+            none,
+        ),
+        (
+            format!("Confidential<{list}, {first}>"),
+            false,
+            only(1),
+            none,
+        ),
+        (
+            format!("MaxConfidentiality<{list}, {first}>"),
+            false,
+            only(1),
+            none,
+        ),
+        (
+            title(
+                r#"RequiresIntegrity<AuthoredByCurrentUser<WriteAuthorizedBy<string, typeof write>>, readonly [{
+                    kind: "authored-by"; subject: CurrentPrincipal
+                }]>"#,
+            ),
+            false,
+            only(1),
+            only(1),
+        ),
+        // Here the instance itself is private, and not its pattern.
+        (list.to_owned(), true, only(1), none),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
         let (mut owner, target) = setup(&server).await;
-        for reader in [2, 3] {
-            let grant = SpaceVerb::Grant(person(reader), Role::Reader);
-            commit(&mut owner, target, 8 + reader, grant).await;
+        for writer in [2, 3] {
+            let grant = SpaceVerb::Grant(person(writer), Role::Writer);
+            commit(&mut owner, target, 8 + writer, grant).await;
         }
-        let source = source
+        let source = SOURCE
             .replace("ITEMS", &items)
             .replace("OWNER", &did(&id(1)));
         let page = pattern(&mut owner, target, &source, 1).await;
         let guest = [("guest", text(&did(&id(2))))];
         let app = instance(&mut owner, target, &page, 2, &guest).await;
-        invoke_unit(&mut owner, app, "write", 3).await;
-        let reader = pattern(&mut owner, target, LINKED_TITLE, 4).await;
+        send_text(&mut owner, app, "write", "item", 3).await;
+        let reader = pattern(&mut owner, target, COPY, 4).await;
         server.stop().await;
 
-        let store = Store::open(database(dir.path(), target.0)).unwrap();
+        let mut store = Store::open(database(dir.path(), target.0)).unwrap();
         let relation = page.relations.active["entry#Page.items"];
         let key = schema::RelationKey {
             lineage: lineage(&page),
@@ -1352,22 +1445,38 @@ export const Page = pattern((s: PatternState<State>) => ({write: write(s), [UI]:
         let [row] = &store.read(|s| s.scan_relation(key)).unwrap()[..] else {
             panic!("one row")
         };
-        assert!(row.field_labels.is_empty() && row.labels == Default::default());
+        assert!(stored_open(&store, row), "{items}: {row:?}");
         let field = FieldSource {
             instance: app.1,
             relation,
             row: row.id,
             field: page.fields[&relation].active["title"],
         };
+        if private {
+            let label = Label {
+                confidentiality: vec![vec![Atom::User(did(&id(1)))]],
+                integrity: vec![],
+            };
+            let class = LabelStore::open(&store)
+                .unwrap()
+                .write(&mut store, |tx| tx.intern_class(label))
+                .unwrap();
+            store
+                .write(|w| w.label_instance(Id::from_bytes(app.1), class))
+                .unwrap();
+        }
         let (_, linked) = linked_instance(store, &reader, Label::default(), field);
         let server = Server::start(dir.path(), 99).await;
-        for (person, reads) in (1..).zip(readers) {
-            let answer = open(&server, person, (target.0, linked), &reader).await;
-            match answer {
-                ServerMessage::First(first) if reads => assert_value(&first.rows, text("item")),
-                ServerMessage::Refusal(_) if !reads => {}
-                _ => panic!("{items}, person {person}: {answer:?}"),
-            }
+        let linked = (target.0, linked);
+        for ((person, reads), copies) in (1..).zip(reads).zip(copies) {
+            let case = format!("{items}, private instance {private}, person {person}");
+            let answer = open(&server, person, linked, &reader).await;
+            assert_eq!(gives(&answer, "item"), reads, "{case}: {answer:?}");
+            let mut socket = server.connect(person).await;
+            let call = unit_event(&mut socket, linked, "copy", 20 + person).await;
+            let reply = invoke(&mut socket, call).await;
+            let copied = matches!(reply.outcomes[0].kind, Outcome::Committed { .. });
+            assert_eq!(copied, copies, "{case}: {reply:?}");
         }
         server.stop().await;
     }
@@ -1570,7 +1679,8 @@ async fn a_private_root_publishes_only_to_its_reader() {
     server.stop().await;
 }
 
-/// The row holds no label, so only the root's plan can withhold the title.
+/// The stored labels restrict nobody, so only the root's plan can withhold the
+/// title.
 #[tokio::test]
 async fn a_wish_has_the_readers_that_the_root_declares() {
     let dir = tempfile::tempdir().unwrap();
@@ -1595,8 +1705,10 @@ export const Page = pattern((s:PatternState<State>):{title:Confidential<string,O
     invoke_unit(&mut owner, root, "write", 3).await;
     let page = pattern(&mut owner, target, SPACE_WISH, 4).await;
     let app = instance(&mut owner, target, &page, 5, &[]).await;
-    shows(open(&server, 1, app, &page).await, "written");
-    shows(open(&server, 2, app, &page).await, "missing");
+    for (person, reads) in [(1, true), (2, false)] {
+        let answer = open(&server, person, app, &page).await;
+        assert_eq!(gives(&answer, "written"), reads, "person {person}");
+    }
     server.stop().await;
 
     let store = Store::open(database(dir.path(), target.0)).unwrap();
@@ -1605,8 +1717,8 @@ export const Page = pattern((s:PatternState<State>):{title:Confidential<string,O
         relation: RelationId(card.relations.active["entry#Page/PerSpace"]),
     };
     let rows = store.read(|s| s.scan_relation(key)).unwrap();
-    assert_eq!(rows.len(), 1);
-    assert!(rows[0].field_labels.is_empty() && rows[0].labels == Default::default());
+    let [row] = &rows[..] else { panic!("{rows:?}") };
+    assert!(stored_open(&store, row), "{row:?}");
 }
 
 /// The handler gets the whole state, so its call carries the wish.
