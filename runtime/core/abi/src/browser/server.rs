@@ -512,6 +512,7 @@ fn frame(
                         .map(|a| Minted {
                             site: a.site.0,
                             ordinal: a.ordinal,
+                            place: None,
                             id: a.confirmed,
                         })
                         .collect(),
