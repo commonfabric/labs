@@ -166,7 +166,7 @@ pub(super) fn event_target(event: &EventMessage) -> Option<EventTarget> {
                 *mint(
                     &identity,
                     &Cause::Derived {
-                        site: cause.site,
+                        site: cause.creation.site,
                         from: Derivation::Group(IdentityKey::Bytes(bytes)),
                     },
                 )

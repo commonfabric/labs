@@ -208,10 +208,10 @@ fn decode_extended<T>(
                 {
                     return Err(CodecError("Invalid subscription refusals").into());
                 }
-                for pair in value.chunks_exact(8) {
+                for &[sub, count] in value.as_chunks::<4>().0.as_chunks::<2>().0 {
                     ended.push((
-                        u32::from_le_bytes(pair[..4].try_into().unwrap()),
-                        positive(u32::from_le_bytes(pair[4..].try_into().unwrap()))?,
+                        u32::from_le_bytes(sub),
+                        positive(u32::from_le_bytes(count))?,
                     ));
                 }
                 distinct(ended.iter().map(|p| p.0))?;
@@ -239,8 +239,10 @@ fn decode_extended<T>(
                     return Err(CodecError("Invalid projection size").into());
                 }
                 let fields = value[4..]
-                    .chunks_exact(4)
-                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| u32::from_le_bytes(*b))
                     .collect::<Vec<_>>();
                 distinct(fields.iter())?;
                 options.projection = Some(fields);
@@ -408,7 +410,7 @@ impl EventMessage {
                     *mint(
                         &SpaceIdentity::new(&instance),
                         &Cause::Derived {
-                            site: cause.site,
+                            site: cause.creation.site,
                             from: Derivation::Group(IdentityKey::Bytes(bytes)),
                         },
                     )
