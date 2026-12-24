@@ -117,6 +117,14 @@ fn fields(j: &Json) -> &serde_json::Map<String, Json> {
         .unwrap()
 }
 
+/// Whether a row of the answer has a field that is exactly `text`.
+fn shows(answer: &Json, text: &str) -> bool {
+    let rows = answer["edits"].as_array().unwrap();
+    rows.iter()
+        .filter_map(|row| row["fields"].as_object())
+        .any(|fields| fields.values().any(|value| value == text))
+}
+
 #[tokio::test]
 async fn t_effect_21() {
     run_stock(Scenario::Authored).await;
@@ -335,13 +343,18 @@ export const Work=pattern((s:PatternState<State>)=>{
                 Scenario::MissingTool => r#",tools:["unavailable"],ceiling:[]"#,
                 Scenario::Private | Scenario::Unbounded => "",
                 Scenario::PrivateKey => r#",key:s.notes.at(0)?.text??"""#,
-                // The owner's later act on the topic issues the second request.
-                Scenario::Delegated | Scenario::Recorded => {
-                    r#",key:s.topic===""?0:1,ceiling:[]"#
-                }
                 _ => ",ceiling:[]",
             };
-            format!(r#"const run=agent<{result}>({{prompt:["Summarize",{command},s.command+"!"],inputs:{{list:s.tasks}},progress:true{options}}});"#)
+            let request = format!(r#"{{prompt:["Summarize",{command},s.command+"!"],inputs:{{list:s.tasks}},progress:true{options}}}"#);
+            // The agent's own act would start a run too. Here the owner's later
+            // act on the topic starts it, with the text that the agent stored.
+            let request = match scenario {
+                Scenario::Delegated | Scenario::Recorded => {
+                    format!(r#"s.topic!==""?{request}:undefined"#)
+                }
+                _ => request,
+            };
+            format!("const run=agent<{result}>({request});")
         }
     };
     let follow = !per_user && scenario != Scenario::Inputs;
@@ -1151,13 +1164,14 @@ export const Work=pattern((s:PatternState<State>)=>{
         .read(&view("mine"), Read::default())
         .await
         .unwrap();
+    // The scope limits what the session calls itself, and not what the pattern
+    // sends because of its read.
     let mut reader = connect(dir, addr, 6, 6, &[]).await;
     for _ in 0..2 {
-        let refusal = reader.read(&view("mine"), Read::default()).await.unwrap();
-        assert!(fields(&refusal)["0"].is_string(), "{refusal}");
-        assert_eq!(fields(&refusal)["1"], false);
+        let own = reader.read(&view("mine"), Read::default()).await.unwrap();
+        assert_eq!(fields(&own)["2"], true, "{own}");
         let seen = reader.read(&view("seen"), Read::default()).await.unwrap();
-        assert!(!seen.to_string().contains("\"x\""), "{seen}");
+        assert!(shows(&seen, "x"), "{seen}");
     }
     drop((reader, restricted));
     let first = ben.read(&view("mine"), Read::default()).await.unwrap();
@@ -1166,12 +1180,7 @@ export const Work=pattern((s:PatternState<State>)=>{
     assert_eq!(fields(&again)["2"], true, "{again}");
     for (user, want) in [(&mut ana, "xx"), (&mut ben, "x")] {
         let seen = user.read(&view("seen"), Read::default()).await.unwrap();
-        assert!(
-            seen["edits"].as_array().unwrap().iter().any(|e| e["fields"]
-                .as_object()
-                .is_some_and(|f| f.values().any(|s| s == want))),
-            "{seen}"
-        );
+        assert!(shows(&seen, want), "{seen}");
     }
     let removed = call(&mut ana, view("remove"), json!({}), 32).await;
     assert_eq!(removed["status"], "committed", "{removed}");
