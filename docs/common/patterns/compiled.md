@@ -517,8 +517,10 @@ unreadable text gives a `reason` that does not repeat it. `from`, for example
 `Temporal.PlainDate.from("2026-12-23")`, refuses the event instead, so use it for
 texts that you wrote yourself.
 
-- A pattern cannot ask for the present time. A handler gets the time of its event
-  in seconds: `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)`.
+- There is no `Temporal.Now`. A handler gets the time of its event in seconds:
+  `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)`. A view gets the
+  start of the current period: [Show what depends on the time of
+  day](#show-what-depends-on-the-time-of-day).
 - `pattern((s, { utcDay }) => ...)` gives a view the present day in UTC, in days
   since 1970. `new Temporal.PlainDate(1970, 1, 1).add({ days: utcDay })` is its
   date.
@@ -971,6 +973,49 @@ with `const role = myRole()`. Show ordinary editing controls when
 `role === "owner" || role === "writer"`. Use `role === "owner"` only for
 controls bound to `RequiresOwner` handlers.
 
+## Show what depends on the time of day
+
+A page gets the time from the second argument of the pattern body. This page
+lists the slots that start after the current quarter of an hour began:
+
+```tsx
+// Shown as a compiled pattern.
+import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+
+type Slot = { label: string; start: number };
+
+export default pattern((s: PatternState<{ slots: Slot[] }>, { time }) => {
+  const now = time({ minutes: 15 });
+  return {
+    [UI]: (
+      <ul>
+        {s.slots.filter((slot) => slot.start > now).map((slot) => (
+          <li>{slot.label}</li>
+        ))}
+      </ul>
+    ),
+  };
+});
+```
+
+`time` returns the start of the current period in seconds since 1970. That is
+the unit of `time` in a handler, so a handler can store a time that the page
+compares. State the period as `{ minutes: n }` or `{ hours: n }`, with a literal
+that divides a day evenly. One minute is the shortest. For the date alone, use
+`utcDay`. For the hour that a clock shows in a time zone, use
+`Temporal.Instant.fromEpochMilliseconds(now * 1000).toZonedDateTimeISO(zone).hour`.
+
+The result can be almost one period old. The page above shows a slot at 10:05
+until 10:15, and a time that a handler has just stored can be later than `now`.
+Periods are counted from midnight UTC.
+
+At the end of each period, every open page that reads it is evaluated again,
+even if nobody writes. A request to a model whose prompt contains the time is
+then sent again. Choose the longest period that is good enough. The end of a
+period does not send an event of `once`: an event that depends on the time goes
+out with the next change in the space. In `cf test`, `wait(900000)` moves the
+clock on by 15 minutes.
+
 ## Show each reader the rows they may read
 
 Members of a space can share one list in which some rows are for some of
@@ -1117,20 +1162,35 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
-The call runs as the person whose change caused it. Members can share a list in
-which one of them may not read every row, or not every result of a call. Write
-the callback so that this does not stop the other rows:
+The call runs as the creator of the instance, whoever changed the row. Where the
+person who changed it may only send events to the space, the call waits, at the
+latest until the next change of somebody who may write. It reads what the
+creator may read, and its result has the readers of what it read. It is not a
+gesture of the creator, so it cannot call a verb that needs one. To run a call
+as each person instead, write `once<PerUser<Result>>(send, event)`. A person's
+own change or first look then sends that person's event, and the event may read
+fields in `PerUser`.
+
+A creator who can no longer write to the space, or read the instance, stops
+these calls for everyone. An event that becomes due then is not sent. Its call
+has the `error` `creator-lost-access` and keeps it, because an event that was
+refused is not tried again. Other events are sent once the creator has access. A
+creator who can no longer write to the space also stops the `agent` calls of the
+instance and the calls in the scope of a person, with the error `policy`. To go
+on without the creator, another person makes a new instance.
+
+An order can be private to some members, so that the creator may not read it.
+Write the callback so that this does not stop the other rows:
 
 - **Read only the row and single values.** The callback above reads its order,
   and `s.greeting`, which is one stored value. Each row is then evaluated on
-  its own. An order that the person may not read, or whose text cannot be
+  its own. An order that the creator may not read, or whose text cannot be
   computed, sends no event, and every other order does. Once the order can be
-  read and its text computed, the next change in the space sends the event, as
-  the person who made that change.
+  read and its text computed, the next change in the space sends the event.
 - **Keep other lists out of the callback.** A row that the order refers to, such
   as `order.customer.name`, is fine. `s.orders.length`, the row's index, or a
   list such as `s.cakes` inside the callback joins all rows. One row that the
-  person may not read then stops every event, and each event has the readers of
+  creator may not read then stops every event, and each event has the readers of
   the whole list. Where each row needs a text made from another list, let the
   handler that changes that list also store the text in a single field, and read
   the field.

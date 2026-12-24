@@ -856,7 +856,7 @@ impl Runner<'_> {
             session: actor as u64,
             id: view.0.into(),
         };
-        let refused = self.send_requests(actor, index, consumer, &snap, &host)?;
+        let refused = self.send_requests(actor, index, (consumer, None), &snap, &host)?;
         if !refused.is_empty()
             && let Some(host) = self.requests(index, refused)?
         {
@@ -1435,7 +1435,8 @@ impl Runner<'_> {
             .clone())
     }
 
-    /// Runs a session's event, then the rules that its commit sets off.
+    /// Runs a session's event, then the rules that its commit sets off. The act
+    /// of somebody who may not write sets none off. A later one finds what is due.
     pub(super) fn send(
         &mut self,
         actor: usize,
@@ -1448,7 +1449,8 @@ impl Runner<'_> {
         if !matches!(
             disposition,
             Disposition::Refused { .. } | Disposition::Fault
-        ) {
+        ) && self.role(actor).is_some_and(space::Role::can_write)
+        {
             self.fire(actor, index, None)?;
         }
         Ok(disposition)
@@ -1489,6 +1491,10 @@ impl Runner<'_> {
         }
         let mut snap = self.snapshot(actor, index)?;
         let plan = self.instances[index].plan.verified();
+        // The creator signs nothing that a rule sends for them (VIEW-90).
+        if firing.is_some_and(|firing| !firing.personal(&plan)) {
+            snap.session.clear_session_key();
+        }
         let mut edges = vec![];
         if commonfabric_core_exec::instances::visit_handles(
             &plan,
@@ -2019,14 +2025,17 @@ impl Runner<'_> {
                 }
                 None => Outcome::Pending,
             };
-            let request = requests.first().map(|r| {
-                commonfabric_core_exec::outbox::idempotency_key(
+            let mut request = None;
+            for r in &requests {
+                let id = commonfabric_core_exec::outbox::idempotency_key(
                     &snap.identity,
                     ingress,
                     r.site,
                     r.ordinal,
-                )
-            });
+                );
+                self.rules.wait(id, firing.cause);
+                request.get_or_insert(id);
+            }
             let relation = firing.relation(&plan);
             let marker = firing.record(
                 &plan,

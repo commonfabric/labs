@@ -19,6 +19,8 @@ const PLAN_CHANGES: &[&str] = &[
     "`isSyncing` accepts a member of a referenced instance.",
     "Dates are read and written by a module that also holds `Temporal`.",
     "A lock keeps its number for the input of a response.",
+    "A derived value can read the start of a period with `time`.",
+    "A function in a pattern body takes only the context values that it uses.",
     "A handler can hold each form of loop, with `break` and `continue`.",
 ];
 

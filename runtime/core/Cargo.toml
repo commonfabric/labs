@@ -25,9 +25,6 @@ opt-level = 2
 [profile.dev.package.rusqlite]
 opt-level = 2
 
-[profile.dev.package.ring]
-opt-level = 2
-
 [profile.dev.package.sha2]
 opt-level = 2
 

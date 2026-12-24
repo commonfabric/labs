@@ -210,7 +210,7 @@ struct Plan {
 | Constants | Regular expressions, large constant values, and the JSON shape of a type, each once. A JSON shape holds the field names and literal values that the type table omits. A function names a constant by index. | The verifier, which checks each regular expression against the supported subset and compiles it once at installation, and checks each JSON shape against its type |
 | Functions | Bodies in the function representation | The reference interpreter, the executor |
 | Handlers | For each handler: its function, its event and result types, its state, field by field, as a field, a collection, or an input of the instance, or as open (PLAN-98), whether it is an exported verb, whether it is bound (PLAN-97), and its declared reads, writes, creations, effects, and sends | The sequencer, the verifier |
-| Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, which is a principal or its writer (VIEW-90), and its budget | The rule engine |
+| Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, which is a principal or that of an issue (VIEW-90), and its budget | The rule engine |
 | Effect nodes | For each effect: the sink's name, the request function, the response type, whether it is repeatable, and the handler that receives the response | The outbox |
 | Templates | Element trees with holes, regions, keyed lists, component bindings, and event bindings. Each event binding lists the lookups its handler performs, the session-scope fields it reads, and whether it can be predicted ([CLIENT-49](09-client-and-rendering.md) to CLIENT-53). | The client, the server when it fills a first frame, and the verifier (CORE-101) |
 | Sub-plan uses | For each site that applies a sub-pattern: the sub-plan's hash, or for a site that applies a pattern reference its interface and where it reads the reference (PLAN-88), the bindings of its inputs, and whether it is applied once or per row of a query | Instance creation, the executor |
@@ -826,14 +826,14 @@ know about a plan without reading its body.
   whole. The issue states its scope. The rule's trigger is that derived value
   with the marker excluded. It reads no session-scope or presence field, and
   in the space scope no user-scope field. The rule fires for the latest state
-  and runs as its writer, which in the user scope is the user it fires for.
-  Its handler writes the marker and sends one event to the verb the issue
-  names, and does nothing else. The marker is owned by the instance or the row
-  the call belongs to. For an `agent` call the issue also names the result's
-  type and the response relation, and the handler's one request is to the
-  harness's sink (EFFECT-62). A plan in which any other rule runs as its
-  writer, or in which a derived value requests from a sink that is not
-  repeatable, is rejected.
+  and has the principal that VIEW-90 gives an issue. Its handler writes the
+  marker and sends one event to the verb the issue names, and does nothing
+  else. The marker is owned by the instance or the row the call belongs to.
+  For an `agent` call the issue also names the result's type and the response
+  relation, and the handler's one request is to the harness's sink
+  (EFFECT-62). A plan in which any other rule has the principal of an issue,
+  or in which a derived value requests from a sink that is not repeatable, is
+  rejected.
 - **PLAN-121.** The value of a request in a derived position
   ([LANG-65](02-pattern-language.md)) is an instruction, `request(rule,
   rows, owner)`. It names the rule that sends the request, the stored rows
