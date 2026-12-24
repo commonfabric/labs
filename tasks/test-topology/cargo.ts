@@ -3,12 +3,13 @@
  * the CI library's tests of its Rust support, which build and run a fixture
  * workspace of their own.
  *
- * The runtime's tests are one suite over every package of the workspace, so
- * that every batch builds each dependency with the features the whole
- * workspace turns on, as `cargo test --workspace` does. Two more suites run
- * what that one cannot: the tests marked `#[ignore]` that are meant to run in
- * continuous integration, and the harness's fault tests, which need a
- * feature turned on. The runtime's checks, its formatting, lints,
+ * The runtime's tests are one suite over every package of the workspace.
+ * Two more suites run what that one cannot: the tests marked `#[ignore]`
+ * that are meant to run in continuous integration, and the harness's fault
+ * tests, which need a feature turned on. Every batch of every suite selects
+ * the whole workspace, so each builds each dependency with the features
+ * `cargo test --workspace` turns on, and the fault tests build again only
+ * what that feature reaches. The runtime's checks, its formatting, lints,
  * WebAssembly builds and Python checks among them, are checks of suites of
  * their own.
  */
@@ -90,7 +91,7 @@ const RUNTIME = {
 
 /** The build of `cf`, which the Fabric test starts beside the harness. */
 const CF = {
-  args: ["-p", "commonfabric-core-cf", "--bin", "cf"],
+  bins: ["cf"],
   for: [FABRIC],
 };
 
@@ -486,7 +487,7 @@ export async function loadCargoSuites(root: string): Promise<Suite[]> {
         // The server's paired worker fixtures start the harness built
         // beside them.
         {
-          args: ["-p", "harness-binary", "--bin", "cf-harness"],
+          bins: ["cf-harness"],
           for: server.map(({ unit }) => unit),
         },
         CF,
