@@ -3103,6 +3103,7 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
                         contribution: 0,
                         equality: &[],
                         fields: &["message".into()],
+                        tested: &[],
                     };
                     match store.write(|w| w.change_text_index(index, None, Some(&row))) {
                         Err(StoreError::CheckpointBusy) => break,
