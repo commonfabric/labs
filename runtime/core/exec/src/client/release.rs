@@ -240,12 +240,36 @@ impl<'a> CheckedFrame<'a> {
     ) -> Result<Self, Refusal> {
         let mut next = recipient.clone();
         next.extend_labels(labels)?;
+        let mut named = BTreeSet::new();
         let mut touched = BTreeSet::new();
         for delta in &message.deltas {
             let sub = delta.subscription;
-            let state = Arc::make_mut(next.subscriptions.get_mut(&sub).ok_or(Refusal::Refused)?);
+            let state = next.subscriptions.get_mut(&sub).ok_or(Refusal::Refused)?;
             let release = releases.get(&sub).ok_or(Refusal::Refused)?;
-            if !touched.insert(sub) || delta.policy.as_ref() != Some(release.policy) {
+            if !named.insert(sub) {
+                return Err(Refusal::Refused);
+            }
+            let Some(policy) = &delta.policy else {
+                // The recipient keeps its rows, and the policy that they were
+                // checked with. Only values of the session can come this way.
+                if delta.window.is_some()
+                    || delta.request_id.is_some()
+                    || !delta.edits.is_empty()
+                    || release.session != &next.session
+                    || release.policy != &state.policy
+                {
+                    return Err(Refusal::Refused);
+                }
+                for result in &delta.session {
+                    if !release.may_hold(result)? {
+                        return Err(cfc::Cause::Clearance.refused());
+                    }
+                }
+                continue;
+            };
+            touched.insert(sub);
+            let state = Arc::make_mut(state);
+            if policy != release.policy {
                 return Err(Refusal::Refused);
             }
             if let Some(window) = &delta.window {

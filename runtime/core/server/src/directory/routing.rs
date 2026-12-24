@@ -5385,7 +5385,9 @@ impl Live {
         {
             directory.invalidate_from(self.core.space_id(), Some(cause))?;
         }
-        // Keep the author's outcome atomic with its own deltas. A writer
+        // The outcome comes in one frame with the deltas of its author. If
+        // another space that a page reads is in use, the frame has only what
+        // the event left in the tab, and the rows follow (CLIENT-54). A writer
         // without subscriptions can receive the receipt immediately.
         let (publication, mut departed) = match publication {
             Publication::Departed(id, ended) => (Publication::Space, BTreeMap::from([(id, ended)])),

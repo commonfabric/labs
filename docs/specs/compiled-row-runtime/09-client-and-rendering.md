@@ -294,7 +294,8 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
 - **CLIENT-16.** The outcome of an event and the delta that holds its writes
   arrive in one `frame`. The client removes the pending event and applies its
   confirmed writes in one step, so no row is counted twice and none is
-  missing between the two.
+  missing between the two. While another space that the page reads is in
+  use, the outcome comes first and the delta follows.
 - **CLIENT-17.** The client event identifier is the retry key of
   [Store and commit](06-store-and-commit.md#events). Independent cores on
   one session use distinct subscription identifiers in their event
@@ -791,18 +792,20 @@ server's durable store (DATA-24).
   far as they fit into the limit of 65,536 bytes for all these values, and
   those that the person changed come first. If the browser draws an instance
   and the message lacks a value that a called verb of that instance reads,
-  the server refuses the event as invalid: it does not read the default
-  instead. The server keeps the values with the event in its log. If
+  the server refuses the event as unavailable. It does not read the default
+  instead, since the tab holds another value, and a new press can bring it.
+  The server keeps the values with the event in its log. If
   the browser holds a value that it may not send, because the server could
   not restore its confidentiality from the declaration of the field, the
   message names the field without the value. The server refuses the event as
-  invalid if a called verb reads that field, and reads no other value for it.
-  The same holds after the tab continues with a new session (CLIENT-7) for a
-  value that a called verb left in an instance that the page has not shown:
-  the browser cannot send it before it has the plan of that instance. A call
-  with no tab behind it, such as one from a rule or from `cf call`, reads the
-  defaults. A press that calls a verb in another space belongs to its tab in
-  the same way, but the values of the tab do not travel with that call yet.
+  unavailable if a called verb reads that field, and reads no other value
+  for it. The same holds after the tab continues with a new session (CLIENT-7)
+  for a value that a called verb left in an instance that the page has not
+  shown: the browser cannot send it before it has the plan of that instance.
+  An event with no tab behind it, such as one from a rule or from `cf call`,
+  reads the defaults, and what it writes to session-scope rows ends with it. A
+  press that calls a verb in another space belongs to its tab in the same way,
+  but the values of the tab do not travel with that call yet.
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
@@ -812,10 +815,12 @@ server's durable store (DATA-24).
   run could then write another value or none. For such a handler the
   committed outcome comes with the values that the server's run wrote to
   session-scope fields, and the client makes those final in place of its
-  own. A value carries the confidentiality that it has on the server and no
-  integrity, since the client cannot vouch for it in a later event. The
-  client's own run stays in force for changes to a session-scope list, and
-  for the fields too where nothing is returned:
+  own. They come with the outcome also when the rows of the page follow
+  later because another space is in use. A value carries the
+  confidentiality that it has on the server and no integrity, since the
+  client cannot vouch for it in a later event. The client's own run stays
+  in force for changes to a session-scope list, and for the fields too where
+  nothing is returned:
   - The person may not read one of the values on this page, or a later event
     could not restore its confidentiality from the declaration of the field.
   - An outcome policy or the label of the instance can hide the outcome
@@ -823,7 +828,8 @@ server's durable store (DATA-24).
   - One of the values is a pattern reference or names a row of a session-scope
     list, whose rows the client's run creates.
   - The handler belongs to a parent pattern and an embedded child calls it.
-  - The outcome reaches the client without the rows of its frame, or from
+  - The event is on a branch.
+  - The outcome reaches the client without the deltas of its frame, or from
     the receipt of an earlier run.
 
   A session-scope write by a called verb belongs to the tab in the same way.

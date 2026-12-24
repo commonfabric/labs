@@ -4321,7 +4321,7 @@ const local = handler<void, Pin>((_, s) => { s.mark = "local"; });"#,
     let refused = app.settle(without).await.outcome;
     assert!(
         matches!(&refused, Some(Outcome::Refused { reason } | Outcome::Rejected { reason })
-            if reason.class() == ReasonClass::Invalid),
+            if reason.class() == ReasonClass::Unavailable),
         "{refused:?}"
     );
     assert_eq!(show(&app, 0), ["Pinned", "local", "none"]);
@@ -4430,7 +4430,7 @@ export default pattern((s: PatternState<Reader>) => {
     let refused = app.fire(0, click("All")).await.outcome;
     assert!(
         matches!(&refused, Some(Outcome::Refused { reason } | Outcome::Rejected { reason })
-            if reason.class() == ReasonClass::Invalid),
+            if reason.class() == ReasonClass::Unavailable),
         "{refused:?}"
     );
     assert_eq!(copies_and_drafts(&app), (1, 10));

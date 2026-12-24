@@ -724,7 +724,7 @@ impl Transaction<'_, '_> {
             // The value of a field that the browser holds comes with the event.
             let held = host.browser_holds(actor.id, destination.0, plan);
             if supplied.lacks(definition, &next, held) {
-                return Ok(Err(refused(ReasonClass::Invalid)));
+                return Ok(Err(refused(ReasonClass::Unavailable)));
             }
             let written_fields = next.changes.iter().filter_map(|entry| match &entry.change {
                 Change::Set(key, field, _) => Some((key.clone(), *field)),

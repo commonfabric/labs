@@ -1055,6 +1055,7 @@ impl Live {
         let mut origin = DeliveryOrigin::Other;
         let mut session_changed = false;
         let mut returned = vec![];
+        let mut left = None;
         let space = self.core.space_id();
         let mut frames = BTreeMap::new();
         let mut destination = None;
@@ -1638,12 +1639,7 @@ impl Live {
                     let mut mount = controls.lock().expect("live controls");
                     mount.write(edits, None);
                     drop(mount);
-                    if let Some(page) = self.page_of(peer, instance) {
-                        page.lock()
-                            .expect("live controls")
-                            .returned
-                            .extend(returned);
-                    }
+                    left = self.page_of(peer, instance);
                 }
                 outcome
             }
@@ -1655,6 +1651,12 @@ impl Live {
             if issued {
                 origin = DeliveryOrigin::Other;
             }
+        }
+        // The events of rules publish before this outcome, and the browser uses
+        // the values only in the frame with the outcome.
+        if let Some(page) = left {
+            let mut page = page.lock().expect("live controls");
+            page.returned.append(&mut returned);
         }
         self.application
             .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
@@ -3394,9 +3396,8 @@ impl Execution<'_> {
         // An invocation without a page starts with the session values that the
         // instance was created with, or their defaults. Its draft resets, like
         // a mounted editor's, never enter the durable overlay.
-        if matches!(input, Input::Verb(..) | Input::Call(_)) {
-            drop_session_changes(plan, &mut run);
-        }
+        // The same holds for the event of a rule or a response.
+        drop_session_changes(plan, &mut run);
         if let Input::Issue(_, rule, ..) = input
             && let Some((value, label)) =
                 commonfabric_core_exec::firing::returned(plan, rule, &run, &mut labels)?
@@ -3556,7 +3557,7 @@ impl Execution<'_> {
             // The value of a field that the browser holds comes with the event.
             let held = from_tab && live.has_page(peer, id, forwarded.hash);
             if supplied.lacks(&forwarded.plan, &run, held) {
-                return Err(ReasonClass::Invalid);
+                return Err(ReasonClass::Unavailable);
             }
             // The receiver's own policies protect what it stores.
             let (_, display) = recipient.policy.session(&session, 0, &labels)?;
@@ -4007,8 +4008,7 @@ impl Execution<'_> {
                     user = true;
                     policy.partition
                 }
-                // A rule or a response has no session.
-                Scope::PerSession => return Err(ReasonClass::Invalid),
+                Scope::PerSession => return Err(ReasonClass::Policy),
             };
             let id = *k.id.as_bytes();
             // A row of a configured collection or of a person's state carries

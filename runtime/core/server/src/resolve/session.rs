@@ -1189,6 +1189,7 @@ mod visibility_tests {
                 Datum::new(Value::Text("draft".into()), LabelDictionary::new().public()),
             )]
             .into(),
+            spare_values: vec![],
             created_at: 0.,
             owning_row: None,
             arguments: Default::default(),

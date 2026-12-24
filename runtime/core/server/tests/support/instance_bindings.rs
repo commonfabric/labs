@@ -5625,9 +5625,9 @@ export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
             assert_eq!(stored(&app, 1), "free/called", "shown: {shown}: {button}");
         }
 
-        let invalid = |outcome: &Option<Outcome>| {
+        let missing = |outcome: &Option<Outcome>| {
             matches!(outcome, Some(Outcome::Refused { reason } | Outcome::Rejected { reason })
-                if reason.class() == ReasonClass::Invalid)
+                if reason.class() == ReasonClass::Unavailable)
         };
         // The connection drops, and the tab continues with a new session, which
         // starts without the value. The browser sends one that it can read. If
@@ -5635,7 +5635,7 @@ export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
         app.fire(1, click("Copy")).await;
         app.reconnect_at(0, page, at(&paper)).await;
         let copied = app.fire(0, click("Copy")).await.outcome;
-        assert_eq!(invalid(&copied), !shown, "shown: {shown}: {copied:?}");
+        assert_eq!(missing(&copied), !shown, "shown: {shown}: {copied:?}");
         let expected = if shown { "free/called" } else { "free/held" };
         assert_eq!(stored(&app, 1), expected, "shown: {shown}");
 
@@ -5682,7 +5682,7 @@ export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
         assert_eq!(secret(&app), ("private".into(), "".into()));
         app.turn(1, page, at(&paper)).await;
         let stashed = app.fire(1, click("Stash")).await.outcome;
-        assert!(invalid(&stashed), "shown: {shown}: {stashed:?}");
+        assert!(missing(&stashed), "shown: {shown}: {stashed:?}");
         app.turn(1, board, at(&lock)).await;
         assert_eq!(secret(&app), ("private".into(), "".into()));
 
@@ -5705,7 +5705,7 @@ export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
         let mut without = app.submit(2, click("Copy"));
         without.event.as_mut().unwrap().session_values = vec![0; 4];
         let copied = app.settle(without).await.outcome;
-        assert!(invalid(&copied), "shown: {shown}: {copied:?}");
+        assert!(missing(&copied), "shown: {shown}: {copied:?}");
         assert_eq!(stored(&app, 0), before, "shown: {shown}");
         app.fire(2, click("Copy")).await;
         assert_eq!(stored(&app, 0), "free/called", "shown: {shown}");
