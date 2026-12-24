@@ -1046,9 +1046,11 @@ impl Live {
                 } else {
                     self.rule_settled((instance, installed), id, actor, &mut batches)?
                 };
-                let mut failed = |live: &mut Self, cause: &dyn std::fmt::Display| {
+                let failed = |live: &mut Self,
+                              local: &mut Option<&mut LocalScan>,
+                              cause: &dyn std::fmt::Display| {
                     live.report_trigger(instance, installed, id, (actor, full), cause, false);
-                    if let Some(scan) = local.as_mut() {
+                    if let Some(scan) = local {
                         scan.failed.insert(id.0);
                     }
                 };
@@ -1056,7 +1058,7 @@ impl Live {
                     && !crate::exec_core::cursor::check_loads()
                 {
                     if let Err(failure) = outcome {
-                        failed(&mut self, &failure);
+                        failed(&mut self, &mut local, &failure);
                     }
                     continue;
                 }
@@ -1089,7 +1091,7 @@ impl Live {
                     } else {
                         "the rows could not be loaded without the person's own session"
                     };
-                    failed(&mut self, &cause);
+                    failed(&mut self, &mut local, &cause);
                     if period.is_some() {
                         let time = clock(&self);
                         self = self.next_period((instance, id), time, settings)?;
@@ -1119,7 +1121,7 @@ impl Live {
                     Ok(sent) => sent,
                     Err(failure) if period.is_some() => {
                         if failure != Failure::Waiting {
-                            failed(&mut self, &failure);
+                            failed(&mut self, &mut local, &failure);
                         }
                         let time = clock(&self);
                         self = self.next_period((instance, id), time, settings)?;
@@ -1127,7 +1129,7 @@ impl Live {
                     }
                     Err(Failure::Waiting) => continue,
                     Err(failure) => {
-                        failed(&mut self, &failure);
+                        failed(&mut self, &mut local, &failure);
                         // The rows that the query reads decide what it costs.
                         if !checking_withdrawal && matches!(failure, Failure::Bound(..)) {
                             let rule = (instance, installed);
