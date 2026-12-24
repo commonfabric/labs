@@ -343,6 +343,15 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
 
 **Later.**
 
+- _Each part of an outcome has its own label._ `ToolOutcome`
+  (`harness/records/src/tool.rs`) has one label. If a tool answers several
+  requests at once, one private answer can withhold the others, or a provider
+  leaves out the answers whose label differs. The agent then reads "withheld" in
+  place of an answer that it may read (statement 3), and has to ask for it again
+  by itself. An outcome could state a label for each part of its view, and the
+  harness would decide for each part. The conversation gets the limits of the
+  parts that the model was shown. First find the tools that answer several
+  requests at once.
 - _Words that the server can check._ The program in which a person types to a
   connected agent signs the text with the person's own key, and change 9 accepts
   only that as a command. This ends the known gap under [Risks](#risks).
