@@ -75,21 +75,19 @@ fn submit_with_plan(
     prepare: impl FnOnce(&mut ExecutablePlan),
 ) -> Result<Submission, Refusal> {
     let (mut core, instance) = mount_draft(source, prepare);
-    core.submit_with(
-        Gesture {
-            event_type: "cf-input".into(),
-            payload: [(
-                "detail".into(),
-                GesturePayload::Literal(Literal::String {
-                    value: "Milk".into(),
-                }),
-            )]
-            .into(),
-            ..click(instance)
-        },
-        2.,
-        Ok,
-    )
+    core.submit_with(typed(instance, "Milk"), 2., Ok)
+}
+
+fn typed(instance: u32, text: &str) -> Gesture {
+    Gesture {
+        event_type: "cf-input".into(),
+        payload: [(
+            "detail".into(),
+            GesturePayload::Literal(Literal::String { value: text.into() }),
+        )]
+        .into(),
+        ..click(instance)
+    }
 }
 
 fn assert_local_typing(submission: Submission) {
@@ -431,6 +429,46 @@ fn a_bound_verb_receives_a_present_optional_argument() {
         *event.arguments.values().next().unwrap().value,
         Value::Text("Milk".into())
     );
+}
+
+/// This page lacks the text that the button replaces, so only the server can
+/// run the handler, and it needs the draft for that (CLIENT-53). The person who
+/// typed the draft is its author, which does not make it private.
+#[test]
+fn a_save_that_only_the_server_can_run_carries_the_typed_draft() {
+    let source = r#"
+    import {
+      type Default, handler, pattern, type PatternState, type PerSession, UI,
+    } from "@commonfabric/pattern-language";
+    type Draft = { draft: PerSession<string | undefined> };
+    type List = Draft & { saved: Default<string, ""> };
+    const edit = handler<{ detail: { value: string } }, Draft>(({ detail }, s) => {
+        s.draft = detail.value;
+    });
+    const save = handler<void, List>((_, s) => {
+        s.saved = s.draft ?? "No draft";
+        s.draft = undefined;
+    });
+    export const ListView = pattern((s: PatternState<List>) => ({
+        [UI]: <div>
+            <cf-input value={s.draft ?? ""} oncf-input={edit(s)} />
+            <button onClick={save(s)}>Save</button>
+        </div>
+    }));
+    "#;
+    let (mut core, instance) = mount_draft(source, |_| {});
+    let sent = |core: &mut BrowserCore, time| {
+        let gesture = Gesture {
+            binding: 1,
+            ..click(instance)
+        };
+        let event = core.submit(gesture, time).unwrap().event.unwrap();
+        let sent = event.session_values.into_values().map(|v| v.value);
+        sent.collect::<Vec<_>>()
+    };
+    assert_eq!(sent(&mut core, 2.), [Value::Undefined.into()]);
+    core.submit(typed(instance, "Milk"), 3.).unwrap();
+    assert_eq!(sent(&mut core, 4.), [Value::Text("Milk".into()).into()]);
 }
 
 #[test]
