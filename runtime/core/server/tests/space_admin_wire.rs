@@ -6518,11 +6518,9 @@ export const Notes = pattern<State, Output>((s: PatternState<State>) => ({
 "#;
 
 impl Notes {
-    /// `lineage` separates the compilers of tests that run in parallel.
-    async fn install(
-        lineage: u8,
-        older: impl Fn(&mut ExecutablePlan) + Send + Sync + 'static,
-    ) -> Self {
+    /// Starts a server and creates a space without a pattern. `lineage`
+    /// separates the compilers of tests that run in parallel.
+    async fn start(lineage: u8) -> Self {
         use commonfabric_core_compiler::PlanLock;
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
@@ -6535,18 +6533,34 @@ impl Notes {
             SpaceVerb::Grant(person(3), Role::Reader),
         )
         .await;
-        let lineage = [lineage; 32];
-        let name = hex::encode(lineage);
-        other_compiler::select(&name, "0.0.0", older);
-        let mut notes = Self {
+        Self {
             server,
             owner,
             target,
             app: target,
             position: 0,
-            lock: PlanLock::new(name.clone()).unwrap(),
+            lock: PlanLock::new(hex::encode([lineage; 32])).unwrap(),
             _dir: dir,
-        };
+        }
+    }
+
+    async fn install(
+        lineage: u8,
+        older: impl Fn(&mut ExecutablePlan) + Send + Sync + 'static,
+    ) -> Self {
+        Self::install_version(lineage, "0.0.0", older).await
+    }
+
+    /// Installs the plan of a compiler that has `version` and applies `edit`.
+    async fn install_version(
+        lineage: u8,
+        version: &str,
+        edit: impl Fn(&mut ExecutablePlan) + Send + Sync + 'static,
+    ) -> Self {
+        use commonfabric_core_compiler::PlanLock;
+        let mut notes = Self::start(lineage).await;
+        let (target, name) = (notes.target, notes.lock.lineage.clone());
+        other_compiler::select(&name, version, edit);
         let (saved, _) = notes.save(NOTES, options(1, Condition::First)).await;
         other_compiler::clear(&name);
         let SaveResult::Accepted { lock, .. } = saved else {
@@ -6555,7 +6569,7 @@ impl Notes {
         notes.lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
         let args = arguments(
             &[
-                (1, Value::Bytes(lineage.to_vec())),
+                (1, Value::Bytes([lineage; 32].to_vec())),
                 (2, Value::Record(Default::default())),
                 (3, Value::Bool(false)),
             ]
@@ -6582,17 +6596,24 @@ impl Notes {
     }
 
     async fn save(&mut self, source: &str, options: Options) -> (SaveResult, Options) {
-        let source = source
-            .replace("OWNER", &did(&id(1)))
-            .replace("READER", &did(&id(3)));
+        self.save_as(source, LockMode::Update, None, options).await
+    }
+
+    async fn save_as(
+        &mut self,
+        source: &str,
+        lock_mode: LockMode,
+        expected_plan_hash: Option<[u8; 32]>,
+        options: Options,
+    ) -> (SaveResult, Options) {
         let message = SourceMessage::SavePattern {
             request_id: 4,
             space: self.target.0.to_vec(),
-            expected_plan_hash: None,
-            lock_mode: LockMode::Update,
+            expected_plan_hash,
+            lock_mode,
             bundle: SourceBundle {
                 entry: "main.tsx".into(),
-                modules: [("main.tsx".into(), source)].into(),
+                modules: [("main.tsx".into(), people(source))].into(),
                 lock: Some(self.lock.to_json().unwrap().into_bytes()),
             },
         };
@@ -6624,6 +6645,12 @@ impl Notes {
     fn view(&self, name: &str) -> u32 {
         self.lock.views.active[&format!("entry#Notes.{name}")]
     }
+}
+
+fn people(source: &str) -> String {
+    source
+        .replace("OWNER", &did(&id(1)))
+        .replace("READER", &did(&id(3)))
 }
 
 /// The older compiler left only the owner as a reader of each field.
@@ -6714,10 +6741,71 @@ async fn a_save_that_loosens_a_label_in_its_source_is_refused_after_a_runtime_up
             message.starts_with("LoosenedConfidentiality(Field("),
             "{message}"
         );
-        assert!(!message.contains("runtime update"), "{message}");
+        assert!(!message.contains("compiler"), "{message}");
     }
     same.server.stop().await;
     both.server.stop().await;
+}
+
+/// An older compiler, as after a rollback of the server, does not undo what the
+/// newer one tightened.
+#[tokio::test]
+async fn a_save_by_an_older_compiler_keeps_the_labels_of_a_newer_one() {
+    let mut notes = Notes::install_version(87, "1000000", stricter).await;
+    let edited = format!("{NOTES}// edited\n");
+    let message = notes.update(&edited).await.unwrap_err();
+    assert!(
+        message.starts_with("LoosenedConfidentiality(")
+            && message.contains("because a newer compiler made that plan"),
+        "{message}"
+    );
+    notes.server.stop().await;
+}
+
+/// An older compiler wrote the lock of the fixture. It numbers requests by their
+/// order (PLAN-12). A save then gives them names, and its labels are judged as
+/// in other saves.
+#[tokio::test]
+async fn a_runtime_update_of_a_lock_with_numbers_is_no_loosening_by_the_source() {
+    let source = include_str!("fixtures/numbered-lock/main.tsx");
+    let numbered = include_str!("fixtures/numbered-lock/root.lock");
+    let mut notes = Notes::start(88).await;
+    notes.lock = commonfabric_core_compiler::PlanLock::parse(numbered).unwrap();
+    assert!(notes.lock.numbers_sites());
+
+    // A space can start with the source, the lock and the plan of another one.
+    let name = notes.lock.lineage.clone();
+    other_compiler::select(&name, "0.0.0", stricter);
+    let first = || options(1, Condition::First);
+    let start = notes.save_as(source, LockMode::Check, Some([0; 32]), first());
+    let (SaveResult::Mismatch { plan_hash, .. }, _) = start.await else {
+        panic!("the claim does not match")
+    };
+    let start = notes.save_as(source, LockMode::Check, Some(plan_hash), first());
+    let (started, _) = start.await;
+    other_compiler::clear(&name);
+    let SaveResult::Accepted { lock, .. } = started else {
+        panic!("{started:?}")
+    };
+    let stored = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap());
+    assert_eq!(stored.unwrap(), notes.lock);
+
+    let loosened = source.replace(
+        r#"note: Confidential<Default<string, "empty">, Members>"#,
+        r#"note: Default<string, "empty">"#,
+    );
+    assert_ne!(loosened, source);
+    let message = notes.update(&loosened).await.unwrap_err();
+    assert!(
+        message.starts_with("LoosenedConfidentiality(Field(") && !message.contains("compiler"),
+        "{message}"
+    );
+    let changes = notes.update(&format!("{source}// edited\n")).await.unwrap();
+    assert!(
+        changes.iter().any(|c| c.ends_with("(runtime update)")),
+        "{changes:?}"
+    );
+    notes.server.stop().await;
 }
 
 #[tokio::test]
@@ -6812,10 +6900,19 @@ async fn a_value_written_back_before_the_runtime_opens_a_field_stays_closed() {
     notes.server.stop().await;
 }
 
-/// A server from before requests had names in the lock could let a request
-/// continue the row of a removed one. The names in the lock do the same here
-/// (PLAN-12). The state on such a row keeps the readers it had, in later saves
-/// too.
+async fn until_shown(socket: &mut Socket, app: Space, view: u32, value: Value) {
+    let shown = async {
+        while !contains_value(&rows(socket, app, view, None).await, value.clone()) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    let limit = std::time::Duration::from_secs(60);
+    tokio::time::timeout(limit, shown).await.expect("the value");
+}
+
+/// An author can let a request continue the row of a removed one with a rename
+/// in the lock (PLAN-12). The state on such a row keeps the readers it had, in
+/// later saves too.
 #[tokio::test]
 async fn a_request_on_the_row_of_another_one_opens_that_row_to_nobody() {
     use commonfabric_core_compiler::PlanLock;
@@ -6879,12 +6976,10 @@ export const Requests = pattern((s: PatternState<State>) => {{
         };
         let app = (target.0, instance.as_slice().try_into().unwrap());
         invoke_unit(&mut owner, app, "hide", 5).await;
-        while !contains_value(&rows(&mut owner, app, state, None).await, done()) {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        until_shown(&mut owner, app, state, done()).await;
 
-        // The second save runs on the row that the first one left mixed up. The
-        // third gives the request a new key, so that it runs again.
+        // The first save makes the request continue the row. The third gives the
+        // request a new key, so that it runs again.
         let mut lock = lock.replace(first.0, second.0);
         for revision in [1, 2, 3] {
             let request = match revision {
@@ -6919,9 +7014,7 @@ export const Requests = pattern((s: PatternState<State>) => {{
             };
             lock = String::from_utf8(next).unwrap();
             invoke_unit(&mut owner, app, "hide", 8 + revision as u8).await;
-            while !contains_value(&rows(&mut owner, app, state, None).await, done()) {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
+            until_shown(&mut owner, app, state, done()).await;
         }
         // The new run has a row of its own, with the label of its own input.
         let mut reader = server.connect(3).await;

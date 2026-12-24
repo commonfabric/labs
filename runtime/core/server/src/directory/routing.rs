@@ -2181,6 +2181,7 @@ impl Shared {
                 return Ok(None);
             };
             let mut bundles = Vec::new();
+            let mut replaced = BTreeSet::new();
             for event in events {
                 if event.target == b"CF/branch/save/1"
                     && let Some(input) = event.arguments.get(1)
@@ -2189,7 +2190,9 @@ impl Shared {
                 {
                     // A later save of the same lineage replaces a version that
                     // the merge itself compiles, so it needs no other basis.
-                    let installed = live.replaced(bundle.lock.as_deref(), u64::MAX)?;
+                    let installed = live
+                        .replaced(bundle.lock.as_deref(), u64::MAX)?
+                        .filter(|version| replaced.insert(version.plan.header.lineage));
                     bundles.push((bundle, installed));
                 }
             }
@@ -2240,11 +2243,23 @@ impl Shared {
                 return Ok(None);
             }
         }
-        let base = options
-            .branch
-            .and_then(|id| live.branch(peer, id))
-            .map_or(u64::MAX, |view| view.base_batch);
-        let installed = live.replaced(bundle.lock.as_deref(), base)?;
+        let branch = options.branch.and_then(|id| live.branch(peer, id));
+        let base = branch.as_ref().map_or(u64::MAX, |view| view.base_batch);
+        let mut installed = live.replaced(bundle.lock.as_deref(), base)?;
+        // A version that the branch saved itself is replaced without a basis.
+        if let (Some(version), Some(view)) = (&installed, branch)
+            && super::branch::Image::load(live, view)
+                .ok()
+                .and_then(|image| {
+                    image
+                        .version(version.plan.header.lineage)?
+                        .executable
+                        .clone()
+                })
+                .is_some()
+        {
+            installed = None;
+        }
         let claim = expected_plan_hash.is_some();
         let save =
             super::source::Save::new(live, peer, bundle, *lock_mode, claim, options, installed);

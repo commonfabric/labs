@@ -1209,7 +1209,8 @@ fn a_save_accepts_a_label_that_only_the_compiler_loosened() {
     };
 
     // Without the recompiled plan, or with that of another bundle, the
-    // installed plan is the only basis.
+    // installed plan is the only basis. A recompiled plan that is as strict
+    // shows that the source loosened the label.
     for recompiled in [None, Some(([0; 32], &loose)), Some((bundle, &strict))] {
         for request in [check, next] {
             let refusal = match save_over(&mut s, request, &loose, recompiled) {

@@ -309,8 +309,8 @@ impl Reply<'_> {
             return self.diagnostic(
                 "upgrade",
                 format!(
-                    "{error:?}. The label was compared with the installed plan, because {why}, \
-                     so a runtime update may have loosened it."
+                    "{error:?}. The label was compared with the installed plan, because {why}. \
+                     The compiler and not the source may have loosened it."
                 ),
             );
         }
@@ -495,10 +495,19 @@ pub(crate) struct Compilations {
     pub branch_len: Option<usize>,
     pub(super) replays: std::collections::BTreeMap<[u8; 32], Compilation>,
 
-    /// Sources of installed versions, compiled again, by bundle hash. `None`
-    /// stands for one that this compiler cannot finish.
-    recompiled: std::collections::BTreeMap<[u8; 32], Option<(CompileRequest, CompileResponse)>>,
+    /// Sources of installed versions, compiled again, by bundle hash, or why
+    /// there is no such compile.
+    recompiled:
+        std::collections::BTreeMap<[u8; 32], Result<(CompileRequest, CompileResponse), Unjudged>>,
 }
+
+/// Why only the installed plan judged a label. The reason is absent where the
+/// compiler cannot have loosened it.
+type Unjudged = Option<&'static str>;
+
+const FAILED: &str = "its source no longer compiles";
+const NEWER: &str = "a newer compiler made that plan";
+const UNKNOWN: &str = "that plan is not known to come from its source";
 
 pub(crate) enum Work {
     Save(Box<Result<Save, CompileError>>),
@@ -518,27 +527,32 @@ pub(crate) struct Installed {
 }
 
 impl Installed {
-    /// Returns true if the comparison with the compiled candidate can depend on
+    /// Returns `Ok` if the comparison with the compiled candidate can depend on
     /// what its compiler makes of the installed source (LIFE-96). That needs a
     /// label that differs, and a compiler newer than the one that is known to
     /// have made the installed plan from this source. An older one would undo
     /// what the newer one tightened.
-    fn needs_basis(&self, candidate: &CompileResponse) -> bool {
+    fn needs_basis(&self, candidate: &CompileResponse) -> Result<(), Unjudged> {
         let CompileResponse::Analyzed {
             executable: Some(compiled),
             ..
         } = candidate
         else {
-            return false;
+            return Err(None);
         };
         let bytes = [compiled.plan_bytes.as_slice(), &compiled.debug_frame].concat();
-        let Ok(candidate) = decode_plan(&bytes) else {
-            return false;
-        };
-        candidate
-            .debug
-            .is_some_and(|debug| is_older(&self.source.compiler_version, &debug.compiler_version))
-            && labels_differ(&self.plan, &candidate.executable)
+        let candidate = decode_plan(&bytes).map_err(|_| None)?;
+        let version = candidate.debug.ok_or(None)?.compiler_version;
+        let installed = &self.source.compiler_version;
+        if *installed == version || !labels_differ(&self.plan, &candidate.executable) {
+            Err(None)
+        } else if is_older(installed, &version) {
+            Ok(())
+        } else if is_older(&version, installed) {
+            Err(Some(NEWER))
+        } else {
+            Err(Some(UNKNOWN))
+        }
     }
 }
 
@@ -623,15 +637,8 @@ impl Save {
 
     /// Compiles the source. Requests, children and other calls that the lock
     /// only numbers first get their names from the source that the lock was made
-    /// from. The `fetch` calls of a handler have no names and keep their
-    /// numbers. `earlier` receives the compile of that source. Its plan has the
-    /// numbers of the stored lock.
-    async fn compile(
-        self,
-        pool: &CompilePool,
-        peer: &Peer,
-        earlier: &mut Option<(CompileRequest, CompileResponse)>,
-    ) -> Compilation {
+    /// from.
+    async fn compile(self, pool: &CompilePool, peer: &Peer) -> Compilation {
         let Self {
             mut request,
             stored,
@@ -651,19 +658,16 @@ impl Save {
         }
         stored.lock_mode = LockMode::NameSites;
         match run(stored).await {
-            Ok(compiled) => {
-                let CompileResponse::Analyzed {
+            Ok((
+                _,
+                CompileResponse::Analyzed {
                     executable: Some(plan),
                     ..
-                } = &compiled.1
-                else {
-                    return run(request).await;
-                };
-                lock.take_site_names(&before, &plan.updated_lock, &request.edits);
-                *earlier = Some(compiled);
-            }
+                },
+            )) => lock.take_site_names(&before, &plan.updated_lock, &request.edits),
             // An old source can fail with this compiler or exceed a new limit.
             // The author then decides which site continues which number.
+            Ok(_) => return run(request).await,
             Err(error) if no_longer_compiles(&error) => return run(request).await,
             Err(error) => return Err(error),
         }
@@ -755,7 +759,7 @@ impl Work {
                         Err(error) => Err(error),
                     };
                     let result = match result {
-                        Ok(compiled) => results.judge(compiled, installed, None, pool, peer).await,
+                        Ok(compiled) => results.judge(compiled, installed, pool, peer).await,
                         Err(error) => Err(error),
                     };
                     results.replays.insert(hash.0, result);
@@ -769,20 +773,17 @@ impl Work {
 impl Compilations {
     async fn save(&mut self, mut save: Save, pool: &CompilePool, peer: &Peer) -> Compilation {
         let installed = save.installed.take();
-        let mut earlier = None;
-        let compiled = save.compile(pool, peer, &mut earlier).await?;
-        self.judge(compiled, installed, earlier, pool, peer).await
+        let compiled = save.compile(pool, peer).await?;
+        self.judge(compiled, installed, pool, peer).await
     }
 
     /// Compiles the installed source again where the comparison with
-    /// `compiled` can depend on it. `earlier` is a compile of a stored source
-    /// that the save already needed. If the server has no capacity, the save
+    /// `compiled` can depend on it. If the server has no capacity, the save
     /// fails and the owner can send it again.
     async fn judge(
         &mut self,
         (request, response): (CompileRequest, CompileResponse),
         installed: Option<Installed>,
-        earlier: Option<(CompileRequest, CompileResponse)>,
         pool: &CompilePool,
         peer: &Peer,
     ) -> Compilation {
@@ -790,41 +791,29 @@ impl Compilations {
             return Ok((request, response));
         };
         // This decodes a whole plan.
-        let compare = move || {
-            let source = installed.needs_basis(&response).then_some(installed.source);
-            (response, source)
-        };
-        let (response, source) = tokio::task::spawn_blocking(compare)
+        let compare = move || (installed.needs_basis(&response), response, installed.source);
+        let (needed, response, source) = tokio::task::spawn_blocking(compare)
             .await
             .map_err(|_| CompileError::CompilerFailed)?;
-        if let Some(source) = source
-            && let Ok(again) = crate::source::stored_request(&source)
-        {
-            let same = |(request, _): &(CompileRequest, CompileResponse)| {
-                (&request.entry, &request.modules, &request.lock)
-                    == (&again.entry, &again.modules, &again.lock)
-            };
-            let recompiled = match earlier.filter(same) {
-                Some(earlier) => Some(earlier),
-                None => match wait(submit(pool, peer, &again)).await {
-                    Err(error) if no_longer_compiles(&error) => None,
-                    result => Some(result?),
-                },
-            };
-            self.recompiled.insert(source.bundle_hash, recompiled);
-        }
+        let recompiled = match (needed, crate::source::stored_request(&source)) {
+            (Err(why), _) => Err(why),
+            (Ok(()), Err(_)) => Err(Some(FAILED)),
+            (Ok(()), Ok(again)) => match wait(submit(pool, peer, &again)).await {
+                Err(error) if no_longer_compiles(&error) => Err(Some(FAILED)),
+                result => Ok(result?),
+            },
+        };
+        self.recompiled.insert(source.bundle_hash, recompiled);
         Ok((request, response))
     }
 
-    /// The plan that this compiler makes of an installed bundle. Returns the
-    /// reason where there is none.
-    fn basis(&self, bundle: Option<[u8; 32]>) -> Result<Prepared, &'static str> {
-        const FAILED: &str = "its source no longer compiles";
+    /// The plan that this compiler makes of an installed bundle.
+    fn basis(&self, bundle: Option<[u8; 32]>) -> Result<Prepared, Unjudged> {
         let (request, response) = bundle
             .and_then(|hash| self.recompiled.get(&hash))
-            .ok_or("no older compiler is known to have made that plan from its source")?
+            .ok_or(Some(UNKNOWN))?
             .as_ref()
-            .ok_or(FAILED)?;
+            .map_err(|why| *why)?;
         let CompileResponse::Analyzed {
             lineage,
             analysis,
@@ -832,12 +821,12 @@ impl Compilations {
             ..
         } = checked_response(response.clone())
         else {
-            return Err(FAILED);
+            return Err(Some(FAILED));
         };
         let compiled = NativeEmitter
             .emit(request, &lineage, &analysis, executable)
-            .map_err(|_| FAILED)?;
-        Prepared::new(request, compiled).map_err(|_| FAILED)
+            .map_err(|_| Some(FAILED))?;
+        Prepared::new(request, compiled).map_err(|_| Some(FAILED))
     }
 }
 
@@ -860,25 +849,19 @@ export const App = pattern((s: PatternState<{title: string}>) => ({title: s.titl
     let (works, fails, exceeds, unknown) = ([1; 32], [2; 32], [3; 32], [4; 32]);
     let results = Compilations {
         recompiled: [
-            (works, Some(compiled(pattern))),
-            (fails, Some(compiled("export const App = missing();"))),
-            (exceeds, None),
+            (works, Ok(compiled(pattern))),
+            (fails, Ok(compiled("export const App = missing();"))),
+            (exceeds, Err(Some(FAILED))),
         ]
         .into(),
         ..Default::default()
     };
     assert!(results.basis(Some(works)).is_ok());
     for bundle in [fails, exceeds] {
-        assert_eq!(
-            results.basis(Some(bundle)).err(),
-            Some("its source no longer compiles")
-        );
+        assert_eq!(results.basis(Some(bundle)).err(), Some(Some(FAILED)));
     }
     for bundle in [Some(unknown), None] {
-        assert_eq!(
-            results.basis(bundle).err(),
-            Some("no older compiler is known to have made that plan from its source")
-        );
+        assert_eq!(results.basis(bundle).err(), Some(Some(UNKNOWN)));
     }
 }
 
@@ -1235,7 +1218,7 @@ impl Live {
             .and_then(|image| image.version(lineage))
             .is_some_and(|version| version.executable.is_some())
         {
-            Err("an earlier save on this branch installed it")
+            Err(None)
         } else {
             compilations.basis(bundle)
         };
@@ -1289,7 +1272,7 @@ impl Live {
                 .collect(),
             refusal: None,
         };
-        let unjudged = basis.as_ref().err().copied();
+        let unjudged = basis.as_ref().err().copied().flatten();
         let saved = match result {
             Ok(core::SaveResult::Checked(check)) => {
                 reply.options.report = Some(report(check.changes, check.by_runtime));

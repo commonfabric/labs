@@ -223,11 +223,11 @@ source with the plan.
 - **LIFE-96.** Where a save brings new source, LIFE-12 refuses what the
   source loosens and not what only the compiler loosened. This covers
   labels, writers, required gestures, and integrity floors. The new plan is
-  compared with the plan the space runs. Where a relation or one of its
-  fields is looser in the new plan, the server compiles the stored bundle
-  again with its stored lock, and compares the new plan with that result.
-  The relation is accepted where neither it nor a field that both plans
-  have is looser than there. One relation and its fields are always judged
+  compared with the plan the space runs. Where a label differs between the
+  two, the server also compiles the stored bundle again with its stored
+  lock. A relation that is looser in the new plan, or has a looser field, is
+  then compared with that result, and is accepted where neither it nor a
+  field that both plans have is looser than there. One relation and its fields are always judged
   against one plan, because a compiler may move a restriction from a field
   to its relation, or replace a limit on readers by a limit on writers.
 
@@ -237,10 +237,15 @@ source with the plan.
   higher than the one that the plan's source record names (PLAN-96). An
   older compiler, as after a rollback, would undo what the newer one
   tightened. The result must also pass the other checks of LIFE-12. In
-  every other case the plan the space runs is the only basis. Where there
-  is no result to compare with, for example because the stored bundle no
-  longer compiles, the refusal gives the reason. The server takes the
-  bundle from its own record and never from the client.
+  every other case the plan the space runs is the only basis. The refusal of
+  a looser label says so where the stored bundle no longer compiles, where a
+  newer compiler made the installed plan, and where that plan is not known
+  to come from the stored bundle. The server takes the bundle from its own
+  record and never from the client.
+
+  This holds for the saves that owners send. A server installs the patterns
+  it ships, and the releases of a follow, against the plan the space runs
+  alone.
 
   Which rows need work follows from the plan the space runs alone, so a
   label that the compiler tightened still needs its rows rewritten. A
@@ -249,7 +254,7 @@ source with the plan.
   computes the field's next value from such a value is refused, because the
   result has a label that the field no longer allows. A check, a rehearsal
   on a branch, and a merge decide as the save does, and the report of a
-  check or a rehearsal marks the changes that the compiler made.
+  check or a rehearsal marks each change of a label that the compiler made.
 - **LIFE-97.** A release brings its plan and its bundle separately, so its
   statement does not show that one came from the other. Where a space keeps
   the bundle of a release it installed (FOLLOW-26), the server compiles
@@ -1053,7 +1058,9 @@ an outcome, a retry key, and a place in the batch log
   declaration, and a field whose stored value carries a label of its own is
   not. A save whose source loosens a label is refused, whether or not the
   compiler also changed it. Where that build gave a looser label, a save
-  that would tighten it is refused until its rows can be rewritten. A
+  that would tighten it is refused until its rows can be rewritten. Where a
+  newer compiler gave a stricter label, a save by an older one keeps it. A
+  stored lock that numbers its requests (PLAN-12) changes none of this. A
   release that an owner has taken over is judged in the same way once a
   server got its plan from its bundle, and against the installed plan alone
   before.
