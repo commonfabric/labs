@@ -21,25 +21,25 @@ fn contract_shape(t: &Ty) -> String {
                         })
                         .collect::<Vec<_>>();
                     wrappers.sort();
-                    format!("{n:?}:{wrappers:?}{}", contract_shape(&f.ty))
+                    format!("{}:{}{}", quoted(n), list(&wrappers), contract_shape(&f.ty))
                 })
                 .collect::<Vec<_>>();
             format!("{{{}}}", parts.join(","))
         }
         Ty::AnyOf(items) => format!(
-            "any{:?}",
-            items.iter().map(contract_shape).collect::<Vec<_>>()
+            "any{}",
+            list(&items.iter().map(contract_shape).collect::<Vec<_>>())
         ),
         Ty::Tuple(items) => format!(
-            "tuple{:?}",
-            items.iter().map(contract_shape).collect::<Vec<_>>()
+            "tuple{}",
+            list(&items.iter().map(contract_shape).collect::<Vec<_>>())
         ),
         Ty::Literal(s) => format!("literal{:?}", s.index_key()),
         Ty::Numeric(n) => format!("number{n}"),
         Ty::Boolean(b) => b.to_string(),
         Ty::Function(args, result, effect) => format!(
-            "function({:?},{})->{}",
-            args.iter().map(contract_shape).collect::<Vec<_>>(),
+            "function({},{})->{}",
+            list(&args.iter().map(contract_shape).collect::<Vec<_>>()),
             *effect != crate::types::Effect::PURE,
             contract_shape(result)
         ),
@@ -58,6 +58,19 @@ pub(super) fn contract_input(name: &str) -> ExportFieldId {
     use sha2::{Digest, Sha256};
     let hash = Sha256::digest(name.as_bytes());
     ExportFieldId(u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]))
+}
+
+/// Quotes as JSON, whose escapes, unlike `Debug`'s, do not depend on the
+/// toolchain's Unicode tables. The two agree for text without control or
+/// unassigned characters.
+fn quoted(text: &str) -> String {
+    serde_json::Value::String(text.into()).to_string()
+}
+
+/// Lists quoted items in the layout of `Debug` for a list of strings.
+fn list(items: &[String]) -> String {
+    let items: Vec<_> = items.iter().map(|item| quoted(item)).collect();
+    format!("[{}]", items.join(", "))
 }
 
 fn contract_path(input: Option<&Ty>, output: &Ty) -> String {
@@ -563,7 +576,7 @@ impl<'a> Lower<'a, '_> {
         interface: InterfaceId,
         verb: VerbId,
         event: Value,
-    ) {
+    ) -> Result<()> {
         let sink = self.sink(
             f,
             span,
@@ -571,7 +584,7 @@ impl<'a> Lower<'a, '_> {
             event.trace,
             &RelationPolicies::default(),
             None,
-        );
+        )?;
         sink.dynamic = true;
         sink.destination = member.trace;
         f.effect(Operation::SendMember {
@@ -580,6 +593,7 @@ impl<'a> Lower<'a, '_> {
             verb,
             event: event.id,
         });
+        Ok(())
     }
 }
 
@@ -594,4 +608,49 @@ fn a_presentation_does_not_change_the_contract_identity() {
         contract_path(Some(&original), &Ty::Record(fields.into())),
         path
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shape(name: &str) -> String {
+        contract_shape(&Ty::record([(name, Ty::Number)]))
+    }
+
+    #[test]
+    fn contract_shapes_quote_names_whatever_the_toolchain() {
+        // Ordinary names keep the shape, and so the contract ID, they had
+        // when names were quoted with `Debug`.
+        let number = contract_shape(&Ty::Number);
+        assert_eq!(shape("count"), format!("{{{:?}:[]{number}}}", "count"));
+        assert_eq!(shape("é\"\\"), format!("{{{:?}:[]{number}}}", "é\"\\"));
+        // U+0558 is unassigned before Unicode 18. It stays unescaped, and a
+        // control character takes JSON's escape.
+        assert_eq!(shape("a\u{558}"), format!("{{\"a\u{558}\":[]{number}}}"));
+        assert_eq!(shape("a\u{1}"), format!("{{\"a\\u0001\":[]{number}}}"));
+    }
+
+    #[test]
+    fn function_shapes_quote_arguments_whatever_the_toolchain() {
+        let function = |name| {
+            let args = Rc::new(vec![Ty::record([(name, Ty::Number)])]);
+            contract_shape(&Ty::Function(
+                args,
+                Rc::new(Ty::Number),
+                crate::types::Effect::PURE,
+            ))
+        };
+        let number = contract_shape(&Ty::Number);
+        assert_eq!(
+            function("count"),
+            format!("function({:?},false)->{number}", [shape("count")])
+        );
+        // The argument's shape is quoted again. U+0378 is unassigned, and
+        // stays unescaped.
+        assert_eq!(
+            function("a\u{378}"),
+            format!("function([\"{{\\\"a\u{378}\\\":[]{number}}}\"],false)->{number}")
+        );
+    }
 }

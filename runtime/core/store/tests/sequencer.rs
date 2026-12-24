@@ -12,7 +12,7 @@ use commonfabric_core_ir::plan::{
 };
 use commonfabric_core_store::schema::outcome::ReasonClass;
 use commonfabric_core_store::{
-    binding::{Error, ReferenceLabels, Result, Row, RowLabels, Store},
+    binding::{Error, ReferenceLabels, Result, Row, RowLabels, Store, WAL_BATCH_FRAMES},
     events::PrincipalId,
     instances::Labeled,
     log::{
@@ -1425,11 +1425,11 @@ fn branch_declarations_follow_local_installs_and_external_replacements() -> Resu
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("declarations");
     let mut store = Store::open(&path)?;
-    assert!(store.retained_declarations()?.is_empty());
+    assert!(store.retained_declarations()?.plans.is_empty());
     let mut installed = plan();
     store.install_plan(&installed)?;
     assert_eq!(
-        store.retained_declarations()?[0].relations,
+        store.retained_declarations()?.plans[0].relations,
         installed.relations
     );
 
@@ -1450,7 +1450,7 @@ fn branch_declarations_follow_local_installs_and_external_replacements() -> Resu
         [executable_hash(&installed)?.0],
     )?;
     assert_eq!(
-        store.retained_declarations()?[0].relations,
+        store.retained_declarations()?.plans[0].relations,
         installed.relations
     );
     Ok(())
@@ -1527,6 +1527,47 @@ fn position_reads_reject_a_stale_generation_after_restore() {
 }
 
 #[test]
+fn an_intact_plan_that_no_longer_decodes_keeps_its_lineage() -> Result<()> {
+    use commonfabric_core_ir::{
+        bundle::content_hash,
+        plan::{PlanHash, encode_executable},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("space");
+    let original = plan();
+    let hash = executable_hash(&original)?;
+    let lineage = original.header.lineage;
+    let mut store = Store::open(&path)?;
+    store.install_plan(&original)?;
+    drop(store);
+
+    // The bytes match their hash, and this build does not know their form.
+    let mut bytes = encode_executable(&original)?;
+    bytes.push(0);
+    let both = [(hash, lineage), (PlanHash(content_hash(&bytes)), lineage)];
+    let other = LineageId([9; 32]);
+    for names_its_lineage in [true, false] {
+        if !names_its_lineage {
+            bytes[0] ^= 1;
+        }
+        Connection::open(&path)?.execute(
+            "INSERT INTO plans (hash, executable) VALUES (?, ?)",
+            (content_hash(&bytes), &bytes),
+        )?;
+        let store = Store::open(&path)?;
+        assert_eq!(store.retained_lineages()?, both);
+        let declared = store.retained_declarations()?;
+        assert!(!declared.complete(lineage));
+        assert_eq!(declared.complete(other), names_its_lineage);
+        assert_eq!(declared.plans.len(), 1);
+        assert_eq!(declared.plans[0].relations, original.relations);
+        assert!(matches!(store.retained_plans(), Err(Error::Plan(_))));
+    }
+    Ok(())
+}
+
+#[test]
 fn installation_and_replay_refuse_conflicting_retained_bytes() -> Result<()> {
     use commonfabric_core_ir::{bundle::content_hash, plan::encode_executable};
     use commonfabric_core_store::binding::SourceBundleRecord;
@@ -1586,7 +1627,8 @@ fn installation_and_replay_refuse_conflicting_retained_bytes() -> Result<()> {
     ));
     drop(destination);
     let mut destination = Store::open(&path)?;
-    assert_eq!(destination.retained_plan_bytes()?, [(hash, conflict)]);
+    assert!(destination.retained_lineages().is_err());
+    assert_eq!(destination.read(|s| s.plan_bytes(hash))?, Some(conflict));
     assert!(rows(&destination)[&RELATION].is_empty());
     assert!(
         destination
@@ -3732,6 +3774,27 @@ fn t_store_25_text_history_and_positions_share_the_commit_and_replay() {
             Ok(())
         })
         .unwrap();
+}
+
+/// The index holds no event that has an outcome, so its creation writes a few
+/// pages, however large the table is.
+#[test]
+fn a_store_with_many_events_gets_the_index_of_waiting_events_when_it_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    drop(Store::open(&path).unwrap());
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch(
+        "DROP INDEX waiting_batch;
+         WITH RECURSIVE number(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM number WHERE n < 5000)
+         INSERT INTO events SELECT n, zeroblob(32), zeroblob(1000), NULL, 1, x'00' FROM number;",
+    )
+    .unwrap();
+    let count = |sql: &str| old.query_row(sql, [], |row| row.get::<_, i32>(0)).unwrap();
+    assert!(count("SELECT page_count FROM pragma_page_count") > 2 * WAL_BATCH_FRAMES);
+    drop(Store::open(&path).unwrap());
+    let index = "SELECT count(*) FROM sqlite_schema WHERE name = 'waiting_batch'";
+    assert_eq!(count(index), 1);
 }
 
 #[path = "sequencer/bulk.rs"]

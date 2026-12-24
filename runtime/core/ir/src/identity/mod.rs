@@ -67,7 +67,7 @@ impl FromStr for Id {
             return Err(InvalidId);
         }
         let mut bytes = [0; 32];
-        for (output, input) in bytes.iter_mut().zip(body.chunks_exact(2)) {
+        for (output, input) in bytes.iter_mut().zip(body.as_chunks::<2>().0) {
             *output = (hex(input[0])? << 4) | hex(input[1])?;
         }
         Ok(Self(bytes))
@@ -289,6 +289,14 @@ fn text(units: &[u16], out: &mut impl FnMut(&[u8])) {
     }
 }
 
+/// The canonical bytes of a key. Two keys have the same bytes only if they
+/// are equal, and no key's bytes begin with another's.
+pub fn key_bytes(key: &IdentityKey<'_>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    encode_key(key, &mut |part| bytes.extend_from_slice(part));
+    bytes
+}
+
 fn encode_key(key: &IdentityKey<'_>, out: &mut impl FnMut(&[u8])) {
     let IdentityKey::Tuple(keys) = key else {
         return encode_scalar_key(key, out);
@@ -368,6 +376,12 @@ fn encode_scalar_key(key: &IdentityKey<'_>, out: &mut impl FnMut(&[u8])) {
             out(&days.to_be_bytes());
         }
     }
+}
+
+/// Computes a blob address over the exact bytes supplied.
+pub fn content_hash(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    Sha256::digest(bytes).into()
 }
 
 /// The canonical principal text is public and independent of the space mint.

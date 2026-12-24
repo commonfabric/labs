@@ -12,8 +12,8 @@ use commonfabric_core_identity::{
 use commonfabric_core_protocol::{outcome::Value, space::arguments};
 
 use crate::{
-    Address, Client, Credentials, Delivery, Entity, Failure, Id, Json, Read, Result, at, fixed,
-    json, now, parse_lenient, space, usage,
+    Address, Client, Credentials, Delivery, Described, Entity, Failure, Id, Json, Read, Result, at,
+    fixed, json, now, parse_lenient, read::not_found, space, usage,
 };
 pub use commonfabric_core_protocol::admin::{Apply, Audience, Mode, Settings};
 
@@ -130,10 +130,7 @@ fn release(row: &Json, options: &Publish) -> Result<Action> {
         plan: fixed(field(row, "2")?)?,
         revision: row["3"].as_u64().ok_or("Missing revision")?,
         lock: fixed(field(row, "7")?)?,
-        subplans: hashes
-            .chunks_exact(32)
-            .map(|h| h.try_into().unwrap())
-            .collect(),
+        subplans: hashes.as_chunks::<32>().0.to_vec(),
         bundle: if options.offer_source {
             Some(fixed(field(row, "5")?)?)
         } else {
@@ -407,6 +404,34 @@ impl Client {
     pub async fn root_instance(&mut self, base: &Address, lineage: Id) -> Result<Option<Json>> {
         self.find_catalog_row(base, "instances", lineage, |row| row["6"] == true)
             .await
+    }
+
+    /// Finds the instance of the lineage whose plan the server supplies. The
+    /// lineage alone does not say who supplies a plan.
+    pub async fn supplied_instance(
+        &mut self,
+        base: &Address,
+        lineage: Id,
+    ) -> Result<Option<(Address, Described)>> {
+        let listed = std::sync::Mutex::new(vec![]);
+        self.find_catalog_row(base, "instances", lineage, |row| {
+            listed.lock().unwrap().push(row["1"].clone());
+            false
+        })
+        .await?;
+        for id in listed.into_inner()? {
+            let id = fixed(id.as_str().ok_or("Missing instance")?)?;
+            let address = at(base, Entity::Row(id), vec![])?;
+            let described = match self.describe_labeled(&address).await {
+                // An instance can be removed after it was listed.
+                Err(e) if not_found(&*e) => continue,
+                described => described?,
+            };
+            if described.system && described.lineage.0 == lineage {
+                return Ok(Some((address, described)));
+            }
+        }
+        Ok(None)
     }
 
     async fn find_catalog_row(

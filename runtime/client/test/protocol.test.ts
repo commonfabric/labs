@@ -14,11 +14,8 @@ import {
 } from "../src/mod.ts";
 
 import { FrameWriter } from "../src/protocol/binary.ts";
-import {
-  limits,
-  readResponse,
-  writeResponse,
-} from "../src/protocol/outcome.ts";
+import { limits } from "../src/protocol/limits.ts";
+import { readResponse, writeResponse } from "../src/protocol/outcome.ts";
 import * as abi from "../../core/abi/browser-codec.ts";
 
 describe("protocol", () => {
@@ -438,8 +435,6 @@ describe("protocol", () => {
           "--locked",
           "--offline",
           "-q",
-          "-p",
-          "commonfabric-core-abi",
           "--example",
           "browser_vectors",
           "--",
@@ -576,6 +571,25 @@ describe("protocol", () => {
   });
 });
 
+describe("CLIENT-7", () => {
+  it("subscribes with the values of the tab", () => {
+    const message = {
+      kind: "subscribe" as const,
+      subId: 1,
+      requestId: 2,
+      space: "0100",
+      instance: "0080",
+      view: 0,
+      parameters: new Uint8Array(),
+      window: { cursor: new Uint8Array(), count: 10 },
+      heldPlanHashes: [],
+      includeChanges: false,
+      sessionValues: Uint8Array.of(0, 0xff),
+    };
+    expect(decodeClientMessage(encodeMessage(message))).toEqual(message);
+  });
+});
+
 describe("CLIENT-88", () => {
   it("subscribes to a space without naming an instance", () => {
     const message = {
@@ -604,6 +618,26 @@ describe("DATA-89", () => {
     for (const event of [message, { ...message, instance: "0300" }]) {
       expect(decodeClientMessage(encodeMessage(event))).toEqual(event);
     }
+  });
+});
+
+describe("browserCoreCodec.decodeSubmit", () => {
+  it("gives the message of a handler that refused in the browser", () => {
+    const write = new FrameWriter("payload");
+    write.u32(0);
+    write.u32(1);
+    write.u8(11);
+    write.text("The list is full.");
+    write.u8(0);
+    const { changes, event } = abi.browserCoreCodec.decodeSubmit(
+      write.finish(),
+    );
+    expect(event).toBeUndefined();
+    expect(changes).toEqual([{
+      kind: "Refused",
+      event: undefined,
+      reason: { class: "handler", detail: "The list is full." },
+    }]);
   });
 });
 
@@ -636,9 +670,10 @@ describe("browserCoreCodec.encodeGesture", () => {
     }
   });
 
-  it("sorts record Map entries in ascending field order", () => {
+  it("sorts record Map entries and appends the number of new baselines", () => {
     const encoded = abi.browserCoreCodec.encodeGesture(
       gesture({ rec: new Map([[3, "b"], [1, "a"]]) }),
+      2,
     );
     const reader = new FrameReader(encoded);
     expect(reader.u8()).toBe(0);
@@ -652,6 +687,7 @@ describe("browserCoreCodec.encodeGesture", () => {
     expect(reader.u32()).toBe(2);
     expect([reader.u32(), reader.u8(), reader.text()]).toEqual([1, 4, "a"]);
     expect([reader.u32(), reader.u8(), reader.text()]).toEqual([3, 4, "b"]);
+    expect(reader.u32()).toBe(2);
     reader.end();
   });
 });

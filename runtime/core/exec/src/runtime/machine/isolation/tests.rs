@@ -92,6 +92,41 @@ fn a_failed_statement_makes_only_the_variables_unavailable_that_it_can_change() 
     }
 }
 
+/// A failure inside a loop ends there if the loop goes on in the same way
+/// without it. Where a jump depends on the failed value, everything that the
+/// loop can change is unavailable, or the result where the jump is a `return`.
+#[test]
+fn a_failure_in_a_loop_reaches_what_its_jumps_decide() {
+    let start = "let n = 1; let kept = 3; let i = 0;";
+    let assigns = r#"if (i === 1) continue; if (first(text) === "f") n = 2;"#;
+    let breaks = r#"if (first(text) === "f") break; n = 2;"#;
+    let skips = r#"if (first(text) === "f") continue; n = 2;"#;
+    let returns = r#"if (first(text) === "f") return 7;"#;
+    for (step, shown, good, bad) in [
+        (assigns, "n", 2, None),
+        (assigns, "i", 2, Some(2)),
+        (assigns, "kept", 3, Some(3)),
+        (breaks, "n", 1, None),
+        (breaks, "i", 1, None),
+        (breaks, "kept", 3, Some(3)),
+        (skips, "n", 1, None),
+        (skips, "kept", 3, Some(3)),
+        (returns, "kept", 7, None),
+    ] {
+        let number = |n: i32| Value::Number(Number::new(n.into()));
+        let failed = Value::Reason(UnavailableReason::Error);
+        for body in [
+            format!("{start} while (i < 2) {{ i = i + 1; {step} }} return {shown};"),
+            format!("{start} do {{ i = i + 1; {step} }} while (i < 2); return {shown};"),
+            format!("{start} for (; i < 2; ) {{ i = i + 1; {step} }} return {shown};"),
+        ] {
+            assert_eq!(run(&body, "fig"), number(good), "{body}");
+            let bad = bad.map_or(failed.clone(), number);
+            assert_eq!(run(&body, ""), bad, "{body}");
+        }
+    }
+}
+
 /// The types that the tests below use, added to a compiled plan.
 struct Types {
     plan: ExecutablePlan,

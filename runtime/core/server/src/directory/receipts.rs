@@ -249,10 +249,14 @@ impl super::Directory {
                     let Some(events) = Branch::receipt_events(s, actor, id)? else {
                         return Ok(JournalRead::Changed);
                     };
-                    Ok(JournalRead::Resolved(
-                        branch_installation_receipt(&events, actor, &event)?
-                            .map_or(BranchOutcome::NotFound(0), BranchOutcome::Install),
-                    ))
+                    let receipt = match branch_installation_receipt(&events, actor, &event) {
+                        // This build does not decode the plan that was saved.
+                        Err(binding::Error::Plan(_)) => BranchOutcome::Denied,
+                        receipt => {
+                            receipt?.map_or(BranchOutcome::NotFound(0), BranchOutcome::Install)
+                        }
+                    };
+                    Ok(JournalRead::Resolved(receipt))
                 })
                 .await?
             } else {
@@ -749,15 +753,15 @@ impl Live {
                     }
                     AdminError::Refused(c) => c,
                     AdminError::Save(r) => r.class(),
+                    AdminError::History(history::Error::Undecoded(_)) => ReasonClass::Unavailable,
                     _ => ReasonClass::Guard,
                 };
-                // Nothing is recorded for a busy provider, so the client can
-                // send the same event again.
+                // Nothing is recorded for a provider that cannot be read, so
+                // the client can send the same event again.
                 if class == ReasonClass::Unavailable
                     && !self.application.busy_sources.borrow().is_empty()
                 {
-                    let retry_after_ms = peer.limits.retry_after_ms;
-                    return Ok((Outcome::Busy { retry_after_ms }, previous));
+                    return Ok((self.before_admission(peer, class), previous));
                 }
                 if branch.is_some() || matches!(class, ReasonClass::Invalid | ReasonClass::NotFound)
                 {
@@ -915,13 +919,7 @@ impl Live {
                     {
                         return Err(ReasonClass::Policy.into());
                     }
-                    if self
-                        .core
-                        .store()
-                        .delegations(actor)?
-                        .iter()
-                        .any(|d| d.id == link.id)
-                    {
+                    if self.core.store().delegation_recorded(actor, link.id)? {
                         return Err(ReasonClass::Guard.into());
                     }
                     Ok(self.core.change_delegation(

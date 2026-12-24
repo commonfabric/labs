@@ -9,7 +9,7 @@ mod request_queue;
 
 use commonfabric_core_client::{Address, Client, Credentials, Entity, Journal, Read};
 use commonfabric_core_exec::outbox::SinkSpec;
-use commonfabric_core_identity::{Delegation, Kind, Scope};
+use commonfabric_core_identity::{Delegation, Kind, Role, Scope};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::IntegrityAtom;
 use commonfabric_core_kernel::{Atom, Label};
@@ -20,6 +20,8 @@ use commonfabric_core_server::{
     http::serve,
 };
 use commonfabric_core_store::{binding::Store, events::PrincipalId};
+use harness_kit::wire::{Item, read_request};
+use harness_records::WireFormat;
 use request_queue::*;
 use serde_json::Value as Json;
 use serde_json::json;
@@ -284,8 +286,8 @@ async fn read_inputs(world: &World, mut command: std::process::Command) {
 }
 
 async fn run_stock(scenario: Scenario) {
-    // LABEL-108 keeps the author on direct field copies. A lookup or a
-    // conditional prompt drops the author.
+    // A text that is passed on unchanged keeps its author (LABEL-116), and a
+    // text that the pattern composes has none.
     let source = r#"import { pattern, agent, once, handler, type Confidential,type CurrentPrincipal,type PerUser,type AuthoredByCurrentUser, type WriteAuthorizedBy, type Default, type PatternState } from "@commonfabric/pattern-language";
 interface Note { text: Confidential<string,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]> }
 interface State {
@@ -326,6 +328,8 @@ export const Work=pattern((s:PatternState<State>)=>{
  return {pending:answer.pending};});"#.to_owned(),
         Scenario::AboveCeiling => r#"const task=s.notes.at(0);
  const run=agent<PerUser<{answer:string}>>(task!==undefined?{prompt:["Summarize",task.text,task.text+"!"],inputs:{list:s.tasks},progress:true,ceiling:[]}:undefined);"#.to_owned(),
+        // The agent stores the text, and the owner's later act starts the run.
+        Scenario::Recorded => r#"const run=agent<{answer:string}>(s.topic!==""?{prompt:["Summarize",s.command,s.command+"!"],inputs:{list:s.tasks},progress:true,ceiling:[]}:undefined);"#.to_owned(),
         _ => {
             let result = if per_user { "PerUser<{answer:string}>" } else { "{answer:string}" };
             let command = if scenario == Scenario::Composed { r#"s.command+":""# } else { "s.command" };
@@ -333,10 +337,6 @@ export const Work=pattern((s:PatternState<State>)=>{
                 Scenario::MissingTool => r#",tools:["unavailable"],ceiling:[]"#,
                 Scenario::Private | Scenario::Unbounded => "",
                 Scenario::PrivateKey => r#",key:s.notes.at(0)?.text??"""#,
-                // The owner's later act on the topic issues the second request.
-                Scenario::Delegated | Scenario::Recorded => {
-                    r#",key:s.topic===""?0:1,ceiling:[]"#
-                }
                 _ => ",ceiling:[]",
             };
             format!(r#"const run=agent<{result}>({{prompt:["Summarize",{command},s.command+"!"],inputs:{{list:s.tasks}},progress:true{options}}});"#)
@@ -354,8 +354,9 @@ export const Work=pattern((s:PatternState<State>)=>{
             },
         );
     let source = if matches!(scenario, Scenario::Fired | Scenario::PassedOn) {
-        // The first two request sites in Work put the copy before the agent
-        // in the rule scan. Check the actual prompt below as well as its label.
+        // The names of the requests decide the order of their rules in the scan.
+        // The rule of `copy` comes before the agent's. Check the actual prompt
+        // below as well as its label.
         let message = if scenario == Scenario::Fired {
             r#"message:Default<string,"">;"#
         } else {
@@ -363,8 +364,8 @@ export const Work=pattern((s:PatternState<State>)=>{
         };
         source.replace("interface State {", &format!("interface State {{ {message}"))
             .replace("const set=handler", "const post=handler<{text:string},State>(({text},s)=>{s.message=text;});\nconst set=handler")
-            .replace(" REQUEST", " const addTask=add(s);\n const copied=once<PerUser<boolean>>(addTask,{text:s.message});\n REQUEST")
-            .replace("add:add(s)", "add:addTask,post:post(s),copied,copies:{count:s.tasks.length}")
+            .replace(" REQUEST", " const addTask=add(s);\n const copy=once<PerUser<boolean>>(addTask,{text:s.message});\n REQUEST")
+            .replace("add:add(s)", "add:addTask,post:post(s),copied:copy,copies:{count:s.tasks.length}")
     } else {
         source
     };
@@ -573,11 +574,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         })
         .collect::<Vec<_>>();
     match scenario {
-        Scenario::Composed
-        | Scenario::Fired
-        | Scenario::Inputs
-        | Scenario::Delegated
-        | Scenario::Recorded => {
+        Scenario::Composed | Scenario::Fired | Scenario::Delegated | Scenario::Recorded => {
             assert!(authors.is_empty(), "{parts:?}")
         }
         Scenario::OtherAuthor => assert_eq!(authors, [key(4).did().as_str()], "{parts:?}"),
@@ -928,6 +925,26 @@ export const Work=pattern((s:PatternState<State>)=>{
             scenario == Scenario::Private
         );
     }
+    // The pattern's result type names the member `answer`. The words of the
+    // type are the pattern's, so the model reads them in the prompt.
+    for entry in world.gateway.recorded() {
+        let view = read_request(WireFormat::Responses, &entry.body).unwrap();
+        assert!(!view.instructions.unwrap_or_default().contains("answer"));
+        for tool in &view.tools {
+            assert!(!tool.parameters.to_string().contains("answer"), "{tool:?}");
+        }
+        let holders: Vec<_> = view
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Message { role, text, .. } if text.contains("\"answer\"") => {
+                    Some(role.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(holders, ["user"], "{:?}", view.items);
+    }
     if scenario != Scenario::Private {
         let mut other = outsider.read(&run, Read::default()).await.unwrap();
         let public = !per_user;
@@ -1057,7 +1074,8 @@ export const Work=pattern((s:PatternState<State>)=>{
     installed::writer(dir, 10, 4);
     installed::writer(dir, 10, 5);
     installed::writer(dir, 10, 6);
-    for issuer in [5, 6] {
+    installed::writer(dir, 10, 7);
+    for issuer in [5, 6, 7] {
         installed::create(
             dir,
             issuer,
@@ -1132,15 +1150,29 @@ export const Work=pattern((s:PatternState<State>)=>{
         .read(&view("mine"), Read::default())
         .await
         .unwrap();
+    // The list of verbs does not hold for what the pattern sends (IDENT-14).
     let mut reader = connect(dir, addr, 6, 6, &[]).await;
     for _ in 0..2 {
-        let refusal = reader.read(&view("mine"), Read::default()).await.unwrap();
-        assert!(fields(&refusal)["0"].is_string(), "{refusal}");
-        assert_eq!(fields(&refusal)["1"], false);
+        let done = reader.read(&view("mine"), Read::default()).await.unwrap();
+        assert_eq!(fields(&done)["2"], true, "{done}");
         let seen = reader.read(&view("seen"), Read::default()).await.unwrap();
-        assert!(!seen.to_string().contains("\"x\""), "{seen}");
+        assert!(seen.to_string().contains("\"x\""), "{seen}");
     }
     drop((reader, restricted));
+    // A person who may write reads through a session that may only read. The
+    // pattern sends nothing because of it (VIEW-90).
+    let limits = Scope {
+        role: Role::Reader,
+        ..Scope::ALL
+    };
+    let mut capped = scoped(dir, addr, 2, 7, &[], limits).await;
+    for _ in 0..2 {
+        let own = capped.read(&view("mine"), Read::default()).await.unwrap();
+        assert_ne!(fields(&own).get("2"), Some(&json!(true)), "{own}");
+        let seen = capped.read(&view("seen"), Read::default()).await.unwrap();
+        assert!(!seen.to_string().contains("\"x\""), "{seen}");
+    }
+    drop(capped);
     let first = ben.read(&view("mine"), Read::default()).await.unwrap();
     assert_eq!(fields(&first)["1"], true, "{first}");
     let again = ben.read(&view("mine"), Read::default()).await.unwrap();
@@ -1162,6 +1194,8 @@ export const Work=pattern((s:PatternState<State>)=>{
 
     let mut store = Store::open(installed::path(dir, 10)).unwrap();
     let events = logged(&store);
+    let person = installed::id(7);
+    assert!(events.iter().all(|event| event.principal != person));
     for (issuer, signer) in [(5, 3), (6, 2)] {
         let writes = events
             .iter()

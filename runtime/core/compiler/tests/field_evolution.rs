@@ -9,8 +9,8 @@ use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, Limits, LockMode, PlanLock, compile_in_process, lock::Edits,
 };
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, FieldId, LabelExpr, PolicyClause, RelationId, TemplateNode, atom_kind,
-    decode_executable, executable_hash,
+    ExecutablePlan, FieldId, LabelExpr, PolicyClause, PolicyId, RelationId, TemplateNode,
+    atom_kind, decode_executable, executable_hash,
 };
 use commonfabric_core_verify::{PlanSchema, upgrade::*, verify_plan};
 
@@ -25,11 +25,20 @@ export const List = pattern((s:PatternState<State>)=>({add:append(s),count:s.ite
 const ITEMS: &str = "entry#List.items";
 
 fn compile(source: &str, mode: LockMode, lock: Option<&PlanLock>) -> CompileResponse {
+    compile_with(source, mode, lock, Default::default())
+}
+
+fn compile_with(
+    source: &str,
+    mode: LockMode,
+    lock: Option<&PlanLock>,
+    edits: BTreeMap<String, Edits>,
+) -> CompileResponse {
     compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
         lock: lock.cloned(),
-        edits: Default::default(),
+        edits,
         lock_mode: mode,
         limits: Limits::default(),
     })
@@ -41,7 +50,16 @@ struct Version {
 }
 
 fn version(source: &str, mode: LockMode, lock: Option<&PlanLock>) -> Version {
-    let response = compile(source, mode, lock);
+    version_with(source, mode, lock, Default::default())
+}
+
+fn version_with(
+    source: &str,
+    mode: LockMode,
+    lock: Option<&PlanLock>,
+    edits: BTreeMap<String, Edits>,
+) -> Version {
+    let response = compile_with(source, mode, lock, edits);
     let CompileResponse::Analyzed {
         executable: Some(output),
         ..
@@ -270,13 +288,38 @@ fn a_recompiled_request_keeps_its_locked_site_and_fixed_response_layout() {
         });"#;
     let before = version(source, LockMode::Init, None);
     let after = version(
-        &source.replace("answer", "result"),
+        &source
+            .replace("s =>", "state =>")
+            .replace("s.query", "state.query"),
         LockMode::Check,
         Some(&before.lock),
     );
     let report = upgrade(&before, &after);
     assert!(report.changes.is_empty());
     assert!(!report.kept_sites.is_empty());
+
+    // The constant is part of the name, so the author decides about a new one.
+    let source = source.replace("answer", "result");
+    let undecided = compile(&source, LockMode::Update, Some(&before.lock));
+    assert!(
+        matches!(&undecided, CompileResponse::Rejected(errors) if errors.iter().all(|e| e.rule == "PLAN-11")),
+        "{undecided:?}"
+    );
+    let [from, to] = ["answer", "result"].map(|name| {
+        let mut names = before.lock.relations.active.keys();
+        let old = names.find(|n| n.contains("/const:answer/")).unwrap();
+        old.replace("/const:answer/", &format!("/const:{name}/"))
+    });
+    let renames = Edits {
+        renames: vec![(from, to)],
+        ..Default::default()
+    };
+    let edits = [("relations".into(), renames)].into();
+    let renamed = version_with(&source, LockMode::Update, Some(&before.lock), edits);
+    let report = upgrade(&before, &renamed);
+    let changes: Vec<_> = report.changes.into_iter().map(|c| c.change).collect();
+    assert_eq!(changes, [Change::Renamed]);
+    assert!(report.added_sites.is_empty() && report.retired_sites.is_empty());
 }
 
 #[test]
@@ -767,4 +810,48 @@ fn an_earlier_lock_keeps_the_policy_name_of_an_output_beside_a_public_field() {
     let replayed = version(&source, LockMode::Check, Some(&lock));
     assert_eq!(replayed.lock, lock);
     assert_eq!(replayed.plan, current.plan);
+}
+
+/// A known exception to LIFE-2 and not the wanted result. Only a lock from an
+/// earlier compiler holds the shorter name for the output.
+#[test]
+fn a_public_field_that_becomes_private_takes_the_policy_name_of_an_earlier_output() {
+    let private = HEADING
+        .replace(
+            "heading:Confidential<string,Owner>",
+            "title:Confidential<string,Both>",
+        )
+        .replace("heading:s.title", "title:s.title");
+    let public = private.replace(
+        "Confidential<Default<string,''>,Owner>",
+        "Default<string,''>",
+    );
+    let (short, own) = ("entry#Page.title:floor", "output:entry#Page.title:floor");
+    let mut lock = version(&public, LockMode::Init, None).lock;
+    let id = lock.policies.active.remove(own).unwrap();
+    lock.policies.active.insert(short.into(), id);
+    let v1 = version(&public, LockMode::Check, Some(&lock));
+    let v2 = version(&private, LockMode::Update, Some(&lock));
+    let moved = v2.lock.policies.active[own];
+    assert_eq!(v2.lock.policies.active[short], id);
+    assert_ne!(moved, id);
+    // Both still have the readers that the source declares for them, the
+    // output under its new number.
+    let clauses = |v: &Version, id| v.plan.policies[&PolicyId(id)].confidentiality.clauses.len();
+    assert_eq!(reader_clauses(&v1, "title"), (None, 2));
+    assert_eq!(reader_clauses(&v2, "title"), (Some(1), 2));
+    assert_eq!([clauses(&v2, id), clauses(&v2, moved)], [1, 2]);
+    // The check compares the readers and not the numbers, so it reports only
+    // that the field became private.
+    let changes = upgrade(&v1, &v2).changes;
+    assert!(
+        matches!(
+            &changes[..],
+            [SchemaChange {
+                target: Target::Field(..),
+                change: Change::TightenedConfidentiality
+            }]
+        ),
+        "{changes:?}"
+    );
 }

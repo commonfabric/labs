@@ -41,12 +41,15 @@ export async function buildFixture(
     source,
     fixture,
     binary,
-    [
-      "-p",
-      binary === "cf" ? "commonfabric-core-cf" : "commonfabric-core-server",
-      "-p",
-      "commonfabric-core-compiler",
-    ],
+    // A benchmark measures the release build with its own packages' features.
+    release
+      ? [
+        "-p",
+        binary === "cf" ? "commonfabric-core-cf" : "commonfabric-core-server",
+        "-p",
+        "commonfabric-core-compiler",
+      ]
+      : ["--workspace", "--bin", binary, "--bin", "commonfabric-compiler"],
     release,
   );
   return { fixture, server };
@@ -94,10 +97,13 @@ async function link(
   // Cargo may report both a build dependency and a normal library for a
   // crate. Give rustc a single explicit path for each extern name.
   const libraries = new Map<string, string>();
+  // Each library's dependencies sit beside the files Cargo reports for them.
+  const directories = new Set<string>();
   let executable = "";
   for (const line of output.split("\n")) {
     const artifact = JSON.parse(line);
     const name = artifact.target?.name;
+    for (const file of artifact.filenames ?? []) directories.add(dirname(file));
     if (name === binary && artifact.executable) {
       executable = artifact.executable;
     }
@@ -130,7 +136,7 @@ async function link(
   }
   if (!executable) throw new Error("Missing executable " + binary);
   for (const [name, lib] of libraries) args.push("--extern", name + "=" + lib);
-  args.push("-L", "dependency=" + join(executable, "../deps"));
+  for (const path of directories) args.push("-L", "dependency=" + path);
   await run("rustc", args);
   return executable;
 }

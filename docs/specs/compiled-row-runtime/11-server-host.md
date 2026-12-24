@@ -148,6 +148,12 @@ no second way to write.
   specifies, before the event is queued.
 - **SERVER-21.** Events of one session run in the order the session sent
   them. Events of different sessions run in the order they were admitted.
+  An event whose turn comes while another space that it reads is in use,
+  changes during the read, or cannot be read at the moment, is answered
+  `busy`. The session's later events in the event's own space are then
+  answered `busy` too, until the session sends the event again, and for at
+  most five seconds after its latest `busy`. Merges and events on a branch
+  do not take turns in this order.
 - **SERVER-22.** A turn takes every queued event up to the batch caps of
   SERVER-2, admitting or deferring an `event` that carries a `sealed_burst`
   as an atomic two-event pair (CLIENT-115, CALL-2).
@@ -257,14 +263,16 @@ what the server's own process relies on.
   bundle of a release that came from another server.
 - **SERVER-51.** Both modes run the same compiler on the same bytes and
   return the same bytes (PLAN-3). For an isolated compile, the server
-  starts the executable returned by `std::env::current_exe()` at its hidden
-  `compile-worker` entry point. This keeps both entry points on one build
-  of `cf`. The child reads the bundle and options from its standard
-  input and writes the result to its standard output, each in the encoding
-  the `abi` crate defines. It is started with an empty environment and
-  with no open file or socket apart from those two, and on the platforms
-  the server is deployed on the operating system denies it the file
-  system and the network.
+  starts its own program at its hidden `compile-worker` entry point.
+  This keeps both entry points on one build of `cf`. On Linux the server
+  starts `/proc/self/exe`, which names the running program even after
+  its file has been replaced or removed. Elsewhere it starts the path
+  returned by `std::env::current_exe()`. The child reads the bundle and
+  options from its standard input and writes the result to its standard
+  output, each in the encoding the `abi` crate defines. It is started
+  with an empty environment and with no open file or socket apart from
+  those two, and on the platforms the server is deployed on the
+  operating system denies it the file system and the network.
 - **SERVER-52.** The server checks a bundle's sizes against the limits of
   PLAN-94 before it queues the compile. In the isolated mode the server
   also sets the child a memory limit and a deadline, in processor time and
@@ -326,10 +334,11 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   `open_space`, or an entry point that implies it, and never opens a space's
   database itself.
 - **SERVER-30.** A space parks when it has no subscription, no queued event,
-  and no turn in progress, and has been idle for the configured time. Under
-  memory pressure the server first asks the core to drop relations nobody
-  reads, then parks the least recently used spaces that have no
-  subscription.
+  no turn in progress, and no upgrade under a follow in progress
+  ([FOLLOW-17](25-releases-and-following.md#learning-of-a-release)), and has
+  been idle for the configured time. Under memory pressure the server first
+  asks the core to drop relations nobody reads, then parks the least
+  recently used spaces that have no subscription.
 - **SERVER-31.** Parking writes the space's `next_due`: the earliest of its
   due rules, its expiries that fire rules, and its space-owned lease
   renewals (peer `RuleWatch` registrations for parked cross-space rules are
@@ -426,9 +435,9 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   the delay. The server's log records each fencing, with its cause, and each
   reopening. It names the space by its redacted identifier, and attempts that
   fail with the same cause add no lines. Reopening a space resumes the queued
-  rules that its fence kept from running, under the writer's session while
-  that session lasts. It starts no rule that another wave already holds, such
-  as one that waits for its budget.
+  rules that its fence kept from running, with the session of the person whose
+  commit queued them while that session lasts. It starts no rule that another
+  wave already holds, such as one that waits for its budget.
 - **SERVER-65.** The server cannot tell whether a fenced space holds an event,
   because the turn that failed may have committed it. It answers `busy` with a
   delay to every event, saved pattern, subscription, review, and query, and
@@ -639,7 +648,10 @@ relies on are taken outside the code they measure:
 - **T-SERVER-5. Queue bounds.** A full queue answers `busy` and loses
   nothing: every event sent has an outcome. One principal sending on a fixed
   schedule faster than a person can is held to the bound, while a hundred
-  gestures from ten principals pass without delay.
+  gestures from ten principals pass without delay. A session sends two
+  events that read a space in use. Both are answered `busy`, even if the
+  space becomes free between them, and both commit once, in order, after the
+  session sends them again.
 - **T-SERVER-6. Slow session.** One session stops reading. Commit latency
   for the others does not change, and the slow session receives a
   resynchronization when it reads again and then shows the current rows.
@@ -756,7 +768,7 @@ relies on are taken outside the code they measure:
   request is told to try again. A space whose recovery checks keep failing
   stays fenced, and one that SQLite reports as damaged is not tried again. A
   rule whose source failed after its commit fires once when the source has
-  reopened, and a rule that waits for its budget keeps its writer when an
+  reopened, and a rule that waits for its budget keeps its principal when an
   unrelated space reopens.
 
 ## Interfaces to other modules

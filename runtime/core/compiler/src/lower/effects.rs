@@ -285,6 +285,7 @@ impl<'a> Lower<'a, '_> {
                 }
                 ParameterSource::Viewer => ViewInput::Viewer,
                 ParameterSource::CurrentDate => ViewInput::CurrentDate,
+                ParameterSource::TimeBucket { seconds } => ViewInput::TimeBucket { seconds },
                 ParameterSource::Caller if row.is_some_and(|id| id.0 == p.id.0) => {
                     args.insert(p.id, projection.param(p.ty).id);
                     retained.push(p);
@@ -636,7 +637,7 @@ impl<'a> Lower<'a, '_> {
             .labels
             .insert(LabelTarget::EffectRequest { effect }, LabelExpr::Dynamic);
         let dest = self.influence(f, &sink, c.span, None, true);
-        let flow = self.sink(f, c.span, &sink, payload.trace, &Default::default(), None);
+        let flow = self.sink(f, c.span, &sink, payload.trace, &Default::default(), None)?;
         flow.dynamic = true;
         flow.destination.insert(dest);
         f.effect(Operation::Enqueue {

@@ -245,7 +245,10 @@ and this section is built on its proposal.
      one session. The worker captures no command, so it presents no
      evidence with a part, and a request holds no direct command
      (AGENT-50). A part whose label names another person or an outside
-     source is quoted material, and every other part is context.
+     source is quoted material, and every other part is context. The schema
+     of the result is the pattern's text. It is a part of the prompt with
+     the request's response label, and none of its words are in a message
+     with the instructions' authority (AGENT-15).
   3. It renews the claim's lease while the run is in flight. Each renewal
      is a verb whose guard admits only the claimant the row names. A
      harness whose renewal is refused, or whose renewal has not committed
@@ -438,8 +441,9 @@ and this section is built on its proposal.
 - **RUN-23.** A failure names the boundary that failed: the gateway, the
   configuration, the sandbox, a mediator, a tool, a child, the store, or
   the caller (AH-DIAG-1). `run` exits with 0 for `completed`, 1 for
-  `failed`, 2 for arguments it could not use, and 3 for `cancelled`, and
-  prints a failure as one JSON object on standard error.
+  `failed`, 2 for arguments it could not use or a session or turn the harness
+  refused, and 3 for `cancelled`, and prints a failure as one JSON object on
+  standard error.
 - **RUN-24.** A session that runs with reduced assurance says so in its
   snapshot and in its terminal report: a mode weaker than enforcing, a
   provider that is unvouched, a sandbox with general network access

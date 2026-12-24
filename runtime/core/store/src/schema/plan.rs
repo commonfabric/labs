@@ -44,6 +44,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS events_retry ON events (principal, target, ret
     WHERE retry_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS events_dependency ON events (principal, retry_key) WHERE retry_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS completed_batch ON events (batch) WHERE outcome IS NOT NULL;
+CREATE INDEX IF NOT EXISTS waiting_batch ON events (batch) WHERE outcome IS NULL;
 CREATE TABLE IF NOT EXISTS retry_limits (batch INTEGER PRIMARY KEY, through_ms INTEGER,
     retired_ms INTEGER);
 CREATE TABLE IF NOT EXISTS batch_log (batch INTEGER PRIMARY KEY, record BLOB NOT NULL);
@@ -583,11 +584,30 @@ impl Schema {
     }
 
     pub(crate) fn order(&self, access: &Access, reversed: bool, prefix: usize) -> String {
+        self.order_terms(access, reversed, prefix, false)
+    }
+
+    /// The order for a query that excludes rows without a value for the first
+    /// key after `prefix`. SQLite recognizes a fixed column in ORDER BY but not
+    /// a fixed expression, so to name the test for a value here would make it
+    /// read and sort every remaining row.
+    pub(crate) fn order_present(&self, access: &Access, reversed: bool, prefix: usize) -> String {
+        self.order_terms(access, reversed, prefix, true)
+    }
+
+    fn order_terms(
+        &self,
+        access: &Access,
+        reversed: bool,
+        prefix: usize,
+        first_present: bool,
+    ) -> String {
         let mut order = Vec::new();
         // SQLite can scan the index in suffix order once these terms are fixed.
-        for &(column, descending) in &access.keys[prefix..] {
+        for (position, &(column, descending)) in access.keys[prefix..].iter().enumerate() {
             let (name, key, _) = self.column(column);
-            if matches!(column, Column::Field(_) | Column::Occurrence) {
+            let present = first_present && position == 0;
+            if !present && matches!(column, Column::Field(_) | Column::Occurrence) {
                 order.push(format!("({name} IS NULL) ASC"));
             }
             let direction = if descending ^ reversed { "DESC" } else { "ASC" };

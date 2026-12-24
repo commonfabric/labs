@@ -81,7 +81,11 @@ the retrieval of [Invocation and outcomes](20-invocation-and-outcomes.md).
   ([STORE-70](06-store-and-commit.md)), and last its directory entry. A
   space with no directory entry does not exist to any message. A server
   that stops before the entry is written removes the file when it starts,
-  so a second `create` finds nothing in its way.
+  so a second `create` finds nothing in its way. Without a recorded deletion
+  (SPACE-22) it removes only a file that holds what these steps write and
+  nothing later. A server that has to build its index from the entries, and
+  finds any other file without an entry, does not start. It removes nothing
+  and reports how many entries are missing.
 - **SPACE-7.** `create` is idempotent by the space's identifier. The same
   genesis sent again, on any session of the first owner, returns `created`
   with the same content and changes nothing. A server knows a genesis by
@@ -261,8 +265,13 @@ struct MembershipChange {
   the session anchor, the 32-byte `space_digest` (SPACE-1), the verb's
   permanent identifier, the digest of the event's arguments in the encoding
   of the `abi` crate, the client event identifier, the per-space event
-  sequence (`be64(event_seq)`, CLIENT-112), the time of the gesture, and the
-  kind of surface that showed the arguments. The tags are 1 for `shell`, 2
+  sequence (`be64(event_seq)`, CLIENT-112), the time of the gesture on the
+  device's clock, which is no more than `render_validity_ms` behind the
+  server's and no further ahead of it than
+  [CALL-6](20-invocation-and-outcomes.md) lets any event be, and the
+  kind of surface that showed the arguments. An answer to a challenge that
+  the server issued has the life of the challenge on the server's clock in
+  place of that bound. The tags are 1 for `shell`, 2
   for `terminal`, and 3 for `native` (proposed, pending Q22). No pre-flight
   `review` or `nonce` message is sent, and no space-instance verb carries a
   `sealed_burst` attachment ([CALL-2](20-invocation-and-outcomes.md): any
@@ -402,7 +411,10 @@ struct MembershipChange {
   limit, and for an identifier that has a space, is each refused, the last
   with the reason that a message naming an identifier no space has gets
   (SPACE-7). The server is stopped between the file and the directory entry:
-  after a restart no file remains and a `create` succeeds.
+  after a restart no file remains and a `create` succeeds. The entries of two
+  spaces with members are taken away, together with the index: the server
+  does not start, both files remain, and with the entries back it serves both
+  spaces.
 - **T-SPACE-2. Nothing else creates.** A subscribe, a resolve, a describe,
   an event, and an `outcome` query, each naming an identifier with no
   space, return the refusal of DATA-61, and the directory and the data
@@ -481,10 +493,11 @@ struct MembershipChange {
 - **T-SPACE-12. Evidence for a verb with no template.** For `grant`,
   `revoke`, `delete`, `invite`, and `recover`, an event whose evidence
   was signed over other arguments, over another verb, over another
-  space, under another session's anchor, outside the retry window,
-  replayed under a second client event identifier, or signed by a key that
+  space, under another session's anchor, outside the retry window, created
+  more than `render_validity_ms` ago (SPACE-25), replayed under a second client event identifier, or signed by a key that
   is not the session's signing key is refused, and each is refused again
-  after a restart. Changing the signed surface also fails. A native
+  after a restart. Changing the signed surface also fails. A `grant` from a
+  device whose clock is ahead by less than the bound of CALL-6 commits. A native
   confirmation of `grant`, `revoke`, `invite`, or `delete` commits in one
   message with zero pre-flight round trips and its log record retains
   `native` across reopening. For `delete`, the test reopens the final batch

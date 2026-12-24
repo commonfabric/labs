@@ -131,8 +131,8 @@ impl<'a> Lower<'a, '_> {
         self.graph
             .budget
             .charge(&f.file, 16 + flow::TRACE_ENTRY_WORK * trace.len())?;
-        // What follows a function that can throw depends on its arguments.
-        if shared.decides {
+        // What runs after a function that can throw depends on its arguments.
+        if shared.decides && f.in_turn {
             f.branch.extend(trace.iter().cloned());
         }
         let call = Operation::Call {
@@ -182,6 +182,7 @@ impl<'a> Lower<'a, '_> {
             dynamic: false,
         });
         let mut caller = Frame::empty(&f.file, f.id, true);
+        caller.in_turn = true;
         let values = types
             .iter()
             .map(|&ty| {
@@ -195,7 +196,7 @@ impl<'a> Lower<'a, '_> {
             date.result.clone().into(),
             crate::types::Effect::PURE,
         );
-        let inner = self.helper_frame(&caller, &key, span)?;
+        let inner = self.helper_frame(&caller, &key, span, &signature)?;
         let value = self
             .invoke_helper(&mut caller, inner, key, body, values, &signature)?
             .ok_or_else(|| f.fail("missing date result"))?;

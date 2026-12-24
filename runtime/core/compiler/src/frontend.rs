@@ -16,7 +16,8 @@ use oxc_allocator::Allocator;
 use oxc_ast::{
     AstKind,
     ast::{
-        BindingPattern, Expression, MemberExpression, PropertyKey, StringLiteral, TemplateElement,
+        Argument, BindingPattern, ComputedMemberExpression, Expression, MemberExpression,
+        PropertyKey, StringLiteral, SwitchCase, SwitchStatement, TemplateElement,
     },
 };
 use oxc_parser::{ParseOptions, Parser};
@@ -144,6 +145,19 @@ macro_rules! diagnostic_offset {
         let offset = label.map_or(0, |l| l.offset());
         offset
     }};
+}
+
+/// The cases of a `switch` in groups that share statements, which the last case
+/// of a group has, and the position of the group with `default`.
+pub(crate) fn cases<'a, 's>(
+    sw: &'s SwitchStatement<'a>,
+) -> (Vec<&'s [SwitchCase<'a>]>, Option<usize>) {
+    let groups = sw.cases.split_inclusive(|case| !case.consequent.is_empty());
+    let groups = Vec::from_iter(groups);
+    let default = groups
+        .iter()
+        .position(|group| group.iter().any(|case| case.test.is_none()));
+    (groups, default)
 }
 
 /// Reconstructs JavaScript code units before interning a value or a literal type.
@@ -356,8 +370,29 @@ pub(crate) fn parse<'a>(
             )
         })
     };
+    let refused = |start: u32, message: &str| {
+        Err(Diagnostic::at(
+            file,
+            text,
+            start as usize,
+            "LANG-35",
+            message,
+        ))
+    };
     for node in nodes.iter() {
         match node.kind() {
+            AstKind::LabeledStatement(st) => {
+                return refused(
+                    st.span.start,
+                    "a label is not supported, move the inner loop to a function and leave it with `return`",
+                );
+            }
+            AstKind::ForInStatement(st) => {
+                return refused(
+                    st.span.start,
+                    "`for … in` is not supported, write `for (const key of Object.keys(record))`",
+                );
+            }
             AstKind::VariableDeclarator(var) => {
                 if let Some(binding) = var.id.get_binding_identifier()
                     && let Some(Expression::CallExpression(call)) =
@@ -980,6 +1015,7 @@ pub(crate) fn analyze_with(
                 facts.calls.extend(checked.calls);
                 facts.expressions.extend(checked.expressions);
                 facts.bindings.extend(checked.bindings);
+                facts.generic.extend(checked.generic);
                 sources.extend(helpers);
             }
         }
@@ -1042,6 +1078,18 @@ pub(crate) fn analyze_with(
         handlers,
         diagnostics,
     })
+}
+
+/// Whether `m` is `text.split(",", 1)[0]`. The first segment exists even for an
+/// empty text, unless the separator is empty.
+pub(crate) fn first_segment(m: &ComputedMemberExpression) -> bool {
+    matches!(m.expression.get_inner_expression(), Expression::NumericLiteral(n) if n.value == 0.)
+        && matches!(m.object.get_inner_expression(), Expression::CallExpression(call)
+            if matches!(call.callee.get_inner_expression(),
+                Expression::StaticMemberExpression(m) if m.property.name == "split")
+                && matches!(call.arguments.as_slice(),
+                    [Argument::StringLiteral(sep), Argument::NumericLiteral(limit)]
+                        if !sep.value.is_empty() && limit.value == 1.))
 }
 
 /// The first optional access starts the short-circuit region. A nested
