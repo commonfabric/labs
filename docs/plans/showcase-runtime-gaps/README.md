@@ -34,6 +34,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 29 | A list that uses an unavailable value is missing only at its own place | SHOW-46 | Showcase builder | `claude/showcase-withheld-field` | ☐ | #11165 | | ☐ | ☐ | building change 1.5 of `docs/plans/runtime-layers/01-reasons.md` (labs#11111), with SHOW-51; then 1.6 after #11056, with SHOW-46 and item 31 |
 | 30 | A page shows that a call of `once` is done | SHOW-47 | being given to the session that changes `once` | | ☐ | | | ☐ | ☐ | not for the builder; asked on 24 December; found while SHOW-18 was run again |
 | 31 | A copy button with private text of another space does not take the page away | SHOW-48 | Showcase builder | | ☐ | | | ☐ | ☐ | with item 29; the builder finds out whether 1.5 or 3.5 of the layering plans repairs it |
+| 32 | A page that got too large says so, and can be repaired | | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 4; owner and id to be named by the review session |
 
 ### Items that already have an owner
 
@@ -667,6 +668,44 @@ and the source does not declare it. Seen at `0c0cebf9be` in Chrome.
 - [ ] A person without a notebook sees the page as before.
 - [ ] The compiler still refuses text that the pattern declares `Confidential`.
 - [ ] The log names `cf-copy-button text`.
+
+### 32. A page that got too large says so, and can be repaired
+
+Test patterns: [`cases/32-too-large-page`](cases/32-too-large-page). `number` stores one number and makes a long text from it in
+the view. `rows` is a plain list whose view does a little work for each row.
+
+**Fault.** A press is saved, because the handler stays far below its budget. Then the view exceeds a limit, and the page is
+"Pattern subscription refused" for everybody. The button that could make the data smaller is on that page. Seen at `1ce6a62552`
+in Chrome:
+
+| Page | Still opens | Refused | Limit that `cf read` names |
+| - | - | - | - |
+| `rows` | 2,400 rows | 2,800 rows | `value-bytes`, 33,554,432 |
+| `number` | 64,000 pieces | 128,000 pieces | `value-bytes`, 33,554,432 |
+
+- `cf read` names the limit. The page does not, although #10909 passes on a limit that the server names. The server's log says
+  only `error=Limit`.
+- After the rows are removed with `cf call`, a page that was open stays refused until it is reloaded.
+- The builder saw `number` stop at 32,000 pieces, with an open page that kept its old picture and said nothing. I did not see
+  that at the same commit. Find out what differs.
+
+2,800 short rows are a list that a pattern can reach in ordinary use.
+
+**Build.**
+- The page names the limit, for a person who may learn it (READ-20), in the first load and in an open page. The log names it too.
+- A page that was open shows the pattern again by itself when the data is small enough.
+- Find out why 2,800 rows of 57 characters need 32 MB. If memory is counted that is free again after each row, count what is in
+  use at one time.
+- An open page never keeps an old state without a message.
+- Not part of this item: showing the rest of a page when one part is too large. VIEW-79 says that a used-up budget makes the
+  whole view unavailable. If that should change, it is a question for the specification.
+
+**Confirm.**
+- [ ] Both test patterns, grown past the limit in an open page and opened anew: each page names the limit.
+- [ ] A person who may not see every row does not learn the limit.
+- [ ] After `clear` with `cf call`, the open page shows the pattern again without a reload.
+- [ ] The number of rows that `rows` can show, before and after.
+- [ ] The log names the limit.
 
 ## Batch 2
 
