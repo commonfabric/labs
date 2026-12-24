@@ -1159,7 +1159,7 @@ fn a_fetch_in_a_handler_has_its_method_and_its_address_as_name() {
         // The field can give the protocol.
         (
             post("`${s.item}//me:secret@example.com/save`"),
-            "fetch:POST:{.item}?0",
+            "fetch:POST:{.item}?c95ab1280e7f4254",
         ),
         // This text ends inside a password.
         (
