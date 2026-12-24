@@ -173,6 +173,11 @@ impl Reminders {
         self.directory().shared.catalog.earliest()
     }
 
+    /// Sets the timer as a server does that opens the directory.
+    fn arm(&self, ms: u64) -> HostResult<()> {
+        self.directory().shared.wake_by(self.space.id, ms as i64)
+    }
+
     /// Moves the timer to `ms` and parks the space again.
     async fn wake(&self, ms: u64) -> HostResult<()> {
         self.directory().wake_due(time(ms))?;
@@ -351,13 +356,13 @@ fn a_creator_who_lost_access_sends_nothing() {
         r.wake(AT).await?;
         assert!(r.told()?.is_empty());
         assert_eq!(r.sent_by()?, []);
-        // The next commit refuses the event, so its time is not kept.
+        // The next commit refuses only the event whose time has come.
         r.call(&r.second, "past").await?;
         assert!(r.told()?.is_empty());
-        let first = r.first.session.principal.0.to_vec();
-        assert_eq!(r.sent_by()?, [(first.clone(), true), (first, true)]);
+        let second = r.second.session.principal.0.to_vec();
+        assert_eq!(r.sent_by()?, [(second, true)]);
         let store = Store::open(r.path())?;
-        assert_eq!(store.next_due_event(i64::MIN)?, None);
+        assert_eq!(store.next_due_event(i64::MIN)?, Some(AT as i64));
         Ok(())
     });
 }
@@ -452,6 +457,7 @@ fn an_event_of_a_period_is_sent_once_for_each_of_its_times() {
             assert_eq!(due.at as u64, at + HOUR);
             due.at = at as i64;
         })?;
+        r.arm(at)?;
         r.wake(at + 1).await?;
         assert_eq!(r.told()?.len(), 1);
         assert_eq!(r.earliest()?, Some(time(at + HOUR)));
@@ -470,6 +476,7 @@ fn a_period_waits_for_the_access_of_the_creator() {
         r.wake(at).await?;
         assert!(r.told()?.is_empty());
         r.set_role(&r.first, Some(Role::Writer))?;
+        r.arm(at)?;
         r.wake(at + HOUR).await?;
         assert_eq!(r.told()?.len(), 1);
         Ok(())
@@ -571,12 +578,14 @@ fn a_change_after_the_time_of_a_period_sends_its_event() {
         let (r, _) = checks().await?;
         for sent in 1..3 {
             r.call(&r.second, "turn").await?;
-            r.move_time(|due| due.at = 1)?;
+            r.move_time(|due| due.at = sent as i64)?;
             let before = crate::lifecycle::now();
             r.call(&r.second, "turn").await?;
             assert_eq!(r.told()?.len(), sent);
-            let next = r.earliest()?.unwrap();
-            assert!(next >= time(before + HOUR), "{next:?}");
+            // The times stay whole hours apart.
+            let next = Store::open(r.path())?.next_due_event(i64::MIN)?.unwrap() as u64;
+            assert!((before..=crate::lifecycle::now() + HOUR).contains(&next));
+            assert_eq!(next % HOUR, sent as u64);
             // Nothing holds the event any more.
             let db = rusqlite::Connection::open(r.path())?;
             for table in ["issue_writers", "issue_sources", "queued_issues"] {
@@ -609,10 +618,14 @@ fn an_overdue_event_is_sent_once_its_creator_has_access_again() {
 fn an_upgrade_keeps_the_time_and_sends_to_the_handler_of_the_new_plan() {
     on_worker_stack(|| async {
         let (r, at) = checks().await?;
-        r.move_time(|due| due.target.handler += 1_000)?;
+        let mut handler = 0;
+        r.move_time(|due| {
+            handler = due.target.handler;
+            due.target.handler += 1_000;
+        })?;
         r.call(&r.second, "turn").await?;
         r.call(&r.second, "turn").await?;
-        r.move_time(|due| assert!((due.at as u64, due.target.handler < 1_000) == (at, true)))?;
+        r.move_time(|due| assert_eq!((due.at as u64, due.target.handler), (at, handler)))?;
         r.wake(at).await?;
         assert_eq!(r.told()?.len(), 1);
         // A period of another length starts again.
@@ -622,9 +635,13 @@ fn an_upgrade_keeps_the_time_and_sends_to_the_handler_of_the_new_plan() {
 
         let r = Reminders::new().await?;
         r.call(&r.first, "add").await?;
-        r.move_time(|due| due.target.handler += 1_000)?;
+        let mut handler = 0;
+        r.move_time(|due| {
+            handler = due.target.handler;
+            due.target.handler += 1_000;
+        })?;
         r.call(&r.second, "rename").await?;
-        r.move_time(|due| assert!((due.at as u64, due.target.handler < 1_000) == (AT, true)))?;
+        r.move_time(|due| assert_eq!((due.at as u64, due.target.handler), (AT, handler)))?;
         r.wake(AT).await?;
         assert_eq!(r.told()?, ["garden b"]);
         Ok(())
