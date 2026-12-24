@@ -1206,68 +1206,47 @@ impl Worker {
             client::Entity::Root,
             vec!["agentNotices".into()],
         )?;
-        let mut stream = client
-            .follow_handle(
-                &address,
-                Read {
-                    count: Some(client.limits.window),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        // Home projects a single array. Reconcile by request, keeping
-        // existing followers alive when another notice arrives or settles.
+        let mut list = client.follow_list(&address).await?;
+        // Reconcile by request, keeping existing followers alive when
+        // another notice arrives or settles.
         let mut watching = HashMap::new();
         let mut active = FuturesUnordered::new();
         loop {
-            let delivery = tokio::select! {
+            let notices = tokio::select! {
                 Some(_) = active.next(), if !active.is_empty() => continue,
-                delivery = stream.next() => delivery?,
+                // An unavailable list says nothing about its notices.
+                notices = list.next() => match notices {
+                    Err(client::ClientError::Unavailable(_)) => continue,
+                    notices => notices?,
+                },
             };
-            for edit in delivery.changes.into_values().flatten() {
-                let rows = match edit {
-                    TypedEdit::Remove(_) => vec![],
-                    TypedEdit::Update(update) if update.support.is_none() => {
-                        let Some(Value::Array(rows)) = update
-                            .fields
-                            .into_iter()
-                            .find(|field| field.field_name.as_deref() == Some("agentNotices"))
-                            .and_then(|field| field.value)
-                        else {
-                            continue;
-                        };
-                        rows
-                    }
-                    _ => continue,
+            let mut seen = HashSet::new();
+            for value in notices.into_iter().flatten() {
+                let Value::Record(record) = value else {
+                    continue;
                 };
-                let mut seen = HashSet::new();
-                for value in rows.into_iter().flatten() {
-                    let Value::Record(record) = value else {
-                        continue;
-                    };
-                    let (Some(Value::Text(queue)), Some(Value::Text(id)), Some(Value::Text(space))) =
-                        (record.get(&0), record.get(&1), record.get(&2))
-                    else {
-                        continue;
-                    };
-                    let (Ok(queue), Ok(id)) = (client::fixed(queue), client::fixed(id)) else {
-                        continue;
-                    };
-                    let key = (space.clone(), queue, id);
-                    seen.insert(key.clone());
-                    watching.entry(key).or_insert_with(|| {
-                        let space = space.clone();
-                        let (listing, listed) = watch::channel(());
-                        active.push(notice_loop(listed.clone(), move || {
-                            self.announced(space.clone(), queue, id, listed.clone())
-                        }));
-                        listing
-                    });
-                }
-                // Home can report the end of a request before the queue
-                // does. Its follower still has to stop a canceled run.
-                watching.retain(|key, _| seen.contains(key));
+                let (Some(Value::Text(queue)), Some(Value::Text(id)), Some(Value::Text(space))) =
+                    (record.get(&0), record.get(&1), record.get(&2))
+                else {
+                    continue;
+                };
+                let (Ok(queue), Ok(id)) = (client::fixed(queue), client::fixed(id)) else {
+                    continue;
+                };
+                let key = (space.clone(), queue, id);
+                seen.insert(key.clone());
+                watching.entry(key).or_insert_with(|| {
+                    let space = space.clone();
+                    let (listing, listed) = watch::channel(());
+                    active.push(notice_loop(listed.clone(), move || {
+                        self.announced(space.clone(), queue, id, listed.clone())
+                    }));
+                    listing
+                });
             }
+            // Home can report the end of a request before the queue
+            // does. Its follower still has to stop a canceled run.
+            watching.retain(|key, _| seen.contains(key));
         }
     }
 

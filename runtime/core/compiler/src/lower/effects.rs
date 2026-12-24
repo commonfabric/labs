@@ -129,7 +129,7 @@ impl<'a> Lower<'a, '_> {
             let Some(&number) = self.lock.exports.active.get(&format!("response:{path}")) else {
                 continue;
             };
-            let Some((_, (call, _, _))) = self
+            let Some((_, (call, op, _))) = self
                 .graph
                 .facts
                 .calls
@@ -138,6 +138,9 @@ impl<'a> Lower<'a, '_> {
             else {
                 return Err(f.fail("missing request"));
             };
+            if !matches!(op, Ty::Author(name) if name == "llmDialog") {
+                continue;
+            }
             let messages = crate::table::DIALOG_FIELDS[0];
             let list = self
                 .graph

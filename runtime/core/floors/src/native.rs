@@ -16,6 +16,7 @@ use std::{
     fs,
     hint::black_box,
     path::{Path, PathBuf},
+    process::Command,
     thread,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -35,6 +36,35 @@ struct Run<'a> {
     emit: &'a dyn Fn(serde_json::Value),
     samples: usize,
     selectors: Vec<String>,
+    checkout: Checkout,
+}
+
+/// The commit of the checkout this binary was built in, and whether that
+/// checkout has changes or could not be read, as Git reports them when the
+/// floors start.
+struct Checkout {
+    revision: String,
+    dirty: bool,
+}
+
+impl Checkout {
+    fn read() -> Self {
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .args(args)
+                .output()
+                .ok()?;
+            output
+                .status
+                .success()
+                .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        };
+        let revision = git(&["rev-parse", "HEAD"]).unwrap_or_default();
+        let status = git(&["--no-optional-locks", "status", "--porcelain"]);
+        let dirty = revision.is_empty() || status.is_none_or(|status| !status.is_empty());
+        Self { revision, dirty }
+    }
 }
 
 fn selects(key: &str, floor: &str) -> bool {
@@ -109,8 +139,8 @@ impl Run<'_> {
             .collect::<BTreeMap<_, _>>();
         (self.emit)(json!({
             "floor": floor,
-            "revision": env!("CF_FLOORS_REVISION"),
-            "dirty": env!("CF_FLOORS_DIRTY") != "false",
+            "revision": self.checkout.revision,
+            "dirty": self.checkout.dirty,
             "count": self.samples, "medianMs": (rank[(self.samples-1)/2]+rank[self.samples/2])/2.0,
             "p95Ms": rank[(self.samples*95).div_ceil(100)-1], "samples": raw,
             "naiveCheck": true, "counts": counts, "endpoint": detail,
@@ -611,7 +641,17 @@ fn run_selected(run: &Run) -> Result<()> {
 }
 
 pub(super) fn run() -> Result<()> {
-    let mut args = std::env::args().skip(1);
+    let (samples, selectors) = parse_args(std::env::args().skip(1))?;
+    run_selected(&Run {
+        samples,
+        selectors,
+        emit: &|record| println!("{record}"),
+        checkout: Checkout::read(),
+    })
+}
+
+/// Read the sample count and the floor selectors from the command line.
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<(usize, Vec<String>)> {
     let mut samples = 300;
     let mut selectors = Vec::new();
     let mut pending = args.next();
@@ -639,11 +679,7 @@ pub(super) fn run() -> Result<()> {
     if samples < 300 {
         return Err("at least 300 samples are required".into());
     }
-    run_selected(&Run {
-        samples,
-        selectors,
-        emit: &|record| println!("{record}"),
-    })
+    Ok((samples, selectors))
 }
 
 #[cfg(test)]
@@ -658,6 +694,7 @@ fn collect_floors(selectors: Vec<String>) -> Result<BTreeMap<String, serde_json:
             let name = record["floor"].as_str().unwrap().to_owned();
             assert!(records.borrow_mut().insert(name, record).is_none());
         },
+        checkout: Checkout::read(),
     })?;
     Ok(records.into_inner())
 }
@@ -745,4 +782,27 @@ fn gate_a_selectors_exclude_the_cold_chain_variants() {
             .collect();
         assert_eq!(selected, expected, "{key}");
     }
+}
+
+#[test]
+fn arguments_select_floors_and_a_sample_count() -> Result<()> {
+    let parse = |args: &[&str]| parse_args(args.iter().map(|arg| arg.to_string()));
+    assert_eq!(parse(&[])?, (300, vec![]));
+    assert_eq!(
+        parse(&["--samples", "500", "F1-sqlite", "F18-10000-10-classes"])?,
+        (500, vec!["F1-sqlite".into(), "F18-10000-10-classes".into()])
+    );
+    for (args, error) in [
+        (&["F99"][..], "unknown native floor: F99"),
+        (
+            &["F18-500-10-classes"],
+            "unknown native floor: F18-500-10-classes",
+        ),
+        (&["--samples", "299"], "at least 300 samples are required"),
+        (&["--samples"], "--samples requires a number"),
+        (&["--samples", "many"], "invalid digit found in string"),
+    ] {
+        assert_eq!(parse(args).unwrap_err().to_string(), error, "{args:?}");
+    }
+    Ok(())
 }
