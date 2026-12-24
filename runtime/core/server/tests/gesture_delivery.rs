@@ -4071,6 +4071,9 @@ async fn letters(source: &str) -> Harness {
     let mut app = Harness::install(compiled, &[1, 2]).await;
     // Creating an instance needs the saved source of the pattern it links.
     socket::save_pattern(app.addr, installed::id(7), &lock, 1, source).await;
+    // A view that opens after the save reads the space as it now is.
+    app.reload(0).await;
+    app.reload(1).await;
     let joined = app.fire(0, click("Join")).await;
     assert!(matches!(joined.outcome, Some(Outcome::Committed { .. })));
     app
