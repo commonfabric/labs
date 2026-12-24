@@ -183,9 +183,15 @@ impl SpaceInstance {
         if self.fenced {
             return Err(Error::CommitOutcomeIndeterminate.into());
         }
-        commonfabric_core_store::labels::LabelStore::open(&self.store)?
-            .intern_labels(&mut self.store, labels)
-            .map(|_| ())
+        let stored = commonfabric_core_store::labels::LabelStore::open(&self.store)?
+            .intern_labels(&mut self.store, labels);
+        self.fenced = matches!(
+            stored,
+            Err(commonfabric_core_store::labels::Error::Binding(
+                Error::CommitOutcomeIndeterminate
+            ))
+        );
+        stored.map(|_| ())
     }
 
     /// Lends the writer for row work that leaves membership, administration
