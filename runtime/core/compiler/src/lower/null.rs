@@ -350,10 +350,7 @@ impl<'a> Lower<'a, '_> {
             let Some(payload) = this.nullable_payload(v.ty) else {
                 return Ok(v);
             };
-            if !matches!(
-                this.plan.types[payload.0 as usize],
-                TypeDef::Reference { .. }
-            ) {
+            if !this.always_true(payload) {
                 return Ok(v);
             }
             let null = this.null_type();
