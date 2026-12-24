@@ -44,6 +44,7 @@ fn local_arrays_and_records_compile_as_typescript_writes_them() {
         "while (o && xs.length && s.size < 3) s.size += o.length;",
         "const queue = ls.slice(); while (queue.length && s.size < i) s.size += queue.shift()?.length ?? 0;",
         "let x = o; x ??= t; s.text = x; let y = i; y ||= 2; y &&= 3; s.size = y;",
+        "const r = { v: ns[i] }; const a = ns.slice(); if (r.v) { a[0] = r.v; a.push(r.v); } s.nums = a;",
     ] {
         accepted(&source(body));
     }
