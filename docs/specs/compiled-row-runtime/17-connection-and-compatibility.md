@@ -530,7 +530,7 @@ struct Welcome {
 | An open tab cannot load a file of its own build after the server is upgraded | CONN-20 | T-CONN-9 | E-002 |
 | An upgrade reloads a page and the person's unconfirmed actions are lost without notice | CONN-21 | T-CONN-10 | E-002 |
 | A store restored from a backup serves a client that holds later rows, and the client merges two histories | CONN-16 | T-CONN-6 | E-003 |
-| A server restart is taken for a resume, and the client's position is accepted without the rows that back it | CONN-15, CONN-16 | T-CONN-5 | E-003 |
+| A server restart is taken for a resume, and the client gets changes to rows that it does not hold | CONN-15, CONN-16 | T-CONN-5 | E-003 |
 | A client cannot tell that the server it reached holds the deployment's key | CONN-3, CONN-9 | T-CONN-4 | E-004 |
 | A request outside the socket carries no principal, or a signature with no protection against replay | CONN-13 | T-CONN-7 | E-005 |
 | A session that reads slowly is closed, and its pending events are resent as a storm | CONN-18 | T-CONN-11 | E-008 |
@@ -597,9 +597,9 @@ struct Welcome {
   retry record so `outcome` returns `Settled` on the new generation with no
   re-prompt and no second effect (whereas across an operator-forced restore
   with `journal_gap_gen` a missing earlier-generation key enters
-  `Unknowable`). A store file replaced by an older
-  copy without a raised generation is reported by the client and not
-  merged.
+  `Unknowable`). Where a store file is replaced by an
+  older copy without a raised generation, the client shows the rows of that
+  copy and none of its own.
 - **T-CONN-7. Renewal and the token.** A session renewed before its
   expiry keeps its subscriptions and its sequence. One that is not
   renewed receives `closing` with `expired`. A session's expiry is never

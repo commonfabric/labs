@@ -886,7 +886,7 @@ require.
 - **CLIENT-57.** The `first` message carries everything the first screen
   needs: every plan the client lacks, with its templates and the handler
   functions the client may predict; the rows of each window; the support
-  rows; values from other spaces; and the positions. The client sends
+  rows; values from other spaces; and the generation. The client sends
   nothing more before the screen is interactive. The transport counts one
   sequential round trip.
 - **CLIENT-58.** A template the client has never received is unseen content,
@@ -902,8 +902,8 @@ require.
   space to another inside a running application carries rows only.
 - **CLIENT-79.** The HTTP response that carries a first screen is issued
   for a session the server has already authenticated, and the request
-  names that session. The response states the session's generation and
-  positions and its place in the session's sequence of messages
+  names that session. The response states the generation of the space
+  and its place in the session's sequence of messages
   (CLIENT-14). The identifiers and the label dictionary entries it carries
   are recorded for the session as a `frame`'s are (CLIENT-18, CLIENT-20).
   A `frame` that arrives on the socket before the response is applied
