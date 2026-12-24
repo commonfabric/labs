@@ -1514,7 +1514,7 @@ impl Live {
                                 report.durable.batch,
                             )?;
                             let press = press_id(self.application.space_id, ingress);
-                            self.application.pressed(&[press]);
+                            self.application.pressed(&report.durable, &[press]);
                         }
                         let Some((_, EventOutcome::Invocation { receipt, .. })) =
                             std::mem::take(&mut report.outcomes).into_iter().last()

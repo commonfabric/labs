@@ -3,6 +3,9 @@
 use super::{Result, Store};
 use crate::events::{EventTarget, PrincipalId};
 
+/// How many batches of a chain the search for its presses reads.
+const CHAIN_BATCHES: u32 = 1_000;
+
 impl Store {
     /// A rule firing changes the pending event's batch when it settles. Preserve
     /// its source before that update, then bind the retries to the outbox request
@@ -115,21 +118,38 @@ impl Store {
         )
     }
 
-    /// The presses among the events that began the chain of `batch`, whose
-    /// change the rules of this space follow.
+    /// The presses that began the chain of `batch`, whose change the rules of
+    /// this space follow. The answer to a request begins a chain of its own, so
+    /// the search does not go past it. The retention removes the event of a
+    /// press no later than that of the answers which followed it.
     pub fn chain_presses(&self, batch: u64) -> Result<Vec<u64>> {
-        // The table exists from the first press on.
-        let exists: Vec<bool> = self.db.query(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='reviewed_origins')",
+        // The first press and the first request create their tables.
+        let tables: Vec<String> = self.db.query(
+            "SELECT name FROM sqlite_schema WHERE type='table'
+             AND name IN ('reviewed_origins','outbox_responses')",
             [],
             |r| r.get(0),
         )?;
-        if exists != [true] {
+        let has = |name: &str| tables.iter().any(|table| table == name);
+        if !has("reviewed_origins") {
             return Ok(vec![]);
         }
+        let answered = if has("outbox_responses") {
+            "EXISTS(SELECT 1 FROM events e JOIN outbox_responses r USING(ingress)
+               WHERE e.batch=c.batch AND e.outcome IS NOT NULL)"
+        } else {
+            "0"
+        };
         self.db.query(
-            "SELECT ingress FROM rule_origins JOIN reviewed_origins USING(ingress)
-             WHERE source=? ORDER BY ingress",
+            &format!(
+                "WITH RECURSIVE chain(batch) AS (
+                   VALUES(?) UNION
+                   SELECT s.source FROM chain c JOIN rule_sources s USING(batch)
+                   WHERE NOT {answered} LIMIT {CHAIN_BATCHES})
+                 SELECT ingress FROM chain JOIN events e USING(batch)
+                 JOIN reviewed_origins USING(ingress)
+                 WHERE e.outcome IS NOT NULL ORDER BY ingress"
+            ),
             [batch as i64],
             |r| r.get(0),
         )
@@ -349,11 +369,11 @@ mod tests {
         let mut store = Store::open(&file).unwrap();
         store.install_origins().unwrap();
         assert_eq!(store.chain_presses(10).unwrap(), [0u64; 0]);
-        let sent = |db: &Database, ingress: u8, batch: u64| {
+        let sent = |db: &crate::binding::Database, ingress: u8, batch: u64| {
             let row = params![ingress, [1u8; 32], [ingress; 68], [ingress; 32], batch];
             db.execute("INSERT INTO events VALUES(?,?,?,?,?,x'00')", row)
         };
-        let scan = |db: &Database, ingress: u8, batch: u64| {
+        let scan = |db: &crate::binding::Database, ingress: u8, batch: u64| {
             let row = params![ingress, [1u8; 32], [ingress; 68], batch];
             db.execute("INSERT INTO events VALUES(?,?,?,NULL,?,NULL)", row)
         };
@@ -380,6 +400,39 @@ mod tests {
         let store = Store::open(file).unwrap();
         let presses = [10, 11, 12].map(|batch| store.chain_presses(batch).unwrap());
         assert_eq!(presses, [vec![1], vec![1], vec![]]);
+    }
+
+    /// The event of batch 20 is a press that makes a request. Batch 21 has the
+    /// event of its answer, whose rules commit batch 22. Batch 23 is a scan of
+    /// batch 20, as a control.
+    #[test]
+    fn the_answer_to_a_request_ends_the_chain_of_a_press() {
+        use crate::{events::EventAdmission, outbox::Outbox};
+        let mut store = Store::open_in_memory().unwrap();
+        store.install_origins().unwrap();
+        let admission = EventAdmission::open(store, Default::default(), 0, |_| Ok(())).unwrap();
+        let mut store = Outbox::open(admission).unwrap().into_store();
+        store
+            .transact(|db, _| {
+                let press = params![[1u8; 32], [1u8; 68], [1u8; 32]];
+                db.execute("INSERT INTO events VALUES(1,?,?,?,20,x'00')", press)?;
+                for ingress in [2, 3] {
+                    let waiting = params![ingress, [1u8; 32], [2u8; 68]];
+                    db.execute("INSERT INTO events VALUES(?,?,?,NULL,20,NULL)", waiting)?;
+                }
+                let answer = params![[7u8; 32]];
+                db.execute("INSERT INTO outbox_responses VALUES(?,2,x'00',0)", answer)?;
+                let settle = "UPDATE events SET batch=?,outcome=x'00' WHERE ingress=?";
+                db.execute(settle, [21, 2])?;
+                let scan = params![[1u8; 32], [3u8; 68]];
+                db.execute("INSERT INTO events VALUES(4,?,?,NULL,21,NULL)", scan)?;
+                db.execute(settle, [22, 4])?;
+                db.execute(settle, [23, 3])
+            })
+            .unwrap();
+        store.write(|w| w.record_reviewed_origin(1)).unwrap();
+        let presses = [20, 21, 22, 23].map(|batch| store.chain_presses(batch).unwrap());
+        assert_eq!(presses, [vec![1], vec![], vec![], vec![1]]);
     }
 
     #[test]

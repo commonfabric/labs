@@ -348,7 +348,9 @@ impl Session {
         self.command.is_some()
             && self.template_review.as_ref().is_some_and(|(p, h, i, c)| {
                 (*p, *h, *i) == (plan.hash(), handler, ingress)
-                    && plan.interface.commands_in(handler, &c.action, column)
+                    && plan
+                        .interface
+                        .commands_in(&ir::CommandControl::new(handler, c), column)
             })
     }
 

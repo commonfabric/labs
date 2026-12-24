@@ -938,8 +938,8 @@ pub(crate) struct Shared {
     revocations_read: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     /// The presses that began the changes of a space that its readers have not
-    /// been told of yet.
-    pub(super) pressed: Mutex<BTreeMap<SpaceId, BTreeSet<String>>>,
+    /// been told of yet, by the position of the change.
+    pub(super) pressed: Mutex<BTreeMap<SpaceId, BTreeSet<((u64, u64), String)>>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
     /// What follows the gate for each space in `watchers`. Locked after it.
     pub(super) followed: Mutex<BTreeMap<SpaceId, tokio_util::sync::DropGuard>>,

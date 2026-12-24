@@ -1431,8 +1431,13 @@ fn every_kind_of_change_is_listed_at_its_number() {
         changed(|plan| {
             let (relation, field) = (RELATION, FIELD);
             let columns = PlanKeys::from([FieldUse { relation, field }]);
-            let actions = [("Order".into(), columns)].into_iter().collect();
-            plan.interface.commands.insert(HANDLER, actions);
+            let order = CommandControl {
+                handler: HANDLER,
+                action: "Order".into(),
+                surface: "Bakery".into(),
+                integrity: vec!["Bakery".into()],
+            };
+            plan.interface.commands.insert(order, columns);
         }),
         [(Sends, "command", Some(5))]
     );

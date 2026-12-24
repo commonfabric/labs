@@ -326,7 +326,7 @@ impl mounts::Source for DirectoryWindows<'_> {
 pub(in crate::directory) struct Action {
     pub contract: commonfabric_core_ir::plan::UiContract,
     /// What the control itself says.
-    pub words: Option<String>,
+    pub words: Vec<String>,
     pub disclosed: BTreeMap<String, String>,
     pub bindings: BTreeMap<String, (Vec<u8>, Vec<u8>)>,
     pub inputs: BTreeMap<u32, String>,

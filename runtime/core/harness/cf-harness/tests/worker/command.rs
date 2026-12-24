@@ -67,14 +67,16 @@ struct Case {
     source: String,
     /// The seed of the key of the person who presses. The run is for key 1.
     signer: u8,
+    /// The seed of the key of somebody who writes the draft before the press.
+    author: Option<u8>,
     shown: &'static [&'static str],
     typed: Option<&'static str>,
     /// Whether the same stored text starts a second run.
     again: bool,
     /// Whether the person presses the control a second time.
     twice: bool,
-    /// Whether the press starts two runs.
-    together: bool,
+    /// Whether the pattern has a second run with the name `other`.
+    other: bool,
     /// Whether the server stops and starts between the press and the run.
     restarted: bool,
 }
@@ -84,11 +86,12 @@ impl Case {
         Self {
             source: bakery(changes),
             signer: 1,
+            author: None,
             shown: &[],
             typed: None,
             again: false,
             twice: false,
-            together: false,
+            other: false,
             restarted: false,
         }
     }
@@ -127,11 +130,19 @@ async fn a_press_on_a_button_with_fixed_words_lets_the_run_change_a_row() {
     assert!(ran.asked[0].contains(GIVEN), "{ran:?}");
 }
 
+/// Another person wrote the text that the control shows. The press makes it the
+/// command of the person who pressed. It goes through a list and a condition.
 #[tokio::test]
-async fn a_disclosed_text_in_a_list_and_a_condition_is_a_command() {
+async fn a_disclosed_text_of_another_person_is_a_command() {
     let ran = run(Case {
-        shown: &["Order rye"],
+        author: Some(4),
+        shown: &["Order two loaves"],
         ..Case::new(&[
+            (
+                "const bake =",
+                "const write = handler<{ text: string }, State>(({ text }, s) => { s.draft = text; });\nconst bake =",
+            ),
+            ("return {", "return {\n    write: write(s),"),
             (
                 r#"s.order = "Order bread";"#,
                 "s.orders.push({ text: s.draft, urgent: true });",
@@ -148,7 +159,7 @@ async fn a_disclosed_text_in_a_list_and_a_condition_is_a_command() {
         ])
     })
     .await;
-    assert_eq!(ran.text, "Order rye");
+    assert_eq!(ran.text, "Order two loaves");
     assert_eq!(ran.baked, "rye", "{ran:?}");
 }
 
@@ -282,7 +293,7 @@ async fn a_request_that_waits_for_its_rule_keeps_the_command() {
 #[tokio::test]
 async fn one_press_is_a_command_for_one_run() {
     let ran = run(Case {
-        together: true,
+        other: true,
         ..Case::new(&[
             (
                 "return {",
@@ -296,6 +307,38 @@ async fn one_press_is_a_command_for_one_run() {
     })
     .await;
     assert_eq!(ran.baked, "rye", "{ran:?}");
+}
+
+/// The press starts a run whose answer starts another. The first run does not
+/// get the text, so the press still counts when the second one begins.
+#[tokio::test]
+async fn a_run_that_an_answer_starts_gets_no_command() {
+    let ran = run(Case {
+        other: true,
+        ..Case::new(&[
+            (
+                r#"prompt: ["Help the person.", command], key: s.runs"#,
+                r#"prompt: ["Help the person.", "Think first."], key: s.runs"#,
+            ),
+            (
+                "return {",
+                r#"const other = agent<{ answer: string }>(
+    run.result === undefined ? undefined : { prompt: ["Help the person.", command], key: "other", ceiling: [] },
+  );
+  return {
+    other,"#,
+            ),
+        ])
+    })
+    .await;
+    assert_eq!(ran.text, "Think first.");
+    ran.assert_no_command();
+    assert!(ran.asked[3].contains("Order bread"), "{ran:?}");
+    assert!(!ran.asked[3].contains(GIVEN), "{ran:?}");
+    assert!(
+        ran.asked[4].contains("this turn holds no direct command"),
+        "{ran:?}"
+    );
 }
 
 #[tokio::test]
@@ -609,6 +652,12 @@ impl Bench {
 
 async fn run(case: Case) -> Ran {
     let mut bench = Bench::start(&case.source).await;
+    if let Some(author) = case.author {
+        let mut writer = connect(bench.dir.path(), bench.serving.addr, 3, author, &[]).await;
+        let draft = json!({"text": case.shown[0]});
+        let reply = call(&mut writer, bench.view("write"), draft, 40).await;
+        assert_eq!(reply["status"], "committed", "{reply}");
+    }
     let outcome = bench.press(case.signer, case.shown, case.typed).await;
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
 
@@ -628,7 +677,7 @@ async fn run(case: Case) -> Ran {
         calls("submit_result", json!({"result": {"answer": "done"}})),
         says("finished"),
     ];
-    let runs = 1 + [case.again, case.twice, case.together]
+    let runs = 1 + [case.again, case.twice, case.other]
         .map(usize::from)
         .iter()
         .sum::<usize>();
@@ -644,8 +693,9 @@ async fn run(case: Case) -> Ran {
     command_line.arg("--requests");
     let serving = world.serve_command(command_line);
     bench.settled("run").await;
-    if case.together {
-        bench.settled("other").await;
+    if case.other {
+        let other = bench.view("other");
+        finish(&mut bench.owner, &other, &world, 6).await;
     }
     if case.again {
         let again = bench.view("again");

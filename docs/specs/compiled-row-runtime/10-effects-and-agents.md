@@ -393,8 +393,8 @@ leaves from a handler's commit.
   the requester does. A tool the request names that the harness does not offer
   fails the run before its first model request. A part is a direct command
   where its label has the evidence that the requester gave this text by the
-  press that began the chain of this request (LABEL-129). Authorship is not enough: it states who wrote a value and not
-  what it was written for. A part whose label names another person or an outside
+  press that began the chain of this request (LABEL-129). Authorship is not
+  enough: it states who wrote a value and not what it was written for. A part whose label names another person or an outside
   source is quoted material, and so is one that another person gave as a
   command. Every other part is context, including one the
   requester wrote and one an agent wrote for them (LABEL-108, LABEL-112).

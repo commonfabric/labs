@@ -939,11 +939,11 @@ impl Lower<'_, '_> {
             let Some(contract) = contract.filter(|contract| contract.gives_command()) else {
                 continue;
             };
-            let action = contract.fields().and_then(|fields| fields.get("action"));
-            if let Some(Ty::Literal(action)) = action.map(|action| &action.ty)
+            let action = write_condition("uiContract", contract);
+            if let Some(contract) = action.and_then(|action| action.ui_contract())
                 && let Some(handler) = self.writer_handler(key)
             {
-                controls.push((handler, action.clone()));
+                controls.push(CommandControl::new(handler, &contract));
             }
         }
         if controls.is_empty() {
@@ -959,9 +959,8 @@ impl Lower<'_, '_> {
                 "`CommandByAction` on {path} needs a text, or a list whose rows have a text field"
             )));
         }
-        for (handler, action) in controls {
-            let actions = self.plan.interface.commands.entry(handler).or_default();
-            let declared = actions.entry(action).or_default();
+        for control in controls {
+            let declared = self.plan.interface.commands.entry(control).or_default();
             declared.extend(columns.iter().cloned());
         }
         Ok(())

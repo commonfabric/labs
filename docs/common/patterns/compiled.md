@@ -1713,10 +1713,9 @@ adds.
 
 The command is one of these texts:
 
-- the fixed words of the control, here "Order bread";
-- the name of its action, here "Order", where the template does not fix every
-  word that the control shows: it contains a computed text or a component with
-  words of its own such as `cf-chip`, or it has no words but a picture;
+- the fixed words of the control, here "Order bread". A computed text or a
+  component such as `cf-chip` between them separates two texts;
+- the name of its action, here "Order", if the control has no fixed words;
 - a text that the page shows and the control lists in `discloses`;
 - a text that the person typed into the control.
 

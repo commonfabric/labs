@@ -877,18 +877,16 @@ pub struct InterfaceDef {
     pub collection_reads: PlanMap<HandlerId, PlanMap<InputId, CollectionRead>>,
     pub collection_read_sites: PlanMap<SiteId, CollectionRead>,
     pub relation_work_sites: PlanMap<SiteId, WorkCounts>,
-    /// The text fields in which a press gives a command (LABEL-129), by the
-    /// handler of the control and the name of its action.
-    pub commands: PlanMap<HandlerId, PlanMap<Text, PlanKeys<FieldUse>>>,
+    /// The text fields in which a press on a control gives a command
+    /// (LABEL-129).
+    pub commands: PlanMap<CommandControl, PlanKeys<FieldUse>>,
 }
 
 impl InterfaceDef {
-    /// Whether a press on `action` gives a command in this field.
-    pub fn commands_in(&self, handler: HandlerId, action: &str, column: &FieldUse) -> bool {
-        self.commands
-            .get(&handler)
-            .and_then(|actions| actions.get(&Text::from(action)))
-            .is_some_and(|columns| columns.contains(column))
+    /// Whether a press on this control gives a command in this field.
+    pub fn commands_in(&self, control: &CommandControl, column: &FieldUse) -> bool {
+        let columns = self.commands.get(control);
+        columns.is_some_and(|columns| columns.contains(column))
     }
 }
 

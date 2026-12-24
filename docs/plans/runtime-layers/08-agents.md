@@ -242,7 +242,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    person notices:_ their agent can use the page they are looking at. +400 −50.
    Depends on 2, change 5 of plan 3 and labs#10917.
 
-<!-- Change 5 has landed. The others keep their numbers. -->
+<!-- There is no change 5. The numbers of the others are used elsewhere. -->
 
 6. **No setting names who may give a command.** Remove `surfaces`,
    `command_line` and the lists `commands` in `configuration.rs`, and the match
@@ -378,8 +378,7 @@ An agent with a page costs what a browser tab costs: measure server memory with
 - §18.3.1.1 (specs#169) lets a stored text keep the claim. State that a
   declaration in the pattern's own plan suffices. §13.13.19.7 has standing
   instructions for browsing: extend them to every act outside.
-- LANG-137, EFFECT-55 and 62, RUN-15: remove "carries no direct command".
-  AGENT-30 and 49, T-AGENT-19: only for a call that leaves and changes
+- AGENT-30 and 49, T-AGENT-19: only for a call that leaves and changes
   something. AGENT-56: for every call that leaves. AGENT-50, RUN-26, HTEST-10
   and their row in module 26: remove the list of surfaces.
 - CFC, pull request F of plan 15: "An agent's statement is evidence that its

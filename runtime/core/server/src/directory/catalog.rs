@@ -140,18 +140,24 @@ impl Catalog {
             CREATE INDEX IF NOT EXISTS mounted_exports ON export_consumers(consumer);
             CREATE TABLE IF NOT EXISTS rule_intents(
                 consumer BLOB NOT NULL, source BLOB NOT NULL, generation INTEGER NOT NULL,
-                position INTEGER NOT NULL, writer BLOB NOT NULL,
+                position INTEGER NOT NULL, writer BLOB NOT NULL, presses BLOB,
                 UNIQUE(consumer,source,generation,position));
             CREATE TABLE IF NOT EXISTS rule_queue(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, consumer BLOB NOT NULL, source BLOB NOT NULL,
                 generation INTEGER NOT NULL, position INTEGER NOT NULL, writer BLOB NOT NULL,
-                UNIQUE(consumer,source,generation,position));
+                presses BLOB, UNIQUE(consumer,source,generation,position));
             CREATE INDEX IF NOT EXISTS pending_rules ON rule_queue(consumer,id);
             CREATE TABLE IF NOT EXISTS rule_watches (
                 peer BLOB,source_space BLOB,consumer BLOB,watch BLOB,registration BLOB NOT NULL,upstream INTEGER NOT NULL,
                 PRIMARY KEY(peer,source_space,consumer,watch,upstream)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS watched_sources ON rule_watches(source_space);
         ")?;
+        for table in ["rule_intents", "rule_queue"] {
+            let named = "SELECT 1 FROM pragma_table_info(?) WHERE name='presses'";
+            if !tx.prepare(named)?.exists([table])? {
+                tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN presses BLOB"))?;
+            }
+        }
         if migrate {
             tx.execute_batch(
                 "INSERT INTO mounted_sources SELECT consumer,source_space,kind FROM dep_edges;
@@ -919,11 +925,13 @@ impl Catalog {
             return Ok(());
         }
         let bytes = rmp_serde::to_vec(writer)?;
+        let presses = Some(&writer.presses).filter(|presses| !presses.is_empty());
+        let presses = presses.map(rmp_serde::to_vec).transpose()?;
         let mut db = self.db();
         let tx = db.transaction()?;
         for target in targets {
-            tx.execute("INSERT INTO rule_intents(consumer,source,generation,position,writer) VALUES(?,?,?,?,?)
-                ON CONFLICT(consumer,source,generation,position) DO NOTHING",params![target,source,cut.0,cut.1,bytes])?;
+            tx.execute("INSERT INTO rule_intents(consumer,source,generation,position,writer,presses) VALUES(?,?,?,?,?,?)
+                ON CONFLICT(consumer,source,generation,position) DO NOTHING",params![target,source,cut.0,cut.1,bytes,presses])?;
         }
         // The intent survives a failed queue insertion. Keep the first
         // writer even if another notification retries the same cut.
@@ -950,8 +958,8 @@ impl Catalog {
     fn enqueue_intents(db: &mut Connection, source: Option<SpaceId>) -> HostResult<()> {
         let tx = db.transaction()?;
         tx.execute(
-            "INSERT INTO rule_queue(consumer,source,generation,position,writer)
-             SELECT consumer,source,generation,position,writer FROM rule_intents
+            "INSERT INTO rule_queue(consumer,source,generation,position,writer,presses)
+             SELECT consumer,source,generation,position,writer,presses FROM rule_intents
              WHERE ?1 IS NULL OR source=?1 ORDER BY rowid
              ON CONFLICT(consumer,source,generation,position) DO NOTHING",
             [source],
@@ -967,7 +975,7 @@ impl Catalog {
     pub(super) fn pending_rules(&self, cut: Option<RuleCut>) -> HostResult<Vec<PendingRule>> {
         let db = self.db();
         let mut stmt = db.prepare_cached(
-            "SELECT id,consumer,source,generation,position,writer FROM rule_queue
+            "SELECT id,consumer,source,generation,position,writer,presses FROM rule_queue
              WHERE ?1 IS NULL OR (source=?1 AND generation=?2 AND position=?3) ORDER BY id",
         )?;
         let mut rows = stmt.query(params![
@@ -977,6 +985,11 @@ impl Catalog {
         ])?;
         let mut causes = Vec::new();
         while let Some(row) = rows.next()? {
+            let mut writer: super::routing::RuleWriter =
+                rmp_serde::from_slice(&row.get::<_, Vec<u8>>(5)?)?;
+            if let Some(presses) = row.get::<_, Option<Vec<u8>>>(6)? {
+                writer.presses = rmp_serde::from_slice(&presses)?;
+            }
             causes.push(PendingRule {
                 id: row.get(0)?,
                 consumer: row.get(1)?,
@@ -985,7 +998,7 @@ impl Catalog {
                     generation: row.get(3)?,
                     position: row.get(4)?,
                 },
-                writer: rmp_serde::from_slice(&row.get::<_, Vec<u8>>(5)?)?,
+                writer,
             });
         }
         Ok(causes)

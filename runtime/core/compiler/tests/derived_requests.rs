@@ -1458,11 +1458,10 @@ fn a_plan_names_the_text_fields_in_which_a_press_gives_a_command() {
             names.next().unwrap().0.clone()
         };
         let mut found = Vec::new();
-        for actions in plan.interface.commands.values() {
-            for (action, columns) in actions {
-                assert_eq!(*action, "Order".into());
-                found.extend(columns.iter().map(name));
-            }
+        for (control, columns) in &plan.interface.commands {
+            let names = (control.action.clone(), control.surface.clone());
+            assert_eq!(names, ("Order".into(), "Bakery".into()));
+            found.extend(columns.iter().map(name));
         }
         found
     };
@@ -1498,18 +1497,41 @@ fn a_command_needs_a_field_that_is_a_text() {
     }
 }
 
-/// The words of a control can be a command only where its template fixes all of
-/// them. Otherwise the name of its action stands for them.
+/// A name that the pattern computes identifies no control.
+#[test]
+fn a_declared_control_has_a_fixed_name() {
+    let source = bakery("CommandByAction", "s.order");
+    for (name, value) in [("data-ui-action", "Order"), ("data-ui-pattern", "Bakery")] {
+        let fixed = format!(r#"{name}="{value}""#);
+        let response = compile(&source.replace(&fixed, &format!("{name}={{s.order}}")));
+        let CompileResponse::Rejected(errors) = &response else {
+            panic!("{name}: {response:?}")
+        };
+        let hint = format!("write `{name}` as a quoted text");
+        assert!(errors[0].message.contains(&hint), "{errors:?}");
+    }
+    let response = compile(&source.replace(r#"action="Order""#, r#"action="Orders""#));
+    let CompileResponse::Rejected(errors) = &response else {
+        panic!("{response:?}")
+    };
+    let hint = "declares the control `Orders` on `Bakery`. The declared control is `Order` on";
+    assert!(errors[0].message.contains(hint), "{errors:?}");
+}
+
+/// A person sees these texts in every state of the page. The name of the action
+/// counts only for a control that has none.
 #[test]
 fn a_control_has_the_words_that_its_template_fixes() {
     for (control, words) in [
-        ("Order bread", "Order bread"),
-        ("Order <b>rye</b> bread", "Order rye bread"),
-        ("{s.kind}", "Order"),
-        ("Order {s.kind}", "Order"),
-        ("Order <cf-text tone=\"muted\">rye</cf-text>", "Order rye"),
-        ("Order <cf-chip label=\"rye\" />", "Order"),
-        ("", "Order"),
+        ("Take bread", &["Take bread"][..]),
+        ("Take <b>rye</b> bread", &["Take rye bread"]),
+        ("{s.kind}", &["Order"]),
+        ("Keep {s.kind}", &["Keep"]),
+        ("Take {s.kind} <b>now</b>", &["Take", "now"]),
+        ("Take <cf-text tone=\"muted\">rye</cf-text>", &["Take rye"]),
+        ("Take <cf-chip label=\"rye\" />", &["Take"]),
+        ("<cf-chip label=\"rye\" />", &["Order"]),
+        ("", &["Order"]),
     ] {
         let source = r#"import {UI,handler,pattern,type CommandByAction,type Default,type PatternState} from "@commonfabric/pattern-language";
 interface State {
@@ -1526,6 +1548,6 @@ export default pattern((s: PatternState<State>)=>({
         let template = plan.templates.values().next().unwrap();
         let (&node, _) = template.reviewed_sites().iter().next().unwrap();
         let shown = template.reviewed_words(node, &plan.constants);
-        assert_eq!(shown.as_deref(), Some(words), "{control}");
+        assert_eq!(shown, words, "{control}");
     }
 }

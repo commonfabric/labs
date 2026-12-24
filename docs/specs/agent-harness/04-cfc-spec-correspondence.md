@@ -134,8 +134,8 @@ press wrote. The harness worker takes this evidence as the capture record that
 bytes of the prompt part, compares the subject with the person the run is for,
 and then binds the slot itself. This also meets `AH-CFC-5`, because the
 authority of the run comes from the worker's own binding and not from the copy
-of the text. Whether stored evidence may serve in this way is the open ruling of
-[specs#169](https://github.com/commonfabric/specs/pull/169). The rules of the
+of the text. [specs#169](https://github.com/commonfabric/specs/pull/169)
+proposes the rule that lets stored evidence serve in this way. The rules of the
 pattern host are in
 [`LABEL-129`](../compiled-row-runtime/08-labels-and-policy.md) and
 [`RUN-15`](../compiled-row-runtime/28-harness-runs-and-records.md).

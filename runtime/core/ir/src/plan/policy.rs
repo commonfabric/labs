@@ -46,6 +46,29 @@ pub struct UiContract {
     pub required_event_integrity: Vec<String>,
 }
 
+record! {
+    /// A control whose press gives a command, with the handler that it sends to.
+    #[derive(Ord, PartialOrd)]
+    CommandControl {
+        handler: HandlerId,
+        action: Text,
+        surface: Text,
+        integrity: Vec<Text>,
+    }
+}
+
+impl CommandControl {
+    pub fn new(handler: HandlerId, contract: &UiContract) -> Self {
+        let integrity = contract.required_event_integrity.iter();
+        Self {
+            handler,
+            action: contract.action.as_str().into(),
+            surface: contract.trusted_pattern.as_str().into(),
+            integrity: integrity.map(|name| name.as_str().into()).collect(),
+        }
+    }
+}
+
 impl PolicyDef {
     pub fn has_write_conditions(&self) -> bool {
         [
@@ -101,9 +124,11 @@ impl PolicyDef {
         atoms.filter_map(|atom| atom.ui_contract().or_else(|| atom.writer()?.1))
     }
 
-    /// Whether this policy lets `handler` write after a press on `action`.
-    pub fn admits_press(&self, handler: HandlerId, action: &Text) -> bool {
-        let is = |contract: &UiContract| Text::from(contract.action.as_str()) == *action;
+    /// Whether this policy lets the handler of `control` write after a press on
+    /// it.
+    pub fn admits_press(&self, control: &CommandControl) -> bool {
+        let handler = control.handler;
+        let is = |contract: &UiContract| CommandControl::new(handler, contract) == *control;
         let clauses = self.authorized_writers.iter().flat_map(|c| &c.clauses);
         let mut atoms = clauses.flat_map(|clause| &clause.alternatives);
         atoms.any(|atom| match atom.writer() {

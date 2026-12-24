@@ -152,7 +152,7 @@ fn commit_requires_the_nonce_to_match_the_endorsement_kind() -> crate::HostResul
             trusted_pattern: "Review".into(),
             required_event_integrity: vec!["Review".into()],
         },
-        words: None,
+        words: vec![],
         disclosed: Default::default(),
         bindings: Default::default(),
         inputs: Default::default(),

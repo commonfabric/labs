@@ -189,10 +189,11 @@ type. The input retains its empty list of references as the value default. Only
 instance creation assigns identities to the starting rows.
 
 `commands` (tag `0xf0`, LABEL-129) names the text fields in which a press gives
-a command, by the handler of the control and the name of its action. The encoder
-omits an empty map and the decoder rejects an explicit empty map. The verifier
-checks that the handler is reviewed, that each field is a text, and that the
-writers of the field admit this handler after this action.
+a command. Each key is a control: its handler, the name of its action, the name
+of its surface, and the ordered names of the evidence that it requires. The
+encoder omits an empty map and the decoder rejects an explicit empty map. The
+verifier checks that the handler is reviewed, that each field is a text, and
+that the writers of the field admit this handler after a press on this control.
 
 Each inside link, outside link, or title hole owns a separate column in its
 view. Link release replaces the destination before delivery, so another hole or

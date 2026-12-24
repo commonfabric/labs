@@ -117,6 +117,35 @@ impl Projection {
     }
 }
 
+/// Explains why the verifier refuses a control whose press no field declares.
+pub(super) fn undeclared_control(plan: &ExecutablePlan) -> Option<String> {
+    let name = |c: &UiContract| format!("`{}` on `{}`", c.action, c.trusted_pattern);
+    for template in plan.templates.values() {
+        for site in template.reviewed_sites().values() {
+            let EventBindingTarget::Reviewed { handler, .. } = site.event.target else {
+                continue;
+            };
+            let Some(control) = site.contract(&plan.constants) else {
+                continue;
+            };
+            let fields = plan.field_actions(handler);
+            let fields = fields.filter_map(|atom| atom.ui_contract());
+            let declared: Vec<_> = plan.template_actions(handler).chain(fields).collect();
+            if !declared.is_empty() && !declared.contains(&control) {
+                let declared: Set<_> = declared.iter().map(name).collect();
+                let declared: Vec<_> = declared.into_iter().collect();
+                return Some(format!(
+                    "no field that this handler writes declares the control {}. The declared \
+                     control is {}. Its name, its surface and the evidence have to be the same",
+                    name(&control),
+                    declared.join(" or ")
+                ));
+            }
+        }
+    }
+    None
+}
+
 impl<'a> Lower<'a, '_> {
     pub(super) fn verb(&self, f: &Frame, e: &Expression) -> Result<Option<HandlerId>> {
         if let Some(Binding::Verb(id)) = self.binding(f, e) {

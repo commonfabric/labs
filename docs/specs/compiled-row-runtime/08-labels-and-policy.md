@@ -361,41 +361,44 @@ Checks run in four places:
 - **LABEL-129.** A text that a person gave by a press can keep the evidence of
   it, in a field that declares this with `CommandByAction` (LANG-121). When the
   server has verified the gesture, it binds the texts of the press: the texts
-  that the person entered, those that the control disclosed, and the words
-  that the template fixes inside the control. Where the template does not fix
-  every word that a control shows, as with a computed text or a component with
-  words of its own, or where it shows no words, the name of its action stands
-  in place of them. A nonempty text that the handler of this event writes into
-  a field that names this handler and this action, and that equals one of these
+  that the person entered, those that the control disclosed, and each text that
+  the template fixes inside the control. A value or a component with words of
+  its own separates two of these. Where the template fixes no text in the
+  control, the name of its action stands in place of them. The control's name,
+  its surface and the evidence that it requires are literals of the pattern
+  (LANG-122), so no value can take the name of a declared control. A nonempty
+  text that the handler of this event writes into a field that declares this
+  handler, action, surface and evidence, and that equals one of the bound texts
   or one of these after `trim()`, carries `PromptSlotBound` in its integrity,
-  with the role `direct-command`. The plan lists these fields by handler and
-  action (`commands` in its interface section), and the verifier requires that
-  each is a text and that its write policy admits this handler after this
-  action. The evidence has the server's name as
-  the kernel, the person as the subject, the control as the surface, the
-  event of the press as its space and its event number, and the digest of the
-  text. The surface names the control by the
-  names of its surface and its action, and by its plan, its template and its
-  node. The evidence has no digest of what the control disclosed, because a
-  reader of the text need not be a reader of every value there. A pattern
-  cannot write or declare it, and a delegate's session and a review that the
-  server's challenge starts give none. It is a claim about one value, as
-  authorship is: an unchanged copy that a firing writes keeps it (LABEL-108),
-  and any other value, a join, and a copy that a person's own later event
-  writes do not. It adds no reader of the text. Who reads the text can also
-  read who pressed which control. The evidence goes where the text goes, also
-  to another space or server, as the rest of its label does. Each
-  press makes a label of its own.
+  with the role `direct-command`. The plan lists these fields for each control
+  (`commands` in its interface section), and the verifier requires that each is
+  a text and that its write policy admits this handler after a press on this
+  control. The evidence has the kind of the program that checked the press as
+  the kernel, the person as the subject, the control as the surface, the event
+  of the press as its space and its event number, and the digest of the text.
+  The surface names the control by the names of its surface and its action, and
+  by its plan, its template and its node. The evidence has no digest of what the
+  control disclosed, because a reader of the text need not be a reader of every
+  value there. A pattern cannot write or declare it, and a delegate's session
+  and a review that the server's challenge starts give none. It is a claim about
+  one value, as authorship is: an unchanged copy that a firing writes keeps it
+  (LABEL-108), and any other value, a join, and a copy that a person's own later
+  event writes do not. It adds no reader of the text. Who reads the text can
+  also read who pressed which control. The evidence goes where the text goes,
+  also to another space or server, as the rest of its label does. Each press
+  makes a label of its own.
   A command holds only for the chain of events that the press began. Where the
   server builds the request of an `agent` call, it leaves out the evidence of
-  every press that did not begin the chain of this request. The run then has
-  the text as background. The store names the events that began a chain in the
-  space (VIEW-90), also after a restart. A rule that a change of another space
-  starts gets the presses with the queued change. A run that a read of a page
-  starts, and one that follows the answer to a request or a call of another
-  instance, has no press.
-  A harness decides what it accepts, and tells
-  the model which control gave the command (RUN-15). The rule is proposed in
+  every press that did not begin the chain of this request. The run then has the
+  text as background. The store names the events that began a chain in the space
+  (VIEW-90), also after a restart. The answer to a request begins a chain of its
+  own, and so does a call that another instance makes. The search for a press
+  ends after 1,000 commits of a chain. A rule that a change of another space
+  starts gets the presses with the queued change. If the server stops before it
+  has queued the change, or if a pattern was installed or changed in the same
+  commit, the rule gets none. A run that a read of a page starts has no press.
+  A harness decides what it accepts, and tells the model which control gave the
+  command (RUN-15). The rule is proposed in
   [specs#169](https://github.com/commonfabric/specs/pull/169).
 - **LABEL-110.** When evaluating exchange rules and policy clauses that
   name a space, the kernel generates the `HasRole` point fact (`reader` or

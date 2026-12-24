@@ -1099,7 +1099,8 @@ pub(super) struct RuleWriter {
     pub session: Option<SpaceId>,
     pub proof: Option<commonfabric_core_store::space::Provenance>,
     /// The presses that began the chain of the change, by their `press_id`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// The rule queue stores them in a column of their own.
+    #[serde(skip)]
     pub presses: Vec<String>,
 }
 
@@ -2788,11 +2789,14 @@ impl Shared {
         home: SpaceId,
         mut writer: Option<RuleCause>,
     ) -> HostResult<()> {
+        let cut = self.unpublished_cut(home);
         let presses = self.pressed.lock().unwrap().remove(&home);
         if let (Some(cause), Some(presses)) = (&mut writer, presses) {
-            cause.writer.presses = presses.into_iter().collect();
+            // The readers already know the changes up to this position.
+            let known = self.published.lock().unwrap().get(&home).copied();
+            let new = presses.into_iter().filter(|(at, _)| Some(*at) > known);
+            cause.writer.presses = new.map(|(_, press)| press).collect();
         }
-        let cut = self.unpublished_cut(home);
         let (ranks, rule_targets) = self.delivery_graph(home, cut.is_some())?;
         let targets = if writer.is_some() && cut.is_some() {
             self.rule_consumers(&ranks)?
@@ -18600,6 +18604,11 @@ export const Work=pattern((s:PatternState<State>)=>{
                     let mut turn = shared.turn(space).await.unwrap();
                     turn.slot.wake(shared, space)?;
                     shared.published.lock().unwrap().insert(space, (0, 0));
+                    // The readers already know the change of the first press.
+                    let presses = [((0, 0), "known".into()), ((0, 1), "new".into())];
+                    let mut pressed = shared.pressed.lock().unwrap();
+                    pressed.insert(space, presses.into());
+                    drop(pressed);
                     shared.invalidate_from(
                         space,
                         Some(RuleCause {
@@ -18607,8 +18616,11 @@ export const Work=pattern((s:PatternState<State>)=>{
                             peer: None,
                         }),
                     )?;
+                    assert!(!shared.pressed.lock().unwrap().contains_key(&space));
                 }
-                assert_eq!(shared.catalog.pending_rules(None)?.len(), 2);
+                let pending = shared.catalog.pending_rules(None)?;
+                let presses: Vec<_> = pending.iter().map(|rule| &rule.writer.presses).collect();
+                assert_eq!(presses, [&["new".to_owned()], &["new".to_owned()]]);
                 drop(hold);
                 // The current-thread executor has reserved both waves but
                 // has yet to poll either. The ancestor turn itself is free.

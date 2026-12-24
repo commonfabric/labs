@@ -229,23 +229,21 @@ pub struct ReviewedSite<'a> {
 }
 
 impl ReviewedSite<'_> {
-    /// The words that the control shows. A control whose words the template
-    /// does not fix has the name of its action instead. That is also a control
-    /// with a component that shows more than its children, such as a label.
-    pub fn words(&self, constants: &[Constant]) -> Option<String> {
-        if !self.component.is_none_or(shows_children) {
-            return self.contract(constants).map(|contract| contract.action);
+    /// The texts that the template fixes inside the control. A value, a list or
+    /// a component that the control shows between two of them keeps them apart.
+    /// A control with no fixed text has the name of its action instead.
+    pub fn words(&self, constants: &[Constant]) -> Vec<String> {
+        let mut texts = vec![String::new()];
+        let mut pending = Vec::new();
+        if self.component.is_none_or(shows_children) {
+            pending.extend(self.children.iter().rev());
         }
-        let mut words = Vec::new();
-        let mut pending: Vec<_> = self.children.iter().rev().collect();
         while let Some(node) = pending.pop() {
             match node {
-                TemplateNode::Text { value } => {
-                    let Ok(text) = String::from_utf16(&value.to_utf16()) else {
-                        return self.contract(constants).map(|contract| contract.action);
-                    };
-                    words.push(text);
-                }
+                TemplateNode::Text { value } => match String::from_utf16(&value.to_utf16()) {
+                    Ok(text) => texts.last_mut().expect("a text").push_str(&text),
+                    Err(_) => texts.push(String::new()),
+                },
                 TemplateNode::Element { children, .. } | TemplateNode::Fragment { children } => {
                     pending.extend(children.iter().rev());
                 }
@@ -254,14 +252,18 @@ impl ReviewedSite<'_> {
                     children,
                     ..
                 } if shows_children(component) => pending.extend(children.iter().rev()),
-                _ => return self.contract(constants).map(|contract| contract.action),
+                _ => texts.push(String::new()),
             }
         }
-        let words = words.concat();
-        match words.trim() {
-            "" => self.contract(constants).map(|contract| contract.action),
-            words => Some(words.to_owned()),
+        let texts = texts.iter().map(|text| text.trim());
+        let mut words: Vec<_> = texts
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if words.is_empty() {
+            words.extend(self.contract(constants).map(|contract| contract.action));
         }
+        words
     }
 
     /// Resolves the declaration on the control and its surface. The signed
@@ -315,10 +317,11 @@ impl TemplateDef {
         Some((site.event, site.contract(constants)?))
     }
 
-    /// Returns the words that a reviewed control shows.
-    pub fn reviewed_words(&self, node: u32, constants: &[Constant]) -> Option<String> {
-        self.reviewed_site(&mut |id, _| id == node)?
-            .words(constants)
+    /// Returns the texts that a reviewed control shows in every state.
+    pub fn reviewed_words(&self, node: u32, constants: &[Constant]) -> Vec<String> {
+        self.reviewed_site(&mut |id, _| id == node)
+            .map(|site| site.words(constants))
+            .unwrap_or_default()
     }
 
     /// Lists the reviewed events by node. A valid template numbers each one

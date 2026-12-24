@@ -780,24 +780,26 @@ impl Schema<'_> {
         }
         // A press gives a command only in a text field that this handler may
         // write after a press on this control.
-        for (&handler, actions) in &interface.commands {
+        for (control, columns) in &interface.commands {
             require(
-                interface.reviewed_writers.contains(&handler) && !actions.is_empty(),
+                interface.reviewed_writers.contains(&control.handler) && !columns.is_empty(),
                 InvalidPolicy,
             )?;
-            for (action, columns) in actions {
-                require(!columns.is_empty(), InvalidPolicy)?;
-                for column in columns {
-                    let ty = self.field_use(column)?.ty;
-                    let mut admits = false;
-                    for id in self.plan.writer_policies(column) {
-                        let policy = self.plan.policies.get(&id).ok_or(UnknownPolicy(id))?;
-                        let texts = policy.actions();
-                        self.charge_scan(texts.map(|c| c.action.len()).sum())?;
-                        admits |= policy.admits_press(handler, action);
-                    }
-                    require(admits && self.plan.is_text(ty), InvalidPolicy)?;
+            for column in columns {
+                let ty = self.field_use(column)?.ty;
+                let mut admits = false;
+                for id in self.plan.writer_policies(column) {
+                    let policy = self.plan.policies.get(&id).ok_or(UnknownPolicy(id))?;
+                    let texts = policy.actions().map(|contract| {
+                        let attested = contract.required_event_integrity.iter();
+                        contract.action.len()
+                            + contract.trusted_pattern.len()
+                            + attested.map(String::len).sum::<usize>()
+                    });
+                    self.charge_scan(texts.sum())?;
+                    admits |= policy.admits_press(control);
                 }
+                require(admits && self.plan.is_text(ty), InvalidPolicy)?;
             }
         }
         for (&id, &policy) in &interface.trusted_actions {

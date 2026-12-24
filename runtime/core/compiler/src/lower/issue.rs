@@ -629,15 +629,15 @@ impl<'a> Lower<'a, '_> {
 
     /// The controls whose presses write a stored field and give no command.
     fn silent_controls(&self, column: &FieldUse) -> Vec<String> {
-        let commands = &self.plan.interface.commands;
-        let gives = |action: &str| {
-            let mut handlers = commands.keys();
-            handlers.any(|&id| self.plan.interface.commands_in(id, action, column))
+        let interface = &self.plan.interface;
+        let gives = |contract: &UiContract| {
+            let mut handlers = interface.commands.keys().map(|control| control.handler);
+            handlers.any(|id| interface.commands_in(&CommandControl::new(id, contract), column))
         };
         let policies = self.plan.writer_policies(column);
         let controls = policies.flat_map(|id| self.plan.policies[&id].actions());
-        let names = controls.map(|contract| contract.action);
-        names.filter(|action| !gives(action)).collect()
+        let silent = controls.filter(|contract| !gives(contract));
+        silent.map(|contract| contract.action).collect()
     }
 
     #[allow(clippy::too_many_arguments)]

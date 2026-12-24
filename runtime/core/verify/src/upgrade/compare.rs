@@ -835,15 +835,9 @@ impl<'a> Pair<'a> {
             self.members(part, x, y, |id| id.0, kinds);
         }
         // What the text of a press may tell an agent to do.
-        for (id, (x, y)) in zip(a.commands.iter(), b.commands.iter()) {
-            let (none, part) = (PlanMap::new(), "command");
-            let (x, y) = (x.unwrap_or(&none), y.unwrap_or(&none));
-            for (_, (x, y)) in zip(x.iter(), y.iter()) {
-                let empty = PlanKeys::new();
-                let (x, y) = (x.unwrap_or(&empty), y.unwrap_or(&empty));
-                if x != y {
-                    self.note(Kind::Sends, part, Some(id.0));
-                }
+        for (control, (x, y)) in zip(a.commands.iter(), b.commands.iter()) {
+            if x != y {
+                self.note(Kind::Sends, "command", Some(control.handler.0));
             }
         }
     }

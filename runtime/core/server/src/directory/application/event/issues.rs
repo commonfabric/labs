@@ -1151,7 +1151,7 @@ impl Live {
                         let applied = report.outcomes.iter().any(|(_, o)| o.applied());
                         if applied {
                             crate::directory::restore::materialized_issue(store.path(), target)?;
-                            self.application.pressed(&presses);
+                            self.application.pressed(&report.durable, &presses);
                         }
                         self.application.pending |= !report.outbox.is_empty();
                         // A refusal counts, because the event of another call

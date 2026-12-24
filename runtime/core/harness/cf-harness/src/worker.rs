@@ -415,8 +415,6 @@ fn command(label: &Label, subject: &str, prompt: &str) -> Option<PromptEvidence>
             kernel_name: "cf-harness".into(),
             surface: capture.surface.clone(),
             subject: subject.into(),
-            // A client chooses the identifier of its event, so another press
-            // can have the same one.
             capture: Digest::of(&press).to_string(),
             slot_digest: Digest::of(b"requests.prompt").to_bytes(),
             label: label.clone(),

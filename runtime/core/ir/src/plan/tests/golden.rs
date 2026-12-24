@@ -321,14 +321,19 @@ fn interface_extensions() -> [(Vec<u8>, Extend, usize); 15] {
             1,
         ),
         (
-            vec![0xf0, 1, 0, 1, 1, b'x', 1, 1, 1],
+            vec![0xf0, 1, 0, 1, b'x', 1, b'y', 1, 1, b'z', 1, 1, 1],
             |interface| {
                 let column = FieldUse {
                     relation: RELATION,
                     field: FIELD,
                 };
-                let actions = PlanMap::from([("x".into(), PlanKeys::from([column]))]);
-                interface.commands.insert(HANDLER, actions);
+                let control = CommandControl {
+                    handler: HANDLER,
+                    action: "x".into(),
+                    surface: "y".into(),
+                    integrity: vec!["z".into()],
+                };
+                interface.commands.insert(control, PlanKeys::from([column]));
             },
             1,
         ),
