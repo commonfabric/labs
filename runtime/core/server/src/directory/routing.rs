@@ -165,8 +165,6 @@ pub(crate) struct Peer {
     staged: Mutex<PeerStages>,
     capacity: Arc<Semaphore>,
     pub(super) subs: Mutex<BTreeMap<u32, Vec<u8>>>,
-    /// The instances and views with a timer for events that a read caused.
-    held_reads: Mutex<std::collections::BTreeSet<(SpaceId, u32)>>,
     pub(super) rooms:
         Mutex<std::collections::BTreeSet<commonfabric_core_abi::collaborative::Editor>>,
     /// How many refused events the session has logged. The streams of a
@@ -259,7 +257,6 @@ impl Peer {
                 capacity: Arc::new(Semaphore::new(Limits::default().max_outbound_bytes)),
                 closed: CancellationToken::new(),
                 subs: Mutex::default(),
-                held_reads: Mutex::default(),
                 rooms: Mutex::default(),
                 refusals_logged: Default::default(),
             }),
@@ -1222,17 +1219,12 @@ pub(super) enum HeldBy {
     Read {
         instance: SpaceId,
         view: commonfabric_core_ir::plan::ViewId,
+        session: SpaceId,
     },
 }
 
-impl HeldBy {
-    /// Lets the next read of the view start a timer.
-    fn release(self, session: &Weak<Peer>) {
-        if let (Self::Read { instance, view }, Some(peer)) = (self, session.upgrade()) {
-            peer.held_reads.lock().unwrap().remove(&(instance, view.0));
-        }
-    }
-}
+/// The space, the instance and the view that a session read.
+pub(super) type HeldRead = (SpaceId, SpaceId, u32, SpaceId);
 
 enum HeldRetry {
     Done,
@@ -3930,10 +3922,49 @@ impl Shared {
         (instance, view): (SpaceId, commonfabric_core_ir::plan::ViewId),
         at: u64,
     ) {
-        if peer.held_reads.lock().unwrap().insert((instance, view.0)) {
-            let held = HeldBy::Read { instance, view };
+        let session = peer.id;
+        let read = (id, instance, view.0, session);
+        let mut timers = self.held_reads.lock().unwrap();
+        if let std::collections::btree_map::Entry::Vacant(timer) = timers.entry(read) {
+            timer.insert(Arc::downgrade(peer));
+            let held = HeldBy::Read {
+                instance,
+                view,
+                session,
+            };
             self.schedule_issue(id, held, at, Arc::downgrade(peer));
         }
+    }
+
+    /// Lets the next read of the view start a timer.
+    fn end_timer(&self, id: SpaceId, held: HeldBy) {
+        if let HeldBy::Read {
+            instance,
+            view,
+            session,
+        } = held
+        {
+            let read = (id, instance, view.0, session);
+            self.held_reads.lock().unwrap().remove(&read);
+        }
+    }
+
+    /// Whether an open session will send the events that a read of `writer` left
+    /// in `instance`.
+    pub(super) fn waits_to_send(
+        &self,
+        (space, instance): (SpaceId, SpaceId),
+        writer: &RuleWriter,
+    ) -> bool {
+        let first = (space, instance, 0, [0; 32]);
+        let last = (space, instance, u32::MAX, [u8::MAX; 32]);
+        let timers = self.held_reads.lock().unwrap();
+        let mut sessions = timers.range(first..=last).map(|(_, session)| session);
+        sessions.any(|session| {
+            session.upgrade().is_some_and(|peer| {
+                peer.active() && RuleWriter::new(peer.session.principal, Some(&peer)) == *writer
+            })
+        })
     }
 
     /// Sends the events over their allowance at `at`, when it renews.
@@ -3956,7 +3987,7 @@ impl Shared {
                     } => turn,
                 };
                 let Some(mut turn) = turn else {
-                    return held.release(&writer);
+                    return shared.end_timer(id, held);
                 };
                 let host = shared.clone();
                 let session = writer.clone();
@@ -3964,7 +3995,7 @@ impl Shared {
                     let retry = host.send_held(&mut turn, id, held, &session, at);
                     // A read that follows this turn starts a timer of its own.
                     if !matches!(retry, Ok(HeldRetry::Busy | HeldRetry::At(_))) {
-                        held.release(&session);
+                        host.end_timer(id, held);
                     }
                     let live = turn.slot.live.as_ref();
                     if live.is_some_and(|l| l.application.pending) {
@@ -3989,7 +4020,7 @@ impl Shared {
                         return crate::auth::log_error("Cannot retry deferred issue", error);
                     }
                     Err(error) => {
-                        held.release(&writer);
+                        shared.end_timer(id, held);
                         return crate::auth::log_error("Deferred issue task failed", error);
                     }
                 }
@@ -4019,7 +4050,7 @@ impl Shared {
         }
         let ingress = match (held, reader) {
             (HeldBy::Commit(ingress), _) => ingress,
-            (HeldBy::Read { instance, view }, Some(peer)) => {
+            (HeldBy::Read { instance, view, .. }, Some(peer)) => {
                 let next = self.fire_read(&mut turn.slot, peer, instance, view)?;
                 return Ok(next.map_or(HeldRetry::Done, HeldRetry::At));
             }
@@ -15125,7 +15156,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let times = sent(&turn)?;
         assert_eq!(times.len(), 3, "{times:?}");
         assert!(times[0] < times[1] && times[1] < times[2], "{times:?}");
-        assert!(second.held_reads.lock().unwrap().is_empty());
+        assert!(shared.held_reads.lock().unwrap().is_empty());
         Ok(())
     }
 

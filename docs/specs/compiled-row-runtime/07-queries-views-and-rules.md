@@ -790,7 +790,9 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   recorded. An event of an `agent` call that the budget held back (VIEW-69)
   then reads as the error `policy`. It reads as `unavailable` where the person
   still has access and only the session that lent its authority has ended
-  (XSPACE-70). Where the instance's creator may no longer write to the space or
+  (XSPACE-70). An event of a user-scope call is not refused then. The next act
+  or read of the same person sends it, but not while an open session whose read
+  caused it waits to send it. Where the instance's creator may no longer write to the space or
   read the instance, an event that would run as the creator is refused at the
   next evaluation that a person who may write causes and in which the trigger
   has the event for that person. The call then reads as the error

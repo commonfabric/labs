@@ -1193,7 +1193,7 @@ pub(super) struct IssueWriter {
     /// Whether the event runs as the creator of its instance, whoever caused it.
     #[serde(default)]
     creator: bool,
-    /// The call, if its event runs as a person.
+    /// The call, if no later act can send its event.
     #[serde(default)]
     pub call: Option<HeldCall>,
 }
@@ -1282,10 +1282,10 @@ pub(super) enum Holder {
     Cause(i64),
 }
 
-/// Gives up the events that `holder` has not sent and that run as the creator.
-/// The next evaluation sends them, whoever causes it. An event that runs as a
-/// person stays with the act that caused it.
-pub(super) fn release_creator_issues(database: &Path, holder: Holder) -> HostResult<()> {
+/// Gives up the events that `holder` has not sent and that a later evaluation can
+/// send: those that run as the creator and, after a scan, those without a
+/// [`HeldCall`].
+pub(super) fn release_issues(database: &Path, holder: Holder) -> HostResult<()> {
     let mut db = space_writer(database)?;
     let tx = db.transaction()?;
     let (table, column, id) = match holder {
@@ -1299,9 +1299,12 @@ pub(super) fn release_creator_issues(database: &Path, holder: Holder) -> HostRes
         .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<Vec<(Vec<u8>, Vec<u8>)>, _>>()?;
     for (target, writer) in held {
-        if matches!(holder, Holder::Batch(_, instance) if !target.starts_with(&instance))
-            || !rmp_serde::from_slice::<IssueWriter>(&writer)?.creator
-        {
+        let pin: IssueWriter = rmp_serde::from_slice(&writer)?;
+        let releases = match holder {
+            Holder::Batch(_, instance) => target.starts_with(&instance) && pin.call.is_none(),
+            Holder::Cause(_) => pin.creator,
+        };
+        if !releases {
             continue;
         }
         for table in [table, "issue_writers"] {
@@ -1323,39 +1326,45 @@ fn pin(db: &Connection, key: &[u8]) -> HostResult<Option<IssueWriter>> {
     Ok(pin.map(|pin| rmp_serde::from_slice(&pin)).transpose()?)
 }
 
-/// Those of the events `held` that run as a person.
-pub(super) fn personal_issues(
+/// Those of the events `held` that no later act can send, each with its rule.
+pub(super) fn held_calls(
     database: &Path,
     held: &BTreeSet<Vec<u8>>,
-) -> HostResult<Vec<EventTarget>> {
+) -> HostResult<Vec<(EventTarget, u32)>> {
     let db = reader(database)?;
-    let mut personal = Vec::new();
+    let mut calls = Vec::new();
     for key in held {
-        if pin(&db, key)?.is_some_and(|pin| pin.call.is_some()) {
-            personal.push(EventTarget::decode(ValueRef::Blob(key))?);
+        if let Some(call) = pin(&db, key)?.and_then(|pin| pin.call) {
+            calls.push((EventTarget::decode(ValueRef::Blob(key))?, call.rule));
         }
     }
-    Ok(personal)
+    Ok(calls)
 }
 
-/// Gives up the pin of an event that its writer may never send. A server that
-/// ran the events of a creator as the person who caused them stored such pins:
-/// only the scan of that person's act could send the event, and that scan can
-/// have ended. A read leaves such a pin too, because it starts no scan. The next
-/// act or read of the same person then sends the event with the authority of its
-/// own session. Returns the depth of the event.
+/// Gives up the pin of an event that its writer does not send any more. A server
+/// that ran the events of a creator as the person who caused them stored such
+/// pins: only the scan of that person's act could send the event, and that scan
+/// can have ended. A read leaves such a pin too where its session ends before the
+/// event is sent, because it starts no scan. The next act or read of the same
+/// person then sends the event with the authority of its own session. `reads`
+/// tells whether an open session waits to send what its read left. Returns the
+/// depth of the event.
 fn release_pin(
     tx: &rusqlite::Transaction<'_>,
     key: &[u8],
     (writer, creator): (&super::routing::RuleWriter, bool),
+    reads: &impl Fn(&super::routing::RuleWriter) -> bool,
 ) -> HostResult<Option<u32>> {
-    let Some(pin) = pin(tx, key)?.filter(|pin| !pin.creator && !pin.is(writer)) else {
+    let pin = pin(tx, key)?.filter(|pin| !pin.creator && (creator || !pin.is(writer)));
+    let Some(pin) = pin else {
         return Ok(None);
     };
     let waits = "SELECT EXISTS(SELECT 1 FROM issue_sources WHERE target=?1)
         OR EXISTS(SELECT 1 FROM queued_issues WHERE target=?1)";
     if !creator
-        && (pin.actor != writer.actor || tx.query_row(waits, [key], |r| r.get::<_, bool>(0))?)
+        && (pin.actor != writer.actor
+            || tx.query_row(waits, [key], |r| r.get::<_, bool>(0))?
+            || reads(&pin.writer()))
     {
         return Ok(None);
     }
@@ -1374,13 +1383,14 @@ pub(super) fn issue_writers(
     cause: Option<i64>,
     (writer, depth, creator): (&super::routing::RuleWriter, u32, bool),
     targets: impl IntoIterator<Item = (EventTarget, Option<HeldCall>)>,
+    reads: impl Fn(&super::routing::RuleWriter) -> bool,
 ) -> HostResult<Vec<(IssueWriter, bool)>> {
     let mut connection = space_writer(database)?;
     let tx = connection.transaction()?;
     let mut writers = Vec::new();
     for (target, call) in targets {
         let key = target.encode();
-        let released = release_pin(&tx, &key, (writer, creator))?;
+        let released = release_pin(&tx, &key, (writer, creator), &reads)?;
         let pin = IssueWriter::new(writer, released.unwrap_or(depth), creator, call);
         if tx.execute(
             "INSERT OR IGNORE INTO issue_writers VALUES(?,?)",
@@ -2295,7 +2305,7 @@ mod tests {
         };
         for (batch, depth, creator) in [(10, 3, false), (20, 6, true)] {
             let pin = (&writer, depth, creator);
-            let pins = issue_writers(&path, Some(batch), None, pin, [(target, None)])?;
+            let pins = issue_writers(&path, Some(batch), None, pin, [(target, None)], |_| false)?;
             assert!(pins[0].1, "{batch}");
             assert_eq!(pins[0].0.depth, 3);
         }
@@ -2347,6 +2357,7 @@ mod tests {
                 None,
                 (&writer, batch as u32, false),
                 markers.into_iter().map(|marker| (target(marker), None)),
+                |_| false,
             )?;
             assert_eq!((writers[0].0.actor.0, writers[0].0.depth), ([10; 32], 10));
             assert_eq!(writers[0].1, batch == 10);

@@ -84,6 +84,13 @@ struct Refusals {
     depth: u32,
 }
 
+impl Refusals {
+    fn add(&mut self, instance: [u8; 32], depth: u32) {
+        self.instances.insert(instance);
+        self.depth = self.depth.max(depth);
+    }
+}
+
 /// The principal that a rule's events run as (VIEW-90).
 #[derive(Clone, Copy)]
 struct Runner<'a> {
@@ -352,8 +359,29 @@ impl Live {
             // No event is due for a member who may not write (VIEW-90). Somebody
             // whose access has ended since is refused.
             let mut denied = !admitted && self.core.role(actor).is_none_or(Role::can_write);
+            let mut deadline = None;
+            let mut waiting = BTreeSet::new();
             if !admitted && !held.is_empty() {
-                let calls = restore::personal_issues(self.core.store().path(), &held)?;
+                let time = self.issue_time()?;
+                let mut refused = BTreeMap::new();
+                let mut calls = Vec::new();
+                for (call, rule) in restore::held_calls(self.core.store().path(), &held)? {
+                    let installed = installed.as_ref();
+                    let rule = installed.and_then(|i| i.plan.rules.get_key_value(&RuleId(rule)));
+                    // A refusal uses the allowance of its rule as a run does
+                    // (VIEW-69), so no turn refuses more than that.
+                    if let Some((&id, rule)) = rule {
+                        let count = refused.entry(id).or_insert(0);
+                        if *count >= rule.budget.effects.max(1) {
+                            let renews = Allowance::at(&rule.budget, time).renews_at();
+                            deadline = deadline.into_iter().chain([renews]).min();
+                            waiting.insert(call.encode());
+                            continue;
+                        }
+                        *count += 1;
+                    }
+                    calls.push(call);
+                }
                 let refusals;
                 (self, refusals) = self.refuse_issues(&scan.writer, calls, settings)?;
                 if !refusals.instances.is_empty() {
@@ -372,10 +400,10 @@ impl Live {
                 Some(_) if !denied => "delivered",
                 _ => "refused",
             };
+            let mut fired = false;
             if let Some(installed) = installed
                 && (admitted || runs(&installed.plan, false, |_| true))
             {
-                let fired;
                 let deferred;
                 (self, fired, deferred) = self.evaluate_issues(
                     (scan.writer.began(peer), admitted.then_some((actor, peer))),
@@ -395,39 +423,41 @@ impl Live {
                 } else {
                     "delivered"
                 };
-                if let Some(deadline) = deferred {
-                    restore::defer_scan(
-                        self.core.store().path(),
-                        ingress,
-                        &DeferredScan {
-                            writer: scan.writer.clone(),
-                            deadline,
-                            targets: scan.deferred,
-                            failed: scan.failed,
-                        },
-                    )?;
-                    self.application.issue_deadlines.insert(ingress, deadline);
-                    if let Some(directory) = self.application.directory.upgrade() {
-                        directory.schedule_issue(
-                            self.core.space_id(),
-                            HeldBy::Commit(ingress),
-                            deadline,
-                            self.application.writer.clone(),
-                        );
-                    }
-                }
-                if fired {
-                    self.publish_for(&scan.writer, [target.instance])?;
-                }
-                if deferred.is_some() {
-                    continue;
+                deadline = deadline.into_iter().chain(deferred).min();
+            }
+            if let Some(deadline) = deadline {
+                scan.deferred.append(&mut waiting);
+                restore::defer_scan(
+                    self.core.store().path(),
+                    ingress,
+                    &DeferredScan {
+                        writer: scan.writer.clone(),
+                        deadline,
+                        targets: scan.deferred,
+                        failed: scan.failed,
+                    },
+                )?;
+                self.application.issue_deadlines.insert(ingress, deadline);
+                if let Some(directory) = self.application.directory.upgrade() {
+                    directory.schedule_issue(
+                        self.core.space_id(),
+                        HeldBy::Commit(ingress),
+                        deadline,
+                        self.application.writer.clone(),
+                    );
                 }
             }
-            // A refusal settles the scan but cannot establish withdrawal.
-            // Keep what runs as a person pinned to the triggering event.
+            if fired {
+                self.publish_for(&scan.writer, [target.instance])?;
+            }
+            if deadline.is_some() {
+                continue;
+            }
+            // What this act did not send, a later one can. Only a call whose rule
+            // failed keeps its pin.
             if self.core.store().holds_issues(batch)? {
                 let holder = Holder::Batch(batch, target.instance);
-                restore::release_creator_issues(self.core.store().path(), holder)?;
+                restore::release_issues(self.core.store().path(), holder)?;
             }
             self.application.issue_deadlines.remove(&ingress);
             let mut store = self.core.into_store()?;
@@ -443,6 +473,15 @@ impl Live {
             settings.configure(&mut self.core);
         }
         Ok((self, changed))
+    }
+
+    /// The time that decides whose allowance an event uses which is sent or
+    /// refused now.
+    fn issue_time(&self) -> HostResult<i64> {
+        let time = self.application.sequencing.event_time(self.core.store())?;
+        #[cfg(test)]
+        let time = self.application.issue_time.map_or(time, |at| at as i64);
+        Ok(time)
     }
 
     /// Publishes what rules changed in `instances` for an act of `writer`. This
@@ -560,7 +599,7 @@ impl Live {
         if retry.is_none() && busy.is_empty() {
             if !self.core.store().queued_issues(cause.id)?.is_empty() {
                 let holder = Holder::Cause(cause.id);
-                restore::release_creator_issues(self.core.store().path(), holder)?;
+                restore::release_issues(self.core.store().path(), holder)?;
             }
             // A newer projection may have withdrawn a deferred candidate.
             let mut remaining = self.core.store().queued_issues(cause.id)?;
@@ -631,7 +670,7 @@ impl Live {
                 continue;
             }
             let holder = Holder::Cause(cause.id);
-            restore::release_creator_issues(self.core.store().path(), holder)?;
+            restore::release_issues(self.core.store().path(), holder)?;
             let remaining = self.core.store().queued_issues(cause.id)?;
             let refusals;
             (self, refusals) = self.refuse_issues(&cause.writer, remaining, settings)?;
@@ -670,6 +709,9 @@ impl Live {
                     .is_some()
             {
                 restore::materialized_issue(self.core.store().path(), target)?;
+                // The server can have stopped before the calls ran that wait for
+                // this one.
+                refusals.add(target.instance, depth);
                 continue;
             }
             // If the person still has access, only the session that had it has
@@ -684,7 +726,7 @@ impl Live {
                 false => ReasonClass::Policy,
             };
             self = self.with_ingress()?;
-            let time = self.application.sequencing.event_time(self.core.store())?;
+            let time = self.issue_time()?;
             let mut key = target.owning_row.map(|key| key.to_vec());
             let entry = loop {
                 let first = key.is_some();
@@ -745,8 +787,7 @@ impl Live {
                 restore::materialized_issue(store.path(), target)?;
             }
             if call.is_some() && !report.changed.is_empty() {
-                refusals.instances.insert(target.instance);
-                refusals.depth = refusals.depth.max(depth);
+                refusals.add(target.instance, depth);
                 if let Some(directory) = self.application.directory.upgrade() {
                     let mut chains = directory.chains.lock().unwrap();
                     chains
@@ -1160,9 +1201,7 @@ impl Live {
                     lineage: plan.header.lineage,
                     relation: RelationId(id.0),
                 };
-                let time = self.application.sequencing.event_time(self.core.store())?;
-                #[cfg(test)]
-                let time = self.application.issue_time.map_or(time, |at| at as i64);
+                let time = self.issue_time()?;
                 let allowance = Allowance::at(&rule.budget, time);
                 // VIEW-69 charges independent intervals for each trigger
                 // class. Refused events consume the same allowance.
@@ -1216,7 +1255,8 @@ impl Live {
                         None if projected.configured && scope == Scope::PerUser => actor.0,
                         None => owner(instance, actor.0, scope),
                     };
-                    let call = match personal {
+                    // A read can send an event in the user scope.
+                    let call = match personal && scope != Scope::PerUser {
                         true => Some(HeldCall::new(id.0, owner, partition, &shape)?),
                         false => None,
                     };
@@ -1234,12 +1274,18 @@ impl Live {
                     }
                     continue;
                 }
+                let directory = self.application.directory.upgrade();
+                let read = (self.application.space_id, instance);
                 let writers = crate::directory::restore::issue_writers(
                     self.core.store().path(),
                     source,
                     remote.as_ref().map(|remote| remote.cause),
                     (&writer, passes.depth(), !personal),
                     targets,
+                    |writer| {
+                        let directory = directory.as_ref();
+                        directory.is_some_and(|d| d.waits_to_send(read, writer))
+                    },
                 )?;
                 for ((target, marker, owner, arg, shape), (pinned, owns)) in
                     unmarked.into_iter().zip(writers)
