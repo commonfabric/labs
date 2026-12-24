@@ -16389,6 +16389,70 @@ export const Source=pattern((s:PatternState<State>)=>({add:add(s),count:s.count}
         Ok(())
     }
 
+    /// The rule runs as the person who made the change, which is no longer the
+    /// last one. Each evaluation while the plan is refused finds this again.
+    #[tokio::test]
+    async fn a_rule_that_waits_for_a_plan_is_refused_once() -> HostResult<()> {
+        use super::super::catalog::PendingRule;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,type PatternState,type PerSpace,type Default} from "@commonfabric/pattern-language";
+interface State {incoming:PerSpace<Default<string,"">>; copied:PerSpace<Default<string,"">>}
+const save=handler<{text:string},State>(({text},s)=>{s.copied=text;});
+export const Work=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ const saved=once(send,{text:s.incoming},s.incoming);
+ return {send,copied:s.copied,pending:saved.pending};
+});"#;
+        let space = RuleSpace::install(&directory, &first, code, |_| ()).await?;
+        let hash = commonfabric_core_ir::plan::PlanHash(space.hash);
+        let cause = PendingRule {
+            id: 7,
+            consumer: space.id,
+            cut: RuleCut {
+                source: [9; 32],
+                generation: 0,
+                position: 1,
+            },
+            writer: RuleWriter::new(first.session.principal, None),
+        };
+        let file = super::super::sharded_path(&dir.path().join("data"), space.id);
+        let database = rusqlite::Connection::open(file.join("space.sqlite"))?;
+        let events = || -> HostResult<usize> {
+            Ok(database.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?)
+        };
+        let before = events()?;
+        let refused = &commonfabric_core_verify::REFUSED;
+        for (accepted, recorded) in [(false, 0), (false, 0), (true, 1)] {
+            if accepted {
+                refused.lock().unwrap().remove(&hash);
+            } else {
+                refused.lock().unwrap().insert(hash);
+            }
+            directory.park_idle(std::time::Duration::ZERO)?;
+            let mut turn = shared.turn(space.id).await.unwrap();
+            turn.slot.wake(shared, space.id)?;
+            let mut waits = false;
+            turn.slot.update(|live| {
+                let held = BTreeSet::new();
+                let live = live.fire_space_issues(&cause, None, false, &held, &shared.policy)?;
+                waits = live.1.is_some();
+                Ok(live.0)
+            })?;
+            assert_eq!(waits, !accepted);
+            assert_eq!(events()? - before, recorded);
+        }
+        Ok(())
+    }
+
     thread_local! {
         static LOADED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }

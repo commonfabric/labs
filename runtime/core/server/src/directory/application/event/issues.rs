@@ -497,7 +497,8 @@ impl Live {
         let remaining = self.core.store().queued_issues(cause.id)?.into_iter();
         let (kept, mut withdrawn): (Vec<_>, Vec<_>) =
             remaining.partition(|target| waiting.contains(&target.instance));
-        if unrun && kept.is_empty() && withdrawn.is_empty() {
+        // A rule that waits for a plan is evaluated again.
+        if unrun && waiting.is_empty() && withdrawn.is_empty() {
             withdrawn.push(EventTarget {
                 instance: self.instance,
                 handler: ISSUE_SCAN,
