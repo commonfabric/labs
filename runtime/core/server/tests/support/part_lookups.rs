@@ -146,7 +146,7 @@ const SHOWN: [&str; 12] = [
     "counted",
 ];
 
-/// Sends an event with one or two named arguments to an exported verb.
+/// Sends an event with named arguments to an exported verb.
 pub(super) async fn call(
     caller: &mut Socket,
     target: Space,
@@ -387,7 +387,12 @@ impl Tab {
     }
 
     /// Opens a page on a connection and returns what it paints first.
-    async fn show(socket: Socket, page: &str, app: Space, lock: &PlanLock) -> (Self, Vec<u8>) {
+    pub(super) async fn show(
+        socket: Socket,
+        page: &str,
+        app: Space,
+        lock: &PlanLock,
+    ) -> (Self, Vec<u8>) {
         let mut tab = Self {
             socket,
             browser: Default::default(),
@@ -433,7 +438,7 @@ pub(super) fn paints(render: &[u8], text: &str) -> bool {
     times(render, text) > 0
 }
 
-fn times(render: &[u8], text: &str) -> usize {
+pub(super) fn times(render: &[u8], text: &str) -> usize {
     let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let parts = render.windows(text.len());
     parts.filter(|part| *part == text).count()

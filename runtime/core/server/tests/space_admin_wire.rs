@@ -6137,6 +6137,8 @@ mod plan_loads;
 mod removed_instances;
 #[path = "support/root_upgrades.rs"]
 mod root_upgrades;
+#[path = "support/wished_instances.rs"]
+mod wished_instances;
 
 #[tokio::test]
 async fn retained_verb_dispatches_after_the_provider_adds_an_optional_argument() {

@@ -260,6 +260,8 @@ impl mounts::Source for DirectoryWindows<'_> {
             handles,
             labels,
             &mut self.windows.dependencies,
+            // A part can show the page that it is on.
+            &Trail::outside(),
         );
         *world = frame.world;
         self.windows.expiry.include(projected?);
