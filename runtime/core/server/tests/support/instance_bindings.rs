@@ -1485,13 +1485,15 @@ export const Page = pattern((s:PatternState<State>)=>{
         let frame = FrameMessage::decode_batch(&reply).unwrap().0;
         assert_eq!(refused(&frame.replies[0].kind), reason, "{draft} {note}");
     }
+    // The merge runs each event again in the space. The owner can have a value
+    // of their own there, but still has no session.
     let merge = one(branch.to_le_bytes());
     let merge = event(target, 15, SpaceVerbId::Merge, merge, None);
     let merged = invoke(&mut owner, merge).await;
-    assert_merge(result(&merged), &[None, policy, policy]);
+    assert_merge(result(&merged), &[None, policy, None]);
     let mine = rows(&mut owner, app, items, None).await;
-    assert_eq!(ids(&mine).len(), 2);
-    assert!(holds(&mine, "added"));
+    assert_eq!(ids(&mine).len(), 3);
+    assert!(holds(&mine, "added") && !holds(&mine, "typed"));
     server.stop().await;
 }
 
