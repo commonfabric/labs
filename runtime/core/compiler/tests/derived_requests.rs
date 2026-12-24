@@ -769,6 +769,49 @@ fn a_request_for_each_row_that_only_a_function_reads_has_a_query() {
     }
 }
 
+/// Its name in the lock has the constant and the handler, and no position.
+#[test]
+fn a_request_that_only_a_function_reads_keeps_its_identifier() {
+    let area = |read: &str| format!("area: (q: {{ text: string }}) => `${{q.text}}${{{read}}}`");
+    let one = SILENT.replace("EXPORTS", &area("sent.pending"));
+    let before =
+        "    const told = once<PerUser<boolean>>(tell, { text: s.mine });\n    const sent = ";
+    let two = SILENT
+        .replace("    const sent = ", before)
+        .replace("EXPORTS", &area("sent.pending || told.pending"));
+    assert_ne!(one, two);
+
+    let lock = accepted(&one).updated_lock.clone();
+    let name = "Work/const:sent/once:take";
+    let number = lock.relations.active[name];
+    let compiled = compile_in_process(&CompileRequest {
+        lock: Some(lock),
+        lock_mode: LockMode::Update,
+        ..request(&two)
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = compiled
+    else {
+        panic!("{compiled:?}")
+    };
+    assert_eq!(compiled.updated_lock.relations.active[name], number);
+    let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
+    assert_eq!(plan.rules.len(), 2);
+    for (&id, rule) in &plan.rules {
+        assert!(usable(&plan, id).contains(&rule.query));
+        let shared = matches!(
+            rule.principal,
+            RulePrincipal::Writer {
+                scope: Scope::PerSpace,
+                ..
+            }
+        );
+        assert_eq!(shared, id == RuleId(number));
+    }
+}
+
 /// A request that a function itself makes can use the parameter, so no rule
 /// can run it.
 #[test]
