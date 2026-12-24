@@ -12,7 +12,7 @@ pub mod model;
 use std::{
     collections::{BTreeMap, BTreeSet},
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
@@ -144,6 +144,44 @@ pub struct Registry {
     specs: BTreeMap<SinkId, SinkSpec>,
     connectors: BTreeMap<SinkId, Mutex<Box<dyn Connector + Send>>>,
     names: BTreeMap<String, (SinkId, Duration)>,
+    unsent: Unsent,
+}
+
+/// The requests of pages that their rule did not make, by the row of the
+/// response. A page that asks for one reads an error. Nothing is stored, and
+/// each new evaluation of the page tries again.
+#[derive(Clone, Default)]
+pub(crate) struct Unsent(Arc<Mutex<BTreeMap<[u8; 32], Instant>>>);
+
+impl Unsent {
+    /// Past this number, a request that is not sent reads as pending unless an
+    /// entry is older than `KEPT`.
+    const LIMIT: usize = 4096;
+    const KEPT: Duration = Duration::from_secs(60 * 60);
+
+    pub(crate) fn contains(&self, response: &[u8; 32]) -> bool {
+        self.entries().contains_key(response)
+    }
+
+    pub(crate) fn remove(&self, response: &[u8; 32]) {
+        self.entries().remove(response);
+    }
+
+    /// Returns whether the request was not known as unsent.
+    pub(crate) fn insert(&self, response: [u8; 32]) -> bool {
+        let mut entries = self.entries();
+        if entries.contains_key(&response) {
+            return false;
+        }
+        if entries.len() >= Self::LIMIT {
+            entries.retain(|_, at| at.elapsed() < Self::KEPT);
+        }
+        entries.len() < Self::LIMIT && entries.insert(response, Instant::now()).is_none()
+    }
+
+    fn entries(&self) -> std::sync::MutexGuard<'_, BTreeMap<[u8; 32], Instant>> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
 }
 
 /// Names in the log why a service gets no request.
@@ -228,6 +266,10 @@ impl Registry {
             spec: &self.specs[id],
             lifetime: *lifetime,
         })
+    }
+
+    pub(crate) fn unsent(&self) -> &Unsent {
+        &self.unsent
     }
 
     /// Exposes the core's policy inputs without exposing credentials.

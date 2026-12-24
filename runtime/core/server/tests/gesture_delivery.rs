@@ -3329,6 +3329,76 @@ async fn answers_for_a_viewer(count: usize) -> Vec<usize> {
     request_commits(dir.path(), &site)
 }
 
+/// A page computes a request that is larger than one commit may be, so its rule
+/// cannot store it (SIDE-202). The page reads an error, and not "pending" for
+/// good, and asks again when the text changes.
+#[tokio::test]
+async fn a_request_that_its_rule_cannot_make_reads_as_an_error() {
+    use commonfabric_core_abi::Core;
+    use commonfabric_core_ir::plan::{HandlerId, PlanHash};
+    use commonfabric_core_server::{launch, protocol::ServerMessage};
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let source = r#"import { type Default, generateText, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type State = { text: Default<string, "">; copies: Default<number, 0> };
+const grow = handler<void, State>((_, s) => { s.text = "0123456789".repeat(100000); s.copies = 10; });
+const shrink = handler<void, State>((_, s) => { s.text = "short"; s.copies = 1; });
+export default pattern((s: PatternState<State>) => {
+  const answer = generateText({ prompt: s.copies === 0 ? undefined : s.text.repeat(s.copies) });
+  return {
+    grow: grow(s),
+    shrink: shrink(s),
+    [UI]: <div>
+      <button onClick={grow(s)}>Grow</button>
+      <button onClick={shrink(s)}>Shrink</button>
+      <p>{answer.pending ? "waiting" : answer.error ?? answer.result ?? "idle"}</p>
+    </div>,
+  };
+});"#;
+    let compiled = compile(source);
+    let dir = tempfile::tempdir().unwrap();
+    let DemandServer {
+        ready,
+        task,
+        service,
+        ..
+    } = serve_demand(dir.path(), source, &compiled, "model").await;
+    let launch::Ready {
+        address: addr,
+        stop,
+        ..
+    } = ready;
+    let prompts = std::sync::Arc::<std::sync::Mutex<Vec<String>>>::default();
+    let service = tokio::spawn(answer_prompts(service, prompts.clone(), Default::default()));
+    let hash = PlanHash(compiled.plan_hash);
+    let lock = &compiled.updated_lock;
+    let ui = lock.views.active[&format!("{}.[UI]", compiled.root)];
+    let (mut browser, _) = socket::connect_view(addr, 7, hash, 1, false, ui).await;
+    for (click, name, shown) in [(1, "grow", "Unsent"), (2, "shrink", "<short>")] {
+        let mut event = socket::browser_event(&browser, 7, hash, &[click; 32]);
+        event.handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
+        event.arguments.clear();
+        let event = Message::Binary(Core::encode_event(&event).unwrap().into());
+        browser.send(event).await.unwrap();
+        loop {
+            let update = tokio::time::timeout(LONGEST_WAIT, socket::receive(&mut browser));
+            let update = update.await;
+            let update = update.unwrap_or_else(|_| panic!("The page never shows {shown:?}"));
+            let ServerMessage::Frame(frame) = update else {
+                panic!("Expected an update")
+            };
+            if frame.deltas.iter().any(|d| has_text(&d.delta, shown)) {
+                break;
+            }
+        }
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    service.abort();
+    assert_eq!(*prompts.lock().unwrap(), ["short"]);
+}
+
 /// Runs a verb from a connection that has ended its only subscription.
 async fn run_verb(addr: std::net::SocketAddr, compiled: &CompiledPlan, name: &str, nonce: u8) {
     use commonfabric_core_abi::Core;
