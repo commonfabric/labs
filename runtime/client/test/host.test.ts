@@ -2508,6 +2508,37 @@ describe("host", () => {
       }
     });
 
+    it("sends the actions made before the view closes", async () => {
+      // The worker is still busy with a frame when the person clicks.
+      const f = fixture();
+      f.show();
+      const delivery = Promise.withResolvers<Bytes>();
+      f.onDeliver(() => delivery.promise);
+      f.transport.receive(frame(2n));
+      f.submit({ event: event("a"), changes: [] });
+      f.submit({ event: event("b"), changes: [] });
+      expect(f.transport.events()).toEqual([]);
+      const closed = f.host.close();
+      delivery.resolve(success());
+      await closed;
+      expect(f.transport.events().map((e) => e.clientEventId))
+        .toEqual([id("a"), id("b")]);
+      expect(f.transport.closed).toBe(true);
+    });
+
+    it("sends the action the worker is turning into an event when the view closes", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.show();
+      f.submit({ event: event("a"), changes: [] });
+      expect(f.submissions).toEqual(["commit"]);
+      expect(f.transport.events()).toEqual([]);
+      const closed = f.host.close();
+      f.committedReply.resolve();
+      await closed;
+      expect(f.transport.events().map((e) => e.clientEventId))
+        .toEqual([id("a")]);
+    });
+
     it("unsubscribes a caller-owned core after its in-flight delivery settles", async () => {
       const f = fixture(undefined, { callerOwnedCore: true });
       f.show();
