@@ -1467,6 +1467,34 @@ impl<'a, 'r> Neighbors<'a, 'r> {
         }
     }
 
+    /// Leaves out the wished instances whose existence has a label of its own,
+    /// except those that a row names too. A public handle must never reveal
+    /// that label.
+    pub fn withhold(
+        &self,
+        reader: &VerifiedPlan,
+        world: &mut commonfabric_core_exec::World,
+        wished: &mut Handles,
+        stored: &Handles,
+    ) -> HostResult<()> {
+        for id in wished.keys().copied().collect::<Vec<_>>() {
+            if stored.contains_key(&id) || !self.read.protected(id)? {
+                continue;
+            }
+            for (interface, mark) in wished.remove(&id).unwrap_or_default() {
+                crate::directory::application::unavailable_instance(
+                    world,
+                    reader,
+                    id,
+                    interface,
+                    mark,
+                    UnavailableReason::Refused,
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Projects an instance of this space once for each contract that names it.
     /// Returns false if the space has no such instance or the page shows no
     /// value of another instance.
@@ -1718,20 +1746,10 @@ pub(super) fn resolve_external_handles(
         selected,
         &mut wished,
     ))?;
+    if let Some(neighbors) = &neighbors {
+        neighbors.withhold(verified, world, &mut wished, &handles)?;
+    }
     for (id, edges) in wished {
-        // A public handle must never reveal a protected existence label.
-        if !handles.contains_key(&id)
-            && let Some(neighbors) = &neighbors
-            && neighbors.read.protected(id)?
-        {
-            for (interface, mark) in edges {
-                let reason = UnavailableReason::Refused;
-                crate::directory::application::unavailable_instance(
-                    world, verified, id, interface, mark, reason,
-                );
-            }
-            continue;
-        }
         handles.entry(id).or_default().extend(edges);
     }
     project_handles(

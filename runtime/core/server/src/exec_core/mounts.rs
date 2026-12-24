@@ -957,6 +957,10 @@ impl Source for Windows<'_, '_> {
         let mut handles = Handles::new();
         let selected = |id: &InputId| open.contains(id);
         wished_handles(&eval, &supplied, labels, selected, &mut handles).ok()?;
+        let neighbors = provider::Neighbors::new(read, self.worlds, self.demand, 0);
+        neighbors
+            .withhold(part, world, &mut handles, &Handles::new())
+            .ok()?;
         provider::project_handles(
             part,
             world,
@@ -969,7 +973,7 @@ impl Source for Windows<'_, '_> {
                 .get(&read.actor.id)
                 .map(Arc::as_ref),
             &|id| Ok(read.store.read(|s| s.external_instance(id))?),
-            Some(provider::Neighbors::new(read, self.worlds, self.demand, 0)),
+            Some(neighbors),
         )
         .ok()?;
         Some(())
