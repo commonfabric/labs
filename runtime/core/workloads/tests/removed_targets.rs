@@ -257,13 +257,13 @@ const noted = handler<{ text: string }, State>(({ text }, s) => { s.log.push({ t
 export const Links = pattern((s: PatternState<State>) => {
   const log = noted(s);
   return {
-    tasks: s.tasks, log: s.log.map((l) => l.text),
+    tasks: s.tasks, log: s.log.map((l) => l.text), noted: log,
     add: add(s), album: album(s), link: link(s), remove: remove(s), keep: keep(s), open: open(s),
     loose: s.loose?.title ?? "none", opened: s.open?.title ?? "none",
     sent: s.links.map((l) => ({ error: once(log, { text: l.note + ":" + (l.task?.title ?? "none") }).error })),
     sizes: s.albums.map((a) => a.tasks.length),
-    [UI]: <section>{s.albums.map((a) => <p role="note" aria-label="Album">{a.name}:{a.tasks.map((t) =>
-      <b>{isUnavailable(t.title) ? "gone" : t.title};</b>)}</p>)}</section>
+    [UI]: <section>{s.albums.map((a) => <p role="note" aria-label="Album">{a.name}:{
+      a.tasks.map((t) => (isUnavailable(t.title) ? "gone" : t.title) + ";").join("")}</p>)}</section>
   };
 });"#;
 
@@ -330,28 +330,29 @@ fn a_shared_list_can_refer_to_a_row_that_only_one_person_has() {
 
 /// A tab and a person refer to rows that only this person has.
 const OWN_CHOICE: &str = r#"import {type Confidential, type CurrentPrincipal, type Default, handler, pattern, type PatternState, type PerSession, type PerUser} from "@commonfabric/pattern-language";
-interface Task { title: string }
+interface Draft { title: string }
+interface Secret { title: string }
 type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
 type State = {
-  drafts: PerUser<Default<Task[], []>>;
-  secrets: Confidential<Default<Task[], []>, Own>;
-  draft?: PerSession<Task>;
-  secret?: PerSession<Task>;
-  kept?: PerUser<Task>;
+  drafts: PerUser<Default<Draft[], []>>;
+  secrets: Confidential<Default<Secret[], []>, Own>;
+  draft?: PerSession<Draft>;
+  secret?: PerSession<Secret>;
+  kept?: PerUser<Draft>;
 };
 const write = handler<{ title: string }, State>(({ title }, s) => { s.drafts.push({ title }); });
 const hide = handler<{ title: string }, State>(({ title }, s) => { s.secrets.push({ title }); });
-const choose = handler<{ draft: Task; secret: Task }, State>(({ draft, secret }, s) => {
+const choose = handler<{ draft: Draft; secret: Secret }, State>(({ draft, secret }, s) => {
   s.draft = draft;
   s.kept = draft;
   s.secret = secret;
 });
-const clear = handler<{ draft: Task; secret: Task }, State>(({ draft, secret }, s) => {
+const clear = handler<{ draft: Draft; secret: Secret }, State>(({ draft, secret }, s) => {
   s.drafts.remove(draft);
   s.secrets.remove(secret);
 });
 const next = handler<void, State>((_, s) => { s.drafts.push({ title: s.draft === undefined ? "new" : s.draft.title }); });
-export const Choice = pattern((s: PatternState<State>) => ({
+export const Links = pattern((s: PatternState<State>) => ({
   drafts: s.drafts, secrets: s.secrets,
   write: write(s), hide: hide(s), choose: choose(s), clear: clear(s), next: next(s),
   draft: s.draft?.title ?? "none", kept: s.kept?.title ?? "none", secret: s.secret?.title ?? "none",
@@ -372,7 +373,7 @@ fn a_choice_of_a_row_that_only_one_person_has_becomes_empty() {
   ada.sees(page.draft, "none"),
   ada.sees(page.kept, "none"),
   ada.sees(page.secret, "none"),
-  ada.sends(page.next),
+  ada.sends(page.next, undefined),
   ada.sees(page.drafts, [{ title: "new" }]),"#,
     );
 }

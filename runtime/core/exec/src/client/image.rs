@@ -840,10 +840,11 @@ pub struct SessionValue {
 
 /// What `SessionValue::store` changed. An image can outlive the values of a tab.
 pub struct Replaced {
+    pub field: FieldId,
     /// The value that the field had before.
     pub value: Option<Datum>,
-    field: FieldId,
-    buried: Vec<RowKey>,
+    /// The rows that only the value of the tab names.
+    pub buried: Vec<RowKey>,
 }
 
 impl Replaced {
@@ -894,18 +895,18 @@ impl SessionValue {
         Ok(Self { datum, gone })
     }
 
-    /// Puts the value into the session row.
+    /// Puts the value into a row of the tab.
     pub fn store(
         self,
         world: &mut World,
         (plan, policy): (&ExecutablePlan, &super::BrowserPolicy),
-        field: &FieldUse,
+        row: &RowKey,
+        field: FieldId,
     ) -> Result<Replaced, Refusal> {
-        let key = session_key(policy.instance, field.relation, policy.partition);
-        let row = world.rows.get_mut(&key).ok_or(Refusal::Missing)?;
+        let row = world.rows.get_mut(row).ok_or(Refusal::Missing)?;
         Ok(Replaced {
-            field: field.field,
-            value: row.fields.insert(field.field, self.datum),
+            field,
+            value: row.fields.insert(field, self.datum),
             buried: bury(world, plan, policy, &self.gone),
         })
     }

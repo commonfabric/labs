@@ -523,7 +523,7 @@ impl Read<'_> {
                     Failure::new("restore_control", e).at("editor", demand.subscription.view)
                 })?;
                 let row = world.rows.get(&key).ok_or("Missing session singleton")?;
-                saved.entry(key).or_insert_with(|| row.clone());
+                saved.entry(key.clone()).or_insert_with(|| row.clone());
                 let value = checked(client::SessionValue::new(
                     world,
                     plan,
@@ -533,7 +533,8 @@ impl Read<'_> {
                     &|relation| loaded.contains(&relation) || activated.contains(&relation),
                     dictionary,
                 ))?;
-                replaced.push(checked(value.store(world, (plan, self.policy), field))?);
+                let at = (plan, self.policy);
+                replaced.push(checked(value.store(world, at, &key, field.field))?);
             }
             let supplied = homes.bind_selected(
                 verified,

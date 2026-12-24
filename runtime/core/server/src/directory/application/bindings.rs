@@ -755,7 +755,8 @@ pub(super) fn apply_controls(
         let loaded = |relation| complete.contains(&relation);
         let at = (plan, policy);
         let value = SessionValue::new(world, plan, ty, value, reader, &loaded, labels).ok()?;
-        let replaced = value.store(world, at, field).ok()?;
+        let row = client::session_key(policy.instance, field.relation, policy.partition);
+        let replaced = value.store(world, at, &row, field.field).ok()?;
         saved.insert(field.clone(), (packed.clone(), replaced));
     }
     Some(saved)
@@ -2508,9 +2509,15 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Per
                     &Default::default(),
                 )
                 .unwrap();
-                let (complete, labels) = (Default::default(), &mut labels);
+                let complete = Default::default();
                 apply_controls(
-                    &controls, &plan, &policy, &member, &complete, &mut world, labels,
+                    &controls,
+                    &plan,
+                    &policy,
+                    &member,
+                    &complete,
+                    &mut world,
+                    &mut labels,
                 )
                 .unwrap();
                 let identity = SpaceIdentity::new(&[7; 32]);
@@ -3527,24 +3534,17 @@ export const Links=pattern((s:PatternState<State>)=>({
             labels: vec![],
             references: Default::default(),
         };
-        let saved = [
-            (
-                FieldUse {
-                    relation,
-                    field: FieldId(0),
-                },
-                (packed.clone(), Some(prior.clone())),
-            ),
-            (
-                FieldUse {
-                    relation,
-                    field: FieldId(1),
-                },
-                (packed, None),
-            ),
-        ]
-        .into();
-        restore_controls(saved, &policy, &mut world).unwrap();
+        let saved = [(FieldId(0), Some(prior.clone())), (FieldId(1), None)];
+        let saved = saved.into_iter().map(|(field, value)| {
+            let buried = vec![];
+            let replaced = client::Replaced {
+                field,
+                value,
+                buried,
+            };
+            (FieldUse { relation, field }, (packed.clone(), replaced))
+        });
+        restore_controls(saved.collect(), &policy, &mut world).unwrap();
         assert_eq!(world.rows[&key].fields, [(FieldId(0), prior)].into());
     }
 

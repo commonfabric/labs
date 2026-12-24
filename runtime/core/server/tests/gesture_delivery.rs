@@ -1769,12 +1769,14 @@ type State = {
 const add = handler<void, State>((_, s) => { s.stops.push({ name: "Harbor" }); });
 const photo = handler<void, State>((_, s) => {
   const stop = s.stops.at(0);
-  if (stop !== undefined) s.photos.push({ caption: "Boats", stop, also: stop });
+  if (stop === undefined) return;
+  s.photos.push({ caption: "Boats", stop, also: stop });
 });
 const keep = handler<void, State>((_, s) => { s.kept = s.stops.at(0); });
 const show = handler<void, State>((_, s) => { s.open = s.stops.at(0); });
 const report = handler<void, State>((_, s) => {
-  s.photos.at(0)!.caption = s.open === undefined ? "Nothing is open" : s.open.name;
+  const photo = s.photos.at(0);
+  if (photo !== undefined) photo.caption = s.open === undefined ? "Nothing is open" : s.open.name;
 });
 const remove = handler<void, State>((_, s) => {
   const stop = s.stops.at(0);
@@ -1837,7 +1839,7 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     app.shutdown().await;
 }
 
-/// Photos name a stop and an earlier photo. `VIEW` is all that a page reads.
+/// Photos name a stop and an earlier photo. `READS` is what the page asks.
 const PHOTOS: &str = r#"import { type Default, handler, pattern, type PatternState, type PerSession, searchText, UI } from "@commonfabric/pattern-language";
 interface Stop { name: string }
 interface Photo { caption: string; stop: Stop; also?: Stop; after?: Photo }
@@ -1860,25 +1862,31 @@ const drop = handler<void, State>((_, s) => {
   const first = s.photos.at(0);
   if (first !== undefined) s.photos.remove(first);
 });
-export default pattern((s: PatternState<State>) => ({ [UI]: <main>
-  <button onClick={add(s)}>Add</button>
-  <button onClick={photo(s)}>Photo</button>
-  <button onClick={remove(s)}>Remove</button>
-  <button onClick={drop(s)}>Drop</button>
-  <span>{s.photos.map((p) => p.caption).join(", ")}</span>
-  VIEW
-</main> }));"#;
+export default pattern((s: PatternState<State>) => {
+  READS
+  return { [UI]: <main>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={photo(s)}>Photo</button>
+    <button onClick={remove(s)}>Remove</button>
+    <button onClick={drop(s)}>Drop</button>
+    <span>{s.photos.map((p) => p.caption).join(", ")}</span>
+    <b>{reads.b}</b><i>{reads.i}</i><em>{reads.em}</em><strong>{reads.strong}</strong>
+  </main> };
+});"#;
 
 /// A removal writes no row that refers to the removed one. A page and a search
 /// index that only ask whether there is a reference follow it all the same.
 #[tokio::test]
 async fn a_filter_and_a_search_find_the_rows_whose_target_was_removed() {
-    let view = r#"
-  <b>{s.photos.filter((p) => p.also === undefined).length}</b>
-  <i>{searchText(s.photos.filter((p) => p.also === undefined), "boats", { fields: (p) => [p.caption] }).length}</i>
-  <em>{searchText(s.photos.filter((p) => p.also === s.open), "boats", { fields: (p) => [p.caption] }).length}</em>
-  <strong>{searchText(s.photos, "first", { fields: (p) => [p.after === undefined ? "first" : "later"] }).length}</strong>"#;
-    let compiled = compile(&PHOTOS.replace("VIEW", view));
+    let reads = r#"
+  const without = searchText(s.photos.filter((p) => p.also === undefined), "boats", { fields: (p) => [p.caption] });
+  const same = searchText(s.photos.filter((p) => p.also === s.open), "boats", { fields: (p) => [p.caption] });
+  const first = searchText(s.photos, "first", { fields: (p) => [p.after === undefined ? "first" : "later"] });
+  const reads = {
+    b: s.photos.filter((p) => p.also === undefined).length,
+    i: without.length, em: same.length, strong: first.length,
+  };"#;
+    let compiled = compile(&PHOTOS.replace("READS", reads));
     let texts = |app: &Harness, viewer: usize| {
         let view = app.view(viewer);
         assert!(!view.refused, "{viewer}");
@@ -1918,9 +1926,11 @@ async fn a_filter_and_a_search_find_the_rows_whose_target_was_removed() {
 /// fails like any other filter that fails (VIEW-79). Only its own list ends.
 #[tokio::test]
 async fn a_filter_that_reads_through_a_removed_row_ends_only_its_own_list() {
-    let view = r#"<b>{s.photos.filter((p) => p.stop.name !== "Market").length}</b>
-  <i>{s.photos.length}</i>"#;
-    let mut app = Harness::install(compile(&PHOTOS.replace("VIEW", view)), &[1, 2]).await;
+    let reads = r#"const reads = {
+    b: s.photos.filter((p) => p.stop.name !== "Market").length, i: s.photos.length, em: "", strong: "",
+  };"#;
+    let compiled = compile(&PHOTOS.replace("READS", reads));
+    let mut app = Harness::install(compiled, &[1, 2]).await;
     for (button, shown) in [
         ("Add", ["0", "0", ""]),
         ("Photo", ["1", "1", "Boats 0"]),

@@ -818,7 +818,7 @@ impl Runner<'_> {
                 let (value, reader) = (value.clone(), session.clearance());
                 let labels = &mut self.labels;
                 client::SessionValue::new(&world, &plan, ty, value, reader, &|_| true, labels)
-                    .and_then(|value| value.store(&mut world, at, &FieldUse { relation, field }))
+                    .and_then(|value| value.store(&mut world, at, key, field))
                     .map_err(debug)?;
             }
             if let Some(order) = order {
