@@ -7,11 +7,8 @@ use super::{
     DerivedRequestKey, SinkId,
     derived::{Site, request_digest},
 };
-use crate::{Datum, Row, Value, World, client};
-use commonfabric_core_ir::{
-    identity::{Id, SpaceIdentity},
-    plan::*,
-};
+use crate::{Datum, Row, Value, World, client, requests::Reply};
+use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::collections::{MAX_DEPTH, MAX_ELEMENTS, MAX_VALUE_BYTES};
 use serde_json::{Value as Json, json};
@@ -65,10 +62,10 @@ pub fn direct_event_input(
 pub struct Request {
     pub bytes: Vec<u8>,
     pub label: TimedLabel,
-    reply: Reply,
+    schema: Shape,
 }
 
-enum Reply {
+enum Shape {
     Text,
     Object(Json),
     /// The body of a successful response, as text.
@@ -224,14 +221,14 @@ impl Request {
             Value::Text(s) => String::from_utf16(&s.to_utf16()).ok(),
             _ => None,
         };
-        let (bytes, reply) = match fields.len() {
+        let (bytes, schema) = match fields.len() {
             3 | 4 => {
                 let path = text(0)?;
                 if !path.starts_with('/') || path.starts_with("//") || path.contains(['\r', '\n']) {
                     return None;
                 }
                 let mut head = json!({"method":text(1)?,"path":path});
-                let reply = if fields.len() == 4 {
+                let shape = if fields.len() == 4 {
                     let mut expects: Json = serde_json::from_str(&text(3)?).ok()?;
                     match expects.get_mut("response") {
                         Some(response) => {
@@ -239,17 +236,17 @@ impl Request {
                             if !names.is_empty() {
                                 head["responseHeaders"] = names.into_keys().collect();
                             }
-                            Reply::HttpResponse(response.take())
+                            Shape::HttpResponse(response.take())
                         }
-                        None => Reply::HttpJson(expects),
+                        None => Shape::HttpJson(expects),
                     }
                 } else {
-                    Reply::HttpText
+                    Shape::HttpText
                 };
                 let mut bytes = head.to_string().into_bytes();
                 bytes.push(b'\n');
                 bytes.extend(text(2)?.as_bytes());
-                (bytes, reply)
+                (bytes, shape)
             }
             5 | 7 => {
                 let mut obj = if fields.len() == 7 {
@@ -274,21 +271,21 @@ impl Request {
                     obj["maxTokens"] = json!(n);
                 }
                 let schema = text(4)?;
-                let reply = if schema.is_empty() {
-                    Reply::Text
+                let shape = if schema.is_empty() {
+                    Shape::Text
                 } else {
                     let schema: Json = serde_json::from_str(&schema).ok()?;
                     obj["schema"] = schema.clone();
-                    Reply::Object(schema)
+                    Shape::Object(schema)
                 };
-                (obj.to_string().into_bytes(), reply)
+                (obj.to_string().into_bytes(), shape)
             }
             _ => return None,
         };
         Some(Self {
             bytes,
             label,
-            reply,
+            schema,
         })
     }
 
@@ -298,7 +295,7 @@ impl Request {
             call_site: site.call_site,
             digest: request_digest(sink, &[], &self.bytes),
             label_class: class,
-            freshness_bucket: site.freshness_interval_ms.map_or(0, |i| time / i.get()),
+            freshness_bucket: site.freshness_bucket(time),
         }
     }
 
@@ -306,14 +303,14 @@ impl Request {
         if bytes.len() > MAX_VALUE_BYTES {
             return None;
         }
-        Some(match &self.reply {
-            Reply::HttpText | Reply::HttpJson(_) | Reply::HttpResponse(_) => {
+        Some(match &self.schema {
+            Shape::HttpText | Shape::HttpJson(_) | Shape::HttpResponse(_) => {
                 let (head, body) = std::str::from_utf8(bytes).ok()?.split_once('\n')?;
                 let mut head = response_json(head.as_bytes())?;
                 let status = head["status"].as_u64()?;
                 let ok = (200..300).contains(&status);
-                match &self.reply {
-                    Reply::HttpResponse(schema) => {
+                match &self.schema {
+                    Shape::HttpResponse(schema) => {
                         let headers: Json = header_names(schema)?
                             .into_iter()
                             .filter_map(|(lower, name)| {
@@ -325,61 +322,40 @@ impl Request {
                         decode_value(schema, &response, label)?
                     }
                     _ if !ok => return None,
-                    Reply::HttpJson(schema) => {
+                    Shape::HttpJson(schema) => {
                         decode_value(schema, &response_json(body.as_bytes())?, label)?
                     }
                     _ => Value::Text(body.into()),
                 }
             }
-            Reply::Text => Value::Text(response_json(bytes)?["text"].as_str()?.into()),
-            Reply::Object(schema) => decode_value(schema, &response_json(bytes)?, label)?,
+            Shape::Text => Value::Text(response_json(bytes)?["text"].as_str()?.into()),
+            Shape::Object(schema) => decode_value(schema, &response_json(bytes)?, label)?,
         })
     }
 
-    /// Match the entire request key before exposing either the value or its state.
-    pub fn join(
-        &self,
-        world: &mut World,
-        labels: &mut LabelDictionary,
-        space: &SpaceIdentity,
-        slot: Slot<'_>,
-        key: DerivedRequestKey,
-        error: Option<String>,
-    ) -> Option<()> {
-        let row = world.rows.get(&crate::RowKey {
-            relation: slot.relation,
-            id: Id::from_bytes(key.row_id(space)),
-        });
-        let mut label = self.label.clone();
-        let status = if let Some(row) = row {
-            label = labels.join_ids(&label, &row.existence).ok()?;
-            for field in row.fields.values() {
-                label = labels.join_ids(&label, &field.label).ok()?;
-            }
-            let bytes = || match &*row.fields.get(&FieldId(10))?.value {
-                Value::Bytes(b) => Some(b.0.as_slice()),
-                _ => None,
-            };
-            match *row.fields.get(&FieldId(8))?.value {
-                Value::Int(0) => None,
-                Value::Int(1) => Some(
-                    self.decode(bytes()?, &label)
-                        .ok_or_else(|| "Decode".to_owned()),
-                ),
-                Value::Int(2) => Some(Err(bytes()
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .unwrap_or("Connector")
-                    .to_owned())),
-                _ => return None,
-            }
-        } else {
-            error.map(Err)
+    /// Reads the state of a stored response. The host has matched its entire
+    /// key, and `label` covers the request and every field of the response.
+    pub(crate) fn reply(&self, row: &Row, label: &TimedLabel) -> Option<Reply> {
+        let bytes = || match &*row.fields.get(&FieldId(10))?.value {
+            Value::Bytes(b) => Some(b.0.as_slice()),
+            _ => None,
         };
-        slot.status(world, status, label);
-        Some(())
+        Some(match *row.fields.get(&FieldId(8))?.value {
+            Value::Int(0) => Reply::Pending,
+            Value::Int(1) => Reply::Settled(
+                self.decode(bytes()?, label)
+                    .ok_or_else(|| "Decode".to_owned()),
+            ),
+            Value::Int(2) => Reply::Settled(Err(bytes()
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .unwrap_or("Connector")
+                .to_owned())),
+            _ => return None,
+        })
     }
 }
 
+/// The input through which a dialog binds its transcript.
 #[derive(Clone, Copy)]
 pub struct Slot<'a> {
     pub plan: &'a ExecutablePlan,
@@ -389,56 +365,6 @@ pub struct Slot<'a> {
 }
 
 impl Slot<'_> {
-    pub fn idle(self, world: &mut World, label: TimedLabel) {
-        let pending = Datum::new(Value::Bool(false), label.clone());
-        self.bind(
-            world,
-            FieldId(11),
-            Datum::new(Value::Record([(1, pending)].into()), label),
-        );
-    }
-
-    pub fn status(
-        self,
-        world: &mut World,
-        status: Option<Result<Value, String>>,
-        label: TimedLabel,
-    ) {
-        let datum = |v| Datum::new(v, label.clone());
-        let mut record = PlanTable::from([(1, datum(Value::Bool(status.is_none())))]);
-        let ty = self.plan.inputs[&self.input].ty;
-        let member = |id, value| {
-            let TypeDef::Record { fields } = &self.plan.types[ty.0 as usize] else {
-                return None;
-            };
-            let field = fields.get(&id)?;
-            let mut value = datum(value);
-            if matches!(
-                self.plan.types[field.ty.0 as usize],
-                TypeDef::Optional { .. }
-            ) && !matches!(*value.value, Value::Some(_) | Value::Undefined)
-            {
-                value = datum(Value::Some(value));
-            }
-            client::valid_input(self.plan, field, &value).then_some(value)
-        };
-        if let Some(status) = status {
-            let result =
-                status.and_then(|value| member(2, value).ok_or_else(|| "Decode".to_owned()));
-            match result {
-                Ok(value) => {
-                    record.insert(2, value);
-                }
-                Err(error) => {
-                    if let Some(value) = member(0, Value::Text(error.as_str().into())) {
-                        record.insert(0, value);
-                    }
-                }
-            }
-        }
-        self.bind(world, FieldId(11), datum(Value::Record(record)));
-    }
-
     pub fn bind(self, world: &mut World, field: FieldId, data: Datum) {
         let key = client::session_key(self.instance, self.relation, 0);
         world.inputs.insert(self.input, (key.clone(), field));
@@ -452,8 +378,9 @@ impl Slot<'_> {
     }
 }
 
-// Follow schema order even when optional members are absent. No reference,
-// event binding, null, or other capability can be made by a response.
+// Follow schema order even when optional members are absent. A response makes
+// only plain data, `null` where its type allows it, and no reference, event
+// binding or other capability.
 pub fn decode(schema: &Json, v: &Json, label: &TimedLabel) -> Option<Value> {
     bounded(v)?;
     decode_value(schema, v, label)
@@ -524,8 +451,14 @@ fn bounded(root: &Json) -> Option<()> {
 fn decode_value(schema: &Json, v: &Json, label: &TimedLabel) -> Option<Value> {
     if let Some(cases) = schema.get("anyOf") {
         let cases = cases.as_array()?;
+        let nullable = cases.first()?["type"] == "null";
         for (tag, case) in cases.iter().enumerate() {
-            if let Some(data) = primitive(case, v) {
+            let data = if nullable {
+                decode_value(case, v, label)
+            } else {
+                primitive(case, v)
+            };
+            if let Some(data) = data {
                 return Some(if cases.len() == 1 {
                     data
                 } else {
@@ -549,7 +482,7 @@ fn decode_value(schema: &Json, v: &Json, label: &TimedLabel) -> Option<Value> {
                     .position(|item| item == v)? as u32,
             )
         }
-        "number" | "string" | "boolean" => primitive(schema, v)?,
+        "number" | "string" | "boolean" | "null" => primitive(schema, v)?,
         "array" => Value::Array(
             v.as_array()?
                 .iter()
@@ -591,6 +524,7 @@ fn primitive(schema: &Json, v: &Json) -> Option<Value> {
         "number" => Value::Number(Number::new(v.as_f64()?)),
         "string" => Value::Text(v.as_str()?.into()),
         "boolean" => Value::Bool(v.as_bool()?),
+        "null" if v.is_null() => Value::Null,
         _ => return None,
     })
 }
@@ -601,6 +535,7 @@ pub fn encode_data(schema: &Json, data: &Datum) -> Option<Json> {
         Value::Number(n) => Json::Number(serde_json::Number::from_f64(f64::from_bits(n.bits()))?),
         Value::Text(s) => json!(String::from_utf16(&s.to_utf16()).ok()?),
         Value::Bool(b) => json!(b),
+        Value::Null => Json::Null,
         Value::Enum(n) => schema.get("enum")?.get(*n as usize)?.clone(),
         Value::Union { tag, payload } => {
             encode_data(schema.get("anyOf")?.get(*tag as usize)?, payload)?

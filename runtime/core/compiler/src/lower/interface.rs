@@ -47,6 +47,7 @@ fn contract_shape(t: &Ty) -> String {
         Ty::Instance(t) => format!("instance({})", contract_shape(t)),
         Ty::Pattern(i, o) => contract_path(Some(i), o),
         Ty::Optional(t) => format!("optional({})", contract_shape(t)),
+        Ty::Nullable(t) => format!("nullable({})", contract_shape(t)),
         Ty::Array(t, _) => format!("array({})", contract_shape(t)),
         _ => t.shape(),
     }
@@ -88,11 +89,80 @@ fn check_contract_field(field: &Field, data_output: bool) -> Result<()> {
     Ok(())
 }
 
+/// Returns the path of a list or query that no instance can supply, in the
+/// interfaces that the type `t` refers to. The value of that type stands at
+/// `path`, which is empty for a state or an event. The plan names the fields of
+/// a record and not the cases of a union, so the runtime cannot match two
+/// record types of a reader with those of a provider.
+pub(super) fn unmatched(path: &str, t: &Ty) -> Option<String> {
+    let member = |name: &str| match path {
+        "" => name.to_string(),
+        path => format!("{path}.{name}"),
+    };
+    let within = |fields: &Fields| {
+        fields
+            .iter()
+            .find_map(|(name, field)| unmatched(&member(name), &field.ty))
+    };
+    match t {
+        Ty::Instance(output) => output.fields()?.iter().find_map(|(name, field)| {
+            let path = member(name);
+            let mut ty = &field.ty;
+            while let Ty::Optional(value)
+            | Ty::Nullable(value)
+            | Ty::Available(value)
+            | Ty::Writable(value) = ty
+            {
+                ty = value;
+            }
+            match ty {
+                Ty::Array(item, _) if mixes_records(item) => Some(path),
+                Ty::Function(parameters, result, crate::types::Effect::PURE)
+                    if parameters.iter().any(mixes_records) || mixes_records(result) =>
+                {
+                    Some(path + "()")
+                }
+                _ => unmatched(&path, ty),
+            }
+        }),
+        Ty::Record(fields) | Ty::Row(_, fields) => within(fields),
+        Ty::Union(cases) => cases.iter().find_map(|case| unmatched(path, case)),
+        Ty::Optional(t)
+        | Ty::Nullable(t)
+        | Ty::Array(t, _)
+        | Ty::Available(t)
+        | Ty::Writable(t) => unmatched(path, t),
+        _ => None,
+    }
+}
+
+/// Whether a value of the type can be one of several record types.
+fn mixes_records(t: &Ty) -> bool {
+    match t {
+        Ty::Union(cases) => {
+            let records = cases
+                .iter()
+                .filter(|case| matches!(case, Ty::Record(_) | Ty::Row(..)));
+            records.count() > 1 || cases.iter().any(mixes_records)
+        }
+        Ty::Record(fields) | Ty::Row(_, fields) => {
+            fields.values().any(|field| mixes_records(&field.ty))
+        }
+        Ty::Optional(t)
+        | Ty::Nullable(t)
+        | Ty::Array(t, _)
+        | Ty::Available(t)
+        | Ty::Writable(t) => mixes_records(t),
+        _ => false,
+    }
+}
+
 pub(super) fn declare(t: &Ty, d: &mut Declarations) -> Result<()> {
     let (input, output) = match t {
         Ty::Instance(t) => (None, &**t),
         Ty::Pattern(i, o) => (Some(&**i), &**o),
         Ty::Optional(t)
+        | Ty::Nullable(t)
         | Ty::Array(t, _)
         | Ty::Set(t)
         | Ty::Available(t)

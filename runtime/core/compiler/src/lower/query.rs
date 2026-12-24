@@ -64,6 +64,15 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    /// Reports whether an expression sends a request or issues an event. Each
+    /// stores its response in a relation named by its call site.
+    pub(super) fn contains_request(&self, f: &Frame, e: &'a Expression<'a>) -> bool {
+        let span = e.span();
+        self.sites
+            .range((f.file.clone(), span.start)..(f.file.clone(), span.end))
+            .any(|(_, path)| self.lock.relations.active.contains_key(path))
+    }
+
     /// Reports whether a callback in a chain of collection stages reads a
     /// binding of the enclosing frame. A constant scalar is copied into the
     /// callback and needs no frame.

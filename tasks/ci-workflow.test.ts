@@ -1867,6 +1867,48 @@ test("a merge lets the publication in progress finish", async () => {
   });
 });
 
+test("a publication that hangs ends and lets the next one start", async () => {
+  // The next publication waits for this one, and GitHub's own bound on a job
+  // is six hours.
+  const contents = await workflow("compiled-row-publish.yml");
+  const anchors = anchoredMinutes(contents);
+  for (const bound of contents.matchAll(/^ +timeout-minutes: (.+)$/gm)) {
+    assert(
+      boundMinutes(anchors, bound[1]!) !== null,
+      `timeout-minutes ${bound[1]} is not an anchored bound`,
+    );
+  }
+  const { env, jobs } = await parsedWorkflow("compiled-row-publish.yml");
+  assert(
+    Number(env?.MIRROR_TIMEOUT_MINUTES) < Number(env?.INSTALL_TIMEOUT_MINUTES),
+    "the step that downloads from the mirrors ends before it can change them",
+  );
+  const headroom = 10;
+  let browserInstalls = 0;
+  for (const [id, job] of Object.entries(jobs)) {
+    const jobBound = job["timeout-minutes"];
+    assert(typeof jobBound === "number", `${id}: job has no timeout-minutes`);
+    assert(jobBound <= 60, `${id}: a bound of ${jobBound} minutes is too long`);
+    for (const step of job.steps!) {
+      const name = step.name ?? step.uses;
+      const installs = step.run?.includes("playwright-core") ?? false;
+      if (installs) browserInstalls++;
+      const works = step.name !== undefined && phaseOf(step.name) === "work";
+      if (!installs && !works) continue;
+      const stepBound = step["timeout-minutes"];
+      assert(
+        typeof stepBound === "number",
+        `${id}: "${name}" has no timeout-minutes`,
+      );
+      assert(
+        jobBound - stepBound >= headroom,
+        `${id}: "${name}" leaves under ${headroom} minutes to its job's bound`,
+      );
+    }
+  }
+  assertEquals(browserInstalls, 3, "the steps that install the browsers");
+});
+
 for (
   const [name, id, script] of [
     ["Topics", "topics-timing", "bench-topics-guard"],

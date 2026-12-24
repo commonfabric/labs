@@ -9,7 +9,7 @@ use crate::{
     },
 };
 use commonfabric_core_ir::plan::{
-    Constant, ConstantId, ExecutablePlan, JsonError, LibraryOpId, Text,
+    Bytes, Constant, ConstantId, ExecutablePlan, JsonError, LibraryOpId, Text,
 };
 use commonfabric_core_kernel::TimedLabel;
 use commonfabric_core_oplib::{
@@ -65,6 +65,31 @@ pub(crate) fn json(
             .map(Value::Text)
             .map_err(library_fault);
     }
+    if op == LibraryOpId::JSON_DECODE {
+        let Value::Opaque(item) = &*value.value else {
+            return Err(RunFault::InvalidValue);
+        };
+        let datum = |value| Datum::new(value, label.clone());
+        // The fields of a record are in the order of their names.
+        let (tag, fields) = match plan.decode_json(shape, item, fuel) {
+            Ok(value) => (
+                0,
+                [
+                    Value::Text("fulfilled".into()),
+                    Value::literal(&value, label),
+                ],
+            ),
+            Err(JsonError::Refused(reason)) => {
+                (1, [Value::Text(reason), Value::Text("rejected".into())])
+            }
+            Err(JsonError::Operation(error)) => return Err(library_fault(error)),
+        };
+        let record = Value::Record((0..).zip(fields.map(datum)).collect());
+        return Ok(Value::Union {
+            tag,
+            payload: datum(record),
+        });
+    }
     let Value::Text(text) = &*value.value else {
         return Err(RunFault::InvalidValue);
     };
@@ -80,6 +105,7 @@ fn library_fault(error: Error) -> RunFault {
         Error::Fault(error) => fault(error),
         Error::InvalidOperands => RunFault::InvalidValue,
         Error::UnknownOperation => RunFault::UnknownLibraryOperation,
+        Error::Refused(reason) => RunFault::FailedAssertion(reason.into()),
     }
 }
 
@@ -92,6 +118,7 @@ fn to_data(datum: &Datum) -> Result<Data, RunFault> {
         Value::Int(value) => Data::Scalar(ScalarValue::Int(*value)),
         Value::Number(value) => Data::Scalar(ScalarValue::Number(value.bits())),
         Value::Text(value) => Data::Scalar(ScalarValue::String(value.to_utf16())),
+        Value::Bytes(value) => Data::Bytes(value.0.clone()),
         Value::Array(values) | Value::Set(values) => Data::Array(try_map(values, to_data)?),
         Value::Map(entries) => Data::Array(try_map(entries, |(key, value)| {
             Ok(Data::Array(vec![to_data(key)?, to_data(value)?]))
@@ -113,6 +140,7 @@ fn from_data(data: Data, label: &TimedLabel) -> Result<Value, RunFault> {
     let child = |value| from_data(value, label).map(|value| Datum::new(value, label.clone()));
     Ok(match data {
         Data::Null => Value::Null,
+        Data::Bytes(value) => Value::Bytes(Bytes(value)),
         Data::Scalar(ScalarValue::Unit) => Value::Undefined,
         Data::Scalar(ScalarValue::Bool(v)) => Value::Bool(v),
         Data::Scalar(ScalarValue::Int(v)) => Value::Int(v),

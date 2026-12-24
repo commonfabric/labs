@@ -5,6 +5,7 @@ use commonfabric_core_exec::{
     Refusal,
     cfc::{self, Session, resolve_readers},
     client::views,
+    demand::Consumer,
     eval::{EventOrigin, OutputRow, QueryBindings},
     firing::Outcome,
     runtime::{
@@ -393,6 +394,9 @@ fn integrity_floor(
                 atom_kind::AUTHORED_BY => IntegrityPattern::AuthoredBy {
                     sender: Some(subject()?),
                     message_id: None,
+                },
+                atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor {
+                    principal: subject()?,
                 },
                 atom_kind::REPRESENTS_PRINCIPAL => IntegrityPattern::RepresentsPrincipal {
                     subject: subject()?,
@@ -783,6 +787,8 @@ impl Runner<'_> {
         let mut world = client::materialize(&policy, &plan, rows, &mut self.labels, &classes)
             .map_err(|e| format!("policy resolution: {e:?}"))?;
         world.issue_instance = Some(Id::from_bytes(instance.id));
+        commonfabric_core_server::directory::attach(&plan, &policy, &mut world)
+            .ok_or("invalid collection input")?;
         restore_text(&self.store, &plan, &mut world, &mut self.labels, &durable)?;
         for (key, SessionRow { row, order, .. }) in
             instance.sessions.get(&actor).into_iter().flatten()
@@ -839,8 +845,24 @@ impl Runner<'_> {
         self.check_readable(actor)?;
         self.fire(actor, index, Some(view))?;
         let mut snap = self.snapshot_for_view(actor, index, Some(view))?;
-        self.demand(actor, index, view, &mut snap)?;
-        let delivered = self.delivered(index, view, params, &snap)?;
+        self.bind_dialogs(index, view, &mut snap)?;
+        let Some(host) = self.requests(index, Default::default())? else {
+            let delivered = self.delivered(index, view, params, &snap)?;
+            return Ok((delivered, snap));
+        };
+        snap.world.requests = Some(host.clone());
+        let mut delivered = self.delivered(index, view, params.clone(), &snap)?;
+        let consumer = Consumer::Subscription {
+            session: actor as u64,
+            id: view.0.into(),
+        };
+        let refused = self.send_requests(actor, index, consumer, &snap, &host)?;
+        if !refused.is_empty()
+            && let Some(host) = self.requests(index, refused)?
+        {
+            snap.world.requests = Some(host);
+            delivered = self.delivered(index, view, params, &snap)?;
+        }
         Ok((delivered, snap))
     }
 
@@ -851,11 +873,15 @@ impl Runner<'_> {
         Ok(())
     }
 
-    /// Evaluates `view` for `actor` as its state stands, without the rules and
-    /// requests that a read of the view causes.
+    /// Evaluates `view` for `actor` as its state stands, without the rules
+    /// that a read of the view causes. It sends no request.
     pub(super) fn look(&mut self, actor: usize, index: usize, view: ViewId) -> Result<()> {
         self.check_readable(actor)?;
-        let snap = self.snapshot_for_view(actor, index, Some(view))?;
+        let mut snap = self.snapshot_for_view(actor, index, Some(view))?;
+        self.bind_dialogs(index, view, &mut snap)?;
+        if let Some(host) = self.requests(index, Default::default())? {
+            snap.world.requests = Some(host);
+        }
         self.delivered(index, view, None, &snap).map(|_| ())
     }
 
@@ -920,15 +946,12 @@ impl Runner<'_> {
             for binding in &plan.views[&id].inputs {
                 if let ViewInput::Binding { input } = binding
                     && plan.inputs[input].wish.is_none()
-                    && matches!(
-                        plan.types[plan.inputs[input].ty.0 as usize],
-                        TypeDef::Array { .. }
-                    )
+                    && plan.is_list(plan.inputs[input].ty)
                     && (snap.world.inputs.contains_key(input)
                         || plan.inputs[input].default.is_some())
                     && !inputs.arrays.contains_key(input)
                 {
-                    let array = evaluator.input(*input, &mut self.labels)?;
+                    let array = evaluator.list_input(*input, &mut self.labels)?;
                     let rows = QueryOutput::array_input(&snap.identity, collection, *input, array)
                         .ok_or(Refusal::InvalidInput)?;
                     inputs.arrays.insert(*input, rows);
@@ -1140,6 +1163,19 @@ impl Runner<'_> {
                 _,
                 Expr::Record(_) | Expr::Array(_) | Expr::Instance(_),
             ) => Value::Some(self.event_value(actor, index, *value, shape, expr)?),
+            (
+                TypeDef::Union { cases },
+                Shape::Union(shapes),
+                Expr::Record(_) | Expr::Array(_) | Expr::Instance(_),
+            ) => {
+                let (tag, ty) = value::nullable_case(&plan, cases, false)
+                    .ok_or("unsupported union argument")?;
+                let shape = shapes.get(tag as usize).ok_or("missing union case")?;
+                Value::Union {
+                    tag,
+                    payload: self.event_value(actor, index, ty, shape, expr)?,
+                }
+            }
             (TypeDef::Array { element }, Shape::Array(item), Expr::Array(items)) => {
                 let element = *element;
                 Value::Array(
@@ -1760,6 +1796,7 @@ impl Runner<'_> {
         let mut creations = changes
             .iter()
             .filter(|e| matches!(e.change, Change::CreateInstance { .. }));
+        let mut first = vec![];
         let child = if let Some(staged) = creations.next() {
             // The directory admits one checked creation per invocation, and
             // none for a rule's event.
@@ -1768,7 +1805,7 @@ impl Runner<'_> {
                 && let Ok((pending, state)) =
                     instance.stage_child(staged, &snap.world, &self.labels, &self.store)
             {
-                pending.prepare(&mut self.store, principal).map_err(debug)?;
+                first = pending.prepare(&mut self.store, principal).map_err(debug)?;
                 Some((pending, state))
             } else {
                 changes.clear();
@@ -2014,7 +2051,8 @@ impl Runner<'_> {
                     .chain(deletes.iter().map(|(rel, _)| rel))
                     .any(|r| plan.relations[&r.relation].scope == scope)
             };
-            positions.space = durable.space_position + u64::from(changed(Scope::PerSpace));
+            positions.space =
+                durable.space_position + u64::from(!first.is_empty() || changed(Scope::PerSpace));
             positions.user = changed(Scope::PerUser).then(|| {
                 durable
                     .partition_positions
@@ -2056,6 +2094,7 @@ impl Runner<'_> {
                 .collect();
             overlay.upserts.push((rel, stored));
         }
+        overlay.upserts.extend(first);
         let mut options = BatchOptions {
             coarse_time_ms: self.time,
             ..Default::default()
@@ -2107,6 +2146,12 @@ impl Runner<'_> {
         .map_err(|e| format!("commit: {e:?}"))?;
         if report.outcomes[0].1.applied() {
             if let Some(state) = created {
+                if instance.children.sends_events(&state) {
+                    self.rules.note(
+                        "`cf test` runs no event of an instance that a handler created, so its `once` and `agent` calls sent nothing"
+                            .into(),
+                    );
+                }
                 instance.children.insert(state);
             }
             let rows = instance.sessions.entry(actor).or_default();
@@ -2260,6 +2305,7 @@ export const add = test("create a row", t => {
         handler,
         vec![input],
         &reference::Environment {
+            delegate: None,
             origin: Default::default(),
             world: &oracle,
             clearance: snap.session.clearance(),
@@ -2298,6 +2344,212 @@ export const add = test("create a row", t => {
     assert_eq!(values[0].label, others[0].label);
     assert_eq!(*values[0].value, Value::Text("open".into()));
     assert_eq!(*others[0].value, reference::Value::Text("open".into()));
+    assert_eq!(actual.fuel_used, expected.fuel_used);
+    assert_eq!(actual.fuel_label, expected.fuel_label);
+}
+
+// The executors stage the first rows as plain data. The host that commits the
+// creation reads the lists from it (DATA-32).
+#[test]
+fn both_engines_stage_the_first_rows_of_a_new_instance() {
+    use commonfabric_core_reference::plan_exec as reference;
+
+    macro_rules! shape {
+        ($name:ident, $module:path) => {
+            fn $name(value: &$module, public: &TimedLabel) -> String {
+                use $module as V;
+                let inner = |v: &V| $name(v, public);
+                match value {
+                    V::Record(fields) => fields
+                        .iter()
+                        .map(|(id, v)| {
+                            assert_eq!(v.label, *public);
+                            format!("{id}={}", inner(&v.value))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    V::Array(items) => items
+                        .iter()
+                        .map(|v| {
+                            assert_eq!(v.label, *public);
+                            format!("[{}]", inner(&v.value))
+                        })
+                        .collect(),
+                    V::Some(v) => format!("some {}", inner(&v.value)),
+                    V::Text(v) => text(v),
+                    V::Bool(v) => v.to_string(),
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+    }
+    shape!(actual_shape, Value);
+    shape!(expected_shape, reference::Value);
+
+    let plan = compile_scenario(
+        r#"import { type Default, handler, type InstanceRef, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+interface Line { text: string; done: Default<boolean, false>; by?: string }
+export const Card = pattern((s: PatternState<{ lines: Default<Line[], []> }>) => ({ total: s.lines.length, [UI]: <p>card</p> }));
+type Ref = InstanceRef<{ total: number }>;
+type State = { cards: { card: Ref }[] };
+const add = handler<{ more: boolean }, State>(({ more }, s) => {
+  const card: Ref = Card({ lines: [{ text: "one" }, { text: "two", done: more, by: "Bo" }] });
+  s.cards.push({ card });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), totals: s.cards.map(c => c.card.total) }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const add = test("create a card", t => {
+  const ada = t.owner("Ada");
+  const app = List({ cards: [] });
+  return [ada.sends(app.add, { more: true }), ada.sees(app.totals, [2])];
+});"#,
+    );
+    let mut runner = setup::open(&plan, &plan.tests[0], [1; 32], None).unwrap();
+    for step in &plan.tests[0].steps {
+        runner.step(&step.action).unwrap();
+    }
+    let snap = runner.snapshot(0, 0).unwrap();
+    let decl = runner.instances[0].declaration(1).unwrap();
+    let handler = decl.handler("add").unwrap();
+    let cards = decl.relation("cards").unwrap();
+    let card = decl.field(cards, "card").unwrap();
+    let (&site, _) = decl.plan.sub_plans.first_key_value().unwrap();
+    let argument = decl.plan.handlers[&handler].argument_row_type;
+    let TypeDef::Row { fields } = &decl.plan.types[argument.0 as usize] else {
+        panic!("expected an event row");
+    };
+    let more = fields.first_key_value().unwrap().0.0;
+    let state: Vec<_> = decl.plan.handlers[&handler]
+        .state
+        .values()
+        .copied()
+        .collect();
+    let labels = &mut runner.labels;
+    let public = labels.public();
+
+    let world = World {
+        destinations: [
+            Destination::Membership(cards),
+            Destination::Field(cards, card),
+            Destination::Instance(site),
+        ]
+        .map(|sink| {
+            let ceiling = public.clone();
+            let integrity = None;
+            (sink, WritePolicy { ceiling, integrity })
+        })
+        .into(),
+        inputs: snap.world.inputs.clone(),
+        ..Default::default()
+    };
+    let oracle = reference::World {
+        destinations: [
+            reference::Destination::Membership(cards),
+            reference::Destination::Field(cards, card),
+            reference::Destination::Instance(site),
+        ]
+        .map(|sink| {
+            let ceiling = public.clone();
+            let integrity = None;
+            (sink, reference::WritePolicy { ceiling, integrity })
+        })
+        .into(),
+        ..Default::default()
+    };
+    // The handler receives its collection as a handle, which neither
+    // executor reads for this body.
+    let mut events = vec![Datum::new(
+        Value::Record([(more, Datum::new(Value::Bool(true), public.clone()))].into()),
+        public.clone(),
+    )];
+    let mut inputs = vec![reference::Datum::new(
+        reference::Value::Record(
+            [(
+                more,
+                reference::Datum::new(reference::Value::Bool(true), public.clone()),
+            )]
+            .into(),
+        ),
+        public.clone(),
+    )];
+    for input in state {
+        let id = world.inputs[&input].0.id;
+        events.push(Datum::new(
+            Value::Reference(commonfabric_core_exec::Reference::Handle(id)),
+            public.clone(),
+        ));
+        inputs.push(reference::Datum::new(
+            reference::Value::Reference(reference::Reference::Handle(id)),
+            public.clone(),
+        ));
+    }
+    let actual = Evaluator::new(
+        &decl.plan,
+        &world,
+        &snap.session,
+        &snap.identity,
+        &Map::new(),
+        &Map::new(),
+    )
+    .trace_handler(handler, events, 1, labels, FUEL)
+    .unwrap();
+    let expected = reference::interpret_handler(
+        decl.plan.executable(),
+        handler,
+        inputs,
+        &reference::Environment {
+            origin: Default::default(),
+            delegate: None,
+            world: &oracle,
+            clearance: snap.session.clearance(),
+            reader: None,
+            library: &Map::new(),
+            identity: &snap.identity,
+            ingress: 1,
+        },
+        labels,
+        FUEL,
+    )
+    .unwrap();
+    assert_eq!(actual.result.unwrap().label, expected.result.unwrap().label);
+    assert_eq!((actual.changes.len(), expected.changes.len()), (2, 2));
+    let (
+        Change::CreateInstance { target, instance },
+        reference::Change::CreateInstance {
+            target: other,
+            instance: created,
+        },
+    ) = (&actual.changes[0].change, &expected.changes[0].change)
+    else {
+        panic!("expected an instance creation");
+    };
+    let (
+        Value::Reference(commonfabric_core_exec::Reference::Pattern { bindings, .. }),
+        reference::Value::Reference(reference::Reference::Pattern {
+            bindings: others, ..
+        }),
+    ) = (&*target.value, &*other.value)
+    else {
+        panic!("expected a pattern reference");
+    };
+    assert_eq!((bindings.len(), others.len()), (1, 1));
+    let (input, value) = bindings.first_key_value().unwrap();
+    let first = actual_shape(&value.value, &public);
+    assert_eq!(first, expected_shape(&others[input].value, &public));
+    for part in ["[", "=one", "=false", "=two", "=true", "=some Bo"] {
+        assert!(first.contains(part), "{first}");
+    }
+    assert_eq!(target.label, other.label);
+    assert_eq!(instance.label, created.label);
+    let (
+        Value::Reference(commonfabric_core_exec::Reference::Handle(id)),
+        reference::Value::Reference(reference::Reference::Handle(other)),
+    ) = (&*instance.value, &*created.value)
+    else {
+        panic!("expected an instance handle");
+    };
+    assert_eq!(id, other);
     assert_eq!(actual.fuel_used, expected.fuel_used);
     assert_eq!(actual.fuel_label, expected.fuel_label);
 }

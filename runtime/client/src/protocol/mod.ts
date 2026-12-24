@@ -103,12 +103,15 @@ export {
   type ResolvedMessage,
 } from "./resolve.ts";
 export {
+  admitsNull,
+  besideNull,
   decodeDescription,
   type Describe,
   type Described,
   encodeDescription,
   type InterfaceExport,
   type InterfaceField,
+  isNull,
   type StructuralType,
 } from "./describe.ts";
 export {
