@@ -1422,8 +1422,6 @@ impl Subscription {
                     &display,
                     &image,
                     labels,
-                    0,
-                    0,
                     views::LinkAudience::new(live.core.store().members()),
                     &with_members,
                 );
@@ -1510,7 +1508,7 @@ impl Subscription {
                 .values()
                 .any(|t| !client::projected::sites(&t.root).is_empty())
         {
-            policy.mounts = Some(windows.mounts);
+            crate::exec_core::mounts::Places::deliver(Some(windows.places), &mut policy);
         }
         let rows = if !browser {
             // A row export checks direct editor copies against session

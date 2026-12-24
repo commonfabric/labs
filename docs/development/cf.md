@@ -114,6 +114,22 @@ membership command cannot provision an outbox grant.
 }
 ```
 
+A binding holds for one plan, so a saved change needs a binding of its own.
+The exception is a replacement map, as `cf deprecate --replacement-map` signs
+it, that pairs the request with one of the replacement. The binding then also
+holds for that request of the replacement and of its later releases. In a later
+release the publisher decides which request that is, and a pattern can compute
+an address while it runs. Treat such a binding as permission to send every
+request that the entry allows, with its credential. For `http` that is each path
+of its `url` with each of its methods.
+
+The lock names a `fetch` in a handler by its address as the source has it, and
+shows the start of that address. An operator can read a key there that stands in
+a constant path, as in the address of some webhooks. If the lock does not show
+the whole address, it has a digest of it, and a short key can be guessed from
+that. Keep the whole address in a field of the pattern instead, and send to that
+field, as in `url: s.hook`. The lock then shows only the field's name.
+
 `max_response_bytes` limits a response twice: the body as the destination
 sends it, and the bytes that are stored. For `http` and `post`, 28 bytes or
 more of these are the status and the kept headers, so the largest body is

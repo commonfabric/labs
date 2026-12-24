@@ -45,7 +45,7 @@ use commonfabric_core_store::{
 };
 use std::collections::BTreeMap;
 
-use super::compose::Effects;
+use super::compose::{Effects, Trail};
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
@@ -2450,7 +2450,7 @@ impl Execution<'_> {
                 live.projection_of(peer, instance, installed, share, named, &windows, None)
             }
             None => {
-                let labels = commonfabric_core_kernel::LabelDictionary::new();
+                let labels = &mut commonfabric_core_kernel::LabelDictionary::new();
                 self.project_with(actor, peer, instance, installed, false, labels, named)
             }
         }
@@ -2790,6 +2790,8 @@ impl Execution<'_> {
                             (id, interface, &mut mark),
                             target,
                             (&mut labels, &mut Default::default()),
+                            // An event can name the instance that it is sent to.
+                            &Trail::outside(),
                         )
                         .ok_or(ReasonClass::NotFound)
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
@@ -3380,7 +3382,7 @@ impl Execution<'_> {
             let destination = provider.declaration();
             let mut recipient = live
                 .execution()
-                .composed(peer, id, forwarded, false, labels, 0)
+                .composed(peer, forwarded, false, &mut labels, &Trail::new(id))
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
             if peer.detached {
@@ -3585,9 +3587,12 @@ impl Execution<'_> {
                     {
                         return Err(ReasonClass::Policy);
                     }
+                    // The instance can keep a label that the space has not
+                    // stored yet, as a row can.
+                    let class = |label: &_| class_for(label, None).ok();
                     let child = if entry.bound_verbs.is_empty() {
                         super::compose::child(
-                            live, installed, instance, entry, &world, &labels, &classes,
+                            live, installed, instance, entry, &world, &labels, class,
                         )
                     } else {
                         let mut staged = world.clone();
@@ -3607,8 +3612,7 @@ impl Execution<'_> {
                             entry,
                             &frame,
                             &origins,
-                            &labels,
-                            &classes,
+                            class,
                         )
                     };
                     let child = child.map_err(|_| ReasonClass::Policy)?;
@@ -5028,7 +5032,10 @@ fn commit_batch(
         // Record the event's own classes first, so that they keep the numbers
         // that its rows hold. A claim needs the registry as it is afterward.
         record_classes(store, &effects.staged_labels)?;
-        overlay.upserts.extend(child.prepare(store, actor)?);
+        match child.prepare(store, actor)? {
+            Ok(rows) => overlay.upserts.extend(rows),
+            Err(class) => overlay.commit_decision.refuse(RefusalReason::class(class)),
+        }
     }
     let claims = match overlay.plane_records.as_slice() {
         [] => None,

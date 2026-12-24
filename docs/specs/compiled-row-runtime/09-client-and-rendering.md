@@ -549,6 +549,12 @@ instance of the sub-pattern's template per item.
   `[UI.web]` when present. Its private adapter supplies the row declared
   by the member contract and mounts the presentation with its own fields.
   The adapter is not a public `[UI]` export.
+  An instance that the server cannot draw for this viewer affects only its own
+  place. The rest of the page is drawn, and the place shows a short text. The
+  text is the same whether the instance is missing, refused or failed, and the
+  surrounding pattern cannot read it. The server also draws no instance inside
+  itself, at any depth, and at most 12 levels of instances and sub-patterns.
+  The place where such a chain ends shows the same text.
 
 ### Pending events
 
@@ -1773,6 +1779,7 @@ presence.
 | A widget goes on showing a reader's values after the person signed out | CLIENT-131 | T-CLIENT-35 | |
 | A view builds an image address from row data, and the browser sends it to that host when the view opens | CLIENT-92 | T-CLIENT-26 | |
 | A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-134 | T-CLIENT-39 | |
+| One instance in a list is removed or refused, and the whole page that draws the list stops arriving | CLIENT-41 | T-CLIENT-40 | |
 
 ## Tests
 
@@ -2216,6 +2223,15 @@ run in a native application in place of a browser.
   sets an unlisted attribute from a constant or a hole, and accepts a stored
   one. The renderer refuses the same write in both. Both checks hold the
   same list.
+- **T-CLIENT-40. A place that stays empty.** A page draws a list of instances
+  and a text of its own. One instance is removed, one belongs to another space
+  on this server, and one to a space on another server. The page arrives with
+  its text and every other instance. The slot of each of the three shows the
+  text of CLIENT-41, and shows the instance once it can be drawn. An instance
+  inside a drawn instance fails the same way. Two instances that show each
+  other, and one that shows itself, are drawn once on each way down. All of
+  this holds for a page with a text editor too. Text typed into the editor of
+  a shown instance is never saved in the instance around it.
 
 ## Interfaces to other modules
 
