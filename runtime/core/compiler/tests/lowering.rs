@@ -10851,25 +10851,41 @@ function run(xs: number[], secret: number): number {{ {body} }}"
 
 #[test]
 fn an_assignment_in_a_loop_keeps_the_labels_it_read() {
-    for body in [
-        "for (const n of [1, 2]) { s.open = s.secret + n; }",
-        "for (const row of s.items) { if (row.n > s.secret) s.open = 1; }",
-        "let last = 0; for (const row of s.items) { s.open = last; last = s.secret + row.n; }",
-        "for (const n of [1, 2]) { for (const m of [1, 2]) { if (s.secret > n) s.open = m; } }",
-    ] {
-        let source = format!(
+    let source = |body: &str| {
+        format!(
             r#"import {{handler, pattern, type Confidential, type PatternState}} from '@commonfabric/pattern-language';
 type Team = readonly [{{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}}];
 type State = {{ items: {{ n: number }}[]; open: number; secret: Confidential<number, Team> }};
 const go = handler<void, State>((_, s) => {{ {body} }});
 export default pattern((s: PatternState<State>) => ({{ open: s.open, go: go(s) }}));"#
-        );
+        )
+    };
+    for body in [
+        "for (const n of [1, 2]) { s.open = s.secret + n; }",
+        "for (const row of s.items) { if (row.n > s.secret) s.open = 1; }",
+        "for (const n of [1, 2]) { for (const m of [1, 2]) { if (s.secret > n) s.open = m; } }",
+    ] {
+        let source = source(body);
         let d = refused(&request(&source), "D18");
         assert!(d.message.contains("reads secret"), "{body} {d:?}");
         accepted(&request(
             &source.replace("Confidential<number, Team>", "number"),
         ));
     }
+    // The first pass writes before it reads the secret.
+    let body =
+        "let last = 0; for (const row of s.items) { s.open = last; last = s.secret + row.n; }";
+    let (compiled, _) = accepted(&request(&source(body)));
+    let write = &compiled.flows[0];
+    assert_eq!(write.decision, flow::Decision::DecidedAtRunTime);
+    assert!(write.value.iter().any(|read| read.read == "secret"));
+    let [notice] = compiled.diagnostics.as_slice() else {
+        panic!("{:?}", compiled.diagnostics)
+    };
+    assert_eq!(notice.rule, "D18");
+    assert_eq!(notice.severity, Severity::Notice);
+    let refused = "refused at commit after a later observation";
+    assert!(notice.message.contains(refused), "{notice:?}");
 }
 
 /// Exports evaluate independently, so none can observe another's change.
@@ -14081,3 +14097,6 @@ export const Page = pattern((s:PatternState<{{card:InstanceRef<{{room:{ty}}}>}}>
         );
     }
 }
+
+#[path = "lowering/loops.rs"]
+mod loops;

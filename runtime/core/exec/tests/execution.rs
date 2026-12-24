@@ -4822,6 +4822,7 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringLess, LibraryOp::String("less")),
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
+        (StringSlice, LibraryOp::String("slice")),
         (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
     ]
     .into_iter()
@@ -6486,6 +6487,10 @@ mod json;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/bytes.rs"]
 mod bytes;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/loops.rs"]
+mod loops;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookup.rs"]
