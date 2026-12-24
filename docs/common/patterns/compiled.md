@@ -1028,19 +1028,27 @@ against that principal before writing.
 In `cf test`, ordinary handlers require `writer` even for view-only actions. For
 a `reader` to filter, search, or select an item to inspect, wrap the event in
 `AdmitsSender<Event>` and write only `PerSession` state. Reserve shared
-`PerSpace` writes for `writer` or `owner`.
+`PerSpace` writes for `writer` or `owner`, unless everyone who can read the page
+may make that change, as in a guest book or a poll.
 
-For a reader's button to work in the browser, keep the selection handler
-local to the tab. For example, pass the recipe name from a dinner button
-and store it in a `PerSession` field. Look up the selected recipe in the
-view among the recipes the reader can see. Show no details if the recipe
-is no longer available.
+A reader can press a button in the browser in two cases:
+
+- The handler writes only `PerSession` state and stays local to the tab. For
+  example, pass the recipe name from a dinner button and store it in a
+  `PerSession` field. Look up the selected recipe in the view among the recipes
+  the reader can see. Show no details if the recipe is no longer available.
+- The pattern returns the handler as a verb, and its event type is wrapped in
+  `AdmitsSender<Event>`. The button then admits the people that the verb admits.
+  For example, a reader can sign a guest book or vote in a poll. Bind the same
+  application to the button and to the export: `const vote = add(s)`, then
+  `add: vote` and `onClick={vote}`. The button can also be in a row of a list.
 
 Reading a shared collection inside the handler can send the bound action
 to the server, even if the handler writes only a selection. The server
-requires at least `writer` for that action. If an exported verb must reject
-unknown recipes, keep its validation and use a separate handler for the
-button. Test the button in a browser as a reader and check that a second
+requires at least `writer` for a handler that the pattern does not return,
+also if its event type is wrapped in `AdmitsSender<Event>`. If an exported verb
+must reject unknown recipes, keep its validation and use a separate handler for
+the button. Test the button in a browser as a reader and check that a second
 tab keeps its own selection.
 
 To choose which controls to show, get `viewer` from the pattern body's second
@@ -1374,6 +1382,25 @@ Write the callback so that this does not stop the other rows:
   250. Orders that not every reader of the list may see are done last, with the
   work that the others leave. An order that needs more sends nothing, and the server's log names the call. Pass
   a long stored text unchanged instead of building a new one around it.
+
+## Name requests and pattern references
+
+A pattern can have several requests, such as `once`, `agent` or `fetchJson`. An
+update recognizes each one by the constants, properties, attributes and mapped
+lists around it, and by the operation and the handler that it calls. It
+recognizes a pattern reference in the same way, by the name that you apply, such
+as `room.editor`. Adding, removing or moving one leaves the others with their
+stored state. After a new name for one of these, the save asks whether it is
+still the same one.
+
+Give each request a constant that holds nothing else, such as
+`const summary = agent(...)`. A constant that takes fields out of a request, such
+as `const { result, pending } = agent(...)`, is named by all of its fields, so
+the save also asks after you add one. Two requests with the same name cannot be
+told apart, and the compiler asks for a constant for each. To show a pattern
+reference twice in one view, give the reference two constants, such as
+`const First = s.editor` and `const Second = s.editor`, and write
+`<First/><Second/>`.
 
 ## Review a saved copy
 

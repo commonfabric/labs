@@ -1023,9 +1023,10 @@ export default pattern((s: PatternState<{{ path: string }}>) => {{
         r#"const chat = llmDialog({ system: "help" });"#,
         "pending: chat.pending",
     );
-    let name = "response:entry#default/request/0";
-    // The number that a compiler gives this name when it is free.
-    let number = accepted(&dialog).updated_lock.exports.active[name];
+    let name = "response:entry#default/const:page/fetchText";
+    let transcript = "response:entry#default/const:chat/llmDialog";
+    // The number that a compiler gives the input of the dialog when it is free.
+    let number = accepted(&dialog).updated_lock.exports.active[transcript];
     let recompile = |lock: &PlanLock, source: &str, lock_mode| {
         compile_in_process(&CompileRequest {
             lock: Some(lock.clone()),
@@ -1071,13 +1072,8 @@ export default pattern((s: PatternState<{{ path: string }}>) => {{
     );
     let first = accepted(&both);
     let mut stored = first.updated_lock.clone();
-    assert!(
-        stored
-            .exports
-            .active
-            .contains_key("response:entry#default/request/1")
-    );
-    stored.exports.active.insert(name.into(), number);
+    assert!(stored.exports.active.contains_key(transcript));
+    stored.exports.active.insert(name.into(), 7);
     let checked = compiled(&stored, &both, LockMode::Check);
     assert_eq!(checked.plan_hash, first.plan_hash);
     assert_eq!(checked.updated_lock, stored);
@@ -1088,5 +1084,11 @@ export default pattern((s: PatternState<{{ path: string }}>) => {{
     assert!(!removed.exports.active.contains_key(name));
     assert!(removed.exports.retired.contains(&number));
     let with_dialog = compiled(&removed, &dialog, LockMode::Update).updated_lock;
-    assert_ne!(with_dialog.exports.active[name], number);
+    assert_ne!(with_dialog.exports.active[transcript], number);
+
+    // A dialog does have the input, so dropping one is a change to the lock.
+    assert!(matches!(
+        recompile(&with_dialog, &without, LockMode::Check),
+        CompileResponse::Rejected(errors) if errors[0].rule == "PLAN-11"
+    ));
 }
