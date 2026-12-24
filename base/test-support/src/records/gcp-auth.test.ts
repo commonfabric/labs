@@ -4,6 +4,7 @@ import { encodeBase64 } from "@std/encoding/base64";
 
 import {
   importRsaSigningKey,
+  KeyRefusedError,
   saAssertion,
   type ServiceAccountKey,
   tokenFromKey,
@@ -164,11 +165,35 @@ describe("gcp-auth", () => {
         .toBe("0123");
     });
 
-    it("throws for a refusal and for an answer with no token", async () => {
-      const refused = await exchanged(new Response("{}", { status: 400 }));
-      await expect(refused.token).rejects.toThrow(
-        "token exchange failed: HTTP 400",
+    it("throws a refusal only for a key Google refuses", async () => {
+      const answer = (status: number, body: unknown, ahead = 0) =>
+        Response.json(body, {
+          status,
+          headers: {
+            date: new Date(Date.now() + ahead * 60_000).toUTCString(),
+          },
+        });
+      const refused = await exchanged(
+        answer(400, { error: "invalid_grant", error_description: "x" }),
       );
+      await expect(refused.token).rejects.toThrow(KeyRefusedError);
+      // Other answers say nothing about the key.
+      for (
+        const [response, message] of [
+          [answer(503, {}), "token exchange failed: HTTP 503"],
+          [answer(401, { error: "invalid_client" }), "HTTP 401"],
+          [answer(400, { error: "invalid_scope" }), "HTTP 400"],
+          // A refusal of a request signed at the wrong time.
+          [
+            answer(400, { error: "invalid_grant" }, 90),
+            "this machine's clock is 90 minutes slow",
+          ],
+        ] as const
+      ) {
+        const { token } = await exchanged(response);
+        await expect(token).rejects.toThrow(message);
+        await expect(token).rejects.not.toThrow(KeyRefusedError);
+      }
       const empty = await exchanged(Response.json({ access_token: "" }));
       await expect(empty.token).rejects.toThrow("returned no access_token");
     });
