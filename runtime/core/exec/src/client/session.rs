@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::{
-    Reference,
+    Reference, RowKey, cfc,
     runtime::{Destination, Run},
 };
 
@@ -14,6 +14,9 @@ use crate::{
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionResult {
     pub event: Vec<u8>,
+    /// The instance that holds the fields. A handler can call the verb of
+    /// another one.
+    pub instance: [u8; 32],
     /// The plan that declares the fields.
     pub plan: PlanHash,
     pub values: Vec<(FieldUse, views::Field)>,
@@ -63,37 +66,92 @@ pub fn session_values(
         return None;
     }
     let mut values = PlanTable::new();
-    for entry in &run.changes {
+    for (slot, value) in written(plan, run, instance, partition) {
+        values.insert(slot.clone(), pack(plan, &slot, value, labels).ok()??);
+    }
+    returned_fields(world, values, labels)
+}
+
+/// The session fields of `instance` that `run` wrote, for a server that keeps
+/// them for the session. It leaves out a value that cannot be kept.
+pub fn session_writes(
+    plan: &ExecutablePlan,
+    run: &Run,
+    instance: [u8; 32],
+    partition: u32,
+    labels: &LabelDictionary,
+) -> Result<PlanTable<FieldUse, views::Field>, Refusal> {
+    let mut fields = PlanTable::new();
+    for (slot, value) in written(plan, run, instance, partition) {
+        match pack(plan, &slot, value, labels)? {
+            Some(value) => fields.insert(slot, value),
+            None => fields.remove(&slot),
+        };
+    }
+    Ok(fields)
+}
+
+/// The writes of `run` to the session fields of `instance`, in their order.
+fn written<'a>(
+    plan: &'a ExecutablePlan,
+    run: &'a Run,
+    instance: [u8; 32],
+    partition: u32,
+) -> impl Iterator<Item = (FieldUse, &'a Datum)> {
+    run.changes.iter().filter_map(move |entry| {
         let RowChange::Set(key, field, value) = &entry.change else {
-            continue;
+            return None;
         };
         let relation = &plan.relations[&key.relation];
-        if relation.scope != Scope::PerSession
-            || relation.presence()
-            || *key != session_key(instance, key.relation, partition)
-        {
-            continue;
-        }
-        let ty = &relation.fields[field].ty;
-        let inner = match &*value.value {
-            Value::Some(inner) => inner,
-            _ => value,
-        };
-        // The packed form of a pattern reference has no bound inputs.
-        if matches!(*inner.value, Value::Reference(Reference::Pattern { .. })) {
-            return None;
-        }
-        let mut packed = views::Field::pack(plan, ty, value, labels).ok()?;
-        // The browser's own run creates the rows of a tab list, with other
-        // identities than this run.
-        let of_tab = |id| plan.relations[id].scope == Scope::PerSession;
-        if packed.references.values().any(of_tab) {
-            return None;
-        }
+        let held = relation.scope == Scope::PerSession
+            && !relation.presence()
+            && *key == session_key(instance, key.relation, partition);
+        held.then(|| {
+            let slot = FieldUse {
+                relation: key.relation,
+                field: *field,
+            };
+            (slot, value)
+        })
+    })
+}
+
+/// Returns nothing for a value whose packed form is not the whole value.
+fn pack(
+    plan: &ExecutablePlan,
+    slot: &FieldUse,
+    value: &Datum,
+    labels: &LabelDictionary,
+) -> Result<Option<views::Field>, Refusal> {
+    let inner = match &*value.value {
+        Value::Some(inner) => inner,
+        _ => value,
+    };
+    // The packed form of a pattern reference has no bound inputs.
+    if matches!(*inner.value, Value::Reference(Reference::Pattern { .. })) {
+        return Ok(None);
+    }
+    let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
+    let packed = views::Field::pack(plan, ty, value, labels)?;
+    // A browser's own run creates the rows of a tab list, with other
+    // identities than this run. The server keeps no such row.
+    let of_tab = |id| plan.relations[id].scope == Scope::PerSession;
+    Ok((!packed.references.values().any(of_tab)).then_some(packed))
+}
+
+/// The form of `fields` that a browser may hold. Returns nothing if the browser
+/// could not restore the confidentiality of one of them.
+pub fn returned_fields(
+    world: &World,
+    fields: PlanTable<FieldUse, views::Field>,
+    labels: &LabelDictionary,
+) -> Option<Vec<(FieldUse, views::Field)>> {
+    let mut returned = Vec::with_capacity(fields.len());
+    for (slot, mut packed) in fields {
         // The browser holds the value from now on, and cannot vouch for it. A
         // later event carries it without its label, so a value is returned only
         // if every read of the field adds the same confidentiality again.
-        let declared = world.field_labels.get(&(key.relation, *field))?;
+        let declared = world.field_labels.get(&(slot.relation, slot.field))?;
         let declared = labels.resolve(declared).ok()?;
         for label in &mut packed.labels {
             label.integrity.clear();
@@ -102,13 +160,242 @@ pub fn session_values(
                 return None;
             }
         }
-        let slot = FieldUse {
-            relation: key.relation,
-            field: *field,
-        };
-        values.insert(slot, packed);
+        returned.push((slot, packed));
     }
-    Some(values.into_iter().collect())
+    Some(returned)
+}
+
+type Fields = PlanTable<(RowKey, FieldId), Datum>;
+
+/// Values that the server's run of a called verb left in an instance whose plan
+/// this browser does not have. They wait for the first view of the instance.
+pub(super) struct Unshown {
+    ordinal: u64,
+    partition: u32,
+    values: PlanTable<FieldUse, views::Field>,
+}
+
+/// The space, the instance and the plan that declares the fields.
+pub(super) type Holder = (Vec<u8>, [u8; 32], PlanHash);
+
+impl BrowserCore {
+    /// Takes the values that the server's run left in the session fields of an
+    /// instance whose verb the handler of `event` called.
+    pub(super) fn called_session(
+        &mut self,
+        index: usize,
+        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
+        result: SessionResult,
+    ) -> Option<SessionOverlay> {
+        let event = &self.pending[index];
+        let (ordinal, space) = (event.ordinal, event.space.clone());
+        let partition = self.snapshots[&event.subscription].policy.partition;
+        if plans.contains_key(&result.plan) {
+            return self.overlay(plans, ordinal, space, partition, &result);
+        }
+        let holder = (space, result.instance, result.plan);
+        let unshown = self.unshown.entry(holder).or_insert_with(|| Unshown {
+            ordinal,
+            partition,
+            values: PlanTable::new(),
+        });
+        // Outcomes arrive in the order of their events.
+        unshown.ordinal = ordinal;
+        unshown.values.extend(result.values);
+        None
+    }
+
+    /// Makes the values of instances final whose plan has arrived.
+    pub(super) fn adopt_unshown(&mut self, plans: &PlanMap<PlanHash, Rc<InstalledPlan>>) {
+        for (holder, unshown) in std::mem::take(&mut self.unshown) {
+            if !plans.contains_key(&holder.2) {
+                self.unshown.insert(holder, unshown);
+                continue;
+            }
+            let (space, instance, plan) = holder;
+            let result = SessionResult {
+                event: vec![],
+                instance,
+                plan,
+                values: unshown.values.into_iter().collect(),
+            };
+            let (ordinal, partition) = (unshown.ordinal, unshown.partition);
+            if let Some(overlay) = self.overlay(plans, ordinal, space, partition, &result) {
+                self.finalize(overlay);
+            }
+        }
+    }
+
+    fn overlay(
+        &mut self,
+        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
+        ordinal: u64,
+        space: Vec<u8>,
+        partition: u32,
+        result: &SessionResult,
+    ) -> Option<SessionOverlay> {
+        let plan = plans[&result.plan].verified();
+        let edits = result.restore(&plan, result.instance, partition, &mut self.labels);
+        Some(SessionOverlay {
+            ordinal,
+            space,
+            instance: result.instance.to_vec(),
+            plan: result.plan,
+            edits: edits.ok()?,
+        })
+    }
+
+    /// The session fields that a handler can read through the verbs of other
+    /// instances whose values this browser holds. The server runs those verbs,
+    /// and the event carries the values, defaults included (CLIENT-53). It
+    /// leaves out a value whose confidentiality the server could not add again.
+    pub(super) fn called_fields(
+        &mut self,
+        space: &[u8],
+        policy: &BrowserPolicy,
+        plan: PlanHash,
+        handler: HandlerId,
+    ) -> Result<Fields, Refusal> {
+        let mut holders = PlanTable::<([u8; 32], PlanHash), Option<u32>>::new();
+        for state in self.session_local.iter().filter(|s| s.space == space) {
+            if let Ok(instance) = state.instance.as_slice().try_into() {
+                holders.insert((instance, state.plan), None);
+            }
+        }
+        for (member, &hash) in &policy.members {
+            holders.insert((*member.as_bytes(), hash), None);
+        }
+        for (&id, snapshot) in &self.snapshots {
+            let request = &snapshot.request;
+            if request.space == space
+                && let Ok(instance) = request.instance.as_slice().try_into()
+            {
+                holders.insert((instance, request.plan), Some(id));
+            }
+        }
+        let called =
+            self.called_reads(policy, plan, handler, holders.keys().map(|h| h.1).collect());
+        let mut carried = PlanTable::new();
+        for ((instance, hash), page) in holders {
+            let Some(reads) = called.get(&hash).filter(|reads| !reads.is_empty()) else {
+                continue;
+            };
+            let page = match page {
+                Some(id) => {
+                    let request = self.snapshots[&id].request.clone();
+                    let policy = self.delivery_policy(id)?;
+                    Some(self.world(&request, &policy)?)
+                }
+                None => None,
+            };
+            let world = page.as_ref().or(self.trees.drawn(hash, &instance));
+            // The latest edit of each field, which a painted page can lack.
+            let settled = self
+                .session_local
+                .iter()
+                .map(|s| (&s.space, &s.instance, s.plan, &s.edits));
+            let sent = self
+                .pending
+                .iter()
+                .map(|e| (&e.space, &e.instance, e.plan, &e.edits));
+            let mut edited = Fields::new();
+            for (from, owner, plan, edits) in settled.chain(sent) {
+                if from != space || *owner != instance || plan != hash {
+                    continue;
+                }
+                for edit in edits {
+                    if let RowChange::Set(key, field, value) = &edit.change {
+                        edited.insert((key.clone(), *field), value.clone());
+                    }
+                }
+            }
+            let plan = self.plans[&hash].clone();
+            let plan = plan.verified();
+            let mut fields = Fields::new();
+            for slot in reads {
+                let key = session_key(instance, slot.relation, policy.partition);
+                let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
+                let at = (key.clone(), slot.field);
+                let held = edited.get(&at).or_else(|| {
+                    let row = world?.rows.get(&key)?;
+                    row.fields.get(&slot.field)
+                });
+                let value = match world {
+                    Some(world) => {
+                        let field = (slot.relation, slot.field);
+                        cfc::project_field(world, field, ty, held, &mut self.labels).ok()
+                    }
+                    None => held.cloned(),
+                };
+                let declared = world.and_then(|w| w.field_labels.get(&(slot.relation, slot.field)));
+                if let Some(value) = value
+                    && redeclared(&value, declared, &self.labels)
+                {
+                    fields.insert(at, value);
+                }
+            }
+            carried.extend(session_payload(&plan, fields, &mut self.labels)?);
+        }
+        Ok(carried)
+    }
+
+    /// The session fields of each plan in `held` that the verbs which a handler
+    /// calls can read, directly or through further calls.
+    fn called_reads(
+        &self,
+        policy: &BrowserPolicy,
+        plan: PlanHash,
+        handler: HandlerId,
+        held: PlanSet<PlanHash>,
+    ) -> PlanTable<PlanHash, PlanKeys<FieldUse>> {
+        let mut called = PlanTable::<PlanHash, PlanKeys<FieldUse>>::new();
+        let mut seen = PlanSet::new();
+        let mut pending = vec![(plan, handler, false)];
+        while let Some((hash, id, sent)) = pending.pop() {
+            if !seen.insert((hash, id, sent)) {
+                continue;
+            }
+            let Some(reader) = self.plans.get(&hash) else {
+                continue;
+            };
+            let reader = reader.verified();
+            let def = &reader.handlers[&id];
+            if sent {
+                let inputs = policy.children.get(&hash).cloned();
+                let own = BrowserPolicy {
+                    inputs: inputs.unwrap_or_default(),
+                    ..Default::default()
+                };
+                let reads = session_reads(&reader, def, &own);
+                called.entry(hash).or_default().extend(reads);
+            }
+            for target in &def.effects.sends {
+                let EventTarget::Member { interface, verb } = *target else {
+                    continue;
+                };
+                for &member in &held {
+                    if let Some(provider) = self.plans.get(&member)
+                        && let Ok(id) = reader.member_verb(interface, verb, &provider.verified())
+                    {
+                        pending.push((member, id, true));
+                    }
+                }
+            }
+        }
+        called
+    }
+}
+
+/// Whether a read of a field with the label `declared` adds the confidentiality
+/// of `value` again.
+fn redeclared(value: &Datum, declared: Option<&TimedLabel>, labels: &LabelDictionary) -> bool {
+    let held = declared.and_then(|label| labels.resolve(label).ok());
+    labels.resolve(&value.label).is_ok_and(|label| {
+        let mut clauses = label.confidentiality().iter();
+        clauses.all(|clause| held.is_some_and(|held| held.confidentiality().contains(clause)))
+    }) && value
+        .children()
+        .all(|child| redeclared(child, declared, labels))
 }
 
 impl SessionResult {

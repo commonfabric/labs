@@ -66,7 +66,7 @@ pub(super) use subscription::Subscription;
 pub(crate) use subscription::delivered_file;
 pub(super) use subscription::{Fanout, Preview, Released};
 
-pub(crate) use crate::exec_core::columns::SessionColumns;
+pub(crate) use crate::exec_core::columns::SessionValues;
 
 /// A rule of an instance, its writer, and whether the writer's own session
 /// ran it. Work without that session can load less.
@@ -1634,7 +1634,7 @@ impl Execution<'_> {
                     for (field, scope) in &plan.interface.field_scopes {
                         if *scope == Scope::PerSession
                             && row.relation == field.relation
-                            && let Some(value) = flags.get(&(
+                            && let Some(value) = flags.columns.get(&(
                                 self.core?.space_id(),
                                 instance,
                                 installed.hash,

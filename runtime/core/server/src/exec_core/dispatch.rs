@@ -557,16 +557,25 @@ fn sends(
 
 impl Transaction<'_, '_> {
     /// Runs the member calls of `run`, and those that they cause. Returns the
-    /// disposition of an event that it refuses for a file of another space.
+    /// session fields that they wrote, or the disposition of an event that it
+    /// refuses for a file of another space.
+    ///
+    /// A call runs in the session of its caller. It reads the session fields
+    /// that the server holds for the member, under those in `carried`, which
+    /// the browser holds. `supplied` names the fields that the instance of the
+    /// event already has. What it writes to them is not stored (CLIENT-54).
+    #[allow(clippy::too_many_arguments)]
     pub fn deliver(
         &self,
         worlds: &mut Worlds,
         root: PlanHash,
         parent: Participant,
         run: Run,
+        supplied: BTreeSet<(commonfabric_core_exec::RowKey, FieldId)>,
+        carried: &columns::Carried,
         budget: u64,
         result: &mut EventOverlay,
-    ) -> HostResult<Option<Disposition>> {
+    ) -> HostResult<Result<Vec<SessionFields>, Disposition>> {
         let host = self.host;
         let actor = self.request.session;
         let root = (self.request.target.instance, root);
@@ -575,6 +584,8 @@ impl Transaction<'_, '_> {
             .checked_sub(run.fuel_used)
             .ok_or("Member fuel exhausted")?;
         let mut pending = VecDeque::from_iter(sends(root, run));
+        let mut written = BTreeMap::<_, BTreeMap<_, _>>::new();
+        let mut supplied_fields = supplied;
         while let Some((hash, entry)) = pending.pop_front() {
             let reader = host.assets.entries[&hash.1].installed.verified();
             let Change::SendMember(target, interface, _, _) = &entry.change else {
@@ -604,9 +615,7 @@ impl Transaction<'_, '_> {
                 actor,
                 self.request.admitted_at_ms(),
             )?;
-            if let std::collections::btree_map::Entry::Vacant(slot) =
-                participants.entry(destination)
-            {
+            if !participants.contains_key(&destination) {
                 let projection = &mut *worlds.project(
                     &provider,
                     host.viewer(
@@ -619,10 +628,31 @@ impl Transaction<'_, '_> {
                     host.root.as_ref().ok_or("Missing image")?,
                     Some(self.overlay),
                 )?;
-                slot.insert(Participant {
-                    projection: std::mem::take(projection),
+                let mut projection = std::mem::take(projection);
+                host.show_fields(
+                    actor.id,
+                    &provider,
+                    &policy,
+                    Some(self.overlay),
+                    &mut projection.world,
+                    &mut projection.dictionary,
+                )?;
+                let source = &participants[&root].projection.dictionary;
+                let supplied = columns::carry(
+                    carried,
+                    Some(source),
+                    definition,
+                    &policy,
+                    &mut projection.world,
+                    &mut projection.dictionary,
+                )
+                .ok_or("Invalid session value")?;
+                supplied_fields.extend(supplied);
+                let participant = Participant {
+                    projection,
                     edits: Edits::default(),
-                });
+                };
+                participants.insert(destination, participant);
             }
             let source = &mut participants.get_mut(&hash).unwrap().projection.dictionary;
             let (handler, argument) = checked(
@@ -681,41 +711,75 @@ impl Transaction<'_, '_> {
             fuel = fuel
                 .checked_sub(next.fuel_used.max(1))
                 .ok_or("Member fuel exhausted")?;
-            if next
-                .observations
-                .fields
-                .keys()
-                .any(|(k, _)| definition.relations[&k.relation].scope == Scope::PerSession)
-                || next.changes.iter().any(|entry| match &entry.change {
-                    Change::Set(k, ..)
-                    | Change::Remove(k)
-                    | Change::Create(k, _)
-                    | Change::MoveAfter(k, _) => {
-                        definition.relations[&k.relation].scope == Scope::PerSession
-                    }
-                    _ => false,
+            // The value of a field that the browser holds comes with the event.
+            if host.browser_holds(actor.id, destination.0, plan)
+                && next.observations.fields.keys().any(|key| {
+                    definition.relations[&key.0.relation].scope == Scope::PerSession
+                        && !supplied_fields.contains(key)
                 })
             {
-                return Err("Unbound provider session".into());
+                return Ok(Err(Disposition::Declined {
+                    class: ReasonClass::Invalid,
+                }));
             }
+            supplied_fields.extend(next.changes.iter().filter_map(|entry| match &entry.change {
+                Change::Set(key, field, _) => Some((key.clone(), *field)),
+                _ => None,
+            }));
             let space = &host.roots.space;
             if let Some(disposition) =
                 next.refuse_foreign_files(space, definition, &display, dictionary)
             {
-                return Ok(Some(disposition));
+                return Ok(Err(disposition));
             }
+            written
+                .entry(destination)
+                .or_default()
+                .extend(checked(client::session_writes(
+                    definition,
+                    &next,
+                    destination.0,
+                    policy.partition,
+                    dictionary,
+                ))?);
             target.edits.apply(world, policy.partition, &next, None)?;
             participants.insert(destination, target);
             pending.extend(sends(destination, next));
         }
+        let fields = written
+            .into_iter()
+            .map(|((instance, plan), fields)| {
+                let projection = &participants[&(instance, plan)].projection;
+                let returned = client::returned_fields(
+                    &projection.world,
+                    fields.clone(),
+                    &projection.dictionary,
+                );
+                SessionFields {
+                    instance,
+                    plan,
+                    fields,
+                    returned,
+                }
+            })
+            .collect();
         for ((_, hash), participant) in participants {
             let plan = host.assets.entries[&hash].installed.verified();
             participant
                 .edits
                 .persist(self, plan.executable(), &participant.projection, result)?;
         }
-        Ok(None)
+        Ok(Ok(fields))
     }
+}
+
+/// The session fields that one event wrote for one instance.
+pub(super) struct SessionFields {
+    pub instance: [u8; 32],
+    pub plan: PlanHash,
+    pub fields: crate::directory::application::Controls,
+    /// What a browser that draws the instance may hold.
+    pub returned: Option<Vec<(FieldUse, views::Field)>>,
 }
 
 #[cfg(test)]

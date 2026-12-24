@@ -754,6 +754,7 @@ mod tests {
         use commonfabric_core_ir::plan::PlanHash;
         let result = SessionResult {
             event: vec![7; 24],
+            instance: [6; 32],
             plan: PlanHash([5; 32]),
             values: vec![],
         };

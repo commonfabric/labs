@@ -35,7 +35,7 @@ pub use image::{
     ConfirmedRow, RowEdit, decode_field, encode_field, materialize, session_key, storage_columns,
     update_rows, valid_input,
 };
-pub use session::{SessionResult, session_values};
+pub use session::{SessionResult, returned_fields, session_values, session_writes};
 
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
 #[derive(Default, Clone, Eq, PartialEq)]
@@ -356,7 +356,9 @@ pub struct BrowserCore {
     subscriptions: BrowserMounts,
     trees: slots::Trees,
     pending: Vec<Pending>,
+    /// The values per tab of every instance, whether or not a page shows it.
     session_local: Vec<SessionOverlay>,
+    unshown: PlanTable<session::Holder, session::Unshown>,
     // Only paints register templates. Changes queued between paints
     // survive a failed publication and precede the next diff.
     staged: Vec<Change>,
@@ -660,6 +662,7 @@ impl BrowserCore {
         self.painted = None;
         self.session = Some(first.session);
         self.session_id_pending = false;
+        self.adopt_unshown(&plans);
         self.plans = plans;
         self.last_sequence = first.sequence;
         self.rebase();
@@ -676,10 +679,11 @@ impl BrowserCore {
         let mut plans = self.plans.clone();
         install_plans(&mut plans, frame.plans)?;
         let mut replacement = PlanMap::new();
-        let mut returned = PlanMap::new();
+        let mut returned = PlanMap::<_, Vec<_>>::new();
         for mut delta in frame.deltas {
             for result in std::mem::take(&mut delta.session) {
-                returned.insert(result.event.clone(), result);
+                let results = returned.entry(result.event.clone()).or_default();
+                results.push(result);
             }
             let Some(snapshot) = self.snapshots.get(&delta.subscription) else {
                 return Err(Refusal::Missing);
@@ -813,10 +817,17 @@ impl BrowserCore {
                     }
                     let replay = replay.map(|run| run.changes);
                     let event = &self.pending[index];
-                    if let Some(result) = returned
-                        .get(&settlement.id)
-                        .filter(|result| result.plan == event.plan)
-                    {
+                    let results = returned.remove(&settlement.id).unwrap_or_default();
+                    let owner = self.session_owner(event);
+                    let (own, called) = results.into_iter().partition::<Vec<_>, _>(|result| {
+                        result.plan == event.plan && Some(result.instance) == owner
+                    });
+                    // The handler called verbs of these instances.
+                    for result in called {
+                        finalized.extend(self.called_session(index, &plans, result));
+                    }
+                    if let Some(result) = own.first() {
+                        let event = &self.pending[index];
                         let mut edits = replay.unwrap_or_else(|| event.edits.clone());
                         self.replace_session(index, result, &mut edits);
                         recovered.insert(settlement.id.clone(), edits);
@@ -996,10 +1007,11 @@ impl BrowserCore {
             advance(&mut self.watermarks, snapshot);
         }
         self.pending = pending;
-        self.plans = plans;
         for overlay in finalized {
             self.finalize(overlay);
         }
+        self.adopt_unshown(&plans);
+        self.plans = plans;
         for (old, new) in rekeys {
             for &subscription in self.snapshots.keys() {
                 // Child keys depend on their owning rows. Only standalone
@@ -1513,6 +1525,10 @@ impl BrowserCore {
                 &args,
                 &target,
             );
+            let running = remote.or(match &target {
+                Target::Handler(id, _) => Some(*id),
+                _ => None,
+            });
             let (destination, routed) = match binding.target {
                 EventBindingTarget::Handler { handler }
                 | EventBindingTarget::Reviewed { handler, .. } => (handler, None),
@@ -1524,11 +1540,14 @@ impl BrowserCore {
                     Some(target),
                 ),
             };
-            let payload = session_payload(
+            let mut payload = session_payload(
                 verified.executable(),
                 session_values.clone(),
                 &mut self.labels,
             )?;
+            if let Some(id) = running {
+                payload.extend(self.called_fields(&request.space, &policy, plan, id)?);
+            }
             if !preview {
                 self.pending.push(Pending {
                     id: event_id.clone(),
@@ -1904,19 +1923,23 @@ impl BrowserCore {
         let event = &self.pending[index];
         let policy = &self.snapshots[&event.subscription].policy;
         let plan = self.plans[&event.plan].verified();
-        let Ok(instance) = event.instance.as_slice().try_into() else {
-            return;
-        };
-        let owner = if same_target(&self.snapshots[&event.subscription].request, event) {
-            instance
-        } else {
-            slots::child_owner(policy, event.plan, Id::from_bytes(instance))
-        };
+        let owner = result.instance;
         let Ok(values) = result.restore(&plan, owner, policy.partition, &mut self.labels) else {
             return;
         };
         edits.retain(|edit| !SessionResult::replaces(&plan, edit, owner, policy.partition));
         edits.extend(values);
+    }
+
+    /// The instance whose session fields the handler of `event` writes.
+    fn session_owner(&self, event: &Pending) -> Option<[u8; 32]> {
+        let snapshot = &self.snapshots[&event.subscription];
+        let instance = event.instance.as_slice().try_into().ok()?;
+        Some(if same_target(&snapshot.request, event) {
+            instance
+        } else {
+            slots::child_owner(&snapshot.policy, event.plan, Id::from_bytes(instance))
+        })
     }
 
     // A finalized session owns current row state, independent of pending capacity.

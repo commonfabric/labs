@@ -132,6 +132,15 @@ impl Trees {
             .map(|context| &context.world)
     }
 
+    /// Returns the painted world of an instance that this browser draws.
+    pub(super) fn drawn(&self, plan: PlanHash, instance: &[u8]) -> Option<&World> {
+        self.trees
+            .values()
+            .flat_map(|tree| &tree.active)
+            .find(|context| context.hash == plan && context.instance == instance)
+            .map(|context| &context.world)
+    }
+
     pub fn remove(&mut self, id: u32) {
         self.trees.remove(&id);
     }

@@ -3608,39 +3608,65 @@ export const App = pattern((s: PatternState<State>) => ({ content: s.content, re
     }
 }
 
-/// PROBE item 26, not for commit.
+/// CLIENT-53 and CLIENT-54: the page draws its members in the browser. A button
+/// of the page calls a verb of one, which reads and writes a value per tab.
 #[tokio::test]
-async fn probe_tab_values_of_an_embedded_instance() {
+async fn a_verb_of_a_member_uses_the_values_of_the_calling_tab() {
     let source = MEMBERS
         .replace("type PerUser,", "type PerUser, type PerSession,")
         .replace(
             "interface Pin { pinned: Default<boolean, false> }",
-            r#"interface Pin { pinned: Default<boolean, false>; mark: PerSession<Default<string, "none">> }
+            r#"interface Pin { pinned: Default<boolean, false>; copied: Default<string, "">; mark: PerSession<Default<string, "none">> }
 const local = handler<void, Pin>((_, s) => { s.mark = "local"; });"#,
         )
-        .replace("s.pinned = !s.pinned;", r#"s.pinned = !s.pinned; s.mark = "called";"#)
+        .replace(
+            "s.pinned = !s.pinned;",
+            r#"s.pinned = !s.pinned; s.copied = s.mark; s.mark = "called";"#,
+        )
         .replace(
             r#"<strong>{s.pinned ? "Pinned" : "Note"}</strong>"#,
-            r#"<div><strong>{s.pinned ? "Pinned" : "Free"}</strong><em>{s.mark}</em>
+            r#"<div><strong>{s.pinned ? "Pinned" : "Free"}</strong><em>{s.mark}</em><p>{s.copied}</p>
               <button type="button" onClick={local(s)}>Local</button>
               <button type="button" onClick={toggle(s)}>Own</button></div>"#,
         );
     let mut app = Harness::members(compile(&source), &[1, 2], None).await;
-    let direct = app.watch_provider("Note", 1).await;
-    let show = |app: &Harness, i: usize| {
-        let view = app.view(i);
-        (view.all("strong").next().unwrap().text.clone(), view.one("em").text.clone())
+    let alone = app.watch_provider("Note", 1).await;
+    let show = |app: &Harness, tab: usize| {
+        let view = app.view(tab);
+        let get = |tag| view.all(tag).next().unwrap().text.clone();
+        [get("strong"), get("em"), get("p")]
     };
-    eprintln!("PROBE start embedded={:?} direct={:?}", show(&app, 0), show(&app, direct));
-    for (who, name) in [
-        (direct, "Local"), (direct, "Own"), (0, "Local"), (0, "Own"), (0, "Note"),
-    ] {
-        let result = app.fire(who, click(name)).await;
-        eprintln!(
-            "PROBE viewer={who} {name}: outcome={:?} embedded={:?} other person={:?} direct={:?}",
-            result.outcome, show(&app, 0), show(&app, 1), show(&app, direct),
-        );
-    }
+    assert_eq!(show(&app, 0), ["Free", "none", ""]);
+
+    // The page's button presses the verb of the note.
+    let pressed = app.fire(0, click("Note")).await;
+    assert!(
+        matches!(pressed.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        pressed.outcome
+    );
+    assert_eq!(show(&app, 0), ["Pinned", "called", "none"]);
+    assert_eq!(show(&app, 1), ["Pinned", "none", "none"]);
+    assert_eq!(show(&app, alone), ["Pinned", "none", "none"]);
+
+    // Only the browser knows this value until the next call carries it.
+    app.fire(0, click("Local")).await;
+    assert_eq!(show(&app, 0), ["Pinned", "local", "none"]);
+    app.fire(0, click("Note")).await;
+    assert_eq!(show(&app, 0), ["Free", "called", "local"]);
+    app.fire(0, click("Note")).await;
+    assert_eq!(show(&app, 0), ["Pinned", "called", "called"]);
+
+    // The note's own button follows the same rule, here and on its own page.
+    app.fire(1, click("Own")).await;
+    assert_eq!(show(&app, 1), ["Free", "called", "none"]);
+    assert_eq!(show(&app, 0), ["Free", "called", "none"]);
+    app.fire(alone, click("Local")).await;
+    app.fire(alone, click("Own")).await;
+    assert_eq!(show(&app, alone), ["Pinned", "called", "local"]);
+    app.shutdown().await;
+}
+
 const SELECTION: &str = r#"
 import { handler, pattern, UI, type Default, type PatternState, type PerSession, type PerSpace } from "@commonfabric/pattern-language";
 interface Row { name: string; why?: string }

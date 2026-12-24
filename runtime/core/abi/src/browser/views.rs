@@ -109,6 +109,7 @@ pub(super) fn write_session(
     let mut body = Writer::payload();
     let out = &mut body;
     server::identifier(out, &result.event)?;
+    out.bytes(&result.instance)?;
     out.bytes(&result.plan.0)?;
     count(out, result.values.len())?;
     for (slot, value) in &result.values {
@@ -132,6 +133,7 @@ pub(super) fn read_session(frame: &mut Reader) -> Result<SessionResult> {
     let mut body = Reader::payload(payload::blob(frame)?);
     let input = &mut body;
     let event = identifier(input)?.to_vec();
+    let instance = input.fixed()?;
     let plan = PlanHash(input.fixed()?);
     let values = ascending(input, 9, |input| {
         let slot = FieldUse {
@@ -158,6 +160,7 @@ pub(super) fn read_session(frame: &mut Reader) -> Result<SessionResult> {
     body.finish()?;
     Ok(SessionResult {
         event,
+        instance,
         plan,
         values,
     })
@@ -301,6 +304,7 @@ fn a_session_result_keeps_its_values_and_labels() {
     };
     let result = SessionResult {
         event: vec![7; 24],
+        instance: [6; 32],
         plan: PlanHash([5; 32]),
         values: vec![
             (

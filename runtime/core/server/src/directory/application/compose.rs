@@ -1500,7 +1500,7 @@ impl Execution<'_> {
         if depth >= 12 {
             return None;
         }
-        let current = self.project_with(
+        let mut current = self.project_with(
             peer.session.principal,
             Some(peer),
             instance,
@@ -1509,6 +1509,27 @@ impl Execution<'_> {
             labels,
             None,
         )?;
+        // The page of this session shows or calls the instance. An instance
+        // with a page of its own has its session fields in the browser.
+        if depth > 0
+            && self.capture.is_none()
+            && installed.branch.is_none()
+            && let Some(mut fields) = self.session_fields(peer, instance, installed.hash)
+        {
+            // A projection can leave out the singleton that holds a field.
+            fields.retain(|field, _| {
+                let policy = &current.policy;
+                let key = client::session_key(instance, field.relation, policy.partition);
+                current.world.rows.contains_key(&key)
+            });
+            bindings::apply_fields(
+                &fields,
+                &installed.plan,
+                &current.policy,
+                &mut current.world,
+                &mut current.labels,
+            )?;
+        }
         self.live?
             .compose_projection(peer, installed, skip, current, depth)
     }
@@ -2151,7 +2172,10 @@ pub(super) struct Effects {
     pub membership: Vec<super::super::federation::Fence>,
     pub removed_owners: Vec<Id>,
     pub staged_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
-    pub session_columns: SessionColumns,
+    /// What the event leaves in the session of its caller.
+    pub session: SessionValues,
+    /// The instance whose verb the handler of a tab called.
+    pub called: Option<Called>,
     pub child: Option<Child>,
     pub edits: Vec<(commonfabric_core_store::sequencer::text::Field, Staged, u32)>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
@@ -2160,6 +2184,15 @@ pub(super) struct Effects {
     /// did not load, by the owner of its rows.
     pub positions: Vec<((RelationKey, [u8; 32]), u64)>,
     flags: Vec<(LineageId, SiteId, Id, Labeled)>,
+}
+
+/// The session values that a call returns to a browser which draws the called
+/// instance itself.
+#[derive(Debug, PartialEq)]
+pub(super) struct Called {
+    pub instance: [u8; 32],
+    pub plan: PlanHash,
+    pub returned: Option<Vec<(FieldUse, client::views::Field)>>,
 }
 
 /// A checked creation staged for the parent invocation's transaction.
@@ -2186,7 +2219,8 @@ impl Effects {
         };
         self.removed_owners == other.removed_owners
             && self.staged_labels == other.staged_labels
-            && self.session_columns == other.session_columns
+            && self.session == other.session
+            && self.called == other.called
             && self.child == other.child
             && self.edits == other.edits
             && self.patterns == other.patterns

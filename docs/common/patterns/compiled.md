@@ -574,6 +574,12 @@ send `null` yet.
 | `PerSession<T>` | A draft or selection local to one tab. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
 
+An action of another pattern runs in the tab that calls it. If a button calls
+`s.board.finish()` and `finish` writes a `PerSession` field of the board, the
+board shows the new value in that tab, and every other tab keeps its own. A
+call without a tab, such as one from a rule or from `cf call`, reads the
+default and leaves no value.
+
 **Submit a guarded draft.** A baker edits a public notice in
 `draft: PerSession<string | undefined>`. If the edit handler checks the
 issuer against shared state, the server can confirm an edit while a later

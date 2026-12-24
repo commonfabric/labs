@@ -332,11 +332,18 @@ impl SessionIds {
 
     /// Provisional owners are validated against predecessor receipts by the
     /// executor. A literal identifier always needs a prior delivery.
-    pub fn permits(&self, event: &EventMessage) -> bool {
-        self.permits_arguments(event, false)
+    ///
+    /// `partition` is that of the actor. The session fields of the event's own
+    /// instance need a live view. Those of another instance, whose verb the
+    /// handler can call, are checked where that verb runs.
+    pub fn permits(&self, event: &EventMessage, partition: u32) -> bool {
+        self.permits_arguments(event, partition, false)
     }
 
-    fn permits_arguments(&self, event: &EventMessage, installed: bool) -> bool {
+    fn permits_arguments(&self, event: &EventMessage, partition: u32, installed: bool) -> bool {
+        let Ok(instance) = Identifier::try_from(event.instance.as_slice()) else {
+            return false;
+        };
         let Ok(space) = Identifier::try_from(event.space.as_slice()) else {
             return false;
         };
@@ -359,10 +366,12 @@ impl SessionIds {
         ) else {
             return false;
         };
-        if !inputs
-            .iter()
-            .all(|((row, _), v)| table.contains(space, *row.id.as_bytes()) && table.known(space, v))
-        {
+        let own = |row: &commonfabric_core_exec::RowKey| {
+            *row == commonfabric_core_exec::client::session_key(instance, row.relation, partition)
+        };
+        if !inputs.iter().all(|((row, _), v)| {
+            (!own(row) || table.contains(space, *row.id.as_bytes())) && table.known(space, v)
+        }) {
             return false;
         }
         if event.arguments.is_empty() {
@@ -412,7 +421,7 @@ impl Resolver<'_> {
         use ReasonClass::{Invalid, NotFound, Unavailable};
         if self.access(store).is_none()
             || event.space != self.space
-            || !ids.permits_arguments(event, installed)
+            || !ids.permits_arguments(event, crate::exec_core::partition(self.actor), installed)
         {
             return Err(NotFound);
         }
@@ -1206,19 +1215,19 @@ mod visibility_tests {
             ids.target(space, sub_id, instance);
             ids.session_inputs(space, sub_id, [input].into());
         }
-        assert!(ids.permits(&draft));
+        assert!(ids.permits(&draft, 4));
         for n in 0..=65_536u32 {
             let mut other = [4; 32];
             other[..4].copy_from_slice(&n.to_le_bytes());
             ids.sent(space, other);
         }
-        assert!(ids.permits(&draft));
+        assert!(ids.permits(&draft, 4));
         ids.session_inputs(space, 2, BTreeSet::new());
-        assert!(ids.permits(&draft));
+        assert!(ids.permits(&draft, 4));
         ids.end(space, 1);
         assert!(ids.contains(space, instance));
         assert!(!ids.contains(space, input));
-        assert!(!ids.permits(&draft));
+        assert!(!ids.permits(&draft, 4));
     }
 
     #[test]
@@ -1269,7 +1278,7 @@ mod visibility_tests {
             dependencies: vec![],
             evidence: None,
         };
-        assert!(ids.permits(&event));
+        assert!(ids.permits(&event, 4));
         let mut delta = 1u32.to_le_bytes().to_vec();
         delta.push(1);
         delta.extend(1u32.to_le_bytes());
@@ -1287,7 +1296,7 @@ mod visibility_tests {
                 ..Default::default()
             }),
         );
-        assert!(ids.permits(&event));
+        assert!(ids.permits(&event, 4));
         ids.end(space, 2);
         assert!(!ids.contains(space, id));
         assert!(ids.contains(space, instance));

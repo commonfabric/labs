@@ -4557,52 +4557,122 @@ export const Page = pattern((s:PatternState<{board:InstanceRef<Board>}>)=>({
     server.stop().await;
 }
 
-/// PROBE item 26, not for commit.
+/// CLIENT-54: a value per tab belongs to the tab that the event comes from, also
+/// when a button of one instance calls the verb of another. The page of this view
+/// shows the board in one case and only calls it in the other.
 #[tokio::test]
-async fn probe_tab_values_on_a_directory_page() {
-    use super::gesture::{Harness, click};
+async fn a_verb_of_another_instance_uses_the_values_of_the_calling_tab() {
+    use super::gesture::{Harness, Outcome, click};
     let board = r#"
 import {handler,pattern,type Default,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
-type State={free:Default<string,"in use">;held:PerSession<Default<string,"held">>};
-const local=handler<void,State>((_,s)=>{s.held="local";});
+type State={free:Default<string,"in use">;note:Default<string,"">;held:PerSession<Default<string,"held">>};
 const finish=handler<void,State>((_,s)=>{s.free="free";s.held="called";});
+const copy=handler<void,State>((_,s)=>{s.note=s.held;});
+const refuse=handler<void,State>((_,s)=>{s.held="refused";s.free="refused";throw new Error("no");});
 export const Page=pattern((s:PatternState<State>)=>({
-    free:s.free, finish:finish(s),
-    [UI]:<section><strong>{s.free}</strong><em>{s.held}</em><button onClick={local(s)}>Local</button><button onClick={finish(s)}>Own</button></section>
+    free:s.free, note:s.note, finish:finish(s), copy:copy(s), refuse:refuse(s),
+    [UI]:<section><strong>{s.free}/{s.note}</strong><em>{s.held}</em><button onClick={finish(s)}>Own</button><button onClick={copy(s)}>Own copy</button></section>
 }));
 "#;
-    let view = r#"
-import {type InstanceRef,pattern,type PatternState,UI,type Verb} from "@commonfabric/pattern-language";
-type Board=InstanceRef<{free:string;finish:Verb<void>}>;
-export const Page=pattern((s:PatternState<{board:Board}>)=>({
-    [UI]:<div>{s.board}<button onClick={()=>s.board.finish()}>There</button></div>
-}));
-"#;
+    let view = |shown: &str| {
+        format!(
+            r#"
+import {{type InstanceRef,pattern,type PatternState,UI,type Verb}} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{{free:string;note:string;finish:Verb<void>;copy:Verb<void>;refuse:Verb<void>}}>;
+export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
+    [UI]:<div>{shown}<p>{{s.board.free}}/{{s.board.note}}</p>
+    <button onClick={{()=>s.board.finish()}}>There</button>
+    <button onClick={{()=>s.board.copy()}}>Copy</button>
+    <button onClick={{()=>s.board.refuse()}}>Refuse</button></div>
+}}));
+"#
+        )
+    };
     let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
     let lock = pattern(&mut owner, space, board, 1).await;
-    let first = instance(&mut owner, space, &lock, 2, &[]).await;
-    let second = instance(&mut owner, space, &lock, 3, &[]).await;
-    let paper = pattern(&mut owner, space, view, 4).await;
-    for (n, board) in [(5, first), (6, second)] {
-        let page = instance(&mut owner, space, &paper, n, &[("board", Value::Ref(board.1))]).await;
+    let mut n = 1;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    for shown in [true, false] {
+        let board = instance(&mut owner, space, &lock, next(), &[]).await;
+        let source = view(if shown { "{s.board}" } else { "" });
+        let paper = pattern(&mut owner, space, &source, next()).await;
+        let bound = [("board", Value::Ref(board.1))];
+        let page = instance(&mut owner, space, &paper, next(), &bound).await;
         let at = |lock: &PlanLock| lock.views.active["entry#Page.[UI]"];
+        // Two tabs with the page, and one with the board alone.
         let mut app = Harness::visit(
             server.addr,
-            &[(page, at(&paper), 1), (page, at(&paper), 1), (board, at(&lock), 1)],
+            &[
+                (page, at(&paper), 1),
+                (page, at(&paper), 1),
+                (board, at(&lock), 1),
+            ],
         )
         .await;
-        let show = |app: &Harness| {
-            (0..3).map(|i| {
-                let view = app.view(i);
-                let get = |tag| view.all(tag).next().map(|e| e.text.clone());
-                (get("strong"), get("em"))
-            }).collect::<Vec<_>>()
-        };
-        eprintln!("PROBE board {n}: [page, second tab, board alone] {:?}", show(&app));
-        for (who, name) in [(2, "Local"), (2, "Own"), (0, "Local"), (0, "Own"), (0, "There")] {
-            let result = app.fire(who, click(name)).await;
-            eprintln!("PROBE viewer={who} {name}: outcome={:?} {:?}", result.outcome, show(&app));
+        let held = |app: &Harness, tab: usize| app.view(tab).one("em").text.clone();
+        let stored = |app: &Harness, tab: usize| app.view(tab).one("p").text.clone();
+
+        let refused = app.fire(0, click("Refuse")).await;
+        assert!(!matches!(refused.outcome, Some(Outcome::Committed { .. })));
+        app.fire(0, click("Copy")).await;
+        assert_eq!(stored(&app, 0), "in use/held", "shown: {shown}");
+
+        let pressed = app.fire(0, click("There")).await;
+        assert!(
+            matches!(pressed.outcome, Some(Outcome::Committed { .. })),
+            "shown: {shown}: {:?}",
+            pressed.outcome
+        );
+        assert_eq!(stored(&app, 0), "free/held", "shown: {shown}");
+        if shown {
+            assert_eq!(held(&app, 0), "called");
+            assert_eq!(held(&app, 1), "held");
         }
+        assert_eq!(held(&app, 2), "held", "shown: {shown}");
+
+        // The next call reads what the last one left in the same tab.
+        app.fire(1, click("Copy")).await;
+        assert_eq!(stored(&app, 0), "free/held", "shown: {shown}");
+        app.fire(0, click("Copy")).await;
+        assert_eq!(stored(&app, 1), "free/called", "shown: {shown}");
+
+        // The own buttons of the board follow the same rule.
+        app.fire(2, click("Own copy")).await;
+        assert_eq!(stored(&app, 0), "free/held", "shown: {shown}");
+        app.fire(2, click("Own")).await;
+        assert_eq!(held(&app, 2), "called", "shown: {shown}");
+        if shown {
+            app.fire(1, click("Own copy")).await;
+            assert_eq!(stored(&app, 0), "free/held");
+            app.fire(1, click("Own")).await;
+            assert_eq!(held(&app, 1), "called");
+            app.fire(1, click("Own copy")).await;
+            assert_eq!(stored(&app, 0), "free/called");
+        }
+    }
+
+    // A caller without a tab has no value, and leaves none.
+    let board = instance(&mut owner, space, &lock, next(), &[]).await;
+    for (verb, free, note) in [
+        ("copy", "in use", "held"),
+        ("finish", "free", "held"),
+        ("copy", "free", "held"),
+    ] {
+        let reply = owner
+            .call(&at(board, &[verb]), &json!({}), [next(); 32], &mut |_| {
+                Ok(false)
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply["status"], "committed", "{verb}: {reply}");
+        let rows = owner
+            .read_typed(&at(board, &[]), Read::default())
+            .await
+            .unwrap();
+        assert!(contains(&rows, free) && contains(&rows, note), "{rows:?}");
     }
     server.stop().await;
 }

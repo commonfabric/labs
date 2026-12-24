@@ -34,7 +34,7 @@ pub use install::{
 mod links;
 pub(crate) mod mounts;
 pub(crate) trait DirectoryLinks: Send + Sync {
-    fn columns(&self) -> Option<Arc<std::sync::Mutex<columns::SessionColumns>>>;
+    fn columns(&self) -> Option<Arc<std::sync::Mutex<columns::SessionValues>>>;
     fn busy(&self) -> bool;
     fn inside(&self, store: &Store, handle: [u8; 32]) -> Option<String>;
     fn outside(&self, url: &str) -> bool;
@@ -197,16 +197,17 @@ struct Peer {
 
 impl Peer {
     /// Returns `result` with the next frame of a subscription that shows
-    /// `instance`. The core finds the event by its identifier, so any of them
-    /// serves. A nested instance can be known only by its plan.
-    fn give_back(&mut self, instance: [u8; 32], result: client::SessionResult) {
+    /// `instance`, which the event was for. The core finds the event by its
+    /// identifier, so any of them serves. A nested instance can be known only by
+    /// its plan.
+    fn give_back(&mut self, (instance, plan): ([u8; 32], PlanHash), result: client::SessionResult) {
         let member = Id::from_bytes(instance);
         let shown = self.demand.iter().filter_map(|(&sub, d)| {
             let certainty = if d.subscription.instance == instance {
                 0
             } else if d.applied.contains_key(&member) {
                 1
-            } else if d.children.contains(&result.plan) {
+            } else if d.children.contains(&plan) {
                 2
             } else {
                 return None;
@@ -249,10 +250,14 @@ pub struct BrowserBindings {
     sessions: Arc<columns::Sessions>,
     // Authenticated verb batches supply their own receipts. A session
     // field can change even when the report has no durable row edits.
-    session_change: Option<(SessionId, Option<[u8; 32]>)>,
+    session_change: Option<(SessionId, BTreeSet<[u8; 32]>)>,
     session_edits:
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
-    session_results: BTreeMap<commonfabric_core_store::events::IngressId, client::SessionResult>,
+    session_results:
+        BTreeMap<commonfabric_core_store::events::IngressId, Vec<client::SessionResult>>,
+    /// Session fields that an event wrote for an instance without a page.
+    session_fields:
+        BTreeMap<commonfabric_core_store::events::IngressId, Vec<dispatch::SessionFields>>,
     /// Invocation sites whose outcomes have delivery requirements.
     guarded_outcomes: BTreeSet<[u8; 32]>,
     identity: Option<SpaceIdentity>,
@@ -564,6 +569,7 @@ impl BrowserBindings {
             session_change: None,
             session_edits: Default::default(),
             session_results: Default::default(),
+            session_fields: Default::default(),
             guarded_outcomes: Default::default(),
             identity: None,
             installations: Default::default(),
@@ -1425,6 +1431,27 @@ impl BrowserBindings {
         };
         let definition = &plan.handlers[&handler];
         let declared = client::session_reads(plan, definition, &policy);
+        // A handler can call the verb of an instance whose session fields the
+        // browser holds. The event then carries those too, and the call that
+        // reads them checks them.
+        let (mut values, carried): (BTreeMap<_, _>, columns::Carried) =
+            values.into_iter().partition(|((row, field), _)| {
+                let slot = FieldUse {
+                    relation: row.relation,
+                    field: *field,
+                };
+                *row == client::session_key(policy.instance, row.relation, policy.partition)
+                    && declared.contains(&slot)
+            });
+        let calls = |target: &commonfabric_core_ir::plan::EventTarget| {
+            matches!(
+                target,
+                commonfabric_core_ir::plan::EventTarget::Member { .. }
+            )
+        };
+        if !carried.is_empty() && !definition.effects.sends.iter().any(calls) {
+            return decline(ReasonClass::Invalid);
+        }
         for ((row, field), value) in &values {
             let use_field = FieldUse {
                 relation: row.relation,
@@ -1447,6 +1474,21 @@ impl BrowserBindings {
                 )
             {
                 return decline(ReasonClass::Invalid);
+            }
+        }
+        // The browser holds no session field of an instance that the server draws
+        // inside a page.
+        let from_tab = rule.is_none() && self.event_demands(actor).is_some();
+        let drawn_by_server =
+            from_tab && !self.browser_holds(actor.id, policy.instance, verified.hash());
+        if drawn_by_server {
+            let mount = (policy.instance, verified.hash());
+            let fields = self.session_fields(actor.id, mount, Some(overlay));
+            for (slot, field) in fields.unwrap_or_default() {
+                let key = client::session_key(policy.instance, slot.relation, policy.partition);
+                let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
+                let held = checked(field.restore(plan, ty, dictionary))?;
+                values.entry((key, slot.field)).or_insert(held);
             }
         }
         let bindings = BTreeMap::new();
@@ -1526,7 +1568,9 @@ impl BrowserBindings {
             return decline(ReasonClass::Policy);
         }
         if run.observations.fields.keys().any(|key| {
-            plan.relations[&key.0.relation].scope == Scope::PerSession && !values.contains_key(key)
+            plan.relations[&key.0.relation].scope == Scope::PerSession
+                && !values.contains_key(key)
+                && !drawn_by_server
         }) {
             return decline(ReasonClass::Invalid);
         }
@@ -1576,23 +1620,39 @@ impl BrowserBindings {
                 dictionary,
             );
             if let Some(values) = returned {
-                self.session_results.insert(
-                    request.ingress(),
-                    client::SessionResult {
-                        event: message.client_event_id.clone(),
-                        plan: verified.hash(),
-                        values,
-                    },
-                );
+                let result = client::SessionResult {
+                    event: message.client_event_id.clone(),
+                    instance: policy.instance,
+                    plan: verified.hash(),
+                    values,
+                };
+                self.session_results.insert(request.ingress(), vec![result]);
             }
         }
-        run.changes.retain(|entry| match &entry.change {
-            Change::Create(k, _)
-            | Change::Remove(k)
-            | Change::Set(k, ..)
-            | Change::MoveAfter(k, _) => plan.relations[&k.relation].scope != Scope::PerSession,
-            _ => true,
-        });
+        let mut session_fields = vec![];
+        if drawn_by_server {
+            let (owner, partition) = (policy.instance, policy.partition);
+            let fields = client::session_writes(plan, &run, owner, partition, dictionary);
+            session_fields.push(dispatch::SessionFields {
+                instance: owner,
+                plan: verified.hash(),
+                fields: checked(fields)?,
+                returned: None,
+            });
+        }
+        let (stored, session_changes) =
+            run.changes
+                .into_iter()
+                .partition(|entry| match &entry.change {
+                    Change::Create(k, _)
+                    | Change::Remove(k)
+                    | Change::Set(k, ..)
+                    | Change::MoveAfter(k, _) => {
+                        plan.relations[&k.relation].scope != Scope::PerSession
+                    }
+                    _ => true,
+                });
+        run.changes = stored;
         // Upload evidence is specific to a receipt. Stage the exact shapes
         // that survived execution, including any destination confidentiality.
         if upload.is_some() {
@@ -1623,36 +1683,74 @@ impl BrowserBindings {
             .iter()
             .any(|e| matches!(e.change, Change::SendMember(..)));
         let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
-        let staged = match edits.apply(world, policy.partition, &run, None) {
-            Err(error) => {
-                drop(guard);
-                Err(error)
-            }
-            Ok(()) if sends => {
-                // An uncommitted provider write must never survive a refusal in the
-                // writer's projection cache. Isolate every participant until commit.
-                let parent = std::mem::take(projection);
-                drop(guard);
-                tx.deliver(
-                    worlds,
-                    verified.hash(),
-                    dispatch::Participant {
-                        projection: parent,
-                        edits,
-                    },
-                    run,
-                    fuel,
-                    &mut result,
-                )
-            }
-            Ok(()) => {
-                let persisted = edits.persist(&tx, plan, projection, &mut result);
-                drop(guard);
-                persisted.map(|()| None)
-            }
-        };
+        let staged =
+            match edits.apply(world, policy.partition, &run, None) {
+                Err(error) => {
+                    drop(guard);
+                    Err(error)
+                }
+                Ok(()) if sends => {
+                    // An uncommitted provider write must never survive a refusal in the
+                    // writer's projection cache. Isolate every participant until commit.
+                    let mut parent = std::mem::take(projection);
+                    drop(guard);
+                    // A member can call back into this instance, in the same tab.
+                    let mut supplied = values.keys().cloned().collect::<BTreeSet<_>>();
+                    supplied.extend(session_changes.iter().filter_map(
+                        |entry| match &entry.change {
+                            Change::Set(key, field, _) => Some((key.clone(), *field)),
+                            _ => None,
+                        },
+                    ));
+                    let own = checked(
+                        columns::carry(
+                            &carried,
+                            None,
+                            plan,
+                            &policy,
+                            &mut parent.world,
+                            &mut parent.dictionary,
+                        )
+                        .ok_or("Invalid session value"),
+                    )?;
+                    supplied.extend(own);
+                    for ((key, field), value) in values {
+                        if let Some(row) = parent.world.rows.get_mut(&key) {
+                            row.fields.insert(field, value);
+                        }
+                    }
+                    let partition = policy.partition.to_le_bytes();
+                    commonfabric_core_exec::runtime::apply_rows(
+                        &mut parent.world,
+                        &session_changes,
+                        &partition,
+                    );
+                    tx.deliver(
+                        worlds,
+                        verified.hash(),
+                        dispatch::Participant {
+                            projection: parent,
+                            edits,
+                        },
+                        run,
+                        supplied,
+                        &carried,
+                        fuel,
+                        &mut result,
+                    )
+                }
+                Ok(()) => {
+                    let persisted = edits.persist(&tx, plan, projection, &mut result);
+                    drop(guard);
+                    persisted.map(|()| Ok(vec![]))
+                }
+            };
         let refusal = match staged {
-            Ok(refusal) => refusal,
+            Ok(Ok(called)) => {
+                session_fields.extend(called);
+                None
+            }
+            Ok(Err(refusal)) => Some(refusal),
             Err(error) if error.is::<binding::Error>() => return Err(error),
             Err(error) => {
                 self.report_event(verified.hash(), request, &*error);
@@ -1665,8 +1763,19 @@ impl BrowserBindings {
             worlds.invalidate_instance(request.target.instance);
             return finish(disposition);
         }
+        session_fields.retain(|mount| from_tab && !mount.fields.is_empty());
+        for mount in &session_fields {
+            let key = (self.roots.space, mount.instance, mount.plan);
+            let fields = mount.fields.clone();
+            self.columns
+                .stage_fields(actor.id, request.ingress(), key, fields);
+        }
         if !self.columns.fits(actor.id, overlay, &self.directory_links) {
             return decline(ReasonClass::Budget);
+        }
+        if !session_fields.is_empty() {
+            self.session_fields
+                .insert(request.ingress(), session_fields);
         }
         if let Disposition::Committed { positions, .. } = &mut disposition {
             let mut touched = result
@@ -2542,7 +2651,9 @@ impl BrowserBindings {
             }
             peer.presence_dirty |= presence_dirty;
             for (sub, applied) in applied_updates {
-                peer.demand.get_mut(&sub).expect("active demand").applied = applied;
+                let demand = peer.demand.get_mut(&sub).expect("active demand");
+                demand.members_changed |= demand.applied != applied;
+                demand.applied = applied;
             }
             Ok(FrameDelivery {
                 dictionaries: reply.dictionaries,
@@ -3424,16 +3535,17 @@ impl BrowserBindings {
         }
         self.publication
             .publish(&self.roots, self.root.as_ref().ok_or("Missing image")?);
-        let changed_session = self.session_change.take().map(|(id, instance)| {
+        let changed_session = self.session_change.take().map(|(id, instances)| {
             // Editor controls are overlaid and restored for every projection.
             // Stored occurrence columns are part of the decoded rows.
-            if let Some(instance) = instance {
+            for instance in instances {
                 resources.worlds.invalidate_instance(instance);
             }
             id
         });
         let mut session_edits = std::mem::take(&mut self.session_edits);
         let mut session_results = std::mem::take(&mut self.session_results);
+        let mut session_fields = std::mem::take(&mut self.session_fields);
         let mut replies = BTreeMap::<SessionId, Vec<client::Settlement>>::new();
         let mut submitted = events.iter();
         for (ingress, decision) in report.outcomes {
@@ -3445,14 +3557,36 @@ impl BrowserBindings {
             let Outcome::Receipt(stored) = &outcome else {
                 return Err("Missing durable receipt".into());
             };
+            let mut results = session_results.remove(&ingress).unwrap_or_default();
             if matches!(stored.disposition, Disposition::Committed { .. })
-                && let Some(result) = session_results.remove(&ingress)
-                && always_shown(resources.sequencer.store(), &request.message, |target| {
-                    self.guarded_outcomes.contains(target)
-                })?
                 && let Some(peer) = self.peers.get_mut(&request.session.id)
             {
-                peer.give_back(request.target.instance, result);
+                for mount in session_fields.remove(&ingress).unwrap_or_default() {
+                    for demand in peer.demand.values_mut() {
+                        demand.commit_fields(
+                            (mount.instance, mount.plan),
+                            report.durable.batch,
+                            Some(&mount.fields),
+                        );
+                    }
+                    results.extend(mount.returned.map(|values| client::SessionResult {
+                        event: request.message.client_event_id.clone(),
+                        instance: mount.instance,
+                        plan: mount.plan,
+                        values,
+                    }));
+                }
+                if !results.is_empty()
+                    && always_shown(resources.sequencer.store(), &request.message, |target| {
+                        self.guarded_outcomes.contains(target)
+                    })?
+                {
+                    let plan = request.message.plan.map(PlanHash).unwrap_or_default();
+                    let origin = (request.target.instance, plan);
+                    for result in results {
+                        peer.give_back(origin, result);
+                    }
+                }
             }
             if !matches!(stored.disposition, Disposition::PlanChanged)
                 && let Some(peer) = self.peers.get_mut(&request.session.id)
@@ -3818,14 +3952,43 @@ impl ExecSpaceCore {
             .collect()
     }
 
+    /// The session rows that events of this subscription can name: those of its
+    /// instance, and those of the members that the browser draws.
     pub(crate) fn session_inputs(&self, id: SessionId, sub: u32) -> BTreeSet<[u8; 32]> {
-        self.bindings
-            .peers
-            .get(&id)
-            .and_then(|peer| peer.demand.get(&sub))
-            .filter(|d| d.withdrawn.is_none())
-            .map(|d| d.session_inputs.clone())
-            .unwrap_or_default()
+        let Some(peer) = self.bindings.peers.get(&id) else {
+            return BTreeSet::new();
+        };
+        let Some(d) = peer.demand.get(&sub).filter(|d| d.withdrawn.is_none()) else {
+            return BTreeSet::new();
+        };
+        let partition = partition(peer.actor.principal);
+        let mut inputs = d.session_inputs.clone();
+        for (member, hash) in &d.applied {
+            let plan = self.assets.entries[hash].installed.verified();
+            let session = plan
+                .relations
+                .iter()
+                .filter(|(_, def)| def.scope == Scope::PerSession && !def.presence());
+            inputs.extend(session.map(|(&relation, _)| {
+                let key = client::session_key(*member.as_bytes(), relation, partition);
+                *key.id.as_bytes()
+            }));
+        }
+        inputs
+    }
+
+    /// The same rows, if the members changed since the last call.
+    pub(crate) fn changed_session_inputs(
+        &mut self,
+        id: SessionId,
+        sub: u32,
+    ) -> Option<BTreeSet<[u8; 32]>> {
+        let demand = self.bindings.peers.get_mut(&id)?.demand.get_mut(&sub)?;
+        std::mem::take(&mut demand.members_changed).then(|| self.session_inputs(id, sub))
+    }
+
+    pub(crate) fn has_page(&self, id: SessionId, instance: [u8; 32], hash: PlanHash) -> bool {
+        self.bindings.browser_holds(id, instance, hash)
     }
 
     pub(crate) fn mounted(&self, id: SessionId, instance: [u8; 32], hash: PlanHash) -> bool {
@@ -3881,11 +4044,17 @@ impl ExecSpaceCore {
                         })
                     })
             })
-            .then(Default::default)
+            .then(|| {
+                let mount = (instance, hash);
+                self.bindings
+                    .session_fields(id, mount, None)
+                    .unwrap_or_default()
+            })
     }
 
     /// Applies session edits from an authenticated writer before releasing
-    /// the batch to any of this session's mounts.
+    /// the batch to any of this session's mounts. `columns` names the instances
+    /// with a changed occurrence column.
     pub(crate) fn commit_controls(
         &mut self,
         id: SessionId,
@@ -3893,24 +4062,22 @@ impl ExecSpaceCore {
         hash: PlanHash,
         batch: u64,
         edits: Option<&crate::directory::application::Controls>,
-        returned: Option<client::SessionResult>,
-        columns_changed: bool,
+        returned: Vec<client::SessionResult>,
+        columns: &BTreeSet<[u8; 32]>,
     ) {
-        self.bindings.session_change = Some((id, columns_changed.then_some(instance)));
+        let changed = &mut self.bindings.session_change;
+        if !matches!(changed, Some((session, _)) if *session == id) {
+            *changed = Some((id, BTreeSet::new()));
+        }
+        if let Some((_, instances)) = changed {
+            instances.extend(columns);
+        }
         if let Some(peer) = self.bindings.peers.get_mut(&id) {
-            if let Some(result) = returned {
-                peer.give_back(instance, result);
+            for result in returned {
+                peer.give_back((instance, hash), result);
             }
             for demand in peer.demand.values_mut() {
-                if let Some(edits) = edits
-                    && demand.subscription.instance == instance
-                    && demand.subscription.plan == hash
-                {
-                    demand.commit_controls(batch, edits);
-                } else {
-                    // An occurrence can be displayed through nested providers.
-                    demand.cache.park();
-                }
+                demand.commit_fields((instance, hash), batch, edits);
             }
         }
     }

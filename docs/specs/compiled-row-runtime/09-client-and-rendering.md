@@ -700,7 +700,12 @@ server's durable store (DATA-24).
   another scope runs on the client as a prediction and on the server for the
   commit. The plan lists the session-scope fields the handler reads, and the
   `event` message carries their values. On the server they are inputs of the
-  event, with the label of a value the acting principal supplied.
+  event, with the label of a value the acting principal supplied. The same
+  holds for a verb of another instance that the handler calls: a call runs
+  in the session of the event that causes it, so the verb reads the
+  session-scope values that its instance has in that tab. The message
+  carries those of an instance that the browser draws. A call with no tab
+  behind it, such as one from a rule or from `cf call`, reads the defaults.
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
@@ -722,6 +727,15 @@ server's durable store (DATA-24).
   - The handler belongs to a parent pattern and an embedded child calls it.
   - The outcome reaches the client without the rows of its frame, or from
     the receipt of an earlier run.
+
+  A session-scope write by a called verb belongs to the tab in the same way.
+  The server's run of the verb decides the value, since the browser can lack
+  the rows and the plan of the called instance. Every view of that instance
+  in the tab shows it, no other tab does, and a refused event changes
+  nothing. The server keeps the session-scope fields of an instance that it
+  draws inside a page, or that a page calls, in memory for as long as the
+  session lasts. It drops what a call writes when no tab is behind it, and
+  what a called verb writes to a session-scope list.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a
   hole whose sink class is not plain display is checked by the kernel in the
@@ -1766,7 +1780,10 @@ run in a native application in place of a browser.
   session-scope value after it has looked through stored rows that the page
   does not hold gives the next event the value of the server's run. A button
   bound to a handler that the pattern does not return, which writes a shared
-  field, commits on the server and reaches the second person.
+  field, commits on the server and reaches the second person. A button that
+  calls a verb of another instance changes that instance's session-scope
+  value in its own tab only, whether or not the page shows the instance, and
+  the next call reads that value.
 - **T-CLIENT-14. The session's principal.** An event whose body names another
   principal, sent from the browser host and from each page that ships with
   the runtime, runs as the session's principal or is refused.

@@ -141,7 +141,7 @@ pub(crate) struct Peer {
     pub(super) authority: commonfabric_core_address::Authority,
     pub limits: Limits,
     pub session: Session,
-    pub(super) columns: Arc<Mutex<super::application::SessionColumns>>,
+    pub(super) columns: Arc<Mutex<super::application::SessionValues>>,
     pub(super) reviews: Mutex<BTreeMap<String, super::gesture::ReviewNonce>>,
     resolved: Mutex<crate::resolve::SessionIds>,
     retries: Mutex<std::collections::BTreeSet<Retry>>,
@@ -198,6 +198,15 @@ struct Release {
 }
 
 impl Peer {
+    /// Whether this session received every identifier that `event` names.
+    pub(super) fn permits_event(&self, event: &crate::protocol::EventMessage) -> bool {
+        let partition = crate::exec_core::partition(self.session.principal);
+        self.ids
+            .lock()
+            .expect("session identifiers")
+            .permits(event, partition)
+    }
+
     /// The space `request` acts on, finding a subscription's in this
     /// session's own subscriptions, or `None` if it names none.
     pub(crate) fn space_of(&self, request: &Request) -> Option<Vec<u8>> {
@@ -855,7 +864,7 @@ impl Provisional {
                 && writer.direct()
                 && writer.access(live) == edit.role
                 && edit.role.is_some_and(Role::can_write)
-                && writer.ids.lock().unwrap().permits(&edit.message)
+                && writer.permits_event(&edit.message)
             {
                 setters.push(setter);
             }
@@ -4862,7 +4871,7 @@ impl Shared {
                 }
                 if branch.is_none()
                     && m.plan.is_some()
-                    && !peer.ids.lock().unwrap().permits(m)
+                    && !peer.permits_event(m)
                     && (live
                         .reader
                         .borrow_mut()
@@ -10209,7 +10218,7 @@ export default pattern((s: PatternState<State>)=>({add:add(s), names:s.items.map
                 plan: Some(opening.plan_hash),
                 ..setter_message(1, "item")
             })?;
-            assert_eq!(peer.columns.lock().unwrap().len(), 1);
+            assert_eq!(peer.columns.lock().unwrap().columns.len(), 1);
             invoke(crate::protocol::EventMessage {
                 space: id.to_vec(),
                 instance: space.to_vec(),
@@ -10220,7 +10229,7 @@ export default pattern((s: PatternState<State>)=>({add:add(s), names:s.items.map
                 .unwrap(),
                 ..setter_message(2, "")
             })?;
-            assert!(peer.columns.lock().unwrap().is_empty());
+            assert!(peer.columns.lock().unwrap().columns.is_empty());
             Ok(())
         })
     }
