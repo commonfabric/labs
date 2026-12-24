@@ -1675,7 +1675,10 @@ fn t_follow_3_8_11_12_mirror_and_owner_apply() {
         "--hold-ms",
         "0",
     ]);
-    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 1);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"staged":1})
+    );
     let view = s.ok(&["follows", space]);
     assert_eq!(field(&view, "17"), "staged");
     let staged_difference = field(&view, "19");
@@ -1742,7 +1745,10 @@ fn t_follow_3_8_11_12_mirror_and_owner_apply() {
     origin.ok(&["retract", &source, lineage, "2", "--reason", "withdrawn"]);
     assert!(field(&observe("current"), "22").is_null());
     drop(origin);
-    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"unavailable":1})
+    );
     assert_eq!(field(&s.ok(&["follows", space]), "17"), "unavailable");
     assert_eq!(
         field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "2"),
@@ -1775,7 +1781,10 @@ fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
         "--hold-ms",
         "3600000",
     ]);
-    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"waiting":1})
+    );
     assert_eq!(field(&s.ok(&["follows", space]), "17"), "waiting");
     s.ok(&["retract", &source, lineage, "1", "--reason", "revoked"]);
     s.ok(&["wake-followers", &source, lineage]);
@@ -1901,7 +1910,10 @@ fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
         &json!(1.0)
     );
     s.ok(&["hand-over", &source, lineage, &did(2)]);
-    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"suspended":1})
+    );
     assert!(
         s.ok(&["follows", space])["edits"]
             .as_array()
@@ -2120,7 +2132,10 @@ fn t_follow_13_restore_replays_reviewed_release_from_the_monotone_journal() {
     }
     let s = Server::launch(s.dir, 9);
     let space = local(&s, &space);
-    assert_eq!(s.ok(&["wake-followers", &source, lineage])["woken"], 1);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"unavailable":1})
+    );
     assert_eq!(field(&s.ok(&["follows", &space]), "16"), upgrade);
     assert_eq!(
         field(&s.ok(&["read", &format!("{space}/~space/lineages")]), "2"),
@@ -2216,7 +2231,10 @@ fn t_ident_15_delegated_owner_may_follow_apply_and_unfollow() {
         field(&s.ok(&["follows", space]), "14"),
         hex::encode(SigningKey::from_seed(&[2; 32]).did().digest())
     );
-    s.ok(&["wake-followers", &source, lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &source, lineage], 15)["states"],
+        json!({"staged":1})
+    );
     scoped(&["apply", space, lineage, "1"], "apply", "owner", 0);
     assert_eq!(field(&s.ok(&["follows", space]), "17"), "current");
     scoped(&["unfollow", space, lineage], "unfollow", "owner", 0);
@@ -5414,7 +5432,10 @@ export const Reader=pattern((s:PatternState<{list:InstanceRef<List>}>)=>({size:s
     let s = Server::launch(s.dir, 9);
     let local = |address: &str| address.replace(&origin, &s.origin.replace("ws://", "cf://"));
     let space = local(space);
-    s.ok(&["wake-followers", &local(source), lineage]);
+    assert_eq!(
+        s.run(1, &["wake-followers", &local(source), lineage], 15)["states"],
+        json!({"staged":1})
+    );
     let unbound = s.ok(&["branch", &space, &app["position"].to_string()]);
     s.ok(&[
         "apply",
