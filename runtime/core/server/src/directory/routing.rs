@@ -16429,7 +16429,6 @@ export const Work=pattern((s:PatternState<State>)=>{
         let events = || -> HostResult<usize> {
             Ok(database.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?)
         };
-        let before = events()?;
         let refused = &commonfabric_core_verify::REFUSED;
         for (accepted, recorded) in [(false, 0), (false, 0), (true, 1)] {
             if accepted {
@@ -16440,6 +16439,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             directory.park_idle(std::time::Duration::ZERO)?;
             let mut turn = shared.turn(space.id).await.unwrap();
             turn.slot.wake(shared, space.id)?;
+            let before = events()?;
             let mut waits = false;
             turn.slot.update(|live| {
                 let held = BTreeSet::new();
