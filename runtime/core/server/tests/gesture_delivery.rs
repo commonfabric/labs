@@ -496,8 +496,8 @@ export default pattern((s: PatternState<State>) => ({
     <button onClick={raise(s)}>Raise</button>
     <h2>{s.items.length} fruits</h2>
     <ul>{s.items.map((item) => <li>
-      <span>{item.name}</span><u title={item.price}>{item.price}</u>
-      {isRefused(item.price) && <q>Ask the owner</q>}
+      <span>{item.name}</span><code title={item.price}>{item.price}</code>
+      {isRefused(item.price) && <strong>Ask the owner</strong>}
       <Card name={`Dear ${item.name}`} price={item.price} GIVES />
     </li>)}</ul>
   </main>,
@@ -518,13 +518,13 @@ export default pattern((s: PatternState<State>) => ({
                 assert_eq!(view.one("span").text, "Pear", "{takes}");
                 assert_eq!(view.one("em").text, "Dear Pear", "{takes}");
                 assert_eq!(texts(view, "b"), [size], "{takes}");
-                for tag in ["u", "i"] {
+                for tag in ["code", "i"] {
                     let place = view.one(tag);
                     assert_eq!(place.text, shown, "{takes}");
                     let title = place.attributes.get("title").map(String::as_str);
                     assert_eq!(title, (viewer == 0).then_some(price), "{takes}");
                 }
-                assert_eq!(view.all("q").count(), viewer, "{takes}");
+                assert_eq!(view.all("strong").count(), viewer, "{takes}");
             }
             assert!(app.receives(1, price).await);
             assert!(!app.receives(2, price).await);
