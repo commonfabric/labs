@@ -31,26 +31,46 @@ describe("service", () => {
   });
 
   describe("sinks()", () => {
-    it("names the request of the pattern by the numbers in its lock", () => {
+    const requester = (...requests: string[]) => {
+      const numbers = (first: number) => ({
+        active: Object.fromEntries(
+          requests.map((
+            name,
+            i,
+          ) => [`entry#default/request/${name}`, first + i]),
+        ),
+      });
       const lock = JSON.stringify({
         lineage: "ab".repeat(32),
-        relations: { active: { "entry#default/request/0": 17 } },
-        derivedSites: { active: { "entry#default/request/0": 23 } },
+        relations: numbers(17),
+        derivedSites: numbers(23),
       });
-      const requester = { space: "s", planHash: "p", lock, installer: "i" };
-      const [sink] = sinks(requester, "http://127.0.0.1:1", "file");
-      const site = `["CRPL site v1","${"ab".repeat(32)}",23]`;
-      expect(sink).toMatchObject({
-        space: "s",
-        url: "http://127.0.0.1:1/",
-        credential_file: "file",
-        bindings: [{
-          plan_hash: "p",
-          effect: 17,
-          site: sha256(new TextEncoder().encode(site)).toHex(),
-          demand_installer: "i",
-        }],
+      return { space: "s", planHash: "p", lock, installer: "i" };
+    };
+
+    for (const name of ["0", "page"]) {
+      it(`names the request "${name}" by the numbers in its lock`, () => {
+        const [sink] = sinks(requester(name), "http://127.0.0.1:1", "file");
+        const site = `["CRPL site v1","${"ab".repeat(32)}",23]`;
+        expect(sink).toMatchObject({
+          space: "s",
+          url: "http://127.0.0.1:1/",
+          credential_file: "file",
+          bindings: [{
+            plan_hash: "p",
+            effect: 17,
+            site: sha256(new TextEncoder().encode(site)).toHex(),
+            demand_installer: "i",
+          }],
+        });
       });
+    }
+
+    it("refuses a pattern without one request", () => {
+      for (const names of [[], ["first", "second"]]) {
+        expect(() => sinks(requester(...names), "http://127.0.0.1:1", "file"))
+          .toThrow("Expected one request");
+      }
     });
   });
 });

@@ -79,8 +79,12 @@ export interface Requester {
   readonly installer: string;
 }
 
-/** The path of the only request of a pattern in its lock. */
-const REQUEST = "entry#default/request/0";
+/**
+ * The path of a request in the lock of its pattern. It ends with the name of
+ * the variable that holds the answer, or with a number in a lock that an
+ * earlier `cf` made.
+ */
+const REQUEST = /^entry#default\/request\/[^/:]+$/;
 
 /** The identifier of the sink. */
 export const SINK = new Uint8Array(32).fill(7);
@@ -88,7 +92,7 @@ export const SINK = new Uint8Array(32).fill(7);
 /** The identifier of the grant that lets a person send to the sink. */
 export const GRANT = new Uint8Array(32).fill(8);
 
-/** Returns the identifier that a plan gives to the call at `REQUEST`. */
+/** Returns the identifier that a plan gives to a call with the number `id`. */
 function site(lineage: string, id: number): string {
   const name = JSON.stringify(["CRPL site v1", lineage, id]);
   return sha256(new TextEncoder().encode(name)).toHex();
@@ -101,6 +105,11 @@ export function sinks(
   credentials: string,
 ): unknown[] {
   const { lineage, relations, derivedSites } = JSON.parse(lock);
+  const sites = Object.keys(derivedSites.active);
+  const [request, ...others] = sites.filter((path) => REQUEST.test(path));
+  if (request === undefined || others.length > 0) {
+    throw new Error(`Expected one request among ${sites.join(", ")}`);
+  }
   return [{
     space,
     credential_file: credentials,
@@ -113,9 +122,9 @@ export function sinks(
     repeatable: true,
     bindings: [{
       plan_hash: planHash,
-      effect: relations.active[REQUEST],
+      effect: relations.active[request],
       name: "http",
-      site: site(lineage, derivedSites.active[REQUEST]),
+      site: site(lineage, derivedSites.active[request]),
       grant: GRANT.toHex(),
       lifetime_ms: 3_600_000,
       demand_installer: installer,
