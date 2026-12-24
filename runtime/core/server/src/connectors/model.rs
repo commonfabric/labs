@@ -14,6 +14,10 @@ use super::{
     http::{Endpoint, ExchangeFailure, HttpConfig, Response, reserved},
 };
 
+/// The length of an answer to a request that states none. Some providers write
+/// nothing without a limit.
+const MAX_TOKENS: u32 = 16_384;
+
 /// A text turn in a model dialog.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,10 +55,11 @@ impl ModelRequest {
         let dialog = self.messages.iter().map(|m| turn(&m.role, &m.content));
         let prompt = self.prompt.iter().map(|text| turn("user", text));
         let messages: Vec<_> = system.chain(dialog).chain(prompt).collect();
-        let mut body = json!({ "model": self.model, "messages": messages });
-        if let Some(limit) = self.max_tokens {
-            body["max_tokens"] = json!(limit);
-        }
+        let mut body = json!({
+            "model": self.model,
+            "messages": messages,
+            "max_completion_tokens": self.max_tokens.unwrap_or(MAX_TOKENS),
+        });
         if let Some(schema) = &self.schema {
             let schema = Value::Object(schema.clone());
             let strict = requires_every_property(&schema);

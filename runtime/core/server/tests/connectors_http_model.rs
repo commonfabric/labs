@@ -320,7 +320,7 @@ fn generate() -> Vec<u8> {
     br#"{"prompt":"test"}"#.to_vec()
 }
 
-const MODEL_BODY: &[u8] = br#"{"messages":[{"content":"test","role":"user"}],"model":"small"}"#;
+const MODEL_BODY: &[u8] = br#"{"max_completion_tokens":16384,"messages":[{"content":"test","role":"user"}],"model":"small"}"#;
 
 /// The event of a stream with this part of the text.
 fn part(text: &str) -> String {
@@ -429,7 +429,7 @@ async fn model_reuses_the_key_on_retry_and_commits_a_canonical_object() {
     let payload =
         json!({ "maxTokens": 9, "prompt": "test", "schema": closed, "system": "Be short" });
     let expected = json!({
-        "max_tokens": 9,
+        "max_completion_tokens": 9,
         "messages": [
             { "content": "Be short", "role": "system" },
             { "content": "test", "role": "user" },
@@ -470,7 +470,8 @@ async fn model_streams_labeled_deltas_before_the_next_event_and_settles_once() {
     let payload = br#"{"messages":[{"content":"hi","role":"user"}],"model":"large","stream":true}"#;
     let mut effect = Effect::commit(payload.to_vec());
     effect.dispatch(&mut connector);
-    let (mut socket, _) = peer.receive(effect.id, "/generate", payload).await;
+    let sent = br#"{"max_completion_tokens":16384,"messages":[{"content":"hi","role":"user"}],"model":"large","stream":true}"#;
+    let (mut socket, _) = peer.receive(effect.id, "/generate", sent).await;
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n";
     socket.write_all(head.as_bytes()).await.unwrap();
     let role = r#"data: {"choices":[{"delta":{"role":"assistant"}}]}"#;

@@ -141,6 +141,11 @@ request. So if you put another service behind an address, give the entry a new
 name. A new list of `response_headers` starts without the earlier answers and
 refusals.
 
+List under `models` only models that accept an answer schema
+(`response_format` with `json_schema`), because `generateObject` sends one and
+fails without it. A model writes at most 16,384 tokens for a call that states no
+`maxTokens`.
+
 `attempt_ms` limits how long the service may take to answer, counted from the
 moment the server sends the request. `request_ms` is counted from the event that
 made the request and includes the time it waits in the server. A request waits

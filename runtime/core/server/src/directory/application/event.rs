@@ -2278,19 +2278,22 @@ fn handler_site(instance: [u8; 32], effect: EffectId) -> SiteId {
 }
 
 impl Execution<'_> {
-    /// The service with this name, if it takes requests from this space.
+    /// The service with this name, if it takes requests from this space. The
+    /// commit checks the space too, also for a replayed event, which has no `core`.
     fn service<'a>(&self, registry: &'a Registry, name: &Text) -> Result<Service<'a>, ReasonClass> {
-        let roles = self
-            .core
-            .map(|core| SpaceRoles::new(core.store().members()));
+        let serves = |service: &Service<'_>| {
+            self.core.is_none_or(|core| {
+                let roles = SpaceRoles::new(core.store().members());
+                service.spec.serves(&roles)
+            })
+        };
         let reason = match registry.service(name) {
-            Some(service) if roles.is_some_and(|roles| service.spec.serves(&roles)) => {
-                return Ok(service);
-            }
+            Some(service) if serves(&service) => return Ok(service),
             Some(_) => "it takes requests only from a space that everybody may read",
             None => "the server has no service with this name",
         };
-        // No reason of an event says either of these, so the log does.
+        // `ReasonClass` cannot say that the server does not support a request, so
+        // the log says it (change 1.1 of docs/plans/runtime-layers).
         let name = String::from_utf8_lossy(name.index_key());
         eprintln!("Refused a request to the service {name:?}: {reason}");
         Err(ReasonClass::Policy)

@@ -904,11 +904,15 @@ reach a pattern.
 A request goes to a _service_ that the operator of the server
 [configured](../../development/cf.md#configure-services) under a name. Web
 requests use the name `http`, and model calls use the name `model`. Choose
-another one with `sink`, as in `fetch({ sink: "maps", url: "/tiles/7" })`. The same name
-works in every space of the server. If the server has no service with this name,
-or if a value in the request has declared readers, nothing is sent and `error`
-is set. A service whose answers or requests everybody can read, such as a public
-web API, takes requests only from a space that everybody may read.
+another one with `sink`, as in `fetch({ sink: "maps", url: "/tiles/7" })`. The
+same name works in every space of the server. If the server has no service with
+this name, or if a value in the request has declared readers, nothing is sent
+and `error` is set. A service whose answers or requests everybody can read, such
+as a public web API, takes requests only from a space that everybody may read.
+
+Each server offers its own models, and it chooses one for a call that names
+none. State `model` only if the pattern needs that model. A call that names a
+model that the server does not offer fails.
 
 A response is stored and used again, whatever its status is. This page asks
 again after a minute because it sets `freshness_interval_ms`.

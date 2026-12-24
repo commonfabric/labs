@@ -714,10 +714,13 @@ interface Generation extends DemandOptions {
   /** Instructions included in the model request. */
   system?: string;
 
-  /** Model name allowed by the destination. */
+  /**
+   * The name of a model that the service offers. Without it, the service
+   * chooses the model.
+   */
   model?: string;
 
-  /** Generation limit. */
+  /** The length of the answer, 16,384 tokens if left out. */
   maxTokens?: number;
 }
 
