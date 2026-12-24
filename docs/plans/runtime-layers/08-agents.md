@@ -281,11 +281,11 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    of a private space by rows, the length of a list, a count, search, page,
    file, receipt, reason text, the exports of another instance, a call from
    another space, another server (the limit is in the `chain` of plan 9), `cf`
-   export, backup, or the description of the space. In a list with `AllowListingSkip` it
-   reads the rows within its limit beside one above it, and any other list
-   answers as for a person who may not read that row. A harness with a limit
-   works on a queue that holds a result above it. One limited to its person sees
-   all that the person sees. +400 −500.
+   export, backup, or the description of the space. In a list with
+   `AllowListingSkip` it reads the rows within its limit beside one above it, and
+   any other list answers as for a person who may not read that row. A harness
+   with a limit works on a queue that holds a result above it. One limited to its
+   person sees all that the person sees. +400 −500.
 2. **Pages for every session.** _First, on its own:_ `Authority::Export` marks
    an event that calls a verb. `protocol/src/interaction.rs` allows it with an
    owning row, and `client/src/journal.rs`, which signs `Ordinary` today, sets
