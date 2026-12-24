@@ -8,9 +8,9 @@
 import {
   type Default,
   handler,
-  NAME,
   pattern,
   type PatternState,
+  TITLE,
   UI,
 } from "@commonfabric/pattern-language";
 
@@ -44,7 +44,7 @@ const count = handler<void, State>((_, s) => {
 
 /** A size that is left out counts as ten everywhere. */
 export default pattern((s: PatternState<State>) => ({
-  [NAME]: "Sizes",
+  [TITLE]: "Sizes",
   names: s.items.map(({ title, size }) => name(title, size)).join(", "),
   units: s.items.map(({ title }) => name(title, undefined, "kg")).join(", "),
   lines: s.items.map(({ title, size = 10 }) => title + ": " + size),
