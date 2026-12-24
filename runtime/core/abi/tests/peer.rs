@@ -121,6 +121,7 @@ fn requests() -> Vec<Request> {
             export_names: BTreeSet::from(["title".into(), "[UI]".into()]),
             last_cut: None,
             arguments: None,
+            open_levels: None,
         }),
         Request::Watch(Watch {
             watch_id: 0,
@@ -132,6 +133,7 @@ fn requests() -> Vec<Request> {
                 position: 3,
             }),
             arguments: Some(QueryArguments::new(vec![1, 2, 3])),
+            open_levels: Some(3),
         }),
         Request::Renew { seq: 9 },
         Request::Unwatch { watch_id: 9 },

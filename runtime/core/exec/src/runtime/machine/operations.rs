@@ -668,6 +668,14 @@ impl Machine<'_, '_, '_> {
                                     .get(&slot)
                                     .filter(|_| kind == LibraryOpId::MEMBER_WINDOW);
                                 let Some(array) = array else {
+                                    // An instance that failed has no query either.
+                                    if let Some(view) =
+                                        world.member_values.get(&(handle, interface, None))
+                                        && view.failed()
+                                    {
+                                        self.use_label(&view.label)?;
+                                        self.whole(view)?;
+                                    }
                                     // VIEW-83. The refusal carries the label of the reason.
                                     if kind == LibraryOpId::MEMBER_WINDOW
                                         && let Some(reason) = world.member_unavailable.get(&slot)

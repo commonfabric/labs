@@ -38,7 +38,8 @@ pub(crate) struct Exports {
     pub missing: BTreeMap<String, Missing>,
     /// The generation and position read of each deeper source.
     pub sources: BTreeMap<SpaceId, (u64, u64)>,
-    pub height: usize,
+    /// The most levels that the read had open below the instance.
+    pub levels: usize,
     pub basis: Basis,
 }
 
@@ -132,7 +133,6 @@ struct ReadingState {
     cuts: BTreeSet<SpaceId>,
     sources: BTreeMap<SpaceId, Turn>,
     remote: Pass,
-    height: usize,
 }
 
 impl ReadingState {
@@ -143,7 +143,6 @@ impl ReadingState {
         std::mem::swap(&mut self.cuts, &mut worker.cuts.borrow_mut());
         std::mem::swap(&mut self.sources, &mut worker.sources.borrow_mut());
         std::mem::swap(&mut self.remote, &mut worker.remote.borrow_mut());
-        self.height = worker.height.replace(self.height);
     }
 }
 
@@ -204,7 +203,7 @@ impl Shared {
         let Some(live) = turn.slot.live.as_deref() else {
             return Ok(None);
         };
-        if !peer.direct_read(live).is_some_and(|role| role.can_read()) {
+        if !peer.read_access(live).is_some_and(|role| role.can_read()) {
             return Ok(None);
         }
         let head = self.heads.get(id).ok_or("Unpublished space")?;
@@ -232,9 +231,14 @@ impl SourceRead<'_> {
         self.live.core.executable_bytes(hash).ok().flatten()
     }
 
-    /// Reads the exports called `names`, or returns `None` alike for an
-    /// instance that is absent or withheld.
-    pub(crate) fn exports(&self, instance: [u8; 32], names: &BTreeSet<String>) -> Option<Exports> {
+    /// Reads the exports called `names` for a reader with `open_levels` levels
+    /// open. Returns `None` alike for an instance that is absent or withheld.
+    pub(crate) fn exports(
+        &self,
+        instance: [u8; 32],
+        names: &BTreeSet<String>,
+        open_levels: usize,
+    ) -> Option<Exports> {
         let read_at = crate::lifecycle::now();
         let isolated = Isolated::new(&self.live.application, self.path);
         let audience = views::members_label(self.live);
@@ -244,14 +248,16 @@ impl SourceRead<'_> {
         }
         let mut missing = BTreeMap::new();
         let (owner, installed) = self.declaring(instance, names, &mut missing)?;
-        let projected = self.project(owner, &installed, &audience, names, &mut missing);
+        // The reader has at least one level open in each space of the path.
+        let above = open_levels.max(self.path.len());
+        let projected = self.project(owner, above, &installed, &audience, names, &mut missing);
         self.live
             .application
             .foreign
             .borrow_mut()
             .retain(|(peer, ..), _| *peer != self.peer.id);
         let read = isolated.finish();
-        let (mut fields, expiry) = match projected {
+        let (mut fields, expiry, levels) = match projected {
             Some(projected) => projected,
             None if read.attempt.busy.is_empty() => return None,
             None => Default::default(),
@@ -297,7 +303,7 @@ impl SourceRead<'_> {
                 .filter(|(id, _)| *id != space)
                 .map(|(id, observed)| (id, (observed.basis.generation, observed.basis.position)))
                 .collect(),
-            height: read.height,
+            levels,
             basis: Basis {
                 heads,
                 homes: self.homes(&installed),
@@ -358,11 +364,12 @@ impl SourceRead<'_> {
     fn project(
         &self,
         instance: [u8; 32],
+        above: usize,
         installed: &InstancePlan,
         audience: &Label,
         names: &BTreeSet<String>,
         missing: &mut BTreeMap<String, Missing>,
-    ) -> Option<(BTreeMap<String, Field>, ProviderExpiry)> {
+    ) -> Option<(BTreeMap<String, Field>, ProviderExpiry, usize)> {
         let live = self.live;
         let program = Program::load(live, installed)?;
         let declaration = program.declaration();
@@ -377,8 +384,12 @@ impl SourceRead<'_> {
             &mut LabelDictionary::new(),
             None,
         )?;
-        let trail = Trail::new(instance);
-        let mut nested = live.compose_projection(self.peer, installed, true, current, &trail)?;
+        let trail = Trail::under(above, instance);
+        let (nested, levels) = trail
+            .levels_of(|| live.compose_projection(self.peer, installed, true, current, &trail));
+        let mut nested = nested?;
+        // What did not fit was not opened.
+        let levels = levels.min(trail.room());
         let frame = nested.frame(installed.hash)?;
         let mut labels = LabelDictionary::new();
         let audience = labels.intern(audience.clone()).ok()?;
@@ -434,7 +445,7 @@ impl SourceRead<'_> {
                 }
             }
         }
-        Some((fields, nested.provider_expiry))
+        Some((fields, nested.provider_expiry, levels))
     }
 
     /// The homes a wish in the instance or its children can read.
