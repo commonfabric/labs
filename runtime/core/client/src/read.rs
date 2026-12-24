@@ -956,7 +956,7 @@ fn delivery(
         .filter(|id| seen.insert(*id))
         .map(|id| Ok(at(address, Entity::Row(id), vec![])?.to_string()))
         .collect::<Result<Vec<_>>>()?;
-    let json = json!({
+    let mut json = json!({
         "status": if delta { "delta" } else { "first" },
         "sub_id": sub_id,
         "address": address.to_string(), "position": positions.space,
@@ -965,6 +965,11 @@ fn delivery(
         "projection": hex::encode(bytes), "identifiers": hex::encode(&dictionaries.identifiers),
         "labels": hex::encode(&dictionaries.labels)
     });
+    // The rows end at the window's count, which is easily taken for the
+    // whole view.
+    if let Some(binding) = &packet.binding {
+        json["more"] = binding.has_more.into();
+    }
     Ok(Delivery { json, changes })
 }
 
