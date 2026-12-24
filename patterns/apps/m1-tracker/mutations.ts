@@ -1,5 +1,5 @@
 /**
- * Compiled Row Runtime v2 durable verbs for the Artifacts M1 Project Tracker.
+ * Durable verbs for the Artifacts M1 Project Tracker.
  *
  * Every row table (`steps`, `runScorecards`, `watchedPrs`, `prAnnotations`,
  * `trackedTopics`, `topicQuestions`, `decisions`, `githubSnapshotPrs`) is

@@ -24,7 +24,7 @@ defined-before-use slots, returns, and bounded size and nesting. The limits are
 32 nested blocks, 1,024 slots per block, 65,536 slots plus exits across a
 function, 1,048,576 UTF-16 units per string, and 1,048,576 total string units
 each for constants and input arguments. The verifier works on an in-memory
-function. The compiled-row evaluator runs JSON-plan integer addition and Boolean
+function. The runtime's evaluator runs JSON-plan integer addition and Boolean
 negation through these verified scalar functions in both builds. The adapter
 keeps JSON input and output validation at the row boundary. Its operands carry
 empty confidentiality labels because the playable engine enforces its own

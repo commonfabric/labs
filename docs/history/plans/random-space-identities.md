@@ -14,7 +14,7 @@ sequence under "What remains" and two changes in other repositories. When those
 are done, this plan is archived.
 
 The [random space identities specification](../specs/random-space-identities.md)
-records the design at cutover. See [Spaces and membership](../../specs/compiled-row-runtime/21-spaces-and-membership.md) for the runtime contract. The [Common Fabric URL](../specs/fabric-urls.md) and
+records the design at cutover. See [Spaces and membership](../../specs/runtime/21-spaces-and-membership.md) for the runtime contract. The [Common Fabric URL](../specs/fabric-urls.md) and
 [space name registry](../../plans/space-name-registry.md) designs are separate concepts for
 which no deployment is planned. This plan contains no partial implementation of
 either.

@@ -1,6 +1,6 @@
 ---
 name: state-inspector
-description: Inspect a checkpointed compiled-row backup offline and verify its plans, membership, batch history, and upgrades.
+description: Inspect a checkpointed space backup offline and verify its plans, membership, batch history, and upgrades.
 ---
 
 # State inspector

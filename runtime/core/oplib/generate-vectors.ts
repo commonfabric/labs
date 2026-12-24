@@ -1,4 +1,4 @@
-/** Generates the compiled-row operation library's reference vectors. */
+/** Generates the operation library's reference vectors. */
 
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { nearest, searchText, toVector } from "@commonfabric/pattern-language";

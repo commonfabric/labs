@@ -1,4 +1,4 @@
-# Version 1 compiled-row identities
+# Version 1 identities
 
 DATA-17 through DATA-22 define the cause categories and the boundary for space
 secrets. The HMAC-SHA-256 recipe uses a 32-byte space secret and its full

@@ -4,10 +4,10 @@ This document specifies how a principal (a person, a space, a server, an agent)
 is identified and how it signs. Every principal is an ML-DSA-65 key. The
 [identity package](../../base/identity/README.md) implements this format in
 TypeScript, and `runtime/core/identity/` implements it in Rust. The
-[runtime](compiled-row-runtime/22-identity-and-delegation.md) identifies a
+[runtime](runtime/22-identity-and-delegation.md) identifies a
 principal by the identifier defined here, accepts no other, and signs in a form
 of its own, which
-"[Signatures of the compiled row runtime](#signatures-of-the-compiled-row-runtime)"
+"[Signatures of the runtime](#signatures-of-the-runtime)"
 sets beside the form of this document. Every implementation, in any language,
 is checked against the test vectors in
 [`base/identity/test/vectors/`](../../base/identity/test/vectors/).
@@ -54,8 +54,8 @@ This repository adds two requirements to FIPS 204:
 - The context string `ctx` of every principal signature (see
   "[Principal signatures](#principal-signatures)") is the UTF-8 encoding of the
   DID of the principal the signature is made as. A signature made as one
-  principal therefore does not verify as another. A signature of the compiled
-  row runtime has the empty context instead.
+  principal therefore does not verify as another. A signature of the
+  runtime has the empty context instead.
 
 ## Deriving keys from a seed
 
@@ -134,11 +134,11 @@ with the principal's DID as its context. `signHybrid()` and
 `try_sign_hybrid` and `verify_hybrid_signature` in `runtime/core/identity/`,
 implement this.
 
-## Signatures of the compiled row runtime
+## Signatures of the runtime
 
-The compiled row runtime identifies a principal by the ML-DSA-65 identifier
+The runtime identifies a principal by the ML-DSA-65 identifier
 above. It makes no principal signature of the form above, and
-[IDENT-1](compiled-row-runtime/22-identity-and-delegation.md) governs what it
+[IDENT-1](runtime/22-identity-and-delegation.md) governs what it
 signs:
 
 - The context string is empty. The algorithm binds a signature to the key that
@@ -192,8 +192,8 @@ verifies requests of this kind.
 ### Everything else
 
 Every other place a principal signature of this form travels carries it as
-opaque bytes, and verifies it with the rules above. The compiled row runtime
-signs everything else in its own form.
+opaque bytes, and verifies it with the rules above. The runtime signs
+everything else in its own form.
 
 ## Key files and stored keys
 

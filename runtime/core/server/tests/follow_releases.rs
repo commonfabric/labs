@@ -30,7 +30,7 @@ use commonfabric_core_store::{
 };
 use commonfabric_core_verify::{PlanRejection, PlanSchema, verify_plan};
 use futures_util::SinkExt;
-use release_cli::{Server, database, did, setup};
+use release_cli::{Server, database, did, rows, setup};
 use serde_json::json;
 use std::{fs, path::Path};
 use tokio_tungstenite::tungstenite::Message;
@@ -209,12 +209,9 @@ async fn assert_closed(s: &Server<'_>, old: &Retained) {
 // The random addresses in the envelope can contain the same letters as
 // the title. Check every value the scalar projection actually returned.
 fn assert_title(read: serde_json::Value, expected: &str) {
-    let fields: Vec<_> = read["edits"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|edit| edit["op"] == "update")
-        .flat_map(|edit| edit["fields"].as_object().unwrap().values())
+    let fields: Vec<_> = rows(&read)
+        .into_iter()
+        .flat_map(|r| r.into_values())
         .collect();
     assert_eq!(fields, [expected], "{read}");
 }
@@ -1103,11 +1100,8 @@ fn startup_releases_reintroduced_home_fields_and_relations_once_and_upgrades_the
         let s = Server::start(root, &cli);
         let catalog = s.address(&catalog);
         let publications = s.call(9, &["publications", &catalog]);
-        let head = publications["edits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|edit| &edit["fields"])
+        let head = rows(&publications)
+            .into_iter()
             .find(|row| row["1"] == lineage)
             .unwrap();
         assert_eq!(head["4"], hex::encode(3u64.to_le_bytes()));
@@ -1137,26 +1131,6 @@ fn merge_installs_the_rehearsed_release_with_its_apply_signature_and_survives_re
 #[test]
 fn merge_records_the_original_apply_delegation_after_reopen() {
     merge_release(true);
-}
-
-// Granting a second owner opens a streaming restore journal. Give the
-// server a clean shutdown to checkpoint that grant before taking the
-// backup and before restoring it. Drop alone simulates a crash.
-fn stop_for_restore(server: Server<'_>) {
-    #[cfg(unix)]
-    {
-        let mut server = server;
-        assert!(
-            std::process::Command::new("kill")
-                .args(["-TERM", &server.child.id().to_string()])
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(server.child.wait().unwrap().success());
-    }
-    #[cfg(not(unix))]
-    drop(server);
 }
 
 fn merge_release(delegated: bool) {
@@ -1229,7 +1203,7 @@ fn merge_release(delegated: bool) {
         }
     });
     s.call(signer, &args);
-    stop_for_restore(s);
+    s.stop();
     let path = database(root, space);
     let original = {
         let store = Store::open(&path).unwrap();
@@ -1259,13 +1233,7 @@ fn merge_release(delegated: bool) {
     s.wake(&source, lineage, &json!({"staged":1}));
     let fields = |server: &Server<'_>, space: &str| {
         let view = server.call(1, &["follows", space]);
-        view["edits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["op"] == "update")
-            .unwrap()["fields"]
-            .clone()
+        serde_json::Value::Object(rows(&view).into_iter().next().unwrap())
     };
     assert_eq!(fields(&s, &space)["17"], "staged");
     let merge = s.call(approver, &["merge", &space, &id.to_string()]);
@@ -1278,7 +1246,7 @@ fn merge_release(delegated: bool) {
         s.call(1, &["lineages", &space]).to_string().contains(plan),
         "{merge}"
     );
-    stop_for_restore(s);
+    s.stop();
     let store = Store::open(&path).unwrap();
     let space_id = store.space_genesis().unwrap().unwrap().space_id;
     let history = store.follow_history().unwrap();
@@ -1408,7 +1376,7 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
         s.call(2, &["grant", &space, &did(3), "reader", "--confirm-stdin"]);
         (space, app)
     });
-    stop_for_restore(s);
+    s.stop();
     for (space, _) in [&auto, &review] {
         let path = database(root, space);
         let backup = path.with_extension("before-second-release");
@@ -1453,7 +1421,7 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
     assert_eq!(open(&review.1), first["plan_hash"]);
     s.call(2, &apply);
     assert_eq!(open(&review.1), next["plan_hash"]);
-    stop_for_restore(s);
+    s.stop();
     let issuer = PrincipalId(SigningKey::from_seed(&[2; 32]).did().digest());
     let author = PrincipalId(SigningKey::from_seed(&[1; 32]).did().digest());
     let saved_changes = {
@@ -1514,7 +1482,7 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
         s.call(2, &["lineages", &s.address(space)]);
     }
     s.call(1, &["wake-followers", &s.address(&source), lineage]);
-    stop_for_restore(s);
+    s.stop();
     for ((space, _), manual) in [(auto, false), (review, true)] {
         let store = Store::open(database(root, &space)).unwrap();
         let history = store.follow_history().unwrap();

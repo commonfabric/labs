@@ -11,7 +11,7 @@ request, respectively. `applied` and `adopted` refer to specification text,
 either as proposed or in the specification's own words. Check the governing
 section before migrating an entry.
 
-For implementation coverage, use the [runtime conformance statement](compiled-row-runtime/conformance-statement.md).
+For implementation coverage, use the [runtime conformance statement](runtime/conformance-statement.md).
 The [archived change list](../history/specs/cfc-spec-changes-runner.md)
 preserves the Cell implementation notes, evidence and decision history.
 
@@ -376,7 +376,7 @@ The conditional exclusion depends on unobservability and private guard
 state. A deployment claiming it documents the marker, scopes, affected
 consumed sets and any observable write elision (§18.6.4). For example, a
 skipped write can reveal equality with a stored value to an observer of
-the write set. The [runtime profile](compiled-row-runtime/conformance-statement.md)
+the write set. The [runtime profile](runtime/conformance-statement.md)
 reports no marked destination-read scope, no claimed exemption from either
 consumed set and no guarantee of write-set invisibility.
 
@@ -567,7 +567,7 @@ Lookup selects the root before matching the path (§§4.6.5, 8.10.1.1).
 **SC-56 [normative] A render that loads a remote resource is network egress,
 decided under the remote-load policy — §8.10.6, §8.10.5.2.** `proposed` in
 [specs#53](https://github.com/commonfabric/specs/pull/53), which applies the
-display allowance without the material-risk kinds. The compiled row runtime
+display allowance without the material-risk kinds. The Common Fabric runtime
 is stricter for media elements: `src` takes a stored file and no address.
 A render can send data to a host without a click. The proposed network
 sink decision covers both the property that triggers a load and the data

@@ -1,11 +1,11 @@
 /**
- * Compiled Row Runtime v2 types for the Artifacts M1 Project Tracker.
+ * Types for the Artifacts M1 Project Tracker.
  *
  * All durable tracker collections (`steps`, `runScorecards`, `watchedPrs`,
  * `prAnnotations`, `trackedTopics`, `topicQuestions`, `decisions`,
  * `githubSnapshotPrs`, `activity`) are first-class SQLite `PerSpace` row
  * tables (`interface`), populated idempotently via `seedM1Defaults` or
- * live verbs — keeping views lean and keyed on the Rust row engine.
+ * live verbs — keeping views lean and keyed on the runtime.
  */
 
 import type {
@@ -271,7 +271,7 @@ export type DecisionValue = {
 };
 
 // ---------------------------------------------------------------------------
-// Stored Row Entities (`interface` => Compiled Row table with identity)
+// Stored Row Entities (`interface` => row table with identity)
 // ---------------------------------------------------------------------------
 
 export interface MilestoneStepRow {

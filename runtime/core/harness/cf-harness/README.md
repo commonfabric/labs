@@ -3,7 +3,7 @@
 The `cf-harness` binary: the commands of the agent harness, its control
 protocol, and the wiring of the loop, the store, the model gateway, and the tool
 providers
-([module 28](../../../../docs/specs/compiled-row-runtime/28-harness-runs-and-records.md)).
+([module 28](../../../../docs/specs/runtime/28-harness-runs-and-records.md)).
 
 | Part                                                          | File                       |
 | ------------------------------------------------------------- | -------------------------- |
@@ -380,9 +380,9 @@ handle names, which a process that ended while it stored one can leave.
 A session export cannot establish deployment-wide or corpus claims, the contents
 of a separate cell store, or the bytes a gateway actually received. The
 paired-world tests compare requests recorded at the gateway. RUN-19 in
-[module 28](../../../../docs/specs/compiled-row-runtime/28-harness-runs-and-records.md)
-lists what each `AUD` clause checks, and the reason for each number the audit
-does not check.
+[module 28](../../../../docs/specs/runtime/28-harness-runs-and-records.md) lists
+what each `AUD` clause checks, and the reason for each number the audit does not
+check.
 
 Closed sessions stay in the store unless `configuration.json` sets `retention`.
 This example keeps them for a day and archives them before removal.

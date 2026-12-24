@@ -17,19 +17,19 @@ shell, and the agent harness, and it gives the products outside this
 repository a kit to check themselves against.
 
 Specification: [Connection and
-compatibility](../../../specs/compiled-row-runtime/17-connection-and-compatibility.md),
-[Addresses](../../../specs/compiled-row-runtime/18-addresses.md), [Interface and
-reads](../../../specs/compiled-row-runtime/19-interface-and-reads.md), [Invocation
-and outcomes](../../../specs/compiled-row-runtime/20-invocation-and-outcomes.md),
+compatibility](../../../specs/runtime/17-connection-and-compatibility.md),
+[Addresses](../../../specs/runtime/18-addresses.md), [Interface and
+reads](../../../specs/runtime/19-interface-and-reads.md), [Invocation
+and outcomes](../../../specs/runtime/20-invocation-and-outcomes.md),
 [Spaces and
-membership](../../../specs/compiled-row-runtime/21-spaces-and-membership.md),
+membership](../../../specs/runtime/21-spaces-and-membership.md),
 [Identity and
-delegation](../../../specs/compiled-row-runtime/22-identity-and-delegation.md),
+delegation](../../../specs/runtime/22-identity-and-delegation.md),
 [Sharing and
-invitations](../../../specs/compiled-row-runtime/23-sharing-and-invitations.md),
+invitations](../../../specs/runtime/23-sharing-and-invitations.md),
 the administration section of [Lifecycle and
-migration](../../../specs/compiled-row-runtime/13-lifecycle-and-migration.md#administration),
-and the matrix in [Surfaces](../../../specs/compiled-row-runtime/24-surfaces.md).
+migration](../../../specs/runtime/13-lifecycle-and-migration.md#administration),
+and the matrix in [Surfaces](../../../specs/runtime/24-surfaces.md).
 
 ## Why this is a lane and not a late milestone
 
@@ -509,7 +509,7 @@ same time.
 ## Gate
 
 - Every test this lane names passes, with each setting of [Settings for proposed
-  relaxations](../../../specs/compiled-row-runtime/08-labels-and-policy.md#settings-for-proposed-relaxations)
+  relaxations](../../../specs/runtime/08-labels-and-policy.md#settings-for-proposed-relaxations)
   off and on.
 - The marker script lists every site built on a row of modules 17 to 23
   that has no ruling.

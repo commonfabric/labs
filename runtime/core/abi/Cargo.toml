@@ -15,7 +15,7 @@ tooling = [
 ]
 
 [[bin]]
-name = "compiled-row-abi"
+name = "runtime-abi"
 required-features = ["tooling"]
 
 # The host fixture constructs full plans and checks server releases.

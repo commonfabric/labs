@@ -237,7 +237,7 @@ the [static package](../../base/static/README.md).
 ### esbuild
 
 Check [felt](../../base/felt/) and [the browser test harness](../../runtime/deno-web-test/)
-for consumers. After a roll build the shell with `deno task row-assets`
+for consumers. After a roll build the shell with `deno task shell-assets`
 and run browser tests to exercise the generated code.
 
 ### Viz.js

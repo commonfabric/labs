@@ -1,4 +1,4 @@
-/** Minimal compiled-row fixture modeling Watershed's Topics board. */
+/** Minimal fixture modeling Watershed's Topics board. */
 
 import {
   type Default,

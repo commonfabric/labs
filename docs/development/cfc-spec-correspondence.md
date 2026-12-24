@@ -4,7 +4,7 @@ Contextual Flow Control (CFC) is specified outside this repository, and the
 runtime here implements that specification. This document is what an agent or
 a person follows when a change touches CFC: how to find the governing text, how
 to classify the change, when the specification moves first, and what to do
-while a ruling is pending. The [runtime profile](../specs/compiled-row-runtime/conformance-statement.md)
+while a ruling is pending. The [runtime profile](../specs/runtime/conformance-statement.md)
 records implementation coverage and unresolved decisions.
 
 ## Where the specification lives
@@ -240,7 +240,7 @@ it. The procedure still applies; what changes is who completes which step.
 - **Use what is public.** The decision headers and
   `tasks/spec-snapshot.json` give the section numbers, the pseudocode
   function names and their hashes. The
-  [runtime conformance statement](../specs/compiled-row-runtime/conformance-statement.md)
+  [runtime conformance statement](../specs/runtime/conformance-statement.md)
   describes coverage and gaps under §18.6.4. The `§` citations in the code and
   the sentences they quote say what each decision rests on. The labs CFC
   documents cite the sections they arrange. That is enough to classify most
@@ -294,7 +294,7 @@ citation or marker count alone cannot establish conformance.
 
 For the harness, follow the
 [clause derivation](../specs/agent-harness/04-cfc-spec-correspondence.md)
-and the [compiled runtime conformance statement](../specs/compiled-row-runtime/conformance-statement.md).
+and the [runtime conformance statement](../specs/runtime/conformance-statement.md).
 The loop checks observations in `runtime/core/harness/loop/src/labels.rs`.
 The browsing and web providers live in `runtime/core/harness/browsing/` and
 `runtime/core/harness/web/`. Check changes to those boundaries against
@@ -335,6 +335,6 @@ The gate checks the committed snapshot. Regenerate it to check the
 decisions against a new specification revision.
 
 The conformance statement the specification asks for is
-[the runtime profile](../specs/compiled-row-runtime/conformance-statement.md),
+[the runtime profile](../specs/runtime/conformance-statement.md),
 pinned to the snapshot's commit and changed whenever the behavior it
 describes changes.

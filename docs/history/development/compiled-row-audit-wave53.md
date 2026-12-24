@@ -123,7 +123,7 @@ Two limits matter for cutover.
   `space_admin_wire.rs:1133–1147`.
   `directory/application/event.rs:283–305,403–435` permits enqueues only on
   main. LIFE-21 and LIFE-23 in
-  [lifecycle](../../specs/compiled-row-runtime/13-lifecycle-and-migration.md)
+  [lifecycle](../../specs/runtime/13-lifecycle-and-migration.md)
   require recording unsent effects and replaying events individually with
   outcomes. Add those paths and assert a mixed merge, including a refusal.
 
@@ -298,7 +298,7 @@ and reuses a prepared batch over 19 small sources and one large source
 [M10.6](../../plans/compiled-row-runtime/m10-two-servers.md), run the stock path
 against floors and matched M6 controls, separate compute and calibrated network
 delay, and measure first, changed and new-viewer reads at both sizes.
-[Measurement rules](../../specs/compiled-row-runtime/01-targets-and-measurement.md)
+[Measurement rules](../../specs/runtime/01-targets-and-measurement.md)
 require 30 fresh samples for a median and 300 for p95. At 50 ms RTT the
 median/p95 limits are 55/90 ms for cold views and 70/130 ms from parked disk.
 

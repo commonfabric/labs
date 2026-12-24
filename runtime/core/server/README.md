@@ -1,4 +1,4 @@
-# Compiled-row server
+# Common Fabric server
 
 `cf serve` serves a directory of spaces. A signed `create` publishes each space.
 Its durable member relation determines access. A principal can open a session
@@ -10,7 +10,7 @@ From the repository root, build a standalone binary with the browser files
 embedded. Deno is a build dependency only.
 
 ```sh
-deno task row-assets
+deno task shell-assets
 (cd runtime/core && cargo build --locked --release -p commonfabric-core-cf --features embed-assets)
 export PATH="$PWD/runtime/core/target/release:$PATH"
 cf keygen owner.key
@@ -403,12 +403,12 @@ An HTML file of the build is served with the content security policy in
 and the inline scripts the file holds. `/.guest` serves the document in which
 the shell places a guest frame. A proxy must pass both through with their
 headers (CLIENT-74, CLIENT-133 in
-[Client and rendering](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md#guest-frames)).
+[Client and rendering](../../../docs/specs/runtime/09-client-and-rendering.md#guest-frames)).
 
 See
-[Connection and compatibility](../../../docs/specs/compiled-row-runtime/17-connection-and-compatibility.md)
+[Connection and compatibility](../../../docs/specs/runtime/17-connection-and-compatibility.md)
 for the signature inputs and
-[Spaces and membership](../../../docs/specs/compiled-row-runtime/21-spaces-and-membership.md)
+[Spaces and membership](../../../docs/specs/runtime/21-spaces-and-membership.md)
 for the administration verbs.
 
 ## Router interconnect
@@ -462,8 +462,8 @@ A delegation that has expired and is not revoked gets no `closing` either,
 because the router ends the client's session at that time itself.
 
 A client may name only an identifier the server has sent to its session
-([CLIENT-18](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md)).
-The router splits one client session into a stream for each space, so the server
+([CLIENT-18](../../../docs/specs/runtime/09-client-and-rendering.md)). The
+router splits one client session into a stream for each space, so the server
 keeps those identifiers for the client session: an event on one stream can carry
 a reference the server sent on another. Streams belong to the same session when
 the router's certificate and the header's session identifier, principal, binding

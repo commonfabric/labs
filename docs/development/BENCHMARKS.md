@@ -99,7 +99,7 @@ results for 90 days.
   same report. They are charted at `/bench` and served by `/bench/runs.json` and
   `/bench/steps.json` under `match=topics%20engine`. Use these charts to see
   movements over weeks. A single run can differ much from the one before it with
-  no code change, so they are not a check. The `compiled-row-bench-results`
+  no code change, so they are not a check. The `runtime-bench-results`
   artifact contains `topics-figures.jsonl`, which has every timing with its
   rows, pages and syncs. Each run starts with metadata followed by the workload's
   measurements.
@@ -206,6 +206,6 @@ Use stable benchmark names so the dashboard can join runs.
 Use `deno task bench-row-demos` for diagnostic fixtures. It loads the demo
 client with a test identity. For the shipped shell, use the
 [Watershed procedure](watershed-benchmarks.md).
-See [the reference machine](compiled-row-reference-machine.md) and
-[measurement targets](../specs/compiled-row-runtime/01-targets-and-measurement.md)
+See [the reference machine](reference-machine.md) and
+[measurement targets](../specs/runtime/01-targets-and-measurement.md)
 before comparing runs.

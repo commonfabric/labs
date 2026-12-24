@@ -15,7 +15,7 @@ describe("native", () => {
           "patterns/showcase/dice/main.test.tsx",
           "patterns/showcase/iframe-guests.test.mts",
           "runtime/client/src/protocol/codec.test.ts",
-          "runtime/shell/test/row-host-browser.test.ts",
+          "runtime/shell/test/host-browser.test.ts",
           "runtime/harness-console/test/console.browser.test.ts",
           "runtime/core/workloads/mail/main.test.ts",
           "runtime/core/wasm/collaborative.test.mjs",
@@ -57,14 +57,14 @@ describe("native", () => {
       ]);
       const [native, webkit] = suites;
       expect(webkit?.units).toEqual([
-        "runtime/shell/test/row-entry.test.ts",
-        "runtime/shell/test/row-host-browser.test.ts",
+        "runtime/shell/test/entry.test.ts",
+        "runtime/shell/test/host-browser.test.ts",
       ]);
       expect(native?.units).toContain(
         "runtime/client/src/protocol/codec.test.ts",
       );
       expect(native?.units).not.toContain(
-        "runtime/shell/test/row-host-browser.test.ts",
+        "runtime/shell/test/host-browser.test.ts",
       );
     });
 

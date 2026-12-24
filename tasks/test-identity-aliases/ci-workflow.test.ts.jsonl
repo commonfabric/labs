@@ -2,3 +2,4 @@
 {"date":"2026-10-15","from":{"k":"unit","s":"tasks","n":"Status holds a pull request's measured sets to their baselines"},"to":{"k":"unit","s":"tasks","n":"Status judges the coverage gates of every run"}}
 {"date":"2026-10-15","from":{"k":"unit","s":"tasks","n":"Status records no tests, and ships the run's coverage from a push"},"to":{"k":"unit","s":"tasks","n":"Status ships its gates' records from every run, and the run's coverage from a push"}}
 {"date":"2026-12-31","from":{"k":"unit","s":"tasks","n":"the test-selection publisher may run git and nothing else"},"to":{"k":"unit","s":"tasks","n":"the test-selection publisher may run git, the programs its caller names, and nothing else"}}
+{"date": "2026-12-31", "from": {"k": "unit", "s": "tasks", "n": "compiled row releases pin both binaries while Watershed consumes Linux"}, "to": {"k": "unit", "s": "tasks", "n": "runtime releases pin both binaries while Watershed consumes Linux"}}

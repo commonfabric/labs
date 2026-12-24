@@ -8,7 +8,7 @@ modules or guest files only as needed. Implement the actual interactions,
 visibility and access rules. Test the rendered controls and exported verbs
 with the appropriate principals.
 
-Prefer native compiled-row JSX. Use a guest frame only for required custom
+Prefer native pattern JSX. Use a guest frame only for required custom
 visuals, audio, interactive canvas or graphics, or a missing language capability.
 Put shared types in `contract.ts` beside the declared guest script.
 For any guest write guest_fallback.json with

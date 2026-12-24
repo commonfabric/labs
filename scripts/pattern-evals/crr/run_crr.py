@@ -1,4 +1,4 @@
-"""Run the compiled-row curriculum. See README.md for scoring and isolation."""
+"""Run the pattern curriculum. See README.md for scoring and isolation."""
 import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -717,7 +717,7 @@ class Attempt:
                     final = self.report["phases"][f"step{len(self.history)}_eval_test"]
                     notes = final.get("notes")
                     adapter = notes.get("liveUpgrade") if isinstance(notes, dict) else None
-                    assets = self.args.row_assets or self.args.labs / "runtime/core/target/row-assets"
+                    assets = self.args.shell_assets or self.args.labs / "runtime/core/target/shell-assets"
                     # Keep the exact sources and locks needed to reproduce the
                     # trial. The initial and final plans already have copies.
                     for revision, (source, _) in enumerate(revisions[1:-1], 2):
@@ -850,7 +850,7 @@ def evaluation_summary(reports, args, smoke=None, gallery=None):
 
 
 def markdown(summary):
-    lines = ["# Compiled-row evaluation", "",
+    lines = ["# Pattern evaluation", "",
              f"{summary['passed']} of {summary['total']} runs passed the selected checks.",
              f"Independent evaluation enabled — {summary['evaluator']}. Evolution enabled — {summary['evolution']}."]
     if summary["evolution"]:
@@ -935,8 +935,8 @@ def options(argv):
                    help="Run headless-Chrome smoke + desktop/mobile screenshots and build gallery.html")
     p.add_argument("--visual-judge", action="store_true",
                    help="Run multimodal visual/UX judge on captured screenshots (implies --browser-smoke)")
-    p.add_argument("--row-assets", type=Path,
-                   help="Prebuilt row shell assets directory for browser smoke and live inventory checks")
+    p.add_argument("--shell-assets", type=Path,
+                   help="Prebuilt shell assets directory for browser smoke and live inventory checks")
     args = p.parse_args(argv)
     if args.jobs < 1:
         p.error("--jobs must be at least 1")
@@ -1046,7 +1046,7 @@ def main(argv=None):
             if any(r["phases"].get("compiler", {}).get("passed") for r in reports):
                 try:
                     smoke, gallery = browser_smoke.run_browser_smoke(
-                        output, cf_bin=Path(tools["CF_BIN"]), assets_dir=args.row_assets,
+                        output, cf_bin=Path(tools["CF_BIN"]), assets_dir=args.shell_assets,
                         labs_dir=args.labs, curriculum_dir=args.curriculum,
                         do_visual_judge=args.visual_judge,
                         judge_model=args.eval_model or args.model,

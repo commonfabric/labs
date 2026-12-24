@@ -15,14 +15,14 @@ workload looks like. The milestone also puts the compiler in the server: a
 pattern is saved as its source, compiled there, and stored with its plan.
 
 Specification:
-[Compiler and plan](../../../specs/compiled-row-runtime/03-compiler-and-plan.md),
-[Pattern language](../../../specs/compiled-row-runtime/02-pattern-language.md),
+[Compiler and plan](../../../specs/runtime/03-compiler-and-plan.md),
+[Pattern language](../../../specs/runtime/02-pattern-language.md),
 the plan verifier in
-[Core execution](../../../specs/compiled-row-runtime/04-core-execution.md),
+[Core execution](../../../specs/runtime/04-core-execution.md),
 "Compiling" in
-[Server host](../../../specs/compiled-row-runtime/11-server-host.md#compiling),
+[Server host](../../../specs/runtime/11-server-host.md#compiling),
 and "Saving a pattern" in
-[Lifecycle and migration](../../../specs/compiled-row-runtime/13-lifecycle-and-migration.md#saving-a-pattern).
+[Lifecycle and migration](../../../specs/runtime/13-lifecycle-and-migration.md#saving-a-pattern).
 
 Needs: Gate A, and the language lane's gate.
 

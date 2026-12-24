@@ -62,7 +62,7 @@ def preview(root, cf, previous, current, old_plan, new_plan):
     session = ["--server", "ws://" + address, "--deployment", init["deployment"],
                "--key", key, "--journal-dir", root / "journal"]
     serve = [str(cf), "serve", str(deployment), "--compile-mode", "in-process"]
-    with runner_process.service(serve, f"Compiled-row server listening on {address}"):
+    with runner_process.service(serve, f"Common Fabric server listening on {address}"):
         space = json.loads(browser_smoke.run_cli([cf, "create", *session]))["address"]
         # A committed save replaces its lock. Keep the evaluated revision immutable.
         lock = root / "previous.lock"

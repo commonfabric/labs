@@ -1,7 +1,7 @@
 # Mixed Board
 
 The
-[mixed-board workload](../../../../docs/specs/compiled-row-runtime/01-targets-and-measurement.md#workloads)
+[mixed-board workload](../../../../docs/specs/runtime/01-targets-and-measurement.md#workloads)
 lists, orders, filters and searches a collection of independent plans through
 the board minimum. The source includes providers with a stored summary and a
 computed checklist summary.
@@ -50,12 +50,12 @@ computed checklist summary.
   member's own plan remain open. The fixture can open and rename a member that
   implements the interface. LANG-85 also permits the member call that LANG-70
   omits from its closed-call-graph exceptions.
-- A drop needs a typed compiled row or occurrence reference. The authoring JSX
-  inherits a permissive cell payload from the existing drag components. This
-  fixture names the desired typed row in the binding. L.3 and the renderer need
-  to agree on that payload and on targeting a specific occurrence of a
-  duplicated member. Converting an address or a position supplied by the drag
-  event to a reference would not preserve DATA-60 and DATA-61.
+- A drop needs a typed row or occurrence reference. The authoring JSX inherits a
+  permissive cell payload from the existing drag components. This fixture names
+  the desired typed row in the binding. L.3 and the renderer need to agree on
+  that payload and on targeting a specific occurrence of a duplicated member.
+  Converting an address or a position supplied by the drag event to a reference
+  would not preserve DATA-60 and DATA-61.
 - LABEL-45 decides whether a reference write is admitted. The notes on sent
   event principal and fenced cross-space commit are still open. The move
   requires all-or-nothing behavior across order and provider status, including

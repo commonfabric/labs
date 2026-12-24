@@ -29,9 +29,9 @@ authoring declarations in `@commonfabric/pattern-language`.
 
 **Stop and take a missing language feature to the owner.** Include the smallest
 example, the required behavior and the diagnostic or missing rule in
-`docs/specs/compiled-row-runtime/02-pattern-language.md`. Never encode lists or
-keys as strings, move pattern behavior into a host, or bypass a check with an
-unchecked escape.
+`docs/specs/runtime/02-pattern-language.md`. Never encode lists or keys as
+strings, move pattern behavior into a host, or bypass a check with an unchecked
+escape.
 
 ## What each check establishes
 
@@ -50,9 +50,8 @@ unchecked escape.
   listener in a test DOM. Behavior that needs a browser, such as a reload or the
   frames a visitor receives, also needs a case in
   `runtime/client/integration/parity-browser.test.ts`. See LIFE-39 through
-  LIFE-44 and T-LIFE-9 in
-  `docs/specs/compiled-row-runtime/13-lifecycle-and-migration.md` and T-LANG-16
-  in the language spec.
+  LIFE-44 and T-LIFE-9 in `docs/specs/runtime/13-lifecycle-and-migration.md` and
+  T-LANG-16 in the language spec.
 
 Before finishing, run `bin/cf test patterns/`, `deno task check-row-patterns`
 and `deno task check-host-boundary`. Report parity per whole pattern.

@@ -8,7 +8,7 @@ reason: "Superseded by the compiled row runtime and its authoring tools."
 # CFC conformance statement: the reactive-runtime profile
 
 This statement covers the runner adapters and the agent harness. For the
-compiled row engine, see [Labels and policy](../../specs/compiled-row-runtime/08-labels-and-policy.md).
+compiled row engine, see [Labels and policy](../../specs/runtime/08-labels-and-policy.md).
 
 The Contextual Flow Control specification in `commonfabric/specs` under `cfc/`
 says, in §18.6.4 of `18-runtime-implementation-profiles.md`, that a deployment
@@ -1458,7 +1458,7 @@ with no cookies or credentials, refusing local, private and reserved addresses
 at every redirect. commonfabric/specs#120 ruled on it (§13.14, rows WF1 to
 WF5, and §4.1.2, §5.6, §8.10.5, §15 and §18.3.4) after the snapshot's pin, so
 the pinned text does not hold the ruling. The following are requirements
-for the host. See the [compiled runtime statement](../../specs/compiled-row-runtime/conformance-statement.md)
+for the host. See the [compiled runtime statement](../../specs/runtime/conformance-statement.md)
 for implementation coverage.
 
 - Every result the model is shown, whether text, a saved picture or an error,

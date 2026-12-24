@@ -13,16 +13,16 @@ processes: authenticated servers, mirrors under leases, pushed deltas,
 remote stages of a query, the freshness fence on a commit, and revocation.
 
 Workload: "Two servers" in
-[Targets and measurement](../../../specs/compiled-row-runtime/01-targets-and-measurement.md#workloads):
+[Targets and measurement](../../../specs/runtime/01-targets-and-measurement.md#workloads):
 two server processes with an injected round trip, a mirror, a pushed delta,
 a read across 20 remote spaces, a fenced commit, and a revocation racing
 each.
 
 Specification:
-[Across spaces and servers](../../../specs/compiled-row-runtime/12-across-spaces-and-servers.md).
+[Across spaces and servers](../../../specs/runtime/12-across-spaces-and-servers.md).
 
 Needs: Gate A. Mirrors are built as their row of
-[Rulings needed](../../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed)
+[Rulings needed](../../../specs/runtime/08-labels-and-policy.md#rulings-needed)
 proposes, and marked.
 
 ## Why this is tested between processes
@@ -94,7 +94,7 @@ M10.6 last.
       encode every message between servers (XSPACE-18) as bytes in a
       versioned encoding. Nothing is passed by reference.
 - **Read first.** Across spaces and servers: transport between servers.
-  [Server host](../../../specs/compiled-row-runtime/11-server-host.md):
+  [Server host](../../../specs/runtime/11-server-host.md):
   "Transport", "Sessions".
 - **Files owned.** `runtime/core/server/src/peers/`.
 - **Rules.** Signatures use `@commonfabric/identity`'s formats. A message

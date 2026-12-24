@@ -7,7 +7,7 @@ cd "$core"
 target="$core/target"
 wasm_artifact=wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
 
-cargo build --locked --target-dir "$target" -p commonfabric-core-abi --bin compiled-row-abi
+cargo build --locked --target-dir "$target" -p commonfabric-core-abi --bin runtime-abi
 cargo build --locked --target-dir "$target" -p commonfabric-core-workloads --bin record-plan
 cargo build --locked --target-dir "$target" -p commonfabric-core-wasm \
   --target wasm32-unknown-unknown --profile wasm-release
@@ -53,5 +53,5 @@ PY
     --target wasm32-unknown-unknown --profile wasm-release
 )
 
-node tests/two_builds/replay.mjs "$target/debug/compiled-row-abi" \
+node tests/two_builds/replay.mjs "$target/debug/runtime-abi" \
   "$target/debug/record-plan" "$target/$wasm_artifact" "$mutant/target/$wasm_artifact"

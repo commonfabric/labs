@@ -13,12 +13,12 @@ the observations that can still affect admission when the handler finishes.
 Keep the language checker, the compiler's CFC analysis and the plan verifier
 independently accountable for their results.
 
-This plan implements [the language rules](../../specs/compiled-row-runtime/02-pattern-language.md)
+This plan implements [the language rules](../../specs/runtime/02-pattern-language.md)
 (LANG-23–29 and LANG-105–106) and
-[the compiler contract](../../specs/compiled-row-runtime/03-compiler-and-plan.md)
+[the compiler contract](../../specs/runtime/03-compiler-and-plan.md)
 (PLAN-4–7, PLAN-40, PLAN-44–50, PLAN-67–70, PLAN-76–87 and PLAN-94–95).
-[Core execution](../../specs/compiled-row-runtime/04-core-execution.md) and
-[labels and policy](../../specs/compiled-row-runtime/08-labels-and-policy.md)
+[Core execution](../../specs/runtime/04-core-execution.md) and
+[labels and policy](../../specs/runtime/08-labels-and-policy.md)
 govern verification and admission. The work is independent of TypeScript
 checking, changes to assignability and deployment.
 

@@ -1,4 +1,4 @@
-/** TypeScript JSX declarations for compiled-row views. */
+/** TypeScript JSX declarations for pattern views. */
 
 import type { Profile } from "../guest/contract.ts";
 import type { JSXElement } from "@commonfabric/api";

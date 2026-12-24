@@ -1,7 +1,7 @@
 # harness-kit
 
 The conformance kit of the agent harness
-([module 29](../../../../docs/specs/compiled-row-runtime/29-harness-targets-and-conformance.md),
+([module 29](../../../../docs/specs/runtime/29-harness-targets-and-conformance.md),
 HTEST-8 to HTEST-16). It runs a harness as a separate process against a scripted
 model gateway and the kit's own tool endpoint, and checks what the harness sent
 and reported. It links `harness-records` and no other crate of the harness.
@@ -517,5 +517,5 @@ under scenarios or, if no scenario lists them, under other checks. It rejects
 missing coverage, unknown identifiers, duplicate or malformed entries, partial
 checks with nothing accounting for the rest, and clauses missing from the table
 of module 29. It also checks the
-[deviations table](../../../../docs/specs/compiled-row-runtime/conformance-statement.md#deviations-and-retirement)
+[deviations table](../../../../docs/specs/runtime/conformance-statement.md#deviations-and-retirement)
 for an owner and a retirement condition on each row (AH-CFC-15).

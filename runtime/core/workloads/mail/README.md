@@ -1,9 +1,9 @@
 # Mail store workload
 
 A space that mirrors a mail connector's store: one row for each message, with
-its headers and its body text. The workload measures whether the row runtime
-holds such a store at 215,000 messages with 1.6 GB of body text, and at
-1,000,000 messages with 10 GB.
+its headers and its body text. The workload measures whether the runtime holds
+such a store at 215,000 messages with 1.6 GB of body text, and at 1,000,000
+messages with 10 GB.
 
 Run from `runtime/core`.
 
@@ -117,8 +117,7 @@ target/release/examples/mail-floors write --work /tmp/mail-floors --messages 215
 
 ## Targets and figures
 
-The
-[targets](../../../../docs/specs/compiled-row-runtime/01-targets-and-measurement.md)
+The [targets](../../../../docs/specs/runtime/01-targets-and-measurement.md)
 apply at 1,000,000 messages. Times are server medians in milliseconds unless
 marked otherwise.
 

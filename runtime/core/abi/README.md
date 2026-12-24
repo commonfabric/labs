@@ -1,4 +1,4 @@
-# Compiled-row byte ABI
+# Byte ABI
 
 The Rust library and WebAssembly exports use the same v1 frames. A frame starts
 with the five bytes `CRAB\x01`. The called entry point determines the rest of
@@ -119,10 +119,10 @@ zero return denotes an invalid transport call. `reset()` clears both slots and
 invalidates all installed handles. Handle values increase for the lifetime of
 the instance, and installation refuses once the handle space is exhausted.
 
-The native `compiled-row-abi` host reads calls from standard input. Each call
-has an opcode, a four-byte frame length, and the ABI frame. Opcodes `0` to `3`
-select install, batch, flow check, and operation respectively. Opcode `4` resets
-the instance with an empty request and reply. Each reply on standard output is
+The native `runtime-abi` host reads calls from standard input. Each call has an
+opcode, a four-byte frame length, and the ABI frame. Opcodes `0` to `3` select
+install, batch, flow check, and operation respectively. Opcode `4` resets the
+instance with an empty request and reply. Each reply on standard output is
 length-prefixed. The CLI and Wasm replay host count calls at their entry
 boundaries.
 

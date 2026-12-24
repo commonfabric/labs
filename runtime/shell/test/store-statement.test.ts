@@ -8,10 +8,10 @@ import {
   type ResultValue,
   spaceVerbs,
 } from "@commonfabric/client/protocol";
-import { DirectoryBusy, type RowDriver } from "@commonfabric/lib-shell/row";
+import { DirectoryBusy, type RowDriver } from "@commonfabric/lib-shell";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { storeStatement } from "../src/row/entry.ts";
+import { storeStatement } from "../src/entry.ts";
 
 const instance = "0a".repeat(32);
 const statement = Uint8Array.of(1, 2, 3);

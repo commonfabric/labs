@@ -44,21 +44,21 @@ verification, likely with a Rust rewrite, is the long-term goal.
 
 ### A. Rendering and interaction
 
-Review [template destinations](../specs/compiled-row-runtime/09-client-and-rendering.md)
+Review [template destinations](../specs/runtime/09-client-and-rendering.md)
 and guest isolation. Mutually untrusted components must not observe
 private interactions. A parent that needs to know a click occurred should
 not learn which private child control was clicked.
 
 ### B. Server-side execution, reader authorization, and provenance
 
-Test the [server](../specs/compiled-row-runtime/11-server-host.md) with two
+Test the [server](../specs/runtime/11-server-host.md) with two
 principals and a revocation during delivery. Check projections, outcomes,
 recovery and subscriptions for disclosure through counts or ordering.
 Record which authority produced each external action.
 
 ### C. Identity, policies, and trusted interactions
 
-Verify [delegation](../specs/compiled-row-runtime/22-identity-and-delegation.md),
+Verify [delegation](../specs/runtime/22-identity-and-delegation.md),
 revocation, key rotation and recovery independently of display names.
 Review correlation through content and traffic across profiles.
 
@@ -69,7 +69,7 @@ open, configurable policies, including which model providers may receive which
 data. Configurability must preserve the authority of everyone whose restrictions
 attach to shared or derived data.
 
-Track coverage against the [runtime profile](../specs/compiled-row-runtime/conformance-statement.md).
+Track coverage against the [runtime profile](../specs/runtime/conformance-statement.md).
 
 ### D. Confidential hosting, models, and updates
 
@@ -81,7 +81,7 @@ recovery, and migration as well as ordinary execution.
 **Model access** currently relies on our selection of providers: confidential
 compute services or large providers with zero-retention contracts. This is the
 current protection at the model boundary;
-[per-call CFC admission](../specs/compiled-row-runtime/10-effects-and-agents.md) remains to be completed. We
+[per-call CFC admission](../specs/runtime/10-effects-and-agents.md) remains to be completed. We
 need full attestation for confidential inference and user policies that can
 reject contractual providers. Contracts and attestation are different trust
 assumptions. Hosting models ourselves inside confidential compute is a later

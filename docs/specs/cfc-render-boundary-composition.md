@@ -1,18 +1,18 @@
 # Render boundaries
 
-[Client and rendering](compiled-row-runtime/09-client-and-rendering.md)
+[Client and rendering](runtime/09-client-and-rendering.md)
 defines the template and its sink classes. Each hole names a typed column
 and a destination. The client writer in
 `runtime/client/src/render/sinks.ts` checks the element and destination,
 including URL attributes and the property list for each component.
-[Labels and policy](compiled-row-runtime/08-labels-and-policy.md) defines
+[Labels and policy](runtime/08-labels-and-policy.md) defines
 the checks on the rows available to the client.
 
 ## Cell harness
 
 The [archived enforcement matrix](../history/specs/cfc-enforcement-matrix.md)
 records the Cell harness settings. For current coverage see the
-[engine profile](compiled-row-runtime/conformance-statement.md).
+[engine profile](runtime/conformance-statement.md).
 
 ## Invariant: boundaries compose monotonically
 
@@ -34,7 +34,7 @@ false "verified" over content that failed the enclosing boundary's bar.
 
 A surface showing a projection must respect its viewer's read authority.
 Apply the invariant above to every nested view. The
-[client contract](compiled-row-runtime/09-client-and-rendering.md) defines
+[client contract](runtime/09-client-and-rendering.md) defines
 the permitted sinks and the checks at delivery.
 
 The [archived audience rule](../history/specs/cfc-conformance-statement.md#13-a-display-region-that-declares-an-audience-8106-pending)

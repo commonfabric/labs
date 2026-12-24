@@ -186,7 +186,7 @@ class Trial:
         self.ws = "ws://" + host
         command = [str(self.cf), "serve", str(self.root / name), "--assets", str(self.assets),
                    "--compile-mode", "in-process", "--listen", host]
-        with runner_process.service(command, f"Compiled-row server listening on {host}"):
+        with runner_process.service(command, f"Common Fabric server listening on {host}"):
             yield
 
     def address(self, path):

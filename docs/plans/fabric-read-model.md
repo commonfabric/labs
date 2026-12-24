@@ -3,8 +3,8 @@
 ## Orientation
 
 This proposal aligns how clients present the results of a direct read and
-a verb call. [Interface and reads](../specs/compiled-row-runtime/19-interface-and-reads.md)
-defines what a viewer can request. [Invocation and outcomes](../specs/compiled-row-runtime/20-invocation-and-outcomes.md)
+a verb call. [Interface and reads](../specs/runtime/19-interface-and-reads.md)
+defines what a viewer can request. [Invocation and outcomes](../specs/runtime/20-invocation-and-outcomes.md)
 defines when a call has an outcome.
 
 ## The model

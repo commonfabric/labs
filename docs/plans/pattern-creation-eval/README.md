@@ -64,7 +64,7 @@ the build, and the situations themselves.
   researches the domain and hands on what it found. The agent that builds the
   pattern researches remaining implementation details mid-build. The pattern then
   can request further research through an
-  [agent effect](../../specs/compiled-row-runtime/10-effects-and-agents.md).
+  [agent effect](../../specs/runtime/10-effects-and-agents.md).
   Use all three freely: keeping private data from leaking is the runtime's task,
   through Contextual Flow Control, and no reason to leave research out.
 - **Unscreened web content upgrades labels rather than blocking builds.** When a

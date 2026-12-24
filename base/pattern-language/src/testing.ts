@@ -1,4 +1,4 @@
-/** Authoring declarations for native compiled-row pattern tests (LIFE-83). */
+/** Authoring declarations for native pattern tests (LIFE-83). */
 
 import type { BlobRef, InstanceRef, Principal, Verb } from "./authoring.ts";
 

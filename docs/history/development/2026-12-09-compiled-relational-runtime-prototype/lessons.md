@@ -17,7 +17,7 @@ its author's behalf, and by a third review that ran its own probes.
 
 This record states what those reviews found, as lessons, so that the next
 implementation does not repeat them. The design that answers them is
-[the compiled row runtime specification](../../../specs/compiled-row-runtime/README.md),
+[the compiled row runtime specification](../../../specs/runtime/README.md),
 and the order of work is
 [its implementation plan](../../../plans/compiled-row-runtime/README.md).
 
@@ -78,7 +78,7 @@ milestones, each of which is one workload end to end.
 benchmark checked its timed result against a recomputation, and no test
 compared what a less-cleared viewer sees in two worlds that differ only in
 hidden data. Evidence: B-130, C-186, C-073. Answered by
-[Verification](../../../specs/compiled-row-runtime/14-verification.md) and
+[Verification](../../../specs/runtime/14-verification.md) and
 by the plan's rule that a figure is taken only after the four tests pass.
 
 **L-3. A change to what CFC decides is classified against the specification
@@ -86,7 +86,7 @@ before it is written.** Most enforcement was new host code outside the
 correspondence procedure. The code cited a section the specification
 snapshot does not contain and kernel functions that do not exist. Evidence:
 B-150, C-080, C-081, C-082. Answered by decision D9 and
-[Labels and policy](../../../specs/compiled-row-runtime/08-labels-and-policy.md),
+[Labels and policy](../../../specs/runtime/08-labels-and-policy.md),
 "The kernel".
 
 **L-4. One script produces every figure, and documents quote its table.**
@@ -94,7 +94,7 @@ The same speedup appeared as four numbers. Compile time, function counts,
 and the burst figure differed between the plan, the README, and the
 description. Figures could not be reproduced at the head commit. Evidence:
 B-117, B-118, C-191, A-446 to A-463. Answered by
-[Targets and measurement](../../../specs/compiled-row-runtime/01-targets-and-measurement.md).
+[Targets and measurement](../../../specs/runtime/01-targets-and-measurement.md).
 
 **L-5. Core machinery is reused and repository conventions are followed from
 the first commit.** The package added its own hash, registered its tests
@@ -165,7 +165,7 @@ names where JavaScript has a method, and functions that throw when called,
 so a pattern could not run as TypeScript. No existing pattern was
 expressible. Evidence: C-001, C-002, C-007 to C-010, C-014 to C-016.
 Answered by decision D3 and
-[Pattern language](../../../specs/compiled-row-runtime/02-pattern-language.md).
+[Pattern language](../../../specs/runtime/02-pattern-language.md).
 
 **L-17. Handlers have arrays and records.** Lists were passed as strings
 joined by newlines, composite keys were built by hand and diverged from the
@@ -178,7 +178,7 @@ or the client supplied. A create handler given an existing identifier
 overwrote that row, one sender's offer overwrote another's, and a statement
 identifier that omitted its issuer collided across issuers. Evidence: C-011,
 B-015 to B-018. Answered by decision D5 and
-[Data model](../../../specs/compiled-row-runtime/05-data-model.md).
+[Data model](../../../specs/runtime/05-data-model.md).
 
 **L-19. The acting principal, the time, and clearance come from the event's
 context.** Handlers took the author, the time, a sequence number, the
@@ -247,7 +247,7 @@ B-039, B-136.
 name and the diagnostics, was canonical only for one compiler, and was never
 recomputed at load. The bundle had no format version. Evidence: C-040,
 C-041. Answered by
-[Compiler and plan](../../../specs/compiled-row-runtime/03-compiler-and-plan.md).
+[Compiler and plan](../../../specs/runtime/03-compiler-and-plan.md).
 
 **L-29. The compiler's choices of plan are checked against recomputation.**
 The lowering ran a map over every row before a window and a filter after a
@@ -264,9 +264,9 @@ error at the write, keep the check at run time where the decision depends
 on a row, a grant, or the caller, and explain a refusal from the same
 source locations. It named three cases as the first acceptance test, and
 queries as the second step. Evidence: B-171 to B-174. Answered by
-[Compiler and plan](../../../specs/compiled-row-runtime/03-compiler-and-plan.md),
+[Compiler and plan](../../../specs/runtime/03-compiler-and-plan.md),
 "Static flow checking", and by
-[Labels and policy](../../../specs/compiled-row-runtime/08-labels-and-policy.md),
+[Labels and policy](../../../specs/runtime/08-labels-and-policy.md),
 LABEL-88.
 
 ## Core execution
@@ -310,8 +310,8 @@ row, the fields a view filters and orders on were inside an encoded tuple,
 and the host sent the encoded function on every call. The first board read
 at 4,222 topics spent 125 ms in 8,447 calls and 37 ms decoding rows.
 Evidence: C-046, C-113, B-094. Answered by
-[Core execution](../../../specs/compiled-row-runtime/04-core-execution.md)
-and [Store and commit](../../../specs/compiled-row-runtime/06-store-and-commit.md).
+[Core execution](../../../specs/runtime/04-core-execution.md)
+and [Store and commit](../../../specs/runtime/06-store-and-commit.md).
 
 **L-36. Compiling functions directly is admitted by measurement.** Direct
 compilation to WebAssembly was no faster than the interpreter on first
@@ -438,7 +438,7 @@ fresh one returned 0. A capped window returned nothing after a wake followed
 by deleting the top rows. A retraction of a spilled aggregate row was
 dropped, giving a count of 70 over 69 rows. Evidence: B-090, C-129, C-130,
 C-131, A-009. Answered by windows that seek a full index, in
-[Queries, views, and rules](../../../specs/compiled-row-runtime/07-queries-views-and-rules.md).
+[Queries, views, and rules](../../../specs/runtime/07-queries-views-and-rules.md).
 
 **L-55. A view's inputs include what it reads indirectly.** A per-user
 catalog stayed stale after a membership write it read through a function,
@@ -510,7 +510,7 @@ Evidence: B-112, B-144 to B-149.
 **L-66. The outbox checks the sink's ceiling and delivers once.** The outbox
 had no ceiling check and resent after a restart. Reactive writes and
 external effects had no migration target. Evidence: C-104, B-114. Answered
-by [Effects and agents](../../../specs/compiled-row-runtime/10-effects-and-agents.md).
+by [Effects and agents](../../../specs/runtime/10-effects-and-agents.md).
 
 ## Migration
 
@@ -524,7 +524,7 @@ not injective. Evidence: B-137 to B-143, C-141.
 writable inputs and aliases, collections with attachments and nested values,
 session, user, and space scope, existing pieces, and schema evolution had no
 equivalent. Evidence: B-132 to B-135. Answered by
-[Lifecycle and migration](../../../specs/compiled-row-runtime/13-lifecycle-and-migration.md).
+[Lifecycle and migration](../../../specs/runtime/13-lifecycle-and-migration.md).
 
 ## What held up
 

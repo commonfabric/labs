@@ -6,6 +6,7 @@ mod golden;
 mod operands;
 #[cfg(not(target_arch = "wasm32"))]
 mod search;
+mod template;
 mod wire;
 
 const ROW: TypeId = TypeId(7);

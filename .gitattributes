@@ -33,7 +33,7 @@ patterns/system/notes/note-test-fixtures.tsx test
 # Tile views the dashboard tests lay out, beside the source they exercise.
 dashboard/tile-layout-fixtures.ts test
 
-# Compiled-row test data and conformance harnesses.
+# Runtime test data and conformance harnesses.
 *.fixture.ts test
 fleet-fixture.ts test
 runtime/state-inspector/row/*fixture.rs test

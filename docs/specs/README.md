@@ -18,7 +18,7 @@ decision is reversed or superseded).
 
 ## Runtime
 
-[The runtime specification](compiled-row-runtime/README.md) defines how the
+[The runtime specification](runtime/README.md) defines how the
 compiler turns patterns into plans, how the engine executes them, and how
 clients and servers exchange labeled rows. The
 [archived implementation plan](../history/plans/compiled-row-runtime/README.md)
@@ -35,17 +35,17 @@ records the work packages for each module.
 The [historical index](../history/INDEX.md#runtime-specifications-superseded-at-cutover)
 lists the cell runtime, Memory v2, server execution, transformer, schema
 generator and related designs in [the archive](../history/specs/). Each
-record names its successor in the compiled row specification.
+record names its successor in the runtime specification.
 
 ## Contextual Flow Control
 
 The authority for CFC decisions is `commonfabric/specs` under `cfc/`.
-[Labels and policy](compiled-row-runtime/08-labels-and-policy.md) describes
+[Labels and policy](runtime/08-labels-and-policy.md) describes
 where the engine checks them. Follow the
 [correspondence procedure](../development/cfc-spec-correspondence.md)
 when changing an implementation or filing a gap.
 
-- [Conformance statement](compiled-row-runtime/conformance-statement.md)
+- [Conformance statement](runtime/conformance-statement.md)
   records the engine's profile coverage. The [harness correspondence](agent-harness/04-cfc-spec-correspondence.md)
   connects the harness clauses to the CFC specification.
 - [Render-boundary composition](cfc-render-boundary-composition.md) defines
@@ -62,7 +62,7 @@ when changing an implementation or filing a gap.
 
 ## Products and filesystem
 
-[Surfaces](compiled-row-runtime/24-surfaces.md) describes client access to
+[Surfaces](runtime/24-surfaces.md) describes client access to
 rows. The [mount](../../runtime/fuse/) uses the row client.
 
 ## Test infrastructure

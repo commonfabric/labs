@@ -11,10 +11,10 @@ The [implementation plan](README.md) assigns the Rust harness and its
 conformance kit to this lane. The harness uses the engine's native client.
 
 Specification:
-[The agent harness](../../../specs/compiled-row-runtime/26-agent-harness.md),
-[Tool providers](../../../specs/compiled-row-runtime/27-tool-providers.md),
-[Harness runs and records](../../../specs/compiled-row-runtime/28-harness-runs-and-records.md),
-[Harness targets and conformance](../../../specs/compiled-row-runtime/29-harness-targets-and-conformance.md),
+[The agent harness](../../../specs/runtime/26-agent-harness.md),
+[Tool providers](../../../specs/runtime/27-tool-providers.md),
+[Harness runs and records](../../../specs/runtime/28-harness-runs-and-records.md),
+[Harness targets and conformance](../../../specs/runtime/29-harness-targets-and-conformance.md),
 and [the agent harness specifications](../../../specs/agent-harness/README.md),
 which govern behavior. For the baseline, see
 [ledger G](../../development/2026-12-14-agent-harness-inventory/ledger-g-agent-harness.md).
@@ -322,7 +322,7 @@ has parts that need different providers, each package names its part.
 ### H.16 What the engine adds
 
 - [ ] **Goal.** The nine rows of
-      [What this asks of the engine](../../../specs/compiled-row-runtime/26-agent-harness.md#what-this-asks-of-the-engine)
+      [What this asks of the engine](../../../specs/runtime/26-agent-harness.md#what-this-asks-of-the-engine)
       are stated by the modules they belong to and built by the lanes that
       own those modules.
 - **Read first.** That section, and "Rulings needed" of the same module.
@@ -370,7 +370,7 @@ CFS changes at the cutover, and this lane gives it what to change against
 ## The gate
 
 **Gate H.** [Decision and H.0 figures](../../development/performance/2026-12-18-watershed-harness-floors.md).
-The [gate of module 29](../../../specs/compiled-row-runtime/29-harness-targets-and-conformance.md#the-gate)
+The [gate of module 29](../../../specs/runtime/29-harness-targets-and-conformance.md#the-gate)
 is cleared. The Rust binary runs the harness scenarios in CI.
 
 ## Changes this asks of the specification and the plan

@@ -95,7 +95,7 @@ const BLOCK_OPENER = "/" + "*";
 describe("check-address-examples", () => {
   describe("governedKind()", () => {
     it("returns `markdown` for a Markdown document", () => {
-      expect(governedKind("docs/specs/compiled-row-runtime/18-addresses.md"))
+      expect(governedKind("docs/specs/runtime/18-addresses.md"))
         .toBe("markdown");
     });
 
@@ -346,7 +346,7 @@ describe("check-address-examples", () => {
     it("limits an abbreviated space identifier exemption to its exact example and file", () => {
       const example = "cf://bakery.example/did:peer:3zQmBakerySpace";
       const text = "`" + example + "` or `cf://host/space/other`";
-      const path = "docs/specs/compiled-row-runtime/18-addresses.md";
+      const path = "docs/specs/runtime/18-addresses.md";
       const findings = collectFindings(
         [
           { kind: "markdown", path, text },

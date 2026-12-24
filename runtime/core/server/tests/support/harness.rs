@@ -23,7 +23,7 @@ async fn t_read_9_and_t_effect_18() {
     .await;
     assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
     let app = Inbox::bind(&mut owner, home, lock).await;
-    let panel = include_str!("../../../../shell/src/row/proposals.ts");
+    let panel = include_str!("../../../../shell/src/proposals.ts");
     assert!(panel.contains(&lock.lineage));
     assert_eq!(app.description.plan_hash, PROPOSALS.hash());
     assert!(app.description.system);

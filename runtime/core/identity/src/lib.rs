@@ -1,4 +1,4 @@
-//! ML-DSA-65 identities for the compiled row core.
+//! ML-DSA-65 identities for the runtime's core.
 //! RULING-PENDING(IDENT-1) RULING-PENDING(IDENT-23)
 //! A signature authenticates its signing key. A session determines its
 //! acting principal separately when applying delegations (IDENT-4).

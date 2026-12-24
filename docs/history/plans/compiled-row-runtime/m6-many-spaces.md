@@ -13,14 +13,14 @@ across spaces, commits that touch two spaces, and a directory that wakes
 parked spaces. It is the last milestone before Gate A.
 
 Workload: "Many spaces" in
-[Targets and measurement](../../../specs/compiled-row-runtime/01-targets-and-measurement.md#workloads):
+[Targets and measurement](../../../specs/runtime/01-targets-and-measurement.md#workloads):
 a join across two spaces, a rule fired across spaces, and a read of 100
 spaces in memory and parked.
 
 Specification:
-[Across spaces and servers](../../../specs/compiled-row-runtime/12-across-spaces-and-servers.md),
+[Across spaces and servers](../../../specs/runtime/12-across-spaces-and-servers.md),
 the parts on one server, and
-[Server host](../../../specs/compiled-row-runtime/11-server-host.md).
+[Server host](../../../specs/runtime/11-server-host.md).
 
 Needs: [M5](m5-rows-and-composition.md).
 
@@ -102,13 +102,13 @@ evidence, and the 10,000-member `T-LABEL-43` wave cases).
 - [ ] **Goal.** A rule's trigger may be a change in another space. A handler
       or rule that writes two spaces commits them by the two-commit path.
 - **Read first.** Across spaces and servers: "Two commits".
-  [Queries, views, and rules](../../../specs/compiled-row-runtime/07-queries-views-and-rules.md):
+  [Queries, views, and rules](../../../specs/runtime/07-queries-views-and-rules.md):
   "Rules". Labels and policy: LABEL-56.
 - **Files owned.** The rule scheduler in `runtime/core/exec/` and the
   two-commit module in `runtime/core/store/`.
 - **Rules.** A rule fired by a commit is not delayed to a frame tick. A
   rule's event carries its trigger's label, as the owner has ruled
-  ([Rulings needed](../../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed)).
+  ([Rulings needed](../../../specs/runtime/08-labels-and-policy.md#rulings-needed)).
 
 ### M6.4 The directory, and waking
 
@@ -174,7 +174,7 @@ evidence, and the 10,000-member `T-LABEL-43` wave cases).
       revocation waves, cold catch-up, viewer-class memory, and zero parked
       derived-export wakes of T-TGT-15) are reported beside floors and
       controls, and one record states every target of
-      [the gate](../../../specs/compiled-row-runtime/01-targets-and-measurement.md#the-gate)
+      [the gate](../../../specs/runtime/01-targets-and-measurement.md#the-gate)
       apart from those across servers, the large-store targets, and M8's
       signed-interaction and speculative-burst targets.
 - **Role.** One implementer for the benchmarks, the measurer for the

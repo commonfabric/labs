@@ -113,7 +113,7 @@ Each of these gates fails CI on its own, and none of them run as part of
   something else is recorded in `EXEMPTIONS` in the task, and an entry whose
   file stopped writing its citation fails the same way
 - `deno task check-host-boundary` — a workload name or fixed slot reference in
-  compiled row production sources, or code in a host adapter that interprets
+  the runtime's production sources, or code in a host adapter that interprets
   plan instructions. The lanes run this SERVER-6 check on every pull request
   it reaches. It scans comments and string literals as well as code
 - `deno task check-single-copy-deps`, `check-unused-deps`, `check-deno-pins` —
@@ -138,7 +138,7 @@ Each of these gates fails CI on its own, and none of them run as part of
   `tasks/test-topology/native.ts`.
 - `deno task check-action-pins` checks the release named beside each external
   action against its pinned commit.
-- `deno task check-ruling-markers` validates compiled row ruling markers.
+- `deno task check-ruling-markers` validates ruling markers.
 - `deno task check-key-creation` — production code that makes an Ed25519 or
   P-256 key: through WebCrypto's `generateKey()` or
   `importKey()`, through Node's `generateKeyPair()`, `generateKeyPairSync()` or

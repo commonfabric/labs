@@ -12,11 +12,11 @@ to the outside: sinks and connectors, the outbox, requests issued by derived
 values, streaming, dialogs, and the agent harness.
 
 Specification:
-[Effects and agents](../../../specs/compiled-row-runtime/10-effects-and-agents.md).
+[Effects and agents](../../../specs/runtime/10-effects-and-agents.md).
 
 Needs: Gate A. Compiled patterns that use effects need [M7](m7-compiler.md).
 The owner has ruled on requests from derived values, in
-[Rulings needed](../../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
+[Rulings needed](../../../specs/runtime/08-labels-and-policy.md#rulings-needed).
 
 ## Why effects are their own milestone
 
@@ -140,7 +140,7 @@ M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
       to a verb, run with model-output integrity. The agent harness reaches
       the engine as a connector that calls verbs.
 - **Read first.** Effects and agents: "Dialogs and agents", "Tools".
-  [The Rust harness](../../../specs/compiled-row-runtime/26-agent-harness.md).
+  [The Rust harness](../../../specs/runtime/26-agent-harness.md).
 - **Files owned.** The dialog library in `base/pattern-language/`, and the
   Fabric provider and worker in `runtime/core/harness/`.
 - **Rules.** What a model's output may write is decided by integrity at

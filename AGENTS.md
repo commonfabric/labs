@@ -2,8 +2,8 @@
 
 Common Fabric compiles patterns into plans. The engine executes them over
 labeled rows, and clients subscribe to projections of those rows. Start with
-`docs/specs/compiled-row-runtime/README.md` for the contracts. The Rust agent
-harness lives in `runtime/core/harness/`.
+`docs/specs/runtime/README.md` for the contracts. The Rust agent harness lives
+in `runtime/core/harness/`.
 
 ## Pace Layers
 
@@ -25,8 +25,8 @@ two packages import each other.
 Inside `runtime/`, `core/` holds the Rust engine, server and CLI. Use `bin/cf`
 to start a deployment or test entries in `patterns/`. The browser shell in
 `runtime/shell/` uses `runtime/lib-shell/` and `runtime/ui/`. It builds URLs in
-`runtime/shell/src/row/location.ts` with `rowPath()` from the client. The shell
-and `runtime/fuse/` use `runtime/client/` for row sessions. Patterns construct
+`runtime/shell/src/location.ts` with `rowPath()` from the client. The shell and
+`runtime/fuse/` use `runtime/client/` for row sessions. Patterns construct
 views. The client renders their templates through handles and services. Use
 `runtime/state-inspector/` for state inspection and `runtime/harness-console/`
 for agent runs.
@@ -296,8 +296,8 @@ leaves out; read it when one fails, or before adding a check exemption.
 - `check-command-docs` — a public `cf` command missing help or a manual entry
 - `check-test-topology` — test surfaces the lanes fail to account for
 - `check-action-pins` — action revisions that disagree with their release tags
-- `check-host-boundary` — application logic inside compiled row hosts
-- `check-ruling-markers` — invalid compiled row ruling markers
+- `check-host-boundary` — application logic inside runtime hosts
+- `check-ruling-markers` — invalid ruling markers
 - `check-key-creation` — an Ed25519 or P-256 key made in production code
 - `check-test-aliases` — a test-identity alias line edited, removed, duplicated,
   or cyclic

@@ -31,7 +31,7 @@ const packageRoots = [
   ...crates.map((crate) => `runtime/core/${crate}/src`),
   "runtime/client/src",
 ];
-const shellRoots = ["runtime/lib-shell/src/row", "runtime/shell/src/row"];
+const shellRoots = ["runtime/lib-shell/src", "runtime/shell/src"];
 
 // A pattern reference's home and a renderer's list are generic concepts.
 // Match the distinctive names and literal application keys.
@@ -53,7 +53,7 @@ const commonRules = [
 // The verifier, evaluator and scalar ABI projection work with instructions
 // directly. Hosts receive handles and must leave function bodies to the core.
 const host =
-  /^runtime\/(?:client|(?:lib-)?shell\/src\/row|core\/(?:cf|client|address|identity|server|wasm|protocol|abi\/src\/browser))\//;
+  /^runtime\/(?:client|(?:lib-)?shell\/src|core\/(?:cf|client|address|identity|server|wasm|protocol|abi\/src\/browser))\//;
 const hostRules = [
   ...commonRules,
   /(?:interpret|evaluate|execute)_?plan\b|\bssa\b/i,

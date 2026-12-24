@@ -409,7 +409,7 @@ async fn start_host(root: &Path, single_thread: bool) -> (ServerProcess, SocketA
     });
     let line = address.await.expect("server startup");
     let addr = line
-        .strip_prefix("Compiled-row server listening on ")
+        .strip_prefix("Common Fabric server listening on ")
         .unwrap_or_else(|| panic!("{line}"))
         .parse()
         .unwrap();

@@ -1,4 +1,4 @@
-# Testing a compiled row pattern
+# Testing a pattern
 
 A pattern test describes what each principal does and what that principal
 can observe. The Rust compiler checks the file and produces a test plan.

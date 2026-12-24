@@ -15,7 +15,7 @@ export function formatInspection(
   if (json) return JSON.stringify(report, null, 2);
   const { spaceMeta, relations, plans, instances, members, batchLog } = report;
   const title = [
-    spaceMeta.address ?? "Compiled-row space (address unavailable)",
+    spaceMeta.address ?? "Space (address unavailable)",
     `Generation ${spaceMeta.generation}, batch ${spaceMeta.batchHead}, history from ${spaceMeta.historyFloor}`,
     `${plans.length} plans, ${instances.length} instances, ${members.length} members, ${batchLog.length} retained batches`,
     ...relations.map((r) =>

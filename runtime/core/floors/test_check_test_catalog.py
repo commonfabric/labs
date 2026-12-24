@@ -16,7 +16,7 @@ class CatalogTest(unittest.TestCase):
     def test_unassigned_test_fails_until_its_package_names_it(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            spec = root / "docs/specs/compiled-row-runtime"
+            spec = root / "docs/specs/runtime"
             plan = root / "docs/history/plans/compiled-row-runtime"
             spec.mkdir(parents=True)
             plan.mkdir(parents=True)

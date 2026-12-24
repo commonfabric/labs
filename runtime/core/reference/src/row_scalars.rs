@@ -1,4 +1,4 @@
-//! Verified scalar operations shared by the compiled-row expression adapter.
+//! Verified scalar operations shared by the expression adapter.
 
 use std::sync::LazyLock;
 

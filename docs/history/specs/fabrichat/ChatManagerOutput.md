@@ -215,7 +215,7 @@ session that has none is refused.
   conversation listed through its container's membership is left out while
   the catalog's entry for its container is `archived`
   ([`FabriChatManager`](FabriChatManager.md#state)). A room whose
-  space is [deleted](../../../specs/compiled-row-runtime/21-spaces-and-membership.md#the-end-of-a-space) is left out
+  space is [deleted](../../../specs/runtime/21-spaces-and-membership.md#the-end-of-a-space) is left out
   once its catalog entry is in the `deleted` state, which the runtime that hears
   of the deletion records; until then it is listed, and opening it is how a
   runtime hears of it. A room whose space no longer admits this user is listed
@@ -225,7 +225,7 @@ session that has none is refused.
   rejoining the other has since moved its membership after the later room's.
 - **`deletedRooms`** lists, newest first with ties broken as in `rooms`, every
   room this user holds a membership for, saved or archived, whose space is
-  [deleted](../../../specs/compiled-row-runtime/21-spaces-and-membership.md#the-end-of-a-space): its catalog entry
+  [deleted](../../../specs/runtime/21-spaces-and-membership.md#the-end-of-a-space): its catalog entry
   is in the `deleted` state. It is
   apart from the rooms this user can still use, as the catalog lists a deleted
   entry apart from saved and archived ones. The manager records a membership
@@ -289,7 +289,7 @@ session that has none is refused.
 - **`outgoingNotices`** holds each notice this user's requests have produced,
   until a client reports it delivered, the room's roster lists a profile
   attesting its recipient, who then needs no telling, or the room is
-  [deleted](../../../specs/compiled-row-runtime/21-spaces-and-membership.md#the-end-of-a-space), as `rooms` tells
+  [deleted](../../../specs/runtime/21-spaces-and-membership.md#the-end-of-a-space), as `rooms` tells
   it, which leaves nothing to tell them of. A notice whose recipient has
   joined is also dropped from what the manager stores, once the manager finds
   them on the room's roster: as `openDirect` finds them there before offering

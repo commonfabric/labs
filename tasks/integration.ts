@@ -404,7 +404,7 @@ async function integrate(
           "commonfabric-compiler",
         ], { cwd: path.join(rootDir, "runtime/core"), inheritStdio: true });
         if (!built.success) return built.code;
-        const assets = await host.run(["deno", "task", "row-assets"], {
+        const assets = await host.run(["deno", "task", "shell-assets"], {
           cwd: rootDir,
           inheritStdio: true,
         });

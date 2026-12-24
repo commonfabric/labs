@@ -116,7 +116,7 @@ def measure(binaries, root, events, seconds, burst, profile):
     )
     try:
         line = server.stderr.readline()
-        if not line.startswith("Compiled-row server listening on 127.0.0.1:"):
+        if not line.startswith("Common Fabric server listening on 127.0.0.1:"):
             raise RuntimeError(line)
 
         # Drain diagnostics independently of the benchmark client's phase messages.

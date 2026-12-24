@@ -1,4 +1,4 @@
-# Compiled-row patterns
+# Patterns
 
 Edit these sources for the runtime. The original patterns in `patterns-legacy/`
 are read-only porting references. The language package keeps independent
@@ -14,8 +14,8 @@ marker distinguishes them from examples to copy. Run
 `deno task check-pattern-tiers` to verify the markers.
 
 Merging a pattern to `main` does not publish it to the pattern index.
-[Automatic publication](../docs/plans/compiled-row-index-publishing.md) is
-planned after cutover.
+[Automatic publication](../docs/plans/pattern-index-publishing.md) is planned
+after cutover.
 
 Run `deno task check-row-patterns` from the repository root. The task checks
 imports and category order. The Rust compiler checks types and flows, emits and

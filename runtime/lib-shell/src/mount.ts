@@ -1,0 +1,853 @@
+/**
+ * Opens a canonical address and draws its compiled interface in an element
+ * of the page, with one browser core per mount on a shared engine session.
+ */
+
+import {
+  changedReview,
+  componentBindings,
+  decodeClientMessage,
+  DeploymentUnavailable,
+  type EndSession,
+  type FileSession,
+  fileSession,
+  FrameReader,
+  openWorkerCore,
+  type Reason,
+  type RendererOptions,
+  RowClientHost,
+  type ViewSubscription,
+  WebSocketRowTransport,
+} from "@commonfabric/client";
+import {
+  formatAddress,
+  parseAddressStrict,
+} from "@commonfabric/client/address";
+import {
+  type Described,
+  type EventOutcome,
+  interfaceExport,
+  type ResolvedMessage,
+  viewRefusalMessage,
+} from "@commonfabric/client/protocol";
+
+import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
+import { registerComponents } from "../../client/src/boot/components.ts";
+import { guestSession } from "../../client/src/guest/compiled.ts";
+import type { UnconfirmedAction } from "../../client/src/host/pending-events.ts";
+import type { HostTheme } from "../../ui/src/v2/components/cf-theme/row.ts";
+import { Backoff } from "./backoff.ts";
+import {
+  connectDevice,
+  type DeviceConnection,
+  DeviceHandshakeInterrupted,
+} from "./connection.ts";
+import type { DeviceIdentity } from "./device-identity.ts";
+import {
+  type Deployment,
+  type Recovered,
+  RowSession,
+  type VerifiedBuild,
+} from "./reload.ts";
+import { describeSettled, resolveSettled } from "./settle.ts";
+
+export type { HostTheme };
+
+/** Only local review refusals and public handler text carry displayable detail. */
+export function refusalMessage(reason: Reason): string {
+  if (reason === changedReview) return changedReview.detail;
+  if (reason.class === "handler" && reason.detail) return reason.detail;
+  if (reason.class === "policy") {
+    return "This action is not allowed by the space’s policy.";
+  }
+  return "The action could not be completed (" + reason.class + ").";
+}
+
+/** Requests for the embedding application. Only it may navigate or open a tab. */
+type MountCallbacks =
+  & Pick<
+    RendererOptions,
+    "onOpenAddress" | "onOpenExternalUrl" | "onTitleChange" | "urlParameters"
+  >
+  & {
+    /** Host styling inherited by native controls and sandboxed guests. */
+    theme?: HostTheme;
+    /** Keeps a rehearsal branch alive from submission through its receipt. */
+    onSubmit?: () => void;
+    /** Refreshes the timeline after a pattern action commits. */
+    onCommit?: () => void;
+  };
+
+/** The worker and core of a build, served from the page's own origin. */
+export interface PatternAssets {
+  /** Module worker path. */
+  worker: string;
+
+  /** Browser core path. */
+  wasm: string;
+
+  /**
+   * Path of the document that holds a guest frame. A page whose policy
+   * admits no inline script needs one. Without it, the page embeds each
+   * guest itself.
+   */
+  guestHolder?: string;
+}
+
+/** Locates the document that holds a guest frame, on the page's own origin. */
+export function holderLocation({ guestHolder }: PatternAssets) {
+  return guestHolder === undefined
+    ? undefined
+    : new URL(guestHolder, location.origin);
+}
+
+/**
+ * Renders one view subscription in `root` on the device engine session,
+ * keeping pattern gestures in the session's journal through reconnect and
+ * replacement. Returns nothing when `root` left the document or the session
+ * asked for a fresh subscription before the first screen.
+ *
+ * The page moves the view to another connection with `reconnect`, after a
+ * renewal or a lost connection. The view subscribes from the positions it
+ * holds, and keeps its drawing and the values that belong to this tab. Where
+ * the server refuses that subscription, the view removes what it has drawn and
+ * calls `onWithdrawn`.
+ */
+export async function mountPattern(
+  root: HTMLElement,
+  sub: ViewSubscription,
+  assets: PatternAssets,
+  server: Deployment,
+  device: DeviceIdentity,
+  session: RowSession,
+  connection: DeviceConnection,
+  report: (error: unknown) => void,
+  onSpaceAct?: (
+    input: Readonly<Record<string, unknown>>,
+    planHash: string,
+  ) => Promise<void>,
+  callbacks: MountCallbacks & { onWithdrawn?: () => void } = {},
+) {
+  // The events that this view has issued, on any of its connections.
+  const issued = new Set<string>();
+  let host: RowClientHost | undefined;
+  // An outcome can arrive on a connection just before the view leaves it.
+  const settleDetached = (outcome: EventOutcome) => {
+    if (outcome.kind !== "busy") {
+      issued.delete(outcome.clientEventId);
+      host?.settle(outcome);
+    }
+    session.settle(outcome).catch(report);
+  };
+  const { socket, engine } = connection;
+  const first = engine.takeFirst(sub, settleDetached);
+  let view = first?.view ?? engine.mount(undefined, settleDetached);
+  sub = { ...sub, subId: view.subId };
+  const live = new WebSocketRowTransport();
+  let current = connection;
+  let closed = false;
+  const startWorker = () =>
+    openWorkerCore(
+      new URL(assets.wasm, location.origin),
+      new URL(assets.worker, location.origin),
+    );
+  let worker: ReturnType<typeof openWorkerCore> | undefined;
+  try {
+    // Compile the deployment's core during the opening read. Only a checked
+    // baseline can start the pattern or attach the worker to the transport.
+    if (first) worker = startWorker();
+    const screen = await (first?.screen ?? view.open(sub));
+    const identifiers = new FrameReader(screen.identifiers, "payload");
+    const sessionId = identifiers.identifier();
+    if (
+      identifiers.text() !== device.principal ||
+      identifiers.identifier() !== sub.space ||
+      identifiers.identifier() !== sub.instance
+    ) {
+      throw new Error("Unexpected pattern subscription target");
+    }
+    if (!root.isConnected || !await session.receive(sub.space, screen)) {
+      worker?.close();
+      view.close();
+      return;
+    }
+    registerComponents();
+    live.connect(socket, view);
+    worker ??= startWorker();
+    // Each request carries the token of the session the view is on now.
+    const currentFiles = (instance: string): FileSession => {
+      const files = () =>
+        fileSession(
+          server.base,
+          current.welcome.token.toHex(),
+          sub.space,
+          instance,
+        );
+      return {
+        upload: (file, signal) => files().upload(file, signal),
+        read: (location, signal) => files().read(location, signal),
+      };
+    };
+    const alert = document.createElement("p");
+    alert.setAttribute("role", "alert");
+    const refused = (reason: Reason) => {
+      alert.textContent = refusalMessage(reason);
+      root.prepend(alert);
+    };
+    const guests = guestSession(
+      server.base,
+      sub.space,
+      device.principal,
+      () => current.welcome,
+      report,
+      holderLocation(assets),
+    );
+    const provider = document.createElement("cf-theme");
+    // A previous build may have registered the element in this document.
+    const setTheme = (theme?: HostTheme) => {
+      if (
+        "setHostTheme" in provider &&
+        typeof provider.setHostTheme === "function"
+      ) {
+        provider.setHostTheme(theme);
+      } else if (theme) {
+        throw new Error("The registered cf-theme does not support host themes");
+      }
+    };
+    setTheme(callbacks.theme);
+    let recovery: Promise<void> | undefined;
+    let settleRecovered: Recovered | undefined;
+    const forwardRecovered: Recovered = (outcome, problem) =>
+      settleRecovered?.(outcome, problem);
+    const drawing = host = new RowClientHost({
+      document,
+      root: provider,
+      sessionId,
+      nextRequestId: () => view.nextRequest(),
+      core: worker.core,
+      releaseCore: worker.close,
+      codec: browserCoreCodec,
+      confirmReview: (review) =>
+        device.reviewPattern(() => Promise.resolve(review)),
+      renderer: {
+        onOpenAddress(address, newTab) {
+          if (!closed && root.isConnected) {
+            callbacks.onOpenAddress?.(address, newTab);
+          }
+        },
+        onOpenExternalUrl(url) {
+          if (!closed && root.isConnected) {
+            callbacks.onOpenExternalUrl?.(url);
+          }
+        },
+        onTitleChange(title) {
+          if (!closed && root.isConnected) callbacks.onTitleChange?.(title);
+        },
+        urlParameters: callbacks.urlParameters && {
+          read: (name) => callbacks.urlParameters!.read(name),
+          write(name, value) {
+            if (!closed && root.isConnected) {
+              callbacks.urlParameters!.write(name, value);
+            }
+          },
+        },
+        onSpaceAct,
+        components: componentBindings,
+        guests,
+        files: sub.instance && sub.branch === undefined
+          ? currentFiles(sub.instance)
+          : undefined,
+        // Reconciled events carry only a rollback marker in the render
+        // stream. Their caller-visible reason arrives in the receipt.
+        onRefused: ({ event, reason }) => {
+          if (event === undefined) refused(reason);
+        },
+      },
+      entryCounter: {
+        count(entry) {
+          performance.clearMarks("row-" + entry);
+          performance.mark("row-" + entry);
+        },
+      },
+      transport: {
+        listen: live.listen.bind(live),
+        close: live.close.bind(live),
+        deliverySequence: live.deliverySequence.bind(live),
+        get welcome() {
+          return current.welcome;
+        },
+        send(bytes) {
+          const message = decodeClientMessage(bytes);
+          if (message.kind !== "event") return live.send(bytes);
+          // The journal owns retransmission after a busy reply.
+          if (
+            !session.pending.some((e) =>
+              e.clientEventId === message.clientEventId
+            )
+          ) {
+            if (session.paused) return false;
+            // The core supplies the binding. This mount owns its branch.
+            view.track(message.clientEventId);
+            issued.add(message.clientEventId);
+            callbacks.onSubmit?.();
+            session.submit(
+              sub.branch === undefined
+                ? message
+                : { ...message, branch: sub.branch },
+              "Pattern action",
+            );
+          }
+          return true;
+        },
+      },
+      recoverEvents(recovered) {
+        settleRecovered = recovered;
+        recovery = session.reconnected(forwardRecovered);
+        const { socket } = current;
+        return recovery.catch((error) => {
+          // The next connection checks the actions again.
+          if (socket.readyState === WebSocket.OPEN) throw error;
+        });
+      },
+      hasPendingReplay: (wake) => session.hasPendingReplay(wake),
+      onOutcome(outcome) {
+        if (closed) return;
+        view.acknowledge(outcome.clientEventId, outcome.kind);
+        if (outcome.kind !== "busy") issued.delete(outcome.clientEventId);
+        session.settle(outcome).catch((error) =>
+          console.error("Cannot update saved actions", error)
+        );
+        if (outcome.kind === "refused" || outcome.kind === "rejected") {
+          refused(outcome.reason);
+        } else if (outcome.kind === "committed") {
+          alert.remove();
+          callbacks.onCommit?.();
+        }
+      },
+      onError: report,
+      onRenderIssues: (issues) =>
+        console.warn("Pattern rendering issues", issues),
+      onSubscriptionRefused(_, request, bound) {
+        report(new Error(viewRefusalMessage(bound)));
+        if (request === "subscribe" && !closed) withdraw();
+      },
+    });
+    // The person may no longer read what the view shows.
+    const withdraw = () => {
+      drawing.unmount(sub.subId);
+      callbacks.onWithdrawn?.();
+    };
+    drawing.subscribe(sub);
+    root.replaceChildren(provider);
+    return {
+      /** The socket of the session the view is on now. */
+      get socket() {
+        return current.socket;
+      },
+      /** A connection restores its views in the order of these identifiers. */
+      subId: sub.subId,
+      /** The history branch the view shows, or nothing for the space itself. */
+      branch: sub.branch,
+      setTheme,
+      whenSettled: () => drawing.whenSettled(),
+      close: () => {
+        closed = true;
+        // The host gives its waiting events to the journal first.
+        const closing = drawing.close();
+        view.close();
+        session.releaseBaseline(sub.space, sub.subId);
+        session.releaseRecovered(forwardRecovered);
+        alert.remove();
+        provider.remove();
+        return closing;
+      },
+      /** Removes what the view has drawn, and calls `onWithdrawn`. */
+      withdraw,
+      send: live.send.bind(live),
+      owns: (id: string) => issued.has(id),
+      matches: (space: string, instance: string) =>
+        sub.space === space && sub.instance === instance,
+      async reconnect(next: DeviceConnection) {
+        if (closed) {
+          next.socket.close();
+          throw new Error("Row session closed");
+        }
+        next.engine.continueAfter(current.engine);
+        view = next.engine.mount(sub.subId, settleDetached);
+        guests.retire();
+        current = next;
+        live.connect(next.socket, view);
+        await recovery;
+      },
+    };
+  } catch (error) {
+    worker?.close();
+    live.close();
+    view.close();
+    throw error;
+  }
+}
+
+/** A view `mountPattern` drew. */
+type Mounted = NonNullable<Awaited<ReturnType<typeof mountPattern>>>;
+
+/** A resolved address's target, as the directory returns it. */
+export type ResolvedTarget = Extract<
+  ResolvedMessage["result"],
+  { kind: "found" }
+>;
+
+/**
+ * Returns the subscription that draws the interface of a resolved target, or
+ * nothing when its plan exports no interface there. An instance defaults
+ * to `[UI.web]` when present, then `[UI]`. An explicit export selects its own view.
+ */
+export function interfaceView(
+  result: ResolvedTarget,
+  description: Described,
+  target?: string,
+): ViewSubscription | undefined {
+  const designation = result.target;
+  const ui = interfaceExport(designation, description, target);
+  if (!ui) return;
+  return {
+    space: result.space,
+    instance: ui.origin?.instance ??
+      (designation.kind === "row" ? designation.instance : result.entity),
+    view: ui.id,
+    subId: 1,
+    parameters: new Uint8Array(),
+    window: { cursor: new Uint8Array(), count: 65536 },
+    includeChanges: false,
+  };
+}
+
+/** What ended a mount. */
+export type MountEnd =
+  /** The caller closed it. */
+  | { kind: "closed" }
+  /**
+   * The server ended the session and the mount opens no other: an
+   * `authority` closing when the device's delegation expired or was revoked,
+   * or a refusal: `authentication` for a chain that does not hold,
+   * `unavailable`, or `features`.
+   */
+  | { kind: "ended"; message: EndSession }
+  /**
+   * The deployment requires a newer build, which is verified here. The host
+   * serves it and mounts again with `journal`, which sends the actions saved
+   * under it again. `unconfirmed` lists actions that could not be saved.
+   */
+  | {
+    kind: "update";
+    build: VerifiedBuild;
+    journal: string;
+    unconfirmed: readonly UnconfirmedAction[];
+  }
+  /**
+   * Opening the address again failed, or the element left the page while
+   * the mount opened it.
+   */
+  | { kind: "failed"; error: unknown };
+
+/** What a mount needs besides its element and address. */
+export interface MountOptions extends MountCallbacks {
+  /** The row server, which may be on another origin than the page. */
+  deployment: Deployment;
+
+  /** The device every session of the mount signs with. */
+  device: DeviceIdentity;
+
+  /** The build's worker and core, served from the page's own origin. */
+  assets: PatternAssets;
+
+  /**
+   * Receives a failure that does not end the mount, such as a render error.
+   * It defaults to `reportError`.
+   */
+  onError?: (error: unknown) => void;
+
+  /**
+   * Names the journal of actions not yet confirmed. A mount given the
+   * journal of a mount that ended with `update` sends the actions saved
+   * there again. It defaults to a name of the mount's own.
+   */
+  journal?: string;
+}
+
+/** A compiled interface drawn in an element of the page. */
+export interface Mount {
+  /** Settles with what ended the mount. */
+  readonly ended: Promise<MountEnd>;
+
+  /** The name of the mount's journal. */
+  readonly journal: string;
+
+  /**
+   * Resolves once the view has applied what the server has sent. It rejects
+   * while the mount is opening its view again, until the new view is drawn.
+   */
+  whenSettled(): Promise<void>;
+
+  /** Replaces host defaults for the current view and future subscriptions. */
+  setTheme(theme?: HostTheme): void;
+
+  /** Ends the mount's sessions and empties its element. */
+  close(): Promise<void>;
+}
+
+/**
+ * Opens `address` on `options.deployment` as `options.device`, and draws the
+ * interface it designates in `element`. An address that names only a space
+ * opens the space's root. The mount leaves the page's location, history and
+ * title alone. Beyond `element`, it defines the custom elements patterns
+ * draw with, unless the page has, and shows a pattern's review in a dialog
+ * on the page. Several mounts can share a page.
+ *
+ * A renewed delegation, a lost connection, a session the server did not
+ * renew, and a server restart each move the view onto a new session. The view
+ * keeps what it has drawn, focus, text not yet committed, and the values that
+ * belong to this tab. While the server cannot be reached, the mount keeps the
+ * view and tries again. When the server refuses the view, the mount opens the
+ * address again and draws it from the start. Either way the journal checks
+ * unconfirmed actions and retries eligible ordinary writes under their
+ * original identifiers. Reviewed actions require a fresh gesture after a
+ * conclusive miss. Any other end of a session ends the mount, and `ended`
+ * says why, also when the server refused the first session.
+ *
+ * @throws Error when the address is on another deployment, the element is
+ * not in a page, the server cannot be reached, or the address resolves to
+ * nothing or to no interface.
+ */
+export async function mountAddress(
+  element: HTMLElement,
+  address: string,
+  options: MountOptions,
+): Promise<Mount> {
+  const { deployment, device, assets } = options;
+  const report = options.onError ?? reportError;
+  const journal = options.journal ?? crypto.randomUUID();
+  const target = parseAddressStrict(address);
+  const space = target.space;
+  if (!space || !address.startsWith("cf://" + deployment.base.host + "/")) {
+    throw new Error("The address is not on this deployment");
+  }
+  if (!element.isConnected) throw new Error("The element is not in a page");
+  const view = target.entity
+    ? address
+    : formatAddress({ ...target, entity: { kind: "root" }, tokens: [] });
+  const ended = Promise.withResolvers<MountEnd>();
+  let pattern: Mounted | undefined;
+  let current: { connection: DeviceConnection; retire(): void } | undefined;
+  let theme = options.theme;
+  // The number of renewals the current pattern's session opened after.
+  let chain = 0;
+  let renewals = 0;
+  let moving: Mounted | undefined;
+  let done = false;
+  let ending = false;
+  let restartDelay: number | undefined;
+  let unconfirmed: readonly UnconfirmedAction[] = [];
+  const backoff = new Backoff();
+
+  function release() {
+    const active = pattern;
+    pattern = undefined;
+    current?.retire();
+    current = undefined;
+    return active?.close().catch(report);
+  }
+
+  function finish(end: MountEnd) {
+    if (done) return;
+    done = true;
+    stopRenewals();
+    session.close();
+    const closing = release();
+    element.replaceChildren();
+    ended.resolve(end);
+    return closing;
+  }
+
+  function end(message: EndSession) {
+    if (done || ending) return Promise.resolve();
+    // The engine closes its socket after each of these, and the view moves to
+    // a new session: after the interval a restart asks for, at once for a
+    // lease the server did not renew, and at once for a chain a renewal
+    // already replaced.
+    if (message.kind === "closing") {
+      if (message.reason === "restart") {
+        restartDelay = message.retryAfterMs ?? 0;
+        return Promise.resolve();
+      }
+      if (
+        message.reason === "expired" ||
+        message.reason === "authority" && chain !== renewals
+      ) return Promise.resolve();
+    } else if (moving && message.reason === "unavailable") {
+      restartDelay = message.retryAfterMs;
+      return Promise.reject(
+        new DeviceHandshakeInterrupted("Server unavailable"),
+      );
+    }
+    ending = true;
+    // An action made from now on could not be saved for the next build.
+    release();
+    return session.end(message).then(
+      (replacing) => {
+        if (!replacing) finish({ kind: "ended", message });
+      },
+      (error) => finish({ kind: "failed", error }),
+    );
+  }
+
+  /**
+   * Opens a session unless `wanted` has ended meanwhile. A queued closing on
+   * a retired socket must not end its replacement.
+   */
+  const connect = async (wanted = () => true) => {
+    let retired = false;
+    const connection = await connectDevice(
+      deployment,
+      device,
+      space,
+      (message) => retired ? Promise.resolve() : end(message),
+    );
+    if (done || ending || !wanted()) {
+      connection.socket.close();
+      throw new Error("Row session closed");
+    }
+    current?.retire();
+    current = {
+      connection,
+      retire() {
+        retired = true;
+        connection.socket.close();
+      },
+    };
+    return connection;
+  };
+
+  /** Boots the session, again after each restart the server announces. */
+  async function open() {
+    while (!done && !ending) {
+      await restarted();
+      if (done || ending) return;
+      try {
+        await session.boot();
+        return;
+      } catch (error) {
+        // The connection dropped while the journal checked its actions. The
+        // view is drawn, and moves to the next connection.
+        if (
+          pattern &&
+          (moving === pattern || pattern.socket.readyState !== WebSocket.OPEN)
+        ) return;
+        if (restartDelay === undefined) throw error;
+      }
+    }
+  }
+
+  function reopen() {
+    release();
+    open().catch((error) => finish({ kind: "failed", error }));
+  }
+
+  /** Moves the view to a new session when the socket it is on closes. */
+  function watch(active: Mounted, renewal: number) {
+    const { socket } = active;
+    // Recovery can outlast the socket whose receipts it was checking.
+    if (socket.readyState === WebSocket.CLOSED) {
+      move(active);
+      return;
+    }
+    chain = renewal;
+    socket.addEventListener("close", () => {
+      // A move in progress decides: it ends on a new session or opens the
+      // address again.
+      if (
+        pattern === active && active.socket === socket &&
+        moving !== active && !done && !ending
+      ) move(active);
+    }, { once: true });
+    if (renewal !== renewals) move(active);
+  }
+
+  /** Waits as long as the server asked before a restart, if it did. */
+  async function restarted() {
+    const delay = restartDelay;
+    restartDelay = undefined;
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+
+  /**
+   * Opens a session for a view that moves. While the server cannot be reached,
+   * it tries again after intervals that grow.
+   */
+  async function reach(active: Mounted) {
+    const wanted = () => pattern === active;
+    while (true) {
+      const wait = backoff.next();
+      if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+      await restarted();
+      if (!wanted() || done || ending) throw new Error("Row session closed");
+      try {
+        return await connect(wanted);
+      } catch (error) {
+        if (
+          restartDelay === undefined &&
+          !(error instanceof DeviceHandshakeInterrupted) &&
+          !(error instanceof DeploymentUnavailable)
+        ) throw error;
+      }
+    }
+  }
+
+  /**
+   * Moves the view onto a session under the device's newest statement and
+   * keeps what it has drawn and the values of this tab. When the server
+   * refuses that session, the view opens the address again from the start.
+   */
+  function move(active: Mounted) {
+    const renewal = renewals;
+    const { socket } = active;
+    moving = active;
+    const settled = () => {
+      if (moving === active) moving = undefined;
+    };
+    reach(active).then((next) => active.reconnect(next)).then(
+      () => {
+        settled();
+        if (pattern !== active || done || ending) return;
+        watch(active, renewal);
+      },
+      (error) => {
+        settled();
+        if (pattern !== active || done || ending) return;
+        // The new connection can drop while the journal checks its actions.
+        if (
+          active.socket !== socket &&
+          active.socket.readyState !== WebSocket.OPEN
+        ) return move(active);
+        report(error);
+        reopen();
+      },
+    );
+  }
+
+  const session = new RowSession(
+    deployment,
+    device.principal,
+    journal,
+    {
+      connect: () => Promise.resolve(),
+      async subscribeFresh() {
+        if (done || ending) return;
+        release();
+        const renewal = renewals;
+        const connection = await connect();
+        try {
+          const result = await resolveSettled(connection.driver, view);
+          if (result.kind === "unavailable") {
+            throw new Error("Server unavailable");
+          }
+          if (result.kind === "notFound") throw new Error("Address not found");
+          const sub = interfaceView(
+            result,
+            await describeSettled(
+              connection.driver,
+              result.target.kind === "row" && result.target.instance ||
+                result.entity,
+            ),
+          );
+          if (!sub) throw new Error("The address has no interface to draw");
+          const openingTheme = theme;
+          const active = await mountPattern(
+            element,
+            sub,
+            assets,
+            deployment,
+            device,
+            session,
+            connection,
+            report,
+            undefined,
+            { ...options, theme, onWithdrawn: reopen },
+          );
+          if (!active) {
+            // A fresh subscription the session asked for mounted instead,
+            // unless the element left the page.
+            if (!pattern && !element.isConnected) {
+              finish({
+                kind: "failed",
+                error: new Error("The element left the page"),
+              });
+            }
+            return;
+          }
+          if (done || ending) {
+            await active.close();
+            return;
+          }
+          if (theme !== openingTheme) active.setTheme(theme);
+          pattern = active;
+          watch(active, renewal);
+        } finally {
+          if (
+            pattern?.socket !== connection.socket &&
+            current?.connection === connection
+          ) {
+            current.retire();
+            current = undefined;
+          }
+        }
+      },
+      report,
+      queryOutcome(event) {
+        if (!current) throw new Error("Missing active pattern");
+        return current.connection.driver.queryOutcome(event);
+      },
+      send: (bytes) => pattern?.send(bytes) ?? false,
+      discard() {
+        release();
+        element.replaceChildren();
+      },
+      replace(build) {
+        finish({ kind: "update", build, journal, unconfirmed });
+      },
+      warn(actions, proceed) {
+        unconfirmed = actions;
+        proceed();
+      },
+    },
+  );
+  // The server ends a session at the expiry of the chain it opened with, so
+  // a renewal moves the view to a session under the new statement.
+  const stopRenewals = device.onRenewed(() => {
+    renewals++;
+    if (pattern && moving !== pattern && !done && !ending) move(pattern);
+  });
+  try {
+    await open();
+  } catch (error) {
+    // A session the server ended while opening reports through `ended`.
+    if (!ending) {
+      finish({ kind: "failed", error });
+      throw error;
+    }
+    await ended.promise;
+  }
+  return {
+    ended: ended.promise,
+    setTheme(next) {
+      theme = next;
+      pattern?.setTheme(next);
+    },
+    journal,
+    whenSettled: () =>
+      pattern?.whenSettled() ?? Promise.reject(new Error("Not mounted")),
+    async close() {
+      await finish({ kind: "closed" });
+    },
+  };
+}

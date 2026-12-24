@@ -6,8 +6,8 @@ stops it. Record how often the action occurs and who experiences the delay.
 
 Measure the [workload](BENCHMARKS.md) at a fixed revision, data size,
 viewer and durability setting. Track cold and warm samples separately.
-Compare the same action with the appropriate [target](../specs/compiled-row-runtime/01-targets-and-measurement.md)
-on the [reference machine](compiled-row-reference-machine.md).
+Compare the same action with the appropriate [target](../specs/runtime/01-targets-and-measurement.md)
+on the [reference machine](reference-machine.md).
 
 Separate compilation, server execution and commit, transport, client
 processing and rendering. Check overlapping phases before adding times.

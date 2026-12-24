@@ -1,5 +1,5 @@
 /**
- * Checks the compiled row sources against the pending ruling inventory.
+ * Checks the runtime sources against the pending ruling inventory.
  * `deno task check-ruling-markers --json` includes each site for owner review.
  * The inventory tracks coverage by requirement, not by implementation site.
  */
@@ -12,8 +12,8 @@ const roots = [
   "base/identity/src/",
   "runtime/core/",
   "runtime/client/",
-  "runtime/lib-shell/src/row/",
-  "runtime/shell/src/row/",
+  "runtime/lib-shell/src/",
+  "runtime/shell/src/",
   "base/pattern-language/",
 ];
 
@@ -30,7 +30,7 @@ interface Manifest {
 }
 
 // Pin the rows independently of the scan so deleting a last marker fails.
-// Sources: docs/specs/compiled-row-runtime/08-labels-and-policy.md (Rulings
+// Sources: docs/specs/runtime/08-labels-and-policy.md (Rulings
 // needed), modules 12 and 13, and the additional proposals in the contracts
 // snapshot at 8fb0510d0e50. The built set comes from the owner register in
 // docs/history/development/compiled-row-audit-wave46.md §3. Move an ID with its

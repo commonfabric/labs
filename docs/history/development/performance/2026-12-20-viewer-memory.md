@@ -14,7 +14,7 @@ Rust 1.93.0. A release build ran concurrently. These are local diagnostics.
 ## Additional bytes per viewer class
 
 Each entry divides the change across 16 additional classes by 16. All five
-runs met both [memory limits](../../../specs/compiled-row-runtime/01-targets-and-measurement.md#protocol-memory-and-wake-bounds).
+runs met both [memory limits](../../../specs/runtime/01-targets-and-measurement.md#protocol-memory-and-wake-bounds).
 The columns overlap and cannot be summed.
 
 | Sample | Space arena | Live Rust | Live SQLite | Process RSS |

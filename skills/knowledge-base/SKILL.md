@@ -11,8 +11,7 @@ Read these docs to orient yourself:
 
 1. **`docs/common/concepts/glossary.md`** - Terminology (pattern, instance,
    space, Spell, etc.)
-2. **`docs/specs/compiled-row-runtime/README.md`** - Runtime design and module
-   map
+2. **`docs/specs/runtime/README.md`** - Runtime design and module map
 3. **`AGENTS.md`** - Documentation reading list and codebase guidelines
 
 ## Source Hierarchy

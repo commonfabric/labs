@@ -1,4 +1,4 @@
-/** Headless Chrome smoke & screenshot runner for compiled-row evals. */
+/** Headless Chrome smoke & screenshot runner for pattern evals. */
 
 import { chromium, errors, type Page } from "playwright-core";
 
@@ -72,11 +72,10 @@ interface Interaction {
   guestMount?: { attached: number; loaded: number; detached: number };
 }
 
-const mainSelector = ".row-shell > main";
+const mainSelector = ".cf-shell > main";
 // The shell reports a refused subscription beside the shell before it
 // can mount a view. A rejected action appears inside the mounted main.
-const refusalSelector =
-  ".row-shell > main > [role=alert], body > .row-shell ~ p";
+const refusalSelector = ".cf-shell > main > [role=alert], body > .cf-shell ~ p";
 
 async function settle(page: Page) {
   if (await page.locator(refusalSelector).filter({ visible: true }).count()) {
@@ -649,7 +648,7 @@ async function main() {
         await page.goto(item.url, {
           waitUntil: "domcontentloaded",
         });
-        const keyInput = page.locator("body > dialog.row-auth").getByLabel(
+        const keyInput = page.locator("body > dialog.cf-shell-auth").getByLabel(
           "Identity key file",
           { exact: true },
         );

@@ -1,4 +1,4 @@
-//! Shared representation and identity primitives for compiled row plans.
+//! Shared representation and identity primitives for plans.
 
 #![forbid(unsafe_code)]
 

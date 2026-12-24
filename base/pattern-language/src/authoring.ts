@@ -1,4 +1,4 @@
-/** TypeScript authoring declarations and availability guards for compiled rows. */
+/** TypeScript authoring declarations and availability guards for patterns. */
 
 import type { JSXElement } from "@commonfabric/api";
 import type { Integrity } from "@commonfabric/api/cfc-authoring";

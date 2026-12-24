@@ -57,7 +57,7 @@ async function deploy(server: string, path: string) {
   const assets = Deno.env.get("ROW_ASSETS");
   const wasm = assets ? assets + "/commonfabric_core_wasm.wasm" : fromFileUrl(
     new URL(
-      "../../../core/target/row-assets/commonfabric_core_wasm.wasm",
+      "../../../core/target/shell-assets/commonfabric_core_wasm.wasm",
       import.meta.url,
     ),
   );

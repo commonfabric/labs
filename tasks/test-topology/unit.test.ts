@@ -89,9 +89,9 @@ describe("the workspace unit suites", () => {
       "./runtime/shell": {
         tasks: { test: "deno test test/*.test.ts" },
         files: [
-          "test/row-assets.test.ts",
-          "test/row-entry.test.ts",
-          "test/row-shell-browser.test.ts",
+          "test/shell-assets.test.ts",
+          "test/entry.test.ts",
+          "test/shell-browser.test.ts",
           "test/navigation.test.ts",
         ],
       },

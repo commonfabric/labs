@@ -46,13 +46,13 @@ const PARTS: readonly {
   {
     packageDir: "runtime/shell",
     tests: [
-      "runtime/shell/test/row-assets.test.ts",
-      "runtime/shell/test/row-auth-browser.test.ts",
-      "runtime/shell/test/row-entry.test.ts",
-      "runtime/shell/test/row-history-scrubber.test.ts",
-      "runtime/shell/test/row-host-browser.test.ts",
-      "runtime/shell/test/row-shell-browser.test.ts",
-      "runtime/shell/test/row-shell-live.test.ts",
+      "runtime/shell/test/shell-assets.test.ts",
+      "runtime/shell/test/auth-browser.test.ts",
+      "runtime/shell/test/entry.test.ts",
+      "runtime/shell/test/history-scrubber.test.ts",
+      "runtime/shell/test/host-browser.test.ts",
+      "runtime/shell/test/shell-browser.test.ts",
+      "runtime/shell/test/shell-live.test.ts",
     ],
   },
   {
@@ -80,8 +80,8 @@ const PARTS: readonly {
 
 /** The tests that drive the shell and its hosts in WebKit as well as Chrome. */
 const WEBKIT = [
-  "runtime/shell/test/row-entry.test.ts",
-  "runtime/shell/test/row-host-browser.test.ts",
+  "runtime/shell/test/entry.test.ts",
+  "runtime/shell/test/host-browser.test.ts",
 ];
 
 /**

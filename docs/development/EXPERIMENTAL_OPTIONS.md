@@ -11,7 +11,7 @@ Record its default, owner, purpose and the condition for removing it.
 
 ## Trusted action endorsement
 
-The compiled-row server owns `require_plan_endorsement` in `creation.json`.
+The server owns `require_plan_endorsement` in `creation.json`.
 The temporary default is `false`. A pattern can declare a trusted action on
 its own verified template. Set it to `true` to require deployment approval
 of the plan hash or the specific binding. Both modes require a signed
@@ -21,7 +21,7 @@ installed plans and their successors without a deployment allowlist.
 
 ## Recording what a delegate writes
 
-The compiled-row server owns `record_delegate_authors` in `creation.json`.
+The server owns `record_delegate_authors` in `creation.json`.
 The default is `false`. An agent's session acts for a person, and what it
 writes never carries that person's `AuthoredBy`. Set the flag to `true` to
 store an `AuthoredFor` claim that names the person and the agent on fields
@@ -30,7 +30,7 @@ that claim. A requirement for `authored-for` a person accepts `AuthoredBy`
 that person or a stored `AuthoredFor`, whatever the flag says. Turning the
 flag off again leaves stored claims in place, and they still meet such a
 requirement.
-[LABEL-112](../specs/compiled-row-runtime/08-labels-and-policy.md#the-acting-principal-and-evidence)
+[LABEL-112](../specs/runtime/08-labels-and-policy.md#the-acting-principal-and-evidence)
 states the rule. Remove the flag once every deployment stores the claim.
 
 ## FUSE mount cache tuning

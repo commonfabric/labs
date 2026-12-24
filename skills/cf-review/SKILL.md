@@ -326,8 +326,7 @@ file.
   `skills/writing-code/SKILL.md`
 - Comment style, `//` and JSDoc alike, file headers included:
   `docs/development/code-comment-style.md`
-- Compiler semantics: `docs/specs/compiled-row-runtime/03-compiler-and-plan.md`
+- Compiler semantics: `docs/specs/runtime/03-compiler-and-plan.md`
 - CFC and its specification: `docs/development/cfc-spec-correspondence.md`
-- Reactivity model:
-  `docs/specs/compiled-row-runtime/07-queries-views-and-rules.md`
+- Reactivity model: `docs/specs/runtime/07-queries-views-and-rules.md`
 - Debugging & gotchas: `docs/development/debugging/README.md`

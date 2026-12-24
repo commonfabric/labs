@@ -1,6 +1,6 @@
 # State inspector
 
-## Compiled row backups
+## Space backups
 
 From this package, run `deno task inspect summary /path/to/space.sqlite --json`
 on a checkpointed backup with its adjacent journals. The inspector checks the

@@ -1,4 +1,4 @@
-/** Compiled row sources and the keys used by historical compatibility records. */
+/** Pattern sources and the keys used by historical compatibility records. */
 
 import { exists } from "@std/fs/exists";
 import { walk } from "@std/fs/walk";

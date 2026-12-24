@@ -20,7 +20,7 @@ a record: archive it to `docs/history/plans/` following the procedure in
   ask a model about a draft without sharing it across tabs or saving it.
 - [Compiled-row cutover](compiled-row-cutover.md) tracks launch decisions,
   the Topics transfer and work to finish after the merge.
-- [Publish compiled patterns from main](compiled-row-index-publishing.md)
+- [Publish compiled patterns from main](pattern-index-publishing.md)
   tracks automatic repository publication after the runtime cutover.
 - [One session process for host applications](cf-session-host-client.md) extends
   `cf session` until the CFS daemon can use it in place of its own Rust client,

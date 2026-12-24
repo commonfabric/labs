@@ -56,7 +56,7 @@
     "check-ruling-markers": "deno run --allow-read --allow-run=git ./tasks/check-ruling-markers.ts",
     "check-host-boundary": "deno run --allow-read ./tasks/check-host-boundary.ts",
     "check-dependency-direction": "deno run --allow-read --allow-run=git ./tasks/check-dependency-direction.ts",
-    "row-assets": "deno run -A --frozen runtime/shell/scripts/row-assets.ts",
+    "shell-assets": "deno run -A --frozen runtime/shell/scripts/shell-assets.ts",
     "bench-patterns": "deno run -A --frozen runtime/client/scripts/bench-patterns.ts",
     "bench-row-demos": "deno run -A --frozen runtime/client/scripts/bench-demos.ts",
     "bench-server-guard": "deno run -A --frozen runtime/client/scripts/bench-server-guard.ts",

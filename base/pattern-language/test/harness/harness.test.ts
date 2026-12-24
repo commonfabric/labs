@@ -22,7 +22,7 @@ import { authoredSyntaxKinds, syntaxMatrix } from "./syntax-matrix.ts";
 
 /** The document whose standard library table lists what does not compile yet. */
 const languageDocument = new URL(
-  "../../../../docs/specs/compiled-row-runtime/02-pattern-language.md",
+  "../../../../docs/specs/runtime/02-pattern-language.md",
   import.meta.url,
 );
 

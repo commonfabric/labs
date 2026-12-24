@@ -121,7 +121,7 @@ export async function rowEntries(
   root: string,
 ): Promise<{ entries: RowEntry[]; tests: string[] }> {
   const { sources: files, tests } = await collectRowFiles(root);
-  if (!files.length) throw new Error("No compiled-row sources found");
+  if (!files.length) throw new Error("No pattern sources found");
   const modules = new Map<string, string[]>();
   const sources = new Set(files);
   const roots = new Set(files);
@@ -196,5 +196,5 @@ export async function checkRowPatterns(root = REPO_ROOT): Promise<string[]> {
 
 if (import.meta.main) {
   const entries = await checkRowPatterns();
-  console.log(`Checked ${entries.length} compiled-row entries.`);
+  console.log(`Checked ${entries.length} pattern entries.`);
 }

@@ -13,17 +13,17 @@ and branches), builds the tool for the one transition from today's runtime,
 and rewrites the patterns the owner chooses in the new language.
 
 Specification:
-[Lifecycle and migration](../../../specs/compiled-row-runtime/13-lifecycle-and-migration.md),
+[Lifecycle and migration](../../../specs/runtime/13-lifecycle-and-migration.md),
 and for M11.9
-[Releases and following](../../../specs/compiled-row-runtime/25-releases-and-following.md).
+[Releases and following](../../../specs/runtime/25-releases-and-following.md).
 
 Needs: [M7](m7-compiler.md) and [M8](m8-client.md). M11.7 also needs
 [M9](m9-effects-and-agents.md) for a pattern that fetches, calls a model,
 or runs an agent. Before M11.4 and M11.7 start, the owner gives the carry
 list and the list of patterns to rewrite
-([LIFE-29](../../../specs/compiled-row-runtime/13-lifecycle-and-migration.md#the-transition)).
+([LIFE-29](../../../specs/runtime/13-lifecycle-and-migration.md#the-transition)).
 Undo, recovery, and branch-local policy each have a row of
-[Rulings needed](../../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed)
+[Rulings needed](../../../specs/runtime/08-labels-and-policy.md#rulings-needed)
 with no ruling. Each is built as its row's requirement proposes, and each
 site is marked.
 
@@ -173,7 +173,7 @@ M11.1's parity harness and M11.6's skill exist.
   tools (C.12, C.13) and what they connect through. This package builds
   no tool.
 - **Read first.** Lifecycle and migration: "Tools", "Administration".
-  [Surfaces](../../../specs/compiled-row-runtime/24-surfaces.md).
+  [Surfaces](../../../specs/runtime/24-surfaces.md).
 - **Files owned.** The cases that run each tool against a transitioned
   copy, beside the transition tool's tests.
 - **Rules.** The transition tool sends `create` for each space it makes
@@ -254,7 +254,7 @@ M11.1's parity harness and M11.6's skill exist.
       space whose owner follows the lineage installs each later release
       whole, as one upgrade event that no session sends, with what it
       adds recorded. Each grant of
-      [the table of FOLLOW-36](../../../specs/compiled-row-runtime/25-releases-and-following.md#what-carries-to-a-successor)
+      [the table of FOLLOW-36](../../../specs/runtime/25-releases-and-following.md#what-carries-to-a-successor)
       carries to the successor as its row's check allows, and what
       FOLLOW-38 lists does not carry. A replacement map passes the grants
       of FOLLOW-58 to the pattern that replaces another.
@@ -287,7 +287,7 @@ M11.1's parity harness and M11.6's skill exist.
   deprecation, and the views and verbs (FOLLOW-45 to FOLLOW-52). The
   standing follow and the operator's command (FOLLOW-54, FOLLOW-55). The
   replacement map (FOLLOW-56 to FOLLOW-58). The rows of
-  [Rulings needed](../../../specs/compiled-row-runtime/25-releases-and-following.md#rulings-needed)
+  [Rulings needed](../../../specs/runtime/25-releases-and-following.md#rulings-needed)
   that the owner ruled are built as ruled and carry no marker: who
   records a follow (FOLLOW-10), a follow whose issuer left (FOLLOW-12),
   the acting principal (FOLLOW-27), whole installation (FOLLOW-32), the

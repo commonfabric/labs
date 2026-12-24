@@ -448,6 +448,15 @@ come up.
   them is about how many people a space has. As with spelling, an identifier
   named for shared spaces, `sharedSpaceCatalog` among them, keeps its name:
   changing it is a rename, not a word-choice fix.
+- **`the Common Fabric runtime`**, or `the runtime` for short, not `the compiled
+  row runtime` or `the row runtime`, for the Rust runtime in `runtime/core/`. Its
+  parts take no adjective either: the server, the shell, patterns, plans, and
+  the pattern language, not the compiled-row server or compiled row patterns.
+  The old names are kept for text that contrasts this runtime with the
+  Deno-based runtime it replaced. New files and identifiers follow the same
+  rule. `compiled-row-publish.yml` keeps its name, because the infra
+  repository's Watershed deployment finds that workflow's runs by its file
+  name.
 
 ## Code Design & Principles
 
@@ -1168,5 +1177,5 @@ If the new package needs registry dependencies, follow
 ### Running Integration Tests
 
 Run `deno task integration` or narrow the run to a package and file, for
-example `deno task integration shell row-shell-browser`. [Testing](TESTING.md)
+example `deno task integration shell shell-browser`. [Testing](TESTING.md)
 covers browser prerequisites, the Rust suites and pattern verification.

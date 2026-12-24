@@ -24,7 +24,7 @@ per-channel quotas before exposing an endpoint.
 
 Review the ingress decision under the [CFC procedure](../development/cfc-spec-correspondence.md).
 Specify how authorization survives a restart and how a writer loses access
-when a grant expires. Bind the operation to the [commit contract](../specs/compiled-row-runtime/06-store-and-commit.md).
+when a grant expires. Bind the operation to the [commit contract](../specs/runtime/06-store-and-commit.md).
 Decide whether transient delivery and the journal share a receipt.
 
 Test replay after a lost acknowledgment, concurrent submissions, malformed

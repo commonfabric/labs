@@ -4183,7 +4183,7 @@ async fn t_conn_13_one_form() {
     log.read_line(&mut line).unwrap();
     let addr: SocketAddr = line
         .trim()
-        .strip_prefix("Compiled-row server listening on ")
+        .strip_prefix("Common Fabric server listening on ")
         .unwrap_or_else(|| panic!("{line}"))
         .parse()
         .unwrap();
@@ -4420,7 +4420,7 @@ impl Binary {
         std::thread::spawn(move || std::io::copy(&mut stream, &mut std::io::stderr()));
         let addr = line
             .trim()
-            .strip_prefix("Compiled-row server listening on ")
+            .strip_prefix("Common Fabric server listening on ")
             .unwrap_or_else(|| panic!("{line}"))
             .parse()
             .unwrap();

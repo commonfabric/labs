@@ -61,8 +61,8 @@ An implementation profile owns:
 - experimental features and documented deviations;
 - test evidence for its conformance claims.
 
-The Rust [conformance statement](../compiled-row-runtime/conformance-statement.md)
-covers the compiled runtime. Loom maintains a separate
+The Rust [conformance statement](../runtime/conformance-statement.md)
+covers the runtime. Loom maintains a separate
 adapter document because its routing, mounts, brokers, and product rollout
 choices are not universal harness behavior.
 

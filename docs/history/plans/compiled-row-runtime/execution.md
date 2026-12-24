@@ -240,7 +240,7 @@ of the specification is named neither by a work package nor here.
 ## Figures
 
 Every figure follows the rules in
-[Targets and measurement](../../../specs/compiled-row-runtime/01-targets-and-measurement.md#how-a-figure-is-taken).
+[Targets and measurement](../../../specs/runtime/01-targets-and-measurement.md#how-a-figure-is-taken).
 In practice:
 
 1. A milestone's benchmarks belong to the measurement lane. They may be

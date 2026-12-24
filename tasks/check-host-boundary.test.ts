@@ -13,7 +13,7 @@ describe("check-host-boundary", () => {
   const server = "runtime/core/server/src/exec_core.rs";
   const client = "runtime/client/src/host/transport.ts";
 
-  it("checks the production sources in every compiled row package", () => {
+  it("checks the production sources in every runtime package", () => {
     const sources = new Map(hostSources());
     expect(checkHostBoundary(sources)).toBe(sources.size);
     const roots = new Set(

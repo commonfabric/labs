@@ -1,4 +1,4 @@
-//! Pure compiled-row operations and their explicit fuel charges.
+//! Pure operations and their explicit fuel charges.
 
 #![forbid(unsafe_code)]
 

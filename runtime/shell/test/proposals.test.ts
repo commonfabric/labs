@@ -2,10 +2,7 @@
 
 import { expect } from "@std/expect";
 
-import type {
-  DeviceConnection,
-  DeviceIdentity,
-} from "@commonfabric/lib-shell/row";
+import type { DeviceConnection, DeviceIdentity } from "@commonfabric/lib-shell";
 import {
   type Bytes,
   type EventMessage,
@@ -17,7 +14,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { RowUnavailable } from "../../client/src/driver/mod.ts";
 import { writeValue } from "../../client/src/protocol/outcome.ts";
-import { proposalsPanel } from "../src/row/proposals.ts";
+import { proposalsPanel } from "../src/proposals.ts";
 import { installGlobals } from "./browser-globals.ts";
 
 const lineage =

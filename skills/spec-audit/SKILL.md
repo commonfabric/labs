@@ -5,8 +5,8 @@ description: Verify compiled pattern documentation against the language, compile
 
 # Spec audit for the pattern compiler
 
-Start with `docs/specs/compiled-row-runtime/03-compiler-and-plan.md`. Compare
-the authoring declarations in `base/pattern-language/src/`, the compiler in
+Start with `docs/specs/runtime/03-compiler-and-plan.md`. Compare the authoring
+declarations in `base/pattern-language/src/`, the compiler in
 `runtime/core/compiler/` and the verifier in `runtime/core/verify/`. Trace a
 concrete example through compilation and verification. Check both the contracts
 and the tests that exercise their boundaries.

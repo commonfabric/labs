@@ -16,17 +16,17 @@ T-CLIENT-34
 T-CLIENT-35
 
 # Client and rendering: a parameter of the URL. Written with CLIENT-132 in
-# runtime/shell/test/row-shell-browser.test.ts, outside any package.
+# runtime/shell/test/shell-browser.test.ts, outside any package.
 T-CLIENT-36
 
 # Client and rendering: the shell's page policy (CLIENT-133). Written in
-# runtime/shell/test/row-entry.test.ts and row-host-browser.test.ts, outside
+# runtime/shell/test/entry.test.ts and host-browser.test.ts, outside
 # any package.
 T-CLIENT-37
 
 # Client and rendering: a long burst of events (CLIENT-136). Written in
 # runtime/client/src/host/pending-events.test.ts and
-# runtime/lib-shell/test/row-shell.test.ts, outside any package.
+# runtime/lib-shell/test/shell.test.ts, outside any package.
 T-CLIENT-38
 
 # Client and rendering: attribute lists. Its tests are in
@@ -66,7 +66,7 @@ T-XSPACE-19
 T-LABEL-44
 
 # Addresses: the two forms of a link's path (ADDR-21). Written in
-# runtime/client/src/address/address.test.ts, in the shell's row-shell tests
+# runtime/client/src/address/address.test.ts, in the shell's tests
 # and in server/tests/builds_assets.rs, outside any package.
 T-ADDR-11
 

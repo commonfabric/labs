@@ -104,7 +104,7 @@ Rust crate paths start at `runtime/core/`, `directory/` and `peers/` at
 ### B · Ordered replay still has an exception
 
 **Verified by inspection.**
-[LIFE-23](../../specs/compiled-row-runtime/13-lifecycle-and-migration.md) requires
+[LIFE-23](../../specs/runtime/13-lifecycle-and-migration.md) requires
 main-line replay in event order. The directory removes an instance from an
 in-memory set immediately, records provisional acceptance, and queues its ID.
 Saves and application events run inside the callback. The executor then commits
@@ -308,7 +308,7 @@ enforcement exited 1. Cargo, deduplication and final layout produced 1,174,978 /
 respectively. That is **133,332 gzip bytes over 250,000**. An owner hold leaves
 the job red. The engineering route is to reduce startup bytes and rerun the
 check. Any budget revision needs a formal decision based on cold-open data under
-[CORE-17](../../specs/compiled-row-runtime/04-core-execution.md).
+[CORE-17](../../specs/runtime/04-core-execution.md).
 
 **M10.6.** Run 16 used two test processes, a hand-built plan and nine repeats
 per cell. No SQLite flags were supplied. All times are reported medians in
@@ -333,7 +333,7 @@ stock binaries with calibrated RTT, matched floors and one-server M6 controls.
 Report first, changed and new-viewer reads at both sizes and separate compute
 from delay. At 50 ms RTT, require 55/90 ms median/p95 for cold views and 70/130
 ms for disk starts.
-[TGT-1, 6 and 7](../../specs/compiled-row-runtime/01-targets-and-measurement.md)
+[TGT-1, 6 and 7](../../specs/runtime/01-targets-and-measurement.md)
 require fresh work, at least 30 samples for a median and 300 for p95.
 
 **Two different 100-space tests.** Run 32, `directory_scale.rs:628–698`, times
@@ -346,7 +346,7 @@ hand-built, the OS page cache uncontrolled and the process reused within the
 sample set. The repeat measured **18.054/23.219 ms**, RSS 10,624 → 20,480 KiB
 (+9,856 KiB or 98.56 KiB per space). Both passed the test guard.
 
-The [target table](../../specs/compiled-row-runtime/01-targets-and-measurement.md)
+The [target table](../../specs/runtime/01-targets-and-measurement.md)
 at lines 79 and 87–88 assigns **15/40 ms** to waking one space and **40/100 ms**
 to reading summaries and labels from **all 100 in parallel**. Both single-wake
 medians exceed 15 ms. The endpoints and cold-start conditions differ, so the

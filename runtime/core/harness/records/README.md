@@ -4,8 +4,7 @@ The Rust types of everything the agent harness writes down or sends: every
 record of a run, every message of the control protocol, and every body of the
 external tools protocol. Each type has a JSON Schema, and the schemas are
 committed, so that a program in another language can read the records without
-this crate (RUN-17 in
-`docs/specs/compiled-row-runtime/28-harness-runs-and-records.md`).
+this crate (RUN-17 in `docs/specs/runtime/28-harness-runs-and-records.md`).
 
 ## What the crate holds
 
@@ -99,7 +98,7 @@ carries the known label in `ifc`. A complete label includes the verified prompt
 slots' influence in `integrity`. Only a direct command supplies command
 authority. An incomplete label has `complete: false` and no integrity evidence.
 The
-[conformance statement](../../../../docs/specs/compiled-row-runtime/conformance-statement.md#deviations-and-retirement)
+[conformance statement](../../../../docs/specs/runtime/conformance-statement.md#deviations-and-retirement)
 describes the host's obligations and the provisional gate.
 
 A profile holds the secret of a tool endpoint, written `{"value": "..."}`. A

@@ -147,7 +147,7 @@ held to the same standard.
   policies that govern continuous integration
 - [`features/`](features/README.md) — one document per feature, or per aspect
   of the runtime: how it behaves and what to know before changing it
-- [`specs/`](specs/README.md) — the [runtime](specs/compiled-row-runtime/README.md),
+- [`specs/`](specs/README.md) — the [runtime](specs/runtime/README.md),
   CFC, agent and product contracts, the filesystem and test infrastructure.
   The [cutover archive](history/INDEX.md#runtime-specifications-superseded-at-cutover)
   lists superseded runtime specifications

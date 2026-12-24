@@ -12,7 +12,7 @@ Subject: `runtime/cf-harness`, the packages beside it (`runtime/agent-runner`,
 Service (CFS, whose product is Loom and whose client is the Weaver) drives
 them. Each entry is one thing the harness does or one property of how it is
 built that modules 26 to 29 of
-[the compiled row runtime specification](../../../specs/compiled-row-runtime/README.md)
+[the compiled row runtime specification](../../../specs/runtime/README.md)
 had to cover.
 
 This ledger continues the numbering scheme of

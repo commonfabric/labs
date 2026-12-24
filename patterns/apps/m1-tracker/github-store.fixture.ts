@@ -1,5 +1,5 @@
 /**
- * Full-shape compiled-row fixture matching CFS's `cf-github-store` contract
+ * Full-shape fixture matching CFS's `cf-github-store` contract
  * (`available` + `pullRequestItems` singleton array projecting all 26
  * per-field `PerUser<Private<...>>` columns, plus `publish` and `unavailable`).
  * Using the full per-field projection keeps `labs` CI honest against the 4 MiB

@@ -150,7 +150,7 @@ impl Deployment {
         stderr.read_line(&mut line).unwrap();
         let addr = line
             .trim()
-            .strip_prefix("Compiled-row server listening on ")
+            .strip_prefix("Common Fabric server listening on ")
             .unwrap_or_else(|| panic!("startup: {line}"))
             .parse()
             .unwrap();

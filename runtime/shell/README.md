@@ -1,10 +1,10 @@
 # Browser shell
 
 Run `bin/cf dev` from the repository root to serve the application.
-`deno task row-assets` builds the assets for the server. The entry point in
-[src/row/entry.ts](src/row/entry.ts) starts the row shell. The
-[browser test](test/row-shell-browser.test.ts) exercises device linking, an
-action and a reload against a local server.
+`deno task shell-assets` builds the assets for the server. The entry point in
+[src/entry.ts](src/entry.ts) starts the shell. The
+[browser test](test/shell-browser.test.ts) exercises device linking, an action
+and a reload against a local server.
 
 If you reload while linking a device, Home may have recorded its delegation
 before the browser received the receipt. When Home reports a duplicate ID, the
@@ -57,7 +57,7 @@ frame inside the document the server serves at `/.guest`, because a guest
 embedded directly would run under the shell's policy, which refuses its script.
 A proxy in front of the server must pass `/.guest` through and keep the
 `Content-Security-Policy` header of both documents. The
-[entry test](test/row-entry.test.ts) injects scripts into the page, and the host
+[entry test](test/entry.test.ts) injects scripts into the page, and the host
 browser test draws a guest in the shell.
 
 A host that serves the build from its own origin imports the build's main
@@ -71,5 +71,5 @@ serves nothing untrusted from it. `mountAddress` embeds a guest frame in the
 host's page directly, so the host sets its own policy, which the guest also runs
 under. State `frame-src 'none'`, and admit inline scripts: a `script-src`, or a
 `default-src` where the policy has no `script-src`, otherwise refuses the
-guest's script. The [host browser test](test/row-host-browser.test.ts) runs a
-host page on another origin than the server.
+guest's script. The [host browser test](test/host-browser.test.ts) runs a host
+page on another origin than the server.

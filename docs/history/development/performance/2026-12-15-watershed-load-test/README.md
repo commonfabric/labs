@@ -273,7 +273,7 @@ long-lived store is represented.
   wrote.
 
 These are short capacity probes on this host. The
-[measurement specification](../../../../specs/compiled-row-runtime/01-targets-and-measurement.md)
+[measurement specification](../../../../specs/runtime/01-targets-and-measurement.md)
 requires at least 300 samples for p95 and 30 for a median. Smaller samples are
 exploratory order statistics only. Percentiles use nearest rank. Peers of a
 single commit share work, so their samples are correlated. The sweeps were not

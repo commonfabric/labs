@@ -66,6 +66,6 @@ A conformance statement MUST include:
 
 ## Rust implementation
 
-See the [conformance statement](../compiled-row-runtime/conformance-statement.md)
+See the [conformance statement](../runtime/conformance-statement.md)
 and the [scenario kit](../../../runtime/core/harness/kit/README.md) for the
 claims, evidence and remaining deviations.

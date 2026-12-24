@@ -13,7 +13,7 @@ compiled views, bindings for the existing components, pending events for
 every handler, the chosen first screen, trusted actions, and guest frames.
 
 Specification:
-[Client and rendering](../../../specs/compiled-row-runtime/09-client-and-rendering.md).
+[Client and rendering](../../../specs/runtime/09-client-and-rendering.md).
 
 Needs: [M7](m7-compiler.md) for compiled views. The protocol and the
 pending-event work can start after Gate A.
@@ -116,7 +116,7 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
   for the store, and M4 for maintained views. The rulings on verifying a
   trusted action, on
   gesture evidence, and on the check in the browser are in
-  [Rulings needed](../../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
+  [Rulings needed](../../../specs/runtime/08-labels-and-policy.md#rulings-needed).
 - **Read first.** Client and rendering: "Trusted actions". Labels and
   policy: LABEL-25 to LABEL-28.
 - **Files owned.** `runtime/client/src/trusted/`, the matching checks
@@ -181,7 +181,7 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 ### M8.10 The chat extensions in browsers
 
 - [ ] **Goal.** Every scenario and every condition of
-      [the chat extensions workload](../../../specs/compiled-row-runtime/16-chat-extensions-workload.md)
+      [the chat extensions workload](../../../specs/runtime/16-chat-extensions-workload.md)
       passing in browsers, on plans compiled from source.
 - **Needs.** M8.2 to M8.6 and M8.9, [M7.9](m7-compiler.md), and
   [M5.14](m5-rows-and-composition.md). The suite uses templates, pending
@@ -296,7 +296,7 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 - M8.13 is merged with T-CLIENT-16, T-CLIENT-29, and T-CLIENT-30 passing.
 - M8.14 is merged with T-CLIENT-31 and T-LABEL-42 passing.
 - The three end-to-end rows of
-  [the mixed-kind targets](../../../specs/compiled-row-runtime/01-targets-and-measurement.md#mixed-kind-targets)
+  [the mixed-kind targets](../../../specs/runtime/01-targets-and-measurement.md#mixed-kind-targets)
   hold in browsers on the mixed list and the mixed board. These two run
   from the hand-written plans of [M5.10](m5-rows-and-composition.md),
   because their member plans are generated and the language lane writes

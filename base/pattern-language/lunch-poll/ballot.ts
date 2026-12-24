@@ -1,6 +1,6 @@
 /** Shared ballot, roster policy, host actions, and session drafts. */
 
-// deno-lint-ignore cf-package/no-self-import -- Use the public compiled row authoring surface.
+// deno-lint-ignore cf-package/no-self-import -- Use the public pattern authoring surface.
 import {
   type AuthoredByCurrentUser,
   type Confidential,

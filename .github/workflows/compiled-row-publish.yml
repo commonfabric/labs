@@ -71,7 +71,7 @@ jobs:
       - &assets
         name: 🏗️ Build the browser assets
         timeout-minutes: *work-timeout
-        run: deno task row-assets
+        run: deno task shell-assets
 
       - &build-cf
         name: 🏗️ Build cf with the browser build embedded
@@ -207,10 +207,10 @@ jobs:
         timeout-minutes: *work-timeout
         run: |
           deno test -A --frozen --shuffle=$(deno task -q test-seed) \
-            runtime/shell/test/row-shell-browser.test.ts \
-            runtime/shell/test/row-host-browser.test.ts \
-            runtime/shell/test/row-assets.test.ts \
-            runtime/shell/test/row-entry.test.ts
+            runtime/shell/test/shell-browser.test.ts \
+            runtime/shell/test/host-browser.test.ts \
+            runtime/shell/test/shell-assets.test.ts \
+            runtime/shell/test/entry.test.ts
 
   # Only this job can mint a token: the jobs that compile and run the source
   # have none.

@@ -213,7 +213,7 @@ def main(root=Path(__file__).resolve().parents[2]):
     """Exit unsuccessfully with diagnostics if either side omits a test."""
     errors = []
     try:
-        catalog = catalog_tests(root / "docs/specs/compiled-row-runtime", errors)
+        catalog = catalog_tests(root / "docs/specs/runtime", errors)
         assignments = assigned_tests(root, errors)
         unscheduled = unscheduled_tests(root, errors)
     except (OSError, ValueError) as error:

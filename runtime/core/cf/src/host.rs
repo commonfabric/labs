@@ -251,11 +251,11 @@ pub async fn dev(cli: &Cli, args: &Dev) -> Result<Value> {
                 .map(Path::to_owned)
         })
         .ok_or_else(|| usage("Run dev from a labs checkout"))?;
-    let assets = root.join("runtime/core/target/row-assets");
+    let assets = root.join("runtime/core/target/shell-assets");
     if stale(&root, &assets)?
         && !Command::new("deno")
             .current_dir(&root)
-            .args(["task", "row-assets"])
+            .args(["task", "shell-assets"])
             .status()?
             .success()
     {

@@ -12,7 +12,7 @@ decision. The [specification and plan changes](#changes-this-asks-of-the-specifi
 below identify the governing decisions, requirements and work packages.
 
 This proposal says in what form a person starts an instance of
-[the runtime](../../../specs/compiled-row-runtime/README.md) from
+[the runtime](../../../specs/runtime/README.md) from
 this repository: which programs exist, how the browser's files are built and
 served, what one command a developer types, what a deployment installs, what a
 first run sets up, how the agent harness is pointed at a server, and which
@@ -53,7 +53,7 @@ that document.
 ## The programs
 
 The command line, server host and isolated compiler share the `cf`
-executable ([SERVER-51](../../../specs/compiled-row-runtime/11-server-host.md#compiling)).
+executable ([SERVER-51](../../../specs/runtime/11-server-host.md#compiling)).
 The compiler still runs in a separate process in isolated mode.
 
 | Option | Cost |
@@ -64,7 +64,7 @@ The compiler still runs in a separate process in isolated mode.
 **Pick: one binary.** The command line already links the store, the executor,
 and the compiler, because `cf test` runs a pattern's tests in its own
 process
-([LIFE-78](../../../specs/compiled-row-runtime/13-lifecycle-and-migration.md#pattern-tests)),
+([LIFE-78](../../../specs/runtime/13-lifecycle-and-migration.md#pattern-tests)),
 so the server host adds little to it. The compile worker stays a child
 process that is started with an empty environment and denied the file system
 and the network, as SERVER-51 requires. What changes is which file the server
@@ -96,7 +96,7 @@ directory it is given. A build with the cargo feature for it embeds that
 directory, and at start it copies the embedded build into the data directory
 beside the builds already there, so a build stays served for the session
 lifetime after a newer one replaces it
-([CONN-20](../../../specs/compiled-row-runtime/17-connection-and-compatibility.md#builds-and-assets)).
+([CONN-20](../../../specs/runtime/17-connection-and-compatibility.md#builds-and-assets)).
 A deployment then installs one file. The deployment of the runtime being
 replaced works the same way: its server binary embeds the shell.
 
@@ -177,7 +177,7 @@ A deployment installs:
   runtime being replaced
 - a data directory
 - a configuration file, with an override per setting from the environment
-  ([SERVER-42](../../../specs/compiled-row-runtime/11-server-host.md#configuration-deployment-and-backup))
+  ([SERVER-42](../../../specs/runtime/11-server-host.md#configuration-deployment-and-backup))
 - the deployment's seed, as a file that the configuration names and that the
   deployment mounts as a secret
 
@@ -186,20 +186,20 @@ authority that clients use. The process manager reads `/health`.
 
 `cf init` is run once per deployment, by the operator. It is not a step of
 `serve`: a server that lacks its signing key does not start
-([CONN-23](../../../specs/compiled-row-runtime/17-connection-and-compatibility.md#the-server-description)).
+([CONN-23](../../../specs/runtime/17-connection-and-compatibility.md#the-server-description)).
 
 ## First run
 
 | What | Who makes it | How |
 | --- | --- | --- |
 | The deployment's seed | The operator | `cf init` |
-| The creation policy, which bounds who creates a space ([SPACE-5](../../../specs/compiled-row-runtime/21-spaces-and-membership.md#what-a-space-is)) | The operator | `cf init`, then the configuration |
+| The creation policy, which bounds who creates a space ([SPACE-5](../../../specs/runtime/21-spaces-and-membership.md#what-a-space-is)) | The operator | `cf init`, then the configuration |
 | A person's key | The person | `cf keygen`, or the shell's sign-in |
 | A person's home space and its root instance | The person, on a session | `cf home setup`, or the shell at first sign-in |
 | Any other space and instance | A member, on a session | `cf create`, `save`, `instantiate` |
 
 The server creates no home space and makes no root instance
-([SERVER-56](../../../specs/compiled-row-runtime/11-server-host.md#compiling)),
+([SERVER-56](../../../specs/runtime/11-server-host.md#compiling)),
 and its configuration names no owner, no space, and no plan (CONN-23). So
 setting up a home is a client's work. `cf home setup ENTRY` does, as the
 person, the steps the record ran by hand: compile the entry to learn its
@@ -208,16 +208,16 @@ bundle, and make the root instance.
 
 The shell offers no development signer. A page that ships with the runtime
 authenticates the way the product does
-([CLIENT-13](../../../specs/compiled-row-runtime/09-client-and-rendering.md)),
+([CLIENT-13](../../../specs/runtime/09-client-and-rendering.md)),
 so a developer signs in with the key file that `dev` printed.
 
 ## The agent harness
 
 The agent harness is a row client with a key of its own, which acts for a
 person under a delegation
-([the agent harness](../../../specs/compiled-row-runtime/24-surfaces.md#the-agent-harness)).
+([the agent harness](../../../specs/runtime/24-surfaces.md#the-agent-harness)).
 It is a binary in Rust, `cf-harness`, on the engine's client library
-([module 26](../../../specs/compiled-row-runtime/26-agent-harness.md), D48).
+([module 26](../../../specs/runtime/26-agent-harness.md), D48).
 
 For a local session, start `bin/cf dev --agent` and use the printed
 `CF_HARNESS_FABRIC_*` exports in the agent's environment. Keep the person's
@@ -329,8 +329,8 @@ over its size ceiling when `wasm-opt` is not installed.
 
 ## Changes this asks of the specification and the plan
 
-The [decision register](../../../specs/compiled-row-runtime/decisions.md)
-and [overview](../../../specs/compiled-row-runtime/README.md#decisions) distinguish
+The [decision register](../../../specs/runtime/decisions.md)
+and [overview](../../../specs/runtime/README.md#decisions) distinguish
 the owner's rulings from the proposals. The launch path relies on these
 changes.
 
@@ -351,11 +351,11 @@ changes.
 - **CORE-18 and [M8](m8-client.md#gate).** A deployment may pin the
   browser build by embedding it in the server binary in continuous
   integration.
-- **[Module 24](../../../specs/compiled-row-runtime/24-surfaces.md#the-agent-harness).**
+- **[Module 24](../../../specs/runtime/24-surfaces.md#the-agent-harness).**
   The harness selects the client by address and pins the deployment.
 - **[C.16](contracts-lane.md#c16-the-agent-harness).** The ordinary model
   loop runs on a row session through the Fabric provider.
 - **[M12](m12-cutover.md#m125-removal).** The command, wrapper, settings,
   state directory, routes and pattern tree change names together.
-- **[Module 11](../../../specs/compiled-row-runtime/11-server-host.md#open-questions).**
+- **[Module 11](../../../specs/runtime/11-server-host.md#open-questions).**
   D15 settles the server process. The first release's endpoints remain open.

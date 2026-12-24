@@ -11,7 +11,7 @@ through the wrapper to see the checkout.
 Run `cf dev` through the installed wrapper or `bin/cf dev` from the repository root. Open
 <http://127.0.0.1:8090/> and choose `~/.cf/dev.key` to sign in. The shell
 has no built-in signer. The command builds missing or stale browser assets
-with `deno task row-assets`. The running server, client and browser need no
+with `deno task shell-assets`. The running server, client and browser need no
 Deno process. Press Ctrl-C to shut down.
 
 Use `--port PORT`, `--dir DIR`, `--key FILE` or `--home-entry PATH` to change
@@ -42,7 +42,7 @@ a new key. The command also stops if it cannot read `agent.link`.
 
 For a standalone deployment, see [the server guide](../../runtime/core/server/README.md).
 Run `cf init DIR --creator-key FILE` once and `cf serve DIR` with a
-release containing embedded assets, or pass `--assets runtime/core/target/row-assets`
+release containing embedded assets, or pass `--assets runtime/core/target/shell-assets`
 to serve a local build. In another terminal, select the authorized key and run
 
 ```sh
@@ -183,7 +183,7 @@ allows imports from `patterns/system/fabrifile`. The paths still select
 the tests. Each selected file and its local imports must resolve inside
 the root, including through symbolic links.
 
-See [Testing a compiled row pattern](pattern-tests.md) for a runnable example,
+See [Testing a pattern](pattern-tests.md) for a runnable example,
 the step functions, and how to reproduce failures.
 
 ## Connect and save a pattern
@@ -456,7 +456,7 @@ cf read "$app/count"
 ## Releases and following
 
 These commands require a deployment that exposes the
-[release and follow interface](../specs/compiled-row-runtime/25-releases-and-following.md).
+[release and follow interface](../specs/runtime/25-releases-and-following.md).
 A missing export returns `not-found`.
 
 ### Publish from the source space

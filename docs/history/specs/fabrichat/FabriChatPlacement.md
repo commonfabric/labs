@@ -54,7 +54,7 @@ treat the container as admitting others.
 - `[VIEWS]`: a `chat` group, the placement's whole data face:
   - `state`: `"member"` (the room space admits the viewer, at any level),
     `"not-member"`, `"deleted"` (the room's space is
-    [deleted](../../../specs/compiled-row-runtime/21-spaces-and-membership.md#the-end-of-a-space), so no one can
+    [deleted](../../../specs/runtime/21-spaces-and-membership.md#the-end-of-a-space), so no one can
     read it again, and every fact read through it is empty), or
     `"unavailable"` (the room can't be read right now). `spaceDeleted(room)` is
     read first, and `true` makes the state `"deleted"` whatever the viewer's

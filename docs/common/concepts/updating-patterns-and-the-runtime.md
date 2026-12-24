@@ -182,7 +182,7 @@ Find the first row that describes the change.
 A browser updates its Unicode tables and time zones without asking the author
 of any page. The same holds here. These versions belong to the build of the
 core and are not part of a plan's execution profile
-([CORE-113](../../specs/compiled-row-runtime/04-core-execution.md#the-executor)).
+([CORE-113](../../specs/runtime/04-core-execution.md#the-executor)).
 The plan, its hash, its signed releases, and its follows all stay as they are.
 
 Do these things in the change that updates the data:
@@ -242,12 +242,12 @@ Before the server can recompile on its own, these questions need an answer:
 
 ## Where the rules are
 
-- [Lifecycle and migration](../../specs/compiled-row-runtime/13-lifecycle-and-migration.md):
+- [Lifecycle and migration](../../specs/runtime/13-lifecycle-and-migration.md):
   saving, runtime updates (LIFE-90 to LIFE-93), what an upgrade keeps, and when
   it is refused.
-- [Releases and following](../../specs/compiled-row-runtime/25-releases-and-following.md):
+- [Releases and following](../../specs/runtime/25-releases-and-following.md):
   how a publisher's later versions reach a space.
-- [Core execution](../../specs/compiled-row-runtime/04-core-execution.md): the
+- [Core execution](../../specs/runtime/04-core-execution.md): the
   execution profile and the data a core is built with.
 - [Using cf](../../development/cf.md): the commands for saving, checking,
   publishing, and following.

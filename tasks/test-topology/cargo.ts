@@ -400,7 +400,7 @@ export async function compilerSources(root: string): Promise<string[]> {
 const PYTHON_CHECKS: readonly Check[] = [
   inCore("test-catalog", "gate", ["python3", "-B", "check-test-catalog.py"], [
     `${CORE}/check-test-catalog.py`,
-    "docs/specs/compiled-row-runtime/",
+    "docs/specs/runtime/",
     `${CORE}/**/*.rs`,
   ]),
   inCore(

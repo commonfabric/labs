@@ -29,7 +29,7 @@ The Rapids job declares GitHub's `toolshed` environment, which holds
 production job downloads the selected commit's artifacts itself and fails with
 a message naming that commit if they are absent.
 
-## Fetch a compiled row CLI by commit
+## Fetch the CLI by commit
 
 `compiled-row-publish.yml` publishes `cf` for Linux x86-64 and
 `cf-macos-arm64` for Apple silicon from `main`. After a successful
@@ -353,4 +353,4 @@ The [publication workflow](../../.github/workflows/compiled-row-publish.yml)
 builds the browser assets and compiles `commonfabric-core-cf` with
 `embed-assets`. Verify the downloaded commit and binary digest before
 starting the server. A local checkout can serve assets from a directory
-with `cf serve DIR --assets runtime/core/target/row-assets`.
+with `cf serve DIR --assets runtime/core/target/shell-assets`.

@@ -126,7 +126,7 @@ macro_rules! rejections {
                 }
             }
             full {
-                /// The rule that prevented admission of a compiled-row plan.
+                /// The rule that prevented admission of a plan.
                 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
                 pub enum PlanRejection {
                     $($variant $(($($field),+))?,)*
@@ -251,7 +251,7 @@ impl From<CodecError> for PlanRejection {
 
 impl fmt::Display for PlanRejection {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "Compiled-row plan rejected ({self:?})")
+        write!(formatter, "Plan rejected ({self:?})")
     }
 }
 

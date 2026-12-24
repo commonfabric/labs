@@ -116,7 +116,7 @@ impl BatchDelivery {
     }
 }
 
-/// A trusted compiled-row execution adapter for one space.
+/// A trusted execution adapter for one space.
 pub trait SpaceCore {
     /// Supplies the verified installation and trusted runtime for a bound space.
     fn effects(&mut self) -> Option<(&mut ExecSpaceCore, &Registry, &tokio::runtime::Handle)> {

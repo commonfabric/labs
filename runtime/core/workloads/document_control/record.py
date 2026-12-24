@@ -363,7 +363,7 @@ establish about the engine. The budgets remain unchanged.
   speedups (document time divided by indexed time, calculated before rounding).
   A ratio below 1 means the document arm was faster. A dash means missing data
   or a zero denominator at timer resolution. Excess gives the amount over
-  the [target](../specs/compiled-row-runtime/01-targets-and-measurement.md)
+  the [target](../specs/runtime/01-targets-and-measurement.md)
   in each percentile, with no tolerance.
 - The M0 column adds the measured component percentiles using the floor
   formulas in the plan. The sums serve as reference costs only. Five cross-server

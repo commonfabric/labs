@@ -131,7 +131,7 @@ export async function packagedAssets(out: string): Promise<string> {
       "--frozen",
       "--lock",
       lock,
-      "runtime/shell/scripts/row-assets.ts",
+      "runtime/shell/scripts/shell-assets.ts",
       "--out",
       out,
     ],
@@ -216,7 +216,7 @@ export async function withServer(
       write(chunk) {
         log += chunk;
         const match =
-          /(?:Row shell|Compiled-row server) listening on (127\.0\.0\.1:\d+)\n/
+          /(?:Shell|Common Fabric server) listening on (127\.0\.0\.1:\d+)\n/
             .exec(
               log,
             );

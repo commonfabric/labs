@@ -848,7 +848,7 @@ longer one ends the event. Split it first, for example by lines with
 `Math.exp`, `Math.log`, `Math.pow` and `Math.hypot` give the same digits on every
 device. The last digit can differ from the one that a browser gives.
 
-The [standard library table](../../specs/compiled-row-runtime/02-pattern-language.md#the-standard-library)
+The [standard library table](../../specs/runtime/02-pattern-language.md#the-standard-library)
 lists the methods of texts, numbers, arrays and records, and which of them the
 compiler still refuses.
 
@@ -1106,16 +1106,16 @@ unambiguously, so use distinct interfaces for separate collections.
 Omit `Default` inside `Presence<T>` when publishing should require an explicit
 action. With `Default`, the session automatically publishes the default value
 when it first reads the room
-([LANG-131](../../specs/compiled-row-runtime/02-pattern-language.md#declarations-by-type)).
+([LANG-131](../../specs/runtime/02-pattern-language.md#declarations-by-type)).
 The [live status example](../../../patterns/examples/presence-status/main.tsx)
 shows one entry per session, including separate tabs of the same principal.
 In `cf test`, publishing renews the session's one-hour presence lease.
 Use `wait({ hours: 1 })` to expire idle entries.
 
 **Browser limitation for live joins.**
-[LANG-132](../../specs/compiled-row-runtime/02-pattern-language.md#declarations-by-type)
+[LANG-132](../../specs/runtime/02-pattern-language.md#declarations-by-type)
 calls for the browser to join live entries with stored rows.
-[CLIENT-97](../../specs/compiled-row-runtime/09-client-and-rendering.md#presence)
+[CLIENT-97](../../specs/runtime/09-client-and-rendering.md#presence)
 requires stored rows and writes to survive a presence relay failure. A
 different problem arises when the browser receives a valid live entry
 but only a checked projection of the stored data. The projection for an
@@ -1131,7 +1131,7 @@ is visible and again after it leaves.
 
 **Browser limitation for shared editors in a shown instance.**
 A page can show another instance whose view has a
-[shared editor](../../specs/compiled-row-runtime/02-pattern-language.md#views),
+[shared editor](../../specs/runtime/02-pattern-language.md#views),
 `<cf-code-editor $value={note.body} />`. The page shows its text, but a person
 cannot change it there, and the editor says so. The address of an editor does
 not name an instance, so the server could store the change in a field of the
@@ -1146,7 +1146,7 @@ other pages show the instance.
 
 **Browser limitation for wishes in a part.**
 A part that a page applies can declare a
-[wish](../../specs/compiled-row-runtime/02-pattern-language.md#composition)
+[wish](../../specs/runtime/02-pattern-language.md#composition)
 itself. The server resolves it and composes the page. A wish does not make the
 server compose a page that has, at any depth, a part with a field of its own.
 Such a field is `PerSession` or `PerUser` or has a default, and the page does
@@ -1634,12 +1634,12 @@ shown to the reviewer. Neither authorizes new readers.
 
 If only the bakers may read the saved copy, keep that restriction on the
 reviewed copy too. With `UserRole<"bakers">` as the sole reader clause,
-the compiled language has no rule that releases the copy to everyone on
+the pattern language has no rule that releases the copy to everyone on
 a signed click. A [module policy](../../../runtime/core/compiler/README.md#module-exchange-declarations)
 can satisfy its own clause. It cannot remove the bakers' clause.
 Making the draft public and hiding it in the view leaves it unprotected.
 
-The compiler [checks handler flows](../../specs/compiled-row-runtime/03-compiler-and-plan.md#static-flow-checking)
+The compiler [checks handler flows](../../specs/runtime/03-compiler-and-plan.md#static-flow-checking)
 by default. If the compiler can establish that a write fails on every path
 to it, it reports a `D18` error. A refusal on some paths can produce a
 notice. If a decision depends on a roster, the pattern can compile
@@ -1712,7 +1712,7 @@ A handler that calls another space makes that one call and can change
 `PerSession` state, such as clearing a draft. It cannot write anything else
 yet.
 
-[XSPACE-67 to XSPACE-70](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md#writes-across-spaces)
+[XSPACE-67 to XSPACE-70](../../specs/runtime/12-across-spaces-and-servers.md#writes-across-spaces)
 say how labels cross and which calls the runtime does not support yet, such as
 several calls in one handler and calls to a space on another server.
 

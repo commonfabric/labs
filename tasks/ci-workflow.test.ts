@@ -157,8 +157,8 @@ test("cache-only binary builders install their entrypoint graphs", async () => {
     new URL("../.github/actions/deno-install/action.yml", import.meta.url),
   );
   const expectedEntrypoints = [
-    "runtime/shell/scripts/row-assets.ts",
-    "runtime/shell/src/row/start.ts",
+    "runtime/shell/scripts/shell-assets.ts",
+    "runtime/shell/src/start.ts",
     "runtime/client/src/worker/core-worker.ts",
   ];
   const listedEntrypoints = installAction.match(
@@ -1842,7 +1842,7 @@ test("the Dashboard workflow records no tests", async () => {
   );
 });
 
-test("compiled row releases pin both binaries while Watershed consumes Linux", async () => {
+test("runtime releases pin both binaries while Watershed consumes Linux", async () => {
   const release = await parsedWorkflow("compiled-row-publish.yml");
   const { build, publish, "build-macos-arm64": mac } = release.jobs;
   assertEquals((release.on.push as { branches: string[] }).branches, [
@@ -1873,7 +1873,7 @@ test("compiled row releases pin both binaries while Watershed consumes Linux", a
     const commands = job.steps!.map((step) => step.run).join("\n");
     for (
       const command of [
-        "deno task row-assets",
+        "deno task shell-assets",
         "cargo build --locked --release -p commonfabric-core-cf --features embed-assets",
         "SOURCE_COMMIT",
         "shasum -a 256 cf",
@@ -2004,7 +2004,7 @@ test("the Topics engine is timed on the machine that the charted report describe
   // Without a condition, a failed measurement uploads and charts nothing.
   const [upload, report] = steps.slice(measurement + 1);
   assertEquals([upload.if, report.if], [undefined, undefined]);
-  assertEquals(upload.with?.name, "compiled-row-bench-results");
+  assertEquals(upload.with?.name, "runtime-bench-results");
   assertStringIncludes(
     report.run!,
     'add-topics-engine-benchmarks.ts \\\n  "$RUNNER_TEMP/topics-figures.jsonl" ' +

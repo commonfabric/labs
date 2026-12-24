@@ -1312,7 +1312,7 @@ pub async fn serve(
         .fallback(build_asset)
         .layer(middleware::from_fn_with_state(state.clone(), cross_origin))
         .with_state(state.clone());
-    eprintln!("Compiled-row server listening on {}", state.address);
+    eprintln!("Common Fabric server listening on {}", state.address);
     if let Some(interconnect) = interconnect {
         eprintln!(
             "Accepting routers on {}",
@@ -2292,7 +2292,7 @@ pub(crate) fn publish_embedded(dir: &std::path::Path) -> HostResult<()> {
     macro_rules! embed {
         ($($name:literal),+) => {
             $(
-                let bytes = include_bytes!(concat!("../../target/row-assets/", $name));
+                let bytes = include_bytes!(concat!("../../target/shell-assets/", $name));
                 publish(&dir.join("assets").join(digest(bytes)).join($name), bytes)?;
                 publish(&dir.join($name), bytes)?;
             )+

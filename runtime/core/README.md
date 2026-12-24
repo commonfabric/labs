@@ -1,4 +1,4 @@
-# Compiled row core checks and floors
+# Runtime core checks and floors
 
 Run the core checks from this directory. Cargo reads the Rust pin, components,
 and Wasm target from `rust-toolchain.toml`. The Wasm test runner uses Node.
@@ -13,7 +13,7 @@ python3 -B check-test-catalog.py
 python3 -B -m unittest test_results.py floors/test_check_test_catalog.py
 ```
 
-The catalog checks definitions, references, and ownership for the compiled row
+The catalog checks definitions, references, and ownership for the runtime
 specification. It reads test IDs from work packages and the execution plan's
 assignment table. For tests described only in prose,
 `floors/catalog-assignments.txt` lists the test ID and its work packages.

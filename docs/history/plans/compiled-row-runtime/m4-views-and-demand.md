@@ -14,7 +14,7 @@ that starts and stops work, parking with nothing kept in memory, and text
 and vector search over indexes in the space's file.
 
 Workloads: "A board" and "Server operations" in
-[Targets and measurement](../../../specs/compiled-row-runtime/01-targets-and-measurement.md#workloads):
+[Targets and measurement](../../../specs/runtime/01-targets-and-measurement.md#workloads):
 creating a topic and loading a Topics board at 100, 1,000, and 10,000
 topics, with a private backlink and two concurrent creates, with a plan
 written by hand; one benchmark per row of the server tables within one
@@ -22,8 +22,8 @@ space; and "A search", over the same topics at 10,000 and 100,000, with
 vectors given as values until M9 adds the embedding sink.
 
 Specification:
-[Queries, views, and rules](../../../specs/compiled-row-runtime/07-queries-views-and-rules.md)
-and [Search](../../../specs/compiled-row-runtime/15-search.md).
+[Queries, views, and rules](../../../specs/runtime/07-queries-views-and-rules.md)
+and [Search](../../../specs/runtime/15-search.md).
 
 Needs: [M3](m3-one-vote.md).
 
@@ -57,7 +57,7 @@ answers differently.
 ### M4.1 The harness covers views
 
 - [ ] **Goal.** The recomputation test of
-      [Verification](../../../specs/compiled-row-runtime/14-verification.md)
+      [Verification](../../../specs/runtime/14-verification.md)
       runs for any view in a plan: after every event of a generated
       sequence, the view's rows, order, labels, and refusals equal the
       recomputing evaluator's, for every viewer class (T-VIEW-1).
@@ -101,7 +101,7 @@ answers differently.
       the same kind of full index. A commit updates the derived rows of the
       groups it touched, in the same transaction.
 - **Read first.** Queries, views, and rules: derived relations, aggregates.
-  [Labels and policy](../../../specs/compiled-row-runtime/08-labels-and-policy.md):
+  [Labels and policy](../../../specs/runtime/08-labels-and-policy.md):
   LABEL-42.
 - **Files owned.** The aggregate operator and `derived_<relation>` tables.
 - **Rules.** An aggregate keeps its contributors' labels with their
