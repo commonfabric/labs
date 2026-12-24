@@ -10,6 +10,7 @@ use commonfabric_core_kernel::trusted::{
     self, Action, Binding, NonceRecord, Refusal, ReviewState, SignedGesture, Transaction, Values,
 };
 use serde::Deserialize;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "lowercase")]
@@ -201,6 +202,18 @@ impl super::CreationPolicy {
     /// Whether an exported verb needs a gesture for a deployment surface.
     pub(super) fn reviews(&self, plan: PlanHash, verb: VerbId) -> bool {
         self.surface(plan, verb.0, None).is_some()
+    }
+
+    /// The exported verbs for which the deployment configured a surface.
+    pub(super) fn reviewed_verbs(&self) -> BTreeSet<(PlanHash, VerbId)> {
+        let verbs = self.reviewed_actions.iter();
+        let verbs = verbs.filter(|surface| surface.kind == SurfaceKind::Verb);
+        verbs
+            .filter_map(|surface| {
+                let plan = crate::auth::decode_hex(&surface.plan)?;
+                Some((PlanHash(plan), VerbId(surface.verb)))
+            })
+            .collect()
     }
 
     /// Applies the same policy at challenge and commit. A configured binding

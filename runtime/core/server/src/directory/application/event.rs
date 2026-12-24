@@ -3398,6 +3398,10 @@ impl Execution<'_> {
             {
                 return Err(ReasonClass::Policy);
             }
+            // The call does not carry the evidence of the press that caused it.
+            if self.application.reviewed.contains(&(forwarded.hash, verb)) {
+                return Err(ReasonClass::Evidence);
+            }
             run = frame
                 .run(
                     &destination,
