@@ -1093,19 +1093,27 @@ against that principal before writing.
 In `cf test`, ordinary handlers require `writer` even for view-only actions. For
 a `reader` to filter, search, or select an item to inspect, wrap the event in
 `AdmitsSender<Event>` and write only `PerSession` state. Reserve shared
-`PerSpace` writes for `writer` or `owner`.
+`PerSpace` writes for `writer` or `owner`, unless everyone who can read the page
+may make that change, as in a guest book or a poll.
 
-For a reader's button to work in the browser, keep the selection handler
-local to the tab. For example, pass the recipe name from a dinner button
-and store it in a `PerSession` field. Look up the selected recipe in the
-view among the recipes the reader can see. Show no details if the recipe
-is no longer available.
+A reader can press a button in the browser in two cases:
+
+- The handler writes only `PerSession` state and stays local to the tab. For
+  example, pass the recipe name from a dinner button and store it in a
+  `PerSession` field. Look up the selected recipe in the view among the recipes
+  the reader can see. Show no details if the recipe is no longer available.
+- The pattern returns the handler as a verb, and its event type is wrapped in
+  `AdmitsSender<Event>`. The button then admits the people that the verb admits.
+  For example, a reader can sign a guest book or vote in a poll. Bind the same
+  application to the button and to the export: `const vote = add(s)`, then
+  `add: vote` and `onClick={vote}`. The button can also be in a row of a list.
 
 Reading a shared collection inside the handler can send the bound action
 to the server, even if the handler writes only a selection. The server
-requires at least `writer` for that action. If an exported verb must reject
-unknown recipes, keep its validation and use a separate handler for the
-button. Test the button in a browser as a reader and check that a second
+requires at least `writer` for a handler that the pattern does not return,
+also if its event type is wrapped in `AdmitsSender<Event>`. If an exported verb
+must reject unknown recipes, keep its validation and use a separate handler for
+the button. Test the button in a browser as a reader and check that a second
 tab keeps its own selection.
 
 To choose which controls to show, get `viewer` from the pattern body's second
