@@ -643,8 +643,8 @@ impl Demand {
                 ),
             );
         let shows_in_page = plan.shows_member_exports(mounted.iter().copied());
-        // A page that reads an instance is refused if it has a place that neither
-        // side can draw, so that it does not open with an empty one.
+        // The browser draws a page whose instances the server cannot draw because
+        // a part keeps a field. The values of other instances are missing there.
         let reads_exports = shows_in_page && !shows_items && (!shows_members || project_children);
         let reads_members = reads_exports || reads_in_parts;
         // A reviewed control needs confirmed view labels and provenance
