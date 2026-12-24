@@ -5085,27 +5085,29 @@ async fn a_verb_of_another_instance_uses_the_values_of_the_calling_tab() {
     let board = r#"
 import {handler,pattern,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerSession,type PerUser,UI} from "@commonfabric/pattern-language";
 type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
-type State={free:Default<string,"in use">;note:Default<string,"">;held:PerSession<Default<string,"held">>;own:PerUser<Confidential<Default<string,"private">,Own>>};
-const hide=handler<void,Pick<State,"held"|"own">>((_,s)=>{s.held=s.own;});
+type State={free:Default<string,"in use">;note:Default<string,"">;held:PerSession<Default<string,"held">>;own:PerUser<Confidential<Default<string,"private">,Own>>;secret:PerSession<Confidential<Default<string,"">,Own>>;kept:PerUser<Confidential<Default<string,"">,Own>>};
+const keep=handler<{text:string},Pick<State,"secret">>(({text},s)=>{s.secret=text;});
+const stash=handler<void,Pick<State,"secret"|"kept">>((_,s)=>{s.kept=s.secret;});
 const finish=handler<void,State>((_,s)=>{s.free="free";s.held="called";});
 const mark=handler<void,Pick<State,"held">>((_,s)=>{s.held="marked";});
 const copy=handler<void,State>((_,s)=>{s.note=s.held;});
 const refuse=handler<void,State>((_,s)=>{s.held="refused";s.free="refused";if(s.note!=="never")throw new Error("no");});
-export const Page=pattern((s:PatternState<State>)=>({
-    free:s.free, note:s.note, finish:finish(s), copy:copy(s), refuse:refuse(s),
-    [UI]:<section><strong>{s.free}/{s.note}</strong><em>{s.held}</em><i>{s.own}</i><button onClick={finish(s)}>Own</button><button onClick={copy(s)}>Own copy</button><button onClick={mark(s)}>Mark</button><button onClick={hide(s)}>Hide</button></section>
-}));
+export const Page=pattern((s:PatternState<State>)=>{const hold=keep(s);return {
+    free:s.free, note:s.note, finish:finish(s), copy:copy(s), refuse:refuse(s), stash:stash(s),
+    [UI]:<section><strong>{s.free}/{s.note}</strong><em>{s.held}</em><i>{s.own}</i><h2>{s.secret}</h2><h3>{s.kept}</h3><button onClick={finish(s)}>Own</button><button onClick={copy(s)}>Own copy</button><button onClick={mark(s)}>Mark</button><button onClick={stash(s)}>Own stash</button><button onClick={()=>hold({text:s.own})}>Hold</button></section>
+};});
 "#;
     let view = |shown: &str| {
         format!(
             r#"
 import {{type InstanceRef,pattern,type PatternState,UI,type Verb}} from "@commonfabric/pattern-language";
-type Board=InstanceRef<{{free:string;note:string;finish:Verb<void>;copy:Verb<void>;refuse:Verb<void>}}>;
+type Board=InstanceRef<{{free:string;note:string;finish:Verb<void>;copy:Verb<void>;refuse:Verb<void>;stash:Verb<void>}}>;
 export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
     [UI]:<div>{shown}<p>{{s.board.free}}/{{s.board.note}}</p>
     <button onClick={{()=>s.board.finish()}}>There</button>
     <button onClick={{()=>s.board.copy()}}>Copy</button>
-    <button onClick={{()=>s.board.refuse()}}>Refuse</button></div>
+    <button onClick={{()=>s.board.refuse()}}>Refuse</button>
+    <button onClick={{()=>s.board.stash()}}>Stash</button></div>
 }}));
 "#
         )
@@ -5194,20 +5196,29 @@ export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
             assert_eq!(stored(&app, 0), "free/called");
         }
 
-        // The tab may not send what it copied from the person's private field.
-        // The server refuses the call, and reads no older value or default instead.
+        // A tab that has left the board's page does not know how to add the label
+        // of a private value again, so it may not send one that it still holds. The
+        // server refuses the call, and reads no older value or default instead.
         let invalid = |outcome: &Option<Outcome>| {
             matches!(outcome, Some(Outcome::Refused { reason } | Outcome::Rejected { reason })
                 if reason.class() == ReasonClass::Invalid)
         };
+        let secret = |app: &Harness| {
+            let view = app.view(1);
+            (view.one("h2").text.clone(), view.one("h3").text.clone())
+        };
         app.turn(1, board, at(&lock)).await;
-        app.fire(1, click("Hide")).await;
-        assert_eq!(held(&app, 1), "private", "shown: {shown}");
+        app.fire(1, click("Hold")).await;
+        assert_eq!(secret(&app), ("private".into(), "".into()));
         app.turn(1, page, at(&paper)).await;
+        let stashed = app.fire(1, click("Stash")).await.outcome;
+        assert!(invalid(&stashed), "shown: {shown}: {stashed:?}");
+        app.turn(1, board, at(&lock)).await;
+        assert_eq!(secret(&app), ("private".into(), "".into()));
+        // The board's own page has the declaration of the field.
+        app.fire(1, click("Own stash")).await;
+        assert_eq!(secret(&app), ("private".into(), "private".into()));
         let before = stored(&app, 0);
-        let copied = app.fire(1, click("Copy")).await.outcome;
-        assert!(invalid(&copied), "shown: {shown}: {copied:?}");
-        assert_eq!(stored(&app, 0), before, "shown: {shown}");
 
         // The same holds for an event that lacks a value although the tab has
         // the board's own page open.
