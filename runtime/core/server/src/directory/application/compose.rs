@@ -3564,6 +3564,8 @@ enum Check {
     Diamond,
     Triangle,
     Between,
+    /// As above, where a rule of the space in the middle copies the title.
+    Rule,
     Home,
     /// A press while the space of the title is in use, or one that makes a rule
     /// of the page run.
