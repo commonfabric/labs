@@ -32,9 +32,7 @@ pub(in crate::directory) struct Ui {
 impl Ui {
     pub(super) fn load(store: &Store, plan: &ExecutablePlan, instance: [u8; 32]) -> Option<Self> {
         let lineage = plan.header.lineage;
-        let configured = install::configured(store, lineage)
-            .ok()?
-            .is_some_and(|root| root.id.as_bytes() == &instance);
+        let configured = install::is_configured(store, lineage, instance).ok()?;
         let inputs = if configured {
             Some(if plan.inputs.is_empty() {
                 Vec::new()
