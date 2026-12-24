@@ -16648,11 +16648,12 @@ export const Relay=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    /// Each event in one space makes the next one in the other space due, so the
-    /// chain ends only at the limit on its length (VIEW-70).
-    #[tokio::test]
-    async fn rules_of_two_spaces_that_read_each_other_stop() -> HostResult<()> {
-        use commonfabric_core_exec::firing::HOP_LIMIT;
+    /// Two spaces with a rule each, which reads the other space and changes its
+    /// own.
+    async fn install_mutual(
+        dir: &std::path::Path,
+        peer: &Arc<Peer>,
+    ) -> HostResult<(super::super::Directory, [RuleSpace; 2])> {
         let code = WATCHER
             .replace("saved:Default", "total:Default<number,0>; saved:Default")
             .replace("s.saved.push({n});", "s.saved.push({n}); s.total+=1;")
@@ -16661,19 +16662,29 @@ export const Relay=pattern((s:PatternState<State>)=>{
                 "const add=handler<void,State>((_,s)=>{s.total+=1;});\nconst leave=",
             )
             .replace("leave:leave(s),", "leave:leave(s),add:add(s),n:s.total,");
+        let directory = open_watched(dir)?;
+        let first = RuleSpace::install(&directory, peer, &code, |_| {}).await?;
+        let second = RuleSpace::install_seeded(&directory, peer, 10, &code, |_| {}).await?;
+        let shared = &directory.shared;
+        first.open_to_all(dir)?;
+        second.open_to_all(dir)?;
+        for (n, (from, to)) in (1..).zip([(&first, &second), (&second, &first)]) {
+            let mut turn = shared.turn(from.id).await.unwrap();
+            from.act(shared, &mut turn, (n, peer), "connect", Some(to))?;
+        }
+        Ok((directory, [first, second]))
+    }
+
+    /// Each event in one space makes the next one in the other space due, so the
+    /// chain ends only at the limit on its length (VIEW-70).
+    #[tokio::test]
+    async fn rules_of_two_spaces_that_read_each_other_stop() -> HostResult<()> {
+        use commonfabric_core_exec::firing::HOP_LIMIT;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, _output) = connect(&host);
         let dir = tempfile::tempdir()?;
-        let directory = open_watched(dir.path())?;
-        let first = RuleSpace::install(&directory, &peer, &code, |_| {}).await?;
-        let second = RuleSpace::install_seeded(&directory, &peer, 10, &code, |_| {}).await?;
+        let (directory, [first, second]) = install_mutual(dir.path(), &peer).await?;
         let shared = &directory.shared;
-        first.open_to_all(dir.path())?;
-        second.open_to_all(dir.path())?;
-        for (n, (from, to)) in (1..).zip([(&first, &second), (&second, &first)]) {
-            let mut turn = shared.turn(from.id).await.unwrap();
-            from.act(shared, &mut turn, (n, &peer), "connect", Some(to))?;
-        }
         let mut turn = shared.turn(first.id).await.unwrap();
         first.act(shared, &mut turn, (3, &peer), "add", None)?;
         drop(turn);
@@ -16691,6 +16702,37 @@ export const Relay=pattern((s:PatternState<State>)=>{
         tokio::time::timeout(std::time::Duration::from_secs(300), run).await??;
         let sent = first.sent(dir.path())? + second.sent(dir.path())?;
         assert_eq!(sent, 2 * (HOP_LIMIT as usize + 1));
+        Ok(())
+    }
+
+    /// The server stops while a rule waits for a change that a long chain made.
+    /// The chain goes on from there, and does not start again (VIEW-70).
+    #[tokio::test]
+    async fn rules_of_two_spaces_keep_the_length_of_their_chain_over_a_restart() -> HostResult<()> {
+        use commonfabric_core_exec::firing::HOP_LIMIT;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let (directory, [first, second]) = install_mutual(dir.path(), &peer).await?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(first.id).await.unwrap();
+        turn.slot.wake(shared, first.id)?;
+        first.submit(shared, &mut turn, 3, &peer, "add")?;
+        let writer = RuleWriter::ended(peer.session.principal);
+        let cut = shared.last_cut(first.id)?;
+        let chain = (&writer, HOP_LIMIT - 2);
+        shared
+            .catalog
+            .queue_chain(first.id, cut, chain, &[second.id].into())?;
+        drop(turn);
+        directory.shutdown().await;
+        drop(directory);
+
+        let directory = open_watched(dir.path())?;
+        rules_have_run(&directory.shared).await?;
+        // Two events run. The one after them is refused and recorded.
+        let sent = first.sent(dir.path())? + second.sent(dir.path())?;
+        assert_eq!(sent, 3);
         Ok(())
     }
 
