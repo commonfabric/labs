@@ -110,6 +110,45 @@ class Control {
   }
 }
 
+/** One in-memory object store, with the requests that the row records use. */
+function recordDatabase() {
+  const records = new Map<string, unknown>();
+  return {
+    open() {
+      const open: Record<string, unknown> & { onsuccess?: () => void } = {
+        result: {
+          close() {},
+          transaction() {
+            const transaction: {
+              oncomplete?: () => void;
+              objectStore: () => unknown;
+            } = {
+              objectStore: () => ({
+                get(key: string) {
+                  const request: { result: unknown; onsuccess?: () => void } = {
+                    result: records.get(key),
+                  };
+                  queueMicrotask(() => {
+                    request.onsuccess?.();
+                    transaction.oncomplete?.();
+                  });
+                  return request;
+                },
+                put: (value: unknown, key: string) =>
+                  records.set(key, structuredClone(value)),
+                delete: (key: string) => records.delete(key),
+              }),
+            };
+            return transaction;
+          },
+        },
+      };
+      queueMicrotask(() => open.onsuccess?.());
+      return open;
+    },
+  };
+}
+
 /** Installs a top-level shell document and a single replaceable history entry. */
 function browser(
   href = "https://shell.invalid/",
@@ -1788,6 +1827,117 @@ describe("Row shell browser", () => {
         }),
       ).rejects.toThrow("authentication");
       expect(established).toBe(0);
+    }
+  });
+
+  it("asks about a waiting link after the sign-in before it fails", async () => {
+    const controls: SignInControl[] = [];
+    let shown = Promise.withResolvers<void>();
+    class SignInControl extends Control {
+      type = "";
+      files: File[] = [];
+      onchange?: () => void;
+      isConnected = true;
+      constructor(readonly tag = "") {
+        super();
+        controls.push(this);
+      }
+      setAttribute() {}
+      prepend() {}
+      focus() {}
+      closest() {
+        return this;
+      }
+      override showModal() {
+        super.showModal();
+        shown.resolve();
+      }
+    }
+    const location = new URL("https://shell.invalid/");
+    const restore = installGlobals({
+      location,
+      top: globalThis,
+      history: {
+        replaceState: (_state: unknown, _title: string, url: string) =>
+          location.href = url,
+      },
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      indexedDB: recordDatabase(),
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      document: {
+        body: new SignInControl(),
+        createElement: (tag: string) => new SignInControl(tag),
+      },
+    });
+    const dialogs = () => controls.filter((c) => c.open);
+    const press = (label: string) =>
+      controls.findLast((c) => c.tag === "button" && c.textContent === label)!
+        .onclick!({ isTrusted: true });
+    const reports: unknown[] = [];
+    const login = deviceLogin(
+      { kind: "absent" },
+      (error) => reports.push(error),
+    );
+    try {
+      const opening = Promise.withResolvers<void>();
+      const socket = Promise.withResolvers<never>();
+      const server: Deployment = {
+        base: new URL("https://server.invalid/"),
+        identity: new SigningKey().did,
+        channels: {
+          open() {
+            opening.resolve();
+            return socket.promise;
+          },
+          refresh: () => Promise.resolve(),
+          close() {},
+        },
+      };
+      const signed = login.authenticate(
+        server,
+        () => Promise.resolve(),
+        () => Promise.resolve(),
+      );
+      await shown.promise;
+      const file = controls.find((c) => c.type === "file")!;
+      file.files = [new File([new Uint8Array(32).fill(1)], "identity.key")];
+      file.onchange!();
+      await opening.promise;
+      expect(dialogs()).toEqual([]);
+
+      shown = Promise.withResolvers();
+      const linked = new Uint8Array(32).fill(2);
+      location.hash = "k=" +
+        linked.toBase64({ alphabet: "base64url", omitPadding: true });
+      globalThis.dispatchEvent(new Event("hashchange"));
+      expect(location.href).toBe("https://shell.invalid/");
+      expect(dialogs()).toEqual([]);
+
+      const lost = new Error("The server refused");
+      socket.reject(lost);
+      await shown.promise;
+      expect(reports).toEqual([lost]);
+      const [dialog] = dialogs();
+      expect(dialog.children.map((c) => c.textContent)).toContain(
+        "Sign in with linked key?",
+      );
+      expect(dialog.children.map((c) => c.textContent)).toContain(
+        new SigningKey(linked).did,
+      );
+      press("Cancel");
+      expect(dialog.children.map((c) => c.textContent)).toContain(
+        "Sign in on this device",
+      );
+      press("Cancel");
+      await expect(signed).rejects.toThrow("Sign-in canceled");
+      expect(dialogs()).toEqual([]);
+      expect(reports).toEqual([lost]);
+    } finally {
+      login.dispose();
+      restore();
     }
   });
 
