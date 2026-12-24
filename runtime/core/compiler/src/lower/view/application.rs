@@ -277,10 +277,7 @@ impl<'a> Lower<'a, '_> {
             };
             let input =
                 InputId(self.lock.exports.active[&format!("input:{}.{}", provider.target, name)]);
-            self.arguments
-                .entry(input)
-                .or_default()
-                .extend(value.trace.iter().chain(&f.branch).cloned());
+            self.pass(f, input, &value)?;
             trace.extend(value.trace.clone());
             bindings.insert(input, binding);
             values.insert(name, value);
@@ -348,6 +345,7 @@ impl<'a> Lower<'a, '_> {
             .map(|(i, v)| (i as u32, field_type(v.ty)))
             .collect();
         let input = self.record_type(values.keys().cloned().collect(), fields);
+        self.separate(&f.file, values.values().map(|value| &value.trace))?;
         let value = self.value_record(f, input, &values.into_values().collect::<Vec<_>>());
         let old_file = std::mem::replace(&mut f.file, file);
         let env = std::mem::take(&mut f.env);
@@ -667,10 +665,7 @@ impl<'a> Lower<'a, '_> {
                             self.lock.exports.active
                                 [&format!("member:{}.{}.{}", app.target, name, label)],
                         );
-                        self.arguments
-                            .entry(id)
-                            .or_default()
-                            .extend(value.trace.iter().chain(&f.branch).cloned());
+                        self.pass(f, id, &value)?;
                         bindings.insert(
                             id,
                             Capture::Column {
@@ -700,10 +695,7 @@ impl<'a> Lower<'a, '_> {
                 }
             };
             let value = self.cast_value(f, value, ty, span)?;
-            self.arguments
-                .entry(input)
-                .or_default()
-                .extend(value.trace.iter().chain(&f.branch).cloned());
+            self.pass(f, input, &value)?;
             let capture = Capture::Column {
                 field: p.column(value),
             };

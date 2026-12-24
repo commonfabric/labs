@@ -268,6 +268,15 @@ pub(crate) fn configured(
     Ok(store.read(|s| s.instance(Id::from_bytes(state.owner)))?)
 }
 
+/// Whether an instance is the configured application of its lineage.
+pub(crate) fn is_configured(
+    store: &Store,
+    lineage: LineageId,
+    instance: [u8; 32],
+) -> HostResult<bool> {
+    Ok(configured(store, lineage)?.is_some_and(|root| root.id.as_bytes() == &instance))
+}
+
 /// Reads the configured application of a lineage unless it was removed from
 /// the space. The store keeps the record and the descriptor of a removed root.
 pub(crate) fn installed(

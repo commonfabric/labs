@@ -397,7 +397,7 @@ pub(crate) fn stored_request(stored: &StoredSourceBundle) -> Result<CompileReque
         modules: bundle.modules,
         lock: bundle.lock,
         edits: Default::default(),
-        lock_mode: LockMode::Check,
+        lock_mode: LockMode::Stored,
         limits: Default::default(),
     })
 }
@@ -577,7 +577,7 @@ impl Offer {
         let (root, links) = plans.split_last().ok_or(SaveError::InvalidOutput)?;
         let verified = root.installed.verified();
         if let Some(prior) = &request.lock
-            && (!extends(&lock, prior) || (request.lock_mode == LockMode::Check && &lock != prior))
+            && (!extends(&lock, prior) || (request.lock_mode.keeps_numbers() && &lock != prior))
         {
             return Err(SaveError::LockConflict);
         }
@@ -600,7 +600,7 @@ impl Offer {
             .map_err(|_| SaveError::InvalidOutput)?;
         let bundle_hash = source.bundle_hash;
         let module_bytes: usize = files.modules.values().map(Vec::len).sum();
-        // Recompilation reads an immutable input with LockMode::Check. Its
+        // Recompilation reads an immutable input with LockMode::Stored. Its
         // original store manifest may use a different codec from the compiler.
         let saved = Saved {
             outcome: (),

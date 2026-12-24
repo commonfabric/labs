@@ -67,6 +67,8 @@ struct Projection {
     editors: PlanMap<HoleId, InputId>,
     private_texts: Vec<(HoleId, PrivateText)>,
     deferred: Map<FieldId, TypeId>,
+    /// Properties that take public data only, with their names and places.
+    public: Vec<(FieldId, String, Error)>,
 }
 
 // Each spelling of item.title may emit another RowResolve and RowGet.
@@ -96,6 +98,7 @@ impl Projection {
             editors: PlanMap::new(),
             private_texts: vec![],
             deferred: Map::new(),
+            public: vec![],
         }
     }
 
@@ -789,6 +792,18 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    /// Records the properties of a finished page or list item that take public
+    /// data only. The trace of a computed value holds the conditions around it
+    /// by now.
+    fn record_public(&mut self, file: &str, p: &mut Projection) -> Result<()> {
+        for (field, name, at) in std::mem::take(&mut p.public) {
+            let value = self.carried(file, &p.values[field.0 as usize].1.trace)?;
+            self.public_properties
+                .push(flow::PublicProperty { name, at, value });
+        }
+        Ok(())
+    }
+
     fn install_template(
         &mut self,
         frame: Option<&Frame>,
@@ -1217,6 +1232,7 @@ impl<'a> Lower<'a, '_> {
             }
             p.values = arm.values;
             p.deferred.extend(arm.deferred);
+            p.public.extend(arm.public);
             // Both arms share the delivered row. Keep a protected scalar
             // out of the inactive arm even when reading it emits no code.
             let mut computed = p.values[start..]
@@ -1435,6 +1451,7 @@ impl<'a> Lower<'a, '_> {
             }
             p.values = std::mem::take(&mut shared.values);
             p.deferred.append(&mut shared.deferred);
+            p.public.append(&mut shared.public);
             self.event_tree(f, p, &mut ids.into_iter(), &shared, &node, &mut choices)?
         } else {
             self.element_body(f, p, x, id.name.as_str(), &mut choices)?
@@ -1769,6 +1786,11 @@ impl<'a> Lower<'a, '_> {
                             } else {
                                 None
                             };
+                        if component && self.takes_public_data(tag, key, &sink, value.ty) {
+                            let at = self.graph.error(&f.file, a.span, "D18", "");
+                            let field = FieldId(p.values.len() as u32);
+                            p.public.push((field, format!("{tag} {key}"), at));
+                        }
                         let private = match key {
                             "value" => self.private_text(f, tag, e, &value),
                             _ => None,
@@ -2501,6 +2523,7 @@ impl<'a> Lower<'a, '_> {
                 let tid = TemplateId(self.lock.templates.active[&path]);
                 template = Some(tid);
                 self.install_template(Some(&f), tid, root, &mut projection)?;
+                self.record_public(&f.file, &mut projection)?;
                 (
                     projection
                         .values
@@ -3319,8 +3342,9 @@ pub(super) fn compact_arguments(
     compact_slots(Compaction::Arguments(&unused), block, Set::new()).map(Some)
 }
 
-// Handler arms and loops forward the frame in slot order. A parameter
-// used anywhere keeps its transfers on every path, including their labels.
+// Handler arms and loops forward the frame in slot order. A loop can add
+// slots after it, such as the accumulator of `reduce`. A parameter used
+// anywhere keeps its transfers on every path, including their labels.
 fn state_uses(block: &mut Block, unused: &mut Set<ValueId>) -> Result<()> {
     if unused.is_empty() {
         return Ok(());
@@ -3363,13 +3387,11 @@ fn state_uses(block: &mut Block, unused: &mut Set<ValueId>) -> Result<()> {
             })?,
         }
         visit_frames(&mut ins.operation, |args, body| {
-            if !args
-                .iter()
-                .copied()
-                .eq((0..body.parameters.len() as u32).map(ValueId))
-                || unused.last().is_some_and(|id| id.0 as usize >= args.len())
-            {
-                unused.clear();
+            unused.retain(|id| args.get(id.0 as usize) == Some(id));
+            for (i, arg) in args.iter().enumerate() {
+                if arg.0 as usize != i {
+                    unused.remove(arg);
+                }
             }
             state_uses(body, unused)
         })?;
