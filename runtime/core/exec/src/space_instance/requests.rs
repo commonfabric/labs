@@ -1,0 +1,291 @@
+//! The requests that a person's own harness carries out, as the space instance
+//! shows them to that person and to a session that acts for them. The host
+//! checks the session's delegation, the limits and the labels before a step.
+
+use commonfabric_core_store::{
+    LabelClassId,
+    binding::{self, Error},
+    events::EventTarget,
+    outbox::{Outbox, Request, RequestId},
+    schema::{
+        Value,
+        outcome::{Disposition, Outcome, Reason, ReasonClass},
+    },
+};
+
+pub use commonfabric_core_store::{
+    schema::admin::Columns,
+    space::leases::{Lease, Phase, Report, Step},
+};
+
+use super::{PrincipalId, SpaceInstance, following::Event, not_found};
+
+/// Permanent handler numbers, after those of releases and follows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum RequestVerb {
+    Claim = 28,
+    Renew,
+    Report,
+    Settle,
+    Cancel,
+    Remove,
+}
+
+const REQUEST: Columns = &[("requestId", "bytes")];
+const LEASE: Columns = &[("requestId", "bytes"), ("leaseMs?", "int")];
+
+pub const VERBS: &[(&str, RequestVerb, Columns)] = &[
+    ("claim-request", RequestVerb::Claim, LEASE),
+    ("renew-request", RequestVerb::Renew, LEASE),
+    (
+        "report-request",
+        RequestVerb::Report,
+        &[("requestId", "bytes"), ("message", "text")],
+    ),
+    (
+        "settle-request",
+        RequestVerb::Settle,
+        &[("requestId", "bytes"), ("result", "text")],
+    ),
+    ("cancel-request", RequestVerb::Cancel, REQUEST),
+    ("remove-request", RequestVerb::Remove, REQUEST),
+];
+
+/// The view of these requests, with its permanent number and its columns.
+pub const VIEW: (u32, &str, Columns) = (
+    18,
+    "requests",
+    &[
+        ("requestId", "bytes"),
+        ("state", "text"),
+        ("instance", "bytes"),
+        ("askedAtMs", "int"),
+        ("expiresAtMs", "int"),
+        ("promptParts", "text"),
+        ("inputs", "text"),
+        ("tools", "text"),
+        ("profile", "text"),
+        ("resultSchema", "text"),
+        ("readCeiling?", "text"),
+        ("progress", "bool"),
+        ("claims", "int"),
+        ("claimant?", "bytes"),
+        ("claimedAtMs?", "int"),
+        ("leaseUntilMs?", "int"),
+        ("milestone?", "text"),
+        ("milestoneNumber?", "int"),
+        ("milestoneAtMs?", "int"),
+        ("result?", "text"),
+    ],
+);
+
+/// The time that a claim or a renewal takes if the harness names none.
+pub const DEFAULT_LEASE_MS: i64 = 30_000;
+pub const LONGEST_LEASE_MS: i64 = 300_000;
+
+/// The arguments of a verb, before the host adds the harness and the label.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Command {
+    Claim(i64),
+    Renew(i64),
+    Report(String),
+    Settle(Vec<u8>),
+    Cancel,
+    Remove,
+}
+
+impl Command {
+    /// Reads the declared arguments. Anything else is invalid.
+    pub fn parse(
+        verb: RequestVerb,
+        args: &std::collections::BTreeMap<u32, Value>,
+    ) -> Option<(RequestId, Self)> {
+        let Value::Bytes(id) = args.get(&1)? else {
+            return None;
+        };
+        let id = id.as_slice().try_into().ok()?;
+        let argument = args.get(&2);
+        if args.len() != 1 + usize::from(argument.is_some()) {
+            return None;
+        }
+        let lease = || match argument {
+            None => Some(DEFAULT_LEASE_MS),
+            Some(Value::Int(ms)) if (1..=LONGEST_LEASE_MS).contains(ms) => Some(*ms),
+            _ => None,
+        };
+        let command = match (verb, argument) {
+            (RequestVerb::Claim, _) => Self::Claim(lease()?),
+            (RequestVerb::Renew, _) => Self::Renew(lease()?),
+            (RequestVerb::Report, Some(Value::Text(text))) => {
+                Self::Report(String::from_utf8(text.clone()).ok()?)
+            }
+            (RequestVerb::Settle, Some(Value::Text(text))) => Self::Settle(text.clone()),
+            (RequestVerb::Cancel, None) => Self::Cancel,
+            (RequestVerb::Remove, None) => Self::Remove,
+            _ => return None,
+        };
+        Some((id, command))
+    }
+
+    /// Whether the step is one of the harness that holds the request, and not
+    /// one of the person who asked.
+    pub fn works(&self) -> bool {
+        !matches!(self, Self::Cancel | Self::Remove)
+    }
+
+    /// `label` is the class of what the run wrote.
+    pub fn step(self, by: PrincipalId, label: LabelClassId) -> Step {
+        match self {
+            Self::Claim(for_ms) => Step::Claim { by, for_ms },
+            Self::Renew(for_ms) => Step::Renew { by, for_ms },
+            Self::Report(message) => Step::Report { by, message, label },
+            Self::Settle(result) => Step::Settle { by, result, label },
+            Self::Cancel => Step::Cancel,
+            Self::Remove => Step::Remove,
+        }
+    }
+}
+
+/// A request with what was done for it.
+pub struct PersonRequest {
+    pub request: Request,
+    pub lease: Lease,
+}
+
+impl PersonRequest {
+    /// The name of the state in the column `state`.
+    pub fn state(&self, now_ms: i64) -> &'static str {
+        match self.lease.phase {
+            Phase::Settled => "settled",
+            Phase::Canceled => "canceled",
+            _ if self.request.expires_at_ms <= now_ms => "expired",
+            Phase::Claimed if now_ms < self.lease.until_ms => "claimed",
+            _ => "waiting",
+        }
+    }
+}
+
+impl SpaceInstance {
+    /// The requests of the person who looks, also where they may only read the
+    /// space. The host checks every label before it shows one.
+    pub fn person_requests(&self, person: PrincipalId) -> binding::Result<Vec<PersonRequest>> {
+        if self.role(person).is_none() {
+            return Ok(vec![]);
+        }
+        let leases = self.store.read(|s| s.leases(person))?;
+        leases
+            .into_iter()
+            .map(|(id, lease)| {
+                let request =
+                    Outbox::lookup(&self.store, id)?.ok_or(Error::Format("Missing request"))?;
+                Ok(PersonRequest { request, lease })
+            })
+            .collect()
+    }
+
+    /// Settles one verb. A request of somebody else, one that does not exist,
+    /// and one whose state does not admit the step are refused alike.
+    pub fn step_request(
+        &mut self,
+        event: Event<'_>,
+        verb: RequestVerb,
+        digest: [u8; 32],
+        id: RequestId,
+        step: Step,
+    ) -> binding::Result<Outcome> {
+        const REFUSED: &str = "Refused step of a request";
+        let actor = event.session.principal;
+        if self.role(actor).is_none() {
+            return Ok(not_found(event.key));
+        }
+        let Some(instance) = self
+            .call
+            .as_ref()
+            .filter(|c| c.key == event.key && c.key.len() >= 16)
+            .map(|c| c.instance)
+        else {
+            let mut out = not_found(event.key);
+            out.disposition = Disposition::Refused {
+                reason: Reason::new(ReasonClass::Invalid),
+            };
+            return Ok(out);
+        };
+        let target = EventTarget {
+            instance,
+            handler: verb as u32,
+            owning_row: None,
+        };
+        if let Some(out) = self.store.space_receipt(actor, target, event.key)? {
+            return Ok(out);
+        }
+        let call =
+            self.handler_invocation(actor, verb as u32, Some(event.key), digest, event.now_ms)?;
+        let result = if event.permitted {
+            call.submit(&mut self.store, None, None, |tx| {
+                if tx.step_lease(id, step)? {
+                    Ok(Value::Unit)
+                } else {
+                    Err(Error::Format(REFUSED))
+                }
+            })
+        } else {
+            Err(Error::Format(REFUSED))
+        };
+        let refusal = match result {
+            Err(Error::Format(REFUSED)) if event.permitted => ReasonClass::Guard,
+            Err(Error::Format(REFUSED)) => ReasonClass::Policy,
+            result => return self.fence_unknown(result),
+        };
+        let result = call.submit(&mut self.store, None, Some(refusal), |_| unreachable!());
+        self.fence_unknown(result)
+    }
+
+    /// Stops all later turns if nobody knows whether this one committed.
+    fn fence_unknown(&mut self, result: binding::Result<Outcome>) -> binding::Result<Outcome> {
+        if matches!(result, Err(Error::CommitOutcomeIndeterminate)) {
+            self.fenced = true;
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_verb_takes_only_its_declared_arguments() {
+        let id = Value::Bytes(vec![4; 32]);
+        let text = |s: &str| Value::text(&s.into());
+        let parse = |verb, second: Option<Value>| {
+            let args = [Some(id.clone()), second];
+            let args = args.into_iter().enumerate();
+            let args = args.filter_map(|(i, v)| Some((i as u32 + 1, v?)));
+            Command::parse(verb, &args.collect()).map(|(_, command)| command)
+        };
+        use RequestVerb::*;
+        assert_eq!(parse(Claim, None), Some(Command::Claim(30_000)));
+        let longest = Some(Value::Int(300_000));
+        assert_eq!(parse(Renew, longest), Some(Command::Renew(300_000)));
+        for wrong in [0, -1, 300_001] {
+            assert_eq!(parse(Claim, Some(Value::Int(wrong))), None);
+        }
+        let report = parse(Report, Some(text("half")));
+        assert_eq!(report, Some(Command::Report("half".into())));
+        let settle = parse(Settle, Some(text("{}")));
+        assert_eq!(settle, Some(Command::Settle(b"{}".to_vec())));
+        for (verb, second) in [
+            (Report, None),
+            (Settle, Some(Value::Int(1))),
+            (Cancel, Some(text("why"))),
+            (Remove, Some(Value::Int(1))),
+        ] {
+            assert_eq!(parse(verb, second), None);
+        }
+        let short = [(1, Value::Bytes(vec![4; 31]))];
+        assert_eq!(Command::parse(Cancel, &short.into()), None);
+        let named = [(1, id.clone()), (3, Value::Int(1))];
+        assert_eq!(Command::parse(Cancel, &named.into()), None);
+    }
+}
