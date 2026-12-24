@@ -3670,14 +3670,12 @@ impl Shared {
                         }
                         Ok(live)
                     })?;
-                    if turn.slot.live.as_ref().unwrap().application.pending
-                        && shared.waves.lock().unwrap().reserved.contains_key(&id)
-                    {
+                    // A wave that reserved the space, or an event, can wait
+                    // for this turn. The delivery then goes on after it.
+                    if turn.slot.live.as_ref().unwrap().application.pending {
                         return Ok(Continue((0, suspended, deadline)));
                     }
-                    if let Some(at) = next
-                        && !turn.slot.live.as_ref().unwrap().application.pending
-                    {
+                    if let Some(at) = next {
                         let held = turn.slot.live.as_ref().and_then(|live| live.held_demand());
                         let at = held.map_or(at, |held| at.min(held));
                         return Ok(Continue((at, suspended, deadline)));
@@ -5428,7 +5426,9 @@ impl Live {
         {
             directory.invalidate_from(self.core.space_id(), Some(cause))?;
         }
-        // Keep the author's outcome atomic with its own deltas. A writer
+        // The outcome comes in one frame with the deltas of its author. If
+        // another space that a page reads is in use, the frame has only what
+        // the event left in the tab, and the rows follow (CLIENT-54). A writer
         // without subscriptions can receive the receipt immediately.
         let (publication, mut departed) = match publication {
             Publication::Departed(id, ended) => (Publication::Space, BTreeMap::from([(id, ended)])),
