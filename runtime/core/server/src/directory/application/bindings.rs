@@ -3207,21 +3207,35 @@ export const Links=pattern((s:PatternState<State>)=>({
             })
             .unwrap();
         let public = labels.public();
+        let nested = |label| {
+            let item = Datum::new(Value::Int(1), label);
+            Datum::new(Value::Array(vec![item]), public.clone())
+        };
         let failure = ReadFailure {
             cause: commonfabric_core_exec::Refusal::Limit,
             bound: Some((crate::protocol::call::Limit::Elements, 4096)),
         };
         for (existence, field, visible) in [
-            (public.clone(), public.clone(), true),
-            (public.clone(), hidden.clone(), false),
-            (hidden, public, false),
+            (
+                public.clone(),
+                Datum::new(Value::Int(1), public.clone()),
+                true,
+            ),
+            (
+                public.clone(),
+                Datum::new(Value::Int(1), hidden.clone()),
+                false,
+            ),
+            (public.clone(), nested(public.clone()), true),
+            (public.clone(), nested(hidden.clone()), false),
+            (hidden, Datum::new(Value::Int(1), public.clone()), false),
         ] {
             let mut world = World::default();
             world.rows.insert(
                 client::session_key([2; 32], RelationId(7), 3),
                 Row {
                     existence,
-                    fields: [(FieldId(0), Datum::new(Value::Int(1), field))].into(),
+                    fields: [(FieldId(0), field)].into(),
                 },
             );
             assert_eq!(failure.visible(&world, &display, &mut labels), visible);
