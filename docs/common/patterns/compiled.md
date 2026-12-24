@@ -1030,6 +1030,21 @@ reading it stores nothing. So people can open a page that they have not used
 before, also after others have stored values. An optional wish for something in
 the home of a person without a home reads as `undefined`.
 
+A field of a list row can have its own scope, as in
+`items: Default<{ name: string; mine: PerUser<Default<string, "">> }[], []>`. A
+handler can give it a value in `push` or assign it later. The value then belongs
+to the person whom the handler runs for, or to their session if the field is
+`PerSession`. A person or a session without a value of its own reads the
+default. The field needs a `Default` for this: without one, an event that gives
+it a value is refused, also if its type allows `undefined`. `cf test` refuses
+every event that adds, changes or removes a row of a list with such a field.
+
+A value that a handler read from `Confidential` data makes the whole new row
+confidential, because the row then shows something about that value. So `push`
+cannot add such a row to a public list. Assign the value in another handler, in
+a later event. A field whose type is `Confidential` hides its own value, but not
+that the row exists.
+
 **Submit a guarded draft.** A baker edits a public notice in
 `draft: PerSession<string | undefined>`. If the edit handler checks the
 issuer against shared state, the server can confirm an edit while a later
@@ -1925,29 +1940,82 @@ In `cf test`, a control's name comes from its `aria-label`, or else from the
 text inside it and the `aria-label` of each `svg` inside it. The labels of other
 elements inside it and `aria-labelledby` are not read.
 
-## Static vector graphics
+## Vector graphics
 
-Draw simple icons and illustrations with inline `svg`, `g`, `path`, `circle`,
-`rect` and `line` elements. Use a literal `viewBox`, coordinates, sizes and
-paint. A coordinate or a size is a number, as in `cx={6}`, or a text, as in
-`width="50%"`.
-For example, a dot can be drawn with
+Draw icons, illustrations and charts with inline `svg`, `g`, `path`, `circle`,
+`ellipse`, `rect`, `line`, `polyline` and `polygon` elements. For example, a dot
+can be drawn with
 `<svg viewBox="0 0 12 12" width="12" height="12"><circle cx="6" cy="6" r="5" fill="currentColor" /></svg>`.
-Omit `xmlns`. The renderer supplies the namespace. Put a clickable icon inside
-a native button with an accessible name. Keep handlers and changing values
-outside the SVG.
+
+Each attribute takes a literal or a value from the view, and shapes can be
+repeated or shown under a condition:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  pattern,
+  type PatternState,
+  type PerSession,
+  type PerSpace,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface Line {
+  name: string;
+  path: string;
+  color: string;
+}
+
+type State = {
+  width: PerSpace<Default<number, 800>>;
+  chosen: PerSession<Default<string, "">>;
+  lines: PerSpace<Default<Line[], []>>;
+};
+
+export default pattern((s: PatternState<State>) => ({
+  [UI]: (
+    <svg
+      viewBox={`0 0 ${s.width} 620`}
+      role="img"
+      aria-label={`Map of ${s.lines.length} lines`}
+    >
+      {s.lines.map((line) => (
+        <path
+          d={line.path}
+          fill="none"
+          stroke={line.color}
+          strokeWidth={line.name === s.chosen ? 6 : 3}
+        />
+      ))}
+      {s.chosen !== "" && <circle cx={s.width / 2} cy="9" r="9" />}
+    </svg>
+  ),
+}));
+```
+
+- A coordinate or a size is a number, as in `cx={6}`, or a text, as in
+  `width="50%"`. `opacity`, `fill-opacity` and `stroke-opacity` are from 0 to 1.
+- `fill` and `stroke` take a color name or a color such as `#27476b`.
+- The compiler refuses a literal that the attribute does not accept. If a
+  computed value is not accepted, the browser leaves out that one attribute and
+  names it in the console.
+- A drawing holds only shapes. Put text, controls and child patterns beside the
+  `svg`, and handlers on an element around it. Put a clickable icon inside a
+  native button with an accessible name.
+- Omit `xmlns`. The renderer supplies the namespace.
 
 Give a drawing that carries information a name, as in
 `<svg role="img" aria-label="Full moon" viewBox="0 0 12 12">`. Put
-`aria-hidden="true"` on one that repeats the text beside it. Both take literals
-only.
+`aria-hidden="true"` on one that repeats the text beside it. `role` takes a
+literal.
 
 ## Guest frames
 
 Use a guest only for the part of a view that requires a capability the native
 view lacks. For example, keep the grid, tempo and mute controls of a sequencer
-native and let the guest generate the sound and draw the playhead. A static
-illustration alone can use [inline SVG](#static-vector-graphics).
+native and let the guest generate the sound and draw the playhead. A drawing
+alone can use [inline SVG](#vector-graphics).
 
 Declare a sandboxed view with
 `guest<Contract>({ document: "./index.html", script: "./guest.js" })`. Keep

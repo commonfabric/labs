@@ -347,14 +347,30 @@ impl Edits {
                 };
                 if let Some(scope) = plan.interface.field_scopes.get(&column) {
                     let def = &plan.relations[&r].fields[field];
-                    if self.written.contains(&(row_key.clone(), *field))
-                        || *scope == Scope::PerSession && initial.contains_key(&row_key)
-                    {
+                    // The shared occurrence stores only the declared default.
+                    let constant = def.default.ok_or("Missing occurrence default")?;
+                    let Constant::Value {
+                        value: constant, ..
+                    } = &plan.constants[constant.0 as usize]
+                    else {
+                        return Err("Invalid occurrence default".into());
+                    };
+                    let default = commonfabric_core_exec::eval::constant_datum(
+                        constant,
+                        &dictionary.public(),
+                    );
+                    let default = checked(client::encode_field(plan, def.ty.ty, &default))?;
+                    let written = self.written.contains(&(row_key.clone(), *field));
+                    if written || initial.contains_key(&row_key) {
                         let value = commonfabric_core_store::instances::Labeled {
                             label: resolve(&value.label)?,
                             value: checked(client::encode_field(plan, def.ty.ty, value))?,
                         };
+                        // Everyone reads the default, so a new row that has it
+                        // needs no value of its creator.
+                        let unchanged = !written && value.value == default;
                         match scope {
+                            _ if unchanged && value.label == row.labels.existence => {}
                             Scope::PerUser => {
                                 result
                                     .owned
@@ -379,20 +395,14 @@ impl Edits {
                                     value,
                                 );
                             }
+                            // This creator has no session to keep the value in.
+                            // The row's own label, which the default gets, has
+                            // the confidentiality of every value in the `push`.
+                            _ if unchanged => {}
                             _ => return Err("Unbound occurrence field".into()),
                         }
                     }
-                    // The shared occurrence stores only the declared default.
-                    let constant = def.default.ok_or("Missing occurrence default")?;
-                    let Constant::Value { value, .. } = &plan.constants[constant.0 as usize] else {
-                        return Err("Invalid occurrence default".into());
-                    };
-                    let default =
-                        commonfabric_core_exec::eval::constant_datum(value, &dictionary.public());
-                    row.fields.insert(
-                        field.0,
-                        checked(client::encode_field(plan, def.ty.ty, &default))?,
-                    );
+                    row.fields.insert(field.0, default);
                     row.field_labels.insert(field.0, row.labels.existence);
                     continue;
                 }
