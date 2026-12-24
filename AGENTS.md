@@ -63,6 +63,14 @@ it, or file it as an open problem if the change at hand cannot fix it. A
 document, comment, or historical record that says a weakness is accepted,
 deliberate, or out of scope is not a reason to leave it.
 
+A refusal that no label, no missing evidence and no stated limit requires is a
+defect too. Something that is broken, away or ended is not such a refusal, and
+says so. Read `docs/development/runtime-layers.md` before you add, move or
+remove a check, a refusal or a label rule in the runtime, and before you treat
+another space, another server, an agent or one particular pattern differently.
+It says which part of the runtime decides what, and why the usual reasons for a
+restriction do not hold.
+
 ### Writing Code
 
 Before writing or changing code anywhere in this tree, read
