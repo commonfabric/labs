@@ -136,6 +136,7 @@ sites. A marker records an open question and confers no approval.
 | Area   | Requirement numbers    |
 | ------ | ---------------------- |
 | ADDR   | 15, 17                 |
+| CLIENT | 20, 89, 132            |
 | CORE   | 102                    |
 | FOLLOW | 7, 28, 37, 43          |
 | IDENT  | 1–20, 22, 23, 26       |
@@ -145,6 +146,18 @@ sites. A marker records an open question and confers no approval.
 | SHARE  | 3, 4, 9, 11, 14, 16    |
 | SPACE  | 10–16, 18, 23, 25      |
 | XSPACE | 21, 22, 34             |
+
+CLIENT-132, the display region for the viewer alone (`cf-shelf`), is also
+ahead of the pinned CFC text: §8.10.6 gives a display one audience and an
+upper bound, and has no region that admits only what nobody beyond its
+audience can read. The fit carries one `SPEC-PENDING` marker for
+[specs#124](https://github.com/commonfabric/specs/pull/124), in
+`LabelDictionary::fits_audience_id`. It runs after the ordinary sink check,
+unchanged, and withholds only what that check admitted, so a display with a
+shelf shows a subset of the same display without one. It fits the label of
+the value as computed and not each location the value read, which specs#124
+requires; [the handover](../../plans/cf-shelf-row-runtime.md) says what that
+leaves open.
 
 ## Deviations and retirement
 

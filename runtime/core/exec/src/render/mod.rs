@@ -249,6 +249,8 @@ impl Scene {
 type ReadView<'a> = dyn FnMut(ViewId, Option<&Window>) -> Result<Vec<OutputRow>, Refusal> + 'a;
 type ShowHole<'a> =
     dyn FnMut(TemplateId, HoleId, Target, &Datum) -> Result<Option<Datum>, Refusal> + 'a;
+/// Whether a shelf may draw a row: see [`crate::cfc::fits_shelf`].
+type FitsShelf<'a> = dyn FnMut(&Datum) -> Result<bool, Refusal> + 'a;
 
 pub(crate) fn scene(
     plan: &ExecutablePlan,
@@ -258,15 +260,18 @@ pub(crate) fn scene(
     previous: Option<&Mounted>,
     read: &mut ReadView<'_>,
     show_hole: &mut ShowHole<'_>,
+    fits_shelf: &mut FitsShelf<'_>,
 ) -> Result<Scene, Refusal> {
     let mut builder = Builder {
         plan,
         hash,
         registrations: PlanTable::new(),
         targets: PlanTable::new(),
+        selectors: PlanTable::new(),
         applications: PlanTable::new(),
         read,
         show_hole,
+        fits_shelf,
         budget: 65_536,
     };
     let root = plan
@@ -280,6 +285,7 @@ pub(crate) fn scene(
                 rows.first(),
                 0,
                 previous.filter(|m| m.plan == hash),
+                false,
             )
         })
         .transpose()?;
@@ -295,9 +301,12 @@ struct Builder<'p, 'r, 's> {
     hash: PlanHash,
     registrations: PlanTable<TemplateId, Registration>,
     targets: PlanTable<TemplateId, PlanTable<HoleId, Target>>,
+    /// The holes of each template that select a region inside a shelf.
+    selectors: PlanTable<TemplateId, PlanKeys<HoleId>>,
     applications: PlanTable<(TemplateId, usize), Rc<PlanTable<InputId, Binding>>>,
     read: &'r mut ReadView<'s>,
     show_hole: &'r mut ShowHole<'s>,
+    fits_shelf: &'r mut FitsShelf<'s>,
     budget: usize,
 }
 
@@ -308,6 +317,8 @@ impl Builder<'_, '_, '_> {
         row: Option<&OutputRow>,
         depth: usize,
         previous: Option<&Mounted>,
+        // The template is an arm or an item drawn inside a shelf.
+        shelf: bool,
     ) -> Result<Node, Refusal> {
         if depth >= 32 {
             return Err(Refusal::Limit);
@@ -336,6 +347,8 @@ impl Builder<'_, '_, '_> {
                 }
             }
             self.targets.insert(id, targets);
+            self.selectors
+                .insert(id, targets::shelf_selectors(&definition.root));
             self.registrations.insert(
                 id,
                 Registration {
@@ -369,9 +382,13 @@ impl Builder<'_, '_, '_> {
             slots: Vec::new(),
         };
         let targets = &self.targets[&id];
+        let selectors = &self.selectors[&id];
         if let Some(row) = row {
             for (key, hole) in &definition.holes {
-                let target = targets.get(key).copied().unwrap_or_default();
+                let mut target = targets.get(key).copied().unwrap_or_default();
+                if shelf || selectors.contains(key) {
+                    target = target.within_shelf();
+                }
                 let checked = match row.field(hole.field) {
                     // A position without a value shows nothing (LANG-92).
                     Ok(value) if value.reason().is_none() => {
@@ -409,7 +426,7 @@ impl Builder<'_, '_, '_> {
             return Ok(node);
         }
         let start = self.budget;
-        self.visit(&definition.root, &mut node, depth, previous)?;
+        self.visit(&definition.root, &mut node, depth, previous, shelf)?;
         if node.regions.is_empty() && node.lists.is_empty() && node.slots.is_empty() {
             node.leaf_cost = start - self.budget;
         }
@@ -430,14 +447,16 @@ impl Builder<'_, '_, '_> {
         node: &mut Node,
         depth: usize,
         previous: Option<&Mounted>,
+        shelf: bool,
     ) -> Result<(), Refusal> {
         self.budget = self.budget.checked_sub(1).ok_or(Refusal::Limit)?;
+        let shelf = shelf || targets::is_shelf(template);
         match template {
             TemplateNode::Element { children, .. }
             | TemplateNode::Component { children, .. }
             | TemplateNode::Fragment { children } => {
                 for child in children {
-                    self.visit(child, node, depth, previous)?;
+                    self.visit(child, node, depth, previous, shelf)?;
                 }
             }
             TemplateNode::Region {
@@ -451,11 +470,14 @@ impl Builder<'_, '_, '_> {
                     let field = self.plan.templates[&node.template].holes[selector].field;
                     row.field(field).is_ok_and(|v| v.reason().is_some())
                 });
+                // A shelf draws no arm, the default included, for a choice
+                // it was not shown: which arm is drawn says what was chosen.
+                let withheld = shelf && value.is_none_or(targets::not_private);
                 let template = value
                     .map_or(*default, |value| selected(value, arms, *default))
-                    .filter(|_| !unavailable);
+                    .filter(|_| !unavailable && !withheld);
                 let child = template
-                    .map(|template| self.node(template, node.row.as_ref(), depth + 1, None))
+                    .map(|template| self.node(template, node.row.as_ref(), depth + 1, None, shelf))
                     .transpose()?;
                 node.regions.push((arm, child));
             }
@@ -468,6 +490,10 @@ impl Builder<'_, '_, '_> {
                 let old = previous.and_then(|m| m.lists.get(node.lists.len()));
                 let mut positions = None;
                 for row in &rows {
+                    // That a row exists is shown by drawing it.
+                    if shelf && !(self.fits_shelf)(&row.record)? {
+                        continue;
+                    }
                     if crate::position(&mut seen, row.id, list.len()) != list.len() {
                         return Err(Refusal::InvalidInput);
                     }
@@ -481,7 +507,10 @@ impl Builder<'_, '_, '_> {
                         )
                         .map(|i| &items[i].1)
                     });
-                    list.push((row.id, self.node(*item, Some(row), depth + 1, prior)?));
+                    list.push((
+                        row.id,
+                        self.node(*item, Some(row), depth + 1, prior, shelf)?,
+                    ));
                 }
                 node.lists.push(list);
             }
@@ -694,6 +723,141 @@ mod tests {
     use commonfabric_core_kernel::LabelDictionary;
 
     #[test]
+    fn a_shelf_holds_its_text_its_branches_and_its_rows() {
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
+        let (item, arm, fallback) = (TemplateId(1), TemplateId(2), TemplateId(3));
+        let mut leaf = plan.templates[&TemplateId(0)].clone();
+        leaf.root = TemplateNode::Hole { hole: HoleId(0) };
+        for id in [item, arm, fallback] {
+            plan.templates.insert(id, leaf.clone());
+        }
+        let page = |shelf: bool| {
+            let children = vec![
+                TemplateNode::Hole { hole: HoleId(0) },
+                TemplateNode::Region {
+                    selector: HoleId(1),
+                    arms: [(1, arm)].into(),
+                    default: Some(fallback),
+                },
+                TemplateNode::List {
+                    view: fixture::VIEW,
+                    item,
+                    key: ElementIdentity::Input { from: NodeId(0) },
+                    window: Window {
+                        order: vec![],
+                        anchor: WindowAnchor::Start,
+                        direction: Direction::Ascending,
+                        offset: None,
+                        count: QueryArgument::Constant { id: ConstantId(0) },
+                    },
+                },
+            ];
+            if shelf {
+                TemplateNode::Component {
+                    component: "cf-shelf".into(),
+                    properties: Default::default(),
+                    events: Default::default(),
+                    children,
+                }
+            } else {
+                TemplateNode::Fragment { children }
+            }
+        };
+        let root = plan.templates.get_mut(&TemplateId(0)).unwrap();
+        let mut selector = root.holes[&HoleId(0)].clone();
+        selector.field = fixture::COUNT;
+        root.holes.insert(HoleId(1), selector);
+        let public = LabelDictionary::default().public();
+        let row = |id, key, count| OutputRow {
+            id: Id::from_bytes([id; 32]),
+            record: Datum::new(
+                Value::Record(
+                    [(fixture::KEY.0, key), (fixture::COUNT.0, count)]
+                        .map(|(field, value)| {
+                            (field, Datum::new(Value::Int(value), public.clone()))
+                        })
+                        .into(),
+                ),
+                public.clone(),
+            ),
+            order: Rc::new(QueryOrder::Ordinal(0)),
+        };
+        // In this world a value is the viewer's own when it is not zero,
+        // and a row when its key is not zero.
+        fn own(datum: &Datum) -> bool {
+            match &*datum.value {
+                Value::Int(value) => *value != 0,
+                Value::Record(fields) => fields.get(&fixture::KEY.0).is_some_and(own),
+                _ => false,
+            }
+        }
+        let words = Datum::new(Value::Text(crate::cfc::NOT_PRIVATE.into()), public.clone());
+        let rows = vec![row(1, 5, 0), row(2, 0, 0), row(3, 6, 0)];
+        let mut draw = |shelf: bool, key, count| {
+            plan.templates.get_mut(&TemplateId(0)).unwrap().root = page(shelf);
+            let hash = executable_hash(&plan).unwrap();
+            scene(
+                &plan,
+                hash,
+                fixture::VIEW,
+                &[row(9, key, count)],
+                None,
+                &mut |_, _| Ok(rows.clone()),
+                &mut |_, _, target, value| {
+                    Ok(Some(if target.shelf && !own(value) {
+                        words.clone()
+                    } else {
+                        value.clone()
+                    }))
+                },
+                &mut |row| Ok(own(row)),
+            )
+            .unwrap()
+            .root
+            .unwrap()
+        };
+        let int = |value| Datum::new(Value::Int(value), public.clone());
+        let drawn = |node: &Node| node.lists[0].iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let ids = |ids: &[u8]| {
+            ids.iter()
+                .map(|id| Id::from_bytes([*id; 32]))
+                .collect::<Vec<_>>()
+        };
+
+        // What is the viewer's own is drawn: the text, the chosen arm with
+        // the text inside it, and the rows that are theirs.
+        let node = draw(true, 7, 1);
+        assert_eq!(node.holes.get(&HoleId(0)), Some(&int(7)));
+        let (chosen, Some(child)) = &node.regions[0] else {
+            panic!("no arm")
+        };
+        assert_eq!((*chosen, child.template), (Some(1), arm));
+        assert_eq!(child.holes.get(&HoleId(0)), Some(&int(7)));
+        assert_eq!(drawn(&node), ids(&[1, 3]));
+        // A choice the viewer owns that names no arm draws the default.
+        let node = draw(true, 7, 4);
+        assert_eq!(node.regions[0].1.as_ref().unwrap().template, fallback);
+
+        // A choice that is not theirs draws no arm, the default included,
+        // and text that is not theirs is the shelf's words.
+        let node = draw(true, 0, 0);
+        assert_eq!(node.holes.get(&HoleId(0)), Some(&words));
+        assert!(node.regions[0].1.is_none());
+        // An arm and an item are held as the shelf that draws them is.
+        let node = draw(true, 0, 1);
+        let child = node.regions[0].1.as_ref().unwrap();
+        assert_eq!(child.holes.get(&HoleId(0)), Some(&words));
+
+        // The same page with no shelf is drawn as it always was.
+        let node = draw(false, 0, 0);
+        assert_eq!(node.holes.get(&HoleId(0)), Some(&int(0)));
+        assert_eq!(node.regions[0].1.as_ref().unwrap().template, fallback);
+        assert_eq!(drawn(&node), ids(&[1, 2, 3]));
+        assert_eq!(node.lists[0][1].1.holes.get(&HoleId(0)), Some(&int(0)));
+    }
+
+    #[test]
     fn list_bindings_follow_their_keys_and_recheck_display_access() {
         let mut plan = fixture::fixture();
         fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
@@ -740,6 +904,7 @@ mod tests {
                 previous,
                 &mut |_, _| Ok(rows.clone()),
                 &mut |_, _, _, v| Ok(allowed.then(|| v.clone())),
+                &mut |_| Ok(true),
             )
             .unwrap();
             let mut batch = RenderBatch::default();

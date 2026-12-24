@@ -854,6 +854,36 @@ the server and in the browser.
   holds a token. It shows the bytes only through elements that run no
   script from them, an image, an audio or a video element, and a
   download, and it never navigates to them or places them in a frame.
+- **CLIENT-132.** The component library has one region that says its
+  contents are shown to the viewer alone, `cf-shelf`. The viewer is its
+  audience. A value drawn inside it is checked as any value is (CLIENT-62)
+  and then held to the audience: the label the value carries, read before
+  any exchange rule runs, has a confidentiality clause every alternative
+  of which is the viewer's `User` atom. A value with no such clause is
+  not drawn in that viewer's shelf. Where it would be text, the hole is
+  filled with the shelf's own words in its place, "Not shown: this part
+  isn't private.", which say nothing of the value or its label. The row
+  the view was drawn from is sent as it is without a shelf, since the
+  viewer may read it. The same holds
+  for a value that chooses what the shelf draws: where the value that
+  selects a branch does not fit, no branch is drawn, the default
+  included, and a list item whose row does not fit is not drawn. The
+  text of the pattern's own markup is not a value and is not checked. A
+  hole drawn both inside a shelf and outside one is held to the audience
+  in both places. Inside a shelf a template has text holes, branches,
+  lists and markup with constant attributes, and nothing else: a hole in
+  an attribute or a property, a nested view, a guest frame and a reviewed
+  action are refused when the plan is verified. The rule only refuses. A
+  shelf shows a subset of what the same markup shows without one, and it
+  is no release: nothing in it is shown to anyone but the viewer. The
+  check reads the label of the value as computed, which is the join of
+  its inputs, so a value computed from one private input and one shared
+  input carries the private clause and fits; holding each input to the
+  audience on its own is not built. This requirement is proposed. It is
+  the rule of the declared-audience display region that
+  [specs#124](https://github.com/commonfabric/specs/pull/124) asks the
+  CFC specification to state, with the audience fixed to the acting
+  user, and it stands or falls with that ruling.
 - **CLIENT-62.** Each value is checked against the sink class of its hole and
   the viewer's clearance on the server, once, before any byte of the response
   is produced. A value that fails is replaced by the refusal in every

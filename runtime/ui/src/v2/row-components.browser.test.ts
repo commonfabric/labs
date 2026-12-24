@@ -22,6 +22,7 @@ import { CFResizablePanel } from "./components/cf-resizable-panel/cf-resizable-p
 import { CFResizablePanelGroup } from "./components/cf-resizable-panel-group/cf-resizable-panel-group.ts";
 import { CFScreen } from "./components/cf-screen/cf-screen.ts";
 import { CFSeparator } from "./components/cf-separator/cf-separator.ts";
+import { CFShelf } from "./components/cf-shelf/cf-shelf.ts";
 import { CFText } from "./components/cf-text/cf-text.ts";
 import { RowCFThemeProvider } from "./components/cf-theme/row.ts";
 import { registerRowComponents } from "./row-components.ts";
@@ -41,6 +42,7 @@ test("registering row controls twice preserves their constructors", () => {
       "cf-text": CFText,
       "cf-heading": CFHeading,
       "cf-separator": CFSeparator,
+      "cf-shelf": CFShelf,
       "cf-chip": CFChip,
       "cf-list-item": CFListItem,
       "cf-keybind": CFKeybind,
@@ -115,6 +117,31 @@ test("the row display controls show the values the renderer writes", async () =>
     assertEquals(line.getAttribute("role"), "none");
     assertEquals(separator.getAttribute("orientation"), "vertical");
   }
+});
+
+test("a shelf says who it is shown to and takes only its density", async () => {
+  using shelf = await mounted(CFShelf, "cf-shelf", {}, "Kept note");
+  assertEquals(
+    [shelf.getAttribute("role"), shelf.getAttribute("aria-label")],
+    ["group", "Private. Only you can see this."],
+  );
+  const chip = shelf.shadowRoot!.querySelector("button.chip")!;
+  assertEquals(chip.textContent!.trim(), "Only you");
+  assertEquals(shelf.textContent, "Kept note");
+  // The words a refused value leaves are the page's text, drawn by the
+  // server, so the row host never sets the Cell runtime's own notice.
+  assertEquals(shelf.blockedInside, false);
+  assertEquals(
+    shelf.shadowRoot!.querySelector(".blocked")!.textContent!.trim(),
+    "",
+  );
+  shelf.density = "row";
+  await shelf.updateComplete;
+  assertEquals(shelf.getAttribute("density"), "row");
+  assertEquals(
+    shelf.shadowRoot!.querySelector("button.chip")!.getAttribute("aria-label"),
+    "Only you",
+  );
 });
 
 test("a chip sends a click only when interactive and a removal alone", async () => {

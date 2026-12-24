@@ -1375,6 +1375,68 @@ impl Schema<'_> {
         Ok(value)
     }
 
+    // Everything a shelf draws from a value is a text hole, a branch or a
+    // list, the three places the display holds to the shelf's audience.
+    // Markup is the pattern's own and a handler discloses nothing here. A
+    // property, a nested view and a reviewed action have no such check.
+    // RULING-PENDING(CLIENT-132)
+    fn shelf_children(
+        &self,
+        template: &TemplateDef,
+        children: &[TemplateNode],
+        depth: usize,
+    ) -> Check {
+        require(depth < 32, InvalidTemplate)?;
+        self.charge(1 + children.len())?;
+        let nested = |id: TemplateId| {
+            let template = self.template(id)?;
+            self.shelf_children(template, std::slice::from_ref(&template.root), depth + 1)
+        };
+        for node in children {
+            match node {
+                TemplateNode::Text { .. } => {}
+                TemplateNode::Hole { hole } => {
+                    let slot = template.holes.get(hole).ok_or(UnknownHole(*hole))?;
+                    require(slot.sink == SinkClass::Text, InvalidTemplate)?;
+                }
+                TemplateNode::Fragment { children } => {
+                    self.shelf_children(template, children, depth + 1)?
+                }
+                TemplateNode::Element {
+                    attributes,
+                    events,
+                    children,
+                    ..
+                }
+                | TemplateNode::Component {
+                    properties: attributes,
+                    events,
+                    children,
+                    ..
+                } => {
+                    require(
+                        attributes
+                            .values()
+                            .all(|a| matches!(a, Attribute::Constant { .. }))
+                            && events.values().all(|event| {
+                                !matches!(event.target, EventBindingTarget::Reviewed { .. })
+                            }),
+                        InvalidTemplate,
+                    )?;
+                    self.shelf_children(template, children, depth + 1)?;
+                }
+                TemplateNode::Region { arms, default, .. } => {
+                    for &arm in arms.values().chain(default) {
+                        nested(arm)?;
+                    }
+                }
+                TemplateNode::List { item, .. } => nested(*item)?,
+                _ => return Err(InvalidTemplate),
+            }
+        }
+        Ok(())
+    }
+
     /// Accepts static geometry and paint, with a fixed name for assistive
     /// technology. No other template node inherits this namespace.
     fn static_svg(&self, node: &TemplateNode) -> Check {
@@ -1518,6 +1580,17 @@ impl Schema<'_> {
                 }
                 let native = node.uses_native_properties();
                 require(allowed_tag(tag, native), InvalidTemplate)?;
+                if tag.index_key() == b"cf-shelf" {
+                    require(
+                        !native
+                            && events.is_empty()
+                            && attributes
+                                .values()
+                                .all(|a| matches!(a, Attribute::Constant { .. })),
+                        InvalidTemplate,
+                    )?;
+                    self.shelf_children(template, children, 0)?;
+                }
                 if tag.index_key() == b"cf-space-act" {
                     require(
                         !native
@@ -2798,9 +2871,9 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         cf-hstack cf-image-input cf-input cf-keybind cf-link-preview cf-list-item
         cf-map cf-markdown cf-message-input cf-pattern-install cf-people cf-person-input cf-principal
         cf-principal-input cf-profile-badge cf-render cf-resizable-handle cf-resizable-panel
-        cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-submit-input
-        cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-url-param
-        cf-vscroll cf-vstack
+        cf-resizable-panel-group cf-screen cf-select cf-separator cf-shelf cf-space-act
+        cf-submit-input cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea
+        cf-theme cf-url-param cf-vscroll cf-vstack
     ";
     let names = if native { HTML } else { COMPONENTS };
     names

@@ -3309,3 +3309,60 @@ export const check = test("mixed chain", t => {
     );
     run(dir.path(), &["main.test.ts"], 0);
 }
+
+const SHELF_APP: &str = r#"import {pattern,handler,type Default,type PatternState,type PerUser,type Confidential,type CurrentPrincipal,UI} from "@commonfabric/pattern-language";
+type Mine=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type Note={text:string};
+type State={
+  title:Default<string,"shared">;
+  mine:PerUser<Confidential<Default<string,"">,Mine>>;
+  loose:PerUser<Default<string,"unlabeled">>;
+  on:PerUser<Confidential<Default<boolean,false>,Mine>>;
+  open:Default<boolean,true>;
+  kept:PerUser<Confidential<Default<Note[],[]>,Mine>>;
+  all:Default<Note[],[]>;
+};
+const keep=handler<{text:string},State>((e,s)=>{s.mine=e.text;s.on=true;s.kept.push({text:e.text});s.all.push({text:"shared "+e.text});});
+export default pattern((s:PatternState<State>)=>({keep:keep(s),[UI]:<div>
+  <cf-shelf>
+    <p>{s.mine}</p><h2>{s.title}</h2><h3>{s.loose}</h3><h4>{s.mine + s.title}</h4>
+    <section>{s.on ? <b>yes</b> : <i>no</i>}</section>
+    <aside>{s.open ? <b>open</b> : <i>shut</i>}</aside>
+    <ul>{s.kept.map(n=><li>{n.text}</li>)}</ul>
+    <ol>{s.all.map(n=><li>{n.text}</li>)}</ol>
+  </cf-shelf>
+  <footer>{s.title}</footer>
+</div>}));"#;
+
+// Each value is a kind the shelf has to decide on: the viewer's own, the
+// space's, the viewer's own with no label, and the same three as the choice
+// of a branch and as the rows of a list.
+#[test]
+fn a_shelf_shows_only_what_its_viewer_alone_can_read() {
+    let test = r#"import {test,control} from "@commonfabric/pattern-language/test";
+    import App from "./main.tsx";
+    export const claims=test("a shelf holds its viewer's own values",t=>{
+        const alice=t.owner("alice");const bob=t.reader("bob");const app=App({});
+        return [
+          alice.sends(app.keep,{text:"hello"}),
+          alice.sees(control("p","").textContent,"hello"),
+          alice.sees(control("h2","").textContent,"Not shown: this part isn't private."),
+          alice.sees(control("h3","").textContent,"Not shown: this part isn't private."),
+          // CLIENT-132: the fit is on the computed value's label, the join
+          // of its inputs, so one private input carries a shared one in.
+          alice.sees(control("h4","").textContent,"helloshared"),
+          alice.sees(control("section","").textContent,"yes"),
+          alice.sees(control("aside","").textContent,""),
+          alice.sees(control("ul","").textContent,"hello"),
+          alice.sees(control("ol","").textContent,""),
+          alice.sees(control("footer","").textContent,"shared"),
+          bob.sees(control("p","").textContent,""),
+          bob.sees(control("section","").textContent,"no"),
+          bob.sees(control("ul","").textContent,""),
+          bob.sees(control("ol","").textContent,""),
+          bob.sees(control("h2","").textContent,"Not shown: this part isn't private."),
+        ];
+    });"#;
+    let dir = scenario(SHELF_APP, test);
+    assert!(run(dir.path(), &["main.test.ts"], 0).contains("PASS a shelf"));
+}

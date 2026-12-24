@@ -724,6 +724,7 @@ fn evaluate(
                 Ok(None)
             }
         },
+        &mut |row| crate::cfc::fits_shelf(row, &request.display, frame.borrow().labels),
     )?;
     Ok((rows, scene))
 }
