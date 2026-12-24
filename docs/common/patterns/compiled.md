@@ -683,12 +683,14 @@ const load = handler<{ lines: string[] }, State>(({ lines }, state) => {
   if (next) state.next = next;
   state.waiting = queue;
 
-  const counts = new Map<string, number>();
+  const groups = new Map<string, string[]>();
   for (const line of lines) {
     const [name = "none", ...items] = line.split(",");
-    counts.set(name, (counts.get(name) ?? 0) + items.length);
+    const group = groups.get(name) ?? [];
+    group.push(...items);
+    groups.set(name, group);
   }
-  state.totals = [...counts].map(([name, count]) => `${name}: ${count}`);
+  state.totals = [...groups].map(([name, items]) => `${name}: ${items.length}`);
 });
 
 export default pattern((state: PatternState<State>) => ({
@@ -705,8 +707,10 @@ for it. `list[i]!` is refused, because nothing checks it.
 
 As in JavaScript, two names can hold the same array, and a change through one
 shows in the other. A function can change an array that its caller made and
-passed. `[...list]` and `list.slice()` make a copy. An assignment to the state
-stores what the array holds at that moment.
+passed. A `Map`, a record and an array hold an array without a copy, so a loop
+can sort entries into groups, and the length of a group does not make the next
+entry slower. `[...list]` and `list.slice()` make a copy. An assignment to the
+state stores what the array holds at that moment.
 
 `pop` and `shift` take one element without a copy of the rest, so a queue of
 4,096 entries, the most that an array holds, is no problem.

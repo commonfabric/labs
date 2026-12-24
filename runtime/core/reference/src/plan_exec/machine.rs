@@ -325,6 +325,13 @@ impl<'p> Machine<'p, '_, '_> {
         ids.iter().map(|id| self.arg(frame, *id)).collect()
     }
 
+    /// Operands as new parts of a container.
+    fn parts(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
+        ids.iter()
+            .map(|id| Ok(self.arg(frame, *id)?.held()))
+            .collect()
+    }
+
     fn frozen_arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
         let value = self.arg(frame, id)?;
         self.freeze(value, 0)

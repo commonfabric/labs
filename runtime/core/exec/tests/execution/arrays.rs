@@ -46,6 +46,22 @@ fn a_change_of_an_array_shows_through_every_name_of_it() {
         ),
         ("while (a.length > 0) a.shift(); a.pop(); a[0] = 4;", "[4]"),
         (
+            "const m = new Map([[\"x\", a]]); m.set(\"y\", a); a.push(4); const b = m.get(\"y\"); if (b) b.push(5);",
+            "[3,1,2,4,5]",
+        ),
+        (
+            "const m = new Map([[\"x\", [...a]]]); a.push(4); const b = m.get(\"x\"); if (b) a.push(b.length);",
+            "[3,1,2,4,3]",
+        ),
+        (
+            "const m = new Map([[\"x\", a]]); const g = [...m.values()]; m.set(\"x\", [0]); for (const l of g) l.push(6);",
+            "[3,1,2,6]",
+        ),
+        (
+            "const g = [[0], [0]]; g.fill(a, 1); g.splice(0, 1, a, a); for (const l of g) l.push(l.length);",
+            "[3,1,2,3,4,5]",
+        ),
+        (
             "for (const [i, x] of a.entries()) if (i < 2) a[i + 1] = (a[i + 1] ?? 0) + x;",
             "[3,4,6]",
         ),
@@ -114,5 +130,69 @@ fn a_queue_and_a_stack_cost_about_the_same_for_each_element() {
         };
         let (short, long) = (fuel(1000), fuel(4000));
         assert!(long < growth * short, "{take}: {short} {long}");
+    }
+}
+
+/// A `Map`, a record and an array hold a list by reference, so a change of the
+/// list after it was stored copies nothing.
+#[test]
+fn grouping_costs_about_the_same_for_each_entry() {
+    let list = "const m = new Map<string, number[]>();";
+    let record = "const m = new Map<string, { n: number; list: number[] }>();";
+    for (groups, before, step, values, count) in [
+        (
+            1,
+            list,
+            "const g = m.get(k) ?? []; g.push(i); m.set(k, g);",
+            "m.values()",
+            "g.length",
+        ),
+        (
+            7,
+            list,
+            "const g = m.get(k) ?? []; g.push(i); m.set(k, g);",
+            "m.values()",
+            "g.length",
+        ),
+        (
+            1,
+            list,
+            "let g = m.get(k); if (g === undefined) { g = []; m.set(k, g); } g.push(i);",
+            "m.values()",
+            "g.length",
+        ),
+        (
+            7,
+            record,
+            "const g = m.get(k) ?? { n: 0, list: [] }; g.list.push(i); m.set(k, { ...g, n: g.n + 1 });",
+            "m.values()",
+            "(g.n === g.list.length ? g.n : 0)",
+        ),
+        (
+            1,
+            "const all: number[][] = [[]];",
+            "const g = all[0] ?? []; g.push(k.length > 0 ? i : 0); all[0] = g;",
+            "all",
+            "g.length",
+        ),
+    ] {
+        let mut app = app(&format!(
+            "{before}
+             const length = text.length;
+             for (let i = 0; i < length; i++) {{ const k = String(i % {groups}); {step} }}
+             let sum = 0;
+             for (const g of {values}) sum += {count};
+             s.written = JSON.stringify(sum);"
+        ));
+        let mut fuel = |length: usize| {
+            let run = app.load_as_reference(&"x".repeat(length), 1_000_000);
+            assert_eq!(
+                app.written(&run, "written"),
+                json::text(&length.to_string())
+            );
+            run.fuel_used as f64
+        };
+        let (short, long) = (fuel(400), fuel(4000));
+        assert!(long < 10.5 * short, "{step}: {short} {long}");
     }
 }

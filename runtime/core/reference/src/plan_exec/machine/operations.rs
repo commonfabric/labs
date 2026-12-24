@@ -75,7 +75,7 @@ impl Machine<'_, '_, '_> {
         self.charge(fields.len() as u64)?;
         let shape = self.operands.clone();
         for field in fields {
-            let value = self.arg(frame, field.value)?;
+            let value = self.arg(frame, field.value)?.held();
             entries.insert(field.field, self.record_field(ty, field.field, value)?);
         }
         self.operands = shape;
@@ -243,7 +243,7 @@ impl Machine<'_, '_, '_> {
             OptionalNone => Value::Undefined,
             OptionalSome { value } => {
                 let shape = self.operands.clone();
-                let child = self.arg(frame, *value)?;
+                let child = self.arg(frame, *value)?.held();
                 self.operands = shape;
                 Value::Some(child)
             }
@@ -266,7 +266,7 @@ impl Machine<'_, '_, '_> {
             }
             UnionNew { tag, value } => {
                 let shape = self.operands.clone();
-                let payload = self.arg(frame, *value)?;
+                let payload = self.arg(frame, *value)?.held();
                 self.operands = shape;
                 Value::Union { tag: *tag, payload }
             }

@@ -202,7 +202,7 @@ impl Machine<'_, '_, '_> {
         let shape = self.operands.clone();
         for entry in entries {
             // A failed property leaves the others available (VIEW-79).
-            let value = self.datum(frame.slot(entry.value)?)?;
+            let value = self.datum(frame.slot(entry.value)?)?.held();
             fields.push((entry.field, self.record_field(ty, entry.field, value)?));
         }
         self.operands = shape;
@@ -936,7 +936,7 @@ impl Machine<'_, '_, '_> {
             OptionalNone => Value::Undefined,
             OptionalSome { value } | UnionNew { value, .. } => {
                 let shape = self.operands.clone();
-                let payload = self.arg(frame, *value)?;
+                let payload = self.part(frame, *value)?;
                 self.operands = shape;
                 match instruction.operation {
                     UnionNew { tag, .. } => Value::Union { tag, payload },

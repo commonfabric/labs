@@ -1830,9 +1830,9 @@ declarations. Compiling a pattern requires no TypeScript type check.
     can be absent. `list[i] = (list[i] ?? 0) + value` says what to add to.
   - `push`, `pop` and `list[i] = value` cost the same at every length. `shift`
     costs little more, so a loop can use an array as a queue. The cost of the
-    other methods grows with the length of the array. The first change after
-    the array went into a record, another array or a `Map` copies the elements,
-    so a loop that puts it back after each `push` pays for its length each time.
+    other methods grows with the length of the array. A record, another array or
+    a `Map` that holds the array changes none of these costs, so a loop can
+    group entries in the arrays of a `Map`.
   - `for (const x of list)`, and the same over `list.entries()`, `list.keys()`
     or `list.values()`, sees every change that the body makes. A method such as
     `forEach` or `map` goes through as many elements as there were at the call,

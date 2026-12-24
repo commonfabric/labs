@@ -199,7 +199,7 @@ impl Machine<'_, '_, '_> {
             ArrayNew { elements } => {
                 self.elements(elements.len())?;
                 let shape = self.operands.clone();
-                let elements = self.args(frame, elements)?;
+                let elements = self.parts(frame, elements)?;
                 self.operands = shape;
                 return self.array_result(elements);
             }
@@ -262,7 +262,7 @@ impl Machine<'_, '_, '_> {
                                 .ok_or(RunFault::Range)?,
                             _ => items.len(),
                         };
-                        let value = self.arg(frame, *value)?;
+                        let value = self.part(frame, *value)?;
                         let length = items.len().max(position + 1);
                         drop(datum);
                         let cell = slot.mutable.as_ref().ok_or_else(Failure::invalid_value)?;
@@ -325,7 +325,7 @@ impl Machine<'_, '_, '_> {
                         let delete =
                             (index(&delete.value)?.trunc() as usize).min(items.len() - start);
                         self.elements(items.len() - delete + insert.len())?;
-                        let insert = self.args(frame, insert)?;
+                        let insert = self.parts(frame, insert)?;
                         let end = start + delete;
                         let mut updated = Vec::with_capacity(items.len() - delete + insert.len());
                         updated.extend_from_slice(&items[..start]);
@@ -345,7 +345,7 @@ impl Machine<'_, '_, '_> {
                         value, start, end, ..
                     } => {
                         let limits = self.array_limits(frame, items.len(), *start, *end)?;
-                        let value = self.arg(frame, *value)?;
+                        let value = self.part(frame, *value)?;
                         let mut items = items.clone();
                         items[limits].fill(value);
                         self.replace_array(slot, items)?;
@@ -450,7 +450,7 @@ impl Machine<'_, '_, '_> {
                 let slot = self.result(Value::Map(Vec::new()), true)?;
                 for pair in entries {
                     let (key, value) = self.pair(frame, pair.key, pair.value)?;
-                    self.put(&slot, key, Some(value))?;
+                    self.put(&slot, key, Some(value.held()))?;
                 }
                 return Ok(Some(slot));
             }
@@ -490,7 +490,7 @@ impl Machine<'_, '_, '_> {
         if matches!(op, MapSet { .. } | SetAdd { .. }) {
             drop(current);
             let value = match op {
-                MapSet { value, .. } => Some(self.arg(frame, *value)?),
+                MapSet { value, .. } => Some(self.part(frame, *value)?),
                 _ => None,
             };
             self.put(slot, probe.ok_or_else(Failure::invalid_plan)?, value)?;
@@ -618,6 +618,7 @@ impl Machine<'_, '_, '_> {
     /// holds too, such as a snapshot.
     fn unshare(&mut self, local: &mut LocalCollection, len: usize) -> Step<()> {
         if Rc::strong_count(&local.datum.value) > 1 {
+            panic!("PROBE: a second owner");
             self.charge(len as u64)?;
             self.allocate(local.datum.value.allocation_bytes())?;
             local.capacity = len;

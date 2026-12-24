@@ -1528,12 +1528,13 @@ impl<'a> Checker<'a, '_> {
                 if op != "??" {
                     c.narrow(&l.left, op == "&&")?
                 }
-                // An empty list has the type of the list that it stands for.
-                let empty = matches!(l.right.get_inner_expression(),
-                    ArrayExpression(list) if list.elements.is_empty());
-                let list = matches!(a.present(), T::Array(..)).then(|| a.present());
-                let expected = match (expected, &list) {
-                    (None, Some(list)) if empty && op != "&&" => Some(list),
+                // An empty list has the type of the list that it stands for,
+                // also inside of a record.
+                let other = a.present();
+                let expected = match (expected, &other) {
+                    (None, T::Array(..) | T::Record(_)) if op != "&&" && empty_list(&l.right) => {
+                        Some(&other)
+                    }
                     _ => expected,
                 };
                 let b = c.expr(&l.right, expected)?;
@@ -1767,4 +1768,25 @@ pub(crate) fn is_const(t: &TSType) -> bool {
     };
     r.type_arguments.is_none()
         && matches!(&r.type_name, TSTypeName::IdentifierReference(i) if i.name == "const")
+}
+
+/// Whether a literal has an empty list, whose elements have no type of their own.
+fn empty_list(e: &Expression) -> bool {
+    match e.get_inner_expression() {
+        Expression::ArrayExpression(list) => {
+            list.elements.is_empty()
+                || list
+                    .elements
+                    .iter()
+                    .filter_map(ArrayExpressionElement::as_expression)
+                    .any(empty_list)
+        }
+        Expression::ObjectExpression(record) => {
+            record.properties.iter().any(|property| match property {
+                ObjectPropertyKind::ObjectProperty(p) => empty_list(&p.value),
+                ObjectPropertyKind::SpreadProperty(_) => false,
+            })
+        }
+        _ => false,
+    }
 }

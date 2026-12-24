@@ -698,6 +698,15 @@ impl<'p> Machine<'p, '_, '_> {
         try_map(ids, |&id| self.arg(frame, id))
     }
 
+    /// The operand `id` as a new part of a container.
+    fn part(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
+        Ok(self.arg(frame, id)?.held())
+    }
+
+    fn parts(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
+        try_map(ids, |&id| self.part(frame, id))
+    }
+
     fn frozen_arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
         let value = self.arg(frame, id)?;
         let mutable = value.has_aliases();

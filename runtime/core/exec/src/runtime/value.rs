@@ -292,6 +292,16 @@ impl Datum {
         self.nested_aliases |= child.has_aliases();
     }
 
+    /// This value as a container holds it. The collection behind an alias owns
+    /// its data, and each read goes there. A second owner would make the next
+    /// change of the collection copy all of it.
+    pub(super) fn held(mut self) -> Self {
+        if self.alias.is_some() && !matches!(*self.value, Value::Reason(_)) {
+            self.value = Rc::new(Value::Array(Vec::new()));
+        }
+        self
+    }
+
     pub(super) fn has_aliases(&self) -> bool {
         self.alias.is_some() || self.nested_aliases
     }
