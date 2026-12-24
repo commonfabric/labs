@@ -3582,8 +3582,9 @@ impl Execution<'_> {
             }
             // The space has not stored this label before, for example because the
             // value comes from another space. Stage it with the row and the
-            // consumed gesture. The executor computed it from stored labels and
-            // the event's evidence, after it checked what the field requires.
+            // consumed gesture. A client states no label: this one comes from
+            // stored labels, the event's evidence and the settings of a service.
+            // The executor has checked what a written field requires.
             let mut staged = staged_labels.borrow_mut();
             let index = staged.iter().position(|v| v == shape).unwrap_or_else(|| {
                 staged.push(shape.clone());
