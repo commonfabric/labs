@@ -1231,6 +1231,8 @@ enum HeldRetry {
     /// The space is in use elsewhere.
     Busy,
     At(u64),
+    /// The scan is as it was stored, and is due again at this time.
+    Waits(u64),
 }
 
 pub(super) fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -4044,7 +4046,7 @@ impl Shared {
                 let retry = tokio::task::spawn_blocking(move || {
                     let retry = host.send_held(&mut turn, id, held, &session, at);
                     // A read that follows this turn starts a timer of its own.
-                    if !matches!(retry, Ok(HeldRetry::Busy | HeldRetry::At(_))) {
+                    if matches!(retry, Ok(HeldRetry::Done) | Err(_)) {
                         held.release(&session);
                     }
                     let live = turn.slot.live.as_ref();
@@ -4059,6 +4061,11 @@ impl Shared {
                     Ok(Ok(HeldRetry::At(next))) => {
                         at = next;
                         delay = at.saturating_sub(crate::lifecycle::now());
+                    }
+                    // The stored deadline stays the scan identity. A space that
+                    // closes and opens meanwhile reads it from there.
+                    Ok(Ok(HeldRetry::Waits(next))) => {
+                        delay = next.saturating_sub(crate::lifecycle::now());
                     }
                     Ok(Ok(HeldRetry::Busy)) => {
                         // Keep the original deadline as the scan identity.
@@ -4116,11 +4123,10 @@ impl Shared {
             return Ok(HeldRetry::Done);
         }
         // While a Home stays closed, a scan costs no evaluation and no write.
-        if let Some(live) = turn.slot.live.as_mut()
+        if let Some(live) = &turn.slot.live
             && let Some(next) = live.scan_waits(ingress)?
         {
-            live.application.issue_deadlines.insert(ingress, next);
-            return Ok(HeldRetry::At(next));
+            return Ok(HeldRetry::Waits(next));
         }
         let _use = self.authority.read().expect("authority turn");
         turn.slot.update(|mut live| {

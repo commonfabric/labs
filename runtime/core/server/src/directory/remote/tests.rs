@@ -1691,7 +1691,7 @@ impl Host {
         tokio::time::timeout(Duration::from_secs(60), kept).await?
     }
 
-    /// The commits whose rules wait, each with the time of the next attempt.
+    /// The commits whose rules wait, each with the deadline that is stored.
     async fn waiting(&self) -> HostResult<std::collections::BTreeMap<u64, u64>> {
         let shared = &self.directory.shared;
         let mut turn = shared.turn(self.home).await?;
@@ -1827,6 +1827,8 @@ async fn an_automatic_event_waits_for_a_home_that_cannot_open() -> HostResult<()
     let mut client = host.connect();
     let write = host.event("write", Argument::Text("figs".into()), 2);
     committed(host.settle(&mut client, write).await?);
+    // The server tries the Home again, more than once.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     // Nobody has the page open while the Home is closed, and the server closes
     // the files of its space.
     drop(client);
@@ -1890,12 +1892,8 @@ async fn commits_that_wait_for_a_home_leave_one_scan_that_costs_nothing() -> Hos
     assert_eq!(first.len(), 1);
     let evaluated = stored(&first)?;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let later = host.waiting().await?;
-    assert!(
-        later.keys().eq(first.keys()) && later > first,
-        "{first:?} {later:?}"
-    );
-    assert_eq!(stored(&later)?, evaluated);
+    assert_eq!(host.waiting().await?, first);
+    assert_eq!(stored(&first)?, evaluated);
 
     host.repair(home.home)?;
     host.keeps(&["plums for Ada"]).await?;
