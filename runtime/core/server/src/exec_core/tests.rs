@@ -983,13 +983,14 @@ fn retained_plans_require_the_current_root_and_all_stored_imports() {
     store.install_plan(&child).unwrap();
     store.install_plan(&parent).unwrap();
     let mut cache = None;
-    let initial = PlanAssets::load_retained(&store, root, &mut cache).unwrap();
-    let again = PlanAssets::load_retained(&store, root, &mut cache).unwrap();
+    let none = Default::default();
+    let initial = PlanAssets::load_retained(&store, root, &none, &mut cache).unwrap();
+    let again = PlanAssets::load_retained(&store, root, &none, &mut cache).unwrap();
     assert!(Arc::ptr_eq(&initial, &again));
     let mut missing = Store::open(dir.path().join("missing-child")).unwrap();
     missing.install_plan(&parent).unwrap();
-    assert!(PlanAssets::load_retained(&missing, root, &mut cache).is_err());
-    let other = PlanAssets::load_retained(&store, child_hash, &mut cache).unwrap();
+    assert!(PlanAssets::load_retained(&missing, root, &none, &mut cache).is_err());
+    let other = PlanAssets::load_retained(&store, child_hash, &none, &mut cache).unwrap();
     assert!(other.root(child_hash).is_some());
     assert!(!other.entries.contains_key(&root));
 }

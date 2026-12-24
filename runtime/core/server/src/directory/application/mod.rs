@@ -41,6 +41,7 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     World,
     client::{self, BrowserPolicy, BrowserSession, ConfirmedRow},
+    space_instance::PrivatePlan,
 };
 use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
@@ -175,6 +176,8 @@ impl Sequencing {
 struct Executable {
     windows: BTreeMap<QueryId, commonfabric_core_exec::eval::indexed::SortedWindow>,
     checked: Option<Arc<InstalledPlan>>,
+    /// The bytes of the plan and its imports if a branch installed it.
+    private: BTreeMap<PlanHash, Vec<u8>>,
     bytes: Vec<u8>,
     plan: Arc<ExecutablePlan>,
 }
@@ -215,14 +218,24 @@ impl Worker {
         store: &Store,
         hash: PlanHash,
         bytes: Vec<u8>,
+        private: Option<PrivatePlan<'_>>,
     ) -> Option<Arc<ExecutablePlan>> {
+        let retained = |plan: &ExecutablePlan| {
+            let private = private.filter(|_| !plan.sub_plans.is_empty());
+            private.map_or_else(BTreeMap::new, |p| p.retained(hash))
+        };
         let mut cached = self.executable.borrow_mut();
-        if let Some(entry) = cached.get(&hash)
+        if let Some(entry) = cached.get_mut(&hash)
             && entry.bytes == bytes
         {
+            // The main line can drop a version that a branch still has.
+            if entry.private.is_empty() {
+                entry.private = retained(&entry.plan);
+            }
             return Some(entry.plan.clone());
         }
         let plan = decode_executable(&bytes).ok()?;
+        let private = retained(&plan);
         let checked = if plan.sub_plans.is_empty() {
             Some(Arc::new(
                 InstalledPlan::from_executable(plan.clone(), hash).ok()?,
@@ -231,7 +244,8 @@ impl Worker {
             if executable_hash(&plan).ok()? != hash {
                 return None;
             }
-            self.assets(store, hash).ok()?.entries.get(&hash)?;
+            let assets = self.load_assets(store, hash, &private).ok()?;
+            assets.entries.get(&hash)?;
             None
         };
         let plan = Arc::new(plan);
@@ -243,6 +257,7 @@ impl Worker {
             Executable {
                 windows: cursor::projected_windows(&plan),
                 checked,
+                private,
                 bytes,
                 plan: plan.clone(),
             },
@@ -283,6 +298,17 @@ impl Worker {
         store: &Store,
         hash: PlanHash,
     ) -> HostResult<Arc<crate::http::PlanAssets>> {
+        let cached = self.executable.borrow();
+        let private = cached.get(&hash).map(|entry| &entry.private);
+        self.load_assets(store, hash, private.unwrap_or(&BTreeMap::new()))
+    }
+
+    fn load_assets(
+        &self,
+        store: &Store,
+        hash: PlanHash,
+        private: &BTreeMap<PlanHash, Vec<u8>>,
+    ) -> HostResult<Arc<crate::http::PlanAssets>> {
         let position = store.plan_cache_position()?;
         if self.asset_position.get() == Some(position)
             && let Some(assets) = self
@@ -293,8 +319,8 @@ impl Worker {
         {
             return Ok(assets);
         }
-        let assets =
-            crate::http::PlanAssets::load_retained(store, hash, &mut self.assets.borrow_mut())?;
+        let cache = &mut self.assets.borrow_mut();
+        let assets = crate::http::PlanAssets::load_retained(store, hash, private, cache)?;
         self.asset_position.set(Some(position));
         Ok(assets)
     }
@@ -2417,7 +2443,9 @@ fn repeated_reads_keep_verification_bound_to_the_installation() {
     let hash = executable_hash(&plan).unwrap();
     let bytes = encode_executable(&plan).unwrap();
     let installed = InstancePlan {
-        plan: worker.executable(&store, hash, bytes.clone()).unwrap(),
+        plan: worker
+            .executable(&store, hash, bytes.clone(), None)
+            .unwrap(),
         hash,
         ui: None,
         branch: None,
@@ -2429,17 +2457,17 @@ fn repeated_reads_keep_verification_bound_to_the_installation() {
     let replacement = encode_executable(&plan).unwrap();
     assert!(
         worker
-            .executable(&store, hash, replacement.clone())
+            .executable(&store, hash, replacement.clone(), None)
             .is_none()
     );
     assert!(
         worker
-            .executable(&store, executable_hash(&plan).unwrap(), replacement)
+            .executable(&store, executable_hash(&plan).unwrap(), replacement, None)
             .is_none()
     );
     assert!(Arc::ptr_eq(
         &installed.plan,
-        &worker.executable(&store, hash, bytes).unwrap()
+        &worker.executable(&store, hash, bytes, None).unwrap()
     ));
     assert!(Arc::ptr_eq(&checked, &worker.checked(&installed).unwrap()));
 }

@@ -1781,6 +1781,13 @@ pub struct PrivatePlan<'a> {
 }
 
 impl PrivatePlan<'_> {
+    /// Returns the bytes of the plan `root` and of its imports.
+    pub fn retained(&self, root: PlanHash) -> BTreeMap<PlanHash, Vec<u8>> {
+        let imports = self.imports.iter().map(|arg| arg.value.as_slice());
+        let imports = imports.map(|bytes| (PlanHash(content_hash(bytes)), bytes.to_vec()));
+        imports.chain([(root, self.root.to_vec())]).collect()
+    }
+
     /// Rebuilds the dependency closure without installing it on main.
     pub(crate) fn checked_imports(&self) -> binding::Result<Vec<InstalledPlan>> {
         let mut imports = Vec::with_capacity(self.imports.len());

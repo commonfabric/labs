@@ -535,7 +535,7 @@ impl Live {
         } else {
             decoded = self
                 .application
-                .executable(self.core.store(), row.plan, bytes)?;
+                .executable(self.core.store(), row.plan, bytes, None)?;
             &decoded
         };
         (plan.header.lineage == row.lineage).then(|| inspect(row.plan, plan))
@@ -583,6 +583,10 @@ impl Live {
             snapshot = Some((view, image));
         }
         let bytes = bytes.or_else(|| self.core.executable_bytes(hash).ok().flatten())?;
+        let version = snapshot
+            .as_ref()
+            .map(|(_, image)| image.version(row.lineage));
+        let private = version.flatten().and_then(|v| v.binding_plan().1);
         let plan = if let Some(asset) = asset(hash) {
             if hash != asset.installed.verified().hash() {
                 return None;
@@ -590,7 +594,7 @@ impl Live {
             asset.executable(&bytes)?
         } else {
             self.application
-                .executable(self.core.store(), hash, bytes)?
+                .executable(self.core.store(), hash, bytes, private)?
         };
         if plan.header.lineage != row.lineage {
             return None;

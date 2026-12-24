@@ -6316,6 +6316,19 @@ export const Heading = pattern((s:PatternState<{item:Item}>)=>({[UI]:<h1>{s.item
     let s = Server::start(root, &cli);
     let space = s.address(space);
     let source = s.address(source);
+
+    // The page of the branch uses a plan that only the branch has.
+    let list_lock = PlanLock::parse(next["lock"].as_str().unwrap()).unwrap();
+    let mut socket = socket::authenticate_url(format!("{}/ws", s.origin), 1).await;
+    rows(
+        &mut socket,
+        row(&app["instance"]),
+        list_lock.views.active["entry#List.[UI]"],
+        Some(save_branch.parse().unwrap()),
+    )
+    .await;
+    drop(socket);
+
     let reader = reader
         .replace("count:number", "count:number;total:number")
         .replace("size:s.list.count", "size:s.list.total");
