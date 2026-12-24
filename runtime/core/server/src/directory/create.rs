@@ -924,11 +924,18 @@ pub(crate) struct Shared {
     pub(super) hold_fences: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(super) issue_busy: tokio::sync::Notify,
+    /// How many refreshes of each space for a source have started. The gate
+    /// can still refuse one of them.
+    #[cfg(test)]
+    pub(super) refreshes: Mutex<BTreeMap<SpaceId, usize>>,
     #[cfg(test)]
     pub(super) completed_rules: Mutex<BTreeMap<(super::catalog::RuleCut, SpaceId), usize>>,
     pub(super) federation: super::federation::Federation,
     pub(super) waves: Arc<Mutex<super::routing::Waves>>,
     pub(super) failed_effects: Mutex<BTreeSet<SpaceId>>,
+    /// The refreshes that wait until the gate admits their reader, by the
+    /// reader and the source.
+    pub(super) awaiting_gate: Mutex<BTreeSet<(SpaceId, SpaceId)>>,
     /// Per-space cancellation tokens triggered when a space is unmounted or
     /// permanently closed/evicted from this host so deferred work stops waiting.
     departed: Mutex<BTreeMap<SpaceId, tokio_util::sync::CancellationToken>>,
@@ -1274,6 +1281,7 @@ impl Directory {
         let cold = Mutex::new(super::catchup::Mounted::new()?);
         let shared = Arc::new_cyclic(|weak| Shared {
             failed_effects: Default::default(),
+            awaiting_gate: Default::default(),
             departed: Default::default(),
             departed_consumers: Default::default(),
             revocations_read: Default::default(),
@@ -1299,6 +1307,8 @@ impl Directory {
             hold_fences: Default::default(),
             #[cfg(test)]
             issue_busy: Default::default(),
+            #[cfg(test)]
+            refreshes: Default::default(),
             #[cfg(test)]
             completed_rules: Default::default(),
             federation: Default::default(),
@@ -2271,7 +2281,7 @@ impl Shared {
         failure.map_or(Ok(count), Err)
     }
 
-    fn sweep(&self, idle: Duration) -> HostResult<usize> {
+    pub(super) fn sweep(&self, idle: Duration) -> HostResult<usize> {
         let ids: Vec<_> = self
             .registry
             .lock()
