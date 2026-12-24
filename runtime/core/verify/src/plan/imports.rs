@@ -180,19 +180,19 @@ pub(super) fn compatible_unless(
     (imported, remote): (&ExecutablePlan, TypeId),
     named: bool,
 ) -> Check<bool> {
-    let types = (local, remote);
-    alike(accepted, budget, plan, imported, types, Contracts::Compare)
+    let (local, remote) = ((plan, local), (imported, remote));
+    alike(accepted, budget, local, remote, named, Contracts::Compare)
 }
 
 fn alike(
     accepted: &mut TypePairs,
     budget: &schema::Budget,
-    plan: &ExecutablePlan,
-    imported: &ExecutablePlan,
-    types: (TypeId, TypeId),
+    (plan, local): (&ExecutablePlan, TypeId),
+    (imported, remote): (&ExecutablePlan, TypeId),
+    named: bool,
     contracts: Contracts,
 ) -> Check<bool> {
-    let mut pairs = vec![types];
+    let mut pairs = vec![(local, remote)];
     while let Some((local, remote)) = pairs.pop() {
         budget.charge(1)?;
         if accepted.insert((local, remote), true).is_some() {
@@ -647,7 +647,7 @@ impl PlanSchema<'_> {
 
     /// Whether the provider gives a field of an interface, or this plan can do
     /// without it.
-    pub fn gives_field(&self, field: &ContractField, provider: &VerifiedPlan<'_>) -> bool {
+    pub fn gives_field(&self, field: &ContractField, provider: &PlanSchema<'_>) -> bool {
         field.ty.optional
             || matches!(self.types[field.ty.ty.0 as usize], TypeDef::Optional { .. })
             || self.field_result(field, provider).is_some()
@@ -851,9 +851,9 @@ impl PlanSchema<'_> {
         alike(
             &mut TypePairs::new(),
             &schema::Budget::default(),
-            self.plan,
-            next.plan,
-            (local, remote),
+            (self.plan, local),
+            (next.plan, remote),
+            true,
             Contracts::CheckAtUse,
         )
         .unwrap_or(false)
