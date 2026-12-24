@@ -417,7 +417,7 @@ impl InstancePlan {
             if export.callable.is_some()
                 && (!super::follow::permits(
                     Some(core),
-                    peer,
+                    &peer.verified,
                     &self.plan,
                     commonfabric_core_ir::plan::VerbId(export.id),
                 ))
@@ -452,7 +452,7 @@ impl Live {
     }
 
     /// Checks current authority and existence labels on a retained instance.
-    fn readable_instance(
+    pub(super) fn readable_instance(
         &self,
         peer: &super::Peer,
         id: Id,
