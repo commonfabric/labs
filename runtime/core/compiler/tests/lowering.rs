@@ -10824,25 +10824,41 @@ function run(xs: number[], secret: number): number {{ {body} }}"
 
 #[test]
 fn an_assignment_in_a_loop_keeps_the_labels_it_read() {
-    for body in [
-        "for (const n of [1, 2]) { s.open = s.secret + n; }",
-        "for (const row of s.items) { if (row.n > s.secret) s.open = 1; }",
-        "let last = 0; for (const row of s.items) { s.open = last; last = s.secret + row.n; }",
-        "for (const n of [1, 2]) { for (const m of [1, 2]) { if (s.secret > n) s.open = m; } }",
-    ] {
-        let source = format!(
+    let source = |body: &str| {
+        format!(
             r#"import {{handler, pattern, type Confidential, type PatternState}} from '@commonfabric/pattern-language';
 type Team = readonly [{{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}}];
 type State = {{ items: {{ n: number }}[]; open: number; secret: Confidential<number, Team> }};
 const go = handler<void, State>((_, s) => {{ {body} }});
 export default pattern((s: PatternState<State>) => ({{ open: s.open, go: go(s) }}));"#
-        );
+        )
+    };
+    for body in [
+        "for (const n of [1, 2]) { s.open = s.secret + n; }",
+        "for (const row of s.items) { if (row.n > s.secret) s.open = 1; }",
+        "for (const n of [1, 2]) { for (const m of [1, 2]) { if (s.secret > n) s.open = m; } }",
+    ] {
+        let source = source(body);
         let d = refused(&request(&source), "D18");
         assert!(d.message.contains("reads secret"), "{body} {d:?}");
         accepted(&request(
             &source.replace("Confidential<number, Team>", "number"),
         ));
     }
+    // The first pass writes before it reads the secret.
+    let body =
+        "let last = 0; for (const row of s.items) { s.open = last; last = s.secret + row.n; }";
+    let (compiled, _) = accepted(&request(&source(body)));
+    let write = &compiled.flows[0];
+    assert_eq!(write.decision, flow::Decision::DecidedAtRunTime);
+    assert!(write.value.iter().any(|read| read.read == "secret"));
+    let [notice] = compiled.diagnostics.as_slice() else {
+        panic!("{:?}", compiled.diagnostics)
+    };
+    assert_eq!(notice.rule, "D18");
+    assert_eq!(notice.severity, Severity::Notice);
+    let refused = "refused at commit after a later observation";
+    assert!(notice.message.contains(refused), "{notice:?}");
 }
 
 /// Exports evaluate independently, so none can observe another's change.
@@ -13253,8 +13269,21 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
             "Default<Review[], []>",
             create("s.mine"),
             "PLAN-61",
-            "`reviews` keeps rows of its own. To share `mine`, declare `reviews` without a default"
+            "the input `reviews` of `Bakery` cannot take the rows of `mine`, because it has a default"
                 .into(),
+        ),
+        (
+            "Review[] | null",
+            create("s.mine"),
+            "PLAN-61",
+            "the input `reviews` of `Bakery` cannot take the rows of `mine`, because it can be absent or `null`"
+                .into(),
+        ),
+        (
+            "Other[]",
+            create("s.mine"),
+            "PLAN-61",
+            "because its rows are `Other` and the rows of `mine` are `Review`".into(),
         ),
         (
             "Review[]",
@@ -13288,7 +13317,16 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
             "missing required row field `text`".into(),
         ),
     ] {
-        let diagnostic = refused(&bakery(list, &call), rule);
+        let mut shop = bakery(list, &call);
+        let source = shop.modules.values_mut().next().unwrap();
+        *source = source.replace(
+            "interface Review ",
+            "interface Other { text: string } interface Review ",
+        );
+        if list.ends_with("null") {
+            *source = source.replace("s.reviews.length", "(s.reviews?.length ?? 0)");
+        }
+        let diagnostic = refused(&shop, rule);
         assert!(diagnostic.message.contains(&message), "{diagnostic:?}");
         assert_eq!(diagnostic.line, 19, "{diagnostic:?}");
     }
@@ -13314,6 +13352,95 @@ fn a_creation_names_what_to_write_instead_of_an_unsupported_list() {
     let message = "a view passes a stored collection here";
     assert!(diagnostic.message.contains(message), "{diagnostic:?}");
     assert_eq!(diagnostic.line, 22, "{diagnostic:?}");
+}
+
+#[test]
+fn a_view_shares_a_stored_list_only_with_a_child_that_names_its_interface() {
+    let page = |child: &str, own: &str| {
+        request(&format!(
+            r#"
+import {{pattern, UI, type Default, type PatternState}} from '@commonfabric/pattern-language';
+interface Link {{ url: string }}
+interface Item {{ url: string }}
+type Alias = {{ url: string }};
+export const List = pattern((s: PatternState<{{ title: string; {child} }}>) => ({{ [UI]: <p>{{s.title}}</p> }}));
+export const Page = pattern((s: PatternState<{{ {own} }}>) => ({{
+  [UI]: <div>{{s.saved && <List title="Links"
+    links={{s.saved}}/>}}</div>
+}}));
+"#
+        ))
+    };
+    let assert_refused = |page: &CompileRequest, reason: &str, line: usize| {
+        let diagnostic = refused(page, "PLAN-61");
+        let message = format!(
+            "the input `links` of `List` cannot take the rows of `saved`, because {reason}. To share the list, declare both as lists of the same `interface`"
+        );
+        assert!(diagnostic.message.contains(&message), "{diagnostic:?}");
+        assert_eq!(diagnostic.line, line, "{diagnostic:?}");
+    };
+    let links = "saved: Default<Link[], []>";
+    linked(&page("links: Link[]", links));
+    linked(&page("links?: Link[]", "saved?: Link[]"));
+    let types = "the rows of the two lists do not have the same `interface`";
+    let interfaces = "its rows are `Link` and the rows of `saved` are `Item`";
+    for (child, own, reason) in [
+        (
+            "links: { url: string }[]",
+            "saved: Default<{ url: string }[], []>",
+            types,
+        ),
+        ("links: Alias[]", "saved: Default<Alias[], []>", types),
+        // The rows have no fields that could differ.
+        ("links: {}[]", "saved: Default<{}[], []>", types),
+        ("links: Link[]", "saved: Default<Item[], []>", interfaces),
+        // The child takes the rows of `other`, which has a default.
+        (
+            "links: Link[]",
+            "other: Default<Link[], []>; saved: Default<Item[], []>",
+            interfaces,
+        ),
+        ("links: Default<Link[], []>", links, "it has a default"),
+        ("links?: Link[]", links, "it can be absent or `null`"),
+        ("links: Link[] | null", links, "it can be absent or `null`"),
+        (
+            "links: Link[]",
+            "saved?: Link[]",
+            "`saved` can be absent or `null`",
+        ),
+    ] {
+        assert_refused(&page(child, own), reason, 9);
+    }
+
+    // A wish finds a list of another space.
+    let mut wished = page("links: Link[]", r#"saved: Wish<Link[], "home", "links">"#);
+    let source = wished.modules.values_mut().next().unwrap();
+    *source = source
+        .replace(
+            "type PatternState}",
+            "type PatternState, type Wish, isReady}",
+        )
+        .replace("s.saved &&", "isReady(s.saved) &&");
+    let diagnostic = refused(&wished, "PLAN-61");
+    let message = "because `saved` is a wish. Show its rows in this pattern";
+    assert!(diagnostic.message.contains(message), "{diagnostic:?}");
+    assert_eq!(diagnostic.line, 9, "{diagnostic:?}");
+
+    let list = r#"import {pattern, UI, type PatternState} from '@commonfabric/pattern-language';
+interface Link { url: string }
+const List = pattern((s: PatternState<{ links: Link[] }>) => ({ [UI]: <p>{s.links.length}</p> }));
+export default List;"#;
+    let main = r#"import {pattern, UI, type Default, type PatternState} from '@commonfabric/pattern-language';
+import List from './list.tsx';
+interface Link { url: string }
+export default pattern((s: PatternState<{ saved: Default<Link[], []> }>) => ({ [UI]: <div><List links={s.saved}/></div> }));"#;
+    let mut files = request(main);
+    files.modules.insert("list.tsx".into(), list.into());
+    assert_refused(
+        &files,
+        "its rows are `Link` of list.tsx and the rows of `saved` are `Link` of main.tsx",
+        4,
+    );
 }
 
 #[test]
@@ -13943,3 +14070,6 @@ export const Page = pattern((s:PatternState<{{card:InstanceRef<{{room:{ty}}}>}}>
         );
     }
 }
+
+#[path = "lowering/loops.rs"]
+mod loops;
