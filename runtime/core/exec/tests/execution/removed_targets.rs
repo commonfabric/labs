@@ -38,7 +38,7 @@ export const Links = pattern((s: PatternState<State>) => ({{
   notes: s.links.map((l) => ({{ text: l.note }})),
   also: s.links.map((l) => ({{ text: l.note, title: l.also?.title ?? "none" }})),
   titles: s.links.map((l) => ({{ text: l.note, title: l.task.title }})),
-  tested: s.links.map((l) => ({{ text: l.note, gone: isUnavailable(l.task.title) }})),
+  tested: s.links.map((l) => ({{ text: l.note, unread: isUnavailable(l.task.title) }})),
 }}));"#
         ));
         let mut labels = LabelDictionary::new();
@@ -261,11 +261,14 @@ fn a_public_reference_to_a_private_row_stays() {
         assert_eq!(row("also"), [text("note"), failed()]);
         assert_eq!(row("tested"), [text("note"), Value::Bool(true)]);
         let output = links.list("tested", "alice", &world).unwrap();
-        let Value::Record(fields) = &*output.rows[0].record.value else {
-            panic!("{:?}", output.rows[0].record);
+        let fields = |value: &Value| match value {
+            Value::Record(fields) => fields.values().cloned().collect::<Vec<_>>(),
+            value => panic!("{value:?}"),
         };
-        let [note, gone] = &fields.values().collect::<Vec<_>>()[..] else {
-            panic!("{fields:?}");
+        // A record of one field is itself the value of its row.
+        let row = fields(&output.rows[0].record.value);
+        let [note, gone] = &fields(&row[0].value)[..] else {
+            panic!("{row:?}");
         };
         let bob = session(&links.labels, "bob", 1);
         let mut reads = |value: &Datum| {
@@ -275,6 +278,46 @@ fn a_public_reference_to_a_private_row_stays() {
         assert!(reads(note));
         assert!(!reads(gone));
     }
+}
+
+/// A tab can send the ID of any row. Bob's tab gets the same for a task of
+/// Alice's that the host left out and for one that is gone.
+#[test]
+fn a_tab_does_not_learn_that_a_row_was_withheld() {
+    let mut links = Links::new(OWN);
+    let mut world = links.world("bob", false, Reference::Bobs, GONE).unwrap();
+    let task = RowKey {
+        relation: links.relation("tasks"),
+        id: commonfabric_core_ir::identity::Id::from_bytes([1; 32]),
+    };
+    let relation = links.relation("links");
+    let also = FieldId(links.field(relation, "also"));
+    let ty = &links.plan.relations[&relation].fields[&also].ty;
+    let reader = session(&links.labels, "bob", 1);
+    let [gone, withheld] = [false, true].map(|withheld| {
+        if withheld {
+            world.omitted.insert(task.clone(), ());
+        }
+        let sent = Datum::new(
+            Value::Reference(commonfabric_core_exec::Reference::Row(task.clone())),
+            links.labels.public(),
+        );
+        let loaded = |_: RelationId| true;
+        let clearance = reader.clearance();
+        SessionValue::new(
+            &world,
+            &links.plan,
+            ty,
+            sent,
+            clearance,
+            &loaded,
+            &mut links.labels,
+        )
+        .unwrap()
+        .datum
+    });
+    assert_eq!(gone, withheld);
+    assert_eq!(*gone.value, Value::Undefined);
 }
 
 /// Nobody wrote that the row is gone, so the absent value has no author.

@@ -2159,6 +2159,32 @@ fn row_exists_uses_the_same_clearance_and_label_for_presence_tombstone_and_absen
     }
 }
 
+/// The answer and its label tell a reader nothing about a row that only somebody
+/// else may know of.
+#[test]
+fn a_row_of_another_reader_exists_no_more_than_a_removed_one() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut body = Body::new(&[OTHER]);
+    let exists = body.add(Operation::RowExists { row: v(0) }, Some(BOOL));
+    let exists = handler(&mut plan, body.finish(ret(exists.0)), &[]);
+    let mut present = fixture.world.clone();
+    present.rows.get_mut(&fixture.row).unwrap().existence = fixture.secret.clone();
+    let mut removed = present.clone();
+    removed.rows.remove(&fixture.row);
+    let hidden = fixture.secret.clone();
+    removed.tombstones.insert(fixture.row.clone(), hidden);
+    let link = fixture.link();
+    let owner = std::mem::replace(&mut fixture.reader, fixture.viewer.clone());
+    for snapshot in [&present, &removed] {
+        let run = fixture.run_in(&plan, exists, vec![link.clone()], 96, snapshot, false);
+        assert_eq!(run.result, Ok(fixture.public(Value::Bool(false))));
+    }
+    fixture.reader = owner;
+    let run = fixture.run_in(&plan, exists, vec![link], 96, &present, false);
+    assert_eq!(*run.result.unwrap().value, Value::Bool(true));
+}
+
 #[test]
 fn collection_append_and_insert_keep_nested_null() {
     for insert in [false, true] {

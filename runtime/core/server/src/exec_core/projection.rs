@@ -501,6 +501,7 @@ impl Read<'_> {
         )?;
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
+        let mut replaced = vec![];
         let (loaded, activated) = (&projection.loaded, &projection.activated);
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
@@ -523,17 +524,16 @@ impl Read<'_> {
                 })?;
                 let row = world.rows.get(&key).ok_or("Missing session singleton")?;
                 saved.entry(key).or_insert_with(|| row.clone());
-                let at = (plan, self.policy);
                 let value = checked(client::SessionValue::new(
                     world,
-                    at,
+                    plan,
                     ty,
                     value,
                     session.clearance(),
                     &|relation| loaded.contains(&relation) || activated.contains(&relation),
                     dictionary,
                 ))?;
-                checked(value.store(world, at, field))?;
+                replaced.push(checked(value.store(world, (plan, self.policy), field))?);
             }
             let supplied = homes.bind_selected(
                 verified,
@@ -1075,6 +1075,9 @@ impl Read<'_> {
         // This viewer's requests must not enter a reusable projection.
         world.requests = None;
         world.rows.extend(saved);
+        for replaced in replaced {
+            replaced.unbury(world);
+        }
         result
     }
 }

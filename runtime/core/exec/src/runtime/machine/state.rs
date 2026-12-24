@@ -132,12 +132,11 @@ impl Machine<'_, '_, '_> {
                     })
             })
             .or_else(|| {
-                self.environment
-                    .world
-                    .tombstones
-                    .get(key)
-                    .filter(|_| self.environment.in_scope(key))
-            });
+                let world = self.environment.world;
+                let removed = world.tombstones.get(key);
+                removed.filter(|_| self.environment.in_scope(key))
+            })
+            .or_else(|| self.environment.gone?.get(key));
         if let Some(actual) = last_existence.cloned() {
             let label = Self::join(self.labels, &label, &actual)?;
             let clearance = self.environment.session.clearance();
@@ -153,9 +152,10 @@ impl Machine<'_, '_, '_> {
     /// cannot tell, and does not have every row.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn removed(&self, key: &RowKey) -> bool {
-        let world = self.environment.world;
+        let Evaluator { world, gone, .. } = self.environment;
         world.partial
             || world.tombstones.contains_key(key)
+            || gone.is_some_and(|gone| gone.contains_key(key))
             || self
                 .overlay
                 .staged

@@ -871,7 +871,11 @@ they typed.
   existing row changes. Two issuers who state the same thing hold two rows,
   and neither can change or remove the other's.
 - **T-DATA-20. Removal.** An option is removed. Votes that referred to it
-  read their reference as absent. A new option with the same name has a new
+  read their reference as absent, and the list of votes, an open page and an
+  event that reads a vote keep the rest, also after a restart. A vote can get
+  another option, and it can be removed. A reader who may not know of the
+  option reads the same through a vote before and after the removal. A new
+  option with the same name has a new
   identifier, and no vote refers to it. A derived list of mentions changes
   when the text it is computed from is edited.
 - **T-DATA-23. Shared text.** Three clients each make a generated sequence of

@@ -2950,6 +2950,7 @@ impl Execution<'_> {
             evaluator.seek = Some(&seek);
         }
         let mut values = BTreeMap::new();
+        let gone;
         let allocations = Default::default();
         if installed.ui.is_some()
             && let Input::Verb(_, m, ..) = input
@@ -2994,15 +2995,16 @@ impl Execution<'_> {
                     return Err(ReasonClass::Invalid);
                 }
             }
-            client::settle_session_inputs(
+            gone = client::settle_session_inputs(
                 &world,
-                (plan, &policy),
+                plan,
                 &mut values,
                 caller.clearance(),
                 &|relation| complete.contains(&relation),
                 &mut labels,
             )?;
             evaluator.session_inputs = Some(&values);
+            evaluator.gone = Some(&gone);
             evaluator.allocations = Some(&allocations);
         }
         let mut fuel = 1_000_000;

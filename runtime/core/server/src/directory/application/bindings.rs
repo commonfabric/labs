@@ -733,7 +733,7 @@ pub(crate) fn resumed_controls(
     checked_controls(plan, policy, &fields, bytes, labels, true).unwrap_or_default()
 }
 
-type Defaults = BTreeMap<FieldUse, (views::Field, Option<commonfabric_core_exec::Datum>)>;
+type Defaults = BTreeMap<FieldUse, (views::Field, client::Replaced)>;
 
 /// CLIENT-90 binds a review to the same session-scoped controls used to
 /// project the mounted template, including conditionally visible actions.
@@ -754,9 +754,9 @@ pub(super) fn apply_controls(
         let value = packed.restore(plan, ty, labels).ok()?;
         let loaded = |relation| complete.contains(&relation);
         let at = (plan, policy);
-        let value = SessionValue::new(world, at, ty, value, reader, &loaded, labels).ok()?;
-        let default = value.store(world, at, field).ok()?;
-        saved.insert(field.clone(), (packed.clone(), default));
+        let value = SessionValue::new(world, plan, ty, value, reader, &loaded, labels).ok()?;
+        let replaced = value.store(world, at, field).ok()?;
+        saved.insert(field.clone(), (packed.clone(), replaced));
     }
     Some(saved)
 }
@@ -768,14 +768,9 @@ pub(super) fn restore_controls(
     policy: &BrowserPolicy,
     world: &mut World,
 ) -> Option<()> {
-    for (field, (_, default)) in saved {
+    for (field, (_, replaced)) in saved {
         let key = client::session_key(policy.instance, field.relation, policy.partition);
-        let fields = &mut world.rows.get_mut(&key)?.fields;
-        if let Some(value) = default {
-            fields.insert(field.field, value);
-        } else {
-            fields.remove(&field.field);
-        }
+        replaced.restore(world, &key)?;
     }
     Some(())
 }
@@ -1506,7 +1501,8 @@ impl Subscription {
                     if let Some(editor) = verified.text_editor(template_id, hole_id)
                         && let Some(field) = policy.inputs.get(&editor.input)
                         && field.field == editor.field
-                        && let Some((control, Some(default))) = saved.get(field)
+                        && let Some((control, replaced)) = saved.get(field)
+                        && let Some(default) = &replaced.value
                     {
                         crate::exec_core::restore_editor(output, hole.field, control, default);
                     }

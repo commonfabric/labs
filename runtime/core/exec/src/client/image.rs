@@ -656,7 +656,8 @@ pub fn update_rows(
         held: references,
         missing: MissingTarget::Refused,
     };
-    decode_rows(world, policy, plan, rows, classes, public, targets, None)
+    decode_rows(world, policy, plan, rows, classes, public, targets)?;
+    Ok(())
 }
 
 /// Decodes the changed rows of an image that can lack the targets of its
@@ -671,12 +672,14 @@ pub fn update_image(
     targets: Targets,
 ) -> Result<(), Refusal> {
     let public = &dictionary.public();
-    let labels = Some(dictionary);
-    decode_rows(world, policy, plan, rows, classes, public, targets, labels)
+    let unsettled = decode_rows(world, policy, plan, rows, classes, public, targets)?;
+    world.partial |= matches!(targets.missing, MissingTarget::Unknown);
+    settle_rows(world, policy, plan, unsettled, dictionary, targets)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn decode_rows(
+/// Decodes the changed rows of an image whose other rows can still follow.
+/// Returns the rows that `settle_rows` needs after the last one of them.
+pub fn decode_rows(
     world: &mut World,
     policy: &super::BrowserPolicy,
     plan: &ExecutablePlan,
@@ -684,8 +687,7 @@ fn decode_rows(
     classes: &PlanTable<u32, TimedLabel>,
     public: &TimedLabel,
     targets: Targets,
-    mut dictionary: Option<&mut LabelDictionary>,
-) -> Result<(), Refusal> {
+) -> Result<Vec<RowKey>, Refusal> {
     let label = |class: u32| {
         if class == 0 {
             Ok(public.clone())
@@ -761,57 +763,107 @@ fn decode_rows(
             },
         );
     }
+    Ok(unsettled)
+}
+
+/// Applies DATA-15 to the references of these rows. A reference can name a row
+/// that is decoded after it, so the image has to have every row that is loaded
+/// with them.
+pub fn settle_rows(
+    world: &mut World,
+    policy: &super::BrowserPolicy,
+    plan: &ExecutablePlan,
+    unsettled: Vec<RowKey>,
+    labels: &mut LabelDictionary,
+    targets: Targets,
+) -> Result<(), Refusal> {
     let MissingTarget::Gone(loaded) = targets.missing else {
         return Ok(());
     };
-    // A reference can name a row that was decoded after it.
     for key in unsettled {
         let definition = &plan.relations[&key.relation];
         let mut row = world.rows[&key].clone();
         let mut references = References {
             plan,
-            policy,
             world,
             scope: definition.scope,
             held: &|key| targets.held.contains_key(key.id.as_bytes()),
             loaded: &|relation| loaded(relation).then_some(true).ok_or(Refusal::Refused),
             reader: None,
-            labels: dictionary.as_deref_mut().ok_or(Refusal::Refused)?,
-            gone: vec![],
+            labels,
+            gone: Gone::default(),
         };
         for (id, value) in row.fields.iter_mut() {
             references.settle(&definition.fields[id].ty, value)?;
         }
         let gone = references.gone;
-        bury(world, plan, policy, gone);
+        bury(world, plan, policy, &gone);
         world.rows.insert(key, row);
     }
     Ok(())
 }
 
-/// Lets a read of these rows find nothing, under the label of each.
+/// The rows that a reader does not find, each with the label of that read.
+pub type Gone = RowTable<TimedLabel>;
+
+/// Lets a read of these rows find nothing, under the label of each. Returns
+/// those that were not known to be gone.
 fn bury(
     world: &mut World,
     plan: &ExecutablePlan,
     policy: &super::BrowserPolicy,
-    gone: Vec<(RowKey, TimedLabel)>,
-) {
+    gone: &Gone,
+) -> Vec<RowKey> {
+    let mut buried = vec![];
     for (key, label) in gone {
+        // The image can have a row that this reader may not know of.
+        if world.rows.contains_key(key) || world.tombstones.contains_key(key) {
+            continue;
+        }
         if plan.relations[&key.relation].scope != Scope::PerSpace {
             let partition = policy.partition.to_le_bytes().to_vec();
             world.partitions.insert(key.clone(), partition);
         }
-        if !world.tombstones.contains_key(&key) {
-            world.tombstones.insert(key, label);
-        }
+        world.tombstones.insert(key.clone(), label.clone());
+        buried.push(key.clone());
     }
+    buried
 }
 
 /// A value that a tab holds for a field of its session row.
 pub struct SessionValue {
     /// The value, whose references to rows that are gone read as absent.
     pub datum: Datum,
-    gone: Vec<(RowKey, TimedLabel)>,
+    gone: Gone,
+}
+
+/// What `SessionValue::store` changed. An image can outlive the values of a tab.
+pub struct Replaced {
+    /// The value that the field had before.
+    pub value: Option<Datum>,
+    field: FieldId,
+    buried: Vec<RowKey>,
+}
+
+impl Replaced {
+    /// Forgets the rows that only the value of the tab names.
+    pub fn unbury(&self, world: &mut World) {
+        for key in &self.buried {
+            world.tombstones.remove(key);
+            world.partitions.remove(key);
+        }
+    }
+
+    /// Undoes the change of the session row and of the world.
+    pub fn restore(self, world: &mut World, session: &RowKey) -> Option<()> {
+        self.unbury(world);
+        let fields = &mut world.rows.get_mut(session)?.fields;
+        match self.value {
+            Some(value) => fields.insert(self.field, value),
+            None => fields.remove(&self.field),
+        };
+        Some(())
+    }
 }
 
 impl SessionValue {
@@ -819,7 +871,7 @@ impl SessionValue {
     /// the image has every row of a relation that the reader can have.
     pub fn new(
         world: &World,
-        (plan, policy): (&ExecutablePlan, &super::BrowserPolicy),
+        plan: &ExecutablePlan,
         ty: &FieldType,
         mut datum: Datum,
         reader: &commonfabric_core_kernel::Clearance,
@@ -828,49 +880,56 @@ impl SessionValue {
     ) -> Result<Self, Refusal> {
         let mut references = References {
             plan,
-            policy,
             world,
             scope: Scope::PerSession,
-            held: &|key| world.rows.contains_key(key) || world.omitted.contains_key(key),
+            held: &|_| false,
             loaded: &|relation| Ok(loaded(relation)),
             reader: Some(reader),
             labels,
-            gone: vec![],
+            gone: Gone::default(),
         };
         references.settle(ty, &mut datum)?;
         let gone = references.gone;
         Ok(Self { datum, gone })
     }
 
-    /// Puts the value into the session row and returns the previous one.
+    /// Puts the value into the session row.
     pub fn store(
         self,
         world: &mut World,
         (plan, policy): (&ExecutablePlan, &super::BrowserPolicy),
         field: &FieldUse,
-    ) -> Result<Option<Datum>, Refusal> {
-        bury(world, plan, policy, self.gone);
+    ) -> Result<Replaced, Refusal> {
         let key = session_key(policy.instance, field.relation, policy.partition);
         let row = world.rows.get_mut(&key).ok_or(Refusal::Missing)?;
-        Ok(row.fields.insert(field.field, self.datum))
+        Ok(Replaced {
+            field: field.field,
+            value: row.fields.insert(field.field, self.datum),
+            buried: bury(world, plan, policy, &self.gone),
+        })
     }
 }
 
-/// Applies DATA-15 to the values that a tab sends with an event.
+/// Applies DATA-15 to the values that a tab sends with an event. Returns the
+/// rows that they name and that the event does not find.
 pub fn settle_session_inputs(
     world: &World,
-    at: (&ExecutablePlan, &super::BrowserPolicy),
+    plan: &ExecutablePlan,
     values: &mut PlanTable<(RowKey, FieldId), Datum>,
     reader: &commonfabric_core_kernel::Clearance,
     loaded: &dyn Fn(RelationId) -> bool,
     labels: &mut LabelDictionary,
-) -> Result<(), Refusal> {
+) -> Result<Gone, Refusal> {
+    let mut gone = Gone::default();
     for ((row, field), value) in values.iter_mut() {
-        let ty = &at.0.relations[&row.relation].fields[field].ty;
-        let settled = SessionValue::new(world, at, ty, value.clone(), reader, loaded, labels)?;
+        let ty = &plan.relations[&row.relation].fields[field].ty;
+        let settled = SessionValue::new(world, plan, ty, value.clone(), reader, loaded, labels)?;
         *value = settled.datum;
+        for (key, label) in &settled.gone {
+            gone.insert(key.clone(), label.clone());
+        }
     }
-    Ok(())
+    Ok(gone)
 }
 
 /// Returns the synthetic singleton key shared by session reads and replay.
@@ -1161,10 +1220,10 @@ fn has_rows_per_reader(plan: &ExecutablePlan, def: &RelationDef) -> bool {
 /// can have such a row, and it counts as missing.
 struct References<'a> {
     plan: &'a ExecutablePlan,
-    policy: &'a super::BrowserPolicy,
     world: &'a World,
     /// The scope of the row that has the value.
     scope: Scope,
+    /// Whether a row exists that `world` can lack.
     held: &'a dyn Fn(&RowKey) -> bool,
     /// Whether the image has every row of a relation that the reader can have.
     loaded: &'a dyn Fn(RelationId) -> Result<bool, Refusal>,
@@ -1173,7 +1232,7 @@ struct References<'a> {
     reader: Option<&'a commonfabric_core_kernel::Clearance>,
     labels: &'a mut LabelDictionary,
     /// The rows that a read does not find, each with the label of that read.
-    gone: Vec<(RowKey, TimedLabel)>,
+    gone: Gone,
 }
 
 impl References<'_> {
@@ -1211,9 +1270,7 @@ impl References<'_> {
                     let label = crate::cfc::join(self.labels, &label, &bound)?;
                     *value = Datum::new(Value::Undefined, label);
                 }
-                if !self.world.rows.contains_key(&key) {
-                    self.gone.push((key, bound));
-                }
+                self.gone.insert(key, bound);
             }
             (TypeDef::Optional { value: ty }, Value::Some(inner)) => {
                 self.visit(*ty, true, inner)?;
@@ -1257,19 +1314,17 @@ impl References<'_> {
         key: &RowKey,
         label: &TimedLabel,
     ) -> Result<Option<(TimedLabel, bool)>, Refusal> {
-        let held = (self.held)(key);
-        if held && !self.hidden(key)? {
+        let held = match self.world.rows.get(key) {
+            Some(row) => !self.hidden(key, row)?,
+            None => (self.held)(key),
+        };
+        if held {
             return Ok(None);
         }
         let mut known = true;
         let mut bound = self.labels.public();
         for (relation, def) in homes(self.plan, row_type) {
-            // Without the whole relation, a row that the image has stays.
-            let whole = match (self.loaded)(relation) {
-                Err(_) if held => false,
-                loaded => loaded?,
-            };
-            if !whole {
+            if !(self.loaded)(relation)? {
                 return Ok(None);
             }
             // The image has no rows of other people, and their rows are not gone.
@@ -1289,12 +1344,9 @@ impl References<'_> {
         Ok(Some((bound, known)))
     }
 
-    /// Whether the image has the row and this reader may not know of it. The
+    /// Whether the image has the row, but this reader may not know of it. The
     /// label of a relation with rows per reader is the one of this reader's rows.
-    fn hidden(&mut self, key: &RowKey) -> Result<bool, Refusal> {
-        let Some(row) = self.world.rows.get(key) else {
-            return Ok(false);
-        };
+    fn hidden(&mut self, key: &RowKey, row: &Row) -> Result<bool, Refusal> {
         if !has_rows_per_reader(self.plan, &self.plan.relations[&key.relation]) {
             return Ok(false);
         }

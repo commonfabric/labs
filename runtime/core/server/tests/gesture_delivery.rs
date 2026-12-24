@@ -1835,6 +1835,70 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     app.shutdown().await;
 }
 
+/// A tab keeps a record with a required reference. The field of the reference
+/// cannot be absent, so the page and a handler test for it.
+#[tokio::test]
+async fn a_handler_tests_whether_a_row_that_its_tab_refers_to_is_gone() {
+    let source = r#"import { type Default, handler, isUnavailable, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Stop { name: string }
+type State = {
+  stops: Default<Stop[], []>;
+  report: Default<string, "">;
+  plan?: PerSession<{ stop: Stop; note: string }>;
+};
+const add = handler<void, State>((_, s) => { s.stops.push({ name: "Harbor" }); });
+const choose = handler<void, State>((_, s) => {
+  for (const stop of s.stops) s.plan = { stop, note: "Boats" };
+});
+const report = handler<void, State>((_, s) => {
+  if (s.plan === undefined) return;
+  s.report = s.plan.note + ": " + (isUnavailable(s.plan.stop.name) ? "gone" : s.plan.stop.name);
+});
+const remove = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop !== undefined) s.stops.remove(stop);
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  <button onClick={choose(s)}>Choose</button>
+  <button onClick={report(s)}>Report</button>
+  <button onClick={remove(s)}>Remove</button>
+  <p>{s.plan ? isUnavailable(s.plan.stop.name) ? "gone" : s.plan.stop.name : "none"}</p>
+  <b>{s.report}</b>
+</main> }));"#;
+    // Two windows of one person, and a second person.
+    let mut app = Harness::install(compile(source), &[1, 1, 2]).await;
+    app.fire(0, click("Add")).await;
+    for viewer in 0..3 {
+        app.fire(viewer, click("Choose")).await;
+        assert_eq!(app.view(viewer).one("p").text, "Harbor");
+    }
+    for (button, name) in [("Report", "Harbor"), ("Remove", "gone")] {
+        let done = app.fire(0, click(button)).await;
+        assert!(matches!(done.outcome, Some(Outcome::Committed { .. })));
+        for viewer in 0..3 {
+            assert_eq!(app.view(viewer).one("p").text, name);
+            assert_eq!(app.view(viewer).one("b").text, "Boats: Harbor");
+        }
+    }
+    for viewer in 0..3 {
+        let done = app.fire(viewer, click("Report")).await;
+        let outcome = done.outcome;
+        assert!(
+            matches!(outcome, Some(Outcome::Committed { .. })),
+            "{viewer}: {outcome:?}"
+        );
+        assert_eq!(app.view(viewer).one("b").text, "Boats: gone");
+        app.fire(viewer, click("Add")).await;
+        app.fire(viewer, click("Choose")).await;
+        app.fire(viewer, click("Report")).await;
+        assert_eq!(app.view(viewer).one("b").text, "Boats: Harbor");
+        app.fire(viewer, click("Remove")).await;
+        assert_eq!(app.view(viewer).one("p").text, "gone");
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn mapped_click_passes_the_second_row_only() {
     let mut app = Harness::install(compile(LIST), &[1, 2]).await;

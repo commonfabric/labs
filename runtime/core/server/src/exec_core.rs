@@ -1445,9 +1445,9 @@ impl BrowserBindings {
             }
         }
         let (loaded, activated) = (&projection.loaded, &projection.activated);
-        checked(client::settle_session_inputs(
+        let gone = checked(client::settle_session_inputs(
             world,
-            (plan, &policy),
+            plan,
             &mut values,
             session.clearance(),
             &|relation| loaded.contains(&relation) || activated.contains(&relation),
@@ -1472,6 +1472,7 @@ impl BrowserBindings {
         }
         evaluator.allocations = Some(&allocations);
         evaluator.session_inputs = Some(&values);
+        evaluator.gone = Some(&gone);
         let mut fuel = request.fuel();
         let event = if let Some(rule) = rule {
             let mut counters = Default::default();
