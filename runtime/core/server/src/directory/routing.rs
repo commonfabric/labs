@@ -16127,16 +16127,17 @@ export const Watcher=pattern((s:PatternState<State>)=>{
  saved:once(send,n>0?{n}:undefined,`${n}`).pending};
 });"#;
 
-    /// `WATCHER` with a rule that sends nothing before `start`.
+    /// `WATCHER` with a rule that sends nothing before `start`. That verb writes
+    /// to a list, because a call opens each instance that the rows it loads name.
     fn started_watcher() -> String {
         WATCHER
-            .replace("saved:Default", "on:Default<boolean,false>; saved:Default")
+            .replace("saved:Default", "starts:Default<{on:boolean}[],[]>; saved:Default")
             .replace(
                 "const leave=",
-                "const start=handler<void,State>((_,s)=>{s.on=true;});\nconst leave=",
+                "const start=handler<void,State>((_,s)=>{s.starts.push({on:true});});\nconst leave=",
             )
             .replace("leave:leave(s),", "leave:leave(s),start:start(s),")
-            .replace("once(send,n>0?", "once(send,s.on&&n>0?")
+            .replace("once(send,n>0?", "once(send,s.starts.length>0&&n>0?")
     }
 
     const RELAY: &str = r#"
