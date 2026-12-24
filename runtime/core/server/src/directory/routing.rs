@@ -16581,10 +16581,20 @@ export const Relay=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// What happens to a space right after a change.
+    #[derive(Clone, Copy, PartialEq)]
+    enum AfterChange {
+        Nothing,
+        /// The gate refuses it for a while.
+        Sealed,
+        /// The server also closes its files, and nothing may open them until the
+        /// gate admits the space again.
+        Evicted,
+    }
+
     /// The board changes after the rule has read it and before the catalog has
-    /// the edge, so the commit finds no rule to run. The board can be `sealed` for
-    /// a while right after that.
-    async fn change_before_the_edge(sealed: bool) -> HostResult<()> {
+    /// the edge, so the commit finds no rule to run.
+    async fn change_before_the_edge(then: AfterChange) -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, peer, _output) = connect(&host);
         let dir = tempfile::tempdir()?;
@@ -16600,7 +16610,11 @@ export const Relay=pattern((s:PatternState<State>)=>{
         let shared = &directory.shared;
         let mut turn = shared.turn(watcher.id).await.unwrap();
         turn.slot.wake(shared, watcher.id)?;
+        let file = super::super::sharded_path(&dir.path().join("data"), board.id);
+        let file = file.join("space.sqlite");
+        let aside = file.with_extension("aside");
         let change = {
+            let (file, aside) = (file.clone(), aside.clone());
             let (shared, peer, board) = (shared.clone(), peer.clone(), board.clone());
             let gate = gate.clone();
             let runtime = tokio::runtime::Handle::current();
@@ -16611,8 +16625,13 @@ export const Relay=pattern((s:PatternState<State>)=>{
                 let mut turn = shared.available(board.id).ok().unwrap();
                 let add = board.act(&shared, &mut turn, (2, &peer), "add", None);
                 add.unwrap();
-                if sealed {
+                if then != AfterChange::Nothing {
                     gate.table.seal(&crate::auth::did(&board.id));
+                }
+                if then == AfterChange::Evicted {
+                    shared.close(turn).unwrap();
+                    shared.heads.remove(board.id);
+                    std::fs::rename(file, aside).unwrap();
                 }
             }
         };
@@ -16622,9 +16641,12 @@ export const Relay=pattern((s:PatternState<State>)=>{
         live.application.after_rule_read = Some(Box::new(change));
         watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
         drop(turn);
-        if sealed {
+        if then != AfterChange::Nothing {
             shared.rules_rest(watcher.id).await;
             assert_eq!(watcher.sent(dir.path())?, 0);
+            if then == AfterChange::Evicted {
+                std::fs::rename(aside, file)?;
+            }
             gate.table.open(&crate::auth::did(&board.id), 2);
         }
         rules_have_run(shared).await?;
@@ -16634,13 +16656,14 @@ export const Relay=pattern((s:PatternState<State>)=>{
 
     #[tokio::test]
     async fn a_rule_runs_for_a_change_that_came_before_its_edge() -> HostResult<()> {
-        change_before_the_edge(false).await
+        change_before_the_edge(AfterChange::Nothing).await
     }
 
     #[tokio::test]
     async fn a_rule_runs_for_a_change_before_its_edge_after_the_space_was_sealed() -> HostResult<()>
     {
-        change_before_the_edge(true).await
+        change_before_the_edge(AfterChange::Sealed).await?;
+        change_before_the_edge(AfterChange::Evicted).await
     }
 
     /// The rule reads a value that its source computes from a third space, and
