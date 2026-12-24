@@ -9,7 +9,6 @@ use commonfabric_core_ir::{
         TypeDef, TypeId,
     },
 };
-use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::schema::key::Kind;
 
 use crate::{Datum, Reference, Refusal, Value};
@@ -27,35 +26,22 @@ pub fn contains_instance_handle(plan: &ExecutablePlan, ty: TypeId) -> bool {
     plan.holds_instance(ty, None)
 }
 
-/// Visits instance handles with the interface from their declared slot and
-/// the confidentiality of every enclosing selection.
+/// Visits instance handles with the interface from their declared slot.
 pub fn visit_handles(
     plan: &ExecutablePlan,
     ty: TypeId,
     datum: &Datum,
-    parent: &TimedLabel,
-    labels: &mut LabelDictionary,
-    visit: &mut impl FnMut(Id, InterfaceId, TimedLabel),
+    visit: &mut impl FnMut(Id, InterfaceId),
 ) -> Result<(), Refusal> {
     let schema = plan.types.get(ty.0 as usize).ok_or(Refusal::InvalidInput)?;
-    let mut child = |ty, item: &Datum| {
-        let mark = labels
-            .join_ids(parent, &datum.label)
-            .map_err(|_| Refusal::Refused)?;
-        visit_handles(plan, ty, item, &mark, labels, visit)
-    };
+    let mut child = |ty, item: &Datum| visit_handles(plan, ty, item, visit);
     match (schema, &*datum.value) {
         (
             TypeDef::Reference {
                 kind: RefKind::Instance { interface },
             },
             Value::Reference(Reference::Handle(id)),
-        ) => {
-            let mark = labels
-                .join_ids(parent, &datum.label)
-                .map_err(|_| Refusal::Refused)?;
-            visit(*id, *interface, mark);
-        }
+        ) => visit(*id, *interface),
         (TypeDef::Row { fields }, Value::Record(items)) => {
             for (&id, item) in items {
                 child(
