@@ -271,6 +271,12 @@ impl SpaceSlot {
         matches!(self.record, Registration::Fenced)
     }
 
+    /// How long the clients of a fenced space should wait before they repeat
+    /// a request, or `None` if the space is not fenced.
+    pub(super) fn fenced_for_ms(&self) -> Option<u32> {
+        self.fenced().then(|| retry_ms(self.faults.reopen_at))
+    }
+
     /// Closes the space's files because of `error`. The space reopens from
     /// them only through [`Shared::reopen_fenced`] or a restart.
     pub(super) fn fence(&mut self, error: &(dyn std::error::Error + 'static)) {
@@ -384,6 +390,15 @@ type Slot = Arc<SpaceMutex<SpaceSlot>>;
 /// The shortest delay that a fenced space asks of its clients, which covers
 /// an attempt that is due or running.
 const MIN_FENCED_RETRY_MS: u32 = 50;
+
+/// The delay for the clients of a fenced space that reopens at `at`, or only
+/// after a restart.
+fn retry_ms(at: Option<Instant>) -> u32 {
+    let wait = at.map_or(super::fence::Faults::LONGEST_DELAY, |at| {
+        at.saturating_duration_since(Instant::now())
+    });
+    (wait.as_millis() as u32).max(MIN_FENCED_RETRY_MS)
+}
 
 /// A space has at most one pending turn. More work after dequeue goes
 /// behind all spaces that were waiting when that turn started.
@@ -1823,13 +1838,25 @@ impl SpaceSlot {
         self.wake_for(directory, id, None)
     }
 
+    /// Fences the space if `opened` failed because of the space itself.
+    /// Files that something else holds for a moment, and a gate that does not
+    /// admit the space, are no fault of it.
+    fn fence_unless_opened(&mut self, opened: HostResult<()>) -> HostResult<()> {
+        opened.inspect_err(|error| {
+            if !error.is::<GateRefusal>() && !super::routing::retryable_wake(&**error) {
+                self.fence(&**error);
+            }
+        })
+    }
+
     pub(super) fn wake_for(
         &mut self,
         directory: &Shared,
         id: SpaceId,
         inputs: Option<&BTreeSet<SpaceId>>,
     ) -> HostResult<()> {
-        self.discover(directory, id)?;
+        let found = self.discover(directory, id);
+        self.fence_unless_opened(found)?;
         if self.live.is_none() {
             match self.record {
                 Registration::Active { owner, .. } => directory.catalog.mark_open(id, owner)?,
@@ -1845,33 +1872,37 @@ impl SpaceSlot {
             } else {
                 directory.catch_up(id)?;
             }
-            if let Some(live) = self.reopen(directory, id)? {
-                directory.failed_effects.lock().unwrap().remove(&id);
-                if let Some(cut) = super::restore::transfer_engine_intent(
-                    live.core.store(),
-                    id,
-                    &directory.catalog,
-                )? {
-                    directory
-                        .weak
-                        .upgrade()
-                        .ok_or("Directory stopped")?
-                        .resume_cut(cut, None)?;
-                }
-                let mut live = live.drain_issues(None, &directory.policy)?.0;
-                directory.prepare_live(id, &mut live, self.home(id))?;
-                directory.following.watch(&mut live)?;
-                // The deliveries wait for the turn that opened the space.
-                if let Some(shared) = directory.weak.upgrade() {
-                    shared.deliver_calls(id, &live.application.calls.routes);
-                    shared.resume_calls(Some(id));
-                }
-                self.live = Some(Box::new(live));
-                self.last_activity = Instant::now();
-            } else {
-                directory.delete(id, self)?;
-            }
+            let opened = self.open_live(directory, id);
+            self.fence_unless_opened(opened)?;
         }
+        Ok(())
+    }
+
+    /// Opens the space's files, or deletes them if the space was deleted.
+    fn open_live(&mut self, directory: &Shared, id: SpaceId) -> HostResult<()> {
+        let Some(live) = self.reopen(directory, id)? else {
+            return directory.delete(id, self);
+        };
+        directory.failed_effects.lock().unwrap().remove(&id);
+        if let Some(cut) =
+            super::restore::transfer_engine_intent(live.core.store(), id, &directory.catalog)?
+        {
+            directory
+                .weak
+                .upgrade()
+                .ok_or("Directory stopped")?
+                .resume_cut(cut, None)?;
+        }
+        let mut live = live.drain_issues(None, &directory.policy)?.0;
+        directory.prepare_live(id, &mut live, self.home(id))?;
+        directory.following.watch(&mut live)?;
+        // The deliveries wait for the turn that opened the space.
+        if let Some(shared) = directory.weak.upgrade() {
+            shared.deliver_calls(id, &live.application.calls.routes);
+            shared.resume_calls(Some(id));
+        }
+        self.live = Some(Box::new(live));
+        self.last_activity = Instant::now();
         Ok(())
     }
 }
@@ -1914,17 +1945,11 @@ impl Shared {
         self.projection_fenced(id, &BTreeSet::new())
     }
 
-    /// How long the clients of a fenced space should wait before they repeat
-    /// a request, or `None` if the space is not fenced.
+    /// [`SpaceSlot::fenced_for_ms`] as of the space's last turn.
     pub(crate) fn fenced_for_ms(&self, id: SpaceId) -> Option<u32> {
         let registry = self.registry.lock().unwrap();
         let resident = registry.slots.get(&id).filter(|r| r.fenced)?;
-        let wait = resident
-            .reopen_at
-            .map_or(super::fence::Faults::LONGEST_DELAY, |at| {
-                at.saturating_duration_since(Instant::now())
-            });
-        Some((wait.as_millis() as u32).max(MIN_FENCED_RETRY_MS))
+        Some(retry_ms(resident.reopen_at))
     }
 
     pub(super) fn projection_fenced(&self, id: SpaceId, inputs: &BTreeSet<SpaceId>) -> bool {
@@ -2224,7 +2249,10 @@ impl Shared {
                 continue;
             }
             if let Err(error) = turn.slot.wake(self, id) {
-                failure.get_or_insert(error);
+                // A fenced space logs its own failure.
+                if !turn.slot.fenced() {
+                    failure.get_or_insert(error);
+                }
                 continue;
             }
             if turn.slot.live.is_some() {
@@ -2316,6 +2344,8 @@ impl Shared {
     ///   nor an active catalog entry for it, return `Ok(())` without caching
     ///   `Home::Unregistered` so the plan runs with its missing-home fallback
     ///   while still picking up a Home created or mounted later.
+    ///   A Home that cannot open is fenced and also reads as missing. Its
+    ///   reopening evaluates the plans that read it again.
     ///   If the Home is sealed/moving (`current: Some(_)`), stale, busy, mounted,
     ///   active locally, or known to exist in the cluster (`Here`, `Elsewhere`,
     ///   or `Parked`), return the refusal so the caller retries.
@@ -2340,7 +2370,11 @@ impl Shared {
                 Err(Unavailable::Refused(refusal)) => return Err(refusal.into()),
                 Err(reason) => return Err(reason.into()),
             };
-            self.publish_loaded(turn)?;
+            if let Err(error) = self.publish_loaded(turn)
+                && !self.fenced(id)
+            {
+                return Err(error);
+            }
         }
         Ok(())
     }

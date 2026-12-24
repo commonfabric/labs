@@ -1164,7 +1164,7 @@ enum HeldRetry {
     At(u64),
 }
 
-fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
+pub(super) fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
     use commonfabric_core_store::binding::Error;
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
     let sqlite = match error.downcast_ref::<Error>() {
@@ -2170,7 +2170,9 @@ impl Shared {
             let Some(branch) = super::admin::merge_id(m) else {
                 return Ok(None);
             };
-            turn.slot.wake(self, id)?;
+            if turn.slot.wake(self, id).is_err() {
+                return Ok(None);
+            }
             let Some(live) = turn.slot.live.as_ref().filter(|l| m.instance == l.instance) else {
                 return Ok(None);
             };
@@ -2210,7 +2212,9 @@ impl Shared {
         {
             return Ok(None);
         }
-        turn.slot.wake(self, id)?;
+        if turn.slot.wake(self, id).is_err() {
+            return Ok(None);
+        }
         let Some(live) = turn.slot.live.as_mut() else {
             return Ok(None);
         };
@@ -2347,20 +2351,26 @@ impl Shared {
             peer.refuse(&request);
             return Ok(());
         }
-        if slot.fenced() {
-            // An event that failed may have committed, and only the reopened
-            // space can tell. Its client repeats the event until then.
-            let wait = self.fenced_for_ms(id);
-            peer.defer_for(&request, wait.unwrap_or(peer.limits.retry_after_ms));
-            return Ok(());
-        }
-        if let Err(error) = slot.wake(self, id) {
+        if !slot.fenced()
+            && let Err(error) = slot.wake(self, id)
+            && !slot.fenced()
+        {
+            if retryable_wake(&*error) {
+                peer.defer(&request);
+                return Ok(());
+            }
             eprintln!(
                 "Directory wake failed for {}: {}",
                 crate::auth::redacted_space(&id),
                 crate::auth::scrub_log_text(&error.to_string())
             );
             return Err(error);
+        }
+        if let Some(wait) = slot.fenced_for_ms() {
+            // An event that failed may have committed, and only the reopened
+            // space can tell. Its client repeats the event until then.
+            peer.defer_for(&request, wait);
+            return Ok(());
         }
         let admission = if admission.deferred {
             let Some(admitted) = self.admit(peer, &mut request, false) else {
@@ -3472,7 +3482,10 @@ impl Shared {
                     turn.slot.wake_for(&directory, id, Some(&homes))
                 }
             {
-                crate::auth::log_error("Cannot wake dependent space", e);
+                // A fenced space logs its own failure.
+                if !turn.slot.fenced() {
+                    crate::auth::log_error("Cannot wake dependent space", e);
+                }
                 return Ok(Failed);
             }
             if cause.is_some() && turn.slot.live.is_none() {
@@ -3690,7 +3703,7 @@ impl Shared {
                 continue;
             };
             let shared = self.clone();
-            let (notice, delivered) = tokio::task::spawn_blocking(move || -> HostResult<_> {
+            let written = tokio::task::spawn_blocking(move || -> HostResult<_> {
                 destination.slot.wake(&shared, home)?;
                 let mut delivered = true;
                 if destination.slot.home(home) && destination.slot.live.is_some() {
@@ -3700,7 +3713,10 @@ impl Shared {
                 }
                 Ok((notice, delivered))
             })
-            .await??;
+            .await?;
+            let Ok((notice, delivered)) = written else {
+                continue;
+            };
             if delivered {
                 let Ok(mut origin) = self.turn(id).await else {
                     break;
@@ -3850,6 +3866,10 @@ impl Shared {
         if let Err(error) = turn.slot.wake(self, id) {
             if retryable_wake(&*error) {
                 return Ok(HeldRetry::Busy);
+            }
+            // The reopened space schedules its events again.
+            if turn.slot.fenced() {
+                return Ok(HeldRetry::Done);
             }
             return Err(error);
         }
