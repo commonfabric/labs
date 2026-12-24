@@ -4433,21 +4433,20 @@ export const App = pattern((s: PatternState<State>) => ({ content: s.content, re
                 decl.output("content").unwrap(),
                 &mut Default::default(),
             );
-            assert_eq!(
-                result.is_ok(),
-                names.contains(&viewer),
-                "{viewer} at {revision}"
+            let output = result.unwrap();
+            assert_eq!(output.rows.len(), 1);
+            let value = output.rows[0].fields().unwrap().values().next().unwrap();
+            let expected = if names.contains(&viewer) {
+                Value::Text("private".into())
+            } else {
+                Value::Reason(commonfabric_core_ir::plan::UnavailableReason::Refused)
+            };
+            assert_eq!(*value.value, expected, "{viewer} at {revision}");
+            assert!(
+                labels
+                    .can_access_id(frame.session.clearance(), &value.label)
+                    .unwrap()
             );
-            if let Ok(output) = result {
-                assert_eq!(output.rows.len(), 1);
-                let value = output.rows[0].fields().unwrap().values().next().unwrap();
-                assert_eq!(*value.value, Value::Text("private".into()));
-                assert!(
-                    labels
-                        .can_access_id(frame.session.clearance(), &value.label)
-                        .unwrap()
-                );
-            }
         }
     }
 }

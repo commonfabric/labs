@@ -138,9 +138,7 @@ impl DirectoryInputs {
             return false;
         };
         bindings.iter().all(|(id, b)| match &b.source {
-            Source::Reference(_) => references
-                .get(id)
-                .is_some_and(|r| r.readable(&clearance, time)),
+            Source::Reference(_) => references.get(id).is_some_and(|r| r.live(time)),
             _ => inputs::readable(b, labels, &clearance).is_some(),
         })
     }

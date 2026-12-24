@@ -4300,10 +4300,9 @@ fn t_client_25_principal_display_obeys_clearance() {
             integrity: vec![],
         })
         .unwrap();
-    assert_eq!(
-        app.try_paint(&mut render::Composition::default()).err(),
-        Some(Refusal::Refused)
-    );
+    // The page stays, and the element does not say whose name it holds.
+    let shown = app.try_paint(&mut render::Composition::default()).unwrap();
+    assert!(!format!("{shown:?}").contains("bob"), "{shown:?}");
 }
 
 #[test]

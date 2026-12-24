@@ -542,7 +542,7 @@ async fn a_read_only_field_requires_both_the_edge_and_provider_clauses() {
     assert_eq!(labels.len(), 1);
     assert_eq!(labels[0].confidentiality.len(), 2);
     for viewer in [2, 3] {
-        assert!(matches!(link.read(viewer).await, ServerMessage::Refusal(_)));
+        assert_withheld(link.read(viewer).await, "bound");
     }
     link.server.stop().await;
 }
@@ -569,7 +569,7 @@ async fn a_read_only_field_preserves_the_reference_label() {
         panic!("Expected a field update")
     };
     assert_value(&update.deltas[0].delta, text("updated"));
-    assert!(matches!(link.read(2).await, ServerMessage::Refusal(_)));
+    assert_withheld(link.read(2).await, "updated");
     link.server.stop().await;
 }
 
@@ -1926,9 +1926,18 @@ async fn check_team_withdrawal(replacement: Value) {
     shows(ServerMessage::decode(&bytes).unwrap(), "sibling");
 
     let roster = card.exports.active["input:entry#Page.team"];
+    let nobody = replacement == Value::Array(vec![]);
     bind_input(&mut owner, target, app.1, roster, 14, replacement).await;
-    assert_withdrawn(&only_delta(&mut reader, 1).await);
-    assert_withheld(open(&server, 2, app, &card).await, "protected");
+    let update = only_delta(&mut reader, 1).await;
+    let opened = open(&server, 2, app, &card).await;
+    if nobody {
+        // Without a member the role names no readers, and the page is not there.
+        assert_removed(&update);
+        assert!(matches!(opened, ServerMessage::Refusal(_)));
+    } else {
+        assert_withdrawn(&update);
+        assert_withheld(opened, "protected");
+    }
     bind_title(&mut owner, target, app.1, &card, 15, text("new title")).await;
     bind_title(&mut owner, target, sibling.1, &card, 16, text("updated")).await;
     assert_value(&only_delta(&mut reader, view).await, text("updated"));

@@ -1402,7 +1402,7 @@ fn a_principal_binding_cannot_replace_a_transformation_clause() {
     let tests = report["tests"].as_array().unwrap();
     assert_eq!(tests.len(), 2);
     for test in tests {
-        assert_eq!(test["failure"]["detail"], "query refused: Refused");
+        assert_eq!(test["failure"]["detail"], "Refused");
     }
 }
 
@@ -1962,14 +1962,23 @@ export const status = test("staff editor", t => {
     let dir = scenario(main, &absent);
     run(dir.path(), &["main.test.ts"], 0);
 
-    // An active private column and a private selector each require clearance.
-    for condition in [r#"myRole() === "reader""#, r#"s.note === "Closed""#] {
+    // A reader gets the section without its private values. A selector that they
+    // may not read withholds the section, so the test goes on to the writer.
+    for (condition, step) in [
+        (r#"myRole() === "reader""#, r#"lin.lacks(field("Note"))"#),
+        (
+            r#"s.note === "Closed""#,
+            r#"sam.sees(field("Note").value, "Draft")"#,
+        ),
+    ] {
         let source = main.replace(r#"myRole() === "writer""#, condition);
         let dir = scenario(&source, test);
         let report: Value =
             serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
         let failure = &report["tests"][0]["failure"];
-        assert_eq!(failure["detail"], "projection refused: Refused", "{report}");
+        assert_eq!(failure["step"], step, "{report}");
+        let detail = failure["detail"].as_str().unwrap();
+        assert!(!["Draft", "Jules"].iter().any(|v| detail.contains(v)));
     }
 }
 
@@ -2019,7 +2028,7 @@ export const team = test("only the roster reads the announcement", t => {
         r#"cam.sees(inbox.announcement, "news")"#,
     ]) {
         assert_eq!(test["failure"]["step"], denied, "{report}");
-        assert_eq!(test["failure"]["detail"], "query refused: Refused");
+        assert_eq!(test["failure"]["detail"], "Refused");
     }
 }
 
@@ -2095,7 +2104,7 @@ export const access = test("transfer the note", t => {
         failure["step"], r#"ben.sees(inbox.note, "hello")"#,
         "{report}"
     );
-    assert_eq!(failure["detail"], "query refused: Refused");
+    assert_eq!(failure["detail"], "Refused");
 }
 
 #[test]

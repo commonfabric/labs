@@ -710,8 +710,10 @@ pub(crate) struct Reference {
 }
 
 impl Reference {
-    pub fn readable(&self, clearance: &Clearance, time: u64) -> bool {
-        self.expiry.is_none_or(|t| t >= time as i64) && clearance.allows(&self.label)
+    /// Whether the source row has not expired. The value goes into the reader's
+    /// world with its label, so each use of it decides who may read it.
+    pub fn live(&self, time: u64) -> bool {
+        self.expiry.is_none_or(|t| t >= time as i64)
     }
 }
 
@@ -807,13 +809,15 @@ pub(crate) fn apply_references(
     Some(())
 }
 
+/// Whether the reader may follow a bound instance or verb. A bound value goes into
+/// the reader's world with its label, and a view withholds it alone (VIEW-83).
 pub(crate) fn readable(
     binding: &Binding,
     labels: &LabelStore,
     clearance: &commonfabric_core_kernel::Clearance,
 ) -> Option<()> {
     let class = match &binding.source {
-        Source::Value(value) => value.label,
+        Source::Value(_) => return Some(()),
         Source::Instance(edge) => edge.label,
         Source::Verb(edge) => edge.target.label,
         _ => return None,

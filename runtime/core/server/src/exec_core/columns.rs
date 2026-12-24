@@ -191,15 +191,27 @@ pub(crate) fn flags(
 /// singletons stay local so a committed edit can finalize its own draft.
 pub(super) fn private(plan: &ExecutablePlan) -> bool {
     !plan.interface.field_scopes.is_empty()
-        || plan.relations.values().any(|r| {
-            r.scope == Scope::PerUser
-                && r.policies
-                    .existence
-                    .into_iter()
-                    .chain(r.policies.declared_floor)
-                    .chain(r.fields.values().filter_map(|f| f.floor))
-                    .any(|id| !plan.policies[&id].confidentiality.clauses.is_empty())
-        })
+        || plan
+            .relations
+            .values()
+            .any(|r| r.scope == Scope::PerUser && has_readers(plan, r))
+}
+
+/// Whether the page has a shared singleton with declared readers. Its stored row
+/// would take a private field to every viewer of the page.
+pub(super) fn private_inputs(plan: &ExecutablePlan, policy: &BrowserPolicy) -> bool {
+    policy.inputs.values().any(|field| {
+        let relation = &plan.relations[&field.relation];
+        relation.scope == Scope::PerSpace && has_readers(plan, relation)
+    })
+}
+
+fn has_readers(plan: &ExecutablePlan, relation: &RelationDef) -> bool {
+    let policies = &relation.policies;
+    (policies.existence.into_iter())
+        .chain(policies.declared_floor)
+        .chain(relation.fields.values().filter_map(|f| f.floor))
+        .any(|id| !plan.policies[&id].confidentiality.clauses.is_empty())
 }
 
 /// Cached provider arguments can carry session state from any depth.

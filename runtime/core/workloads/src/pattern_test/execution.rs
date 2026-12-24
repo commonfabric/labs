@@ -2715,7 +2715,7 @@ export const check = test("read a code", t => {
     // A viewer who may not read the code is told the same in both cases
     // (VIEW-83).
     let refused = [3, 4].map(|step| runner.step(&test.steps[step].action).unwrap_err());
-    assert_eq!(refused, ["query refused: Refused"; 2]);
+    assert_eq!(refused, ["Refused"; 2]);
     for step in [5, 6] {
         runner.step(&test.steps[step].action).unwrap();
     }

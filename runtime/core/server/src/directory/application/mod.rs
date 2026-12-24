@@ -1441,7 +1441,7 @@ impl Execution<'_> {
                         })
                     })
                     .ok()??;
-                if !reference.readable(&clearance, policy.time) {
+                if !reference.live(policy.time) {
                     return None;
                 }
                 dependencies.insert(edge.instance);
