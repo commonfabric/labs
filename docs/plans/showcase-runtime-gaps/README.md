@@ -54,7 +54,7 @@ Fix sessions started before this plan keep these. Do not start them.
 | SHOW-23 | A file of another space is not shown | fix session "removed instances" | #11023 | Open; answered: a file that only another server's answer names is delivered |
 | SHOW-24 | Storing a file of another space stops the space | fix session "removed instances" | #10975 | Merged |
 | SHOW-43 | The front page (root) of a space cannot read or embed another instance; its whole page is refused | fix session "removed instances" | | After SHOW-23. Item 25 is another fault: its pages are not roots |
-| SHOW-25 | Private text in an avatar or a copy button empties the page | fix session "removed instances" | #10953 | #10891 is merged |
+| SHOW-25 | Private text in an avatar or a copy button empties the page | fix session "removed instances" | #10953 | Merged (6159923ef5); to be run again by the confirmer. A copy button still takes public data only, and the compiler now says so |
 | SIDE-1 | A home does not open after a list is added | fix session "homes" | #10901 | Green |
 | SIDE-18, SIDE-20 | Name the limit that stopped a page; hide a sub-pattern | fix session "pages" | #10909, #10911 | Both merged (#10909 as 1817dc6e53) |
 | | A stored list passed to a child pattern | fix session "pages" | #10908 | Merged (9641771a40), and works |
