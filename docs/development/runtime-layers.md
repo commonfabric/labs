@@ -197,9 +197,11 @@ may not read, unless a declared release covers it.
   the recipient that the rule names, for example a token to the service that
   issued it. A limit that the value has from another source stays.
 - *A grant* releases a value until somebody withdraws it.
-- *Following a link* sends its address to where it leads, if a person wrote the
-  address and nothing changed it on the way, or a rule covers how it was made
-  (CFC §13.13).
+- *Following a link* sends its address to where it leads. An address that not
+  everyone may read opens in three cases: a person wrote it and nothing changed
+  it on the way, the page shows the whole address with the link, or a rule
+  covers how it was made (CFC §13.13). Following a link also releases that the
+  link was there.
 
 A release lifts only the limits that this person may lift. When several people
 hold a value, its label says whether one of them is enough. Nothing in the event
