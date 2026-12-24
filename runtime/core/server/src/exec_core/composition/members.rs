@@ -66,7 +66,7 @@ pub(crate) fn transfer_export(
 }
 
 /// A spread can expose fields and methods from different providers.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct MemberSelection {
     pub fields: BTreeSet<ExportFieldId>,
     pub queries: BTreeSet<ExportQueryId>,

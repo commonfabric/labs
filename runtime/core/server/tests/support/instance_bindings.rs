@@ -4725,6 +4725,44 @@ async fn call_verb(
 // page stays, no handler that uses the provider runs, and the page recovers.
 #[tokio::test]
 async fn a_page_stays_when_its_provider_drops_an_export() {
+    drops_an_export(Provider::Direct).await;
+}
+
+// The same for exports that another instance passes on.
+#[tokio::test]
+async fn a_page_stays_when_an_instance_behind_its_provider_drops_an_export() {
+    drops_an_export(Provider::PassedOn).await;
+}
+
+// XSPACE-59. The same for a provider that reads its reader.
+#[tokio::test]
+async fn a_page_stays_when_a_provider_that_reads_it_drops_an_export() {
+    drops_an_export(Provider::ReadsItsReader).await;
+}
+
+#[derive(PartialEq)]
+enum Provider {
+    Direct,
+    PassedOn,
+    ReadsItsReader,
+}
+
+/// Waits until an open page shows a value. A save can end a page that is open
+/// in the same space, and its client then opens it again.
+async fn follows(server: &Server, live: &mut Socket, app: Space, page: &PlanLock, value: &str) {
+    let shown = std::cell::Cell::new(false);
+    until(live, |frame, ended| {
+        let mut deltas = frame.deltas.iter();
+        shown.set(deltas.any(|d| contains_value(&d.delta, text(value))));
+        shown.get() || ended > 0
+    })
+    .await;
+    if !shown.get() {
+        *live = watch(server, 1, app, page, value).await;
+    }
+}
+
+async fn drops_an_export(kind: Provider) {
     let (dir, server, mut owner, [near, _, far]) = three_spaces().await;
     let mut n = 0;
     let mut next = || {
@@ -4732,9 +4770,13 @@ async fn a_page_stays_when_its_provider_drops_an_export() {
         n
     };
     let provider = r#"
-import {pattern,type PatternState,UI} from "@commonfabric/pattern-language";
-export const Page = pattern((s:PatternState<{title:string}>)=>({
-    heading:s.title, name:s.title, detail:(q:{prefix:string})=>q.prefix+s.title, [UI]: <p>{s.title}</p>
+import {handler,isUnavailable,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Seen = {seen:string};
+type State = {title:string;page?:InstanceRef<Seen>};
+const connect = handler<{card:InstanceRef<Seen>},Pick<State,"page">>(({card},s)=>{s.page=card;});
+export const Page = pattern((s:PatternState<State>)=>({
+    connect:connect(s), heading:s.title, name:s.title, detail:(q:{prefix:string})=>q.prefix+s.title,
+    [UI]: <p>{s.page===undefined || isUnavailable(s.page.seen) ? s.title : s.page.seen}</p>
 }));
 "#;
     let named = ("{heading:string;name:string}", "s.card.heading");
@@ -4742,26 +4784,13 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({
         "{heading:string;detail:(q:{prefix:string})=>string}",
         r#"s.card.detail({prefix:""})"#,
     );
-    let mut wrong = vec![];
     let query = "detail:(q:{prefix:string})=>q.prefix+s.title,";
-    for ((contract, value), old, new, spread) in [
-        (named, "name:s.title,", "", false),
-        (named, "name:s.title,", "name:7,", false),
-        (queried, query, "", false),
-        (
-            ("{heading:string;name:string}", "s.card.name"),
-            "name:s.title,",
-            "name:7,",
-            true,
-        ),
-        (
-            ("{heading:string;name:string}", "s.card.name"),
-            "name:s.title,",
-            "",
-            true,
-        ),
-        (queried, query, "", true),
-        (queried, query, "detail:(q:{prefix:string})=>7,", true),
+    let mut wrong = vec![];
+    for ((contract, value), old, new) in [
+        (named, "name:s.title,", ""),
+        (named, "name:s.title,", "name:7,"),
+        (queried, query, ""),
+        (queried, query, "detail:(q:{prefix:string})=>7,"),
     ] {
         let reader = r#"
 import {handler,isUnavailable,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
@@ -4770,7 +4799,7 @@ type State = {card?:InstanceRef<Card>;note:string};
 const connect = handler<{card:InstanceRef<Card>},Pick<State,"card">>(({card},s)=>{s.card=card;});
 const take = handler<void,State>((_,s)=>{s.note=s.card===undefined ? "none" : s.card.heading;});
 export const Page = pattern((s:PatternState<State>)=>({
-    connect:connect(s), take:take(s), [UI]: <div>
+    connect:connect(s), take:take(s), seen:s.note, [UI]: <div>
         <p>{s.card===undefined ? "none" : isUnavailable(VALUE) ? "gone" : VALUE}</p><i>{s.note}</i>
     </div>
 }));
@@ -4780,7 +4809,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         let mut cards = pattern(&mut owner, near, provider, next()).await;
         let card = instance(&mut owner, near, &cards, next(), &[("title", text("Tea"))]).await;
         // Another instance can pass on what the provider exports.
-        let shown = if spread {
+        let shown = if kind == Provider::PassedOn {
             let wrapper = r#"
 import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
 export const Page = pattern(({page}:PatternState<{page:InstanceRef<{heading:string}>}>)=>({...page}));
@@ -4799,23 +4828,29 @@ export const Page = pattern(({page}:PatternState<{page:InstanceRef<{heading:stri
             call_connect(&server, dir.path(), space, app, shown).await;
             pages.push((app, page));
         }
-        // In the other space, a new page can be refused for a moment after a
-        // save, so an open one tells when the space can read the provider.
-        let mut live = watch(&server, 1, pages[1].0, &pages[1].1, "Tea").await;
-        for (revision, source, title, present, absent) in [
-            (1, provider.replace(old, new), "Milk", "gone", "Tea"),
-            (2, provider.to_owned(), "Oats", "Oats", "gone"),
+        if kind == Provider::ReadsItsReader {
+            call_connect(&server, dir.path(), near, card, pages[0].0).await;
+        }
+        let mut live = vec![];
+        for (app, page) in &pages {
+            live.push(watch(&server, 1, *app, page, "Tea").await);
+        }
+        for (revision, source, present, absent) in [
+            (1, provider.replace(old, new), "gone", "Tea"),
+            (2, provider.to_owned(), "Tea", "gone"),
         ] {
             let updated = upgrade(&mut owner, near, &source, &cards, next(), revision).await;
             let SaveResult::Accepted { lock, .. } = updated else {
                 panic!("{updated:?}")
             };
             cards = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
-            // An open page in another space hears of a change to the rows.
-            bind_title(&mut owner, near, card.1, &cards, next(), text(title)).await;
-            updates(&mut live, present).await;
+            // In the other space, a new page can be refused for a moment after
+            // a save. The open one tells when the space can read the provider.
+            for (live, (app, page)) in live.iter_mut().zip(&pages) {
+                follows(&server, live, *app, page, present).await;
+            }
             for (app, page) in &pages {
-                let place = (new, spread, app.0 == near.0, present);
+                let place = (new, app.0 == near.0, present);
                 let reply = open(&server, 1, *app, page).await;
                 let ServerMessage::First(first) = reply else {
                     wrong.push((place, format!("{reply:?}")));
@@ -4834,12 +4869,15 @@ export const Page = pattern(({page}:PatternState<{page:InstanceRef<{heading:stri
                     let target = (space, app.1);
                     let reply = call_verb(&server, dir.path(), target, "take", argument, event);
                     let reply = reply.await;
-                    println!("{place:?} {reply}");
                     if reply["status"] == "committed" {
                         wrong.push((place, reply.to_string()));
                     }
                 }
             }
+        }
+        bind_title(&mut owner, near, card.1, &cards, next(), text("Milk")).await;
+        for (live, (app, page)) in live.iter_mut().zip(&pages) {
+            follows(&server, live, *app, page, "Milk").await;
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

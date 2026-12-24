@@ -976,10 +976,10 @@ impl BrowserBindings {
             let mut sources = BTreeMap::new();
             let unavailable_field = |parent: &mut world::Projection, field| {
                 let slot = (id, interface, Some(field));
-                crate::directory::application::unavailable_member(
-                    &mut parent.world,
+                parent.world.member_values.remove(&slot);
+                parent.world.member_unavailable.insert(
                     slot,
-                    mark.clone(),
+                    Datum::new(commonfabric_core_exec::Value::Bool(true), mark.clone()),
                 );
             };
             if delegated {
@@ -1118,7 +1118,7 @@ impl BrowserBindings {
                 let site = composition::ReferenceSite {
                     handle: id,
                     interface,
-                    selected: selected.clone(),
+                    selected,
                     label: mark.clone(),
                     audience: parent.dictionary.public(),
                     role: nested.viewer_role.ok_or("Missing reader role")?,
@@ -1148,8 +1148,17 @@ impl BrowserBindings {
                 match projected {
                     Ok(projected) => arguments.extend(projected),
                     Err(error) if error.is::<composition::Unfit>() => {
+                        // The other providers of a spread do not count then.
                         diagnostics::unfit(consumer.hash(), plan.hash());
-                        unavailable(parent);
+                        crate::directory::application::unavailable_instance(
+                            &mut parent.world,
+                            &consumer,
+                            id,
+                            interface,
+                            mark.clone(),
+                            UnavailableReason::Refused,
+                        );
+                        break;
                     }
                     Err(error) => return Err(error),
                 }
