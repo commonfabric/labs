@@ -2524,6 +2524,26 @@ impl Snapshot<'_> {
             .then(|| fields.keys().copied().collect())
     }
 
+    /// Whether a reader can use the indexes that `def` declares. A table has
+    /// the indexes of the installed plan. An earlier plan can declare one that
+    /// the table no longer has, or whose number now stands for another key. A
+    /// relation without a table has no rows to find.
+    pub fn has_indexes(
+        &self,
+        key: RelationKey,
+        def: &commonfabric_core_ir::plan::RelationDef,
+    ) -> bool {
+        let Some(schema) = self.catalog.schemas.get(&key) else {
+            return true;
+        };
+        def.indexes.iter().all(|(id, index)| {
+            crate::schema::Access::declared(def, index).is_none_or(|access| {
+                let name = crate::schema::index_name(Index::Declared(id.0));
+                schema.indexes.get(&name) == Some(&access)
+            })
+        })
+    }
+
     /// The executable of this lineage's latest committed installation.
     pub fn active_plan(&self, lineage: LineageId) -> Result<Option<PlanHash>> {
         active_plan(self.db, lineage)

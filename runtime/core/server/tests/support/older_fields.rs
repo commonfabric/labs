@@ -19,7 +19,7 @@ import {handler,pattern,type Confidential,type Default,type InstanceRef,type JSX
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
 interface Bare {}
 interface Line {text:string; rank:number FIELD}
-interface Shown { add:Verb<void>; change:Verb<void>; turns:number; lines:{text:string}[]; [UI]:JSX.Element }
+interface Shown { add:Verb<void>; change:Verb<void>; turns:number; lines:{text:string}[]; whole:Line[]; [UI]:JSX.Element }
 type CardInput = {lines:Line[]; turns:Default<number,0> OWN};
 const add = handler<void,CardInput>((_,s)=>{ s.lines.push({text:"added", rank:5 VALUE}); });
 const change = handler<void,CardInput>((_,s)=>{
@@ -27,7 +27,7 @@ const change = handler<void,CardInput>((_,s)=>{
     for (const line of s.lines) if (line.text === "first") line.rank = line.rank + 1;
 });
 export const Card = pattern<CardInput,Shown>((s:PatternState<CardInput>)=>({
-    add:add(s), change:change(s), turns:s.turns, lines:s.lines.map(line=>({text:line.text})), [UI]: <p>card</p>
+    add:add(s), change:change(s), turns:s.turns, lines:s.lines.map(line=>({text:line.text})), whole:s.lines, [UI]: <p>card</p>
 }));
 type State = {lines:Line[]; cards:Default<{piece:InstanceRef<Bare>}[],[]>};
 const keep = handler<void,State>((_,s)=>{
@@ -229,7 +229,6 @@ async fn an_older_instance_writes_rows_as_a_save_converts_them() {
         "; note?:string",
         "; mine:PerUser<Default<number,3>>",
         r#"; open:PerSession<Default<string,"no">>"#,
-        r#"; secret:Confidential<Default<string,"none">,Owner>"#,
         "; piece?:InstanceRef<Bare>",
     ]
     .into_iter()
@@ -243,12 +242,12 @@ async fn an_older_instance_writes_rows_as_a_save_converts_them() {
         older.call("add", 80 + n as u8).await;
     }
     older = older.restart().await;
-    older.shows("turns", Value::number(5.0)).await;
+    older.shows("turns", Value::number(4.0)).await;
     older.shows("lines", text("added")).await;
     older.call("add", 90).await;
     let stopped = older.stop().await;
     let (rows, fields) = stopped.stored("entry#Page.lines");
-    assert_eq!(rows.len(), 7);
+    assert_eq!(rows.len(), 6);
     for (name, field) in &fields {
         if ["text", "rank"].contains(&name.as_str()) {
             continue;
@@ -262,10 +261,9 @@ async fn an_older_instance_writes_rows_as_a_save_converts_them() {
             );
         }
     }
-    let label = |name: &str| rows[6].field_labels[&fields[name]];
-    assert_ne!(label("secret"), label("text"));
+    // A save does not change the table that only the card uses.
     let (own, fields) = stopped.stored("entry#Card/PerSpace");
-    assert_eq!(own[0].fields[&fields["mood"]], text("calm"));
+    assert!(!own[0].fields.contains_key(&fields["mood"]));
 }
 
 #[tokio::test]
@@ -277,9 +275,97 @@ async fn an_older_instance_writes_rows_without_a_field_that_a_save_removed() {
     older.call("change", 71).await;
     older = older.restart().await;
     older.shows("lines", text("added")).await;
+    // Only the field itself is missing in a line that the card shows whole.
+    older.shows("whole", text("added")).await;
     let stopped = older.stop().await;
     let (rows, fields) = stopped.stored("entry#Page.lines");
     assert_eq!(rows.len(), 2);
     assert!(!fields.contains_key("note"));
     assert_eq!(rows[0].fields[&fields["rank"]], Value::number(8.0));
+}
+
+/// The number of the index that the card uses stands for another key after the
+/// save. Each line has the value there that the card looks for, and the line of
+/// another person comes first.
+#[tokio::test]
+async fn an_older_instance_changes_its_own_line_after_a_save_changed_the_index() {
+    let source = |field: &str, key: &str| {
+        let looks = format!(
+            r#"const line = s.lines.find(line => line.{key} === "first");
+    if (line === undefined) s.lines.push({{text:"first", rank:7}});
+    else if (line.rank > 8) s.lines.remove(line);
+    else"#
+        );
+        let source = page_with(field, "", "", "[]");
+        let each = r#"for (const line of s.lines) if (line.text === "first")"#;
+        assert!(source.contains(each));
+        source.replace(each, &looks)
+    };
+    let mut older = Older::new(&source("", "text")).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut older.owner, older.target, 240, grant).await;
+    let mut other = older.server.connect(2).await;
+    invoke_unit(&mut other, older.card, "add", 60).await;
+    older.call("change", 70).await;
+    let id = r#"; id:Default<string,"first">"#;
+    older.save(source(id, "id")).await;
+    older.call("change", 71).await;
+    older = older.restart().await;
+    older.call("change", 72).await;
+    older.shows("lines", text("first")).await;
+    // The line has the rank 9 now, so this removes it.
+    older.call("change", 73).await;
+    let (rows, fields) = older.stop().await.stored("entry#Page.lines");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].fields[&fields["text"]], text("added"));
+    assert_eq!(rows[0].fields[&fields["rank"]], Value::number(5.0));
+}
+
+/// A person who may not read a later field sees the lines without it, also
+/// where a line of the older instance has the default of that field.
+#[tokio::test]
+async fn an_older_instance_keeps_a_later_private_field_from_its_readers() {
+    async fn lines(older: &Older) -> FirstMessage {
+        let view = older.lock.views.active["entry#Card.whole"];
+        let mut reader = older.server.connect(2).await;
+        match read(&mut reader, older.card, view, vec![], None).await {
+            ServerMessage::First(first) => first,
+            other => panic!("{other:?}"),
+        }
+    }
+    async fn older(first: &str) -> Older {
+        let mut older = Older::new(&page_with("", "", "", first)).await;
+        let grant = SpaceVerb::Grant(person(2), Role::Reader);
+        commit(&mut older.owner, older.target, 240, grant).await;
+        older
+    }
+    let mut full = older(r#"[{text:"first", rank:7}]"#).await;
+    let before = lines(&full).await;
+    assert_value(&before.rows, text("first"));
+    let secret = "; secret?:Confidential<string,Owner>";
+    full.save(page_with(secret, "", "", "s.lines")).await;
+    let after = lines(&full).await;
+    assert_eq!(after.rows, before.rows);
+    assert_eq!(after.dictionaries, before.dictionaries);
+
+    // A save gives a private default only to a list without lines. The other
+    // card has the same line without such a field.
+    let mut plain = older("[]").await;
+    plain.call("add", 70).await;
+    let plain = lines(&plain).await;
+    let mut empty = older("[]").await;
+    let secret = r#"; secret:Confidential<Default<string,"hidden">,Owner>"#;
+    empty.save(page_with(secret, "", "", "s.lines")).await;
+    empty.call("add", 70).await;
+    let added = lines(&empty).await;
+    assert_value(&added.rows, text("added"));
+    assert_eq!(added.dictionaries.labels, plain.dictionaries.labels);
+    for bytes in [&added.rows, &added.support_rows] {
+        assert!(!contains_value(bytes, text("hidden")));
+    }
+    let (rows, fields) = empty.stop().await.stored("entry#Page.lines");
+    let row = &rows[0];
+    assert_eq!(row.fields[&fields["secret"]], text("hidden"));
+    let label = |name: &str| row.field_labels[&fields[name]];
+    assert_ne!(label("secret"), label("text"));
 }

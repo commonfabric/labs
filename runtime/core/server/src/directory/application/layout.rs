@@ -10,10 +10,11 @@ use crate::{
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{client::ConfirmedRow, upgrade::missing_defaults};
 use commonfabric_core_ir::plan::*;
+use commonfabric_core_kernel::FactoredLabel;
 use commonfabric_core_store::{
     binding::{Error, Reader, Result, Row, Snapshot},
     labels::LabelStore,
-    schema::{Index, RelationKey},
+    schema::{Index, RelationKey, Value},
 };
 use std::{
     cell::RefCell,
@@ -48,42 +49,88 @@ pub(super) struct Layout {
     pub indexes: Vec<Index>,
     relation: RelationKey,
     /// The installed plan, if its fields are not the writer's.
-    later: Option<Declared>,
-    /// The fields that the writer lacks and that a new row needs a value for,
-    /// with their names.
+    later: Option<Later>,
+}
+
+struct Later {
+    plan: Declared,
+    /// The defaults of the fields that the writer lacks, with their labels.
+    defaults: Vec<(u32, Option<Value>, FactoredLabel)>,
+    /// The other fields that the writer lacks and that a new row needs a value
+    /// for, with their names.
     unset: Vec<(FieldId, String)>,
+    /// The writer's fields that the table does not have, with their names and
+    /// the default that the writer reads there.
+    gone: Vec<(FieldId, String, Option<Value>)>,
+}
+
+impl Later {
+    fn load(
+        s: &Snapshot<'_>,
+        relation: RelationId,
+        (hash, plan): (PlanHash, Declared),
+        (writer, own): (&ExecutablePlan, PlanHash),
+    ) -> Result<Self> {
+        let invalid = |_| Error::Format("Invalid default of a field");
+        let (table, def) = (&plan.relations[&relation], &writer.relations[&relation]);
+        let known = |id| def.fields.contains_key(&FieldId(id));
+        let mut defaults = vec![];
+        for (id, value, label) in missing_defaults(&plan, relation, known).map_err(invalid)? {
+            // A label that depends on the person has no class to give.
+            if let Ok(label) = label {
+                defaults.push((id, value, label));
+            }
+        }
+        let mut unset = vec![];
+        for (&id, field) in &table.fields {
+            let set = field.default.is_none() && field.ty.optional
+                || defaults.iter().any(|(given, ..)| *given == id.0);
+            if !known(id.0) && !set {
+                let lock = s.source_lock(hash)?;
+                unset.push((id, field_name(lock.as_deref(), relation, id)));
+            }
+        }
+        let kept = |id| table.fields.contains_key(&FieldId(id));
+        let mut own_defaults = missing_defaults(writer, relation, kept).map_err(invalid)?;
+        let mut gone = vec![];
+        for &id in def.fields.keys().filter(|id| !kept(id.0)) {
+            let lock = s.source_lock(own)?;
+            let name = field_name(lock.as_deref(), relation, id);
+            let default = own_defaults.iter_mut().find(|(field, ..)| *field == id.0);
+            gone.push((id, name, default.and_then(|(_, value, _)| value.take())));
+        }
+        Ok(Self {
+            plan,
+            defaults,
+            unset,
+            gone,
+        })
+    }
 }
 
 impl Layout {
-    /// A branch keeps its rows apart from the tables, so it has no `plans`.
+    /// The layout of the table of `relation` for an event of an instance that
+    /// runs `writer`. A branch keeps its rows apart from the tables, so it has
+    /// no `plans`.
     pub fn load(
         reader: &mut Reader,
         plans: Option<&SpacePlans>,
         relation: RelationKey,
-        def: &RelationDef,
+        writer: (&ExecutablePlan, PlanHash),
     ) -> std::result::Result<Self, ReasonClass> {
+        let id = relation.relation;
         reader
             .read(|s| {
-                let mut later = None;
-                let mut unset = vec![];
-                if let Some(plans) = plans
-                    && let Some((hash, plan)) = installed_plan(plans, s, relation, def)?
-                {
-                    for (&id, field) in &plan.relations[&relation.relation].fields {
-                        let known = def.fields.contains_key(&id);
-                        if !(known || field.ty.optional || field.default.is_some()) {
-                            let lock = s.source_lock(hash)?;
-                            let name = field_name(lock.as_deref(), relation.relation, id);
-                            unset.push((id, name));
-                        }
-                    }
-                    later = Some(plan);
-                }
+                let installed = match plans {
+                    Some(plans) => installed_plan(plans, s, relation, &writer.0.relations[&id])?,
+                    None => None,
+                };
                 Ok(Self {
                     indexes: s.indexes(relation)?,
                     relation,
-                    later,
-                    unset,
+                    later: installed
+                        .map(|installed| Later::load(s, id, installed, writer))
+                        .transpose()?,
                 })
             })
             .map_err(|_| ReasonClass::Invalid)
@@ -91,45 +138,54 @@ impl Layout {
 
     /// Completes a row whose own fields the writer has set, and returns the
     /// definition that the table follows. The row keeps the other fields that
-    /// it has. Those that it lacks take their default with the label of the
-    /// field, as in the rows that the save converted.
+    /// it has. Those that it lacks take their default with the confidentiality
+    /// of the field, for which `class` gives the number. A value for a field
+    /// that the table no longer has is dropped, and the operator is told once.
     pub fn fit<'a>(
         &'a self,
         def: &'a RelationDef,
         row: &mut Row,
-        classes: &LabelStore,
+        class: impl Fn(&FactoredLabel) -> std::result::Result<u32, ReasonClass>,
         reported: &RefCell<BTreeSet<(RelationKey, FieldId)>>,
     ) -> std::result::Result<&'a RelationDef, ReasonClass> {
-        let Some(plan) = &self.later else {
+        let Some(later) = &self.later else {
             return Ok(def);
         };
-        let table = &plan.relations[&self.relation.relation];
+        let first = |id: FieldId| reported.borrow_mut().insert((self.relation, id));
+        let table = &later.plan.relations[&self.relation.relation];
+        for (id, name, default) in &later.gone {
+            let written = row.fields.get(&id.0);
+            if written.is_some_and(|value| default.as_ref() != Some(value)) && first(*id) {
+                crate::auth::log_error(
+                    "Dropped a value",
+                    format!(
+                        "The instance runs an earlier version of its pattern, \
+                         and the installed one has no `{name}`"
+                    ),
+                );
+            }
+        }
         let known = |id: &u32| table.fields.contains_key(&FieldId(*id));
         row.fields.retain(|id, _| known(id));
         row.field_labels.retain(|id, _| known(id));
         row.reference_labels.retain(|id, _| known(id));
-        let has = |row: &Row, id: u32| {
-            def.fields.contains_key(&FieldId(id))
-                || row.fields.contains_key(&id)
-                || row.field_labels.contains_key(&id)
-        };
-        let missing = missing_defaults(plan, self.relation.relation, |id| has(row, id))
-            .map_err(|_| ReasonClass::Unavailable)?;
-        for (id, value, label) in missing {
-            // The save has stored this label.
-            let class = classes.find_class(&label).ok_or(ReasonClass::Policy)?;
-            row.field_labels.insert(id, class);
+        let has = |row: &Row, id| row.fields.contains_key(id) || row.field_labels.contains_key(id);
+        for (id, value, label) in &later.defaults {
+            if has(row, id) {
+                continue;
+            }
+            row.field_labels.insert(*id, class(label)?);
             if let Some(value) = value {
-                row.fields.insert(id, value);
+                row.fields.insert(*id, value.clone());
             }
         }
-        if let Some((id, name)) = self.unset.iter().find(|(id, _)| !has(row, id.0)) {
-            if reported.borrow_mut().insert((self.relation, *id)) {
+        if let Some((id, name)) = later.unset.iter().find(|(id, _)| !has(row, &id.0)) {
+            if first(*id) {
                 crate::auth::log_error(
                     "Refused event",
                     format!(
                         "The instance runs an earlier version of its pattern, \
-                         and `{name}` has no default"
+                         and `{name}` has no default for it"
                     ),
                 );
             }
@@ -152,8 +208,8 @@ fn field_name(lock: Option<&[u8]>, relation: RelationId, field: FieldId) -> Stri
 }
 
 /// Gives rows of the store the fields that `plan` declares. A field that the
-/// table no longer has takes its default. Without one, only a read of that
-/// field fails.
+/// table no longer has takes its default. Without one, a view shows the rest
+/// of the row, and a handler that reads the row whole is refused.
 pub(super) fn fit_earlier_plan(
     plan: &ExecutablePlan,
     snapshot: &Snapshot<'_>,
@@ -182,7 +238,7 @@ pub(super) fn fit_earlier_plan(
         let missing = missing_defaults(plan, relation, has)
             .map_err(|_| Error::Format("Invalid default of an earlier plan"))?;
         for (id, value, label) in missing {
-            let Some(class) = classes.find_class(&label) else {
+            let Some(class) = label.ok().and_then(|label| classes.find_class(&label)) else {
                 continue;
             };
             row.field_labels.insert(id, class);
@@ -201,42 +257,79 @@ mod tests {
         empty,
         fixture::{KEY, REL, fixture},
     };
-    use commonfabric_core_store::{binding::Store, schema::Value};
+    use commonfabric_core_store::binding::Store;
 
-    /// A migration can give the rows that exist a value for such a field.
-    #[test]
-    fn a_new_row_without_a_value_for_a_later_field_is_refused_by_name() {
-        const LATER: FieldId = FieldId(99);
-        let earlier = fixture();
+    const OTHER: FieldId = FieldId(99);
+
+    /// The fixture's plan with another required field that has no default.
+    fn with_field() -> ExecutablePlan {
         let mut plan = fixture();
         let def = plan.relations.get_mut(&REL).unwrap();
         let mut field = def.fields[&KEY].clone();
         field.ty.optional = false;
         field.default = None;
-        def.fields.insert(LATER, field);
+        def.fields.insert(OTHER, field);
+        plan
+    }
+
+    /// The layout of the table of `installed` for a writer on another plan.
+    fn layout(installed: &ExecutablePlan, writer: &ExecutablePlan) -> Layout {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("space")).unwrap();
-        store.install_plan(&plan).unwrap();
-        let classes = LabelStore::open(&store).unwrap();
+        store.install_plan(installed).unwrap();
         let key = RelationKey {
-            lineage: plan.header.lineage,
+            lineage: installed.header.lineage,
             relation: REL,
         };
         let mut reader = store.reader().unwrap();
+        let plans = SpacePlans::default();
+        let own = PlanHash([0; 32]);
+        Layout::load(&mut reader, Some(&plans), key, (writer, own)).unwrap()
+    }
+
+    fn class(label: &FactoredLabel) -> std::result::Result<u32, ReasonClass> {
+        panic!("{label:?}")
+    }
+
+    #[test]
+    fn a_value_for_a_removed_field_is_dropped_by_name() {
+        let earlier = with_field();
+        let layout = layout(&fixture(), &earlier);
         let def = &earlier.relations[&REL];
-        let layout = Layout::load(&mut reader, Some(&SpacePlans::default()), key, def).unwrap();
+        let reported = RefCell::default();
+        crate::auth::LOGGED.with_borrow_mut(Vec::clear);
+        let mut row = empty([1; 32], [2; 32], 0, &layout.indexes);
+        layout.fit(def, &mut row, class, &reported).unwrap();
+        assert!(crate::auth::LOGGED.with_borrow(Vec::is_empty));
+        for _ in 0..2 {
+            row.fields.insert(OTHER.0, Value::Int(7));
+            layout.fit(def, &mut row, class, &reported).unwrap();
+            assert!(!row.fields.contains_key(&OTHER.0));
+        }
+        // The log names the field once, however often a client writes to it.
+        let lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("`field 99 of relation"), "{lines:?}");
+    }
+
+    /// A migration can give the rows that exist a value for such a field.
+    #[test]
+    fn a_new_row_without_a_value_for_a_later_field_is_refused_by_name() {
+        let earlier = fixture();
+        let layout = layout(&with_field(), &earlier);
+        let def = &earlier.relations[&REL];
         let mut row = empty([1; 32], [2; 32], 0, &layout.indexes);
         let mut converted = row.clone();
-        converted.fields.insert(LATER.0, Value::Int(7));
+        converted.fields.insert(OTHER.0, Value::Int(7));
         let reported = RefCell::default();
-        let table = layout.fit(def, &mut converted, &classes, &reported);
+        let table = layout.fit(def, &mut converted, class, &reported);
         let table = table.unwrap();
-        assert!(table.fields.contains_key(&LATER));
-        assert_eq!(converted.fields[&LATER.0], Value::Int(7));
+        assert!(table.fields.contains_key(&OTHER));
+        assert_eq!(converted.fields[&OTHER.0], Value::Int(7));
 
         crate::auth::LOGGED.with_borrow_mut(Vec::clear);
         for _ in 0..2 {
-            let refused = layout.fit(def, &mut row, &classes, &reported);
+            let refused = layout.fit(def, &mut row, class, &reported);
             assert_eq!(refused.unwrap_err(), ReasonClass::Unavailable);
         }
         // The log names the field once, however often a client tries.

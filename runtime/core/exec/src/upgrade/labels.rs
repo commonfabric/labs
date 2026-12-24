@@ -121,7 +121,7 @@ impl Classes {
             if let Some(value) = value {
                 row.fields.insert(id, value);
             }
-            row.field_labels.insert(id, class(label)?);
+            row.field_labels.insert(id, class(label?)?);
         }
         Ok(())
     }
@@ -316,12 +316,13 @@ pub(super) fn existence_rules(
 }
 
 /// The defaults that `plan` declares for the fields that a row lacks, each with
-/// the confidentiality of its field. A default of `undefined` has no value.
+/// the confidentiality of its field. A default of `undefined` has no value. The
+/// label is an error where it depends on the person or on the time.
 pub fn missing_defaults(
     plan: &ExecutablePlan,
     relation: RelationId,
     has: impl Fn(u32) -> bool,
-) -> Result<Vec<(u32, Option<Stored>, FactoredLabel)>> {
+) -> Result<Vec<(u32, Option<Stored>, Result<FactoredLabel>)>> {
     let mut missing = vec![];
     for (id, field) in &plan.relations[&relation].fields {
         let Some(default) = field.default.filter(|_| !has(id.0)) else {
@@ -338,7 +339,7 @@ pub fn missing_defaults(
         } else {
             None
         };
-        missing.push((id.0, value, declaration(plan, field.floor)?));
+        missing.push((id.0, value, declaration(plan, field.floor)));
     }
     Ok(missing)
 }

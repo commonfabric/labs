@@ -180,6 +180,37 @@ pub(crate) fn index_id(name: &str) -> Index {
     }
 }
 
+impl Access {
+    /// The key of a declared index. A search, text or vector index has none,
+    /// because the store keeps these apart from the rows.
+    pub(crate) fn declared(relation: &RelationDef, index: &IndexDef) -> Option<Self> {
+        let occurrence = match relation.source {
+            RelationSource::Occurrences { order, .. } => Some(order),
+            _ => None,
+        };
+        let keys = match index {
+            IndexDef::Ordered { keys } => keys
+                .iter()
+                .map(|key| order_column(key, occurrence))
+                .collect(),
+            IndexDef::Inverse { reference } => vec![(Column::Field(reference.0), false)],
+            IndexDef::Owner => vec![(Column::Owner, false)],
+            IndexDef::Search { .. } | IndexDef::Text { .. } | IndexDef::Vector { .. } => {
+                return None;
+            }
+        };
+        Some(Self { keys })
+    }
+
+    /// The fields in the key.
+    fn fields(&self) -> impl Iterator<Item = u32> + '_ {
+        self.keys.iter().filter_map(|(column, _)| match column {
+            Column::Field(id) => Some(*id),
+            _ => None,
+        })
+    }
+}
+
 impl Field {
     pub(crate) fn requires_top_level_value(&self) -> bool {
         self.path.is_none() && !self.shape.optional
@@ -309,45 +340,32 @@ impl Schema {
                     columns.extend(fields);
                 }
                 columns.extend(relation.owner_column);
-                let occurrence_order =
-                    if let RelationSource::Occurrences { member, order } = relation.source {
-                        columns.extend([member, order]);
-                        Some(order)
-                    } else {
-                        None
-                    };
+                if let RelationSource::Occurrences { member, order } = relation.source {
+                    columns.extend([member, order]);
+                }
                 if let RelationSource::Derived { ref key, .. } = relation.source {
                     columns.extend(key);
                 }
                 for (&id, index) in &relation.indexes {
-                    let access = match index {
-                        IndexDef::Ordered { keys } => keys
-                            .iter()
-                            .map(|key| order_column(key, occurrence_order))
-                            .collect(),
-                        IndexDef::Inverse { reference } => {
-                            vec![(Column::Field(reference.0), false)]
-                        }
-                        IndexDef::Owner => vec![(Column::Owner, false)],
-                        IndexDef::Search { .. } => continue,
-                        IndexDef::Text { fields, .. } => {
-                            columns.extend(fields.iter().map(|field| field.column));
-                            continue;
-                        }
-                        IndexDef::Vector { key, .. } => {
-                            columns.insert(*key);
-                            continue;
-                        }
-                    };
-                    for (column, _) in &access {
-                        if let Column::Field(field) = *column {
-                            if !relation.fields.contains_key(&FieldId(field)) {
-                                return Err("An index names a field outside its relation");
+                    let Some(access) = Access::declared(relation, index) else {
+                        match index {
+                            IndexDef::Text { fields, .. } => {
+                                columns.extend(fields.iter().map(|field| field.column));
                             }
-                            columns.insert(FieldId(field));
+                            IndexDef::Vector { key, .. } => {
+                                columns.insert(*key);
+                            }
+                            _ => {}
                         }
+                        continue;
+                    };
+                    for field in access.fields().map(FieldId) {
+                        if !relation.fields.contains_key(&field) {
+                            return Err("An index names a field outside its relation");
+                        }
+                        columns.insert(field);
                     }
-                    indexes.insert(index_name(Index::Declared(id.0)), Access { keys: access });
+                    indexes.insert(index_name(Index::Declared(id.0)), access);
                 }
                 let mut fields = BTreeMap::new();
                 for (&field, def) in &relation.fields {

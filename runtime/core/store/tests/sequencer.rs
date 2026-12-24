@@ -831,8 +831,12 @@ fn a_row_that_its_table_cannot_hold_refuses_only_its_event() -> Result<()> {
         changed(2, &|row| drop(row.fields.remove(&1))),
         changed(3, &|row| drop(row.fields.insert(1, Value::Bytes(vec![1])))),
         changed(4, &|row| drop(row.fields.insert(99, Value::Int(1)))),
-        changed(5, &|row| drop(row.field_labels.insert(99, 0))),
-        changed(6, &|row| drop(row.visibility.remove(&ORDERED))),
+        changed(5, &|row| {
+            row.field_labels.insert(99, 0);
+        }),
+        changed(6, &|row| {
+            row.visibility.remove(&ORDERED);
+        }),
         put(row(7, 0, 1)),
     ]
     .into_iter();

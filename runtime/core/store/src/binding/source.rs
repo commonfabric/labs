@@ -331,6 +331,7 @@ impl Store {
             .pop())
     }
 
+    /// The lock that was saved with a plan, or `None` for one without source.
     pub fn source_lock(&self, hash: PlanHash) -> Result<Option<Vec<u8>>> {
         source_lock(&self.db, hash)
     }
@@ -343,6 +344,7 @@ impl Store {
 }
 
 impl Snapshot<'_> {
+    /// The lock that was saved with a plan, or `None` for one without source.
     pub fn source_lock(&self, hash: PlanHash) -> Result<Option<Vec<u8>>> {
         source_lock(self.db, hash)
     }

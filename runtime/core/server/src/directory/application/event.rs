@@ -3588,6 +3588,22 @@ impl Execution<'_> {
             })?;
         }
         let staged_labels = std::cell::RefCell::new(Vec::new());
+        // Numbers a label that the space does not have yet. A branch records
+        // rows without installing such labels.
+        let stage = |shape: &commonfabric_core_kernel::FactoredLabel| {
+            if let Some(id) = classes.find_class(shape) {
+                return Ok(id);
+            }
+            if installed.branch.is_some() {
+                return Err(ReasonClass::Policy);
+            }
+            let mut staged = staged_labels.borrow_mut();
+            let index = staged.iter().position(|v| v == shape).unwrap_or_else(|| {
+                staged.push(shape.clone());
+                staged.len() - 1
+            });
+            classes.next_class(index).map_err(|_| ReasonClass::Policy)
+        };
         let class_for = |label: &commonfabric_core_kernel::TimedLabel,
                          ceiling: Option<PolicyId>| {
             use commonfabric_core_kernel::IntegrityAtom;
@@ -3617,15 +3633,10 @@ impl Execution<'_> {
                     true => reviewed,
                     false => has(IntegrityAtom::is_authorship),
                 };
-            if installed.branch.is_some() || !admitted {
+            if !admitted {
                 return Err(ReasonClass::Policy);
             }
-            let mut staged = staged_labels.borrow_mut();
-            let index = staged.iter().position(|v| v == shape).unwrap_or_else(|| {
-                staged.push(shape.clone());
-                staged.len() - 1
-            });
-            classes.next_class(index).map_err(|_| ReasonClass::Policy)
+            stage(shape)
         };
         let class = |label: &commonfabric_core_kernel::TimedLabel| class_for(label, None);
         let mut ordinals = BTreeMap::<EffectId, u64>::new();
@@ -4127,34 +4138,28 @@ impl Execution<'_> {
                         .is_none()
                         .then_some(&self.application.plans);
                     let mut reader = self.reader.borrow_mut();
-                    e.insert(layout::Layout::load(&mut reader, plans, relation, def)?)
+                    e.insert(layout::Layout::load(
+                        &mut reader,
+                        plans,
+                        relation,
+                        (plan, installed.hash),
+                    )?)
                 }
             };
-            let def = layout.fit(def, &mut stored, &classes, &self.application.lacking)?;
-            let mut staged = staged_labels.borrow_mut();
+            let def = layout.fit(def, &mut stored, stage, &self.application.unmatched)?;
             let first = classes.next_class(0).map_err(|_| ReasonClass::Policy)?;
             for &index in &layout.indexes {
-                let shape = stored
-                    .index_label(def, index, |id| {
-                        classes
-                            .class_shape(id)
-                            .or_else(|| staged.get(id.checked_sub(first)? as usize))
-                    })
-                    .ok_or(ReasonClass::Policy)?;
-                let id = if let Some(id) = classes.find_class(&shape) {
-                    id
-                } else {
-                    // Branches record rows without installing staged classes.
-                    if installed.branch.is_some() {
-                        return Err(ReasonClass::Policy);
-                    }
-                    let i = staged.iter().position(|v| v == &shape).unwrap_or_else(|| {
-                        staged.push(shape);
-                        staged.len() - 1
-                    });
-                    classes.next_class(i).map_err(|_| ReasonClass::Policy)?
+                let shape = {
+                    let staged = staged_labels.borrow();
+                    stored
+                        .index_label(def, index, |id| {
+                            classes
+                                .class_shape(id)
+                                .or_else(|| staged.get(id.checked_sub(first)? as usize))
+                        })
+                        .ok_or(ReasonClass::Policy)?
                 };
-                stored.visibility.insert(index, id);
+                stored.visibility.insert(index, stage(&shape)?);
             }
             overlay.upserts.push((relation, stored));
         }

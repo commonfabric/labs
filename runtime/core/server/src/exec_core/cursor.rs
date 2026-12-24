@@ -118,6 +118,25 @@ impl Named {
         }
     }
 
+    /// The same rows, with a scan of each relation whose indexes the table
+    /// does not have (`Snapshot::has_indexes`).
+    pub(crate) fn over_stored_indexes(mut self, stored: impl Fn(RelationId) -> bool) -> Self {
+        let indexed: BTreeSet<_> = self
+            .seeks
+            .iter()
+            .map(|&(relation, _)| relation)
+            .chain(self.windows.keys().copied())
+            .collect();
+        for relation in indexed {
+            if !stored(relation) {
+                self.seeks.retain(|&(r, _)| r != relation);
+                self.windows.remove(&relation);
+                self.relations.insert(relation);
+            }
+        }
+        self
+    }
+
     pub(crate) fn searching(&self) -> bool {
         self.search.is_some()
     }
