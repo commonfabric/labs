@@ -568,11 +568,32 @@ impl Harness {
                 .unwrap();
         }
         drop(store);
+        // The parts that the reader draws. A link comes after those that it uses.
+        let targets = |plan: &ExecutablePlan| {
+            let parts = plan
+                .sub_plans
+                .values()
+                .filter_map(|part| match part.target {
+                    SubPlanTarget::Plan { hash } => Some(hash.0),
+                    SubPlanTarget::Reference { .. } => None,
+                });
+            parts.collect::<Vec<_>>()
+        };
+        let mut used = targets(&reader);
+        let mut parts = vec![];
+        for link in plan.links.iter().rev() {
+            if used.contains(&link.plan_hash) {
+                used.extend(targets(&decode_executable(&link.plan_bytes).unwrap()));
+                let file = path.join(format!("part{}.plan", parts.len()));
+                fs::write(&file, &link.plan_bytes).unwrap();
+                parts.push(file);
+            }
+        }
         installed::seed(
             path,
             SPACE,
             &reader,
-            PlanAssets::load(&paths).unwrap(),
+            PlanAssets::with_libraries(&paths, &parts).unwrap(),
             signers,
             Bootstrap {
                 inputs,

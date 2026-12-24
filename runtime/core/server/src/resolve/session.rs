@@ -1059,7 +1059,8 @@ mod visibility_tests {
         // One value without a label or a reference table, for one event.
         let mut result = 1u32.to_le_bytes().to_vec();
         result.push(8);
-        result.extend([3; 32]);
+        // The instance and the plan.
+        result.extend([[2; 32], [3; 32]].concat());
         for word in [1u32, 2, 4] {
             result.extend(word.to_le_bytes());
         }

@@ -1582,6 +1582,8 @@ impl BrowserCore {
                 &mut self.labels,
             )?;
             if let Some(id) = running {
+                // A part can show a button for a handler of the page's plan.
+                let plan = route.unwrap_or(plan);
                 payload.extend(self.called_fields(&request.space, &policy, plan, id)?);
             }
             if !preview {

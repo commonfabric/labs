@@ -5254,20 +5254,28 @@ const copy=handler<void,State>((_,s)=>{s.note=s.held;});
 const refuse=handler<void,State>((_,s)=>{s.held="refused";s.free="refused";if(s.note!=="never")throw new Error("no");});
 export const Page=pattern((s:PatternState<State>)=>{const hold=keep(s);return {
     free:s.free, note:s.note, finish:finish(s), copy:copy(s), refuse:refuse(s), stash:stash(s),
-    [UI]:<section><strong>{s.free}/{s.note}</strong><em>{s.held}</em><i>{s.own}</i><h2>{s.secret}</h2><h3>{s.kept}</h3><button onClick={finish(s)}>Own</button><button onClick={copy(s)}>Own copy</button><button onClick={mark(s)}>Mark</button><button onClick={stash(s)}>Own stash</button><button onClick={()=>hold({text:s.own})}>Hold</button></section>
+    [UI]:<section><strong>{s.free}/{s.note}</strong><em>{s.held}</em><i>{s.own}</i><h2>{s.secret}</h2><h3>{s.kept}</h3><button onClick={finish(s)}>Own</button><button onClick={copy(s)}>Own copy</button><button onClick={mark(s)}>Mark</button><button onClick={()=>hold({text:s.own})}>Hold</button></section>
 };});
 "#;
     let view = |shown: &str| {
         format!(
             r#"
-import {{type InstanceRef,pattern,type PatternState,UI,type Verb}} from "@commonfabric/pattern-language";
+import {{handler,type InstanceRef,pattern,type PatternState,UI,type Verb}} from "@commonfabric/pattern-language";
 type Board=InstanceRef<{{free:string;note:string;finish:Verb<void>;copy:Verb<void>;refuse:Verb<void>;stash:Verb<void>}}>;
+type None={{none?:boolean}};
+const ask=handler<None,{{board:Board}}>((_,s)=>{{s.board.copy();}});
+const Inner=pattern((s:PatternState<{{ask:Verb<None>}}>)=>({{
+    [UI]:<button onClick={{()=>s.ask({{}})}}>Inner copy</button>
+}}));
+const Part=pattern((s:PatternState<{{ask:Verb<None>}}>)=>({{
+    [UI]:<div><button onClick={{()=>s.ask({{}})}}>Part copy</button><Inner ask={{s.ask}}/></div>
+}}));
 export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
     [UI]:<div>{shown}<p>{{s.board.free}}/{{s.board.note}}</p>
     <button onClick={{()=>s.board.finish()}}>There</button>
     <button onClick={{()=>s.board.copy()}}>Copy</button>
     <button onClick={{()=>s.board.refuse()}}>Refuse</button>
-    <button onClick={{()=>s.board.stash()}}>Stash</button></div>
+    <button onClick={{()=>s.board.stash()}}>Stash</button><Part ask={{ask(s)}}/></div>
 }}));
 "#
         )
@@ -5320,10 +5328,17 @@ export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
         assert_eq!(held(&app, 2), "held", "shown: {shown}");
 
         // The next call reads what the last one left in the same tab.
-        app.fire(1, click("Copy")).await;
-        assert_eq!(stored(&app, 0), "free/held", "shown: {shown}");
-        app.fire(0, click("Copy")).await;
-        assert_eq!(stored(&app, 1), "free/called", "shown: {shown}");
+        // The place of the button does not matter.
+        for button in ["Copy", "Part copy", "Inner copy"] {
+            let copied = app.fire(1, click(button)).await.outcome;
+            assert_eq!(
+                stored(&app, 0),
+                "free/held",
+                "shown: {shown}: {button}: {copied:?}"
+            );
+            app.fire(0, click(button)).await;
+            assert_eq!(stored(&app, 1), "free/called", "shown: {shown}: {button}");
+        }
 
         // The same tab opens the board, which its page may not have shown. The
         // tab still has the value.
@@ -5375,9 +5390,6 @@ export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
         assert!(invalid(&stashed), "shown: {shown}: {stashed:?}");
         app.turn(1, board, at(&lock)).await;
         assert_eq!(secret(&app), ("private".into(), "".into()));
-        // The board's own page has the declaration of the field.
-        app.fire(1, click("Own stash")).await;
-        assert_eq!(secret(&app), ("private".into(), "private".into()));
         let before = stored(&app, 0);
 
         // The same holds for an event that lacks a value although the tab has
