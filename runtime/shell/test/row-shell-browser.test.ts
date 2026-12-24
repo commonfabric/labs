@@ -362,6 +362,8 @@ describe("directory instances", { ignore: unavailable }, () => {
     await exerciseInstance(
       new URL("./optional-draft.fixture.tsx", import.meta.url),
       async (page) => {
+        const draft = page.locator("cf-input input");
+        await draft.waitFor();
         // Each answer arrives several letters after the one it belongs to.
         await page.routeWebSocket(/./, (socket) => {
           const server = socket.connectToServer();
@@ -370,7 +372,6 @@ describe("directory instances", { ignore: unavailable }, () => {
           });
         });
         await page.reload();
-        const draft = page.locator("cf-input input");
         const text = "Milk and honey";
         await draft.pressSequentially(text, { delay: 60 });
         expect(await draft.inputValue()).toBe(text);
