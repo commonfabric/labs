@@ -3,6 +3,7 @@
 
 use super::{
     SpaceId,
+    application::RuleKey,
     create::{Registration, read_registration},
     layout,
     restore::read_restore,
@@ -11,10 +12,10 @@ use crate::lifecycle::{Sessions, chain::Revocations};
 use crate::peers::watch::RuleWatch;
 use crate::{HostResult, auth::decode_hex};
 use commonfabric_core_identity::{DelegationId, MlDsa65Did, Revocation, Target};
-use commonfabric_core_ir::plan::LineageId;
-use commonfabric_core_store::watermarks::ExportKey;
+use commonfabric_core_ir::plan::{LineageId, RuleId};
+use commonfabric_core_store::{events::PrincipalId, watermarks::ExportKey};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::{
     fs,
@@ -126,6 +127,9 @@ impl Catalog {
             CREATE TABLE IF NOT EXISTS view_sources (
                 consumer BLOB, source_space BLOB, kind INTEGER,
                 PRIMARY KEY(consumer,source_space,kind)) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS rule_sources (
+                consumer BLOB, instance BLOB, rule INTEGER, person BLOB, source_space BLOB,
+                PRIMARY KEY(consumer,instance,rule,person,source_space)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS mounted_sources (
                 consumer BLOB, source_space BLOB, kind INTEGER,
                 PRIMARY KEY(consumer,source_space,kind)) WITHOUT ROWID;
@@ -320,6 +324,7 @@ impl Catalog {
         tx.execute("DELETE FROM follows WHERE space_id=?", [id])?;
         tx.execute("DELETE FROM export_consumers WHERE consumer=?", [id])?;
         tx.execute("DELETE FROM view_sources WHERE consumer=?", [id])?;
+        tx.execute("DELETE FROM rule_sources WHERE consumer=?", [id])?;
         tx.execute("DELETE FROM mounted_sources WHERE consumer=?", [id])?;
         tx.execute("DELETE FROM dep_edges WHERE consumer=?", [id])?;
         mark_backed(&tx)?;
@@ -350,6 +355,10 @@ impl Catalog {
         )?;
         tx.execute(
             "DELETE FROM view_sources WHERE consumer=?1 OR source_space=?1",
+            [id],
+        )?;
+        tx.execute(
+            "DELETE FROM rule_sources WHERE consumer=?1 OR source_space=?1",
             [id],
         )?;
         tx.execute(
@@ -788,6 +797,9 @@ fn index_proofs(db: &Connection, id: SpaceId, proofs: &[Vec<u8>]) -> HostResult<
     Ok(())
 }
 
+/// The spaces that each trigger query of a space reads.
+pub(super) type RuleSources = BTreeMap<RuleKey, BTreeSet<SpaceId>>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum EdgeKind {
@@ -814,6 +826,7 @@ fn rebuild_edges(db: &Connection, id: SpaceId) -> HostResult<()> {
         "INSERT OR IGNORE INTO dep_edges(consumer,source_space,kind)
         SELECT consumer,source_space,kind FROM mounted_sources WHERE consumer=?1
         UNION ALL SELECT consumer,source_space,kind FROM view_sources WHERE consumer=?1
+        UNION ALL SELECT consumer,source_space,1 FROM rule_sources WHERE consumer=?1
         UNION ALL SELECT consumer,source_space,0 FROM export_consumers WHERE consumer=?1
         UNION ALL SELECT space_id,source_space,0 FROM follows WHERE space_id=?1",
         [id],
@@ -835,6 +848,53 @@ impl Catalog {
                 "INSERT INTO view_sources VALUES(?,?,?)",
                 params![consumer, source, kind as u8],
             )?;
+        }
+        rebuild_edges(&tx, consumer)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The spaces that the trigger queries of `consumer` read.
+    pub(super) fn rule_sources(&self, consumer: SpaceId) -> HostResult<RuleSources> {
+        let db = self.db();
+        let mut stmt = db.prepare_cached(
+            "SELECT instance,rule,person,source_space FROM rule_sources WHERE consumer=?",
+        )?;
+        let mut rows = stmt.query([consumer])?;
+        let mut rules = RuleSources::new();
+        while let Some(row) = rows.next()? {
+            let person = match row.get_ref(2)?.as_blob()? {
+                [] => None,
+                id => Some(PrincipalId(id.try_into()?)),
+            };
+            let key = (row.get(0)?, RuleId(row.get(1)?), person);
+            rules.entry(key).or_default().insert(row.get(3)?);
+        }
+        Ok(rules)
+    }
+
+    /// Replaces the spaces that each of `rules` reads. An empty set forgets the
+    /// rule.
+    pub(super) fn replace_rule_sources(
+        &self,
+        consumer: SpaceId,
+        rules: &RuleSources,
+    ) -> HostResult<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        for (&(instance, rule, person), sources) in rules {
+            let person = person.map_or(vec![], |person| person.0.to_vec());
+            tx.execute(
+                "DELETE FROM rule_sources
+                WHERE consumer=? AND instance=? AND rule=? AND person=?",
+                params![consumer, instance, rule.0, person],
+            )?;
+            for source in sources {
+                tx.execute(
+                    "INSERT INTO rule_sources VALUES(?,?,?,?,?)",
+                    params![consumer, instance, rule.0, person, source],
+                )?;
+            }
         }
         rebuild_edges(&tx, consumer)?;
         tx.commit()?;
@@ -1250,6 +1310,55 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_and_a_follow_leave_what_a_rule_reads_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let [space, board, other] = [[1u8; 32], [2u8; 32], [3u8; 32]];
+        let rule = |n: u8| ([n; 32], RuleId(0), None);
+        let personal = ([4; 32], RuleId(1), Some(PrincipalId([8; 32])));
+        let reads = |rules: &[(RuleKey, &[SpaceId])]| -> RuleSources {
+            let rules = rules.iter();
+            let rules = rules.map(|&(rule, read)| (rule, read.iter().copied().collect()));
+            rules.collect()
+        };
+        let catalog = Catalog::open(dir.path(), false).unwrap();
+        let wakes = |catalog: &Catalog, source| catalog.rule_wakes(source, true).unwrap();
+        let all = reads(&[
+            (rule(4), &[board]),
+            (rule(5), &[board, other]),
+            (personal, &[other]),
+        ]);
+        catalog.replace_rule_sources(space, &all).unwrap();
+        assert_eq!(catalog.rule_sources(space).unwrap(), all);
+
+        // A page reads the board without a rule, and then closes.
+        let page = BTreeMap::from([(board, EdgeKind::DerivedExport)]);
+        catalog.replace_views(space, &page).unwrap();
+        catalog.replace_views(space, &BTreeMap::new()).unwrap();
+        catalog.replace_edges(space, &[]).unwrap();
+        drop(catalog);
+        let catalog = Catalog::open(dir.path(), false).unwrap();
+        assert_eq!(wakes(&catalog, board), [space]);
+
+        // Another rule still reads the board.
+        catalog
+            .replace_rule_sources(space, &reads(&[(rule(4), &[])]))
+            .unwrap();
+        assert_eq!(wakes(&catalog, board), [space]);
+        catalog
+            .replace_rule_sources(space, &reads(&[(rule(5), &[other])]))
+            .unwrap();
+        assert!(wakes(&catalog, board).is_empty());
+        assert_eq!(wakes(&catalog, other), [space]);
+
+        catalog.release(other).unwrap();
+        assert!(catalog.rule_sources(space).unwrap().is_empty());
+        catalog.replace_rule_sources(space, &all).unwrap();
+        catalog.clear_departed_consumer(space).unwrap();
+        assert!(catalog.rule_sources(space).unwrap().is_empty());
+        assert!(wakes(&catalog, board).is_empty());
+    }
 
     /// Regression test for 1.A7: upgrading a pre-`charged` catalog that holds a
     /// parked space must not charge that space a second time when it wakes,

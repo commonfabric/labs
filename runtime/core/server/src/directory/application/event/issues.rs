@@ -26,7 +26,9 @@ use std::{
 };
 
 mod settled;
-pub(in crate::directory::application) use settled::{RuleKey, Settled};
+mod sources;
+pub(in crate::directory) use settled::RuleKey;
+pub(in crate::directory::application) use settled::Settled;
 
 /// The identity, row, argument and label of each event, and the rows that failed,
 /// in a form that does not depend on the dictionary that numbered the labels.
@@ -419,6 +421,7 @@ impl Live {
         let mut retry = None;
         let mut unrun = !current;
         let mut busy = BTreeSet::new();
+        let mut watching = BTreeSet::new();
         for instance in self.core.rule_instances().collect::<Vec<_>>() {
             let id = instance.instance_id;
             let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
@@ -434,6 +437,7 @@ impl Live {
             let Some(installed) = installed else {
                 continue;
             };
+            watching.extend(sources::watching(id, &installed.plan));
             let person = (admitted && readable).then_some((actor, peer));
             let personal = runs(&installed.plan, true, |scope| scope == Scope::PerSpace);
             unrun |= personal && !admitted;
@@ -464,6 +468,7 @@ impl Live {
                 self.publish_response(target)?;
             }
         }
+        self.forget_sources(&watching)?;
         if retry.is_none() && busy.is_empty() {
             if !self.core.store().queued_issues(cause.id)?.is_empty() {
                 let holder = Holder::Cause(cause.id);
@@ -784,22 +789,36 @@ impl Live {
                     count
                 });
                 let time = now() / 1000;
-                let before = self.application.busy_sources.take();
-                let rows = binding::Reader::with_snapshot(&self.reader, time, || {
-                    let place = (instance, installed);
-                    let evaluate =
-                        |whole| self.rule_events(&verified, peer, actor, place, id, whole);
-                    let rows = evaluate(false);
-                    if crate::exec_core::cursor::check_loads() {
-                        let [some, all] = [&rows, &evaluate(true)].map(|rows| {
-                            let (projected, sent) = rows.as_ref()?;
-                            Some(comparable(plan, id, sent, &projected.labels))
-                        });
-                        assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
+                let key = (
+                    instance,
+                    id,
+                    firing::personal(&rule.principal).then_some(actor),
+                );
+                let (rows, busy) = loop {
+                    let before = self.application.busy_sources.take();
+                    let others = self.application.remote_dependencies.take();
+                    let rows = binding::Reader::with_snapshot(&self.reader, time, || {
+                        let place = (instance, installed);
+                        let evaluate =
+                            |whole| self.rule_events(&verified, peer, actor, place, id, whole);
+                        let rows = evaluate(false);
+                        if crate::exec_core::cursor::check_loads() {
+                            let [some, all] = [&rows, &evaluate(true)].map(|rows| {
+                                let (projected, sent) = rows.as_ref()?;
+                                Some(comparable(plan, id, sent, &projected.labels))
+                            });
+                            assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
+                        }
+                        rows
+                    })?;
+                    let busy = self.application.busy_sources.replace(before);
+                    let read = self.application.remote_dependencies.replace(others);
+                    self.application.remote_dependencies.get_mut().extend(&read);
+                    let whole = busy.is_empty() && matches!(rows, Some((_, Ok(_))));
+                    if !sources::watches(rule) || !self.watch_sources(key, read, whole)? {
+                        break (rows, busy);
                     }
-                    rows
-                })?;
-                let busy = self.application.busy_sources.replace(before);
+                };
                 if let Some(remote) = &mut remote
                     && self.waits(remote, &busy)
                 {

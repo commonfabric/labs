@@ -55,7 +55,7 @@ use commonfabric_core_store::{
     schema::RelationKey,
 };
 use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
-pub(super) use event::Setter;
+pub(super) use event::{RuleKey, Setter};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -95,7 +95,10 @@ pub(super) struct Worker {
     /// The plan and the cause that the operator was told of each failed rule.
     pub(super) failed_triggers: BTreeMap<RuleRun, (PlanHash, String)>,
     /// The rules that have no event left to send, and what can change that.
-    pub(super) settled_rules: BTreeMap<event::RuleKey, event::Settled>,
+    pub(super) settled_rules: BTreeMap<RuleKey, event::Settled>,
+    /// The spaces that each trigger query reads, as the catalog has them.
+    /// `None` until a rule is evaluated.
+    pub(super) rule_sources: Option<super::catalog::RuleSources>,
     /// Who caused the changes of a commit that no connected session makes, for
     /// the spaces that read this one.
     pub(super) response_writer: Option<super::routing::RuleWriter>,
@@ -463,6 +466,7 @@ impl Worker {
             creators: Default::default(),
             failed_triggers: Default::default(),
             settled_rules: Default::default(),
+            rule_sources: None,
             #[cfg(test)]
             issue_time: None,
             changed: None,

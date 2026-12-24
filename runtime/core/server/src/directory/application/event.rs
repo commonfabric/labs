@@ -45,7 +45,8 @@ use std::collections::BTreeMap;
 use super::compose::Effects;
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 mod issues;
-pub(super) use issues::{RuleKey, Settled};
+pub(in crate::directory) use issues::RuleKey;
+pub(super) use issues::Settled;
 
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {

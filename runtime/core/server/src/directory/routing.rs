@@ -15305,6 +15305,95 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// Nobody opens a page of the space with the rule, and the server restarts
+    /// before the board changes. The rule stops when it reads the board no more.
+    #[tokio::test]
+    async fn a_rule_runs_when_a_space_changes_that_only_the_rule_reads() -> HostResult<()> {
+        use commonfabric_core_ir::plan::RuleId;
+        use commonfabric_core_protocol::argument::Argument;
+        let board = r#"
+import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {n:Default<number,0>}
+const add=handler<void,State>((_,s)=>{s.n+=1;});
+export const Board=pattern((s:PatternState<State>)=>({n:s.n,add:add(s)}));"#;
+        let watcher = r#"
+import {pattern,handler,once,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{n:number}>;
+interface State {board?:Board; saved:Default<{n:number}[],[]>}
+const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const leave=handler<void,State>((_,s)=>{s.board=undefined;});
+const save=handler<{n:number},State>(({n},s)=>{s.saved.push({n});});
+export const Watcher=pattern((s:PatternState<State>)=>{
+ const {board}=s;
+ const send=save(s);
+ const n=board===undefined?0:board.n;
+ return {connect:connect(s),leave:leave(s),send,
+ saved:once(send,n>0?{n}:undefined,`${n}`).pending};
+});"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let open = || {
+            let policy = super::super::CreationPolicy {
+                default: Some(2),
+                ..Default::default()
+            };
+            super::super::Directory::open(dir.path(), policy)
+        };
+        let directory = open()?;
+        let watcher = RuleSpace::install(&directory, &peer, watcher, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &peer, 9, board, |_| {}).await?;
+        let key = watcher.key(watcher.plan.rules.keys().next().unwrap().0);
+        let sent = |directory: &super::super::Directory| -> HostResult<usize> {
+            let file = super::super::sharded_path(&dir.path().join("data"), watcher.id);
+            let rows =
+                commonfabric_core_store::binding::ParkedRead::open(file.join("space.sqlite"))?;
+            assert_eq!(directory.shared.catalog.pending_rules(None)?.len(), 0);
+            Ok(rows.snapshot().scan_relation(key)?.len())
+        };
+
+        let shared = &directory.shared;
+        assert_eq!(shared.catalog.rule_wakes(board.id, true)?.len(), 0);
+        let mut turn = shared.turn(watcher.id).await.unwrap();
+        turn.slot.wake(shared, watcher.id)?;
+        peer.ids.lock().unwrap().sent(board.id, board.instance);
+        let reference = Argument::ExternalInstance {
+            space: board.id,
+            instance: board.instance,
+        };
+        watcher.submit_with(shared, &mut turn, (1, &peer), "connect", Some(reference))?;
+        drop(turn);
+        assert_eq!(shared.catalog.rule_wakes(board.id, true)?, [watcher.id]);
+        // The rule of an instance that is gone.
+        let gone = ([7; 32], RuleId(0), None);
+        let stale = BTreeMap::from([(gone, BTreeSet::from([board.id]))]);
+        shared.catalog.replace_rule_sources(watcher.id, &stale)?;
+        directory.park_idle(std::time::Duration::ZERO)?;
+        drop(directory);
+
+        let directory = open()?;
+        let shared = &directory.shared;
+        assert_eq!(sent(&directory)?, 0);
+        let mut turn = shared.turn(board.id).await.unwrap();
+        turn.slot.wake(shared, board.id)?;
+        board.submit(shared, &mut turn, 2, &peer, "add")?;
+        drop(turn);
+        shared.invalidate_from(board.id, Some(RuleCause::session(&peer)))?;
+        shared.tasks.close();
+        shared.tasks.wait().await;
+        assert_eq!(sent(&directory)?, 1);
+        let kept = shared.catalog.rule_sources(watcher.id)?;
+        assert_eq!(kept.len(), 1);
+        assert!(!kept.contains_key(&gone));
+
+        let mut turn = shared.turn(watcher.id).await.unwrap();
+        turn.slot.wake(shared, watcher.id)?;
+        watcher.submit(shared, &mut turn, 3, &peer, "leave")?;
+        drop(turn);
+        assert_eq!(shared.catalog.rule_wakes(board.id, true)?.len(), 0);
+        Ok(())
+    }
+
     /// What happens while a rule waits for the turn of another space.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Meanwhile {
@@ -15338,7 +15427,6 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// while other work has the turn of a space that a rule or its handler
     /// needs. Nothing runs before that turn is free. Returns what ran after.
     async fn rules_over_occupied_space(case: Meanwhile) -> HostResult<Runs> {
-        use super::super::catalog::EdgeKind;
         use crate::connectors::{Harness, Registry, SinkBinding};
         use commonfabric_core_exec::outbox::SinkSpec;
         use commonfabric_core_protocol::argument::Argument;
@@ -15485,8 +15573,6 @@ export const Watcher=pattern((s:PatternState<State>)=>{
             watcher.submit_with(shared, &mut turn, (n, &first), verb, Some(reference))?;
         }
         drop(turn);
-        let watches = BTreeMap::from([(board.id, EdgeKind::RuleTrigger)]);
-        shared.catalog.replace_views(watcher.id, &watches)?;
         let markers = [false, true].map(|agent| {
             let personal = commonfabric_core_exec::firing::personal;
             let rules = watcher.plan.rules.iter();
