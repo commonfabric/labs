@@ -486,29 +486,25 @@ pub(super) fn calls_member(plan: &ExecutablePlan, handler: HandlerId) -> bool {
     targets.any(|target| matches!(target, EventTarget::Member { .. }))
 }
 
-/// The handler of `provider` that a call of the verb can run. A caller finds the
-/// verb of an instance that a reference names by the name of the export.
+/// The handler of `provider` that a call of the verb can run, by the name of the
+/// export. The server checks the types and the policies of the call.
 fn called_verb(
-    reader: &VerifiedPlan,
+    reader: &ExecutablePlan,
     interface: InterfaceId,
     verb: VerbId,
-    provider: &VerifiedPlan,
+    provider: &ExecutablePlan,
 ) -> Option<HandlerId> {
-    if let Ok(id) = reader.member_verb(interface, verb, provider) {
-        return Some(id);
+    let contract = reader.interface.requires.get(&interface)?;
+    let mut name = &contract.verbs.get(&verb)?.name;
+    // The provider can name the export of a contract that it declares itself.
+    if let Some(provided) = provider.interface.provides.get(&interface) {
+        let mut verbs = provided.verbs.values();
+        name = verbs
+            .find(|verb| verb.name.accepts(name))
+            .map_or(name, |verb| &verb.name);
     }
-    let name = &reader
-        .interface
-        .requires
-        .get(&interface)?
-        .verbs
-        .get(&verb)?
-        .name;
-    let mut exports = provider.interface.verbs.iter();
-    let (&export, _) = exports.find(|(_, export)| export.name.accepts(name))?;
-    let mut handlers = provider.handlers.iter();
-    let (&id, _) = handlers.find(|(_, def)| def.exported_verb == Some(export))?;
-    Some(id)
+    let mut exports = provider.interface.verbs.values();
+    Some(exports.find(|export| export.name.accepts(name))?.handler)
 }
 
 /// Whether a read of a field with the label `declared` adds the confidentiality

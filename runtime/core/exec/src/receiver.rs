@@ -128,14 +128,13 @@ pub(crate) fn callable(
 /// Whether the handler can read an instance reference from an export of an
 /// instance.
 fn exports_instance(plan: &ExecutablePlan, def: &HandlerDef) -> bool {
-    let mut found = false;
     let body = &plan.functions[def.function.0 as usize].body;
-    body.operations(&mut |operation| {
+    body.contains_op(|operation| {
         let Operation::Library { op, .. } = operation else {
-            return;
+            return false;
         };
         let Some((_, receiver, export)) = op.member_parts() else {
-            return;
+            return false;
         };
         let contract = match plan.types.get(receiver.0 as usize) {
             Some(TypeDef::Reference {
@@ -145,9 +144,8 @@ fn exports_instance(plan: &ExecutablePlan, def: &HandlerDef) -> bool {
         };
         // A result that is not a declared output counts as one that can.
         let output = contract.and_then(|contract| contract.outputs.get(&export));
-        found |= output.is_none_or(|output| is_instance(plan, output.ty.ty));
-    });
-    found
+        output.is_none_or(|output| is_instance(plan, output.ty.ty))
+    })
 }
 
 /// The rows that a value names, at any depth.
