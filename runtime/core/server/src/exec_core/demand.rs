@@ -32,6 +32,7 @@ pub(super) struct Demand {
     pub withdrawn: Option<Box<FirstMessage>>,
     pub remote: BTreeSet<ViewId>,
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
+    pub child_controls: BTreeMap<(commonfabric_core_exec::RowKey, FieldId), (u64, views::Field)>,
     pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
     pub viewer_role: Option<Role>,
@@ -204,6 +205,21 @@ impl Demand {
         self.waiting.overwrite(edits, call);
         for (key, value) in edits {
             self.controls.insert(key.clone(), (batch, value.clone()));
+        }
+    }
+
+    /// Writes browser-local `PerSession` controls belonging to server-projected
+    /// child mounts so server-projected child views re-render for this viewer.
+    pub fn commit_child_controls(
+        &mut self,
+        batch: u64,
+        edits: &BTreeMap<(commonfabric_core_exec::RowKey, FieldId), views::Field>,
+    ) {
+        self.cache.park();
+        self.leaves = Default::default();
+        for (key, value) in edits {
+            self.child_controls
+                .insert(key.clone(), (batch, value.clone()));
         }
     }
 
@@ -722,6 +738,7 @@ impl Demand {
             },
             withdrawn: None,
             controls: Default::default(),
+            child_controls: Default::default(),
             waiting: Default::default(),
             position: policy.position,
             viewer_role: policy.viewer_role,

@@ -231,6 +231,15 @@ pub(crate) trait Source {
         hash: PlanHash,
         member: bool,
     ) -> Option<()>;
+    fn child_controls(
+        &mut self,
+        _hash: PlanHash,
+        _host_instance: Id,
+        _child: &ExecutablePlan,
+        _labels: &mut LabelDictionary,
+    ) -> BTreeMap<InputId, Datum> {
+        BTreeMap::new()
+    }
     fn places(&mut self) -> &mut Places;
 }
 
@@ -252,7 +261,8 @@ pub(crate) fn collect<'a>(
     audience: views::LinkAudience,
     with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
 ) -> Option<()> {
-    let trail = Trail::new(request.instance.as_slice().try_into().ok()?);
+    let root_instance = Id::from_bytes(request.instance.as_slice().try_into().ok()?);
+    let trail = Trail::new(*root_instance.as_bytes());
     walk(
         source,
         eval,
@@ -261,6 +271,7 @@ pub(crate) fn collect<'a>(
         image,
         labels,
         0,
+        (root_instance, root_instance),
         &trail,
         audience,
         with_members,
@@ -277,6 +288,7 @@ fn walk<'a>(
     image: &views::Image,
     labels: &mut LabelDictionary,
     parent: u32,
+    hosts: (Id, Id),
     trail: &Trail,
     audience: views::LinkAudience,
     with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
@@ -310,6 +322,7 @@ fn walk<'a>(
                 display,
                 labels,
                 parent,
+                hosts,
                 (template, &row, slot),
                 node,
                 trail,
@@ -349,6 +362,7 @@ fn mount<'a>(
     display: &Clearance,
     labels: &mut LabelDictionary,
     parent: u32,
+    (root_instance, parent_instance): (Id, Id),
     (template, row, slot): (TemplateId, &OutputRow, usize),
     node: &TemplateNode,
     trail: &Trail,
@@ -364,7 +378,7 @@ fn mount<'a>(
     let mut member_parts = SharedParts::default();
     let mut unshared = None;
     let nested;
-    let (hash, instance, view, world, assets) = match node {
+    let (hash, instance, host_instance, view, world, assets) = match node {
         TemplateNode::MemberView {
             member,
             interface,
@@ -394,7 +408,7 @@ fn mount<'a>(
             }
             let view = web_view(&provider).or(provider.interface.delegate_mount)?;
             nested = &mut member_parts;
-            (hash, id, view, member.world, assets)
+            (hash, id, id, view, member.world, assets)
         }
         TemplateNode::Application { sub_plan, bindings } => {
             let site = &host.sub_plans[sub_plan];
@@ -485,7 +499,7 @@ fn mount<'a>(
             {
                 return Some(());
             }
-            let Some((values, relations)) =
+            let Some((mut values, relations)) =
                 captured(eval, &child, row, &captures, configured, labels)
             else {
                 if matches!(site.target, SubPlanTarget::Reference { .. }) {
@@ -493,6 +507,17 @@ fn mount<'a>(
                 }
                 return None;
             };
+            let child_host_instance = projected::projected_instance(
+                root_instance,
+                parent_instance.as_bytes(),
+                site.site,
+                matches!(site.mode, SubPlanMode::PerRow { .. }).then_some(row.id),
+            );
+            for (input, datum) in
+                source.child_controls(hash, child_host_instance, child.executable(), labels)
+            {
+                values.entry(input).or_insert(datum);
+            }
             // A position whose child has a failed input shows nothing (LANG-92).
             if values.values().any(|value| value.reason().is_some()) {
                 return Some(());
@@ -570,6 +595,7 @@ fn mount<'a>(
             (
                 hash,
                 Id::from_bytes(request.instance.as_slice().try_into().ok()?),
+                child_host_instance,
                 view,
                 world,
                 assets,
@@ -710,6 +736,7 @@ fn mount<'a>(
         &image,
         labels,
         ordinal,
+        (root_instance, host_instance),
         &trail,
         selected,
         with_members,
@@ -1289,6 +1316,79 @@ impl Source for Windows<'_, '_> {
             return None;
         }
         Some(())
+    }
+    fn child_controls(
+        &mut self,
+        hash: PlanHash,
+        host_instance: Id,
+        child: &ExecutablePlan,
+        labels: &mut LabelDictionary,
+    ) -> BTreeMap<InputId, Datum> {
+        if self.demand.child_controls.is_empty() {
+            return BTreeMap::new();
+        }
+        let mut inputs = BTreeMap::new();
+        for &[i, r, f] in &self.read.host.seed.inputs {
+            let input = InputId(i);
+            let binding = FieldUse {
+                relation: RelationId(r),
+                field: FieldId(f),
+            };
+            if child.inputs.contains_key(&input)
+                && child
+                    .relations
+                    .get(&binding.relation)
+                    .is_some_and(|relation| relation.fields.contains_key(&binding.field))
+            {
+                inputs.insert(input, binding);
+            }
+        }
+        if self.read.assets.installed_plan(hash).is_none()
+            && child
+                .relations
+                .values()
+                .any(|r| r.scope == Scope::PerSession)
+            && let Some(lock) = self
+                .read
+                .host
+                .installations
+                .get(&self.read.policy.instance)
+                .and_then(|s| s.selection.directory.as_ref())
+                .and_then(|d| d.lock.as_deref())
+            && let Ok(text) = std::str::from_utf8(lock)
+            && let Ok(lock) = commonfabric_core_compiler::PlanLock::parse(text)
+        {
+            let _ = super::cursor::session_inputs(child, &lock, &mut inputs);
+        }
+        let owner = self
+            .read
+            .assets
+            .installed_plan(hash)
+            .and_then(|_| self.read.host.configured_state(child.header.lineage))
+            .map_or(*host_instance.as_bytes(), |s| s.owner);
+        let mut values = BTreeMap::new();
+        for (input, binding) in inputs {
+            let Some(relation) = child.relations.get(&binding.relation) else {
+                continue;
+            };
+            if relation.scope != Scope::PerSession {
+                continue;
+            }
+            let Some(column) = relation.fields.get(&binding.field) else {
+                continue;
+            };
+            let key = commonfabric_core_exec::client::session_key(
+                owner,
+                binding.relation,
+                self.read.policy.partition,
+            );
+            if let Some((_, packed)) = self.demand.child_controls.get(&(key, binding.field))
+                && let Ok(datum) = packed.restore(child, &column.ty, labels)
+            {
+                values.insert(input, datum);
+            }
+        }
+        values
     }
     fn places(&mut self) -> &mut Places {
         &mut self.places

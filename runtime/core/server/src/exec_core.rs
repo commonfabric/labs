@@ -260,6 +260,10 @@ pub struct BrowserBindings {
     session_change: Option<(SessionId, Option<[u8; 32]>)>,
     session_edits:
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
+    child_session_edits: BTreeMap<
+        commonfabric_core_store::events::IngressId,
+        BTreeMap<(commonfabric_core_exec::RowKey, FieldId), views::Field>,
+    >,
     session_results: BTreeMap<commonfabric_core_store::events::IngressId, client::SessionResult>,
     /// Invocation sites whose outcomes have delivery requirements.
     guarded_outcomes: BTreeSet<[u8; 32]>,
@@ -575,6 +579,7 @@ impl BrowserBindings {
             sessions: Default::default(),
             session_change: None,
             session_edits: Default::default(),
+            child_session_edits: Default::default(),
             session_results: Default::default(),
             guarded_outcomes: Default::default(),
             reviewed: Default::default(),
@@ -1168,18 +1173,94 @@ impl BrowserBindings {
                         views::controllers(plan, d.subscription.view, d.remote.iter().copied())
                     }),
             );
-            let edits = crate::directory::application::checked_controls(
-                plan,
-                &policy,
-                &fields,
-                &request.message.session_values,
-                labels.dictionary(),
-                false,
-            );
-            let Some(edits) = edits.filter(|edits| !edits.is_empty()) else {
-                return decline(ReasonClass::Invalid);
-            };
-            self.session_edits.insert(request.ingress(), edits);
+            let child_plans: Vec<_> = demands
+                .values()
+                .filter(|d| {
+                    d.subscription.instance == request.target.instance && d.project_children
+                })
+                .flat_map(|d| d.children.iter().copied())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter_map(|hash| {
+                    self.assets
+                        .entries
+                        .get(&hash)
+                        .map(|a| a.installed.verified().executable())
+                })
+                .collect();
+            if child_plans.is_empty() {
+                let edits = crate::directory::application::checked_controls(
+                    plan,
+                    &policy,
+                    &fields,
+                    &request.message.session_values,
+                    labels.dictionary(),
+                    false,
+                );
+                let Some(edits) = edits.filter(|edits| !edits.is_empty()) else {
+                    return decline(ReasonClass::Invalid);
+                };
+                self.session_edits.insert(request.ingress(), edits);
+            } else {
+                let Some(inputs) = commonfabric_core_abi::Core::session_inputs(
+                    &request.message.session_values,
+                    &labels.dictionary().public(),
+                    &Default::default(),
+                ) else {
+                    return decline(ReasonClass::Invalid);
+                };
+                let mut edits = BTreeMap::new();
+                let mut child_edits = BTreeMap::new();
+                for ((row, field), value) in inputs {
+                    let slot = FieldUse {
+                        relation: row.relation,
+                        field,
+                    };
+                    let root_key =
+                        client::session_key(policy.instance, row.relation, policy.partition);
+                    if fields.contains(&slot) && row == root_key {
+                        let ty = &plan.relations[&slot.relation].fields[&field].ty;
+                        if !crate::resolve::valid_principals(&value)
+                            || !client::valid_input(plan, ty, &value)
+                        {
+                            return decline(ReasonClass::Invalid);
+                        }
+                        let Ok(packed) = views::Field::pack(plan, ty, &value, labels.dictionary())
+                        else {
+                            return decline(ReasonClass::Invalid);
+                        };
+                        edits.insert(slot, packed);
+                    } else {
+                        let matched = child_plans.iter().find_map(|child| {
+                            let rel = child.relations.get(&row.relation)?;
+                            if rel.scope != Scope::PerSession {
+                                return None;
+                            }
+                            let ty = &rel.fields.get(&field)?.ty;
+                            if !crate::resolve::valid_principals(&value)
+                                || !client::valid_input(child, ty, &value)
+                            {
+                                return None;
+                            }
+                            views::Field::pack(child, ty, &value, labels.dictionary()).ok()
+                        });
+                        let Some(packed) = matched else {
+                            return decline(ReasonClass::Invalid);
+                        };
+                        child_edits.insert((row, field), packed);
+                    }
+                }
+                if edits.is_empty() && child_edits.is_empty() {
+                    return decline(ReasonClass::Invalid);
+                }
+                if !edits.is_empty() {
+                    self.session_edits.insert(request.ingress(), edits);
+                }
+                if !child_edits.is_empty() {
+                    self.child_session_edits
+                        .insert(request.ingress(), child_edits);
+                }
+            }
             return finish(Disposition::Committed {
                 positions: call::Positions {
                     space: head.space_position,
@@ -3448,6 +3529,7 @@ impl BrowserBindings {
             id
         });
         let mut session_edits = std::mem::take(&mut self.session_edits);
+        let mut child_session_edits = std::mem::take(&mut self.child_session_edits);
         let mut session_results = std::mem::take(&mut self.session_results);
         let mut replies = BTreeMap::<SessionId, Vec<client::Settlement>>::new();
         let mut submitted = events.iter();
@@ -3495,6 +3577,15 @@ impl BrowserBindings {
                             .filter(|d| d.subscription.instance == request.target.instance)
                         {
                             demand.commit_controls(report.durable.batch, &edits, None);
+                        }
+                    }
+                    if let Some(edits) = child_session_edits.remove(&ingress) {
+                        for demand in peer
+                            .demand
+                            .values_mut()
+                            .filter(|d| d.subscription.instance == request.target.instance)
+                        {
+                            demand.commit_child_controls(report.durable.batch, &edits);
                         }
                     }
                     let plan = self.assets.entries[&version].installed.verified();

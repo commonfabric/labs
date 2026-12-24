@@ -457,6 +457,18 @@ pub(super) struct ProjectedHost {
 /// Shown where a member cannot be drawn.
 const UNAVAILABLE: &str = "This item is not available.";
 
+/// Derives a deterministic instance ID for a mounted sub-plan application
+/// that agrees between server projection and browser composition.
+pub fn projected_instance(
+    root_instance: Id,
+    parent_instance: &[u8],
+    site: SiteId,
+    owner: Option<Id>,
+) -> Id {
+    let identity = SpaceIdentity::new(root_instance.as_bytes());
+    slots::application_id(&identity, root_instance, parent_instance, site, owner)
+}
+
 #[derive(Clone)]
 struct Entry {
     id: u32,
@@ -466,6 +478,7 @@ struct Entry {
     plan: PlanHash,
     verbs: PlanTable<InputId, (Id, PlanHash, HandlerId)>,
     session_world: Option<World>,
+    server_session_fields: PlanSet<FieldUse>,
 }
 
 #[derive(Clone, Default)]
@@ -491,6 +504,17 @@ impl Windows {
             (entry.plan == plan && entry.host_instance.as_bytes() == instance)
                 .then_some(entry.session_world.as_ref())
                 .flatten()
+        })
+    }
+
+    pub(super) fn server_session_fields(
+        &self,
+        plan: PlanHash,
+        instance: &[u8],
+    ) -> Option<&PlanSet<FieldUse>> {
+        self.entries.iter().find_map(|entry| {
+            (entry.plan == plan && entry.host_instance.as_bytes() == instance)
+                .then_some(&entry.server_session_fields)
         })
     }
 
@@ -522,9 +546,12 @@ impl Windows {
             false
         };
         if !verb_routed
-            && binding.prediction == Prediction::SessionLocal
+            && let EventBindingTarget::Handler { handler } = binding.target
             && let Some(world) = &entry.session_world
+            && (binding.prediction == Prediction::SessionLocal
+                || session_only_handler(plan.executable(), handler, world))
         {
+            binding.prediction = Prediction::SessionLocal;
             return Some(slots::EventSource {
                 id,
                 plan: entry.plan,
@@ -782,7 +809,37 @@ impl Windows {
                                 row.record.label.clone(),
                             )),
                             (Binding::Input { input: parent_in }, None) => {
-                                evaluator.input(*parent_in, labels).ok()
+                                evaluator.input(*parent_in, labels).ok().and_then(|value| {
+                                    if let Value::Reference(Reference::Field {
+                                        row: src_row,
+                                        field: src_field,
+                                        ..
+                                    }) = &*value.value
+                                    {
+                                        let mut datum = evaluator
+                                            .world
+                                            .rows
+                                            .get(src_row)?
+                                            .fields
+                                            .get(src_field)?
+                                            .clone();
+                                        if let Some(declared) = evaluator
+                                            .world
+                                            .field_labels
+                                            .get(&(src_row.relation, *src_field))
+                                        {
+                                            datum.label =
+                                                crate::cfc::declare(labels, &datum.label, declared)
+                                                    .ok()?;
+                                        }
+                                        datum.label =
+                                            crate::cfc::observe(labels, &datum.label, &value.label)
+                                                .ok()?;
+                                        Some(datum)
+                                    } else {
+                                        Some(value)
+                                    }
+                                })
                             }
                             (Binding::Input { input: parent_in }, Some(entry)) => {
                                 entry.verbs.get(parent_in).map(|(id, _, _)| {
@@ -830,13 +887,8 @@ impl Windows {
                         .try_into()
                         .map(Id::from_bytes)
                         .unwrap_or(m.instance);
-                    let host_instance = slots::application_id(
-                        evaluator.identity,
-                        root_id,
-                        parent_instance,
-                        site.site,
-                        owner,
-                    );
+                    let host_instance =
+                        projected_instance(root_id, parent_instance, site.site, owner);
                     (
                         ChildKey::Application {
                             instance: parent_instance.to_vec(),
@@ -878,6 +930,7 @@ impl Windows {
                         policy,
                         classes,
                         overlays,
+                        &captured,
                         &root.space,
                         m.plan,
                         host_instance,
@@ -887,12 +940,14 @@ impl Windows {
                 .flatten();
             let has_session = session_world.is_some();
             let mut world = session_world.unwrap_or_default();
+            let mut server_session_fields = PlanSet::new();
             if has_session {
                 match refresh_session_views(
                     &child,
                     &mut world,
                     captured,
                     &mut delivered,
+                    &mut server_session_fields,
                     policy,
                     overlays,
                     root,
@@ -1011,6 +1066,7 @@ impl Windows {
                 plan: m.plan,
                 verbs,
                 session_world: has_session.then_some(world),
+                server_session_fields,
             });
         }
         for place in undrawn {
@@ -1095,8 +1151,60 @@ impl Windows {
     }
 }
 
+/// Returns true when a projected child handler writes only `PerSession`
+/// relations, has no external/non-deterministic effects, and every state input
+/// it reads is available in `world`.
+fn session_only_handler(plan: &ExecutablePlan, handler: HandlerId, world: &World) -> bool {
+    let Some(def) = plan.handlers.get(&handler) else {
+        return false;
+    };
+    let effects = &def.effects;
+    if !effects.sends.is_empty()
+        || !effects.effects.is_empty()
+        || !effects.creates_instances.is_empty()
+        || effects.context.contains(&ContextValue::SessionKey)
+        || effects.context.contains(&ContextValue::Time)
+        || effects.context.contains(&ContextValue::Random)
+    {
+        return false;
+    }
+    let is_session_rel = |rel: &RelationId| {
+        plan.relations
+            .get(rel)
+            .is_some_and(|r| r.scope == Scope::PerSession)
+    };
+    let direct =
+        !effects.writes.is_empty() || !effects.creates.is_empty() || !effects.removes.is_empty();
+    let through = !effects.writes_through_parameters.is_empty();
+    if !direct && !through {
+        return false;
+    }
+    if !effects.writes.iter().all(|f| is_session_rel(&f.relation))
+        || !effects.creates.iter().all(is_session_rel)
+        || !effects.removes.iter().all(is_session_rel)
+    {
+        return false;
+    }
+    if !effects.writes_through_parameters.keys().all(|param| {
+        def.state
+            .get(param)
+            .and_then(|input| world.inputs.get(input))
+            .is_some_and(|(row, _)| is_session_rel(&row.relation))
+    }) {
+        return false;
+    }
+    def.state.values().all(|input| {
+        world.inputs.contains_key(input)
+            || plan
+                .inputs
+                .get(input)
+                .is_some_and(|i| i.wish.is_none() && i.default.is_some())
+    })
+}
+
 /// Builds a browser-local world for a projected child mount's own `PerSession`
-/// inputs, applying any active session overlays keyed by `host_instance`.
+/// inputs (plus any parent-captured field values), applying active session
+/// overlays keyed by `host_instance`.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 fn child_session_world(
@@ -1105,6 +1213,7 @@ fn child_session_world(
     policy: &BrowserPolicy,
     classes: &PlanTable<u32, TimedLabel>,
     overlays: &[SessionOverlay],
+    captured: &PlanTable<InputId, Datum>,
     space: &[u8],
     plan: PlanHash,
     host_instance: Id,
@@ -1130,19 +1239,51 @@ fn child_session_world(
         .retain(|id, _| root_plan.policies.get(id) == child.policies.get(id));
     crate::cfc::resolve(child, &evidence, classes, labels, &mut world).ok()?;
     let owner = slots::child_owner(policy, plan, host_instance);
+    // Resolve any captured value for each child FieldUse (preferring the
+    // direct binding, falling back to a paired view/state input sharing the
+    // same FieldUse — e.g. a withheld PerSpace parent field whose projected
+    // value arrived via Capture::Column).
+    let bound_for = |input: InputId, field: &FieldUse| -> Option<&Datum> {
+        captured.get(&input).or_else(|| {
+            bindings.iter().find_map(|(&other, other_field)| {
+                (other != input && other_field == field)
+                    .then(|| captured.get(&other))
+                    .flatten()
+            })
+        })
+    };
     for (&input, field) in bindings {
-        let Some(def) = child.relations.get(&field.relation) else {
+        let Some(declared) = child.inputs.get(&input) else {
             continue;
         };
-        if def.scope != Scope::PerSession {
+        let (target_rel, target_field) = match child.types.get(declared.ty.0 as usize) {
+            Some(TypeDef::Reference {
+                kind: RefKind::Writable { row_type, field: f },
+            }) => {
+                let Some((&rel_id, _)) = child
+                    .relations
+                    .iter()
+                    .find(|(_, r)| r.row_type == *row_type && r.fields.contains_key(f))
+                else {
+                    continue;
+                };
+                (rel_id, *f)
+            }
+            _ => (field.relation, field.field),
+        };
+        let Some(def) = child.relations.get(&target_rel) else {
+            continue;
+        };
+        let Some(column) = def.fields.get(&target_field) else {
+            continue;
+        };
+        let bound = bound_for(input, field);
+        if bound.is_none() && def.scope != Scope::PerSession {
             continue;
         }
-        let Some(column) = def.fields.get(&field.field) else {
-            continue;
-        };
-        let row = session_key(owner, field.relation, policy.partition);
+        let row = session_key(owner, target_rel, policy.partition);
         if !world.rows.contains_key(&row) {
-            let existence = world.existence.get(&field.relation)?.clone();
+            let existence = world.existence.get(&target_rel)?.clone();
             world.rows.insert(
                 row.clone(),
                 Row {
@@ -1152,18 +1293,61 @@ fn child_session_world(
             );
         }
         let entry = world.rows.get_mut(&row)?;
-        if let Some(c) = column.default
+        if let Some(value) = bound {
+            entry.fields.insert(target_field, value.clone());
+        } else if let Some(c) = column.default
             && let Some(Constant::Value { value, .. }) = child.constants.get(c.0 as usize)
-            && let Some(label) = world.field_labels.get(&(field.relation, field.field))
+            && let Some(label) = world.field_labels.get(&(target_rel, target_field))
         {
             entry
                 .fields
-                .insert(field.field, crate::eval::constant_datum(value, label));
+                .insert(target_field, crate::eval::constant_datum(value, label));
         }
         world
             .partitions
             .insert(row.clone(), policy.partition.to_le_bytes().to_vec());
-        world.inputs.insert(input, (row, field.field));
+        world.inputs.insert(input, (row, target_field));
+    }
+    for (&input, value) in captured {
+        if world.inputs.contains_key(&input) {
+            continue;
+        }
+        let Some(declared) = child.inputs.get(&input) else {
+            continue;
+        };
+        let Some(TypeDef::Reference {
+            kind: RefKind::Writable { row_type, field: f },
+        }) = child.types.get(declared.ty.0 as usize)
+        else {
+            continue;
+        };
+        let Some((&target_rel, _)) = child
+            .relations
+            .iter()
+            .find(|(_, r)| r.row_type == *row_type && r.fields.contains_key(f))
+        else {
+            continue;
+        };
+        let row = session_key(owner, target_rel, policy.partition);
+        if !world.rows.contains_key(&row) {
+            let Some(existence) = world.existence.get(&target_rel).cloned() else {
+                continue;
+            };
+            world.rows.insert(
+                row.clone(),
+                Row {
+                    existence,
+                    fields: Default::default(),
+                },
+            );
+        }
+        if let Some(entry) = world.rows.get_mut(&row) {
+            entry.fields.insert(*f, value.clone());
+            world
+                .partitions
+                .insert(row.clone(), policy.partition.to_le_bytes().to_vec());
+            world.inputs.insert(input, (row, *f));
+        }
     }
     apply_session(
         &mut world,
@@ -1177,7 +1361,8 @@ fn child_session_world(
 }
 
 /// Re-evaluates session-dependent views of a projected child against its local
-/// `PerSession` world (and overlays direct session copies on remaining views).
+/// `PerSession` world (and records any `PerSession` fields whose queries depend
+/// on server-only relations so edits trigger a server `views::REFRESH`).
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 fn refresh_session_views(
@@ -1185,6 +1370,7 @@ fn refresh_session_views(
     world: &mut World,
     mut captured: PlanTable<InputId, Datum>,
     delivered: &mut views::Delivered,
+    server_session_fields: &mut PlanSet<FieldUse>,
     policy: &BrowserPolicy,
     overlays: &[SessionOverlay],
     root: &Subscription,
@@ -1230,17 +1416,52 @@ fn refresh_session_views(
         let Some(query) = executable.queries.get(&query_id) else {
             continue;
         };
-        let uses_session = query.parameters.iter().any(|p| {
-            matches!(p.source, ParameterSource::Input { input } if world.inputs.contains_key(&input))
-        }) || query.nodes.iter().any(|n| match n.operator {
-            Operator::Scan { relation } => executable
-                .relations
-                .get(&relation)
-                .is_some_and(|r| r.scope == Scope::PerSession),
-            Operator::Input { input, .. } => world.inputs.contains_key(&input),
-            _ => false,
-        });
-        if !uses_session {
+        let mut session_used = PlanSet::new();
+        for p in &query.parameters {
+            if let ParameterSource::Input { input } = p.source
+                && let Some((row, field)) = world.inputs.get(&input)
+                && executable
+                    .relations
+                    .get(&row.relation)
+                    .is_some_and(|r| r.scope == Scope::PerSession)
+            {
+                session_used.insert(FieldUse {
+                    relation: row.relation,
+                    field: *field,
+                });
+            }
+        }
+        for n in &query.nodes {
+            match n.operator {
+                Operator::Scan { relation }
+                    if executable
+                        .relations
+                        .get(&relation)
+                        .is_some_and(|r| r.scope == Scope::PerSession) =>
+                {
+                    if let Some(fields) = executable.relations.get(&relation).map(|r| &r.fields) {
+                        for &field in fields.keys() {
+                            session_used.insert(FieldUse { relation, field });
+                        }
+                    }
+                }
+                Operator::Input { input, .. } => {
+                    if let Some((row, field)) = world.inputs.get(&input)
+                        && executable
+                            .relations
+                            .get(&row.relation)
+                            .is_some_and(|r| r.scope == Scope::PerSession)
+                    {
+                        session_used.insert(FieldUse {
+                            relation: row.relation,
+                            field: *field,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if session_used.is_empty() {
             continue;
         }
         let params_ready = query.parameters.iter().all(|p| match p.source {
@@ -1286,6 +1507,8 @@ fn refresh_session_views(
                     return Err(err);
                 }
             }
+        } else {
+            server_session_fields.extend(session_used);
         }
     }
     if let Some(inputs) = policy.children.get(&plan) {

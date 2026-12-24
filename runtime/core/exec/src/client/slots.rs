@@ -219,6 +219,19 @@ impl Trees {
             })
     }
 
+    pub(super) fn server_session_fields(
+        &self,
+        id: u32,
+        plan: PlanHash,
+        instance: &[u8],
+    ) -> Option<&PlanSet<FieldUse>> {
+        self.trees
+            .get(&id)?
+            .windows
+            .as_ref()?
+            .server_session_fields(plan, instance)
+    }
+
     pub fn remove(&mut self, id: u32) {
         self.trees.remove(&id);
     }
@@ -858,15 +871,40 @@ impl render::Snapshot for Library<'_> {
         let instance = instance.as_bytes().to_vec();
         if let Some(bindings) = self.policy.children.get(&hash) {
             for (&input, field) in bindings {
-                if inputs.contains_key(&input) {
-                    continue;
-                }
-                let def = plan
-                    .relations
-                    .get(&field.relation)
-                    .ok_or(Refusal::Missing)?;
-                let column = def.fields.get(&field.field).ok_or(Refusal::Missing)?;
                 let declared = plan.inputs.get(&input).ok_or(Refusal::Missing)?;
+                let bound_ref = if inputs.contains_key(&input) {
+                    if !matches!(declared.kind, InputKind::Reference { .. }) {
+                        continue;
+                    }
+                    let paired = bindings.iter().find_map(|(&other, other_field)| {
+                        (other != input && other_field == field)
+                            .then(|| inputs.get(&other))
+                            .flatten()
+                    });
+                    let Some(paired) = paired else {
+                        continue;
+                    };
+                    Some(paired)
+                } else {
+                    None
+                };
+                let (target_rel, target_field) = match plan.types.get(declared.ty.0 as usize) {
+                    Some(TypeDef::Reference {
+                        kind: RefKind::Writable { row_type, field: f },
+                    }) => {
+                        let Some((&rel_id, _)) = plan
+                            .relations
+                            .iter()
+                            .find(|(_, r)| r.row_type == *row_type && r.fields.contains_key(f))
+                        else {
+                            continue;
+                        };
+                        (rel_id, *f)
+                    }
+                    _ => (field.relation, field.field),
+                };
+                let def = plan.relations.get(&target_rel).ok_or(Refusal::Missing)?;
+                let column = def.fields.get(&target_field).ok_or(Refusal::Missing)?;
                 // A read of an optional column gives a value that can be absent.
                 let same = if column.ty.optional {
                     let read = &plan.types[declared.ty.0 as usize];
@@ -879,13 +917,13 @@ impl render::Snapshot for Library<'_> {
                 }
                 let row = session_key(
                     child_owner(self.policy, hash, collection),
-                    field.relation,
+                    target_rel,
                     self.policy.partition,
                 );
                 let live =
                     if matches!(key, ChildKey::Member { .. }) && def.scope != Scope::PerSession {
                         self.members.get(&crate::RowKey {
-                            relation: field.relation,
+                            relation: target_rel,
                             id: collection,
                         })
                     } else {
@@ -895,27 +933,29 @@ impl render::Snapshot for Library<'_> {
                     world.rows.insert(
                         row.clone(),
                         live.cloned().unwrap_or_else(|| Row {
-                            existence: world.existence[&field.relation].clone(),
+                            existence: world.existence[&target_rel].clone(),
                             fields: Default::default(),
                         }),
                     );
                 }
                 let current = world.rows.get_mut(&row).ok_or(Refusal::Missing)?;
-                if live.is_none()
+                if let Some(value) = bound_ref {
+                    current.fields.insert(target_field, value.clone());
+                } else if live.is_none()
                     && let Some(c) = column.default
                 {
                     let Constant::Value { value, .. } = &plan.constants[c.0 as usize] else {
                         return Err(Refusal::InvalidInput);
                     };
-                    let label = &world.field_labels[&(field.relation, field.field)];
+                    let label = &world.field_labels[&(target_rel, target_field)];
                     current
                         .fields
-                        .insert(field.field, crate::eval::constant_datum(value, label));
+                        .insert(target_field, crate::eval::constant_datum(value, label));
                 }
                 world
                     .partitions
                     .insert(row.clone(), self.policy.partition.to_le_bytes().to_vec());
-                world.inputs.insert(input, (row, field.field));
+                world.inputs.insert(input, (row, target_field));
             }
         }
         apply_session(

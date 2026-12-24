@@ -1733,7 +1733,14 @@ impl BrowserCore {
                         )
                     }),
             );
+            let child_server_fields = (!root_event)
+                .then(|| {
+                    self.trees
+                        .server_session_fields(id, plan, &request.instance)
+                })
+                .flatten();
             let mut values = PlanTable::new();
+            let mut child_refresh = false;
             for entry in &edits {
                 let RowChange::Set(key, field, value) = &entry.change else {
                     continue;
@@ -1756,15 +1763,24 @@ impl BrowserCore {
                     && !views::guarded_editor(&evaluator, &policy, &input, &mut self.labels)
                 {
                     values.insert((key.clone(), *field), value.clone());
+                } else if child_server_fields.is_some_and(|fields| fields.contains(&input)) {
+                    values.insert((key.clone(), *field), value.clone());
+                    child_refresh = true;
                 }
             }
             let values = session_payload(verified.executable(), values, &mut self.labels)?;
+            let (refresh_instance, refresh_plan) = if child_refresh {
+                let root_req = &self.snapshots[&id].request;
+                (root_req.instance.clone(), root_req.plan)
+            } else {
+                (request.instance.clone(), plan)
+            };
             let refresh = (!values.is_empty()).then(|| Event {
                 subscription: id,
                 id: event_id,
                 space: request.space.clone(),
-                instance: request.instance.clone(),
-                plan,
+                instance: refresh_instance,
+                plan: refresh_plan,
                 handler: views::REFRESH,
                 target: Some(Target::Refresh),
                 created_at: now_ms,

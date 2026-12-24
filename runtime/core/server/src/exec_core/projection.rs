@@ -350,6 +350,7 @@ impl Read<'_> {
                     .is_some(),
             )?;
             cold.controls.clone_from(&demand.controls);
+            cold.child_controls.clone_from(&demand.child_controls);
             cold.deferred.clone_from(&demand.deferred);
             let expected = self.project_at(
                 verified,
@@ -1305,6 +1306,7 @@ impl ExecSpaceCore {
             || plan.inputs.values().any(|i| i.wish.is_some())
             || !plan.interface.field_scopes.is_empty()
             || !current.controls.is_empty()
+            || !current.child_controls.is_empty()
         {
             return Err("Subscription requires a fresh baseline".into());
         }

@@ -614,7 +614,9 @@ impl Frame<'_> {
                 crate::eval::types::check(plan, input.ty, datum).inspect_err(|_| {
                     cfc::Cause::ChildInput.refused();
                 })?;
-                if world.inputs.contains_key(id) {
+                if world.inputs.contains_key(id)
+                    && !matches!(input.kind, InputKind::Reference { .. })
+                {
                     world.to_mut().inputs.remove(id);
                 }
             }
