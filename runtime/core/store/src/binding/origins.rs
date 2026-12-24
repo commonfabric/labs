@@ -294,3 +294,53 @@ pub(crate) const EFFECT_ORIGINS: &str = "
         SELECT NEW.idempotency_key,ingress,principal,target,retry_key,o.batch,outcome
         FROM rule_sources s JOIN rule_origins o USING(source) WHERE s.batch=NEW.batch;
       END;";
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::params;
+
+    use super::*;
+
+    #[test]
+    fn people_wait_in_the_order_in_which_they_came() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().join("space")).unwrap();
+        store.install_origins().unwrap();
+        let people = [3, 1, 2].map(|n| PrincipalId([n; 32]));
+        store
+            .transact(|db, _| {
+                for person in people {
+                    let row = params![[7u8; 32], person.0];
+                    db.execute("INSERT INTO request_causes VALUES(?,?)", row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.request_causes(&[7; 32]).unwrap(), people);
+        assert_eq!(store.request_causes(&[8; 32]).unwrap(), []);
+    }
+
+    #[test]
+    fn a_batch_holds_an_event_until_it_is_sent() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().join("space")).unwrap();
+        store.install_origins().unwrap();
+        // The target of such an event ends with its retry key.
+        let (target, retry_key) = ([5u8; 68], [5u8; 32]);
+        store
+            .transact(|db, _| db.execute("INSERT INTO issue_sources VALUES(?,41)", [target]))
+            .unwrap();
+        assert!(store.holds_issues(41).unwrap());
+        assert!(!store.holds_issues(42).unwrap());
+        store
+            .transact(|db, _| {
+                db.execute(
+                    "INSERT INTO events(ingress,principal,target,retry_key,batch,outcome)
+                     VALUES(1,?,?,?,42,x'00')",
+                    params![[1u8; 32], target, retry_key],
+                )
+            })
+            .unwrap();
+        assert!(!store.holds_issues(41).unwrap());
+    }
+}
