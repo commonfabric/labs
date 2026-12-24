@@ -23,6 +23,7 @@ use std::collections::BTreeSet;
 
 #[path = "../../../compiler/tests/fixtures/composites.rs"]
 mod composites;
+mod dates;
 mod shared_rows;
 
 #[test]
@@ -3643,11 +3644,36 @@ fn system_utc_iso_and_string_helpers_execute_in_the_bootstrap_profile() {
         assert_eq!(app.output("formatted"), text(iso));
         assert_eq!(app.output("parsed"), number(ms));
     }
-    app.set_input("iso", text("1970-01-01T01:00:00+01:00"));
-    assert_eq!(app.output("parsed"), number(0.));
-    for invalid in ["1900-02-29T00:00:00Z", "1970-01-01T00:00:00", "not a date"] {
+    for (written, ms) in [
+        ("1970-01-01T01:00:00+01:00", 0.),
+        ("1970-01-01 01:00+0100", 0.),
+        ("1969-12-31T24:00Z", 0.),
+        ("1970", 0.),
+        ("1970-02", 2678400000.),
+        ("2026-12-22", 1797897600000.),
+        ("Tue, 22 Dec 2026 10:00:00 +0100", 1797930000000.),
+        ("22 Dec 26 10:00 GMT", 1797933600000.),
+        ("Tue,  1 Dec 1998 02:00:00 -0800 (PST)", 912506400000.),
+        ("Tue, 1 Dec 98 02:00:00 PST", 912506400000.),
+        ("Tue, 1 Dec 98 02:00:00 EDT", 912492000000.),
+    ] {
+        app.set_input("iso", text(written));
+        assert_eq!(app.output("parsed"), number(ms), "{written}");
+    }
+    for invalid in [
+        "1900-02-29T00:00:00Z",
+        "1970-01-01T00:00:00",
+        "1970-01-01T24:01Z",
+        "1970-01-01T00:00+24:00",
+        "Mon, 31 Nov 2026 10:00:00 +0100",
+        "Tue, 22 Anf 2026 10:00:00 +0100",
+        "Tue, 22 Dec 2026 10:00:00",
+        "Tue, 22 Dec 2026 10:00:00 XST",
+        "",
+        "not a date",
+    ] {
         app.set_input("iso", text(invalid));
-        assert_eq!(app.output("parsed"), number(f64::NAN));
+        assert_eq!(app.output("parsed"), number(f64::NAN), "{invalid}");
     }
     app.set_input("iso", text("😀:end"));
     assert_eq!(app.output("colon"), number(2.));
