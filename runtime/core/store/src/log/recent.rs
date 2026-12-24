@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    binding::{Result, Snapshot},
+    binding::{Result, Row, Snapshot},
     schema::{RelationKey, Value},
     sequencer::{ChangeWindow, IndexedChange},
 };
@@ -72,7 +72,7 @@ pub(crate) fn recent_changes(
                 {
                     rows.insert(id, row);
                 }
-                let within = |row| match row {
+                let within = |row: Option<&Row>| match row {
                     Some(row) => snapshot.in_change_window(relation, row, prefix, window),
                     None => Ok(false),
                 };
