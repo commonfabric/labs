@@ -260,9 +260,19 @@ async fn space_for_root(owner: &mut Socket) -> Space {
     (id(10), create(owner, &space).await)
 }
 
+/// The store of a space. A server with a `creation.json` has its own folder.
+fn database(dir: &Path, space: [u8; 32]) -> std::path::PathBuf {
+    let folder = if dir.join("creation.json").exists() {
+        "spaces/data"
+    } else {
+        "directory/data"
+    };
+    sharded_path(&dir.join(folder), space).join("space.sqlite")
+}
+
 /// Adds a label class to the store of a space that no server has open.
 pub(super) fn intern(dir: &Path, space: [u8; 32], label: Label) -> u32 {
-    let database = sharded_path(&dir.join("directory/data"), space).join("space.sqlite");
+    let database = database(dir, space);
     let mut store = Store::open(database).unwrap();
     LabelStore::open(&store)
         .unwrap()
@@ -6520,8 +6530,7 @@ async fn a_private_input_keeps_the_fields_of_its_instance_private() {
 /// Labels the existence of an instance as Alice's, while no server runs.
 fn protect(dir: &Path, instance: Space) {
     let class = intern(dir, instance.0, alice());
-    let data = sharded_path(&dir.join("directory/data"), instance.0);
-    let mut store = Store::open(data.join("space.sqlite")).unwrap();
+    let mut store = Store::open(database(dir, instance.0)).unwrap();
     let id = Id::from_bytes(instance.1);
     store.write(|w| w.label_instance(id, class)).unwrap();
 }
