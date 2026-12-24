@@ -254,6 +254,16 @@ async fn space_for_root(owner: &mut Socket) -> Space {
     (id(10), create(owner, &space).await)
 }
 
+/// Adds a label class to the store of a space that no server has open.
+pub(super) fn intern(dir: &Path, space: [u8; 32], label: Label) -> u32 {
+    let database = sharded_path(&dir.join("directory/data"), space).join("space.sqlite");
+    let mut store = Store::open(database).unwrap();
+    LabelStore::open(&store)
+        .unwrap()
+        .write(&mut store, |tx| tx.intern_class(label))
+        .unwrap()
+}
+
 async fn private_space(dir: &Path) -> (Server, Socket, Space, u32) {
     let server = Server::start(dir, 99).await;
     let mut owner = server.connect(1).await;
@@ -266,14 +276,7 @@ async fn private_space(dir: &Path) -> (Server, Socket, Space, u32) {
     )
     .await;
     server.stop().await;
-    let class = {
-        let database = sharded_path(&dir.join("directory/data"), target.0).join("space.sqlite");
-        let mut store = Store::open(database).unwrap();
-        LabelStore::open(&store)
-            .unwrap()
-            .write(&mut store, |tx| tx.intern_class(alice()))
-            .unwrap()
-    };
+    let class = intern(dir, target.0, alice());
     let server = Server::start(dir, 99).await;
     let owner = server.connect(1).await;
     (server, owner, target, class)

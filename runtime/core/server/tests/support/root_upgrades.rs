@@ -1,9 +1,12 @@
 //! Upgrades of the lineage behind a space's root, saved by an owner.
 
-use super::instance_bindings::{bind_input, instance, pattern};
+use super::instance_bindings::{bind_input, instance, intern, pattern};
 use super::*;
 use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_ir::identity::Id;
+use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_protocol::administration::LockEdit;
+use commonfabric_core_store::instances::ExternalInstance;
 use std::path::Path;
 
 const FIRST: &str = r#"
@@ -612,4 +615,301 @@ async fn a_wish_follows_an_instance_bound_before_a_homes_first_scalar_row() {
         server = Server::start(dir.path(), 99).await;
     }
     server.stop().await;
+}
+
+/// A session that reads: a person's own, or one that the first person limits
+/// to what everyone may read.
+#[derive(Clone, Copy, Debug)]
+enum Reader {
+    Person(u8),
+    Limited,
+}
+
+impl Reader {
+    async fn connect(self, server: &Server) -> Socket {
+        let Self::Person(n) = self else {
+            let scope = Scope {
+                reads: Some(vec![]),
+                ..Scope::ALL
+            };
+            let scope = Some(scope.encode().unwrap());
+            let (session, control) = server.scoped(1, vec![], scope).await;
+            assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
+            return session;
+        };
+        socket::authenticate_url(format!("ws://{}/ws", server.addr), n).await
+    }
+
+    /// Returns the bytes that a view answers with, to a subscription and to a
+    /// single read. The two take different paths through the server.
+    async fn opens(self, server: &Server, app: Space, view: u32) -> [Vec<u8>; 2] {
+        let mut answers = [vec![], vec![]];
+        for (once, answer) in answers.iter_mut().enumerate() {
+            let mut tab = self.connect(server).await;
+            *answer = loop {
+                let bytes = match once {
+                    0 => exchange(&mut tab, subscription(app.0, app.1, view)).await,
+                    _ => read_bytes(&mut tab, app, view, vec![], None).await,
+                };
+                let ServerMessage::Refusal(RefusalMessage {
+                    reason: Refusal::Busy { retry_after_ms },
+                    ..
+                }) = ServerMessage::decode(&bytes).unwrap()
+                else {
+                    break bytes;
+                };
+                tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+            };
+        }
+        answers
+    }
+}
+
+/// Text as the wire carries it.
+fn wide(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+/// Views that answer the first person with one of `values`.
+struct Secret<'a> {
+    views: &'a [(&'a str, Space, u32)],
+    values: &'a [Vec<u8>],
+}
+
+impl Secret<'_> {
+    async fn check(&self, server: &Server, reader: Reader, shown: bool, stage: &str) {
+        for &(name, app, view) in self.views {
+            for bytes in reader.opens(server, app, view).await {
+                let contains = |value: &Vec<u8>| bytes.windows(value.len()).any(|v| v == value);
+                assert_eq!(
+                    self.values.iter().any(contains),
+                    shown,
+                    "{stage}, the {name} for {reader:?}: {:?}",
+                    ServerMessage::decode(&bytes)
+                );
+            }
+        }
+    }
+
+    /// Checks whether `reader` gets one of the values, before and after the
+    /// owner stores the first rows and after a restart. The owner always does.
+    async fn check_all(
+        &self,
+        (dir, mut server): (&Path, Server),
+        app: Space,
+        (reader, shown): (Reader, bool),
+    ) {
+        for stage in ["Before the first write", "After it", "After a restart"] {
+            if stage == "After it" {
+                let mut session = server.connect(1).await;
+                invoke_unit(&mut session, app, "change", 60).await;
+            } else if stage == "After a restart" {
+                server.stop().await;
+                server = Server::start(dir, 99).await;
+            }
+            self.check(&server, reader, shown, stage).await;
+            self.check(&server, Reader::Person(1), true, stage).await;
+        }
+        server.stop().await;
+    }
+}
+
+/// What only the first person may read.
+fn private() -> Label {
+    Label {
+        confidentiality: vec![vec![Atom::User(did(&id(1)))]],
+        ..Default::default()
+    }
+}
+
+fn cfrow(server: &Server, instance: Space) -> Value {
+    let id = hex::encode(instance.1);
+    text(&format!(
+        "cf://{}/{}/cfrow1:{id}",
+        server.addr,
+        did(&instance.0)
+    ))
+}
+
+/// A page elsewhere that shows the title of the instance that it links to.
+const TITLED: &str = r#"
+import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{page:InstanceRef<{title:string}>}>)=>({title:s.page.title}));
+"#;
+
+const TITLE_WISH: &str = r#"
+import {pattern,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title?:Wish<string,"home","title">}>)=>({[UI]: <p>{s.title ?? "missing"}</p>}));
+"#;
+
+const OWN_TITLE: &str = r#"
+import {pattern,type PatternState,type PerUser,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:PerUser<string>}>)=>({title:s.title, [UI]: <p>{s.title}</p>}));
+"#;
+
+const SHARED_TITLE: &str = r#"
+import {pattern,handler,type PatternState,type Default,UI} from "@commonfabric/pattern-language";
+type State = {title:string; count:Default<string,"none">};
+const change = handler<void,Pick<State,"count">>((_,s)=>{s.count = "one";});
+export const Page = pattern((s:PatternState<State>)=>({
+    change:change(s), title:s.title, [UI]: <main><p>{s.count}</p><p>{s.title}</p></main>
+}));
+"#;
+
+/// Nobody but the owner reads a home (SPACE-13), but the owner can limit a
+/// session to public data. It gets nothing of a private value, also while no
+/// row holds that value.
+#[tokio::test]
+async fn a_limited_session_gets_no_private_value_before_a_homes_first_shared_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let modules = [("main.tsx", OWN_TITLE)];
+    let bindings = |lock: &PlanLock| [(input(lock, "title"), text("first title"))].into();
+    let (frame, lock, space) =
+        install_instance(&server, 1, "main.tsx", &modules, bindings, true).await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let home: Space = (space.0, root.as_slice().try_into().unwrap());
+    server.stop().await;
+    let class = intern(dir.path(), home.0, private());
+
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let value = Value::Record([(1, text("private title")), (2, Value::Int(class.into()))].into());
+    bind_input(&mut owner, space, home.1, input(&lock, "title"), 42, value).await;
+    let retired = [("relations", "entry#Page/PerUser")];
+    let source = SHARED_TITLE.into();
+    let lock = upgrade(&mut owner, home.0, source, &lock, &retired, FIRST_SAVE).await;
+
+    let elsewhere = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let linked = pattern(&mut owner, elsewhere, TITLED, 43).await;
+    let page = [("page", cfrow(&server, home))];
+    let linking = instance(&mut owner, elsewhere, &linked, 44, &page).await;
+    let wished = pattern(&mut owner, elsewhere, TITLE_WISH, 45).await;
+    let wishing = instance(&mut owner, elsewhere, &wished, 46, &[]).await;
+    let views = [
+        ("page", home, view(&lock, "[UI]")),
+        ("export", home, view(&lock, "title")),
+        ("link", linking, view(&linked, "title")),
+        ("wish", wishing, view(&wished, "[UI]")),
+    ];
+    let secret = Secret {
+        views: &views,
+        values: &[wide("private title")],
+    };
+    secret
+        .check_all((dir.path(), server), home, (Reader::Limited, false))
+        .await;
+}
+
+const CARDED: &str = r#"
+import {pattern,handler,type PatternState,type Default,type InstanceRef,type PerUser,UI} from "@commonfabric/pattern-language";
+type State = {items:Default<{title:string}[],[]>; card?:CARD;
+    count:Default<string,"none">; mine:PerUser<Default<string,"initial mine">>};
+const change = handler<void,Pick<State,"count"|"mine">>((_,s)=>{s.count = "one"; s.mine = "changed mine";});
+export const Page = pattern((s:PatternState<State>)=>({
+    change:change(s), title:s.card === undefined ? "no card" : "one card",
+    [UI]: <main><p>{s.count}</p><p>{s.card === undefined ? "no card" : "one card"}</p></main>
+}));
+"#;
+
+/// A second member gets neither a bound instance nor its address when only the
+/// owner may read the link. They may read the instance itself. The server
+/// makes no private link on a public root, so the test labels a stored one.
+/// A public link shows that the views would otherwise carry it.
+async fn check_link(card: &str, public: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = LIST.replace("SCALAR", "");
+    let modules = [("main.tsx", source.as_str())];
+    let (frame, lock, space) =
+        install_instance(&server, 10, "main.tsx", &modules, |_| [].into(), true).await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app: Space = (space.0, root.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let source = CARDED.replace("CARD", card);
+    let lock = upgrade(&mut owner, app.0, source, &lock, &[], FIRST_SAVE).await;
+
+    let elsewhere = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, elsewhere, 39, grant).await;
+    let card = pattern(&mut owner, elsewhere, CARD, 40).await;
+    let title = [("title", text("linked title"))];
+    let card = instance(&mut owner, elsewhere, &card, 41, &title).await;
+    let slot = input(&lock, "card");
+    bind_input(&mut owner, space, app.1, slot, 42, cfrow(&server, card)).await;
+    let linked = pattern(&mut owner, elsewhere, TITLED, 43).await;
+    let page = [("page", cfrow(&server, app))];
+    let linking = instance(&mut owner, elsewhere, &linked, 44, &page).await;
+    let wish = TITLE_WISH.replace("home", "space");
+    let wished = pattern(&mut owner, space, &wish, 45).await;
+    let wishing = instance(&mut owner, space, &wished, 46, &[]).await;
+    let views = [
+        ("page", app, view(&lock, "[UI]")),
+        ("export", app, view(&lock, "title")),
+        ("link", linking, view(&linked, "title")),
+        ("wish", wishing, view(&wished, "[UI]")),
+    ];
+    let handle = ExternalInstance {
+        space: card.0,
+        instance: Id::from_bytes(card.1),
+    }
+    .handle();
+    let secret = Secret {
+        views: &views,
+        values: &[wide("one card"), handle.as_bytes().into(), card.1.into()],
+    };
+    server.stop().await;
+    if !public {
+        let class = intern(dir.path(), app.0, private());
+        label_link(dir.path(), app, &lock, class);
+    }
+    let server = Server::start(dir.path(), 99).await;
+    secret
+        .check_all((dir.path(), server), app, (Reader::Person(2), public))
+        .await;
+}
+
+/// Changes the label of the bound card in a store that no server has open and
+/// that has no shared row yet.
+fn label_link(dir: &Path, app: Space, lock: &PlanLock, class: u32) {
+    use commonfabric_core_ir::plan::{InputId, RelationId};
+    use commonfabric_core_store::{binding::Store, instances::Source, schema::RelationKey};
+    let database = sharded_path(&dir.join("directory/data"), app.0).join("space.sqlite");
+    let mut store = Store::open(database).unwrap();
+    let (root, slot) = (Id::from_bytes(app.1), InputId(input(lock, "card")));
+    let relation = RelationId(lock.relations.active["entry#Page/PerSpace"]);
+    let (mut bindings, rows) = store
+        .read(|s| {
+            let lineage = s.instance(root)?.unwrap().lineage;
+            let rows = s.scan_relation(RelationKey { lineage, relation })?;
+            Ok((s.bindings(root)?, rows))
+        })
+        .unwrap();
+    assert_eq!(rows, [], "The server has stored the first shared row");
+    let mut binding = bindings.remove(&slot).unwrap();
+    let Source::Instance(edge) = &mut binding.source else {
+        panic!("{binding:?}")
+    };
+    edge.label = class;
+    store
+        .write(|writer| writer.rebind(root, slot, &binding))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_private_link_bound_before_the_first_shared_row_stays_with_its_reader() {
+    for public in [true, false] {
+        check_link("InstanceRef<{title:string}>", public).await;
+    }
+}
+
+#[tokio::test]
+async fn a_private_link_bound_for_each_person_stays_with_its_reader() {
+    for public in [true, false] {
+        check_link("PerUser<InstanceRef<{title:string}>>", public).await;
+    }
 }

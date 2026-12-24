@@ -1387,15 +1387,17 @@ async fn install_instance(
         panic!("{response:?}")
     };
     let lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
-    let args = arguments(
-        &[
-            (1, Value::Bytes(lineage.0.to_vec())),
-            (2, Value::Record(bindings(&lock))),
-            (3, Value::Bool(rooted)),
-        ]
-        .into(),
-    )
-    .unwrap();
+    let mut args: std::collections::BTreeMap<_, _> = [
+        (1, Value::Bytes(lineage.0.to_vec())),
+        (2, Value::Record(bindings(&lock))),
+        (3, Value::Bool(rooted)),
+    ]
+    .into();
+    if rooted && number == 1 {
+        // The setup of a home also names the texts of its first rows.
+        args.insert(4, Value::Bytes(b"[]".to_vec()));
+    }
+    let args = arguments(&args).unwrap();
     let frame = invoke(
         &mut owner,
         event(target, 2, SpaceVerbId::Instantiate, args, None),
