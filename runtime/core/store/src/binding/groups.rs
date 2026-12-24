@@ -158,7 +158,7 @@ impl Groups<'_> {
                 }
                 suffix = format!(
                     " ORDER BY {} LIMIT 1",
-                    schema.order_present(order, false, 0)
+                    schema.order_present(order, 0)
                 );
             }
         }
