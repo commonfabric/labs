@@ -1812,8 +1812,17 @@ impl Runner<'_> {
                 && let Ok((pending, state)) =
                     instance.stage_child(staged, &snap.world, &self.labels, &self.store)
             {
-                first = pending.prepare(&mut self.store, principal).map_err(debug)?;
-                Some((pending, state))
+                match pending.prepare(&mut self.store, principal).map_err(debug)? {
+                    Ok(rows) => {
+                        first = rows;
+                        Some((pending, state))
+                    }
+                    Err(class) => {
+                        changes.clear();
+                        disposition = refused(class);
+                        None
+                    }
+                }
             } else {
                 changes.clear();
                 disposition = refused(ReasonClass::Policy);
