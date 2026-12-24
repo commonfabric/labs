@@ -15033,7 +15033,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// needs. Returns what ran before that turn was free, and after.
     async fn rules_over_occupied_space(case: Meanwhile) -> HostResult<[Runs; 2]> {
         use super::super::catalog::EdgeKind;
-        use crate::connectors::{Connector, Delivery, Registry, Reply, SinkBinding};
+        use crate::connectors::{Connector, Delivery, Harness, Registry, Reply, SinkBinding};
         use commonfabric_core_exec::outbox::SinkSpec;
         use commonfabric_core_protocol::argument::Argument;
         use commonfabric_core_store::{
@@ -15113,32 +15113,40 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         let (sender, mut deliveries) = tokio::sync::mpsc::unbounded_channel();
         let mut registry = Registry::default();
         let mut grants = vec![];
+        // The harness has no queue in this space, so the server answers what an
+        // agent asks for with an error.
         for (n, name, person) in [(7, "harness", last), (8, "save", &first)] {
             let (&effect, _) = (plan.effects.iter())
                 .find(|(_, effect)| effect.sink == name.into())
                 .unwrap();
-            registry.register(
-                SinkSpec {
-                    sink_id: [n; 32],
-                    ceiling: vec![],
-                    integrity: vec![],
-                    response_confidentiality: vec![],
-                    repeatable: false,
-                    idempotent: true,
-                    max_retries: 0,
-                    max_response_bytes: 4096,
-                },
-                Receiver([n; 32], sender.clone()),
-                vec![SinkBinding {
-                    plan: commonfabric_core_ir::plan::executable_hash(&plan)?,
-                    effect,
-                    name: name.into(),
-                    site: commonfabric_core_ir::identity::SiteId([n; 32]),
-                    grant: [n; 32],
-                    lifetime: std::time::Duration::from_secs(60),
-                    demand_installer: None,
+            let spec = SinkSpec {
+                sink_id: [n; 32],
+                ceiling: vec![],
+                integrity: vec![commonfabric_core_kernel::IntegrityAtom::PolicyCertified {
+                    policy_id: name.into(),
+                    enforcer: None,
                 }],
-            )?;
+                response_confidentiality: vec![],
+                repeatable: false,
+                idempotent: true,
+                max_retries: 0,
+                max_response_bytes: 4096,
+            };
+            let bindings = vec![SinkBinding {
+                plan: commonfabric_core_ir::plan::executable_hash(&plan)?,
+                effect,
+                name: name.into(),
+                site: commonfabric_core_ir::identity::SiteId([n; 32]),
+                grant: [n; 32],
+                lifetime: std::time::Duration::from_secs(60),
+                demand_installer: None,
+            }];
+            if name == "harness" {
+                let harness = Harness::new([6; 32], [[5; 32]].into());
+                registry.register_harness(spec, harness, bindings)?;
+            } else {
+                registry.register(spec, Receiver([n; 32], sender.clone()), bindings)?;
+            }
             grants.push(Grant {
                 id: [n; 32],
                 kind: "send".into(),
@@ -15312,7 +15320,6 @@ export const Watcher=pattern((s:PatternState<State>)=>{
             let rows: i64 = store.query_row(&count, [], |row| row.get(0))?;
             assert_eq!(rows, 0, "{table}");
         }
-        // The run of the agent waits until a harness asks for it.
         delivered.extend(std::iter::from_fn(|| deliveries.try_recv().ok()));
         assert_eq!(delivered, [8]);
         Ok([before, after])
