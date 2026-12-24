@@ -455,7 +455,8 @@ impl Frame<'_> {
         };
         let dynamic = matches!(slot,Slot::Application(id,_) if evaluator.plan().interface.ref_sites.contains_key(id));
         // A position whose child has a failed input shows nothing (LANG-92).
-        if inputs.values().any(|value| value.reason().is_some()) {
+        // The child stays without an input that its viewer may not read.
+        if inputs.values().any(Datum::empties_child) {
             self.clear(&address, old);
             return Ok(());
         }

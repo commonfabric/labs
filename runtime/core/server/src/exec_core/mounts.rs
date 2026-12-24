@@ -484,7 +484,8 @@ fn mount<'a>(
                 return None;
             };
             // A position whose child has a failed input shows nothing (LANG-92).
-            if values.values().any(|value| value.reason().is_some()) {
+            // The child stays without an input that its viewer may not read.
+            if values.values().any(Datum::empties_child) {
                 return Some(());
             }
             let open = lookups::open(&child, |id| {

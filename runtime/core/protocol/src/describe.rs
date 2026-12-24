@@ -798,6 +798,22 @@ fn skip_value(r: &mut Reader, depth: u8) -> Result<()> {
     Ok(())
 }
 
+/// Skips what a field of a view has: a value, or the reason that it has none.
+fn skip_field_value(r: &mut Reader) -> Result<()> {
+    match r.byte()? {
+        0 | 1 => {
+            if flag(r)? {
+                skip_value(r, 0)?;
+            }
+        }
+        2 => {
+            r.byte()?;
+        }
+        _ => return Err(Error::Encoding),
+    }
+    Ok(())
+}
+
 fn skip_row(r: &mut Reader) -> Result<()> {
     r.take(48)?;
     for _ in 0..2 {
@@ -919,10 +935,7 @@ fn project(
                     }
                     if present {
                         let start = r.remaining();
-                        flag(&mut r)?;
-                        if flag(&mut r)? {
-                            skip_value(&mut r, 0)?;
-                        }
+                        skip_field_value(&mut r)?;
                         let labels = r.count(65536, 4)?;
                         if send {
                             columns.bytes(&start[..start.len() - r.remaining().len()])?;

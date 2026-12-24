@@ -342,6 +342,12 @@ impl Datum {
         matches!(*self.value, Value::Reason(UnavailableReason::Refused))
     }
 
+    /// Whether a child that receives this value as an input shows nothing
+    /// (LANG-92). It goes on without a value that is withheld (VIEW-83).
+    pub fn empties_child(&self) -> bool {
+        !self.withheld() && self.reason().is_some()
+    }
+
     /// Whether this value or one that it holds is failed or withheld.
     pub(crate) fn has_failure(&self) -> bool {
         self.failed() || self.children().any(Self::has_failure)
