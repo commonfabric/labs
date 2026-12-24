@@ -1,10 +1,11 @@
 # A value keeps its author until something computes a new value
 
-A person who pins, quotes, sorts or embeds a text still sees who wrote it, and
-whoever copies a text is never shown as its author. The engine gets two
-operations on labels, "pass on" and "compute", with one implementation each, and
-one function each for the label of a read and of a write. This carries out
-statements 1, 2, 7 and 12 of the guide.
+A person who pins, quotes, sorts or embeds a text still sees who wrote it. A
+pattern that moves a text never makes somebody else its author. What a person
+types or pastes is their own. The engine gets two operations on labels, "pass
+on" and "compute", with one implementation each, and one function each for the
+label of a read and of a write. This carries out statements 1, 2, 7 and 12 of
+the guide.
 
 **Assumes:**
 
@@ -206,8 +207,10 @@ which ones those are. Plans do not change.
 ## Cost
 
 - *Per event and per page:* `join_ids` has a memo and `observe` has none, and
-  more values will have integrity. Give `passed_on` a memo by the pair of class
-  numbers in change 1, without labels that have a deadline, as in `join_ids`.
+  more values will have integrity. Give `passed_on` a memo in change 1, without
+  labels that have a deadline, as in `join_ids`. The key holds everything that
+  the result depends on: the class numbers of all sources, the one of `by`, and
+  whether that is data or a declaration.
 
 - *Per stored row:* one class number for a field whose label differs from the
   row's. The table of classes grows with pairs of author and readers.

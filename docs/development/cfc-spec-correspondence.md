@@ -196,7 +196,8 @@ order, for each question the request settles:
    follows;
 6. the cases the ruling determines, where a worked case exists;
 7. a decision record, a table of ruling, ruled by, date and notes, left for
-   the CFC owner, who rules by merging.
+   the CFC owner. The owner rules by merging, or earlier in a message. The body
+   then states that ruling with its date.
 
 Specs pull requests 36 and 39 show the loop closing, from a labs review to a
 ruling to a runner change, and are not examples of the form.

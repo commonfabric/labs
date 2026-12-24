@@ -92,12 +92,9 @@ enum Act {
     Delete { space: Id },
 }
 /// What a `cf-access` in the pressed control showed, what a person confirmed on
-/// a command line, or what an agent stated. Signed by the key of the session.
-struct SignedAct {
-    act: Act, event: Id, until_ms: u64,
-    because: Option<String>, // an agent's session has to give it (plan 8)
-    signature: Vec<u8>,
-}
+/// a command line, or what an agent does. Signed by the key of the session. An
+/// agent's session sends it only together with a `Stated` (plan 8).
+struct SignedAct { act: Act, event: Id, until_ms: u64, signature: Vec<u8> }
 
 fn permits(change: &Act, role: Option<Role>, shown: &[SignedAct])
     -> Result<(), Refusal>;
@@ -165,7 +162,7 @@ Home's `protocolRuns` stay.
 | Change | Needs | Lines | Removed | Tests | A person notices |
 | --- | --- | --- | --- | --- | --- |
 | 1. Draw a person, a role and a space | labs#11033 | +650 | nothing | In the browser: a name in the pattern's text does not change what `cf-access` draws; an unknown person reads "Not known to you"; a theme variable and an inherited color change nothing | Names where they now read identifiers |
-| 2. One check for an act | Changes 1 and 3 of plan 3 | +600, −400 | `ReviewEvidence`, `SpaceProof` | `exec/tests/space_instance.rs`, `server/tests/space_admin_wire.rs`: another person, role or space is refused; a server that forwarded an act sends it again after a `take`, and is refused; a writer is refused with the reason `role`; an agent redeems, leaves and withdraws; an agent that gives a reason invites, and one without is refused with `evidence` | Their agent accepts an invitation, or invites somebody for them |
+| 2. One check for an act | Changes 1 and 3 of plan 3 | +600, −400 | `ReviewEvidence`, `SpaceProof` | `exec/tests/space_instance.rs`, `server/tests/space_admin_wire.rs`: another person, role or space is refused; a server that forwarded an act sends it again after a `take`, and is refused; a writer is refused with the reason `role`; an agent redeems, leaves and withdraws; an act of an agent is refused with `evidence` until change 9 of plan 8 | Their agent accepts an invitation, or leaves a space |
 | 3. Handlers call the space | 1, 2, change 4a of plan 5. For another space, change 2 of plan 9; for another server, its change 7 | +1,000, −400 | The result verbs of `loom`, `profile` and `fabrichat/main` | With the place as a parameter: Ana invites Ben with one press, and Ben reads the space; in one space the roster row is in the same commit; Mallory presses the same button and nothing changes; a handler that gives another role than shown is refused with its roster row; a handler writes to a room and leaves it | "Invite", "Remove" and "Leave" are one press |
 | 4. The sidebar shows Home | 3, change 2 of plan 9, changes 1 and 3 of plan 12 | +1,000, −3,000 | `members.ts`, `leave.ts`, `membership.ts`, the lists in `panels.ts`, and in `space-act.ts` and `cf-space-act` every act except creating. `directory.ts` keeps `spaces`, `recordSpace` and `personas` | Those of `row-members.test.ts` and `row-shell-directory.ts` as pattern tests in `patterns/system/home/`. In the browser, also 390 pixels wide: another pattern than Home accepts an invitation; Home's server stops, the last list appears and opens a space, and "Try again" works; another person on the same browser does not see it; a link from before the change works | One list instead of two, and people with names |
 | 5. `sender` ends | Changes 1 and 2 of plan 2, change 1 of plan 5, change 1 of plan 13, change 5a of plan 11; not 1 to 4 | +450, −900 | `space_instance/sender.rs` except the queue's shares, `project_sender`, `Role::Sender`. The settings `sender_role` and `invitation_by_secret` go with change 5 of plan 11 | T-SHARE-9 and T-SHARE-10 without an entry in the members: Ana reads Mallory's offer; Mallory reads their own offer and not Ben's, nor a count; a stranger's `join` in Loom gets "not found"; a verb without the declaration answers as if the space did not exist | An invitation by name arrives |
@@ -182,7 +179,7 @@ Home's `protocolRuns` stay.
    digest; the shell's dialogs and `cf` sign it. `invoke_in`, `set_member` and
    `invite` (`store/src/space.rs`) take a permitted act. `leave`, `withdraw`,
    `redeem` and `recover` take none, and lose their test for an agent. Change 3
-   of plan 8 removes `acts_for`, before or after.
+   of plan 8 follows, and removes the other tests of the kind of session.
 3. **Call.** `space()` in the compiler, and the space as a participant in
    `prepare` (`application/event.rs`) and in `application/event/calls.rs`. A
    call to another server carries the signed act. A commit that changes members
@@ -194,14 +191,14 @@ Home's `protocolRuns` stay.
    pattern in `patterns/system/`. It takes a reference to a space, reads
    `members(ref)` and offers `cf-access` controls. The pattern at the root of a
    space embeds it, or manages the members in its own way through `space()`.
-   Home opens the root's page for that, and embeds "People" itself only for a
-   space whose root shows no members. It does not offer it for itself.
+   Home lists each space with a link to its root, and offers "People" for every
+   space except itself. It does not ask what the root shows.
    - The shell mounts Home's page in the sidebar, on a phone in the same drawer
      as now. When Home is the open page, there is no sidebar.
    - If Home cannot load, the sidebar says why, with "Try again" above the last
      list that this browser received, as links with the time. The shell keeps
      that list in `localStorage`, one for each person.
-   - `?panel=members` opens "People" of the space on the screen. `join-link.ts`
+   - `?panel=members` opens the root of the space on the screen. `join-link.ts`
      stays, so every link that was sent works, and its page draws the space, the
      role and the inviter with `cf-access`.
    - The shell keeps switching to a persona, because who signs is a matter of
@@ -225,9 +222,11 @@ Home's `protocolRuns` stay.
 
 - Links and invitations keep working.
 - Entries `sender`: dropped when the space opens. A stored plan with
-  `sender_handlers` is read as `"reader"`, so no old verb opens to strangers.
-  Home accepts offers from strangers after its next update. From then on, a
-  space whose owner admitted one sender receives from everybody.
+  `sender_handlers` is read as `"reader"`, so no old verb opens to strangers. A
+  space that has such an entry stops receiving from strangers until its pattern
+  declares the verb `"anyone"`. No code adds the entry, so an owner added it by
+  hand. List these spaces and update their patterns before this change is
+  deployed. From then on, they receive from everybody.
 - Joins and leaves that Homes record as unfinished: 4 lands when none are left
   on the deployments that exist.
 - Pages from before 2 have to reload before they can change members.

@@ -48,9 +48,12 @@ In short:
 5. Untrusted code has no other way out.
 6. Storage, spaces, servers and sessions move values and say who is asking. They
    decide nothing else.
-7. No pattern, server, operator or kind of session is special.
+7. No pattern, server, operator or kind of session has rules of its own. An
+   agent cannot press, so it gives other evidence.
 8. A withheld value withholds only itself, and a refusal says its true reason.
-9. A refusal that the first five do not require is a bug, as a leak is.
+9. A refusal that the first five do not require is a bug, as a leak is. A fault,
+   an unreachable server, an ended session and a stated limit on cost refuse
+   nobody in particular, and have reasons of their own.
 
 ## The layers
 
@@ -180,7 +183,8 @@ may not read, unless a declared release covers it.
   meaning for privacy. `owner` is a role like the others: a declaration can ask
   for it, and it gives no right over data that no declaration states. Patterns
   manage who belongs to a space, usually the pattern at its root. The runtime
-  stores the entries and has no rule of its own about them.
+  stores the entries. It checks a change of them like other writes, by role and
+  evidence, and has no rule of its own about who belongs to a space.
 - *Servers* are peers. The same program, people and labels give the same result
   within one instance, between two spaces and between two servers. Distance can
   add waiting and "unavailable". Whether to connect to a server is decided for

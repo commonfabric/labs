@@ -81,15 +81,15 @@ change needs it.
 
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
-| open PRs | Land [labs#11075](https://github.com/commonfabric/labs/pull/11075), [labs#11066](https://github.com/commonfabric/labs/pull/11066), [labs#11033](https://github.com/commonfabric/labs/pull/11033) | review | specs#166 for the first | After labs#11075, an agent with the default profile opens nothing in a private space until its profile names the person |
+| open PRs | Land [labs#11075](https://github.com/commonfabric/labs/pull/11075), [labs#11033](https://github.com/commonfabric/labs/pull/11033) | review | specs#166 for the first | After labs#11075, an agent with the default profile opens nothing in a private space until its profile names the person |
 | 8.5 | A press gives a command: land [labs#11150](https://github.com/commonfabric/labs/pull/11150) | review | specs#169 | Until 3.3, a covered control gives one too |
 | 13.6 | One helper for the four places |  |  |  |
 | 9.1 | Fifth place and list of failures | 13.6 |  |  |
-| 9.10 | Delete the unused old protocol |  |  | Check [fact 5](#check-these-when-building) first |
+| 9.10 | Delete the unused old protocol |  |  | Check [fact 4](#check-these-when-building) first |
 | 15.1 + 11.1 | Text and markers out of date |  |  |  |
 | 15.7 | Review rules |  |  |  |
 | 5.11 trial | Can `Live` open the store of a test? One day, no merge |  |  | Until 5.11, every change to a write or a role is also made in `workloads/src/pattern_test/execution.rs` |
-| 15.2 | The first specs pull requests: L, specs#161, #157, #158, A, #166, F |  |  |  |
+| 15.2 | The first specs pull requests: L, specs#161, #157, #158, A, #166, B, F |  |  |  |
 
 ### Step 1: these need nothing that is missing
 
@@ -116,7 +116,7 @@ change needs it.
 | 12.2 | The server delivers addresses of parts |  |  | Only sessions with the feature `parts` |
 | 13.1 | A stored value has the readers of its place |  | A | Rows stored before keep their labels |
 | 15.5 | One function chooses rows for prediction |  |  |  |
-| 12.7 | A sub-pattern keeps state of its own |  |  | A trusted control inside such a part waits for 12.1 |
+| 12.7a | A sub-pattern that fails loses only its place |  |  |  |
 | 10.1 | Draw a person, a role, a space | [labs#11033](https://github.com/commonfabric/labs/pull/11033) |  |  |
 | 8.1 | The read limit moves into the clearance | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  |  |
 
@@ -136,14 +136,15 @@ One after the other, because they edit the same file: `views.rs` and `links.rs`:
 | 6.7 | The agent queue is the outbox | 6.1 |  | Look for stored requests in deployed `HarnessRequests` first |
 | 2.2 | Data of a space carries the clause | 2.1, 14.1 deployed, [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  | An agent that read two private spaces cannot add to a shared list until 2.5, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
 | 3.2 | The kernel's release | 2.1 | specs#157, specs#158 | No caller |
-| 4.2 | Values of other instances keep their author | 4.1, [labs#11066](https://github.com/commonfabric/labs/pull/11066) | specs#50 (in part) |  |
+| 4.2 | Values of other instances keep their author | 4.1 | specs#50 (in part) |  |
 | 8.2 | Pages for every session | 8.1, 11.3 |  | Its first part alone first: a server with the second part needs the `cf` and the harness of the first |
 | 10.2 | One check for an act | 3.1, 3.3 | B | An agent cannot invite until 8.9, as today. It can leave a space. Pages reload |
-| 13.2 | One text for each refusal |  |  | Its first text names `ReleasedByAction`, which exists from 3.4 on. The check for a wished collection goes only after 1.6 |
+| 13.2 | One text for each refusal |  |  | Its first text lands with 3.4, because it names `ReleasedByAction`. The check for a wished collection goes only after 1.6 |
 | 11.5b, 11.5c | `commonfabric/infra` removes both keys, then the fields go | 11.5a on every host | | 11.5a is the oldest build to go back to |
 | 11.7 | One function decides who reads source | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  |  |
 | 7.1 | Home takes questions | 11.3 |  |  |
 | 5.2 | Compare the two implementations | [labs#10959](https://github.com/commonfabric/labs/pull/10959) |  |  |
+| 12.7b, 12.7c, 12.7d | A sub-pattern writes a passed field; keeps state of its own; also in computed lists | 12.7a, branch `claude/child-session-state-66b773` |  | A trusted control inside such a part waits for 12.1 |
 | 15.3 | Requirements that contradict the guide | 15.1 |  |  |
 | 8.6 | No setting names who may give a command | 8.5, 3.3 | specs#169 | Fields that it removes stop a harness from starting, with their names |
 
@@ -164,8 +165,8 @@ One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 | 6.2b | The role follows from where the answer is written | 6.2a, 5.1 | specs#166 |  |
 | 6.5 | The harness states services | 6.2a | specs#166 | Whoever runs a harness changes its configuration |
 | 8.3 | Evidence decides, not the session | 1.1, 10.2 | B | `cf space delete` asks "Type yes" for an empty space too |
-| 10.5 | `sender` ends | 2.1, 2.2, 5.1, 13.1, 11.5a | B | A space whose owner admitted one sender receives from everybody. A stored plan with `sender_handlers` needs `reader` until its pattern is updated |
-| 8.9 | An agent states what it releases or whom it invites | 3.1, 3.2, 8.2, 10.2 | F | A text that a connected agent read can talk it into a release. Each one is recorded with its reason |
+| 10.5 | `sender` ends | 2.1, 2.2, 5.1, 13.1, 11.5a | B | A space that admits senders stops receiving from strangers until its pattern is updated, and then receives from everybody |
+| 8.9 | An agent states what it releases or whom it invites | 3.1, 3.2, 8.2, 8.6, 10.2 | F | A text that a connected agent read can talk it into a release. Each one is recorded with its reason. In a run of `agent()`, one command covers every act of the run until 8.10. A released argument can go wherever the handler sends it, as typed text can |
 | 14.3 | The address is shown | 14.1, 2.1, 2.2, 3.2, 3.3, 1.3a | L | Open pages reload |
 
 One after the other, because they edit the same file: `event.rs`: 5.3, 5.4a,
@@ -202,7 +203,7 @@ One after the other, because they edit the same file: `event.rs`: 5.6, 10.3,
 | 3.6 | Remove the page analysis | 3.5 | specs#158 |  |
 | 3.7 | Guest frames | 3.5 |  | In Safari a hostile guest can still look up a host name, until 3.9 |
 | 6.6 | The caller limits the result | 6.5, [labs#11075](https://github.com/commonfabric/labs/pull/11075), 2.2, 3.5 | specs#166 | Removes the rule of labs#11075. Whoever runs a harness changes `profiles.json` |
-| 5.7 | Remove the queue's implementation | 5.2 to 5.6 within 10% |  | Before it, every integration test of a page with the setting of 5.2 |
+| 5.7 | Remove the queue's implementation | 5.2 to 5.6 with 5.4b, within 10% |  | Before it, every integration test of a page with the setting of 5.2 |
 | 9.3 | Calls that no open page makes | 9.2 |  |  |
 | 9.4 | References and vectors as arguments | 9.2 |  |  |
 | 9.5 | Files | 9.2, 3.4 | specs#158 |  |
@@ -223,8 +224,8 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3, 9.4.
 | 7.4 | Remove the rest of the recognition | 7.3, 6.7 | specs#158 |  |
 | 11.6b | Remove `Surface` and the endorsements | 7.3 | specs#158 |  |
 | 8.4 | A browser that belongs to an agent | 8.2, 3.5, [labs#10917](https://github.com/commonfabric/labs/pull/10917) |  |  |
-| 8.8 | Standing instructions | 8.6, 8.7 | specs#169 |  |
-| 8.10 | `agent()` checks that the words ask for the act | 8.6, 8.7, 8.9 | F | Measure how often it asks without need |
+| 8.8 | Standing instructions | 8.6, 8.7, 7.2 | specs#169 |  |
+| 8.10 | `agent()` checks that the words ask for the act | 8.6, 8.7, 8.9, 7.2 | F | Measure how often it asks without need |
 | 3.9 | No lookup of a host name in WebKit | 3.7 |  | Try to get around it from a guest before it lands |
 | 11.10 | Adding people, publishing, following | 11.9, 10.2 | D, B | An invitation that would show a narrower revision is refused unless the control names it |
 | 10.4 | The sidebar shows Home | 10.3, 9.2, 12.1, 12.3 | B | Deploy it when no Home records an unfinished join or leave |
@@ -276,7 +277,7 @@ it follows. Nobody has decided these. The plans assume the first answer.
 | A field names an action, and an agent has a command for it | The command is enough, unless the author asks for a press by name | Such a field always needs a press | 8 |
 | What the server believes about a connected agent | Its statement of the person's words or of a reason | Only words that the person's own program signed | 8 |
 | How `agent()` knows that the words ask for the act | A second, small model call compares them, and Home asks if it is unclear | Any command of the run covers every act of the run | 8 |
-| How long a server may act for a person who signed in there | 30 days after they last opened a page. Then rules that read another server stop until they sign in | No end at the server that holds their Home, until they end it there | 9 |
+| How long a server may act for a person who signed in there | 30 days after they last opened a page. Then rules that read another server stop until they sign in | No end at the server that holds their Home, until they end it there. A rule then also reaches a space that is new to it | 9 |
 | The order of an own write and a call to another space | The own write commits first. A refusal over there does not take it back | They wait for each other | 9 |
 | A link shows in a private page which of many it is | Following it may tell the site | The page asks first | 14 |
 
@@ -290,24 +291,22 @@ The plans rely on these, and nobody has verified them:
    space, and whether that test can ask the kernel's function. Also each use of
    `LabelDictionary::public()`: one that still means "the space" opens a value
    to everyone when it leaves.
-3. 13.1: `offers` in `patterns/system/home/inbox.ts` declares
-   `MaxConfidentiality<…, User>`, and other people write it. If the declaration
-   is bound to who stored the row, the owner cannot read an offer.
-4. Plan 2: what the update gate does today when an update removes the space from
+3. Plan 2: what the update gate does today when an update removes the space from
    the declared label of a field. No change builds the rule that the plan
    states.
-5. 9.10: that nothing drops the mark `cf:direct-event` of a value from another
+4. 9.10: that nothing drops the mark `cf:direct-event` of a value from another
    server. Reading the code finds no way from `cf-peer/1` to `exec/src/remote/`,
    and its codec (`protocol/src/payload/evidence.rs`) keeps the mark. Test it
    with two servers.
-6. 12.1: whether an event for a handler of a sub-pattern passes the comparison
+5. 12.1: whether an event for a handler of a sub-pattern passes the comparison
    of plans in `event.rs`.
-7. 6.1, 6.5, 6.6 and 8.6: which entries the servers of the team have under
+6. 6.1, 6.5, 6.6 and 8.6: which entries the servers of the team have under
    `sinks`, and that a harness there still starts.
-8. 10.5: which deployed spaces have an entry `everyone: sender` or a named
-   sender. Each of them receives from everybody afterwards.
-9. 3.5: provenance adds about 40 bytes for each clause of each argument. It has
+7. 10.5: which deployed spaces have an entry `everyone: sender` or a named
+   sender. Their patterns have to declare the verb `"anyone"` first, or they
+   stop receiving. Afterwards they receive from everybody.
+8. 3.5: provenance adds about 40 bytes for each clause of each argument. It has
    to stay below the limit of an event.
-10. 4.2: `same_visibility` and other comparisons of whole labels fail when one
-    side gains an author.
-11. 14.2: that no deployed profile has a face at an outside address.
+9. 4.2: `same_visibility` and other comparisons of whole labels fail when one
+   side gains an author.
+10. 14.2: that no deployed profile has a face at an outside address.

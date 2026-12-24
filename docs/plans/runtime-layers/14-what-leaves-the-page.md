@@ -67,6 +67,10 @@ Value::Outbound(Follow, Box<Datum>) // exec/src/runtime/value.rs, like `Trusted`
 | A person typed or pasted the address, and nothing changed it (the mark `cf:direct-event`, plan 4) | `Typed` | An ordinary link |
 | Anything else | `Shown` | The link, and its address |
 
+`mailto:` and `tel:` are not part of this table. They open a program on the
+person's own device, which shows the draft or the number before anything is
+sent. The page asks only whether this person may read the address.
+
 A single literal of the plan is for everyone. A literal that a value chooses,
 `secret ? "https://a.example/1" : "https://a.example/0"`, has the label of
 `secret`, so it is `Shown` unless everyone may read that. All links of one
@@ -119,14 +123,17 @@ link in a private space.
 
 **2. A page loads from its own server only.** In `page_policy.rs`: `img-src
 'self' data: blob: https://tile.openstreetmap.org` and `media-src 'self' data:
-blob:`. `cf-profile-badge` takes no address for a face. Profiles already store
-`picture` as a file, so none loses one; labs#11033 draws it, and until that
-merges the badge shows the initial. Remove `cf-link-preview` and the property
-`avatar` of `cf-cfc-authorship`, which nothing draws, from `table.rs`,
-`sections.rs`, `viewer.rs`, `sinks.rs` and `sinks.ts`, with the test for `![`.
-The patterns `bookmarks`, `link-preview` and `cfc-authorship-chat` change with
-it. _Tests:_ `page_policy.rs`; a face with an outside address causes no request;
-`<svg>` with `<a href>`, `<image href>` or `<use href>` does not verify
+blob:`. `cf-profile-badge` takes no address for a face: `avatarSource` and the
+property `avatar` that it reads go (`client/src/bindings/controls.ts`). No
+pattern in the repository sets that property. Profiles store `picture` as a
+file. Their own page draws it, and labs#11033 draws it in the badge. A pattern
+outside the repository that passes an address shows the initial until it passes
+the file. Remove `cf-link-preview` and the property `avatar` of
+`cf-cfc-authorship`, which nothing draws, from `table.rs`, `sections.rs`,
+`viewer.rs`, `sinks.rs` and `sinks.ts`, with the test for `![`. The patterns
+`bookmarks`, `link-preview` and `cfc-authorship-chat` change with it. _Tests:_
+`page_policy.rs`; a face with an outside address causes no request; `<svg>` with
+`<a href>`, `<image href>` or `<use href>` does not verify
 (`verify/vectors/svg.json`); a `GET` without a session holds no title or name.
 _A person notices:_ a face from an outside address is an initial. +120 −350.
 Depends on nothing.
@@ -196,4 +203,6 @@ A pattern can encode a private text, and the page shows
   that the link was there. The address is released if everyone may read it, if a
   person entered it and it is unchanged, or if the whole address was displayed
   with the link when the person followed it. The release lifts only the limits
-  that this person may lift."
+  that this person may lift. A link to a program on the person's own device,
+  such as a mail draft or a telephone number, releases nothing, because that
+  program shows it and waits for the person."

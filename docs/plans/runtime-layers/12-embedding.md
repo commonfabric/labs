@@ -21,7 +21,7 @@ engine in the browser's worker.
 
 | Way | Example | Evaluated by | Delivered in | Drawn by | Limits and failures |
 | --- | --- | --- | --- | --- | --- |
-| 1. A sub-pattern applied in the template | `<Row item={x} />`, `TemplateNode::Application` | The server of the page, `collect` in `server/src/exec_core/mounts.rs`, with the outer instance's rows | The page's subscription, as a list of `Mount` | The page's core and renderer, in a slot | Depth 12 |
+| 1. A sub-pattern applied in the template | `<Row item={x} />`, `TemplateNode::Application` | The server of the page, `collect` in `server/src/exec_core/mounts.rs`, with the outer instance's rows | The page's subscription, as a list of `Mount` | The page's core and renderer, in a slot | Depth 12, soon 16 |
 | 2. A pattern passed as a value | An application whose target is `SubPlanTarget::Reference` | as 1 | as 1 | as 1 | A lookup or input that only the part declares: the part stays empty. Any other failure of way 1 or 2 refuses the whole page |
 | 3. A reference to an instance | `{member}`, `TemplateNode::MemberView` (LANG-84), a wish for an instance, a spread of an instance (`delegate_mount`) | The server of the page, for each part, at each change of the page or of any part | as 1 | as 1 | Works in one space only. If the target is in another space, removed, private, deeper than 12, in a cycle, or has no `[UI]`, its place says "This item is not available." and the rest of the page works (`undrawn`) |
 | 4. `className="cf-inline-space"` with an address in `aria-label` | Home's default profile | The server of the part | A subscription of its own | A second worker, core and renderer: `watchInlineSpaces` in `shell/src/row/panels.ts`, `mountPattern` in `lib-shell/src/row/mount.ts` | Shows nothing for the same space. `localSpace` refuses another server. "Inline space unavailable." and "Retry" |
@@ -74,7 +74,7 @@ part's `[TITLE]` as its name.
 | On its way | Nothing for 300 ms, then "Loading…" |
 | Refused, not found, unavailable, or the reference is not for this person | The sentences of plan 1, such as "Waiting for the bakery's server." |
 | The address may not go to that server, or 256 parts are open | "Open", as a link |
-| No `[UI]`, the instance is already open around this place, or depth 12 | The title, as a link to the instance |
+| No `[UI]`, the instance is already open around this place, or depth 16 | The title, as a link to the instance |
 
 If a focused part disappears, the focus goes to its place.
 
@@ -94,7 +94,9 @@ server already asks the kernel about a link that leads outside, `may_open` asks
 whether the people who may see who opened the instance may have this value. The
 labels are those of the reference, of its row and of the condition that chose
 it. The same is asked in one space. If the answer is no, the place shows "Open",
-and pressing it is the person's own act.
+and pressing it is the person's own act. The page has the address, because this
+person may read it, but "Open" has no `href`, so the browser contacts nobody
+before the press.
 
 **Parts far from the screen are not opened.** The page opens a part when its
 place is within one screen of the visible area, or gets the focus. A place that
@@ -158,10 +160,9 @@ evaluation of other instances inside a page's delivery.
 5. **Remove the evaluation of parts in a page.** The arm for `MemberView` in
    `collect` and in `mounts_instances` (`exec_core/window.rs`); `Member`,
    `Source::member` and its two implementations (`Windows` in `mounts.rs`,
-   `DirectoryWindows` in `application/windows.rs`); `applied`; the list of
-   places without a view (`Undrawn` in `exec/src/client/views.rs` and
-   `abi/src/browser`, `Places::undrawn`, `shows_members` in
-   `exec_core/demand.rs`); `ChildKey::Member` in
+   `DirectoryWindows` in `application/windows.rs`); `applied`; the entries for
+   instances in the list `undrawn`, which stays for sub-patterns (change 7);
+   `shows_members` in `exec_core/demand.rs`; `ChildKey::Member` in
    `exec/src/render/composition.rs`, `client/slots.rs` and
    `client/projected.rs`. Then `exec/src/client/member.rs` and
    `server/src/directory/application/member.rs`: events of the outer page no
@@ -178,23 +179,44 @@ evaluation of other instances inside a page's delivery.
    and `connect-src 'self'` in `server/src/page_policy.rs` opens. Check that no
    route relies on a cookie.
 
-7. **A sub-pattern keeps state of its own** (ways 1 and 2). Today a sub-pattern
-   with a `PerUser` or `PerSpace` field of its own fails the whole page
-   (`invalid_arguments`), also if it only shows the field. A field that the
-   outer pattern passes in and a handler of the sub-pattern writes fails it too
-   (`unknown_handle`). Another session measured both on a server with the core
-   of the browser. The specification has the state: LANG-54, and DATA-36 to
-   DATA-42. The state is one relation. Each row names the row that it belongs to
-   and the place that applies the sub-pattern, in the scope that the field
-   declares. A row that is missing reads as the defaults and is written by the
-   first write. The runtime gives a handler of the sub-pattern its owning row,
-   and removing that row removes the state. The label of a state row joins the
-   existence label of its owning row, so nobody learns of a row that they may
-   not know. `collect` delivers the state of the rows that are drawn. If a
-   `PerSession` field of a sub-pattern cannot be bound, only that place fails,
-   and it says why. _Tests:_ the four cases of that session (own `PerUser`, own
-   `PerSpace`, a passed field that is written, and the same with `PerSession`),
-   each for two people, after a reorder, and after the row is removed.
+7. **A sub-pattern keeps state of its own** (ways 1 and 2). Measured on 23
+   December with a server and the core of the browser, for one part that counts
+   clicks:
+
+   | Field of the part | `PerSession` | `PerUser`, `PerSpace` |
+   | --- | --- | --- |
+   | Its own, with or without a handler | works | the whole page fails, `invalid_arguments` |
+   | Passed in, only shown | works | works |
+   | Passed in, and a handler of the part writes it | the press is refused, `policy` | the whole page fails, `unknown_handle` |
+
+   The core refuses the first answer. `captured_world` in
+   `server/src/exec_core/mounts.rs` gives a part no inputs of its own, and no
+   code creates its state. Four pull requests:
+
+   - _a:_ a sub-pattern that cannot be drawn loses only its place, as an
+     instance does since labs#11132. The list `undrawn` takes sub-patterns too,
+     and `walk` no longer ends the page. Depends on nothing.
+   - _b:_ a handler of the part writes a stored field that the page passes in.
+     The rules of that field decide. Depends on a and on the branch
+     `claude/child-session-state-66b773`, which keeps the `PerSession` state.
+   - _c:_ state of its own, as LANG-54 and DATA-36 to DATA-42 have it, outside a
+     list and in each row of one. Each row names the row or the instance that it
+     belongs to and the place that applies the sub-pattern, in the scope that
+     the field declares. A row that is missing reads as the defaults and is
+     written by the first write. Removing the owner removes the state. A state
+     row has the label that its field declares, joined with the existence label
+     of its owner, so nobody learns of a row that they may not know. The save
+     compares the declarations with the stored state in the same pull request.
+     Depends on b and on the comparison of stored rows for created instances at
+     a save.
+   - _d:_ the same in computed lists, and for a pattern that a value chooses.
+     Its state also names that pattern, so another choice starts with the
+     defaults, and the first one finds its state again. Depends on c.
+
+   _Tests:_ the cells of the table for two people, after a reorder, a filter
+   that hides and shows the row, a reload, and after the owner is removed. A
+   counter of a recipe that Ben may not know shows him nothing. A rating that
+   the pattern declares private stays private; `PerUser` alone promises nothing.
 
 **Later, after measuring:** the server could send the first parts with the page,
 as `server/src/session/first_view.rs` does for the opening page.

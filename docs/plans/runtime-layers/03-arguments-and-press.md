@@ -80,8 +80,8 @@ struct Provenance {
 
 - `typed`: the limits, written by the sender, and the mark `cf:direct-event` of
   plan 4. A session that acts for somebody never sends `typed`. Its harness
-  states the limits of the whole conversation for every value that it does not
-  release (plan 8, change 9), and the server adds `AuthoredFor`. The server
+  states the limits of the whole conversation for every value, also for one that
+  it releases (plan 8, change 9), and the server adds `AuthoredFor`. The server
   ignores `typed` from such a session, because a model chose the value.
 - `from`: the browser names a column that has another author. The server checks
   from the plan that the event binding lists it (`EventArgument::Column`) or
@@ -89,9 +89,10 @@ struct Provenance {
   whole label if the value is equal. If not, the value has no author.
 - Anything else: the limits, and no author.
 
-A person whose browser states fewer limits gains only what they could do by
-typing the value again. A stated clause that the server never delivered is kept
-as a limit, and is no reason to refuse.
+A person whose browser states fewer limits, or marks a copied text as typed,
+gains only what they could do by typing the value again: only a value that the
+person may read reaches their browser. A stated clause that the server never
+delivered is kept as a limit, and is no reason to refuse.
 
 If the server derived every label itself, no `limits` would be needed, but it
 would compose the whole view for each event (`execution().composed` in
@@ -313,18 +314,13 @@ plan 5 lands first, `exec_core.rs` drops out.
 | A hidden value chooses which text or which of two controls is shown | A press can reveal it if a disclosed value has the same limits: one bit for a choice of control, more if the text holds invisible characters. Open in the specification |
 | The same evidence is sent twice | The claim is consumed with the first commit. A retry of the same event returns its outcome |
 | The draft or the audience changes before the press | The digest differs. "The page changed while you pressed. Look again and press once more." |
-| An agent, a rule or a guest sends the event | No press. The arguments keep their labels, and the released field does not take them |
+| A rule or a guest sends the event | No press. The arguments keep their labels, and the released field does not take them. The same holds for an agent, unless its event has a statement (plan 8, change 9) |
 | The plan changes between display and press | `PlanChanged`. The audience comes from the plan that drew the control |
 | The control exists only while there is a draft | The condition has the limits of the draft, which is disclosed, so the press releases it too |
 | Existing patterns relied on lost labels | Run `bin/cf test patterns/` before and after 5, and compare the labels of written rows |
 
 ## Specification
 
-- The guide's sentence "The server takes the label of an event argument from the
-  view that it delivered, not from the browser" becomes: "The session states the
-  limits of an event argument. The server decides who wrote it and whether a
-  person pressed. A session that states fewer limits gains only what its person
-  could do by typing the value again."
 - CLIENT-53, 54, 67, 75, LABEL-105 and 107, VERIFY-6: arguments and tab fields
   have the label of what they were made from. CLIENT-76: a guest's values have
   no author. LANG-122: a released argument has to be displayed. Remove the

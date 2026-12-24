@@ -210,7 +210,7 @@ it cannot be reached. The other questions work.
 | An outer pattern covers or restyles the card | Plan 3's change that a press counts only if the person could see the control. It lands before plan 12, change 1 |
 | An agent or a pattern fills Home with questions, or with references to a server of its choice | The newest 20 and a count; "Dismiss all from this asker". That server learns when Home is open, as with every reference |
 | An agent drives a browser in which the person is signed in | The press looks like the person's. A browser that an agent drives must open the fabric with a session that acts for the person. Test it in `runtime/agent-browsing/` |
-| A pattern offers no way to prepare | An act that needs no evidence needs no question: the agent does it under its delegation (most deletions and settings). Where the control takes typed input, or the act is a verb of the space instance (invite a person, change a role, delete a space), the agent gives a link and the person fills in the values |
+| A pattern offers no way to prepare | An act that needs no evidence needs no question: the agent does it under its delegation (most deletions and settings). Where nobody asked for the act, and the control takes typed input or the act is a verb of the space instance (invite a person, change a role, delete a space), the agent gives a link and the person fills in the values |
 
 ## Specification
 

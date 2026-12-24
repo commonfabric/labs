@@ -168,10 +168,8 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    declared control works on a server without settings; changed values, another
    person's press and a control of another plan are refused. _A person notices:_
    nothing. +200 −900.
-7. **One function decides who reads source.** First take over the text of the
-   rulings of 2026-12-22 into `docs/plans/`: it is on the local branch
-   `claude/pattern-source-labels-a50efd`, in
-   `docs/plans/pattern-source-labels.md`, and its author has to push it. Then
+7. **One function decides who reads source.** It carries out items 1 and 2 of
+   the [Target](#target), which holds the rulings of 2026-12-22. It adds
    `readable_revision`, with every revision `Unknown`: the answers stay as
    today, except that a visible instance of the pattern replaces "the page has
    loaded the plan". Remove both arms in `routing.rs`, `current_delivery` and
@@ -203,8 +201,8 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    `runtime/shell`: the press installs for all; after a change of source or
    readers it asks again; another owner, their agent and Ben neither see nor
    release the draft; an agent that states its reason installs without a
-   question, and the reason stands beside the revision in the history. _A person
-   notices:_ the question. +700 −100.
+   question, the history says that Ada's agent released it, and only Ada reads
+   the reason. _A person notices:_ the question. +700 −100.
 10. **Adding people, publishing, following.** Items 5 and 6. The signed act of
     plan 10 carries the revisions that it releases. `follow/exchange.rs` asks
     `readable_revision`. _Tests:_ `space_admin_wire.rs`, `exec/tests/follow/`:

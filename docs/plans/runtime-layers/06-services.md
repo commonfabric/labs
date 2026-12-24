@@ -113,12 +113,13 @@ and drops the grant; the second test in `prepare` goes. The sponsor of a page
 request is `instance_creator`, or else the first owner. The site comes from
 `Site::from_plan` for a page, and from lineage and effect for a handler. A
 service is identified by a hash of its name, kind and response headers, so a new
-address repeats no paid request. All tests of labels stay, with an empty
-`ceiling`. In `connectors/model.rs`, `ModelRequest` becomes a chat completions
-request, with `response_format` for `generateObject`, and `launch/services.rs`
-accepts `https`. The field `sinks` is still accepted and ignored, with one line
-in the log. The paragraphs of `docs/development/cf.md` on bindings and
-replacement maps go.
+address repeats no paid request. An operator who puts another service behind the
+address gives the entry a new name, and `docs/development/cf.md` says so. All
+tests of labels stay, with an empty `ceiling`. In `connectors/model.rs`,
+`ModelRequest` becomes a chat completions request, with `response_format` for
+`generateObject`, and `launch/services.rs` accepts `https`. The field `sinks` is
+still accepted and ignored, with one line in the log. The paragraphs of
+`docs/development/cf.md` on bindings and replacement maps go.
 
 **Until ordinary data has the clause of its space,** an `everyone` service takes
 requests only from a space that everybody may read: the test on

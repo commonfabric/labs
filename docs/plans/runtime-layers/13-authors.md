@@ -87,11 +87,15 @@ An ordinary pattern needs only these declarations:
 ## Changes
 
 1. **A stored value has the readers of its place, bound to who stored it**, if
-   the `PolicyDef` has an atom of `ContextValue::Principal`. `create_row` joins
-   the resolved policy of the collection into the row's existence, and that of
-   the collection and the field into each field; `write_field` does the latter.
-   They take it from `world.policies`, not from `world.existence`, where the
-   server also joins labels of rows that this person may not know
+   the declaration of its readers (`Confidential`) has an atom of
+   `ContextValue::Principal`. `MaxConfidentiality` is no such declaration. It
+   only limits what may be written, and lies in `write_ceiling`, while the
+   readers lie in `existence`, `declared_floor` and `floor`. So the owner of a
+   Home still reads the offers that others send. `create_row` joins the resolved
+   policy of the collection into the row's existence, and that of the collection
+   and the field into each field; `write_field` does the latter. They take it
+   from `world.policies`, not from `world.existence`, where the server also
+   joins labels of rows that this person may not know
    (`application/mod.rs:1913`). The same goes into
    `reference/src/plan_exec/machine/state.rs` and the initial rows
    (`server/src/exec_core/seed.rs`, `workloads/src/pattern_test/setup.rs`).
@@ -114,8 +118,9 @@ An ordinary pattern needs only these declarations:
    reviews, Ben his own; again after change 5 of plan 2, which takes the
    existence label before the fields. `server/tests/gesture_delivery.rs`: the
    baker reads all; an agent of Ada adds one that Ben does not see.
-   `home/home.test.tsx`: a visitor gets no `agentRuns`. _Person:_ a private
-   review is private. +190 −40. Depends on nothing.
+   `home/home.test.tsx`: a visitor gets no `agentRuns`, and the owner reads an
+   offer that a stranger sent. _Person:_ a private review is private. +190 −40.
+   Depends on nothing.
 
 2. **One text for each refusal.** A new `compiler/src/advice.rs` takes the
    place, the source of the value and the kernel's answer, and returns the
@@ -191,7 +196,7 @@ An ordinary pattern needs only these declarations:
    _Tests:_ `compiler/tests/advice.rs`: one note for each cause, none for a
    pattern without declared readers, none where a value comes from another
    instance, because the compiler does not know its label. _Person:_ the author
-   sees most gaps while writing. +350. After 2.
+   sees most gaps while writing. +350. After 2 and changes 5 and 6 of plan 1.
 
 ## Stored data and running clients
 

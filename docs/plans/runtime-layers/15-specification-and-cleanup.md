@@ -13,7 +13,7 @@ procedure](../../development/cfc-spec-correspondence.md) says both.
 
 ## Today
 
-**Markers.** 36 of the 60 permitted `SPEC-PENDING` markers are in use, 25 for
+**Markers.** 35 of the 60 permitted `SPEC-PENDING` markers are in use, 25 for
 specs#126. Three name merged pull requests: `loop/src/calls.rs:743`,
 `loop/src/session.rs:1992` and `cf-harness/src/service.rs:1292` in `harness/`.
 Paths are in `runtime/core/`.
@@ -48,7 +48,8 @@ and the declared label and required integrity of each field (`project_field`).
 ### Changes to the CFC specification, in order
 
 L and A to F are new. The first six serve the changes that give people the most.
-The others are written when their plan starts.
+B and F come next, because 10.2 and 8.9 land early. The others are written when
+their plan starts.
 
 | | Pull request | What it has to say | Carried out by |
 | --- | --- | --- | --- |
@@ -72,8 +73,9 @@ whether it can move. The code conforms to specs#165 already. specs#168 uses the
 gate of A and follows it. L comes first because 14.1 has to land before 2.2.
 
 Each pull request has one marker, at the function of the kernel that decides.
-Change 1 frees three, and the merge of specs#126 frees 25. A change that carries
-out no ruling still waits for one.
+Change 1 frees three, and the merge of specs#126 frees 25. A change of what CFC
+decides that carries out no ruling still waits for one. The repair of a leak
+that CFC already forbids needs neither a ruling nor a marker.
 
 ### Checks
 

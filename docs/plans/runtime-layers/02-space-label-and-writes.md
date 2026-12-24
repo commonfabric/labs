@@ -122,7 +122,8 @@ into another space. Compare CPU for 1,000 rows (`server/tests/topics_scale.rs`).
 
 **3a. Membership of any space on the same server.** `Live` answers `Unknown`
 from the member table of that space, and a change of members evaluates the views
-that asked. Remove the role leases, which nothing uses: `RoleLease`,
+that asked. Remove the role leases, which nothing uses: only
+`bind_remote_membership` adds one, and nothing calls it. That is `RoleLease`,
 `RoleCache`, `RoleCheck`, `Fence`, `bind_remote_membership`, and their test in
 `d51_cross_server.rs`. Between servers all stays as today: the list of people,
 and 15 seconds for exports (`LEASE`, `consumer/images.rs`). _Tests:_
@@ -161,8 +162,8 @@ bytes, and going from 1 to 2 writes them again (`store/src/log/arguments.rs`):
 give it a table of its own. The text index is written in the same commit: repeat
 a commit that passes the bound without it, and fill it in parts, as after an
 upgrade (SEARCH-17). _Tests:_ `store/tests/sequencer.rs`: an event that copies
-100 different texts of 1 MiB into a searched field is stored, and the search
-finds them. +250 −50. Depends on nothing.
+100 texts of 1 MiB, all of them stored before, into a searched field is stored,
+and the search finds them. +250 −50. Depends on nothing.
 
 **5. A write keeps the label of its value.** In both copies of the machine:
 

@@ -16,13 +16,14 @@ section says what is missing to connect servers that do not know each other.
 
 **Assumes:**
 
-- What a person signed counts as long as their sign-in, 30 days
-  (`session/chain.rs:44`), and opening a page starts them again. So a rule that
-  reads another server stops when its creator opens no page for 30 days, and
-  then waits for a sign-in. The owner said that automated work should not have
-  to wait for that. The alternative is no end date at the server that holds the
-  person's Home, and a list there on which the person ends it. Then change 9
-  stores a statement without `until_ms` for that server only.
+- A statement ends at its `until_ms`, which is never later than the end of the
+  sign-in, at most 30 days (`session/chain.rs:44`). An open page signs a new
+  one. So a rule that reads another server stops when its creator opens no page
+  for 30 days, and then waits for a sign-in. The owner said that automated work
+  should not have to wait for that. The alternative is no end date at the server
+  that holds the person's Home, and a list there on which the person ends it.
+  Then change 9 stores a statement without `until_ms` and `space` for that
+  server only, and a rule also reaches a space that is new to it.
 - The calling space commits first, and a refusal by the other space does not
   take back the rest. The pattern gets the outcome as a value and decides what
   its list shows. Otherwise change 2 stores the caller's writes with the calls,
@@ -105,12 +106,13 @@ struct CarriedSession {
 }
 ```
 
-The receiver checks that `at` is its own key, that the connection has proved the
-key `through` (the session's key if there is none), and that every delegation
-names `signed_in` and ends no earlier than `until_ms`. It then opens an ordinary
-session with the person's own role. If the bakery's page reads a third server,
-`through` is the bakery's server. Without `through`, a page opens a session at
-another server itself (plan 12, change 6).
+The receiver checks that `at` is its own key, that `space` is the space that is
+opened, that the connection has proved the key `through` (the session's key if
+there is none), and that every delegation names `signed_in` and ends no earlier
+than `until_ms`. It then opens an ordinary session with the person's own role.
+If the bakery's page reads a third server, `through` is the bakery's server.
+Without `through`, a page opens a session at another server itself (plan 12,
+change 6).
 
 **What was pressed.** The statement is no evidence of a press. A press on the
 caller's page counts for that page and is not forwarded. An act that changes who
@@ -157,7 +159,7 @@ change 6 of plan 13.
 | --- | --- | --- | --- | --- |
 | 1. One test, five places | Change 6 of plan 13 | +120 | It is the test | nothing |
 | 2. Several calls, and calls with writes | Change 4a of plan 5; signed acts: change 2 of plan 10 | +600, −250 | `support/cross_space_verbs.rs`: two boards and a write, the second refuses; a restart after each step; the same event twice; after stops at random, each call has one receipt; a person without access to the second board learns only "not found"; an act for one space is refused in another | "Order" fills both lists |
-| 3. Calls that no open page makes | 2 | +350, −200 | A waiting call by an agent runs after a restart, and is refused if the delegation was revoked; a rule calls a board once | A reminder reaches the family list |
+| 3. Calls that no open page makes | 2 | +350, −200 | A waiting call by an agent runs after a restart, and is refused if the delegation was revoked; a waiting call continues when only the calling space opens, when only the called one does, and when that one is a Home; a rule calls a board once | A reminder reaches the family list |
 | 4. References and vectors as arguments | 2 | +300, −80 | A reference that returns equals the original; a person without access to the target sees "not found" there | A page can be shared by a button |
 | 5. Files | 2, the release of plan 3 | +450, −120 | Ana posts a photo from Home to a group, and Ben, who has no access to that Home, sees it; a photo that is not released is refused | Attaching works |
 | 6. The statement and the decision | The ruling below, changes 1 to 4 of plan 2; the router, in another repository, changes first | +400, −300 | `peer_protocol.rs`: another receiver, presenter or space, an ended statement and a changed byte are refused with equal bytes; an owner has an owner's role | nothing yet |
@@ -177,8 +179,9 @@ change 6 of plan 13.
    `calls.rs:71`), so a refused text is not lost.
 3. `outgoing` accepts every `Input`. A rule's call runs as the creator of its
    instance, and a merge sends the calls of a branch. `Call` stores the signed
-   `open`, and `receive_call` verifies its delegations again. Remove `makers`
-   and `limited`.
+   `open`, and `receive_call` verifies its delegations again. Opening either
+   space, for whatever reason, continues the calls that wait there. Remove
+   `makers` and `limited`.
 4. A translation replaces `portable`: a handle becomes `ExternalInstance`, and
    in its own space a handle again. A reference to a row stays "not supported
    yet", because it names a relation of the caller's plan.

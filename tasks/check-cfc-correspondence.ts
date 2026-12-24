@@ -19,8 +19,8 @@ const RUST_DECISIONS = /^runtime\/core\/kernel\/src\/decisions\/.*\.rs$/;
 
 /**
  * The most `SPEC-PENDING` markers the governed files may hold at once. It
- * leaves room for one marker for each specs pull request that states a ruling
- * and has not merged.
+ * counts markers and not specs pull requests, because one pull request can have
+ * several marked sites.
  */
 export const SPEC_PENDING_BUDGET = 60;
 
