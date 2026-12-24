@@ -837,9 +837,12 @@ impl BrowserCore {
                     }
                     let replay = replay.map(|run| run.changes);
                     let event = &self.pending[index];
+                    // A prediction keeps its own values, whose labels can say
+                    // more than those that the server returned.
+                    let predicted = event.confirmed_mixed.is_none() && !event.edits.is_empty();
                     if let Some(result) = returned
                         .get(&settlement.id)
-                        .filter(|result| result.plan == event.plan)
+                        .filter(|result| !predicted && result.plan == event.plan)
                     {
                         let mut edits = replay.unwrap_or_else(|| event.edits.clone());
                         self.replace_session(index, result, &mut edits);
