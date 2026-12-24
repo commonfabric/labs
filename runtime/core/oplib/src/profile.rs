@@ -144,7 +144,7 @@ const MAIL: Shape = Record(&[
     Array(&Record(&[Bytes, TEXT_FIELD, TEXT_FIELD, String])),
     ADDRESSES,
     ADDRESSES,
-    OptionalField(&Number),
+    TEXT_FIELD,
     ADDRESSES,
     Array(&Record(&[String, String])),
     TEXT_FIELD,

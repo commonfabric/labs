@@ -657,6 +657,7 @@ attachments. Mail services give the whole message as base64:
 ```tsx
 // Shown as a compiled pattern.
 import {
+  decode,
   type Default,
   handler,
   htmlToMarkdown,
@@ -669,18 +670,19 @@ interface Letter {
   from: string;
   subject: string;
   text: string;
-  received?: number;
+  sent?: Temporal.Instant;
 }
 
 type State = { letters: Default<Letter[], []> };
 
 const receive = handler<{ raw: string }, State>(({ raw }, s) => {
   const mail = parseMail(Uint8Array.fromBase64(raw, { alphabet: "base64url" }));
+  const sent = decode<Temporal.Instant>(mail.date ?? "");
   s.letters.push({
     from: mail.from[0]?.address ?? "",
     subject: mail.subject ?? "",
     text: mail.html ? htmlToMarkdown(mail.html) : mail.text ?? "",
-    received: mail.date,
+    sent: sent.status === "fulfilled" ? sent.value : undefined,
   });
 });
 

@@ -1927,8 +1927,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
   subject, identifiers, text, HTML and attachments. It accepts any bytes and has
   no options.
   - `headers` lists each header in the order of the message, with its lines
-    joined and its encoded words decoded. `subject`, `date` and `messageId` come
-    from the first header of that name that can be read. The address lists and
+    joined and its encoded words decoded. `subject` and `date` are the first
+    header of that name, and `messageId` comes from the first one that can be read. The address lists and
     the lists of identifiers collect every header of their name. A text from a
     header has a space in place of each control character, such as a line break
     in an encoded word.
@@ -1937,8 +1937,8 @@ declarations. Compiling a pattern requires no TypeScript type check.
   - An address list holds the members of each group without the group's name,
     which ends in a colon where a semicolon ends the group. Its addresses are
     written as in the message, and comments are left out.
-  - `date` is the number of milliseconds since 1970. An unknown name of a time
-    zone counts as UTC.
+  - `date` is the text of its header. `decode<Temporal.Instant>` reads the time
+    in it (LANG-167).
   - `text` and `html` join the parts of their type that are neither attached nor
     named, in their order. Their lines end in a line feed, and a paragraph that
     the sender split over several lines stays split. Every other part is

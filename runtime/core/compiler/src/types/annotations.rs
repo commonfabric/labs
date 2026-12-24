@@ -1187,7 +1187,7 @@ impl<'a> Checker<'a, '_> {
                         ("cc", addresses.clone()),
                         ("bcc", addresses),
                         ("subject", T::String.optional()),
-                        ("date", T::Number.optional()),
+                        ("date", T::String.optional()),
                         ("messageId", T::String.optional()),
                         ("inReplyTo", T::String.array()),
                         ("references", T::String.array()),

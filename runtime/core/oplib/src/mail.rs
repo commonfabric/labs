@@ -47,8 +47,7 @@ struct Mail {
     cc: Vec<Address>,
     bcc: Vec<Address>,
     subject: Option<String>,
-    /// Milliseconds since 1970.
-    date: Option<i64>,
+    date: Option<String>,
     message_id: Option<String>,
     in_reply_to: Vec<String>,
     references: Vec<String>,
@@ -169,7 +168,7 @@ impl Mail {
             Some(Data::Array(attachments.collect())),
             addresses(self.bcc),
             addresses(self.cc),
-            self.date.map(|date| Data::number(date as f64)),
+            self.date.map(|date| string(&date)),
             addresses(self.from),
             Some(Data::Array(headers.collect())),
             html,
@@ -256,10 +255,7 @@ impl Reader<'_> {
             if is("subject") && mail.subject.is_none() {
                 mail.subject = Some(decoded.clone());
             } else if is("date") && mail.date.is_none() {
-                mail.date = date(&plain(&header.value));
-                if mail.date.is_none() {
-                    mail.problems.add("The date could not be read.");
-                }
+                mail.date = Some(decoded.clone());
             } else if is("message-id") && mail.message_id.is_none() {
                 mail.message_id = identifier(&header.value, &mut mail.problems);
             } else if let Some(list) = match () {
@@ -1003,90 +999,6 @@ fn after_comment(text: &[u8]) -> Option<&[u8]> {
         depth == 0
     })?;
     Some(&text[end + 1..])
-}
-
-/// Reads the date of RFC 5322 with its older forms, in milliseconds since 1970.
-fn date(value: &str) -> Option<i64> {
-    let mut depth = 0_usize;
-    let visible = value.replace(
-        |c| {
-            let comment = depth > 0 || c == '(';
-            match c {
-                '(' => depth += 1,
-                ')' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            comment || c == ','
-        },
-        " ",
-    );
-    let mut words = visible.split_ascii_whitespace().peekable();
-    words.next_if(|word| word.starts_with(|c: char| c.is_ascii_alphabetic()));
-    let day = number(words.next()?, 1..=31)?;
-    let month = words.next()?.get(..3)?.to_ascii_lowercase();
-    let month = "janfebmaraprmayjunjulaugsepoctnovdec".find(&month)?;
-    let month = (month % 3 == 0).then_some(month as i64 / 3 + 1)?;
-    let word = words.next()?;
-    let year = match (word.len(), number(word, 0..=9999)?) {
-        (2, year @ 0..50) => year + 2000,
-        (2 | 3, year) => year + 1900,
-        (_, year) => year,
-    };
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days = [
-        31,
-        28 + i64::from(leap),
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    if year < 1900 || day > days[month as usize - 1] {
-        return None;
-    }
-    let mut time = words.next()?.split(':');
-    let hour = number(time.next()?, 0..=23)?;
-    let minute = number(time.next()?, 0..=59)?;
-    let second = time.next().map_or(Some(0), |word| number(word, 0..=60))?;
-    let zone = words.next().unwrap_or("").to_ascii_uppercase();
-    // Some senders write `GMT+0100`.
-    let zone = zone.strip_prefix("GMT").unwrap_or(&zone);
-    let zone = match zone {
-        zone if zone.starts_with(['+', '-']) => {
-            let digits = number(&zone[1..], 0..=9999)?;
-            let minutes = digits / 100 * 60 + digits % 100;
-            if zone.starts_with('-') {
-                -minutes
-            } else {
-                minutes
-            }
-        }
-        "EDT" => -4 * 60,
-        "EST" | "CDT" => -5 * 60,
-        "CST" | "MDT" => -6 * 60,
-        "MST" | "PDT" => -7 * 60,
-        "PST" => -8 * 60,
-        // An unknown name says nothing about the difference to UTC.
-        _ => 0,
-    };
-    let before = days[..month as usize - 1].iter().sum::<i64>();
-    let past = year - 1;
-    let years = past * 365 + past / 4 - past / 100 + past / 400;
-    let days = years + before + day - 1 - 719_162;
-    Some((((days * 24 + hour) * 60 + minute - zone) * 60 + second) * 1000)
-}
-
-/// Reads a word of digits alone.
-fn number(word: &str, range: std::ops::RangeInclusive<i64>) -> Option<i64> {
-    let digits = word.len() <= 4 && word.bytes().all(|byte| byte.is_ascii_digit());
-    let value = word.parse().ok().filter(|_| digits)?;
-    range.contains(&value).then_some(value)
 }
 
 #[cfg(test)]
@@ -1921,34 +1833,6 @@ mod tests {
             attached += mail["attachments"].as_array().unwrap().len();
         }
         assert!(attached > 100, "{attached}");
-    }
-
-    #[test]
-    fn dates() {
-        for (text, expected) in [
-            (
-                "Tue, 1 Dec 2026 10:00:00 +0100 (CET)",
-                Some(1_796_115_600_000),
-            ),
-            ("1 Jan 1970 00:00 GMT", Some(0)),
-            ("Thu, 29 Feb 2024 23:59:60 -0000", Some(1_709_251_200_000)),
-            ("Fri,21 Nov 97 09:55:06 -0600", Some(880_127_706_000)),
-            ("21 (a (b)) November 1997 09:55 EST", Some(880_124_100_000)),
-            ("21 Nov 1997 09:55 est", Some(880_124_100_000)),
-            ("1 Jan 1970 01:00 GMT+0100", Some(0)),
-            ("31 Dec 1969 23:59:59 Z", Some(-1000)),
-            ("soon", None),
-            ("29 Feb 2023 00:00 Z", None),
-            ("32 Jan 2023 00:00 Z", None),
-            ("1 anf 2023 00:00 Z", None),
-            ("1 Jan 2023", None),
-            ("1 Jan 2023 24:00 Z", None),
-            ("1 Jan 2023 00:00 +x", None),
-            ("1 \u{e9}\u{e9}n 2023 00:00 +0000", None),
-            ("", None),
-        ] {
-            assert_eq!(date(text), expected, "{text}");
-        }
     }
 
     /// Whether each word could be read is the third.

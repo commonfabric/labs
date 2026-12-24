@@ -319,8 +319,8 @@ export interface Mail {
   cc: MailAddress[];
   bcc: MailAddress[];
   subject?: string;
-  /** The time in the `Date` header, in milliseconds since 1970. */
-  date?: number;
+  /** The `Date` header. `decode<Temporal.Instant>` reads the time in it. */
+  date?: string;
   messageId?: string;
   inReplyTo: string[];
   references: string[];

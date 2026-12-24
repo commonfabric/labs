@@ -42,7 +42,7 @@
           }
         ],
         "subject": "Lunch",
-        "date": 1796115600000,
+        "date": "Tue, 1 Dec 2026 10:00:00 +0100",
         "messageId": "one@example.com",
         "text": "Hello Bob,\nsee you at noon.\n"
       }
@@ -447,25 +447,13 @@
       }
     },
     {
-      "about": "a date with an obsolete form",
+      "about": "a date as it is written, over two lines",
       "inputs": [
-        "Date: Fri, 21 Nov 97 09:55:06 EST\r\n\r\n"
+        "Date: Fri, 21 Nov 97\r\n 09:55:06 EST (a day)\r\nDate: later\r\n\r\n"
       ],
       "output": {
-        "date": 880124106000,
+        "date": "Fri, 21 Nov 97 09:55:06 EST (a day)",
         "text": ""
-      }
-    },
-    {
-      "about": "a date that is none",
-      "inputs": [
-        "Date: yesterday\r\n\r\nx"
-      ],
-      "output": {
-        "text": "x",
-        "problems": [
-          "The date could not be read."
-        ]
       }
     },
     {
