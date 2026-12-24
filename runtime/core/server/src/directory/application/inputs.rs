@@ -30,8 +30,8 @@ fn invalid() -> AdminError {
     ReasonClass::Invalid.into()
 }
 
-/// Tells a label that the inputs cannot have, which is refused with `class`, from
-/// a failure of the store.
+/// Refuses, with `class`, inputs whose label cannot be recorded. A failure to read
+/// or write the database stays an error.
 fn refusal(class: ReasonClass) -> impl Fn(commonfabric_core_store::labels::Error) -> AdminError {
     use commonfabric_core_store::{binding, labels::Error};
     move |error| match error {
