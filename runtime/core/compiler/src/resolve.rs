@@ -495,6 +495,22 @@ impl<'a> Graph<'a, '_> {
             .unwrap_or_else(|| "default".into())
     }
 
+    /// Starts a call of a helper. From here on, the types in the body of a
+    /// generic function are those of a call with these parameter types.
+    pub fn enter(
+        &mut self,
+        key: &Key,
+        parameters: &Rc<Vec<Ty>>,
+        file: &str,
+        call: Span,
+    ) -> Result<()> {
+        let work = self
+            .facts
+            .select(key, parameters)
+            .ok_or_else(|| self.error(file, call, "PLAN-14", "missing checked type arguments"))?;
+        self.budget.charge(file, work)
+    }
+
     pub fn checked(&self, file: &str, span: Span) -> Result<&Ty> {
         self.facts
             .expressions
