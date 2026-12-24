@@ -14789,14 +14789,14 @@ export const Board=pattern((s:PatternState<State>)=>({n:s.n,add:add(s)}));"#;
         let watcher = r#"
 import {pattern,handler,once,agent,type PatternState,type Default,type InstanceRef,type PerUser} from "@commonfabric/pattern-language";
 type Board=InstanceRef<{n:number}>;
-interface State {board?:Board; other?:Board; list:Default<{to:Board}[],[]>; own:PerUser<Default<{to:Board}[],[]>>; ran:Default<boolean,false>}
+interface State {board?:Board; other?:Board; list:Default<{to:Board}[],[]>; own:PerUser<Default<{to:Board}[],[]>>}
 const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
 const refer=handler<{board:Board},State>(({board},s)=>{s.other=board;});
 const append=handler<{board:Board},State>(({board},s)=>{s.list.push({to:board});});
 const keep=handler<{board:Board},State>(({board},s)=>{s.own.push({to:board});});
 const note=handler<{n:number},State>((_,s)=>{
  const to=s.list.at(0)?.to??s.own.at(0)?.to;
- s.ran=to===undefined||to.n===0;
+ return to===undefined||to.n===0;
 });
 export const Watcher=pattern((s:PatternState<State>)=>{
  const {board}=s;
@@ -14879,10 +14879,10 @@ export const Watcher=pattern((s:PatternState<State>)=>{
             for (agent, (runs, marker)) in runs.iter_mut().zip(markers).enumerate() {
                 for row in read.snapshot().scan_relation(marker)? {
                     // The handler of an agent makes a request, and the other
-                    // one has no error to report.
+                    // one returns what it has read.
                     let ran = match (&row.fields[&5], &row.fields[&11]) {
                         (Value::Bytes(request), _) if agent == 1 => !request.is_empty(),
-                        (_, Value::Record(output)) => !output.contains_key(&0),
+                        (_, Value::Record(output)) => output.get(&2) == Some(&Value::Bool(true)),
                         _ => false,
                     };
                     assert!(ran, "{row:?}");
