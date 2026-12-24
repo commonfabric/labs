@@ -1602,6 +1602,53 @@ fn adding_a_required_field_needs_an_empty_relation() {
 }
 
 #[test]
+fn a_stored_field_can_become_optional_and_not_required_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let with = |optional| {
+        let mut plan = plan();
+        let mut added = field(0, StorageClass::Column);
+        added.ty.optional = optional;
+        let fields = &mut plan.relations.get_mut(&RELATION.relation).unwrap().fields;
+        fields.insert(FieldId(80), added);
+        plan
+    };
+    let mut store = Store::open(dir.path().join("optional")).unwrap();
+    store.install_plan(&with(false)).unwrap();
+    let mut kept = row(1, GRANTED);
+    kept.fields.insert(80, Value::number(7.0));
+    kept.field_labels.insert(80, GRANTED);
+    store.write(|tx| tx.upsert(RELATION, &kept)).unwrap();
+    let without = row(2, GRANTED);
+    assert!(matches!(
+        store.write(|tx| tx.upsert(RELATION, &without)),
+        Err(Error::Format("Row is missing a required top-level field"))
+    ));
+
+    store.install_plan(&with(true)).unwrap();
+    store.check_layout(&with(true)).unwrap();
+    store.write(|tx| tx.upsert(RELATION, &without)).unwrap();
+    let rows = |store: &Store| {
+        let mut rows = store
+            .reader()
+            .unwrap()
+            .read(|snapshot| snapshot.window(RELATION, window(ORDERED)))
+            .unwrap();
+        rows.sort_by_key(|row| row.id);
+        rows
+    };
+    let mut expected = vec![kept, without];
+    expected.sort_by_key(|row| row.id);
+    assert_eq!(rows(&store), expected);
+    assert!(matches!(
+        store.install_plan(&with(false)),
+        Err(Error::Format(
+            "Removing fields or changing their semantic type requires a lifecycle migration"
+        ))
+    ));
+    assert_eq!(rows(&store), expected);
+}
+
+#[test]
 fn reinstall_after_reopen_rejects_a_changed_field_path() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("field-path");

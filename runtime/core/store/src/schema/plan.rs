@@ -185,8 +185,13 @@ impl Field {
         self.path.is_none() && !self.shape.optional
     }
 
-    pub(crate) fn same_type(&self, other: &Self) -> bool {
-        self.shape == other.shape && self.collaborative == other.collaborative
+    /// Whether every value stored under `previous` is a value of this field.
+    /// A required field can become optional, because each row then has more
+    /// than the new layout asks for.
+    pub(crate) fn keeps_values_of(&self, previous: &Self) -> bool {
+        self.shape.ty == previous.shape.ty
+            && (self.shape.optional || !previous.shape.optional)
+            && self.collaborative == previous.collaborative
     }
 
     pub(crate) fn accepts(&self, value: &Value) -> bool {

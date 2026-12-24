@@ -1429,9 +1429,12 @@ impl Lower<'_, '_> {
                 // DATA-43 and VIEW-77 keep Members in the interface relation.
                 // A singleton that also holds ordinary fields has no stored
                 // scalar in the member collection's slot.
+                // DATA-93 stores nothing for a wish, so its slot in the row
+                // of the ordinary fields stays empty too.
                 let optional = matches!(f.ty, Ty::Optional(_))
                     || (row.collection.is_none()
-                        && matches!(&f.ty, Ty::Array(element, _) if matches!(&**element,Ty::Instance(_))));
+                        && (wish(f).is_some()
+                            || matches!(&f.ty, Ty::Array(element, _) if matches!(&**element,Ty::Instance(_)))));
                 let storage = if attribute_present(f) {
                     if matches!(&f.ty,Ty::Optional(t) if matches!(**t,Ty::Text)) {
                         return Err(Error::error(
@@ -1664,6 +1667,13 @@ impl Lower<'_, '_> {
                         TypeDef::Reference {
                             kind: RefKind::Members { .. },
                         } => def.ty.ty,
+                        // A required wish refuses its reader. It is never read
+                        // as absent, although its slot is optional.
+                        _ if wish(&row.fields[name]).is_some()
+                            && !matches!(row.fields[name].ty, Ty::Optional(_)) =>
+                        {
+                            def.ty.ty
+                        }
                         _ => self.read_type(&def.ty),
                     };
                     // The entry reads a stored handle through its owning

@@ -4003,6 +4003,25 @@ export const App=pattern((s:PatternState<Input>)=>({
     );
 }
 
+/// DATA-93. The row leaves room for the wish and does not ask for a value. The
+/// pattern still reads a string and not an optional one.
+#[test]
+fn the_row_beside_a_required_wish_needs_no_value_for_it() {
+    let (_, plan) = accepted(&request(
+        r#"
+import {handler,pattern,UI,isReady,type Default,type PatternState,type Wish} from "@commonfabric/pattern-language";
+interface Input { x:Wish<string,"space","fruit">; seen:Default<string,""> }
+const note = handler<{},Pick<Input,"seen">>((_,s)=>{ s.seen = "noted"; });
+export const App=pattern((s:PatternState<Input>)=>({ note:note(s),
+[UI]:<p>{isReady(s.x)?s.x:"waiting"}{s.seen}</p>}));"#,
+    ));
+    let wish = plan.inputs.values().find(|i| i.wish.is_some()).unwrap();
+    assert_eq!(plan.types[wish.ty.0 as usize], TypeDef::String);
+    let fields = plan.relations.values().flat_map(|r| r.fields.values());
+    let required = fields.filter(|f| !f.ty.optional).collect::<Vec<_>>();
+    assert!(required.iter().all(|f| f.default.is_some()), "{required:?}");
+}
+
 #[test]
 fn t_lang_23_guarded_collection_count() {
     let (_, plan) = accepted(&request(
