@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 
 type RowId = [u8; 32];
 /// The rank of a group's first row, where the group first occurs, and the
-/// group. The second part is absent until a group of the same rank asks for
-/// it, because finding it reads the whole group.
+/// group. Finding the second part reads the whole group. It is absent until a
+/// read finds another group of the same rank among its rows.
 type Order = (Vec<u8>, Option<Occurrence>, Vec<u8>);
 const WALK_MULTIPLE: usize = 8;
 
@@ -37,7 +37,7 @@ struct Derived {
     classes: Vec<u32>,
     expiry: Option<i64>,
     order: BTreeMap<Order, RowId>,
-    by_group: BTreeMap<Vec<u8>, Order>,
+    by_group: BTreeMap<Vec<u8>, (Vec<u8>, Option<Occurrence>)>,
     witnesses: BTreeMap<RowId, Vec<u8>>,
 }
 
@@ -50,16 +50,19 @@ impl Derived {
         if self.by_group.len() > count.saturating_mul(4).min(MAX_GROUPS) {
             return false;
         }
-        let order_bytes = |(rank, place, group): &Order| {
-            let place = place.as_ref().map_or(0, |(_, bytes, _)| bytes.capacity());
-            rank.capacity() + place + group.capacity()
+        let order_bytes = |rank: &Vec<u8>, place: &Option<Occurrence>| {
+            rank.capacity() + place.as_ref().map_or(0, |(_, bytes, _)| bytes.capacity())
         };
         let bytes = self.classes.capacity() * size_of::<u32>()
-            + self.order.keys().map(order_bytes).sum::<usize>()
+            + self
+                .order
+                .keys()
+                .map(|(rank, place, group)| order_bytes(rank, place) + group.capacity())
+                .sum::<usize>()
             + self
                 .by_group
                 .iter()
-                .map(|(key, order)| key.capacity() + order_bytes(order))
+                .map(|(group, (rank, place))| order_bytes(rank, place) + group.capacity())
                 .sum::<usize>()
             + self.witnesses.values().map(Vec::capacity).sum::<usize>();
         bytes <= MAX_KEY_BYTES
@@ -70,16 +73,23 @@ impl Derived {
         if let Some(place) = &order.1 {
             self.witnesses.insert(place.2, order.2.clone());
         }
-        self.by_group.insert(order.2.clone(), order.clone());
+        self.by_group
+            .insert(order.2.clone(), (order.0.clone(), order.1.clone()));
         self.order.insert(order, id);
     }
 
     fn remove(&mut self, group: &[u8]) -> Option<(Order, RowId)> {
-        let order = self.by_group.remove(group)?;
+        let (rank, place) = self.by_group.remove(group)?;
+        let order = (rank, place, group.to_vec());
         let id = self.order.remove(&order)?;
-        self.witnesses.remove(&id);
-        if let Some(place) = &order.1 {
-            self.witnesses.remove(&place.2);
+        for witness in [Some(id), order.1.as_ref().map(|place| place.2)]
+            .into_iter()
+            .flatten()
+        {
+            // A row that moved to another group can already stand for that one.
+            if self.witnesses.get(&witness).is_some_and(|g| g == group) {
+                self.witnesses.remove(&witness);
+            }
         }
         Some((order, id))
     }
@@ -218,7 +228,7 @@ impl Read<'_> {
         state.remove(&group);
         if let Some(first) = self.first(&group)? {
             let id = first.position.2;
-            // Without a rank, the first entry of a group is its first row.
+            // Without a rank, a group first occurs at its first row.
             let place = first.rank.is_empty().then_some(first.position);
             let rank = if self.indexes.grouped == self.indexes.ordered {
                 vec![]

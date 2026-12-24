@@ -1121,7 +1121,8 @@ fn t_view_26_dominant_group_builds_once_and_decodes_only_the_window() {
     assert_eq!(rows[0].id, replacement.id);
     assert_eq!(&rows[1].id[..8], &10050u64.to_be_bytes());
 
-    // A new first row of the large group reads only the head of the group.
+    // After a new first row arrives in the large group, a read takes only the
+    // head of the group.
     let mut arrival = ordered_row(&indexes, 10_051, 30_000.);
     arrival.fields.insert(KEY.0, Value::number(51.));
     commit(&mut store, key, arrival.id, Some(arrival.clone()));
@@ -1136,10 +1137,24 @@ fn t_view_26_dominant_group_builds_once_and_decodes_only_the_window() {
         work.combined_builds == 0 && work.rows_read < 100,
         "{work:?}"
     );
+
+    // The first row of one group becomes the first row of another one, and is
+    // then deleted.
+    arrival.fields.insert(KEY.0, Value::number(1.));
+    for (row, first) in [(Some(arrival.clone()), arrival.id), (None, replacement.id)] {
+        commit(&mut store, key, arrival.id, row);
+        let rows = connection
+            .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows[0].id, first);
+        assert_eq!(&rows[1].id[..8], &10050u64.to_be_bytes());
+    }
 }
 
-#[test]
-fn t_view_26_first_rows_with_many_ties_equal_a_recomputation() {
+/// Compares the first row of each group with a plain recomputation after
+/// random commits, where the rank of a row is one of `ranks` values.
+fn check_first_rows(ranks: u64) -> [u64; 2] {
     const GROUPS: u64 = 10;
     let (mut store, key, _labels) = ordered_fixture();
     let indexes = store.indexes(key).unwrap();
@@ -1152,8 +1167,8 @@ fn t_view_26_first_rows_with_many_ties_equal_a_recomputation() {
         }),
         ..window()
     };
-    // These keep the order of the groups and update it.
-    let held = [3, 50].map(|count| (count, query(count, Default::default())));
+    // Reads of either size keep one order of the groups and update it.
+    let demand = commonfabric_core_exec::eval::indexed::groups::Demand::default();
     let mut seed = 1_u64;
     let mut random = |below: u64| {
         seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
@@ -1171,16 +1186,21 @@ fn t_view_26_first_rows_with_many_ties_equal_a_recomputation() {
                 commit(&mut store, key, id, None);
             }
         } else {
-            let (rank, occurrence, group) = (random(4), random(1 << 20), random(GROUPS));
+            let (rank, occurrence, group) = (random(ranks), random(1 << 20), random(GROUPS));
             let mut row = ordered_row(&indexes, n, rank as f64);
             row.occurrence = Some(occurrence.to_be_bytes().to_vec());
             row.fields.insert(KEY.0, Value::number(group as f64));
-            row.labels.existence = (n % 2) as u32;
+            let label = random(2) as u32;
+            row.labels.existence = label;
             for class in row.visibility.values_mut() {
-                *class = (n % 2) as u32;
+                *class = label;
             }
             commit(&mut store, key, row.id, Some(row));
             present.insert(n, (rank, occurrence, group));
+        }
+        // Some reads follow several commits.
+        if random(3) == 0 {
+            continue;
         }
         let mut groups = BTreeMap::<u64, Vec<(std::cmp::Reverse<u64>, u64, u64)>>::new();
         for (&n, &(rank, occurrence, group)) in &present {
@@ -1196,32 +1216,38 @@ fn t_view_26_first_rows_with_many_ties_equal_a_recomputation() {
             })
             .collect();
         expected.sort();
-        for (count, held) in &held {
-            for (kind, query) in [held, &query(*count, Default::default())]
-                .into_iter()
-                .enumerate()
-            {
+        for count in [3, 7] {
+            for (kind, demand) in [demand.clone(), Default::default()].into_iter().enumerate() {
                 connection.take_work();
                 let found: Vec<_> = connection
-                    .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+                    .read(|s| query(count, demand).seek(s, key, &[1; 32], 42, &[], |_| true))
                     .unwrap()
                     .unwrap()
                     .into_iter()
                     .map(|row| u64::from_be_bytes(row.id[..8].try_into().unwrap()))
                     .collect();
-                let expected = expected.iter().take(*count as usize);
+                let expected = expected.iter().take(count as usize);
                 let expected: Vec<_> = expected.map(|&(_, _, winner)| winner).collect();
-                assert_eq!(found, expected, "step {step}, {count} rows");
+                assert_eq!(found, expected, "{ranks} ranks, step {step}, {count} rows");
                 builds[kind] += connection.take_work().combined_builds;
             }
         }
     }
-    // A read without a kept order builds one when the walk finds too little.
-    let [held, fresh] = builds;
-    assert!(
-        0 < held && held < 10 && 100 < fresh && fresh < 800,
-        "{held}, {fresh}"
-    );
+    builds
+}
+
+#[test]
+fn t_view_26_first_rows_equal_a_recomputation_after_random_commits() {
+    // With few ranks, most first rows are equal. With many, few are.
+    for ranks in [4, 40] {
+        // A read without a kept order builds one when its walk finds too few
+        // groups. A kept order is rarely built again.
+        let [held, fresh] = check_first_rows(ranks);
+        assert!(
+            0 < held && 2 * held < fresh,
+            "{ranks} ranks: {held}, {fresh}"
+        );
+    }
 }
 
 /// Walks the groups of 2,000 rows from key to key, where `group` names the
