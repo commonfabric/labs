@@ -13,7 +13,10 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_protocol::MAX_SESSION_VALUES;
-use commonfabric_core_store::image;
+use commonfabric_core_store::{
+    image,
+    schema::projection::{AllocationCause, Place},
+};
 
 use crate::{
     Core, Error, Result, reply,
@@ -931,16 +934,13 @@ fn literal_tag(read: &mut Reader<'_>, depth: usize, tag: u8) -> Result<Literal> 
     })
 }
 
-type Causes =
-    PlanTable<commonfabric_core_ir::identity::Id, commonfabric_core_exec::client::AllocationCause>;
+type Causes = PlanTable<commonfabric_core_ir::identity::Id, AllocationCause>;
 
-fn cause(
-    write: &mut Writer,
-    cause: &commonfabric_core_exec::client::AllocationCause,
-) -> Result<()> {
+fn cause(write: &mut Writer, cause: &AllocationCause) -> Result<()> {
+    let made = &cause.creation;
     blob_out(write, &cause.event)?;
-    write.bytes(&cause.site.0)?;
-    write.u64(cause.ordinal)
+    write.bytes(&made.site.0)?;
+    write.u64(Place::join(made.place, made.ordinal))
 }
 
 fn row_target(
@@ -1248,26 +1248,61 @@ pub fn event_arguments(
     bytes: &[u8],
     label: &commonfabric_core_kernel::TimedLabel,
 ) -> Option<Datum> {
-    Core::resolved_arguments(bytes, label, &BTreeMap::new())
+    Core::resolved_arguments(bytes, label, &NewRows::default())
 }
 
-type Allocations = BTreeMap<(Vec<u8>, SiteId, u64), [u8; 32]>;
+/// The one row that an event created in each place, or none for several.
+type Places = BTreeMap<(SiteId, Place), Option<[u8; 32]>>;
+
+/// The rows that earlier events of a session created, for the later events that
+/// name them. A name holds the place where the session predicted the row, and
+/// reaches no row that the server's run created in another place (CLIENT-46).
+#[derive(Default)]
+pub struct NewRows {
+    events: BTreeMap<Vec<u8>, Places>,
+    missed: std::cell::Cell<bool>,
+}
+
+impl NewRows {
+    /// Adds the rows that the outcome of `event` lists.
+    pub fn insert(&mut self, event: &[u8], minted: Vec<outcome::Minted>) {
+        let rows = self.events.entry(event.to_vec()).or_default();
+        for row in minted {
+            if let Some(place) = row.place {
+                rows.entry((SiteId(row.site), place))
+                    // Nothing tells two rows of one place apart.
+                    .and_modify(|id| *id = None)
+                    .or_insert(Some(row.id));
+            }
+        }
+    }
+
+    pub fn get(&self, cause: &AllocationCause) -> Option<[u8; 32]> {
+        let rows = self.events.get(&cause.event)?;
+        let made = &cause.creation;
+        let id = made.place.and_then(|place| *rows.get(&(made.site, place))?);
+        if id.is_none() {
+            self.missed.set(true);
+        }
+        id
+    }
+
+    /// Whether a name stood for a row that its event did not create in the place.
+    pub fn missed(&self) -> bool {
+        self.missed.get()
+    }
+}
+
 type SessionValues = BTreeMap<(commonfabric_core_exec::RowKey, FieldId), Datum>;
 
-struct Inputs<'a>(&'a Allocations, bool);
+struct Inputs<'a>(&'a NewRows, bool);
 
 impl Inputs<'_> {
     fn row(&self, read: &mut Reader, tag: u8) -> Result<commonfabric_core_exec::RowKey> {
         let relation = RelationId(read.u32()?);
         let id = match tag {
             10 => read.fixed()?,
-            20 => {
-                let cause = read_cause(read)?;
-                *self
-                    .0
-                    .get(&(cause.event, cause.site, cause.ordinal))
-                    .ok_or(Error::Arguments)?
-            }
+            20 => self.0.get(&read_cause(read)?).ok_or(Error::Arguments)?,
             _ => return Err(Error::Encoding),
         };
         Ok(commonfabric_core_exec::RowKey {
@@ -1364,9 +1399,7 @@ impl Core {
         event_message(event).ok()
     }
 
-    pub fn allocation_cause(
-        bytes: &[u8],
-    ) -> Option<commonfabric_core_exec::client::AllocationCause> {
+    pub fn allocation_cause(bytes: &[u8]) -> Option<AllocationCause> {
         allocation_cause(bytes)
     }
 
@@ -1374,9 +1407,9 @@ impl Core {
     pub fn resolved_arguments(
         bytes: &[u8],
         label: &commonfabric_core_kernel::TimedLabel,
-        allocations: &Allocations,
+        created: &NewRows,
     ) -> Option<Datum> {
-        Self::decode_arguments(bytes, label, allocations, false)
+        Self::decode_arguments(bytes, label, created, false)
     }
 
     /// Preserves untrusted receipts for a host that provides upload admission.
@@ -1384,17 +1417,17 @@ impl Core {
         bytes: &[u8],
         label: &commonfabric_core_kernel::TimedLabel,
     ) -> Option<Datum> {
-        Self::decode_arguments(bytes, label, &BTreeMap::new(), true)
+        Self::decode_arguments(bytes, label, &NewRows::default(), true)
     }
 
     fn decode_arguments(
         bytes: &[u8],
         label: &commonfabric_core_kernel::TimedLabel,
-        allocations: &Allocations,
+        created: &NewRows,
         uploads: bool,
     ) -> Option<Datum> {
         let mut read = Reader::payload(bytes);
-        let value = Inputs(allocations, uploads)
+        let value = Inputs(created, uploads)
             .fields_value(&mut read, 0, label)
             .ok()?;
         read.finish().ok()?;
@@ -1405,14 +1438,14 @@ impl Core {
     pub fn session_inputs(
         bytes: &[u8],
         label: &commonfabric_core_kernel::TimedLabel,
-        allocations: &Allocations,
+        created: &NewRows,
     ) -> Option<SessionValues> {
         let mut fields = BTreeMap::new();
         if bytes.is_empty() {
             return Some(fields);
         }
         let mut read = Reader::payload(bytes);
-        let inputs = Inputs(allocations, false);
+        let inputs = Inputs(created, false);
         for _ in 0..read.count(MAX_ITEMS, 42).ok()? {
             let tag = read.byte().ok()?;
             let row = inputs.row(&mut read, tag).ok()?;
@@ -1630,15 +1663,50 @@ mod tests {
     }
 
     #[test]
+    fn a_name_finds_the_one_row_of_its_place_whatever_its_ordinal() {
+        use commonfabric_core_exec::client::Creation;
+        let [here, there, shared] = [1, 2, 3].map(|n| Some(Place::new([n; 32])));
+        let minted = |ordinal, place| outcome::Minted {
+            site: [7; 32],
+            ordinal,
+            place,
+            id: [ordinal as u8; 32],
+        };
+        let mut rows = NewRows::default();
+        let list = [here, there, shared, shared, None];
+        rows.insert(&[4], (0..).zip(list).map(|(n, p)| minted(n, p)).collect());
+        let cause = |event, ordinal, place| AllocationCause {
+            event: vec![event],
+            creation: Creation {
+                site: SiteId([7; 32]),
+                ordinal,
+                place,
+            },
+        };
+        assert_eq!(rows.get(&cause(4, 0, there)), Some([1; 32]));
+        // The message does not list this event among its dependencies.
+        assert_eq!(rows.get(&cause(5, 0, here)), None);
+        assert!(!rows.missed());
+        for (ordinal, place) in [(2, shared), (4, None), (0, Some(Place::new([9; 32])))] {
+            rows.missed.set(false);
+            assert_eq!(rows.get(&cause(4, ordinal, place)), None);
+            assert!(rows.missed(), "{ordinal}");
+        }
+    }
+
+    #[test]
     fn outbound_provisional_owner_and_nested_reference_use_the_same_cause() {
-        use commonfabric_core_exec::{Reference, RowKey, client::AllocationCause};
+        use commonfabric_core_exec::{Reference, RowKey, client::Creation};
         let provisional = [0x55; 32];
         let id = id_from_bytes(&provisional);
         let site = SiteId([0x77; 32]);
         let cause = AllocationCause {
             event: vec![0x44],
-            site,
-            ordinal: 7,
+            creation: Creation {
+                site,
+                ordinal: 7,
+                place: Some(Place::new([0xee; 32])),
+            },
         };
         let reference = Value::Reference(Reference::Row(RowKey {
             relation: RelationId(9),
@@ -1669,7 +1737,8 @@ mod tests {
         assert!(!bytes.windows(32).any(|bytes| bytes == provisional));
         let mut expected = vec![1, 0, 0, 0, 0x44];
         expected.extend(site.0);
-        expected.extend(7u64.to_le_bytes());
+        // The low bits hold the ordinal, and the place has the others.
+        expected.extend([7, 0, 0, 0xee, 0xee, 0xee, 0xee, 0xee]);
         assert_eq!(
             bytes
                 .windows(expected.len())

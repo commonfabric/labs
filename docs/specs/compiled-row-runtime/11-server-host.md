@@ -263,14 +263,16 @@ what the server's own process relies on.
   bundle of a release that came from another server.
 - **SERVER-51.** Both modes run the same compiler on the same bytes and
   return the same bytes (PLAN-3). For an isolated compile, the server
-  starts the executable returned by `std::env::current_exe()` at its hidden
-  `compile-worker` entry point. This keeps both entry points on one build
-  of `cf`. The child reads the bundle and options from its standard
-  input and writes the result to its standard output, each in the encoding
-  the `abi` crate defines. It is started with an empty environment and
-  with no open file or socket apart from those two, and on the platforms
-  the server is deployed on the operating system denies it the file
-  system and the network.
+  starts its own program at its hidden `compile-worker` entry point.
+  This keeps both entry points on one build of `cf`. On Linux the server
+  starts `/proc/self/exe`, which names the running program even after
+  its file has been replaced or removed. Elsewhere it starts the path
+  returned by `std::env::current_exe()`. The child reads the bundle and
+  options from its standard input and writes the result to its standard
+  output, each in the encoding the `abi` crate defines. It is started
+  with an empty environment and with no open file or socket apart from
+  those two, and on the platforms the server is deployed on the
+  operating system denies it the file system and the network.
 - **SERVER-52.** The server checks a bundle's sizes against the limits of
   PLAN-94 before it queues the compile. In the isolated mode the server
   also sets the child a memory limit and a deadline, in processor time and

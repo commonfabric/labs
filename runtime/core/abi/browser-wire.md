@@ -442,12 +442,15 @@ command carries the uniform reason. Value tags are 0 undefined, 1 Boolean byte,
 | 29        | Event argument with a 32-byte target space and a 32-byte instance ID       |
 
 A row target is a confirmed reference (10) or a provisional reference (20). An
-allocation cause carries an event identifier blob, a 32-byte site and a u64
-ordinal at that site. A provisional owning row uses that cause as the contents
-of its identity blob. A confirmed owning row uses 32 bytes. A committed
-outcome's allocation blob is empty or a list of 32-byte site, u64 ordinal and
-32-byte confirmed identity triples. The enclosing outcome names the event.
-Reconciliation matches site and ordinal independently of list order.
+allocation cause carries an event identifier blob, a 32-byte site and a u64. The
+u64 holds the place of the row (CLIENT-46) in bits 24 to 62 with bit 63 set, and
+the ordinal at that site below them. It is the ordinal alone for a row without a
+place. A provisional owning row uses that cause as the contents of its identity
+blob. A confirmed owning row uses 32 bytes. A committed outcome's allocation
+blob is empty or a list of 32-byte site, u64 ordinal and 32-byte confirmed
+identity triples. The enclosing outcome names the event. Reconciliation matches
+site and ordinal independently of list order. The server finds a named row by
+event, site and place, and does not compare the ordinal beside the place.
 
 The [TypeScript codec](browser-codec.ts) implements `HostCoreCodec` for these
 bytes.
