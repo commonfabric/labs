@@ -340,13 +340,18 @@ fn provider_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBi
             std::iter::once(&link.field)
                 .chain(edge.binding.fields.values())
                 .all(|&f| {
-                    let id = FieldId(f);
+                    let field = FieldId(f);
+                    let scope = own_scope(new, id, field);
                     a.fields
-                        .get(&id)
-                        .zip(b.fields.get(&id))
+                        .get(&field)
+                        .zip(b.fields.get(&field))
                         .is_some_and(|(x, y)| {
                             x.storage == y.storage && field_fits(old, &x.ty, new, &y.ty)
                         })
+                        // A link gives every reader one value, so it cannot follow a
+                        // field that gets a value for each of them. A link to a field
+                        // that already had them does not stop other updates.
+                        && (scope.is_none() || scope == own_scope(old, id, field))
                 })
         }
         Source::Query { query_id, .. } => {
@@ -434,6 +439,12 @@ fn load_plan(
         }
     }
     Ok(true)
+}
+
+/// Returns the scope of a field that has another one than its row.
+fn own_scope(plan: &PlanSchema<'_>, relation: RelationId, field: FieldId) -> Option<Scope> {
+    let column = FieldUse { relation, field };
+    plan.interface.field_scopes.get(&column).copied()
 }
 
 fn field_fits(old: &PlanSchema<'_>, a: &FieldType, new: &PlanSchema<'_>, b: &FieldType) -> bool {
@@ -626,12 +637,16 @@ fn handle_fits(
                 && actual.scope == expected.scope
                 && expected.kind == actual.kind
                 && expected.fields.len() == actual.fields.len()
-                && expected.fields.iter().all(|(id, field)| {
-                    actual.fields.get(id).is_some_and(|column| {
-                        field.storage == column.storage
-                            && accepts_field(reader, &field.ty, provider, &column.ty)
-                            && accepts_field(provider, &column.ty, reader, &field.ty)
-                    })
+                && expected.fields.iter().all(|(&field, declared)| {
+                    // The child reads the field in the scope of its own plan. A
+                    // child whose plan already differs does not stop other updates.
+                    let scope = own_scope(provider, *id, field);
+                    actual.fields.get(&field).is_some_and(|column| {
+                        declared.storage == column.storage
+                            && accepts_field(reader, &declared.ty, provider, &column.ty)
+                            && accepts_field(provider, &column.ty, reader, &declared.ty)
+                    }) && (scope == own_scope(reader, *id, field)
+                        || scope == own_scope(bound, *id, field))
                 });
         }
         (Source::Instance(t), RefKind::Instance { interface }) if t.interface == interface.0 => {
