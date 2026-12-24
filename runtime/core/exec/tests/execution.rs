@@ -8284,6 +8284,9 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/arrays.rs"]
+mod arrays;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/failures.rs"]
 mod failures;
 #[cfg(not(target_arch = "wasm32"))]
@@ -8292,6 +8295,3 @@ mod row_events;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/row_labels.rs"]
 mod row_labels;
-#[cfg(not(target_arch = "wasm32"))]
-#[path = "execution/arrays.rs"]
-mod arrays;
