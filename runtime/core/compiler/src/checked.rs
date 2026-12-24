@@ -55,6 +55,8 @@ pub enum Input {
     /// A scan may visit no rows. The order can affect the selected slot.
     Membership,
     Order,
+    /// What the passes of a loop before the one on this path read.
+    EarlierPasses,
     State(String),
     Event(Option<String>),
     Context(Option<String>),
