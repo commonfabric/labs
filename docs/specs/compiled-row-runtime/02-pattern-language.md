@@ -1361,12 +1361,13 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   an effect's does (LANG-65): pending, then the verb's result, or an error
   that holds a refusal's reason, and a refused event is not sent again. The
   error carries the label of what the refusal depends on (LABEL-32), as the
-  result carries that of what the verb returned. A call whose verb returned
-  nothing has neither a result nor an error, and `pending` is then false. A
-  call that names no type for its result reads `true` once its event ran, or,
-  if the verb returns a boolean, what it returned. That `true` carries only
-  the label of what decided that the handler ran to its end. A row of a list
-  that cannot be evaluated does not hold back
+  result carries that of what the verb returned. If the verb returned nothing,
+  a call that names a type for its result has neither a result nor an error,
+  and `pending` is false. A call that names no type reads `true` once its event
+  ran. For a verb whose result is a boolean it reads that boolean instead, and
+  no result where the verb returned none. That `true` carries only the label of
+  what decided that the handler ran to its end. A row of a list that cannot be
+  evaluated does not hold back
   the events of the other rows where each callback reads only its own row
   ([VIEW-110](07-queries-views-and-rules.md#rules)). An event that reads a
   session-scope or a presence field is a compile error (CLIENT-56). So is

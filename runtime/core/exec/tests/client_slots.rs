@@ -310,7 +310,7 @@ fn absent_optional_member_labels_the_record_and_preserves_following_fields() {
 /// A present one is encoded the same with and without `Some`, also in a list.
 #[test]
 fn a_result_that_can_be_missing_is_encoded_as_its_value_or_as_none() {
-    use commonfabric_core_exec::Datum;
+    use commonfabric_core_exec::{Datum, Refusal};
     use commonfabric_core_ir::plan::{TypeDef, TypeId};
     use commonfabric_core_kernel::LabelDictionary;
     use commonfabric_core_store::schema::Value as Stored;
