@@ -254,8 +254,9 @@ A relation is in one of three scopes, as
 - **DATA-23.** A space-scope relation has one partition. A user-scope
   relation has one partition per user. A session-scope relation has one
   partition per session.
-  A person's fields in the user scope read as their declared defaults until
-  a handler of that person writes one of them (LANG-14). That holds for
+  A person's fields in the user scope read as their declared defaults, or as
+  the values bound to their inputs (LIFE-11), until a handler of that person
+  writes one of them (LANG-14). That holds for
   everyone who may read the instance, also for a person who is let in while
   the server holds the space open. Reading them stores nothing.
 - **DATA-24.** Session-scope rows are held by the client and are not written

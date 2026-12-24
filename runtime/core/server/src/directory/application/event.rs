@@ -1935,7 +1935,12 @@ impl Live {
         {
             return None;
         }
-        installed.ui = Some(Ui::load(self.core.store(), &installed.plan, instance)?);
+        installed.ui = Some(Ui::load(
+            self.core.store(),
+            &installed.plan,
+            installed.hash,
+            instance,
+        )?);
         let handler = HandlerId(message.handler);
         if !crate::exec_core::is_refresh(message) && !installed.plan.handlers.get(&handler)?.bound {
             return None;
@@ -3832,6 +3837,8 @@ impl Execution<'_> {
             && run.changes.iter().all(|entry| matches!(&entry.change,
                 Change::Set(key,field,_) if plan.relations[&key.relation].scope == Scope::PerSpace
                     && plan.interface.field_scopes.get(&FieldUse {relation:key.relation, field:*field}) == Some(&Scope::PerSession)));
+        let singletons: std::collections::BTreeSet<_> =
+            policy.inputs.values().map(|f| f.relation).collect();
         let mut indexes = BTreeMap::new();
         for k in changed {
             if borrowed.contains(&k.relation) {
@@ -3851,7 +3858,11 @@ impl Execution<'_> {
                 Scope::PerSession => return Err(ReasonClass::Policy),
             };
             let id = *k.id.as_bytes();
-            let owner = if configured {
+            // A row of a configured collection or of a person's state carries
+            // the author. Shared state belongs to the instance, as the row
+            // that setup seeds does.
+            let shared = def.scope == Scope::PerSpace && singletons.contains(&k.relation);
+            let owner = if configured && !shared {
                 actor.0
             } else {
                 owner(instance, actor.0, def.scope)
@@ -5332,8 +5343,10 @@ impl super::Worker {
             {
                 return Err(ReasonClass::Policy.into());
             }
-            installed.ui =
-                Some(Ui::load(store, &installed.plan, instance).ok_or(ReasonClass::NotFound)?);
+            installed.ui = Some(
+                Ui::load(store, &installed.plan, installed.hash, instance)
+                    .ok_or(ReasonClass::NotFound)?,
+            );
             (handler, Role::Owner)
         } else {
             verb_access(peer, verb, &installed.plan, None).ok_or(ReasonClass::Policy)?
