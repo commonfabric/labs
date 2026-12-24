@@ -528,7 +528,17 @@ async fn an_offer_gives_the_version_that_the_space_runs() {
         };
         lock = PlanLock::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
     };
+    // A page of another source is open meanwhile, and the supplier is gone.
+    let n = room.next();
+    let host = pattern(&mut room.owner, room.space, &format!("{TYPES}{HOST}"), n).await;
+    let n = room.next();
+    let chats = ["left", "right"].map(|name| (name, Value::Ref(app.1)));
+    let page = instance(&mut room.owner, room.space, &host, n, &chats).await;
+    let (mut tab, render) = Tab::open(&room.server, "both chats", page, &host).await;
+    assert_eq!(times(&render, "Reds"), 2);
+    room.remove(sender).await;
     save(&mut room, &next, 1).await;
+    tab.follow("both chats", vec!["Team "]).await;
     assert_eq!(room.page(&["one", "Team ", "Reds"]).await, [1; 3]);
     room.open("one").await;
     assert_eq!(room.export("titles", &["The Reds"]).await, [1]);

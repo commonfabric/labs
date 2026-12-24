@@ -20,6 +20,7 @@ pub(super) struct Windows {
     branch: Option<u64>,
     /// The stored pattern references of each instance on the page.
     origins: BTreeMap<[u8; 32], pattern::Origins>,
+    patterns: pattern::Patterns,
     /// The position in the space at which the page is read.
     pub position: u64,
     assets: BTreeMap<PlanHash, std::sync::Arc<PlanAssets>>,
@@ -197,7 +198,7 @@ impl mounts::Source for DirectoryWindows<'_> {
             // The page is read again when one of these changes, also while the
             // reference cannot be used.
             self.windows.dependencies.extend(origin.instances());
-            return origin.program.clone();
+            return self.windows.patterns.find(self.live, origin);
         }
         self.windows.dependencies.insert(id);
         let source = self

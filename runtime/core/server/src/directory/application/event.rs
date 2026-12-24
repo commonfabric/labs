@@ -3420,7 +3420,6 @@ impl Execution<'_> {
                     bindings: bindings.clone(),
                     site,
                     supplier: Id::from_bytes(instance),
-                    program: origin.part(site).map(std::sync::Arc::new),
                     digest: None,
                 };
                 origins.add(&forwarded.plan.sub_plans, brought, labels)

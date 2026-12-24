@@ -1967,7 +1967,7 @@ impl Execution<'_> {
             world.append_positions = append_positions.into_iter().collect();
             let mut origins = pattern::Origins::default();
             for item in patterns {
-                item.restore(self.live?, plan, &mut world, &mut origins, &store, labels)?;
+                item.restore(plan, &mut world, &mut origins, &store, labels)?;
             }
             inputs::attach(plan, &policy, &mut world)?;
             if installed.branch.is_none() {

@@ -2,7 +2,7 @@
 //! caller cannot supply an intern slot or a number of a reference.
 
 use super::*;
-use crate::protocol::ReasonClass;
+use crate::{exec_core::composition::Declaration, http::PlanAssets, protocol::ReasonClass};
 use commonfabric_core_exec::{Datum, Reference, RowKey, Value};
 use commonfabric_core_ir::identity::SiteId;
 use commonfabric_core_store::{
@@ -11,7 +11,7 @@ use commonfabric_core_store::{
     schema::Value as Stored,
 };
 use compose::Program;
-use std::sync::Arc;
+use std::{collections::btree_map::Entry, sync::Arc};
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Configuration {
@@ -131,10 +131,6 @@ pub(super) struct Origin {
     /// The place in the supplier's plan that names the pattern.
     pub site: SubPlanUseId,
     pub supplier: Id,
-    /// The pattern in the version that the space runs (DATA-78). Absent if the
-    /// reference cannot be used now. Its value stays readable and comparable
-    /// then.
-    pub program: Option<Arc<Program>>,
     /// The stored form. Absent if an event has just brought the reference.
     pub digest: Option<[u8; 32]>,
 }
@@ -185,7 +181,10 @@ impl Origin {
 /// its author is not enough: one place there can give several references with
 /// other inputs, and two authors can use one number.
 #[derive(Default)]
-pub(super) struct Origins(BTreeMap<SubPlanUseId, Origin>);
+pub(super) struct Origins {
+    known: BTreeMap<SubPlanUseId, Origin>,
+    stored: BTreeMap<[u8; 32], SubPlanUseId>,
+}
 
 impl Origins {
     /// Adds a reference and returns its number, which is none of the numbers `own`
@@ -200,10 +199,12 @@ impl Origins {
         loop {
             let number = origin.number(attempt, labels);
             attempt += 1;
-            match self.0.get(&number) {
+            match self.known.get(&number) {
                 Some(known) if known.same(&origin) => return number,
                 None if !own.contains_key(&number) => {
-                    self.0.insert(number, origin);
+                    self.stored
+                        .extend(origin.digest.map(|digest| (digest, number)));
+                    self.known.insert(number, origin);
                     return number;
                 }
                 _ => {}
@@ -213,13 +214,7 @@ impl Origins {
 
     /// Finds a reference. The patterns of the world's own plan have none.
     pub(super) fn get(&self, number: SubPlanUseId) -> Option<&Origin> {
-        self.0.get(&number)
-    }
-
-    fn stored(&self, digest: &[u8; 32]) -> Option<SubPlanUseId> {
-        let mut stored = self.0.iter();
-        let (&number, _) = stored.find(|(_, origin)| origin.digest.as_ref() == Some(digest))?;
-        Some(number)
+        self.known.get(&number)
     }
 }
 
@@ -287,50 +282,85 @@ pub(super) fn extract(
     Some(result)
 }
 
-/// Finds the pattern of a reference in the version of the author's source that the
-/// space runs. Finds none if the reference cannot be used now: the source no longer
-/// has the pattern, or a bound instance does not give what it needs. Both can have
-/// changed since (DATA-78, XSPACE-37).
-fn program(live: &Live, reference: &PatternReference) -> Option<Program> {
-    let store = live.core.store();
-    let assets = |hash| live.application.assets(store, hash).ok();
-    let (lineage, bound) = (LineageId(reference.lineage), PlanHash(reference.hash));
-    let lock = live.core.lineage_lock(lineage).ok()??;
-    let running = live.core.running(lineage)?.plan_hash;
-    let source = assets(running)?;
-    let program = if source.entries.contains_key(&bound) {
-        Program::installed(source, bound, &lock)?
-    } else {
-        Program::installed(assets(bound)?, bound, &lock)?.version(source, running)?
-    };
-    let pattern = program.declaration();
-    for (&input, binding) in &reference.inputs {
-        let Source::Instance(edge) = &binding.source else {
-            return None;
+/// The patterns that references name, in the version of their source that the
+/// space runs (DATA-78). A read looks up a source and a pattern once, and only for
+/// a reference that it applies.
+#[derive(Default)]
+pub(super) struct Patterns {
+    sources: BTreeMap<LineageId, Option<Program>>,
+    patterns: BTreeMap<(LineageId, PlanHash), Option<Arc<Program>>>,
+    /// The plans of the bound instances.
+    providers: BTreeMap<PlanHash, Option<Arc<PlanAssets>>>,
+}
+
+impl Patterns {
+    /// Finds none if the reference cannot be used now: the source no longer has the
+    /// pattern, or a bound instance does not give what it needs. Both can have
+    /// changed since the reference was made (DATA-78, XSPACE-37).
+    pub(super) fn find(&mut self, live: &Live, origin: &Origin) -> Option<Arc<Program>> {
+        let program = match self.patterns.entry((origin.lineage, origin.hash)) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(entry) => {
+                let source = self.sources.entry(origin.lineage);
+                let source = source.or_insert_with(|| running(live, origin.lineage));
+                let found = source.as_ref().and_then(|source| {
+                    source.with(origin.hash).or_else(|| {
+                        let assets = &live.application;
+                        let earlier = assets.assets(live.core.store(), origin.hash).ok()?;
+                        source.successor(&earlier.entries.get(&origin.hash)?.installed.verified())
+                    })
+                });
+                entry.insert(found.map(Arc::new))
+            }
         };
-        let input = pattern.contract_input(ExportFieldId(input)).ok()?;
+        let program = program.clone()?;
+        let mut bound = origin.bindings.iter();
+        bound
+            .all(|(&input, value)| self.fits(live, &program.declaration(), input, value))
+            .then_some(program)
+    }
+
+    /// Whether a bound instance is there and gives what the pattern needs.
+    fn fits(&mut self, live: &Live, pattern: &Declaration, input: InputId, value: &Datum) -> bool {
+        let Value::Reference(Reference::Handle(id)) = *value.value else {
+            return false;
+        };
+        let Ok(input) = pattern.contract_input(ExportFieldId(input.0)) else {
+            return false;
+        };
         let TypeDef::Reference {
             kind: RefKind::Instance { interface },
         } = pattern.plan.types[pattern.plan.inputs[&input].ty.0 as usize]
         else {
-            return None;
+            return false;
         };
-        let id = Id::from_bytes(edge.instance);
-        let provider = store.read(|s| s.instance(id)).ok()??.plan;
-        let assets = assets(provider)?;
-        let provider = assets.entries.get(&provider)?.installed.verified();
-        if !live.core.live_instance(id) || !pattern.plan.accepts_mount(interface, &provider) {
-            return None;
-        }
+        let store = live.core.store();
+        let Ok(Some(instance)) = store.read(|s| s.instance(id)) else {
+            return false;
+        };
+        let assets = self.providers.entry(instance.plan);
+        let assets = assets.or_insert_with(|| live.application.assets(store, instance.plan).ok());
+        let provider = assets.as_ref().and_then(|a| a.entries.get(&instance.plan));
+        live.core.live_instance(id)
+            && provider.is_some_and(|provider| {
+                let provider = provider.installed.verified();
+                pattern.plan.accepts_mount(interface, &provider)
+            })
     }
-    Some(program)
+}
+
+/// The source of a lineage in the version that the space runs.
+fn running(live: &Live, lineage: LineageId) -> Option<Program> {
+    let hash = live.core.running(lineage)?.plan_hash;
+    let lock = live.core.lineage_lock(lineage).ok()??;
+    let assets = live.application.assets(live.core.store(), hash).ok()?;
+    Program::installed(assets, hash, &lock)
 }
 
 impl Loaded {
     /// Puts the reference into its row, whether or not it can be used.
     pub(super) fn restore(
         self,
-        live: &Live,
         plan: &ExecutablePlan,
         world: &mut World,
         origins: &mut Origins,
@@ -341,8 +371,8 @@ impl Loaded {
         let Some(row) = world.rows.get_mut(&self.row) else {
             return Some(());
         };
-        let use_id = match origins.stored(&self.digest) {
-            Some(number) => number,
+        let use_id = match origins.stored.get(&self.digest) {
+            Some(&number) => number,
             None => {
                 let mut bindings = BTreeMap::new();
                 for (&input, binding) in &self.reference.inputs {
@@ -362,7 +392,6 @@ impl Loaded {
                     bindings,
                     site: self.site,
                     supplier: self.supplier,
-                    program: program(live, &self.reference).map(Arc::new),
                     digest: Some(self.digest),
                 };
                 origins.add(&plan.sub_plans, origin, labels)
@@ -412,7 +441,6 @@ mod tests {
                 hash: PlanHash([7; 32]),
                 bindings: [(InputId(0), Datum::new(handle, label.clone()))].into(),
                 supplier: Id::from_bytes([1; 32]),
-                program: None,
                 digest: None,
             }
         };
@@ -425,7 +453,7 @@ mod tests {
             let number = origins.add(&none, other, &labels);
             assert_ne!(number, first);
         }
-        assert_eq!(origins.0.len(), 4);
+        assert_eq!(origins.known.len(), 4);
         assert_eq!(origins.add(&none, origin(9, 1, &ada), &labels), first);
 
         // A world that uses the number for a pattern of its own chooses another.

@@ -579,7 +579,7 @@ impl Program {
     }
 
     /// The program of another pattern of the same source.
-    fn with(&self, hash: PlanHash) -> Option<Self> {
+    pub(super) fn with(&self, hash: PlanHash) -> Option<Self> {
         let plan = self.assets.entries.get(&hash)?.installed.verified();
         let name = declaration_name(plan.executable(), &self.lock)?.to_owned();
         Some(Self {
@@ -590,24 +590,18 @@ impl Program {
         })
     }
 
-    /// Finds this pattern by its name among those that another version of its
-    /// source links. `root` is the plan of that source, which it cannot link.
-    pub(super) fn version(&self, source: Arc<PlanAssets>, root: PlanHash) -> Option<Self> {
-        let plan = self.declaration().plan;
-        let name = exported_name(plan.executable(), &self.lock)?;
-        let lineage = plan.header.lineage;
-        let (&hash, _) = source.entries.iter().find(|&(&hash, asset)| {
+    /// Finds the pattern of this source that had the plan `earlier` in another
+    /// version of it. A source cannot link its own plan.
+    pub(super) fn successor(&self, earlier: &VerifiedPlan) -> Option<Self> {
+        let lineage = self.declaration().plan.header.lineage;
+        let name = exported_name(earlier.executable(), &self.lock)?;
+        let (&hash, _) = self.assets.entries.iter().find(|&(&hash, asset)| {
             let plan = asset.installed.verified();
-            hash != root
+            hash != self.hash
                 && plan.header.lineage == lineage
                 && exported_name(plan.executable(), &self.lock) == Some(name)
         })?;
-        Some(Self {
-            hash,
-            lock: self.lock.clone(),
-            name: name.to_owned(),
-            assets: source,
-        })
+        self.with(hash)
     }
 
     pub(crate) fn input_name(&self, id: InputId) -> Option<&str> {
@@ -3001,7 +2995,8 @@ pub(super) fn capture(
     };
     let origin = origins.get(*use_id).ok_or("Unknown configuration")?;
     let host = Program::load(live, installed).ok_or("Missing host")?;
-    let child = origin.program.as_ref().ok_or("Unavailable configuration")?;
+    let child = pattern::Patterns::default().find(live, origin);
+    let child = child.ok_or("Unavailable configuration")?;
     let child = child.declaration();
     let mut endpoints = BTreeMap::new();
     for v in bindings.values() {
