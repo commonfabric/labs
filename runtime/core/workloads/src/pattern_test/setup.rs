@@ -574,7 +574,6 @@ fn save(
                 compiler_version: "commonfabric-core-compiler",
                 lock: &lock,
                 previous_lock: None,
-                recompiled: None,
                 consumers: &[],
                 diagnostics: vec![],
             })
