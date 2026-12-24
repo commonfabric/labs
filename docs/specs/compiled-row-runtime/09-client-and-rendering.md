@@ -97,7 +97,17 @@ dedicated worker.
 - **CLIENT-10.** Changes that follow from a person's own gesture are applied
   when the core returns them, and are not held for the next frame. Changes
   that come from the server are collected and applied once per frame, or
-  before a gesture where CLIENT-11 requires it.
+  before a gesture where CLIENT-11 requires it. If a view gets a new
+  baseline after a person made a gesture on it, or before the page has
+  painted that baseline, the gesture takes effect as long as its element
+  still stands for the same row and view. It uses the values that the page
+  showed. New baselines of other views do not matter. Otherwise, for example
+  because the conditional part around the element closed, the client refuses
+  the gesture for lack of evidence and tells the person that the action
+  changed. It also refuses a gesture that two new baselines of its
+  view overtook, because it keeps only one earlier page, and a gesture that
+  carries evidence, because the evidence names a delivery that the page no
+  longer shows (CLIENT-65).
 - **CLIENT-11.** A text field's editing state stays in its component. A handle
   carries the field's value in and out under the component's debounce. A
   value that arrives from the core does not replace text a person is
@@ -293,7 +303,8 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
 - **CLIENT-16.** The outcome of an event and the delta that holds its writes
   arrive in one `frame`. The client removes the pending event and applies its
   confirmed writes in one step, so no row is counted twice and none is
-  missing between the two.
+  missing between the two. While another space that the page reads is in
+  use, the outcome comes first and the delta follows.
 - **CLIENT-17.** The client event identifier is the retry key of
   [Store and commit](06-store-and-commit.md#events). Independent cores on
   one session use distinct subscription identifiers in their event
@@ -379,7 +390,7 @@ states what a committed outcome and a refusal carry:
 | Committed | The event's handler ran and its batch is durable | Removes the pending event and applies its confirmed writes, in the one step of CLIENT-16 |
 | Refused | A handler, a label check, or an earlier refusal in its dependencies stopped it | Removes the pending event and its dependents and shows the reason (CLIENT-48) |
 | `fault` | The core faulted on the event, as [Server host](11-server-host.md#faults) describes. The outcome names no cause. | As for a refusal, with a reason that says only that the action failed. It does not send the event again. |
-| `busy` | The space's queue is full, or the principal is over the bound of LABEL-59. The outcome says when to retry. | Keeps the pending event and its prediction, and sends it again as CLIENT-24 describes |
+| `busy` | The space's queue is full, the principal is over the bound of LABEL-59, or the event reads another space, such as the viewer's home, that is in use or cannot be read at the moment (SERVER-21). An event that waits for a copy from another server follows XSPACE-66. The outcome says when to retry. | Keeps the pending event and its prediction, and sends it again as CLIENT-24 describes |
 | `plan-changed` | The space moved to a new plan and the verb no longer accepts the event's arguments or runs through another handler (CALL-8), as [Lifecycle and migration](13-lifecycle-and-migration.md) describes | Removes the pending event and its dependents, and loads the new plan as CLIENT-26 describes |
 
 - **CLIENT-24.** After a `busy` outcome the client waits the stated time and
@@ -400,11 +411,12 @@ states what a committed outcome and a refusal carry:
   its waiting events as fit into these 32 beside the messages that close its
   views. Events beyond that are lost with the page.
 - **CLIENT-25.** A `subscribe` or a `window` can also be answered `busy`
-  when a space is over its memory budget. The client keeps what it shows,
-  marks the view as loading, and asks again after the stated time. A `busy`
-  that names the `subscribe` of an open view ends that view, for example
-  because its space moves to another server. The client then subscribes again
-  in the same way.
+  when a space is over its memory budget, or when a space that the view
+  reads, such as the viewer's home, is in use or cannot be read at the
+  moment. The client keeps what it shows, marks the view as loading, and
+  asks again after the stated time. A `busy` that names the `subscribe` of
+  an open view ends that view, for example because its space moves to
+  another server. The client then subscribes again in the same way.
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
   naming the plans it holds, and the `first` message carries the new plan.
   Views whose template hash changed are mounted again. The client does not
@@ -582,8 +594,12 @@ the only source of confirmed state.
   the pending events after it. A pending event is never carried forward as a
   stored copy of the rows it once produced.
 - **CLIENT-46.** A row a prediction creates has a provisional identifier
-  that is local to the session, because a client cannot mint the identifier
-  the server will (DATA-19). A later event names such a row by its cause
+  that is local to the page, because a client cannot mint the identifier
+  the server will (DATA-19). The same holds for a row that the client
+  computes for a view, such as a group or a join. These rows keep their
+  identifiers when a reconnection starts a new session, so their elements
+  stay on the page. When another person signs in, the page starts with new
+  identifiers. A later event names a predicted row by its cause
   within client event _e_: the allocation site and the ordinal at that
   site (DATA-17). The outcome of _e_ lists the identifiers the server
   minted, each with its site and ordinal, and the core rekeys the rows
@@ -782,15 +798,18 @@ server's durable store (DATA-24).
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
   event is refused, so a refused send returns the draft. If the person has
-  changed the same field since, the later change stays. A client that does
-  not predict the handler can lack stored rows that it reads, and its own
-  run could then write another value or none. For such a handler the
-  committed outcome comes with the values that the server's run wrote to
-  session-scope fields, and the client makes those final in place of its
-  own. A value carries the confidentiality that it has on the server and no
-  integrity, since the client cannot vouch for it in a later event. The
-  client's own run stays in force for changes to a session-scope list, and
-  for the fields too where nothing is returned:
+  changed the same field since, the later change stays. A client can lack
+  stored rows that the handler reads, and its own run could then write
+  another value or none. The committed outcome therefore comes with the
+  values that the server's run wrote to session-scope fields, and the client
+  makes those final in place of its own. This also holds for a handler that
+  the client may predict, since the server does not know which rows the
+  client had. The values come with the outcome also when the rows of the page
+  follow later because another space is in use. A value carries the
+  confidentiality that it has on the server and no integrity, since the
+  client cannot vouch for it in a later event. The client's own run stays
+  in force for changes to a session-scope list, and for the fields too where
+  nothing is returned:
   - The person may not read one of the values on this page, or a later event
     could not restore its confidentiality from the declaration of the field.
   - An outcome policy or the label of the instance can hide the outcome
@@ -798,7 +817,8 @@ server's durable store (DATA-24).
   - One of the values is a pattern reference or names a row of a session-scope
     list, whose rows the client's run creates.
   - The handler belongs to a parent pattern and an embedded child calls it.
-  - The outcome reaches the client without the rows of its frame, or from
+  - The event is on a branch.
+  - The outcome reaches the client without the deltas of its frame, or from
     the receipt of an earlier run.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a
