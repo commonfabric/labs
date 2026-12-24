@@ -2,9 +2,9 @@
 //!
 //! A view that reads the date or a time bucket changes at the end of the period
 //! with no write (T-VIEW-20). A demanded request with a freshness interval is
-//! issued again in the same way (EFFECT-27). Each release records the last
-//! second of the periods that it read. A space keeps one timer, for the
-//! earliest of these seconds.
+//! issued again in the same way (EFFECT-27), and a row that expires leaves its
+//! views. Each release records the last second of the periods and the rows that
+//! it read. A space keeps one timer, for the earliest of these seconds.
 
 use super::{SpaceId, application::ProviderExpiry, create::Shared};
 use std::{
@@ -83,9 +83,9 @@ impl Shared {
             // not start a second one. The refresh sets the next timer, which
             // must not cancel this task.
             let mut timers = self.view_timers.lock().expect("view timers");
-            if !timers
+            if timers
                 .get(&id)
-                .is_some_and(|(_, timer)| timer.id() == tokio::task::id())
+                .is_none_or(|(_, timer)| timer.id() != tokio::task::id())
             {
                 return;
             }

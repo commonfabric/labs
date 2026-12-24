@@ -4235,6 +4235,7 @@ impl Shared {
                 |m, names| {
                     let p = live.instance_plan(peer, m.instance, branch)?;
                     let mut d = p.describe(m, access, peer, &live.core, names)?;
+                    d.system = super::system::standalone(p.hash);
                     for e in &mut d.exports {
                         if e.callable.is_some() {
                             e.needs_person |= self.policy.reviewed_actions.iter().any(|s| {
@@ -12268,6 +12269,68 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         ));
     }
 
+    /// EFFECT-54. A deployment can configure another verb of the same plan as
+    /// reviewed. Its gesture still signs a nonce from the server.
+    #[test]
+    fn only_a_decision_on_a_proposal_names_the_view_that_shows_it() {
+        use crate::directory::{Surface, system};
+        let [approve, ..] = system::decisions();
+        assert!(system::decision_view(&approve).is_some());
+        let propose = Surface {
+            verb: system::PROPOSALS.verb("propose"),
+            ..approve
+        };
+        assert_eq!(system::decision_view(&propose), None);
+    }
+
+    /// CLIENT-90. The check of the evidence refuses such a session by itself,
+    /// also where an earlier rule refuses the call.
+    #[tokio::test]
+    async fn a_session_that_acts_for_a_person_confirms_no_decision() -> HostResult<()> {
+        use crate::directory::{gesture::verify_gesture, system};
+        use commonfabric_core_exec::cfc;
+        use commonfabric_core_kernel::{LabelDictionary, trusted::Refusal};
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let policy = super::super::CreationPolicy {
+            reviewed_actions: system::decisions().into(),
+            ..Default::default()
+        };
+        let plan = system::PROPOSALS.hash();
+        let handler = system::PROPOSALS.verb("approve");
+        let surface = policy.surface(plan, handler, None).unwrap();
+        let mut event = setter_message(1, "proposal");
+        event.handler = handler;
+        event.plan = Some(plan.0);
+        event.evidence = Some(vec![1]);
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path().join("space.sqlite"))?;
+        for (case, expected) in [
+            (AuthorityCase::Direct, Refusal::Binding),
+            (AuthorityCase::Delegate, Refusal::Session),
+        ] {
+            let (_lease, peer, _output) = connect_writer(&host, case);
+            let mut session = cfc::Session::authenticated(
+                "".into(),
+                LabelDictionary::new().public(),
+                cfc::Access::default().clearances(0, Default::default()).0,
+                vec![],
+                vec![],
+                0,
+            );
+            let refused = verify_gesture(
+                &mut store.reader()?,
+                &peer,
+                &event,
+                Some(&surface),
+                &mut session,
+                None,
+                None,
+            );
+            assert_eq!(refused.err(), Some(expected));
+        }
+        Ok(())
+    }
+
     #[test]
     fn only_one_committed_ui_event_releases_deltas_without_a_tick() -> HostResult<()> {
         use crate::lifecycle::interaction::Evidence;
@@ -16333,6 +16396,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             generation: 1,
             position: 1,
             stages: Default::default(),
+            compared: Default::default(),
             consumers: vec![],
             engine: None,
             subscribers: Default::default(),

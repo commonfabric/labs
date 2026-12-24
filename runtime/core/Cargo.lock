@@ -472,6 +472,7 @@ dependencies = [
  "commonfabric-core-reference",
  "commonfabric-core-store",
  "commonfabric-core-verify",
+ "rusqlite",
  "serde_json",
 ]
 
@@ -539,6 +540,7 @@ dependencies = [
  "html5gum",
  "libm",
  "serde_json",
+ "sha2",
  "unicode-normalization",
  "zmij",
 ]

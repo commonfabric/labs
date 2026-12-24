@@ -165,10 +165,11 @@ bytes from outside keep the label they arrived with.
     faults on the first value that does not match. `decode` checks one item at a
     time and gives its value, or the reason that it does not match
     ([LANG-142](../specs/compiled-row-runtime/02-pattern-language.md)).
-12. [ ] **Bytes.** A field can hold a `Uint8Array`, and a pattern has no way to
-    make or convert one. Add the standard conversions to and from base64 and
-    hexadecimal, conversion to and from UTF-8 text, and SHA-256. State the size
-    limit.
+12. [x] **Bytes.** The standard conversions of a `Uint8Array` to and from base64,
+    hexadecimal and UTF-8 text, and `sha256`
+    ([LANG-143](../specs/compiled-row-runtime/02-pattern-language.md)). A text
+    holds 786,432 bytes as base64 and 524,288 as hexadecimal. A field stores
+    bytes in its row, and `BlobRef` is the type for a large file.
 13. [x] **A response with its status and headers.** An author's `fetch` gives
     the status, the text and the headers of the response, following the standard
     `Response` where it fits. The sink's binding lists the headers it may
@@ -176,12 +177,15 @@ bytes from outside keep the label they arrived with.
     headers cannot be listed (EFFECT-75).
     _Done when_ a listed header arrives, and an unlisted one and `Set-Cookie` do
     not.
-14. [ ] **Dates and time zones.** Parse the common written forms, convert
-    between an instant and a local date in a named zone, and compute with local
-    days. Consider a subset of the standard `Temporal`. The time zone data is
-    the pinned snapshot that the execution profile already names. Repeating
-    events are out of scope: a library in the pattern language can expand them
-    with this step.
+14. [x] **Dates and time zones.** A pattern has a part of the standard
+    `Temporal`
+    ([LANG-165 to LANG-168](../specs/compiled-row-runtime/02-pattern-language.md)),
+    and `decode<Temporal.Instant>(text)` also reads the dates of mail. The time
+    zone data is a snapshot in the operation library. Repeating events are out
+    of scope: a library in the pattern language can expand them with this step.
+    _Open_ a pattern cannot learn the viewer's time zone. VIEW-33 makes it a
+    parameter of a query, but nothing supplies its value. It is a fact about the
+    reader, so it needs the reader's label.
 15. [x] **HTML to Markdown.** `htmlToMarkdown` converts the visible content of
     an HTML document or fragment
     ([LANG-144](../specs/compiled-row-runtime/02-pattern-language.md)). It drops

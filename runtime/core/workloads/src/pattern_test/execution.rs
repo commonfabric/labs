@@ -946,15 +946,12 @@ impl Runner<'_> {
             for binding in &plan.views[&id].inputs {
                 if let ViewInput::Binding { input } = binding
                     && plan.inputs[input].wish.is_none()
-                    && matches!(
-                        plan.types[plan.inputs[input].ty.0 as usize],
-                        TypeDef::Array { .. }
-                    )
+                    && plan.is_list(plan.inputs[input].ty)
                     && (snap.world.inputs.contains_key(input)
                         || plan.inputs[input].default.is_some())
                     && !inputs.arrays.contains_key(input)
                 {
-                    let array = evaluator.input(*input, &mut self.labels)?;
+                    let array = evaluator.list_input(*input, &mut self.labels)?;
                     let rows = QueryOutput::array_input(&snap.identity, collection, *input, array)
                         .ok_or(Refusal::InvalidInput)?;
                     inputs.arrays.insert(*input, rows);
@@ -2378,7 +2375,6 @@ fn both_engines_stage_the_first_rows_of_a_new_instance() {
                             format!("[{}]", inner(&v.value))
                         })
                         .collect(),
-                    V::Some(v) => format!("some {}", inner(&v.value)),
                     V::Text(v) => text(v),
                     V::Bool(v) => v.to_string(),
                     other => panic!("{other:?}"),
@@ -2540,7 +2536,7 @@ export const add = test("create a card", t => {
     let (input, value) = bindings.first_key_value().unwrap();
     let first = actual_shape(&value.value, &public);
     assert_eq!(first, expected_shape(&others[input].value, &public));
-    for part in ["[", "=one", "=false", "=two", "=true", "=some Bo"] {
+    for part in ["[", "=one", "=false", "=two", "=true", "=Bo"] {
         assert!(first.contains(part), "{first}");
     }
     assert_eq!(target.label, other.label);

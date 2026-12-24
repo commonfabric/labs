@@ -1100,7 +1100,7 @@ describe("Row shell browser", () => {
       identity.device,
       lease.driver,
       verb,
-      lease.instance,
+      lease,
       proposal,
       settlement,
       { seq: 1n, subId: 2, positions: { space: 3n } },

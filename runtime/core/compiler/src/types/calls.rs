@@ -1,5 +1,6 @@
 //! Call targets, callback contexts and the write effect of a checked body.
 use super::*;
+use crate::bytes::{is_utf8, options as byte_options};
 use commonfabric_core_ir::http::{MAX_RESPONSE_HEADERS, refused_response_header};
 type Args<'a> = [&'a Expression<'a>];
 impl<'a> Checker<'a, '_> {
@@ -29,6 +30,14 @@ impl<'a> Checker<'a, '_> {
         expected: Option<&Ty>,
     ) -> Result<Ty> {
         let s = n.span;
+        if let Expression::StaticMemberExpression(m) = &n.callee
+            && let T::Builtin(owner) = self.expr(&m.object, None)?
+            && owner == "Temporal"
+            && let Some(kind) = Temporal::named(&m.property.name)
+        {
+            let args = self.args(&n.arguments)?;
+            return self.temporal(kind, ".new", None, &args, s);
+        }
         let Expression::Identifier(id) = &n.callee else {
             return Err(self.bad(s, "unsupported constructor"));
         };
@@ -44,10 +53,31 @@ impl<'a> Checker<'a, '_> {
         {
             return Ok(T::Regex);
         }
-        if !matches!(id.name.as_str(), "Map" | "Set" | "Error") {
+        if !matches!(
+            id.name.as_str(),
+            "Map" | "Set" | "Error" | "TextEncoder" | "TextDecoder"
+        ) {
             return Err(self.bad(s, &format!("unsupported constructor {}", id.name)));
         }
         let args = self.args(&n.arguments)?;
+        if matches!(id.name.as_str(), "TextEncoder" | "TextDecoder") {
+            if let Some(types) = &n.type_arguments {
+                let message = format!("{} takes no type argument", id.name);
+                return Err(self.error(types.span, &message));
+            }
+            match args.as_slice() {
+                [] => {}
+                [label, options @ ..] if id.name == "TextDecoder" && options.len() < 2 => {
+                    if !is_utf8(label) {
+                        return Err(self.error(label.span(), "TextDecoder reads \"utf-8\" only"));
+                    }
+                    byte_options("TextDecoder", options.first().copied())
+                        .map_err(|message| self.error(s, &message))?;
+                }
+                _ => return Err(self.error(s, "wrong constructor arity")),
+            }
+            return Ok(T::Builtin(id.name.to_string()));
+        }
         let types = self.arguments(n.type_arguments.as_deref())?;
         // Map entries are pairs, even when both positions are printable scalars.
         let entries = match (id.name.as_str(), types.as_slice()) {
@@ -100,7 +130,7 @@ impl<'a> Checker<'a, '_> {
             && let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression()
             && !m.optional
         {
-            let utc = match (
+            let date = match (
                 m.object.get_inner_expression(),
                 m.property.name.as_str(),
                 args.as_slice(),
@@ -108,7 +138,7 @@ impl<'a> Checker<'a, '_> {
                 (Expression::Identifier(id), "parse", [iso])
                     if id.name == "Date" && self.symbol(id).is_none() =>
                 {
-                    Some((*iso, T::String, T::Number))
+                    Some(("parse", *iso, T::String, T::Number))
                 }
                 (Expression::NewExpression(n), "toISOString", [])
                     if n.type_arguments.is_none()
@@ -117,18 +147,26 @@ impl<'a> Checker<'a, '_> {
                 {
                     n.arguments[0]
                         .as_expression()
-                        .map(|ms| (ms, T::Number, T::String))
+                        .map(|ms| ("toISOString", ms, T::Number, T::String))
                 }
                 _ => None,
             };
-            if let Some((arg, input, result)) = utc {
+            if let Some((function, arg, input, result)) = date {
                 self.checked(arg, &input)?;
                 let key = (self.file.clone(), s.start, s.end);
                 let target = T::Method(
                     T::Builtin("Date".into()).into(),
                     m.property.name.to_string(),
                 );
-                self.facts.utc.insert(key.clone(), arg);
+                self.facts.dates.insert(
+                    key.clone(),
+                    DateUse {
+                        function: function.into(),
+                        arguments: vec![arg],
+                        parameters: vec![input],
+                        result: result.clone(),
+                    },
+                );
                 self.facts.calls.insert(key, (call, target, vec![]));
                 return Ok(result);
             }
@@ -268,7 +306,10 @@ impl<'a> Checker<'a, '_> {
                 let t = self.expr(x, None)?;
                 match n.as_str() {
                     _ if t.present() == T::Opaque => Err(self.error(s, UNKNOWN)),
-                    "Boolean" => Ok(T::Bool),
+                    "Boolean" => match t.present() {
+                        T::Temporal(kind) => Err(self.error(s, &kind.always_true())),
+                        _ => Ok(T::Bool),
+                    },
                     "Number" | "BigInt" | "String"
                         if matches!(t.wide(), T::Number | T::Bool | T::String | T::Int) =>
                     {
@@ -923,6 +964,10 @@ impl<'a> Checker<'a, '_> {
                 self.checked(x, &T::Text)?;
                 T::Map(T::String.into(), T::Number.into())
             }
+            ("sha256", [], [x]) => {
+                self.checked(x, &T::Bytes)?;
+                T::Bytes
+            }
             ("htmlToMarkdown", [], [x]) => {
                 self.checked(x, &T::String)?;
                 self.change(Effect::SERVER, s);
@@ -932,24 +977,26 @@ impl<'a> Checker<'a, '_> {
                 self.checked(x, &T::Array(T::Number.into(), Mode::Readonly))?;
                 T::Vector(T::Literal("numbers".into()).into())
             }
+            ("decode", [T::Temporal(kind)], [x]) => {
+                self.checked(x, &T::String)?;
+                let result = decoded(T::Temporal(*kind));
+                self.facts.dates.insert(
+                    (self.file.clone(), s.start, s.end),
+                    DateUse {
+                        function: format!("{}_decode", kind.name()),
+                        arguments: vec![x],
+                        parameters: vec![T::String],
+                        result: result.clone(),
+                    },
+                );
+                result
+            }
             ("decode", [ty], [x]) => {
                 self.checked(x, &T::Opaque)?;
                 if matches!(ty, T::Optional(_) | T::Undefined) || !json_input(ty) {
                     return Err(self.error(s, &format!("decode {JSON_TYPES}")));
                 }
-                T::Union(
-                    vec![
-                        T::record([
-                            ("status", T::Literal("fulfilled".into())),
-                            ("value", plain(ty)),
-                        ]),
-                        T::record([
-                            ("reason", T::String),
-                            ("status", T::Literal("rejected".into())),
-                        ]),
-                    ]
-                    .into(),
-                )
+                decoded(plain(ty))
             }
             ("decode", [], [_]) => {
                 return Err(self.error(s, "write the type of the item, as in decode<Order>(item)"));
@@ -1219,7 +1266,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         obj: &Ty,
         n: &str,
-        call: &CallExpression,
+        call: &'a CallExpression<'a>,
         args: &Args<'a>,
         s: Span,
         expected: Option<&Ty>,
@@ -1253,6 +1300,13 @@ impl<'a> Checker<'a, '_> {
                 }
             }
             (T::Writable(t), "get", []) => (**t).clone(),
+            (T::Temporal(kind), _, _) => {
+                let receiver = call.callee.as_member_expression().map(|m| m.object());
+                self.temporal(*kind, n, receiver, args, s)?
+            }
+            (T::Constructor(kind), _, _) => {
+                self.temporal(*kind, &format!(".{n}"), None, args, s)?
+            }
             (T::Headers(fields), "get", [name]) => {
                 let ty = self.expr(name, None)?;
                 let field = match &ty {
@@ -1359,6 +1413,17 @@ impl<'a> Checker<'a, '_> {
             T::Map(_, v) => Some((**v).clone()),
             _ => obj.item(),
         };
+        let mut compared = item.as_ref();
+        while let Some(T::Array(ty, _) | T::Optional(ty) | T::Nullable(ty)) = compared {
+            compared = Some(ty);
+        }
+        if let Some(T::Temporal(kind)) = compared
+            && matches!(obj, T::Array(..))
+            && (matches!(n, "includes" | "indexOf" | "lastIndexOf" | "join")
+                || matches!(n, "sort" | "toSorted") && args.is_empty())
+        {
+            return Err(self.error(s, &kind.in_array(n)));
+        }
         obj.check_collection_key(|_| true)
             .map_err(|msg| self.error(s, msg))?;
         let key = match obj {
@@ -1405,10 +1470,16 @@ impl<'a> Checker<'a, '_> {
                             break;
                         }
                         let t = self.expr(x, None)?;
+                        if obj.owner() == "JSON"
+                            && n == "stringify"
+                            && let T::Temporal(kind) = t.present()
+                        {
+                            return Err(self.error(s, &kind.text()));
+                        }
                         if obj.owner() == "JSON" && n == "stringify" && !json_value(&t) {
                             return Err(self.error(
                                 s,
-                                "JSON.stringify requires plain data without rows or references. Copy the fields that you need into a record, such as ({ id: order.id }). Use cf-principal to display a principal",
+                                "JSON.stringify requires plain data without rows or references. Copy the fields that you need into a record, such as ({ id: order.id }), and write bytes as text with toBase64(). Use cf-principal to display a principal",
                             ));
                         }
                         if obj.owner() == "JSON"
@@ -1441,6 +1512,9 @@ impl<'a> Checker<'a, '_> {
                             }
                             receiver = Some(t);
                         }
+                    }
+                    'o' => {
+                        byte_options(n, Some(*x)).map_err(|message| self.error(s, &message))?;
                     }
                     'N' => {
                         let ty = self.expr(x, None)?;
@@ -1539,6 +1613,8 @@ impl<'a> Checker<'a, '_> {
                             'n' => T::Number,
                             'i' => T::Int,
                             's' => T::String,
+                            'b' => T::Bytes,
+                            'q' => T::Bool,
                             _ => return Err(self.bad(s, "invalid argument signature")),
                         };
                         self.checked(x, &ty)?;
@@ -1565,6 +1641,7 @@ impl<'a> Checker<'a, '_> {
             "number?" => T::Number.optional(),
             "boolean" => T::Bool,
             "bigint" => T::Int,
+            "bytes" => T::Bytes,
             "item?" => elem()?.optional(),
             "strings" => T::String.array(),
             "array" | "values" => elem()?.array(),
@@ -1764,6 +1841,20 @@ impl<'a> Checker<'a, '_> {
 
 /// The end of a message about a type that JSON text cannot hold.
 const JSON_TYPES: &str = "reads booleans, numbers, strings, and arrays and records of them. Declare a type of these for the result";
+
+/// The result of `decode` for a value of a type.
+fn decoded(value: Ty) -> Ty {
+    T::Union(
+        vec![
+            T::record([("status", T::Literal("fulfilled".into())), ("value", value)]),
+            T::record([
+                ("reason", T::String),
+                ("status", T::Literal("rejected".into())),
+            ]),
+        ]
+        .into(),
+    )
+}
 
 /// Returns the type of a decoded value. It holds copies of a row's fields, and
 /// no row.

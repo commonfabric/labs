@@ -21,14 +21,24 @@ Restarts reuse the deployment and the installed root. Keep the deployment
 seed and the personal key private.
 
 With `--agent`, the command also creates or reuses `~/.cf/agent.key`
-and issues a 24-hour acts-for delegation in `~/.cf/agent.link`, scoped to
-the home space with further delegation disabled. It writes the matching
+and issues an acts-for delegation in `~/.cf/agent.link`, scoped to
+the home space with further delegation disabled. The delegation lasts as
+long as the deployment accepts, which is 30 days unless `acts_for_ms` in
+`.cf/dev/server.json` states another limit. The command writes the matching
 Fabric provider to `~/.cf/agent-provider.json` and prints that path. Copy the
 JSON object into the `providers` list of a
 [harness profile](../../runtime/core/harness/cf-harness/README.md#a-fabric-provider).
 The object names the agent's key and link by path. Keep the personal key out
 of the agent's environment. Run the command again to renew the link; the
 provider entry stays valid while the port and the deployment are the same.
+A renewal revokes the link it replaces. If that link is for another
+deployment, for example after a run with another `--dir`, it stays valid
+there, and the command prints its ID and server so that you can revoke it.
+If a renewal fails, `agent.link` keeps the earlier link, and the command
+revokes the new one or, if that fails too, prints the ID of the new one.
+If the server refuses the agent's key, for example because you revoked it,
+the command names the key file and stops. Remove that file to give the agent
+a new key. The command also stops if it cannot read `agent.link`.
 
 For a standalone deployment, see [the server guide](../../runtime/core/server/README.md).
 Run `cf init DIR --creator-key FILE` once and `cf serve DIR` with a
@@ -190,6 +200,10 @@ cf read "$app/count"
   the signed `/.well-known/cf-server` description and the session welcome.
   `--deployment DID` or `CF_DEPLOYMENT` pins the expected server identity.
   Plain WebSocket traffic is unencrypted even with a pin.
+  The signed description may place the session socket on another host, such as
+  `wss://ws.example.com/ws` for `--server wss://example.com`. Without a pin,
+  that host must be the server's own or a subdomain of it. A `wss://` server
+  cannot move its socket to an unencrypted one.
 - `--key FILE` or `CF_KEY_FILE` selects a raw 32-byte signing seed or
   64 hex digits. With no file, `CF_SEED` supplies 64 hex digits.
   `keygen` creates a new file and refuses to overwrite it. `cf` refuses a file
@@ -790,9 +804,10 @@ To endorse a single binding, add a `reviewed_actions` entry with
 `"kind": "template"`. Set `verb` to the handler ID and name the exact plan
 hash, template hash, and action node. An omitted `kind` or `"kind": "verb"`
 selects an exported verb by ID and requires review even when the browser
-addresses its handler directly. An explicit template binding takes
-precedence in both modes. If its inputs differ from the mounted
-control's inputs, the directory refuses the action. Calling the
+addresses its handler directly. Its `action` is the text that the review
+shows as its title and that the gesture signs. An explicit template
+binding takes precedence in both modes. If its inputs differ from the
+mounted control's inputs, the directory refuses the action. Calling the
 exported verb with `cf call` cannot supply a mounted control's gesture.
 
 Each plan can have one entry per exported verb ID and one per distinct
@@ -859,7 +874,7 @@ confirmation prevents submission.
 
 ## Delegation
 
-`delegation issue HOME DID --out FILE --expires MS [--acts-for]
+`delegation issue HOME DID --out FILE [--expires MS] [--acts-for]
 [--grant-scope JSON]` signs a link with the principal key and creates a
 private binary file before asking the home space to record it. The link
 names the server the command is connected to, and no other server accepts it
@@ -877,20 +892,28 @@ the chain. The session acts only as the profile. Verify that the person can
 open the profile, then discard the profile key. The command does not delete
 your key file.
 
-Use `--expires` for devices and agents. The server checks its lifetime
-limits on each finite link. To accommodate clock skew, the command sets
-`notBefore` one minute before issuance, rounded down to a whole second.
-This margin counts toward the lifetime limit. Expiry must follow issuance. `--no-expiry` excludes `--expires`, `--acts-for`
-and `--grant-scope`.
+A device link requires `--expires`. An agent link, which `--acts-for`
+selects, asks for 30 days without it. The server checks its lifetime limits
+on each finite link, and each limit is 30 days by default. It refuses a link
+that lasts longer than its limit. To accommodate clock skew, the command sets
+`notBefore` one minute before issuance, rounded down to a whole second. This
+margin counts toward the lifetime limit. Expiry must follow issuance.
+`--no-expiry` excludes `--expires`, `--acts-for` and `--grant-scope`.
 
 `delegation list HOME` reads recorded links. `delegation revoke HOME ID_OR_DID`
-signs a revocation for a link or delegate. Run it on the server that the
-link names. A profile control statement names none, so revoke it at the
-profile's home on every server that has one. Release statements that the
-delegate signed before the revocation stay valid.
+signs a revocation for a link or delegate. The server then closes the
+sessions that use the link and opens no new one with it. Run the command on
+the server that the link names. A profile control statement names none, so
+revoke it at the profile's home on every server that has one. Release
+statements that the delegate signed before the revocation stay valid.
 
-An issued file can still authorize
-a session even if recording failed. Treat it as an active delegation.
+The command signs no link if the home space does not exist. If the home
+space refuses to record the link, the command removes the file. The server
+does not say why it refuses for policy. For a link that expires, the message
+then states the link's lifetime and the server setting that limits it, as one
+possible reason. If the command ends without an answer, for example because
+the connection closed, the file stays. It can still authorize a session, so
+treat it as an active delegation.
 
 ## Retiring an identity
 
