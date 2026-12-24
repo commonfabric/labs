@@ -43,7 +43,7 @@ pub(super) struct Demand {
     /// Whether the page or one of its parts shows a value of another instance.
     pub shows_exports: bool,
     /// The same, for a page that itself reads the instances which its rows
-    /// name. A page that draws an instance does not.
+    /// name. A page with a place for an instance that it cannot draw does not.
     pub reads_members: bool,
     /// How many instances the last projection read for the ones that it shows.
     pub nested: usize,
@@ -113,6 +113,43 @@ fn checked_destinations(plan: &ExecutablePlan) -> bool {
                     | SinkClass::BlobSource
             )
         })
+}
+
+/// Returns whether `plan` shows an instance that a row of its own names. Such an
+/// instance can have any plan, and the browser does not get it. The plans of the
+/// items of a `Members` input are installed with the page, so the browser draws
+/// those items itself.
+///
+/// `window::mounts_instances` asks a wider question: whether the page can mount
+/// any instance. It also counts these items and a pattern that a value chooses,
+/// whose plans the browser does get.
+fn shows_members(plan: &ExecutablePlan) -> bool {
+    member_places(plan).any(|items| !items)
+}
+
+/// Returns whether `plan` shows the items of a `Members` input.
+fn shows_items(plan: &ExecutablePlan) -> bool {
+    member_places(plan).any(|items| items)
+}
+
+/// Returns for each template that shows an instance whether that is an item of a
+/// `Members` input.
+fn member_places(plan: &ExecutablePlan) -> impl Iterator<Item = bool> {
+    let templates = plan.templates.values().filter(|template| {
+        client::projected::sites(&template.root)
+            .into_iter()
+            .any(|site| matches!(site, TemplateNode::MemberView { .. }))
+    });
+    templates.map(|template| {
+        let view = template.view;
+        let inputs = dependencies(plan, [ViewInput::View { view }]);
+        inputs.iter().any(|input| {
+            let ViewInput::Members { collection, .. } = input else {
+                return false;
+            };
+            matches!(collection, CollectionSource::Binding { .. })
+        })
+    })
 }
 
 /// Returns whether a page that mounts `plans` needs the server to compose its
@@ -556,9 +593,9 @@ impl Demand {
                     .then_some(hash)
             }))?
         };
-        // Only the server has the values of other instances and can resolve a
-        // wish that the page leaves to a part. Only the browser has the fields
-        // that a part keeps.
+        // Only the server has the values and the plans of the instances that
+        // references name, and can resolve a wish that the page leaves to a part.
+        // Only the browser has the fields that a part keeps.
         let parts = || children_plans.iter().chain(&providers);
         let keeps_field = |hash: &PlanHash| {
             let asset = &assets.entries[hash];
@@ -580,21 +617,19 @@ impl Demand {
         let part = |hash: &PlanHash| assets.entries[hash].installed.verified().executable();
         // A pattern that only a handler makes is no part of the page.
         let drawn = drawn_parts(assets, &verified, places)?;
-        // A session draws no instance of its own space that a row names. A page
-        // that reads such an instance and also draws one is refused, so that it
-        // does not open with an empty place.
-        let draws_members = !member_interfaces.is_empty()
-            || drawn.iter().any(|((hash, _), views)| {
-                sites(part(hash), views).any(|node| matches!(node, TemplateNode::MemberView { .. }))
-            });
+        // The browser draws the items of a `Members` input, and it does not do that
+        // on a page whose children the server draws.
+        let shows_items =
+            shows_items(plan) || drawn.keys().any(|(hash, _)| shows_items(part(hash)));
         let keeps_field = page.is_some_and(|page| page.keep_field) || parts().any(keeps_field);
+        let shows_members = shows_members(plan)
+            || parts().any(|hash| shows_members(&assets.entries[hash].installed.verified()));
         let shows_in_parts = drawn
             .iter()
             .any(|((hash, _), views)| part(hash).shows_member_exports(views.iter().copied()));
-        let reads_in_parts = shows_in_parts && !draws_members && !keeps_field;
+        let reads_in_parts = shows_in_parts && !shows_items && !keeps_field;
         let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
-            || looks_up_in_parts && !keeps_field
-            || reads_in_parts
+            || (looks_up_in_parts || shows_members || reads_in_parts) && !keeps_field
             || parts().any(|hash| {
                 let child = assets.entries[hash].installed.verified();
                 needs_mounted_window(&child) || !child.interface.opened_handlers.is_empty()
@@ -608,7 +643,9 @@ impl Demand {
                 ),
             );
         let shows_in_page = plan.shows_member_exports(mounted.iter().copied());
-        let reads_exports = shows_in_page && !draws_members;
+        // A page that reads an instance is refused if it has a place that neither
+        // side can draw, so that it does not open with an empty one.
+        let reads_exports = shows_in_page && !shows_items && (!shows_members || project_children);
         let reads_members = reads_exports || reads_in_parts;
         // A reviewed control needs confirmed view labels and provenance
         // for its disclosure set, even on a locally editable root.

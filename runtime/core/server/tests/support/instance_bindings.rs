@@ -6796,8 +6796,10 @@ async fn a_part_of_a_root_reads_the_instance_that_it_was_given() {
     .await;
 }
 
+// VIEW-80. An instance of another space has no view on the page, so its place says
+// that it is not available. The page has the title from it all the same.
 #[tokio::test]
-async fn a_page_that_draws_an_instance_does_not_open_without_it() {
+async fn a_page_draws_an_instance_that_it_also_reads() {
     for editing in [false, true] {
         let read = "<p>{s.shown.title}</p>";
         let source = front_page(editing).replace(read, "<div>{s.shown.title}{s.shown}</div>");
@@ -6809,14 +6811,11 @@ async fn a_page_that_draws_an_instance_does_not_open_without_it() {
                 let mut front = Front::new(dir.path(), &source, NOTE, rooted, elsewhere).await;
                 front.show_note(20).await;
                 for viewer in [1, 2] {
-                    let ServerMessage::First(first) = front.open(viewer).await else {
-                        assert!(rooted || editing || elsewhere);
-                        continue;
-                    };
+                    let first = shows(front.open(viewer).await, "first");
                     let table = &first.dictionaries.identifiers;
-                    let drawn =
-                        commonfabric_core_abi::resolve::mount_delivery(table, false).unwrap();
-                    assert!(drawn.ids.contains(&front.note.1));
+                    let drawn = commonfabric_core_abi::resolve::mount_delivery(table, false);
+                    let drawn = drawn.unwrap().ids.contains(&front.note.1);
+                    assert_eq!(drawn, !elsewhere, "{viewer}");
                 }
             }
         })
