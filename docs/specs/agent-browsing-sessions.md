@@ -449,7 +449,10 @@ person's data gains a source that a declassifier reports as missing today.
       - The consent checker's ceiling is per action. For an action at S, it
         admits `browser-task`, `web-account-data(S)` and
         `released-to-site(S)`, and nothing else. For a start or a need to
-        the task, which names no site, it admits `browser-task` alone.
+        the task, which names no site, it admits `browser-task`, and the
+        person's own clauses that the starter holds: it judges the task
+        text and needs under the label of what the starter holds, so its
+        profile's ceiling admits what the job's does, and no more.
       - Only the main agent runs under the strictest observation policy: no
         uncleared material-risk caveat, except on site-typed paths. Influence
         caveats are allowed for it.
