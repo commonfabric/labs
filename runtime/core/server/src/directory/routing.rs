@@ -12538,7 +12538,7 @@ export default pattern((s: PatternState<State>) => {{
         let directory = super::super::Directory::open(
             root.path(),
             super::super::CreationPolicy {
-                default: Some(4),
+                default: Some(6),
                 ..Default::default()
             },
         )?;

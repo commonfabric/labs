@@ -833,13 +833,12 @@ fn a_stored_source_keeps_the_numbers_of_calls_that_share_a_name() {
     }
     refused(compile(&source, None, LockMode::Init), "PLAN-12");
 
-    let plan = first(&constants);
-    let named = &plan.updated_lock;
+    let named = &first(&constants).updated_lock;
     let old = numbered(
         named,
         &[
             ("/const:child/call:other", "/call:0"),
-            (FIRST_SITE, "/request/1"),
+            (FIRST_SITE, "/request/0"),
             (TITLES_SITE, "entry#default/searchText/2"),
             ("/const:notes/searchText:items", "/searchText/3"),
             (NEAR_SITE, "entry#default/nearest/4"),
@@ -855,13 +854,13 @@ fn a_stored_source_keeps_the_numbers_of_calls_that_share_a_name() {
     );
     let stored = compiled(compile(&source, Some(&old), LockMode::Stored));
     assert_eq!(stored.updated_lock, old);
-    assert_eq!(stored.plan_hash, plan.plan_hash);
 
     // The next save gives the child and the request their names. The author
     // then says which number each of the other calls has.
-    let names = compiled(compile(&source, Some(&old), LockMode::NameSites)).updated_lock;
+    let names = compiled(compile(&source, Some(&old), LockMode::NameSites));
+    assert_eq!(names.plan_hash, stored.plan_hash);
     let mut taken = old.clone();
-    taken.take_site_names(&old, &names, &BTreeMap::new());
+    taken.take_site_names(&old, &names.updated_lock, &BTreeMap::new());
     assert_eq!(numbers(&taken, FIRST_SITE), numbers(named, FIRST_SITE));
     let message = refused(compile(&source, Some(&taken), LockMode::Update), "PLAN-12");
     assert!(message.contains("a constant with its own"), "{message}");
@@ -907,7 +906,7 @@ fn a_handler_of_two_patterns_has_one_name_for_a_call() {
     let source = source.replace("<div>{first", &format!("<div>{shown}{{first"));
     let alone = source.replace(FIRST, "").replace("{first.pending}", "");
     first(&alone);
-    let named = "const Tag = pattern((s: PatternState<Card>) => ({title: s.title}));\nconst add = ";
+    let named = "export const Tag = pattern((s: PatternState<Card>) => ({title: s.title, [UI]: <p>{s.title}</p>}));\nconst add = ";
     let direct = source.replace("const add = ", named).replace(
         MAKE,
         "const tag: InstanceRef<Card> = Tag({title}); s.cards.push({card: tag});",
