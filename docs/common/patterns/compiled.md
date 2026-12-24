@@ -1102,6 +1102,12 @@ any other expression that uses it shows nothing. The rest of the page is shown.
 Declare the wish on the page and pass its value to the part to avoid this
 limitation.
 
+In a long list, also pass a plain value such as the viewer's name to the part of
+each row. If the part declares the wish itself, the server composes the part of
+every row and sends all of them again after each change to the list. For a value
+that is an instance, such as the viewer's profile, the server does this in both
+cases.
+
 Scope decides which state is selected. A confidentiality label limits who can
 read a value and follows it into derived results. Put the scope wrapper
 outside `Confidential` and `Default` innermost. For a private note use
@@ -1515,8 +1521,13 @@ or the list that it adds to. Adding, removing or moving one of these leaves the
 others with their stored state. After a new name for one, the save asks whether
 it is still the same one.
 
-A `fetch` in a handler is the exception. An update recognizes it by its order
-among the `fetch` calls of that handler.
+An update recognizes a `fetch` in a handler by its method, the function that it
+is in, and its address as you wrote it. After you change one of them, the save
+asks whether it is still the same call. A change elsewhere, such as in the body
+of a function that gives the address or in a field of a record, can change the
+address without that question. A handler that has a second call with the same
+method and address needs a function for it, such as
+`const again = () => { fetch({...}); };`, which you call as `again()`.
 
 Give each request a constant that holds nothing else, such as
 `const summary = agent(...)`. A constant that takes fields out of a request,
