@@ -48,6 +48,7 @@ const PLAN_CHANGES: &[&str] = &[
     "Casing follows Unicode 18.",
     "A name in the lock keeps every character of an identifier.",
     "A handler can add to one list in several places.",
+    "A handler can create one pattern, or use one value library, in several places.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.
