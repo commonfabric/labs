@@ -4795,6 +4795,7 @@ fn a_text_that_a_rule_passes_on_keeps_its_author() {
     let both = [first, last];
     let (first, last, both) = (&[first][..], &[last][..], &both[..]);
     use Readers::{Carol, Everyone};
+    let texts = "const texts=(ts:Task[])=>ts.map(t=>t.text);";
     let mut wrong = vec![];
     for (helper, form, expected, readers) in [
         ("", "s.tasks.map(t=><<t.text>>)", both, Everyone),
@@ -4804,6 +4805,32 @@ fn a_text_that_a_rule_passes_on_keeps_its_author() {
             "<<s.tasks.at(s.tasks.filter(t=>t.ready).length-1)?.text??'none'>>",
             last,
             Carol,
+        ),
+        (
+            "",
+            "<<s.tasks.map(t=>t.text).at(0)??'none'>>",
+            first,
+            Everyone,
+        ),
+        (texts, "<<texts(s.tasks).at(0)??'none'>>", first, Everyone),
+        (texts, "<<texts(s.tasks).at(-1)??'none'>>", last, Everyone),
+        (
+            texts,
+            "<<texts(s.tasks).at(s.tasks.filter(t=>t.ready).length-1)??'none'>>",
+            last,
+            Carol,
+        ),
+        (
+            texts,
+            "<<['none'].concat(texts(s.tasks)).at(1)??'none'>>",
+            first,
+            Everyone,
+        ),
+        (
+            texts,
+            "<<['none'].concat(texts(s.tasks).at(1)??'none').at(1)??'none'>>",
+            last,
+            Everyone,
         ),
         ("", "s.tasks.map(t=><<t.ready?t.text:'none'>>)", both, Carol),
         (

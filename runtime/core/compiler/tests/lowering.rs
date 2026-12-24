@@ -2784,6 +2784,34 @@ fn vector_windows_declare_a_metric_and_a_locked_index_per_call_site() {
     assert_eq!(accepted(&req).0.plan_bytes, a.plan_bytes);
 }
 
+/// A read by position gives the element itself, so its label stays (LABEL-116).
+#[test]
+fn an_element_of_a_list_of_plain_values_is_read_directly() {
+    use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
+    for (position, rounded) in [("1", false), ("-1", true), ("s.n", true)] {
+        let (_, plan) = accepted(&request(&format!(
+            r#"import {{pattern,type PatternState}} from '@commonfabric/pattern-language';
+export const Reads = pattern((s:PatternState<{{n:number}}>)=>({{at:[1,2].concat(3).at({position})}}));"#
+        )));
+        let ops = plan.functions.iter().flat_map(|f| &f.body.instructions);
+        let ops = ops.map(|i| &i.operation);
+        let calls = ops.clone().filter_map(|op| match op {
+            Operation::Library { op, .. } => Some(op.0),
+            _ => None,
+        });
+        let calls = calls.collect::<Vec<_>>();
+        assert!(!calls.contains(&(Op::ArrayAt as u32)), "{position}");
+        assert!(!calls.contains(&(Op::ArrayConcat as u32)), "{position}");
+        assert_eq!(
+            calls.contains(&(Op::MathTrunc as u32)),
+            rounded,
+            "{position}"
+        );
+        let reads = ops.filter(|op| matches!(op, Operation::ArrayGet { .. }));
+        assert_eq!(reads.count(), 1, "{position}");
+    }
+}
+
 #[test]
 fn scalar_array_calls_keep_all_operands_at_the_library_boundary() {
     use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
@@ -2791,7 +2819,7 @@ fn scalar_array_calls_keep_all_operands_at_the_library_boundary() {
         r#"
         import {pattern,type PatternState} from '@commonfabric/pattern-language';
         export const Calls = pattern((s:PatternState<{n:number}>)=>({
-            at:[1,2].at(-1), includes:[1,2].includes(1,s.n), nan:[0/0].includes(0/0)
+            includes:[1,2].includes(1,s.n), nan:[0/0].includes(0/0)
         }));
     "#,
     ));
@@ -2804,7 +2832,6 @@ fn scalar_array_calls_keep_all_operands_at_the_library_boundary() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert!(calls.contains(&(Op::ArrayAt as u32, 2)));
     assert!(calls.contains(&(Op::ArrayIncludes as u32, 3)));
     assert!(calls.contains(&(Op::ArrayIncludes as u32, 2)));
 }
