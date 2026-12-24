@@ -140,7 +140,13 @@ export class KeyRefusedError extends Error {
  * `clockSkew` tells apart. Any other answer says nothing about the key.
  */
 export function refusesKey(status: number, body: string): boolean {
-  return status === 400 && /"error"\s*:\s*"invalid_grant"/.test(body);
+  if (status !== 400) return false;
+  try {
+    const { error } = JSON.parse(body);
+    return error === "invalid_grant";
+  } catch {
+    return false;
+  }
 }
 
 /**

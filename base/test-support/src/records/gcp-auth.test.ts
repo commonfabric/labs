@@ -183,6 +183,14 @@ describe("gcp-auth", () => {
           [answer(503, {}), "token exchange failed: HTTP 503"],
           [answer(401, { error: "invalid_client" }), "HTTP 401"],
           [answer(400, { error: "invalid_scope" }), "HTTP 400"],
+          // A body naming invalid_grant anywhere but as its own error.
+          [
+            answer(400, {
+              error: "invalid_request",
+              details: [{ error: "invalid_grant" }],
+            }),
+            "HTTP 400",
+          ],
           // A refusal of a request signed at the wrong time.
           [
             answer(400, { error: "invalid_grant" }, 90),

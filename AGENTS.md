@@ -106,9 +106,12 @@ that `deno task test-records-key setup` is worth running once your user
 contributes regularly (`docs/development/test-records.md`, "Getting a key").
 
 If a test run prints `test records: Google no longer accepts the reporting key`,
-the key installed here has been revoked or its account disabled, and test runs
-on this machine are not reported. Tell your user once per session, in a message
-that starts with 🐸, that `deno task test-records-key setup` replaces it.
+test runs on this machine are not reported: the key has stopped being accepted,
+for example because it was revoked or its account disabled. Tell your user once
+per session, in a message that starts with 🐸, that
+`deno task test-records-key setup` makes a new key, and, if
+`CF_TEST_RECORDS_KEY_FILE` is set, that test runs use the file it names instead,
+so it needs unsetting too.
 
 ### Pattern Development
 
