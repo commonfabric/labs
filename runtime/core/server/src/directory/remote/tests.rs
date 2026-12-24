@@ -45,7 +45,7 @@ use crate::{
     interconnect::GateTable,
     lifecycle::{Deployment, Lease},
     protocol::{
-        ClientMessage, Disposition, EventMessage, Outcome, ReasonClass, ServerMessage,
+        ClientMessage, Disposition, EventMessage, Outcome, ReasonClass, Refusal, ServerMessage,
         SubscribeMessage, ViewWindow,
     },
 };
@@ -444,8 +444,9 @@ impl std::ops::Deref for Host {
 /// Drops the answers that a space kept from earlier reads of other spaces. Such
 /// an answer stays valid until its space changes, and needs no turn.
 fn forget(turn: &Turn) {
-    let live = turn.slot.live.as_ref().unwrap();
-    live.application.foreign.borrow_mut().clear();
+    if let Some(live) = &turn.slot.live {
+        live.application.foreign.borrow_mut().clear();
+    }
 }
 
 impl Host {
@@ -528,14 +529,22 @@ impl Host {
         Ok((host, client, cover))
     }
 
-    /// Fetches the file at `at` without the answers that its page kept. It
-    /// makes one attempt, while a request repeats when a space is busy. Work
-    /// that can hold a space has to end first.
-    async fn fetch(&self, client: &Client, at: &Location) -> HostResult<Fetched> {
+    /// Makes one attempt to fetch the file at `at`, without the answers that
+    /// the spaces kept. Maintenance can hold a space at any time, so the attempt
+    /// has the turns of `others` too, as a request that repeats does.
+    async fn fetch(
+        &self,
+        client: &Client,
+        at: &Location,
+        others: &[SpaceId],
+    ) -> HostResult<Fetched> {
         let shared = &self.directory.shared;
-        let mut page = shared.turn(self.home).await?;
-        forget(&page);
-        Ok(shared.fetch(&mut page, Default::default(), &client.peer, at))
+        let spaces = others.iter().copied().chain([self.home]).collect();
+        let turns = shared.ordered_turns(&spaces).await;
+        let mut turns = turns.ok_or("a space did not give its turn")?;
+        turns.values().for_each(forget);
+        let mut page = turns.remove(&self.home).unwrap();
+        Ok(shared.fetch(&mut page, turns, &client.peer, at))
     }
 
     /// Uploads a file to the current space.
@@ -707,10 +716,25 @@ impl Host {
         Ok(client.texts().await)
     }
 
+    /// Subscribes to an output and returns the answer. The server asks a page
+    /// to repeat while other work holds a space that the view reads.
+    async fn answer(&self, client: &mut Client, output: &str) -> HostResult<ServerMessage> {
+        loop {
+            self.request(client, self.output(output)).await?;
+            match client.next().await {
+                ServerMessage::Refusal(message)
+                    if matches!(message.reason, Refusal::Busy { .. }) =>
+                {
+                    tokio::task::yield_now().await;
+                }
+                reply => return Ok(reply),
+            }
+        }
+    }
+
     /// Subscribes to an output that shows one file, and returns its place.
     async fn locate(&self, client: &mut Client, output: &str) -> HostResult<Location> {
-        self.request(client, self.output(output)).await?;
-        let reply = client.next().await;
+        let reply = self.answer(client, output).await?;
         let ServerMessage::First(first) = reply else {
             panic!("no first delivery: {reply:?}")
         };
@@ -741,7 +765,6 @@ impl Host {
             }
         }
         assert_eq!(found.len(), 1);
-        tests::wait_tasks_idle(&self.directory.shared, "after a view opened").await;
         Ok(found.remove(0))
     }
 
@@ -1569,11 +1592,6 @@ async fn a_fetch_names_the_space_that_fails_behind_another() -> HostResult<()> {
     let at = host.locate(&mut client, "picture").await?;
     let shared = &host.directory.shared;
     shared.hold_fences.store(true, Ordering::Relaxed);
-    // The path to the file has two spaces that can keep an answer.
-    let fetch = async || -> HostResult<Fetched> {
-        forget(&shared.turn(outer.home).await?);
-        host.fetch(&client, &at).await
-    };
     let needs_inner = |fetched| match fetched {
         Fetched::Needs(spaces) => {
             assert!(spaces.contains(&inner.home), "{spaces:?}");
@@ -1581,14 +1599,16 @@ async fn a_fetch_names_the_space_that_fails_behind_another() -> HostResult<()> {
         }
         other => panic!("the fetch named no space: {other:?}"),
     };
-    let fetched = fetch().await?;
+    let path = [outer.home, inner.home, cover.home];
+    let fetched = host.fetch(&client, &at, &path).await?;
     assert!(matches!(fetched, Fetched::File { .. }), "{fetched:?}");
 
+    let others = [outer.home, cover.home];
     let mut inner_turn = shared.turn(inner.home).await?;
-    needs_inner(fetch().await?);
+    needs_inner(host.fetch(&client, &at, &others).await?);
     inner_turn.slot.fence(&crate::directory::fence::damage());
     drop(inner_turn);
-    needs_inner(fetch().await?);
+    needs_inner(host.fetch(&client, &at, &others).await?);
     Ok(())
 }
 
@@ -1598,7 +1618,7 @@ async fn a_fetch_refuses_a_file_whose_label_narrowed_after_it_was_sent() -> Host
     use commonfabric_core_store::labels::LabelStore;
     let (host, mut client, cover) = Host::with_cover().await?;
     let at = host.locate(&mut client, "picture").await?;
-    let fetched = host.fetch(&client, &at).await?;
+    let fetched = host.fetch(&client, &at, &[cover.home]).await?;
     assert!(matches!(fetched, Fetched::File { .. }), "{fetched:?}");
 
     let shared = &host.directory.shared;
@@ -1638,8 +1658,7 @@ async fn a_fetch_refuses_a_file_whose_label_narrowed_after_it_was_sent() -> Host
     // the row from the store when it opens again.
     turn.slot.fence(&std::io::Error::other("test fault"));
     shared.reopen_fenced(turn);
-    tests::wait_tasks_idle(shared, "after a space opened again").await;
-    let fetched = host.fetch(&client, &at).await?;
+    let fetched = host.fetch(&client, &at, &[cover.home]).await?;
     assert!(matches!(fetched, Fetched::Refused), "{fetched:?}");
     Ok(())
 }
@@ -1650,23 +1669,23 @@ async fn a_delegate_fetches_only_from_the_spaces_that_its_session_covers() -> Ho
     let at = host.locate(&mut owner, "picture").await?;
     let mut delegate = host.open_session(AuthorityCase::Delegate);
     let seen = host.locate(&mut delegate, "picture").await?;
-    let fetched = host.fetch(&delegate, &seen).await?;
+    let fetched = host.fetch(&delegate, &seen, &[cover.home]).await?;
     assert!(matches!(fetched, Fetched::File { .. }), "{fetched:?}");
 
     // A session that covers only the file's space gets the file on a page there.
+    let source = cover.home;
     let album = std::mem::replace(&mut host.place, cover);
     let mut inside = host.open_session(AuthorityCase::Within(host.home));
     let seen = host.locate(&mut inside, "picture").await?;
-    let fetched = host.fetch(&inside, &seen).await?;
+    let fetched = host.fetch(&inside, &seen, &[]).await?;
     assert!(matches!(fetched, Fetched::File { .. }), "{fetched:?}");
 
     // One that covers only the album's space cannot open a view of the file.
     host.place = album;
     let mut outside = host.open_session(AuthorityCase::Within(host.home));
-    host.request(&outside, host.output("picture")).await?;
-    let shown = outside.next().await;
+    let shown = host.answer(&mut outside, "picture").await?;
     assert!(matches!(shown, ServerMessage::Refusal(_)), "{shown:?}");
-    let fetched = host.fetch(&outside, &at).await?;
+    let fetched = host.fetch(&outside, &at, &[source]).await?;
     assert!(matches!(fetched, Fetched::Refused), "{fetched:?}");
     Ok(())
 }
@@ -1693,17 +1712,20 @@ async fn a_file_here_that_another_server_names_follows_the_label_it_states() -> 
     // The turn keeps the page as it was sent, whatever the server answers now.
     let shared = &host.directory.shared;
     let mut page = shared.turn(host.home).await?;
-    let mut fetch = || shared.fetch(&mut page, Default::default(), &client.peer, &at);
-    let fetched = fetch();
+    let mut fetch = async || -> HostResult<Fetched> {
+        let sources = [(cover.home, shared.turn(cover.home).await?)].into();
+        Ok(shared.fetch(&mut page, sources, &client.peer, &at))
+    };
+    let fetched = fetch().await?;
     assert!(
         matches!(&fetched, Fetched::File { bytes, .. } if bytes == b"picture"),
         "{fetched:?}"
     );
     host.peers.answer(ready(private));
-    let fetched = fetch();
+    let fetched = fetch().await?;
     assert!(matches!(fetched, Fetched::Refused), "{fetched:?}");
     host.peers.answer(RemoteLookup::Unavailable);
-    let fetched = fetch();
+    let fetched = fetch().await?;
     assert!(matches!(fetched, Fetched::Unavailable), "{fetched:?}");
     Ok(())
 }

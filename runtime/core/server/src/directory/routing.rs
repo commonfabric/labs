@@ -7935,10 +7935,7 @@ export const Work = pattern((s: PatternState<State>) => {
 
     /// Waits for all active directory tasks to settle and reopens the tracker
     /// so subsequent waves can be launched on the same directory.
-    pub(in crate::directory) async fn wait_tasks_idle(
-        shared: &Arc<super::super::create::Shared>,
-        ctx: &str,
-    ) {
+    async fn wait_tasks_idle(shared: &Arc<super::super::create::Shared>, ctx: &str) {
         shared.tasks.close();
         // A refresh can still be committing on a blocking worker. Keep the
         // fixture alive through the commit and every task the wave starts.
