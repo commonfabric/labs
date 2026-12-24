@@ -468,14 +468,14 @@ impl Runner<'_> {
     /// they wait for. A run that was sent can be among them.
     pub(super) fn due_runs(&mut self, session: usize, index: usize) -> Result<BTreeSet<Id>> {
         let plan = self.instances[index].plan.verified();
+        let mut calls = caused(&plan, None);
+        calls.retain(|&rule| agent(&plan, rule).is_some());
         let mut due = BTreeSet::new();
-        for rule in caused(&plan, None) {
-            if agent(&plan, rule).is_none() {
-                continue;
-            }
+        for rule in calls {
             let mut snap = self.snapshot(session, index)?;
             let host = self.requests(index, Default::default())?;
             snap.world.requests = host.clone().map(|host| host as Rc<dyn Host>);
+            let plan = self.instances[index].plan.verified();
             let sent = issues::trigger(
                 &plan,
                 &mut snap.world,

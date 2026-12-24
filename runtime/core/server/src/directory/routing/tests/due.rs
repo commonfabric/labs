@@ -14,8 +14,8 @@ const REMINDERS: &str = r#"
 import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
 interface Task {text:string; list:string; due?:number}
 interface State {tasks:Default<Task[],[]>; told:Default<{note:string}[],[]>}
-const add=handler<void,State>((_,s)=>{s.tasks.push({text:"a",list:"home",due:4000000000000});});
-const past=handler<void,State>((_,s)=>{s.tasks.push({text:"past",list:"home",due:1000});});
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"a",list:"garden",due:4000000000000});});
+const past=handler<void,State>((_,s)=>{s.tasks.push({text:"past",list:"garden",due:1000});});
 const rename=handler<void,State>((_,s)=>{for(const task of s.tasks) task.text="b";});
 const move=handler<void,State>((_,s)=>{for(const task of s.tasks) task.list="work";});
 const later=handler<void,State>((_,s)=>{for(const task of s.tasks) task.due=4000000001000;});
@@ -274,7 +274,7 @@ async fn a_parked_space_sends_an_event_at_its_time_with_the_data_as_it_then_is()
     assert!(r.told()?.is_empty());
     assert_eq!(r.directory().open_spaces(), 0);
     r.wake(AT).await?;
-    assert_eq!(r.told()?, ["home b"]);
+    assert_eq!(r.told()?, ["garden b"]);
     let first = r.first.session.principal.0.to_vec();
     assert_eq!(r.sent_by()?, [(first, false)]);
     assert_eq!(r.earliest()?, None);
@@ -286,7 +286,7 @@ async fn a_parked_space_sends_an_event_at_its_time_with_the_data_as_it_then_is()
 
 #[tokio::test]
 async fn a_changed_event_is_sent_as_the_creator_whoever_changed_it() -> HostResult<()> {
-    for (verb, at, text) in [("later", AT + 1_000, "home a"), ("move", AT, "work a")] {
+    for (verb, at, text) in [("later", AT + 1_000, "garden a"), ("move", AT, "work a")] {
         let r = Reminders::new().await?;
         r.call(&r.first, "add").await?;
         r.call(&r.second, verb).await?;
@@ -313,7 +313,7 @@ async fn a_removed_time_or_row_sends_nothing_and_a_past_time_sends_at_once() -> 
     }
     let r = Reminders::new().await?;
     r.call(&r.first, "past").await?;
-    assert_eq!(r.told()?, ["home past"]);
+    assert_eq!(r.told()?, ["garden past"]);
     Ok(())
 }
 
@@ -327,7 +327,7 @@ async fn an_event_missed_while_no_server_ran_is_sent_once() -> HostResult<()> {
         r.directory = None;
         r.directory = Some(Reminders::open(&path)?);
         r.wake(AT + 86_400_000).await?;
-        assert_eq!(r.told()?, ["home a"]);
+        assert_eq!(r.told()?, ["garden a"]);
     }
     Ok(())
 }
@@ -368,7 +368,7 @@ async fn the_time_of_a_call_that_the_pattern_no_longer_has_is_removed() -> HostR
     store.set_due_events(&[removed, elsewhere], &[])?;
     store.park()?;
     r.wake(AT).await?;
-    assert_eq!(r.told()?, ["home a"]);
+    assert_eq!(r.told()?, ["garden a"]);
     let store = Store::open(r.path())?;
     assert_eq!(store.next_due_event(i64::MIN)?, None);
     Ok(())
@@ -385,7 +385,7 @@ async fn a_time_that_changed_while_the_creator_had_no_access_is_kept() -> HostRe
     r.wake(AT).await?;
     assert!(r.told()?.is_empty());
     r.wake(AT + 1_000).await?;
-    assert_eq!(r.told()?, ["home a"]);
+    assert_eq!(r.told()?, ["garden a"]);
     Ok(())
 }
 
@@ -593,7 +593,7 @@ async fn an_upgrade_keeps_the_time_and_sends_to_the_handler_of_the_new_plan() ->
     r.call(&r.second, "rename").await?;
     r.move_time(|due| assert!((due.at as u64, due.target.handler < 1_000) == (AT, true)))?;
     r.wake(AT).await?;
-    assert_eq!(r.told()?, ["home b"]);
+    assert_eq!(r.told()?, ["garden b"]);
     Ok(())
 }
 
@@ -693,7 +693,7 @@ async fn a_change_that_is_undone_gives_the_event_its_time_again() -> HostResult<
     drop(turn);
     r.settle().await?;
     r.wake(AT).await?;
-    assert_eq!(r.told()?, ["home a"]);
+    assert_eq!(r.told()?, ["garden a"]);
     Ok(())
 }
 
