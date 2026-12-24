@@ -1131,7 +1131,7 @@ is visible and again after it leaves.
 
 **Browser limitation for shared editors in a shown instance.**
 A page can show another instance whose view has a
-[shared editor](../../specs/compiled-row-runtime/02-pattern-language.md#views),
+[shared editor](../../specs/runtime/02-pattern-language.md#views),
 `<cf-code-editor $value={note.body} />`. The page shows its text, but a person
 cannot change it there, and the editor says so. The address of an editor does
 not name an instance, so the server could store the change in a field of the
