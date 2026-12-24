@@ -15972,7 +15972,10 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 assert!(fire(&mut turn, 9, true, 3)?);
                 assert!(!fire(&mut turn, 9, true, 4)?);
                 let errors = [vec![started; 3], vec![refused; 2]].concat();
-                assert_eq!(read(&turn)?, (errors, 5));
+                // The earlier change has reached the limit with its runs, so the
+                // calls that wait for these are refused. Those of the first
+                // commit and of the later change are not.
+                assert_eq!(read(&turn)?, (errors, 2));
                 return Ok(());
             }
             let mut errors = vec![started; 2];
