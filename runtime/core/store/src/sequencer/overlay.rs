@@ -3,10 +3,11 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    fmt,
 };
 
 use crate::{
-    binding::{Error, Result, Row, Snapshot},
+    binding::{Result, Row, Snapshot},
     log::sql_position,
     schema::{RelationKey, Schema},
 };
@@ -244,6 +245,26 @@ pub(super) struct BatchRows {
     pub(super) schemas: BTreeMap<RelationKey, Schema>,
 }
 
+/// Why a table cannot hold a row. It names no value, because it is logged.
+pub(super) struct Unfit {
+    pub relation: RelationKey,
+    pub field: Option<u32>,
+    pub reason: &'static str,
+}
+
+impl fmt::Display for Unfit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let lineage = &self.relation.lineage.0[..6];
+        write!(f, "lineage=")?;
+        lineage.iter().try_for_each(|b| write!(f, "{b:02x}"))?;
+        write!(f, " relation={}", self.relation.relation.0)?;
+        if let Some(field) = self.field {
+            write!(f, " field={field}")?;
+        }
+        write!(f, " error={}", self.reason)
+    }
+}
+
 impl BatchRows {
     /// Brings the rows into the form of their tables, or says why a table
     /// cannot hold one of them.
@@ -251,7 +272,7 @@ impl BatchRows {
         &mut self,
         snapshot: &Snapshot<'_>,
         upserts: &mut [(RelationKey, Row)],
-    ) -> Result<std::result::Result<(), &'static str>> {
+    ) -> Result<std::result::Result<(), Unfit>> {
         for (relation, row) in upserts {
             let schema = match self.schemas.entry(*relation) {
                 Entry::Occupied(entry) => entry.into_mut(),
@@ -261,7 +282,11 @@ impl BatchRows {
             let fits = schema.normalize_values(&mut fields);
             row.fields = fields.into_owned();
             if let Err(reason) = fits.and_then(|()| schema.accepts_columns(row)) {
-                return Ok(Err(reason));
+                return Ok(Err(Unfit {
+                    relation: *relation,
+                    field: schema.unfit_field(row),
+                    reason,
+                }));
             }
         }
         Ok(Ok(()))

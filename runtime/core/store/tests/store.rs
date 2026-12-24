@@ -2293,7 +2293,12 @@ fn projection_seeks_skip_sibling_classes_after_a_store_upgrade() {
     reader.take_work();
     let classes = reader
         .read(|s| {
-            assert!(s.projection_admitted(RELATION, &id(99), |_| true, |class| class != WITHHELD)?);
+            assert!(s.projection_admitted(
+                RELATION,
+                &id(99),
+                |_| true,
+                |class| class != WITHHELD
+            )?);
             s.projection_classes(RELATION, ORDERED, 0, &id(99))
         })
         .unwrap();

@@ -142,20 +142,40 @@ impl Older {
         }
     }
 
+    /// Stops the server, which holds the store as long as it runs.
+    async fn stop(self) -> Stopped {
+        self.server.stop().await;
+        Stopped {
+            space: sharded_path(&self.dir.path().join("directory/data"), self.target.0),
+            _dir: self.dir,
+            lock: self.lock,
+            card: self.card.1,
+        }
+    }
+}
+
+/// The files of a space without a server.
+struct Stopped {
+    space: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+    lock: PlanLock,
+    card: [u8; 32],
+}
+
+impl Stopped {
     /// The stored rows that the card has in `relation`, in their order, and
     /// the fields that the installed plan gives them.
-    async fn stored(&mut self, relation: &str) -> (Vec<Row>, BTreeMap<String, u32>) {
+    fn stored(&self, relation: &str) -> (Vec<Row>, BTreeMap<String, u32>) {
         let relation = self.lock.relations.active[relation];
-        let space = sharded_path(&self.dir.path().join("directory/data"), self.target.0);
-        let store = Store::open(&space.join("space.sqlite")).unwrap();
-        let card = Id::from_bytes(self.card.1);
+        let store = Store::open(&self.space.join("space.sqlite")).unwrap();
+        let card = Id::from_bytes(self.card);
         let head = store.read(|s| s.instance(card)).unwrap().unwrap();
         let key = RelationKey {
             lineage: head.lineage,
             relation: RelationId(relation),
         };
         let mut rows = store.read(|s| s.scan_relation(key)).unwrap();
-        rows.retain(|row| row.owner == self.card.1);
+        rows.retain(|row| row.owner == self.card);
         rows.sort_by(|a, b| a.occurrence.cmp(&b.occurrence));
         (rows, self.lock.fields[&relation].active.clone())
     }
@@ -190,7 +210,8 @@ async fn an_older_instance_writes_rows_that_have_a_field_from_a_later_save() {
     older.call("change", 71).await;
     older.call("add", 72).await;
     older.shows("turns", Value::number(1.0)).await;
-    let (rows, fields) = older.stored("entry#Page.lines").await;
+    let stopped = older.stop().await;
+    let (rows, fields) = stopped.stored("entry#Page.lines");
     let color = fields["color"];
     let colors: Vec<_> = rows.iter().map(|row| row.fields[&color].clone()).collect();
     assert_eq!(colors, ["red", "red", "blue"].map(|name| text(name)));
@@ -225,7 +246,8 @@ async fn an_older_instance_writes_rows_as_a_save_converts_them() {
     older.shows("turns", Value::number(5.0)).await;
     older.shows("lines", text("added")).await;
     older.call("add", 90).await;
-    let (rows, fields) = older.stored("entry#Page.lines").await;
+    let stopped = older.stop().await;
+    let (rows, fields) = stopped.stored("entry#Page.lines");
     assert_eq!(rows.len(), 7);
     for (name, field) in &fields {
         if ["text", "rank"].contains(&name.as_str()) {
@@ -242,7 +264,7 @@ async fn an_older_instance_writes_rows_as_a_save_converts_them() {
     }
     let label = |name: &str| rows[6].field_labels[&fields[name]];
     assert_ne!(label("secret"), label("text"));
-    let (own, fields) = older.stored("entry#Card/PerSpace").await;
+    let (own, fields) = stopped.stored("entry#Card/PerSpace");
     assert_eq!(own[0].fields[&fields["mood"]], text("calm"));
 }
 
@@ -255,7 +277,8 @@ async fn an_older_instance_writes_rows_without_a_field_that_a_save_removed() {
     older.call("change", 71).await;
     older = older.restart().await;
     older.shows("lines", text("added")).await;
-    let (rows, fields) = older.stored("entry#Page.lines").await;
+    let stopped = older.stop().await;
+    let (rows, fields) = stopped.stored("entry#Page.lines");
     assert_eq!(rows.len(), 2);
     assert!(!fields.contains_key("note"));
     assert_eq!(rows[0].fields[&fields["rank"]], Value::number(8.0));

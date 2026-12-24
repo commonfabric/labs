@@ -480,19 +480,32 @@ impl Schema {
     }
 
     fn validate_values(&self, fields: &BTreeMap<u32, Value>) -> Result<(), &'static str> {
-        for (&id, field) in &self.fields {
+        self.invalid_value(fields)
+            .map_or(Ok(()), |(_, reason)| Err(reason))
+    }
+
+    /// The first field whose value the table refuses.
+    fn invalid_value(&self, fields: &BTreeMap<u32, Value>) -> Option<(u32, &'static str)> {
+        self.fields.iter().find_map(|(&id, field)| {
             let value = fields.get(&id).or_else(|| {
                 let (root, path) = field.path.as_ref()?;
                 nested_value(fields.get(root)?, path)
             });
             if value.is_some_and(|value| !field.accepts(value)) {
-                return Err("Row value differs from its stored semantic type");
+                return Some((id, "Row value differs from its stored semantic type"));
             }
-            if value.is_none() && field.requires_top_level_value() {
-                return Err("Row is missing a required top-level field");
-            }
-        }
-        Ok(())
+            (value.is_none() && field.requires_top_level_value())
+                .then_some((id, "Row is missing a required top-level field"))
+        })
+    }
+
+    /// The field that keeps the table from holding the row, for a log line.
+    pub(crate) fn unfit_field(&self, row: &crate::binding::Row) -> Option<u32> {
+        let ids = row.fields.keys().chain(row.field_labels.keys());
+        ids.chain(row.reference_labels.keys())
+            .find(|id| !self.fields.contains_key(id))
+            .copied()
+            .or_else(|| self.invalid_value(&row.fields).map(|(id, _)| id))
     }
 
     pub(crate) fn value_columns(&self) -> Vec<String> {

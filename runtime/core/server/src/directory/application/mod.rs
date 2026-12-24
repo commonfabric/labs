@@ -99,6 +99,9 @@ pub(super) struct Worker {
     pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
     /// The plan and the cause that the operator was told of each failed rule.
     pub(super) failed_triggers: BTreeMap<RuleRun, (PlanHash, String)>,
+    /// The fields without a default for which the operator was told that an
+    /// instance on an earlier plan cannot write.
+    lacking: RefCell<std::collections::BTreeSet<(RelationKey, FieldId)>>,
     /// The rules that have no event left to send, and what can change that.
     pub(super) settled_rules: BTreeMap<event::RuleKey, event::Settled>,
     /// Who caused the changes of a commit that no connected session makes, for
@@ -396,6 +399,7 @@ impl Worker {
             issue_deadlines: Default::default(),
             creators: Default::default(),
             failed_triggers: Default::default(),
+            lacking: Default::default(),
             settled_rules: Default::default(),
             #[cfg(test)]
             issue_time: None,
@@ -971,9 +975,16 @@ impl Execution<'_> {
             let Some(live) = self.live else {
                 return scan();
             };
+            // All instances share this image, so it has the table's fields.
+            let def = &plan.relations[&key.relation];
+            let table = layout::installed_plan(&self.application.plans, snapshot, key, def)?;
+            let table: &ExecutablePlan = match &table {
+                Some((_, installed)) => installed,
+                None => plan,
+            };
             let (root, work) = live
                 .with_space_engine(|engine| {
-                    engine.directory_root(live.core.store(), plan, key.relation, &head)
+                    engine.directory_root(live.core.store(), table, key.relation, &head)
                 })
                 .map_err(|_| {
                     commonfabric_core_store::binding::Error::Format("Cannot load directory image")
@@ -1555,7 +1566,9 @@ impl Execution<'_> {
                     relation,
                 };
                 if !reader
-                    .read(|s| viewer.projection_admitted(s, key, &instance, &plan.relations[&relation]))
+                    .read(|s| {
+                        viewer.projection_admitted(s, key, &instance, &plan.relations[&relation])
+                    })
                     .ok()?
                 {
                     return None;

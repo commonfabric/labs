@@ -395,6 +395,8 @@ pub struct SequencerState {
     durable: SpacePositions,
     coarse_time_ms: i64,
     needs_reopen: bool,
+    /// The fields that the log already named for a refused row.
+    unfit: BTreeSet<(RelationKey, Option<u32>)>,
 }
 
 enum State<'a> {
@@ -437,6 +439,7 @@ impl SequencerState {
             durable: SpacePositions::default(),
             coarse_time_ms: 0,
             needs_reopen: true,
+            unfit: BTreeSet::new(),
         }
     }
 
@@ -450,6 +453,7 @@ impl SequencerState {
             durable,
             coarse_time_ms,
             needs_reopen: false,
+            unfit: BTreeSet::new(),
         })
     }
 
@@ -1173,10 +1177,13 @@ impl<'a> Sequencer<'a> {
             // commit would fail, and with it the space. A replay repeats a
             // commit that succeeded.
             if overlay.commit_decision.applied()
-                && let Err(reason) = pending.rows.fit(snapshot, &mut overlay.upserts)?
+                && let Err(unfit) = pending.rows.fit(snapshot, &mut overlay.upserts)?
             {
                 if !matches!(mode, BatchMode::Live) {
-                    return Err(Error::Format(reason));
+                    return Err(Error::Format(unfit.reason));
+                }
+                if self.state.unfit.insert((unfit.relation, unfit.field)) {
+                    eprintln!("Refused event with a row that its table cannot hold: {unfit}");
                 }
                 overlay
                     .commit_decision
@@ -1254,7 +1261,7 @@ impl<'a> Sequencer<'a> {
             pending
                 .rows
                 .fit(snapshot, &mut derived.rows.upserts)?
-                .map_err(Error::Format)?;
+                .map_err(|unfit| Error::Format(unfit.reason))?;
             pending
                 .rows
                 .merge(snapshot, &self.state.durable, None, derived.rows)?;

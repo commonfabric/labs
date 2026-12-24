@@ -4130,7 +4130,7 @@ impl Execution<'_> {
                     e.insert(layout::Layout::load(&mut reader, plans, relation, def)?)
                 }
             };
-            let def = layout.fit(def, &mut stored, &classes)?;
+            let def = layout.fit(def, &mut stored, &classes, &self.application.lacking)?;
             let mut staged = staged_labels.borrow_mut();
             let first = classes.next_class(0).map_err(|_| ReasonClass::Policy)?;
             for &index in &layout.indexes {
