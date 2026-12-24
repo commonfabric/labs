@@ -3,6 +3,7 @@
 import { deepEqual } from "@commonfabric/js-values/deep-equal";
 
 import {
+  type Binding,
   ReviewLabels,
   saveOutcomeQuery,
   snapshotDigest,
@@ -70,7 +71,7 @@ import {
   type RenderIssue,
 } from "../render/mod.ts";
 import { insideAddress } from "../render/links.ts";
-import { activation } from "../render/renderer.ts";
+import { activation, type ReviewTarget } from "../render/renderer.ts";
 import type {
   CoreBridge,
   CoreEntry,
@@ -202,6 +203,14 @@ type PendingSource =
     }
   );
 
+/**
+ * Signs the evidence of a direct press from the latest delivery. The result is
+ * `waiting` while an answer can still confirm what the control disclosed, and
+ * nothing once the delivery holds something else. The host passes the event
+ * that the core made for the press, once there is one.
+ */
+type Sign = (invocation?: EventMessage) => Bytes | "waiting" | undefined;
+
 type Request = SubscribeMessage | WindowMessage;
 type SubscriptionReply = Extract<
   KnownServerMessage,
@@ -324,6 +333,11 @@ export class RowClientHost {
   readonly #activations = new Map<
     string,
     { subId: number; mounted: () => boolean }
+  >();
+  /** Direct presses whose disclosure waits for an answer, in order. */
+  readonly #unsigned = new Map<
+    string,
+    { readonly invocation: EventMessage; readonly sign: Sign }
   >();
   #recoveryEpoch = 0;
   #awaitingRecoveryAnchor = false;
@@ -542,32 +556,64 @@ export class RowClientHost {
       !!sub?.confirmedWindow && sub.request?.kind !== "subscribe";
   }
 
-  // A delivery can change the labels or provenance behind unchanged
-  // text. Only the reviewed bindings participate in this comparison.
-  #reviewPress(
-    target: Parameters<NonNullable<RendererOptions["onReview"]>>[0],
-  ) {
+  /**
+   * Follows what a control discloses, from the moment the person presses it.
+   * The result compares it with the latest delivery, and gives the bindings
+   * once that confirms it. While an answer that can confirm it is outstanding,
+   * it gives `waiting`. It gives nothing if the control or the delivery holds
+   * something that the person had not seen.
+   *
+   * `press` names the event of the press, once the core has made one. From
+   * then on the press counts for what the control showed at that moment,
+   * whatever the person types next.
+   */
+  #disclosure(sub: Subscription, target: ReviewTarget) {
+    const epoch = this.#recoveryEpoch;
+    // A delivery can change the labels or provenance behind unchanged text.
+    const seen = new Map<string, { shown: string; digest: string }>();
+    let now: ReviewTarget | undefined;
+    return (press?: string) => {
+      if (press === undefined) now = target.current();
+      if (
+        !now || !sub.render || !this.#reviewReady(sub) ||
+        this.#recoveryEpoch !== epoch ||
+        this.#subscriptions.get(sub.view.subId) !== sub
+      ) return;
+      const confirmed: Binding[] = [];
+      for (const [name, column] of now.columns) {
+        const [binding] = sub.render.labels.bindings({
+          ...now,
+          template: now.windowId,
+          columns: new Map([[name, column]]),
+        }, "confirmed") ?? [];
+        if (!binding) continue;
+        const shown = now.disclosed[name];
+        const digest = snapshotDigest([binding]).toHex();
+        const earlier = seen.get(name);
+        if (earlier?.shown === shown && earlier.digest !== digest) return;
+        seen.set(name, { shown, digest });
+        confirmed.push(binding);
+      }
+      if (confirmed.length === now.columns.size) {
+        return { target: now, render: sub.render, bindings: confirmed };
+      }
+      const unanswered = this.#pending.unanswered(press) ||
+        (press === undefined && this.#renderer.pendingEdits.open);
+      return unanswered ? "waiting" : undefined;
+    };
+  }
+
+  #reviewPress(target: ReviewTarget) {
     if (!this.#connected) return () => false;
     if (!this.#options.transport.welcome?.interaction) return;
     const sub = this.#subscriptions.values().next().value;
-    if (!sub?.render || !this.#reviewReady(sub)) return () => false;
-    const epoch = this.#recoveryEpoch;
-    const labels = sub.render.labels;
-    const fields = { ...target, template: target.windowId };
-    const digest = () => {
-      const bindings = labels.bindings(fields, "confirmed");
-      return bindings && snapshotDigest(bindings).toHex();
-    };
-    const initial = digest();
-    return () =>
-      initial !== undefined && this.#reviewReady(sub) &&
-      this.#recoveryEpoch === epoch &&
-      this.#subscriptions.get(sub.view.subId) === sub &&
-      sub.render?.labels === labels && initial === digest();
+    const disclosure = sub && this.#disclosure(sub, target);
+    if (!disclosure?.()) return () => false;
+    return () => disclosure() !== undefined;
   }
 
   /** Pins the delivery at activation, or at focus for a server-issued challenge. */
-  #review(target: Parameters<NonNullable<RendererOptions["onReview"]>>[0]) {
+  #review(target: ReviewTarget) {
     const confirm = this.#options.confirmReview;
     const transport = this.#options.transport;
     const direct = !!transport.welcome?.interaction &&
@@ -595,11 +641,12 @@ export class RowClientHost {
       ? { seq: sub.render.seq, bindings }
       : undefined;
     const reply = Promise.withResolvers<string | undefined>();
+    // The session signs this single-use identifier with the invocation.
+    // The server checks the delivery and validity independently.
+    const nonce = crypto.getRandomValues(new Uint8Array(32)).toHex();
     if (transport.welcome?.interaction) {
-      if (!render) return;
-      // The session signs this single-use identifier with the invocation.
-      // The server checks the delivery and validity independently.
-      reply.resolve(crypto.getRandomValues(new Uint8Array(32)).toHex());
+      if (!render && !direct) return;
+      reply.resolve(nonce);
     } else {
       const requestId = this.#requestId();
       const bytes = encodeSpaceMessage({
@@ -625,6 +672,8 @@ export class RowClientHost {
       }
     }
     const epoch = this.#recoveryEpoch;
+    const disclosure = this.#disclosure(sub, target);
+    if (direct) disclosure();
     return (event: RenderEvent) => {
       const mounted = activation(event);
       const baselines = this.#baselines;
@@ -640,6 +689,65 @@ export class RowClientHost {
           !globalThis.navigator.userActivation.isActive
         )
       ) return;
+      const values = Object.fromEntries(
+        Object.entries(event.payload ?? {}).map(([k, v]) => [k, String(v)]),
+      );
+      const describe = (
+        { disclosed }: ReviewTarget,
+        positions: Positions,
+        owningRow: string,
+        nonce: string,
+      ): Review => ({
+        plan_hash: target.planHash,
+        template_hash: target.templateHash,
+        action_node: String(target.node),
+        instance,
+        owning_row: owningRow,
+        positions: {
+          space: Number(positions.space),
+          ...(positions.user === undefined
+            ? {}
+            : { user: Number(positions.user) }),
+        },
+        disclosed_bindings: disclosed,
+        inputs: Object.keys(values),
+        decision: {
+          title: target.action,
+          values,
+          proposal: { pattern: target.pattern, instance, row: owningRow },
+        },
+        nonce,
+      });
+      if (activate) {
+        // The session signs the complete invocation, including this render
+        // slice. A direct gesture has no detached confirmation signature.
+        this.#submit(
+          event,
+          (invocation) => {
+            const shown = disclosure(invocation?.clientEventId);
+            if (!shown || shown === "waiting") return shown;
+            const { positions } = sub;
+            if (!positions) return;
+            const row = invocation?.owningRow?.toHex() ??
+              shown.target.owningRow ?? instance;
+            return templateEvidence(
+              { seq: shown.render.seq, bindings: shown.bindings },
+              sub.view,
+              positions,
+              gesturePayload(
+                describe(shown.target, positions, row, nonce),
+                values,
+                time,
+              ),
+            );
+          },
+          undefined,
+          undefined,
+          undefined,
+          baselines,
+        );
+        return;
+      }
       // A person who left the view needs no message about its button.
       const left = () =>
         this.#closing || !this.#subscriptions.has(sub.view.subId);
@@ -650,51 +758,8 @@ export class RowClientHost {
         if (left()) return;
         if (replaced()) return this.#refuseChanged();
         if (!challenge) return;
-        const values = Object.fromEntries(
-          Object.entries(event.payload ?? {}).map(([k, v]) => [k, String(v)]),
-        );
-        const review: Review = {
-          plan_hash: target.planHash,
-          template_hash: target.templateHash,
-          action_node: String(target.node),
-          instance,
-          owning_row: owningRow,
-          positions: {
-            space: Number(positions.space),
-            ...(positions.user === undefined
-              ? {}
-              : { user: Number(positions.user) }),
-          },
-          disclosed_bindings: target.disclosed,
-          inputs: Object.keys(values),
-          decision: {
-            title: target.action,
-            values,
-            proposal: { pattern: target.pattern, instance, row: owningRow },
-          },
-          nonce: challenge,
-        };
-        if (activate) {
-          if (!render || !mounted?.()) return;
-          // The session signs the complete invocation, including this render
-          // slice. A direct gesture has no detached confirmation signature.
-          const evidence = templateEvidence(
-            render,
-            sub.view,
-            positions,
-            gesturePayload(review, values, time),
-          );
-          this.#submit(
-            event,
-            evidence,
-            undefined,
-            undefined,
-            undefined,
-            baselines,
-          );
-          return;
-        }
-        if (!confirm) return;
+        if (!confirm || (direct && !render)) return;
+        const review = describe(target, positions, owningRow, challenge);
         const confirmation = confirm(review);
         // A draft refresh can still be delivering when the review opens.
         // Resolve against its published cut while keeping the original
@@ -823,10 +888,14 @@ export class RowClientHost {
     this.#submit(event, evidence);
   }
 
-  /** `baselines` is the page's count when the person made the gesture. */
+  /**
+   * `proof` is the evidence of a reviewed gesture, or signs it when the core
+   * takes the gesture. `baselines` is the page's count when the person made
+   * the gesture.
+   */
   #submit(
     event: RenderEvent,
-    evidence?: Bytes,
+    proof?: Bytes | Sign,
     submitted?: (result?: ReturnType<HostCoreCodec["decodeSubmit"]>) => void,
     signal?: AbortSignal,
     prepared?: PreparedReview,
@@ -840,6 +909,19 @@ export class RowClientHost {
     const submit = () => {
       const { core, codec } = this.#options;
       if (this.#closing || signal?.aborted) return edits.finish(event);
+      let evidence: Bytes | undefined;
+      let sign: Sign | undefined;
+      if (typeof proof === "function") {
+        const signed = proof();
+        if (!signed) {
+          // A person who left the view needs no message about its button.
+          if (this.#subscriptions.size) this.#refuseChanged();
+          submitted?.();
+          return edits.finish(event);
+        }
+        if (signed === "waiting") sign = proof;
+        else evidence = signed;
+      } else evidence = proof;
       let bytes: Bytes;
       try {
         bytes = codec.encodeGesture(event, this.#baselines - baselines);
@@ -863,12 +945,18 @@ export class RowClientHost {
         if (mounted && epoch === this.#recoveryEpoch && mounted()) {
           this.#activations.set(invocation.clientEventId, { subId, mounted });
         }
-        this.#pending.add(
-          subId,
-          evidence ? { ...invocation, evidence } : invocation,
-          undefined,
-          sub.positions?.generation ?? 0n,
-        );
+        const generation = sub.positions?.generation ?? 0n;
+        if (sign) {
+          this.#pending.addUnsigned(subId, invocation, generation);
+          this.#unsigned.set(invocation.clientEventId, { invocation, sign });
+        } else {
+          this.#pending.add(
+            subId,
+            evidence ? { ...invocation, evidence } : invocation,
+            undefined,
+            generation,
+          );
+        }
         if (epoch === this.#recoveryEpoch && this.#connected) {
           this.#renderer.pendingDisplays.start(
             event,
@@ -1163,6 +1251,7 @@ export class RowClientHost {
     this.#restoringConnection = connected;
     this.#lastSeq = 0n;
     this.#activations.clear();
+    this.#unsigned.clear();
     this.#renderer.pendingDisplays.clear();
     this.#recoveryEpoch++;
     const interruptedDrain = !connected && this.#drainingDeferredFrame;
@@ -1831,6 +1920,7 @@ export class RowClientHost {
       return;
     }
     this.#activations.clear();
+    this.#unsigned.clear();
     this.#renderer.pendingDisplays.clear();
     this.#recoveryEpoch++;
     this.#lastSeq = gap.seq;
@@ -1935,6 +2025,7 @@ export class RowClientHost {
             this.#completeRequest(sub);
             this.#finishBaseline(sub);
           }
+          this.#signPresses();
         }
         break;
       }
@@ -1970,6 +2061,7 @@ export class RowClientHost {
           this.#clock.now(),
         );
         this.#clearInactiveDisplays();
+        this.#signPresses();
         this.#reloadPlans(reloads);
         for (const reply of message.outcomes) {
           const origin = this.#activations.get(reply.clientEventId);
@@ -2006,6 +2098,23 @@ export class RowClientHost {
         break;
       case "stream":
         break;
+    }
+  }
+
+  /**
+   * Helper for applying deliveries, which signs each press whose disclosure is
+   * confirmed now. A press that would release something else is refused like
+   * one that the server refuses, so that the core drops what it predicted.
+   */
+  #signPresses(): void {
+    for (const [id, { invocation, sign }] of this.#unsigned) {
+      const evidence = this.#pending.hasTransmission(id)
+        ? sign(invocation)
+        : undefined;
+      if (evidence === "waiting") continue;
+      this.#unsigned.delete(id);
+      if (evidence) this.#pending.sign({ ...invocation, evidence });
+      else this.#recovered(recoveryRejection(id, "fresh-gesture-required"));
     }
   }
 

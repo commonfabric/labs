@@ -146,8 +146,9 @@ export async function mountPattern(
   ) => Promise<void>,
   callbacks: MountCallbacks & { onWithdrawn?: () => void } = {},
 ) {
-  // The events that this view has issued, on any of its connections.
-  const issued = new Set<string>();
+  // When the person made each event that this view has issued, on any of its
+  // connections.
+  const issued = new Map<string, number>();
   let host: RowClientHost | undefined;
   // An outcome can arrive on a connection just before the view leaves it.
   const settleDetached = (outcome: EventOutcome) => {
@@ -208,7 +209,9 @@ export async function mountPattern(
     };
     const alert = document.createElement("p");
     alert.setAttribute("role", "alert");
+    let refusedAt = 0;
     const refused = (reason: Reason) => {
+      refusedAt = Date.now();
       alert.textContent = refusalMessage(reason);
       root.prepend(alert);
     };
@@ -307,7 +310,7 @@ export async function mountPattern(
             if (session.paused) return false;
             // The core supplies the binding. This mount owns its branch.
             view.track(message.clientEventId);
-            issued.add(message.clientEventId);
+            issued.set(message.clientEventId, message.createdAtMs);
             callbacks.onSubmit?.();
             session.submit(
               sub.branch === undefined
@@ -331,6 +334,7 @@ export async function mountPattern(
       hasPendingReplay: (wake) => session.hasPendingReplay(wake),
       onOutcome(outcome) {
         if (closed) return;
+        const made = issued.get(outcome.clientEventId);
         view.acknowledge(outcome.clientEventId, outcome.kind);
         if (outcome.kind !== "busy") issued.delete(outcome.clientEventId);
         session.settle(outcome).catch((error) =>
@@ -339,7 +343,9 @@ export async function mountPattern(
         if (outcome.kind === "refused" || outcome.kind === "rejected") {
           refused(outcome.reason);
         } else if (outcome.kind === "committed") {
-          alert.remove();
+          // The answer to something the person did before the message appeared
+          // does not take it away.
+          if (made !== undefined && made > refusedAt) alert.remove();
           callbacks.onCommit?.();
         }
       },

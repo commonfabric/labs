@@ -3,7 +3,7 @@ import { takeActivation } from "@commonfabric/ui-handles";
 
 import { ownsActivationPath, ReviewPresses } from "./review-press.ts";
 import { PendingDisplays } from "./pending.ts";
-import { PendingEdits } from "./editing.ts";
+import { type Entry, PendingEdits, reportsEntry } from "./editing.ts";
 import { bindLink } from "./links.ts";
 import {
   bindGuest,
@@ -157,8 +157,21 @@ interface List {
   readonly items: Map<ListKey, Mounted>;
 }
 
+/** A press on a control that asks for a review. */
+interface Press {
+  /** Position of the press among the gestures and edits. */
+  readonly order: number;
+
+  /** Values that the disclosed controls showed before the core did. */
+  readonly entries: Map<HoleId, Entry>;
+}
+
 interface Mounted {
   readonly shown: Map<HoleId, string | number | bigint | boolean>;
+
+  /** Position of the latest change of each shown value among the gestures. */
+  readonly changed: Map<HoleId, number>;
+
   readonly instance: InstanceRef;
   readonly templateKey: TemplateKey;
   readonly first: DomNode;
@@ -268,6 +281,50 @@ function embedded({ owner, slot }: Destination): boolean {
   return slot?.kind === "slot";
 }
 
+/** A mounted control that asks for a review, with the values that it shows. */
+export interface ReviewTarget {
+  planHash: string;
+  templateHash: string;
+
+  /** Projection slot of the owning list, or zero for the subscription. */
+  windowId: number;
+
+  handler: number;
+  node: number;
+
+  /** Surface name from the signed template's constants. */
+  pattern: string;
+
+  /** Action name on this control. */
+  action: string;
+
+  /** Evidence names declared on the surface, in order. */
+  integrity: readonly string[];
+
+  /** Key of the owning row. The server's answer can replace one made here. */
+  readonly owningRow: string | undefined;
+
+  disclosed: Record<string, string>;
+  view: number;
+  columns: ReadonlyMap<string, number>;
+
+  /** Names of the disclosed string literal unions, by hole and tag. */
+  cases: ReadonlyMap<string, ReadonlyMap<number, string>>;
+
+  /** A challenge protocol can prepare the binding before activation. */
+  onFocus: boolean;
+
+  /** Native submit events can originate outside the submitter. */
+  form: boolean;
+
+  /**
+   * Returns the control as the page shows it now, or nothing if it discloses
+   * something that the person had not seen. A value that they had entered
+   * counts as seen, also if the page shows it only now.
+   */
+  current: () => ReviewTarget | undefined;
+}
+
 /** Browser callbacks for declared gestures and core-side refusals. */
 export interface RendererOptions {
   /** Receives a checked address and the person's new-tab preference. */
@@ -290,42 +347,12 @@ export interface RendererOptions {
 
   /** Captures the confirmed disclosure while a browser control is pressed. */
   readonly onReviewPress?: (
-    target: Parameters<NonNullable<RendererOptions["onReview"]>>[0],
+    target: ReviewTarget,
   ) => (() => boolean) | undefined;
 
-  readonly onReview?: (target: {
-    planHash: string;
-    templateHash: string;
-
-    /** Projection slot of the owning list, or zero for the subscription. */
-    windowId: number;
-
-    handler: number;
-    node: number;
-
-    /** Surface name from the signed template's constants. */
-    pattern: string;
-
-    /** Action name on this control. */
-    action: string;
-
-    /** Evidence names declared on the surface, in order. */
-    integrity: readonly string[];
-
-    owningRow?: string;
-    disclosed: Record<string, string>;
-    view: number;
-    columns: ReadonlyMap<string, number>;
-
-    /** Names of the disclosed string literal unions, by hole and tag. */
-    cases: ReadonlyMap<string, ReadonlyMap<number, string>>;
-
-    /** A challenge protocol can prepare the binding before activation. */
-    onFocus: boolean;
-
-    /** Native submit events can originate outside the submitter. */
-    form: boolean;
-  }) => ((event: RenderEvent) => void) | undefined;
+  readonly onReview?: (
+    target: ReviewTarget,
+  ) => ((event: RenderEvent) => void) | undefined;
   readonly guests?: GuestSession;
   readonly onGuest?: SubmitGuest;
   readonly onEvent?: (event: RenderEvent) => void;
@@ -911,7 +938,13 @@ export class Renderer {
       }
       this.#pendingEdits.bind(element, eventType, cleanups);
       let challenge: ((event: RenderEvent) => void) | undefined;
-      const target = (onFocus: boolean) => {
+      const target = (
+        onFocus: boolean,
+        press: Press = {
+          order: this.#pendingEdits.press(),
+          entries: new Map(),
+        },
+      ): ReviewTarget | undefined => {
         if (!review || this.#disposed || this.#applying) return;
         let owner: Mounted | undefined = mounted;
         while (owner && !owner.item) owner = owner.owner;
@@ -922,9 +955,9 @@ export class Renderer {
           const hole = definition.holes.get(id)!;
           columns.set(String(id), hole.field);
           if (hole.cases) cases.set(String(id), hole.cases);
-          const value = mounted.shown.get(id);
+          const value = this.#seen(mounted, id, press);
           if (value === undefined) return;
-          disclosed[id] = String(value);
+          disclosed[id] = value;
         }
         return {
           ...review,
@@ -932,11 +965,14 @@ export class Renderer {
           form: element.localName === "form",
           windowId: owner?.list?.windowId ?? 0,
           planHash: templateKey.planHash,
-          owningRow: owner?.item?.key.toString(),
+          get owningRow() {
+            return owner?.item?.key.toString();
+          },
           disclosed,
           view,
           columns,
           cases,
+          current: () => target(false, press),
         };
       };
       const focus = (focusEvent?: Event) => {
@@ -948,18 +984,7 @@ export class Renderer {
         if (this.#presses && element instanceof Element) {
           cleanups.push(this.#presses.bind(element, eventType, () => {
             const start = target(false);
-            if (!start) return () => false;
-            const sameDelivery = this.#options.onReviewPress?.(start);
-            if (!sameDelivery) return;
-            return () => {
-              const now = target(false);
-              return !!now && now.owningRow === start.owningRow &&
-                now.windowId === start.windowId &&
-                review.discloses.every((id) =>
-                  now.disclosed[id] === start.disclosed[id]
-                ) &&
-                sameDelivery();
-            };
+            return start ? this.#options.onReviewPress?.(start) : () => false;
           }));
         }
         if (eventType === "click") reviewedClicks.add(element);
@@ -1088,6 +1113,7 @@ export class Renderer {
     fragment.insertBefore(last, null);
     const mounted: Mounted = {
       shown: new Map(),
+      changed: new Map(),
       instance,
       templateKey,
       first,
@@ -1207,6 +1233,11 @@ export class Renderer {
     // A review discloses the name that the component received.
     const shape = writers.find((writer) => writer.shape)?.shape;
     const shown = accepted && shape ? restoreNames(shape, value) : value;
+    if (!Object.is(shown, mounted.shown.get(hole))) {
+      const before = mounted.changed.get(hole) ?? 0;
+      const position = this.#pendingEdits.changed(gesture);
+      mounted.changed.set(hole, Math.max(before, position));
+    }
     if (
       accepted &&
       (typeof shown === "boolean" || typeof shown === "string" ||
@@ -1214,6 +1245,31 @@ export class Renderer {
     ) {
       mounted.shown.set(hole, shown);
     } else mounted.shown.delete(hole);
+  }
+
+  /**
+   * Returns the disclosed value that a person had seen when they pressed the
+   * control, or nothing if the page has replaced it since. A field shows what
+   * they entered before the page does, so that value counts as seen.
+   */
+  #seen(mounted: Mounted, hole: HoleId, press: Press): string | undefined {
+    const field = mounted.holes.get(hole)?.find((writer) =>
+      writer.editingValue
+    );
+    const latest = field && this.#pendingEdits.entry(field.node);
+    if (latest && latest.order < press.order) press.entries.set(hole, latest);
+    const entry = press.entries.get(hole);
+    const value = mounted.shown.get(hole);
+    const shown = value === undefined ? undefined : String(value);
+    const changed = mounted.changed.get(hole) ?? 0;
+    // The core's own result for the entry shows what became of it.
+    if (!entry || changed === entry.order) {
+      return changed < press.order ? shown : undefined;
+    }
+    // An answer to an earlier letter does not show while the field has more.
+    return changed < press.order || latest || entry.value === shown
+      ? entry.value
+      : undefined;
   }
 
   /** Returns whether a value could replace newer text of a control. */
@@ -1471,8 +1527,14 @@ export class Renderer {
       handles,
       ...(payloadNames.length > 0 ? { payload } : {}),
     };
-    const edited = event.type === "cf-input" || event.type === "cf-change";
-    this.#pendingEdits.capture(gesture, edited ? element : undefined);
+    const edited = reportsEntry(element, event.type) ? element : undefined;
+    const entered = edited &&
+      payloadValue(this.#options.components, element, event, "value");
+    this.#pendingEdits.capture(
+      gesture,
+      edited,
+      entered === undefined ? undefined : String(entered),
+    );
     if (
       reviewed ? takeActivation(event) : event.isTrusted &&
         ["click", "keydown", "keyup", "submit"].includes(event.type)
