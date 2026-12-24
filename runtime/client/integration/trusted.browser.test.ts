@@ -304,12 +304,8 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             expect(signed).toHaveLength(6);
             // The connection is replaced while the button is held. Only a
             // changed title cancels the press.
-            for (
-              const [renamed, draft, note] of [
-                [false, "Prune apples", "Dig beds"],
-                [true, "Keep this one", "Rake leaves"],
-              ] as const
-            ) {
+            for (const renamed of [false, true]) {
+              const draft = renamed ? "Keep this one" : "Prune apples";
               await message.locator("input").fill(draft);
               await message.locator("cf-button").hover();
               await page.mouse.down();
@@ -317,11 +313,15 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
               await page.locator("main[data-reset=pending]").waitFor();
               if (renamed) {
                 await rename.click();
+              } else {
+                await peer.locator("cf-submit-input input").fill("Dig beds");
+                await peer.locator("cf-submit-input input").press("Enter");
               }
               await main.dispatchEvent("release-reset");
-              await peer.locator("cf-submit-input input").fill(note);
-              await peer.locator("cf-submit-input input").press("Enter");
-              await page.locator("main p", { hasText: note }).waitFor();
+              // The page shows what changed while it had no connection.
+              await (renamed
+                ? title.filter({ hasText: "Garden room" })
+                : page.locator("main p", { hasText: "Dig beds" })).waitFor();
               await page.mouse.up();
               if (renamed) {
                 expect(await main.getAttribute("data-refusals")).toBe("12");
@@ -342,7 +342,6 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
                 "Pick mint",
                 "Plant roses",
                 "Prune apples",
-                "Rake leaves",
                 "Save seeds",
                 "Sow peas",
                 "Water herbs",
