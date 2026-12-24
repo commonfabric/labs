@@ -1052,6 +1052,93 @@ fn withheld_part_postings_and_rows_are_never_read() {
     assert_eq!(baseline.work, after_unrelated.work);
 }
 
+/// A row that a filter leaves out still counts in the answer, since the search
+/// tested a value of it. A strict search is refused where it may not read that
+/// value (SEARCH-39).
+#[test]
+fn a_strict_search_finds_the_classes_of_the_rows_that_a_filter_tested() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("text.sqlite"));
+    store
+        .write(|writer| {
+            assert!(writer.prepare_text_site(FIRST, b"search")?);
+            writer.publish_text_site(FIRST, b"search")
+        })
+        .unwrap();
+    let class = |store: &mut Store, components: &[u32]| {
+        store
+            .write(|writer| writer.text_class(FIRST, components))
+            .unwrap()
+    };
+    let (open, secret) = (class(&mut store, &[0]), class(&mut store, &[0, 7]));
+    assert_eq!(class(&mut store, &[0]), open);
+    let key = RowKey {
+        relation: NOTES.relation.0,
+        id: vec![1; 32],
+    };
+    let texts = [Text::from("alpha"), Text::from("")];
+    let write = |store: &mut Store, old: Option<&[_]>, new: Option<&[_]>| {
+        let document = |tested| Document {
+            key: &key,
+            position: 1,
+            existence: 0,
+            contribution: open,
+            equality: b"left out",
+            fields: &texts,
+            tested,
+        };
+        let (old, new) = (old.map(document), new.map(document));
+        store
+            .write(|writer| writer.change_text_index(FIRST, old.as_ref(), new.as_ref()))
+            .unwrap();
+    };
+    let held = |store: &Store, key: &[u8]| {
+        let mut reader = store.reader().unwrap();
+        reader
+            .read(|s| {
+                // A key that only tests a row makes no part to search.
+                assert_eq!(s.text_classes_for(FIRST, key)?, []);
+                s.text_presence(FIRST, key)
+            })
+            .unwrap()
+    };
+    let refused = |store: &Store| {
+        let sources = [Source {
+            index: FIRST,
+            equality: b"room",
+        }];
+        let found = search(
+            &mut store.reader().unwrap(),
+            &sources,
+            &mut Viewer::new(&[0, open]),
+            "alpha",
+            &Default::default(),
+            window(10),
+            RowMode::Strict,
+        );
+        let refused = matches!(found, Err(SearchError::Withheld));
+        assert!(refused || found.unwrap().hits.is_empty());
+        refused
+    };
+
+    let first = [(b"room".to_vec(), secret), (b"day".to_vec(), open)];
+    write(&mut store, None, Some(&first));
+    assert_eq!(held(&store, b"room"), [(secret, vec![0, 7])]);
+    assert_eq!(held(&store, b"day"), [(open, vec![0])]);
+    assert_eq!(held(&store, b"other"), []);
+    assert!(refused(&store));
+
+    // A change of the class alone is a change of the row.
+    let second = [(b"room".to_vec(), open)];
+    write(&mut store, Some(&first), Some(&second));
+    assert_eq!(held(&store, b"room"), [(open, vec![0])]);
+    assert_eq!(held(&store, b"day"), []);
+    assert!(!refused(&store));
+
+    write(&mut store, Some(&second), None);
+    assert_eq!(held(&store, b"room"), []);
+}
+
 #[test]
 fn t_search_3_withheld_matches_cannot_make_a_readable_rare_word_common() {
     let dir = tempfile::tempdir().unwrap();

@@ -4,16 +4,18 @@ use commonfabric_core_ir::plan::*;
 
 const STATE: &str = r#"
 import {pattern,searchText,UI,type PatternState,type Default,type PerSession,type PerUser} from '@commonfabric/pattern-language';
-type Item = {title:string; body:string; room:string; done:boolean; rank:number; tags:string[]; topic?:string; hidden?:boolean};
+type Item = {title:string; body:string; room:string; kind:"note"|"task"; done:boolean; rank:number; tags:string[]; topic?:string; hidden?:boolean};
 type State = {
     items:Default<Item[],[]>;
     others:Default<Item[],[]>;
     mine:PerUser<Default<Item[],[]>>;
     room:PerSession<Default<string,"lobby">>;
+    topic:PerSession<string|undefined>;
     least:PerSession<Default<number,0>>;
 };
 const LIMIT = 3;
 const label = (r:{title:string}) => r.title.trim().toLowerCase();
+const open = (rows:Item[]) => rows.filter(r=>!r.done);
 "#;
 
 /// Compiles one search and returns its plan, its output's query and the
@@ -47,6 +49,13 @@ fn recomputes(compiled: &CompiledPlan) -> Vec<&Diagnostic> {
         .iter()
         .filter(|d| d.rule == "VIEW-11" && d.message.contains("recomputes"))
         .collect()
+}
+
+/// The one notice that names why a search reads all of its input.
+fn reason<'a>(compiled: &'a CompiledPlan, search: &str) -> &'a str {
+    let notices = recomputes(compiled);
+    assert_eq!(notices.len(), 1, "{search}: {:?}", compiled.diagnostics);
+    &notices[0].message
 }
 
 fn definition<'a>(plan: &'a ExecutablePlan, source: &IndexedSearchSource) -> &'a IndexDef {
@@ -104,6 +113,13 @@ fn t_search_15_a_filter_or_map_of_each_row_alone_reads_an_index() {
             1,
             true,
         ),
+        (
+            "s.items.map(r=>({text:r.title,rank:r.rank})).filter(r=>r.rank>1)",
+            "r=>[r.text]",
+            true,
+            0,
+            true,
+        ),
         // The rows of a map can hold the row they came from.
         (
             "s.items.map(r=>({note:r,text:r.title}))",
@@ -146,6 +162,14 @@ fn t_search_15_a_filter_or_map_of_each_row_alone_reads_an_index() {
             "r=>[r.title]",
             false,
             2,
+            false,
+        ),
+        // The optional value is tested after the comparison before it.
+        (
+            "s.items.filter(r=>r.kind===s.room&&r.topic===s.room)",
+            "r=>[r.title]",
+            false,
+            3,
             false,
         ),
         // The index holds that the test of a row failed.
@@ -210,6 +234,7 @@ fn t_search_15_a_named_collection_and_computed_fields_read_an_index() {
 
 #[test]
 fn a_search_that_cannot_read_an_index_is_reported_with_its_reason() {
+    let filters = format!("s.items{}", ".filter(r=>!r.done)".repeat(33));
     for (rows, fields, reason) in [
         ("s.items.filter(r=>r.rank>s.least)", "r=>[r.title]", "`===`"),
         (
@@ -244,13 +269,24 @@ fn a_search_that_cannot_read_an_index_is_reported_with_its_reason() {
             "r=>[r.tag]",
             "several elements",
         ),
+        ("s.mine", "r=>[r.title]", "whole space"),
+        (
+            "s.items.filter(r=>r.topic===s.topic)",
+            "r=>[r.title]",
+            "`===`",
+        ),
+        (&filters, "r=>[r.title]", "more than 32"),
+        ("s.items", "r=>[r.title],weights:[1,2]", "`weights`"),
+        (
+            "s.items.filter(r=>!r.done)",
+            "r=>[r.title],weights:[1,2]",
+            "`weights`",
+        ),
     ] {
         let (compiled, plan, query) = search(rows, &format!("{{fields:{fields}}}"));
         assert!(sources(&query).is_none(), "{rows}: {query:?}");
-        let [notice] = recomputes(&compiled)[..] else {
-            panic!("{rows}: {:?}", compiled.diagnostics)
-        };
-        assert!(notice.message.contains(reason), "{rows}: {notice:?}");
+        let notice = self::reason(&compiled, rows);
+        assert!(notice.contains(reason), "{rows}: {notice}");
         // An attempt that was given up leaves no index for the writer to fill.
         assert!(
             plan.relations
@@ -269,6 +305,7 @@ fn a_filter_that_reads_the_viewer_or_the_day_is_not_part_of_an_index() {
     for (filter, compared) in [
         ("r.by===viewer", true),
         ("viewer===r.by", true),
+        ("r.by===me", true),
         ("r.day===utcDay", false),
         ("r.by!==viewer", false),
         ("r.day<utcDay", false),
@@ -278,9 +315,12 @@ fn a_filter_that_reads_the_viewer_or_the_day_is_not_part_of_an_index() {
             "import {{pattern,searchText,type PatternState,type Default,type Principal}} from '@commonfabric/pattern-language';
             type Entry = {{text:string; day:number; by:Principal}};
             type State = {{entries:Default<Entry[],[]>}};
-            export default pattern((s:PatternState<State>,{{viewer,utcDay}})=>({{
-                hits:searchText(s.entries.filter(r=>{filter}),\"alpha\",{{fields:r=>[r.text]}}).map(hit=>hit.score)
-            }}));"
+            export default pattern((s:PatternState<State>,{{viewer,utcDay}})=>{{
+                const me=viewer;
+                return {{
+                    hits:searchText(s.entries.filter(r=>{filter}),\"alpha\",{{fields:r=>[r.text]}}).map(hit=>hit.score)
+                }};
+            }});"
         )));
         let indexes = plan.relations.values().flat_map(|r| r.indexes.values());
         let searches: Vec<_> = indexes
@@ -294,10 +334,8 @@ fn a_filter_that_reads_the_viewer_or_the_day_is_not_part_of_an_index() {
             assert!(recomputes(&compiled).is_empty(), "{filter}");
         } else {
             assert!(searches.is_empty(), "{filter}: {searches:?}");
-            let [notice] = recomputes(&compiled)[..] else {
-                panic!("{filter}: {:?}", compiled.diagnostics)
-            };
-            assert!(notice.message.contains("`===`"), "{filter}: {notice:?}");
+            let notice = reason(&compiled, filter);
+            assert!(notice.contains("`===`"), "{filter}: {notice}");
         }
     }
 }
@@ -311,15 +349,34 @@ fn a_search_inside_a_function_is_reported_with_its_reason() {
         (filters(32), "larger computation"),
         (filters(33), "more than 32"),
         ("s.items.slice(0,3)".to_owned(), "sliced"),
+        (
+            "[...s.items.map(r=>({title:r.title})),...s.others.map(r=>({title:r.title}))]"
+                .to_owned(),
+            "joins several",
+        ),
     ] {
         let (compiled, _) = accepted(&request(&format!(
             "{STATE}export default pattern((s:PatternState<State>)=>({{
                 found:searchText({rows},\"alpha\",{{fields:r=>[r.title]}}).length>s.least
             }}));"
         )));
-        let [notice] = recomputes(&compiled)[..] else {
-            panic!("{rows}: {:?}", compiled.diagnostics)
-        };
-        assert!(notice.message.contains(reason), "{rows}: {notice:?}");
+        let notice = self::reason(&compiled, &rows);
+        assert!(notice.contains(reason), "{rows}: {notice}");
+    }
+}
+
+/// SEARCH-40. An index knows the values of a row, not its place in the list or
+/// what a function of the pattern does with the list.
+#[test]
+fn a_search_over_rows_that_a_function_computes_reads_all_rows() {
+    for (rows, fields) in [
+        ("s.items.map((r,i)=>({text:r.title,i}))", "r=>[r.text]"),
+        ("s.items.filter((r,i)=>i>2)", "r=>[r.title]"),
+        ("open(s.items)", "r=>[r.title]"),
+    ] {
+        let (compiled, _, query) = search(rows, &format!("{{fields:{fields}}}"));
+        assert!(sources(&query).is_none(), "{rows}: {query:?}");
+        let scans = |d: &Diagnostic| d.message.contains("scans an unbounded collection");
+        assert!(compiled.diagnostics.iter().any(scans), "{rows}");
     }
 }

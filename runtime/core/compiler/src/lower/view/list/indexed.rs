@@ -24,6 +24,7 @@ const FILTER: Reason = "a filter of its input is not made of tests of the row al
                         with an input of the same type, joined by `&&`";
 const MAP: Reason = "a `map` of its input reads more than its own row";
 const FIELDS: Reason = "`fields` does not return an array literal computed from the row alone";
+const WEIGHTS: Reason = "`weights` does not have one number for each searched field";
 const TARGET: Reason = "its query is not an input or a literal";
 
 fn recomputes(reason: Reason) -> String {
@@ -231,7 +232,7 @@ impl<'a> Lower<'a, '_> {
             return Err(FIELDS);
         };
         if weights.as_ref().is_some_and(|w| w.len() != columns.len()) {
-            return Err(FIELDS);
+            return Err(WEIGHTS);
         }
         if !self.plan.can_index_text(relation, &columns) {
             return Err(COLUMN);
@@ -449,7 +450,7 @@ impl<'a> Lower<'a, '_> {
         } = &spec
             && weights.len() != width
         {
-            return Err(FIELDS);
+            return Err(WEIGHTS);
         }
 
         // The ranker gets the fields of each row from the index.
