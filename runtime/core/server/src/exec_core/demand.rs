@@ -599,13 +599,13 @@ impl Demand {
                         .map(|hash| assets.entries[hash].installed.verified().executable()),
                 ),
             );
-        let shows_members = !draws_members && plan.shows_member_exports(mounted.iter().copied());
-        let reads_members = shows_members || reads_in_parts;
+        let reads_exports = !draws_members && plan.shows_member_exports(mounted.iter().copied());
+        let reads_members = reads_exports || reads_in_parts;
         // A reviewed control needs confirmed view labels and provenance
         // for its disclosure set, even on a locally editable root.
         let projected_only = !plan.interface.reviewed_writers.is_empty()
             || project_children
-            || shows_members
+            || reads_exports
             || directory
             || columns::private(plan)
             || checked_destinations(plan)
