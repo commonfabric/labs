@@ -1105,7 +1105,7 @@ impl Machine<'_, '_, '_> {
                 .is_some_and(|h| self.plan.handlers[&h].function == site.function)
             && let Some(operation) = self.verified_operation(site.function)?
         {
-            let passed = self.passed_authorship(value)?;
+            let passed = self.passed_on(value)?;
             value.label = self.labels.stamp(&value.label, inputs, &operation)?;
             self.add_evidence(value, passed)?;
         }
