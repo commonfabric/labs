@@ -785,6 +785,9 @@ fn home_space_records_and_both_revocation_scopes_follow_the_receipt() {
         assert!(copy.delegations(issuer).unwrap() == store.delegations(issuer).unwrap());
         assert!(copy.revocations(issuer).unwrap() == store.revocations(issuer).unwrap());
         assert!(store.delegations(issuer).unwrap() == [link.clone()]);
+        assert!(store.delegation_recorded(issuer, link.id).unwrap());
+        assert!(!store.delegation_recorded(issuer, unlisted.id).unwrap());
+        assert!(!store.delegation_recorded(OWNER, link.id).unwrap());
         assert_eq!(store.revocations(issuer).unwrap().len(), n);
         assert_eq!(store.delegation_revoked(&link).unwrap(), n > 0);
         assert_eq!(store.delegation_revoked(&unlisted).unwrap(), n == 2);
