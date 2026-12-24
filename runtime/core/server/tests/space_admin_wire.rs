@@ -1659,7 +1659,7 @@ fn search_map_with_external_reads_requires_full_evaluation() {
         .fields
         .insert(FieldUse {
             relation: site.relation,
-            field: site.fields[0],
+            field: site.columns()[0],
         });
     assert!(Site::windowed(&executable, query).is_none());
 }
@@ -6065,8 +6065,13 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
     );
 }
 
+#[path = "support/cross_space_verbs.rs"]
+mod cross_space_verbs;
+
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/plan_loads.rs"]
+mod plan_loads;
 #[path = "support/removed_instances.rs"]
 mod removed_instances;
 

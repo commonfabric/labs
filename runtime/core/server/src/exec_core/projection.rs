@@ -1494,6 +1494,7 @@ impl ExecSpaceCore {
         let frame = client::Frame {
             sequence: 1,
             deltas: vec![client::ConfirmedDelta {
+                session: vec![],
                 subscription: sub,
                 request_id: None,
                 window: None,

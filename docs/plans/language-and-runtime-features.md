@@ -118,12 +118,15 @@ the same pull request.
 
 ## Search
 
-7. [ ] **Search with a filter, a map, a union or withheld rows.** Each turns the
-   index off today. A search without an index holds its input in an array, which
-   the operation library bounds at 4,096 elements. The store supports the parts
-   and unions that [SEARCH-38, SEARCH-39 and
-   SEARCH-42](../specs/compiled-row-runtime/15-search.md) need. The compiler and
-   the evaluator do not use them.
+7. [ ] **Search with a filter, a map, a union or withheld rows.** `searchText`
+   reads an index for the filters and maps of [SEARCH-38 and
+   SEARCH-39](../specs/compiled-row-runtime/15-search.md), where a filter
+   compares with an input or the viewer. A comparison with the day or with a
+   field of a row that the query looked up, a union (SEARCH-42), withheld rows,
+   and `nearest` over a filter or a map turn the index off. A search without an
+   index holds its input in an array, which the operation library bounds at
+   4,096 elements. The store supports unions. The compiler and the evaluator do
+   not use them.
    _Done when_ each form that these rules admit, and a `listWithSkip` source
    (SEARCH-13), returns at 100,000 rows the results that the reference evaluator
    defines. Other forms give the notice of SEARCH-40.
@@ -322,7 +325,7 @@ result on every target
     causes one call, the key does not reach the model service, and in a list
     only the row whose key changed asks again. _Needs_ step 5.
 
-## Loops
+## Statements
 
 23. [x] **Loops in handlers and functions.** A handler, and a function at module
     scope, can repeat with `while`, `do ... while`, a counted
@@ -334,6 +337,15 @@ result on every target
     with `Limit`, a write that everyone may read is refused after a jump that a
     private value decided, and an output of a pattern depends on such a value
     only if it uses the result of the loop.
+26. [x] **`switch` on any value, and a `return` in it.** A `switch` can test the
+    tag of a tagged union, a literal union, a string, a number or a boolean,
+    cases can share statements, and a `return` can stand in a `switch` anywhere
+    in a function (LANG-35, LANG-72). A `for` loop can update two variables. A
+    function needs a `return` only where its end can be reached and its result
+    cannot be `undefined`.
+    _Done when_ each form gives the result that JavaScript gives, a missing case
+    of a type with a known list of values is an error unless a `default` covers
+    it, and a write in or after a `switch` depends on the values that decided it.
 
 ## Creating an instance with its first rows
 
@@ -352,8 +364,8 @@ result on every target
 
 ## Order
 
-Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19, 21, 23 and 24 can start at once. Step 3
-follows 1 and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16
+Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19, 21, 23, 24 and 26 can start at once. Step
+3 follows 1 and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16
 follows 12, step 17 follows 1 and 7, step 20 follows 1 and 2, step 22 follows 5,
 and step 25 follows 13. Step 10 waits for a ruling. Pull requests #10798 to
 #10804 carry out the plan for [live

@@ -369,7 +369,10 @@ states what a committed outcome and a refusal carry:
   views. Events beyond that are lost with the page.
 - **CLIENT-25.** A `subscribe` or a `window` can also be answered `busy`
   when a space is over its memory budget. The client keeps what it shows,
-  marks the view as loading, and asks again after the stated time.
+  marks the view as loading, and asks again after the stated time. A `busy`
+  that names the `subscribe` of an open view ends that view, for example
+  because its space moves to another server. The client then subscribes again
+  in the same way.
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
   naming the plans it holds, and the `first` message carries the new plan.
   Views whose template hash changed are mounted again. The client does not
@@ -735,9 +738,27 @@ server's durable store (DATA-24).
   `event` message carries their values. On the server they are inputs of the
   event, with the label of a value the acting principal supplied.
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
-  draft after a send, is applied by the client and discarded by the server.
+  draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
-  event is refused, so a refused send returns the draft.
+  event is refused, so a refused send returns the draft. If the person has
+  changed the same field since, the later change stays. A client that does
+  not predict the handler can lack stored rows that it reads, and its own
+  run could then write another value or none. For such a handler the
+  committed outcome comes with the values that the server's run wrote to
+  session-scope fields, and the client makes those final in place of its
+  own. A value carries the confidentiality that it has on the server and no
+  integrity, since the client cannot vouch for it in a later event. The
+  client's own run stays in force for changes to a session-scope list, and
+  for the fields too where nothing is returned:
+  - The person may not read one of the values on this page, or a later event
+    could not restore its confidentiality from the declaration of the field.
+  - An outcome policy or the label of the instance can hide the outcome
+    (CALL-16).
+  - One of the values is a pattern reference or names a row of a session-scope
+    list, whose rows the client's run creates.
+  - The handler belongs to a parent pattern and an embedded child calls it.
+  - The outcome reaches the client without the rows of its frame, or from
+    the receipt of an earlier run.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a
   hole whose sink class is not plain display is checked by the kernel in the
@@ -896,7 +917,12 @@ the server and in the browser.
   the viewer's clearance on the server, once, before any byte of the response
   is produced. A value that fails is replaced by the refusal in every
   representation the response carries: rows, support rows, filled holes,
-  diagnostics, and error text.
+  diagnostics, and error text. A component property that stays in the
+  viewer's page is a display sink, whose audience is the viewer (CFC
+  section 8.10.6). Every other property takes public data only, except the
+  `value` of a text control and the text of an editor. That text carries the
+  label of its field (LABEL-95), and the editor's stream (CLIENT-82) sends it
+  only to a session that may read it.
   - `cf-input` and `cf-textarea` show a `value` that not everyone may read only
     if it is a `PerUser` or `PerSession` text field, and their one edit handler
     writes the text to that same field and does nothing else. Otherwise they
@@ -1796,9 +1822,11 @@ run in a native application in place of a browser.
 - **T-CLIENT-13. Scopes on screen.** Two tabs of one person and a second
   person: a draft stays in its tab, a preference follows the person to the
   other tab, a send clears the draft, a refused send returns it, and the
-  server's database holds no session-scope row. A button bound to a
-  handler that the pattern does not return, which writes a shared field,
-  commits on the server and reaches the second person.
+  server's database holds no session-scope row. A handler that writes a
+  session-scope value after it has looked through stored rows that the page
+  does not hold gives the next event the value of the server's run. A button
+  bound to a handler that the pattern does not return, which writes a shared
+  field, commits on the server and reaches the second person.
 - **T-CLIENT-14. The session's principal.** An event whose body names another
   principal, sent from the browser host and from each page that ships with
   the runtime, runs as the session's principal or is refused.
