@@ -650,7 +650,7 @@ mod tests {
         };
         for mount in 0..MAX_STREAMS as u32 {
             let answer = ask(&mut relay, &client, editor(mount), Action::Snapshot);
-            assert_eq!(answer, [text.clone()]);
+            assert_eq!(answer, std::slice::from_ref(&text));
         }
         let last = editor(u32::MAX);
         assert_eq!(
