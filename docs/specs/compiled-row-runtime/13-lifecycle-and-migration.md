@@ -315,6 +315,12 @@ that space's queue.
   new site starts from its defaults. State owned through a site that the new
   plan lacks is kept for the retention period, is counted in the upgrade's
   report, and is read by nothing.
+  The space's root follows the same rule: the values it was made with stay
+  in its rows, and its relations and columns are those of the installed
+  plan and its lock, whether a save or a release installed them. A value
+  can be bound to an input before any row holds the input's field. The
+  first stored row then includes the value, and reads before that return
+  it.
 - **LIFE-12.** An upgrade is refused, and changes nothing, when:
   - an identifier is used with an incompatible type and no migration
     function is given;
@@ -890,6 +896,18 @@ an outcome, a retry key, and a place in the batch log
   command upgrades one of them alone (LIFE-15). Saving the first version's
   source again, with a lock that extends the second version's, is accepted
   as the third revision and keeps every row (LIFE-17).
+  An owner adds a list and a field to the pattern of a space's root, then
+  removes them, and the server restarts after each save. Every read and
+  event of the root is answered, and its earlier rows are kept. The same
+  holds where a release added the list, and where the server stopped
+  between the save's commit and its first read (LIFE-11). Another space's
+  wish for a value of the root is answered before anything writes the new
+  field. A branch made before that write shows the field's default
+  (LIFE-21). A save adds an optional input for an instance to a root, and
+  an owner binds an instance to it before the root's page opens. Reads, the
+  page, and the next revision's page all have that instance. If each person
+  has the input, everyone without a row of their own has the instance too,
+  also a person who comes later and one whose page was open.
 - **T-LIFE-5. A new deployment.** A deployment that `cf init` makes holds
   only what `cf init` provisions: no space, no member, and no row of the
   Cell runtime (LIFE-26, LIFE-27).
