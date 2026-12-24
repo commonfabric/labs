@@ -46,7 +46,7 @@ has been measured or run unless a plan says so.
 
 ## The first pull requests
 
-In this order: 13.6, 6.1, 1.5, 1.1, 14.1, 3.3, 11.4, 5.1, 12.1, 6.7. Then 12.2,
+In this order: 6.1, 1.5, 1.1, 14.1, 3.3, 11.4, 5.1, 12.1, 6.7. Then 12.2,
 12.3, 2.1, 3.1 and 3.2. None of them waits for a specification: code that
 carries out a ruling lands with a marker ([plan
 15](15-specification-and-cleanup.md)).
@@ -83,8 +83,7 @@ change needs it.
 | --- | --- | --- | --- | --- |
 | open PRs | Land [labs#11075](https://github.com/commonfabric/labs/pull/11075), [labs#11033](https://github.com/commonfabric/labs/pull/11033) | review | specs#166 for the first | After labs#11075, an agent with the default profile opens nothing in a private space until its profile names the person |
 | 8.5 | A press gives a command: land [labs#11150](https://github.com/commonfabric/labs/pull/11150) | review | specs#169 | Until 3.3, a covered control gives one too |
-| 13.6 | One helper for the four places |  |  |  |
-| 9.1 | Fifth place and list of failures | 13.6 |  |  |
+| 9.1 | Fifth place and list of failures |  |  |  |
 | 9.10 | Delete the unused old protocol |  |  | Check [fact 4](#check-these-when-building) first |
 | 15.1 + 11.1 | Text and markers out of date |  |  |  |
 | 15.7 | Review rules |  |  |  |

@@ -168,14 +168,10 @@ An ordinary pattern needs only these declarations:
    change 11 of plan 5. _Tests:_ `workloads/tests/pattern_test.rs`: one note of
    each kind, none on a copy of a real space. _Person:_ the author finds the gap
    first. +240 −30. After 2 and changes 5 and 6 of plan 1.
-6. **One helper for the four places, first.** `places(pattern, steps)` in
-   `server/tests/support/places.rs` runs the steps in `Alone`, `OneSpace`,
-   `TwoSpaces` and `TwoServers`, each with an owner, a writer, a reader and an
-   agent of the writer. A generated outer pattern shows it and calls its verbs.
-   The results must be equal, except while a server is stopped. `Spaces`
-   (`support/cross_space_verbs.rs`) and `Pair` (`peer_protocol/two_servers.rs`)
-   become its parts. A place that does not work yet is listed with its plan, and
-   the test fails once it works. +420 −150.
+
+`places` in `server/tests/support/places.rs` runs the same steps with a pattern
+in one instance, in one space, in two spaces and on two servers.
+
 7. **The documents.** `docs/common/patterns/compiled.md` gets the four
    declarations and loses the advice to label values where they enter.
    `pattern-tests.md`, `skills/pattern-dev`, `skills/pattern-schema` and

@@ -152,12 +152,11 @@ operator blocked the server.
 
 ## Changes
 
-Tests are in `server/tests/`. Sizes are estimates. 10 can start now, and 1 after
-change 6 of plan 13.
+Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now.
 
 | Change | Needs | Lines | Tests | A person notices |
 | --- | --- | --- | --- | --- |
-| 1. One test, five places | Change 6 of plan 13 | +120 | It is the test | nothing |
+| 1. One test, five places | nothing | +120 | It is the test | nothing |
 | 2. Several calls, and calls with writes | Change 4a of plan 5; signed acts: change 2 of plan 10 | +600, −250 | `support/cross_space_verbs.rs`: two boards and a write, the second refuses; a restart after each step; the same event twice; after stops at random, each call has one receipt; a person without access to the second board learns only "not found"; an act for one space is refused in another | "Order" fills both lists |
 | 3. Calls that no open page makes | 2 | +350, −200 | A waiting call by an agent runs after a restart, and is refused if the delegation was revoked; a waiting call continues when only the calling space opens, when only the called one does, and when that one is a Home; a rule calls a board once | A reminder reaches the family list |
 | 4. References and vectors as arguments | 2 | +300, −80 | A reference that returns equals the original; a person without access to the target sees "not found" there | A page can be shared by a button |
@@ -169,7 +168,7 @@ change 6 of plan 13.
 | 10. Remove the unused part of the old protocol | nothing | +50, −9,000 with tests | The tests of following stay green | nothing |
 | 11. A handler creates a space | 2, change 3 of plan 10 | +300, −1,000 | "New room" makes the room, invites Ben and lists the room; a restart after each step makes one room | One press instead of a dialog with seven steps |
 
-1. This change uses `places` of plan 13, change 6, and adds what it lacks: two
+1. This change uses `places` (`support/places.rs`) and adds what it lacks: two
    nodes of one deployment as a fifth place, and the list of the rows of the
    first table that fail. Later changes empty the list.
 2. `run_event` returns `Vec<Outgoing>`. `outgoing_calls` gets an `ordinal`, also

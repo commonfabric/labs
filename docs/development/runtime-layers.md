@@ -433,9 +433,9 @@ choice between mechanisms.
    nothing.** One test without the other proves little.
 10. **Run the same test in four places**: within one instance, between two
     instances in one space, between two spaces, and between two servers. Write
-    it once, with the place as a parameter. The result is the same, except that
-    a part that cannot be reached reads "unavailable". Add a run in which an
-    agent acts for the person.
+    it once, with `places` in `runtime/core/server/tests/support/places.rs`. The
+    result is the same, except that a part that cannot be reached reads
+    "unavailable". Add a run in which an agent acts for the person.
 11. **Say in the description** which layer owns the question, which refusals the
     change adds and removes, and what a person notices.
 
