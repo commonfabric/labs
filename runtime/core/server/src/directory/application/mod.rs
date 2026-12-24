@@ -169,6 +169,8 @@ impl Sequencing {
 
 struct Executable {
     windows: BTreeMap<QueryId, commonfabric_core_exec::eval::indexed::SortedWindow>,
+    /// Whether a page of the plan can mount an instance that it names.
+    mounts_instances: bool,
     checked: Option<Arc<InstalledPlan>>,
     bytes: Vec<u8>,
     plan: Arc<ExecutablePlan>,
@@ -195,11 +197,12 @@ impl Worker {
         request: &crate::protocol::SubscribeMessage,
     ) -> crate::exec_core::window::DeliveryKind {
         let cached = self.executable.borrow();
-        let windows = cached.get(&installed.hash).map(|entry| &entry.windows);
+        let entry = cached.get(&installed.hash);
         crate::exec_core::window::DeliveryKind::select(
             &installed.plan,
             request,
-            windows.unwrap_or(&BTreeMap::new()),
+            entry.map_or(&BTreeMap::new(), |entry| &entry.windows),
+            entry.is_none_or(|entry| entry.mounts_instances),
         )
     }
 
@@ -218,7 +221,9 @@ impl Worker {
             return Some(entry.plan.clone());
         }
         let plan = decode_executable(&bytes).ok()?;
+        let mounts_instances;
         let checked = if plan.sub_plans.is_empty() {
+            mounts_instances = crate::exec_core::window::mounts_instances(&plan);
             Some(Arc::new(
                 InstalledPlan::from_executable(plan.clone(), hash).ok()?,
             ))
@@ -226,7 +231,7 @@ impl Worker {
             if executable_hash(&plan).ok()? != hash {
                 return None;
             }
-            self.assets(store, hash).ok()?.entries.get(&hash)?;
+            mounts_instances = self.assets(store, hash).ok()?.mounts_instances(hash)?;
             None
         };
         let plan = Arc::new(plan);
@@ -237,6 +242,7 @@ impl Worker {
             hash,
             Executable {
                 windows: cursor::projected_windows(&plan),
+                mounts_instances,
                 checked,
                 bytes,
                 plan: plan.clone(),

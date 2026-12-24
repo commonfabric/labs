@@ -550,6 +550,10 @@ impl Read<'_> {
                 .clone()
                 .map(|host| host as std::rc::Rc<dyn commonfabric_core_exec::requests::Host>);
             let before_handles = demand.targets_read.len();
+            // A page with a text editor stays here even if one of its parts
+            // reads an instance. Any other page here needs only the instances
+            // that its own views look up.
+            let has_editor = !plan.interface.text_editors.is_empty();
             let externals = provider::resolve_external_handles(
                 verified,
                 world,
@@ -562,6 +566,7 @@ impl Read<'_> {
                     .get(&self.actor.id)
                     .map(Arc::as_ref),
                 &|id| Ok(self.store.read(|s| s.external_instance(id))?),
+                &|wish| has_editor || demand.wishes.contains(&wish),
                 Some((&mut demand.targets_read, &mut demand.expiry)),
             )?;
             if !externals.is_empty() || demand.targets_read.len() > before_handles {

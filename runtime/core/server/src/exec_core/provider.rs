@@ -1155,7 +1155,8 @@ impl BrowserBindings {
     }
 }
 
-/// Projects cross-space `InstanceRef` handles stored in rows or returned by Home wishes.
+/// Projects cross-space `InstanceRef` handles stored in rows or returned by the
+/// wishes for which `is_read` holds.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_external_handles(
     verified: &VerifiedPlan,
@@ -1169,6 +1170,7 @@ pub(super) fn resolve_external_handles(
         Id,
     )
         -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>>,
+    is_read: &dyn Fn(InputId) -> bool,
     mut read: Option<(&mut BTreeSet<Target>, &mut ProviderExpiry)>,
 ) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
     let plan = verified.executable();
@@ -1193,21 +1195,19 @@ pub(super) fn resolve_external_handles(
             ))?;
         }
     }
-    let has_wishes = plan.inputs.iter().any(|(id, slot)| {
+    let looks_up = |id: InputId, slot: &commonfabric_core_ir::plan::InputDef| {
         slot.wish.is_some()
-            && !world.inputs.contains_key(id)
+            && !world.inputs.contains_key(&id)
+            && is_read(id)
             && commonfabric_core_exec::instances::contains_instance_handle(plan, slot.ty)
-    });
-    if has_wishes {
+    };
+    if plan.inputs.iter().any(|(&id, slot)| looks_up(id, slot)) {
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let eval = Evaluator::new(verified, world, session, identity, &bindings, &authority);
         let public = labels.public();
         for (&input, slot) in &plan.inputs {
-            if slot.wish.is_none()
-                || world.inputs.contains_key(&input)
-                || !commonfabric_core_exec::instances::contains_instance_handle(plan, slot.ty)
-            {
+            if !looks_up(input, slot) {
                 continue;
             }
             let Ok(datum) = eval.wish(input, labels) else {

@@ -1353,6 +1353,8 @@ impl BrowserBindings {
             &self.roots.homes,
             self.directory_links.get(&actor.id).map(Arc::as_ref),
             &|id| Ok(overlay.durable_snapshot().external_instance(id)?),
+            // The caller can pass a handle that only an unread wish resolves.
+            &|_| true,
             None,
         )?;
         let owner = if let Some(bytes) = &message.owning_row {
