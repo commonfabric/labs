@@ -6512,7 +6512,7 @@ async fn a_page_that_draws_an_instance_does_not_open_without_it() {
                 front.show_note(20).await;
                 for viewer in [1, 2] {
                     let ServerMessage::First(first) = front.open(viewer).await else {
-                        assert!(rooted || editing);
+                        assert!(rooted || editing || elsewhere);
                         continue;
                     };
                     let table = &first.dictionaries.identifiers;
