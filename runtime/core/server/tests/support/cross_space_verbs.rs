@@ -631,7 +631,7 @@ async fn a_call_labels_a_draft_that_the_view_was_created_with() {
 
 /// A page sends what the person typed with its event. The handler's change to
 /// the draft takes effect only if the board accepts the call. The answer brings
-/// the change, since the browser does not run this handler (CLIENT-54).
+/// the change (CLIENT-54).
 #[tokio::test]
 async fn a_draft_changes_only_with_a_call_that_commits() {
     for source in both_pages(drafting()) {
