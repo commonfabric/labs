@@ -62,13 +62,13 @@ async fn device_enrollment_establishes_only_the_verified_issuers_home() {
     let server = Server::configured(temp.path(), 99, SessionConfig::default()).await;
     let start = now() / 1000 * 1000;
     let month = 30 * 86_400_000u64;
-    let link = |issuer, kind, start, lifetime| {
+    let scoped = |issuer, kind, scope, start, lifetime| {
         Delegation::issue(
             &key(issuer),
             key(2).did().clone(),
             Some(key(99).did().clone()),
             kind,
-            Scope::ALL,
+            scope,
             start,
             Some(start + lifetime),
         )
@@ -76,7 +76,17 @@ async fn device_enrollment_establishes_only_the_verified_issuers_home() {
         .encode()
         .unwrap()
     };
-    let grant = link(1, Kind::Represents, start, month);
+    let link = |issuer, kind, start, lifetime| scoped(issuer, kind, Scope::ALL, start, lifetime);
+    // The scope that the browser shell gives a device.
+    let device = Scope {
+        further: false,
+        ..Scope::ALL
+    };
+    let grant = scoped(1, Kind::Represents, device.clone(), start, month);
+    let reader = Scope {
+        role: commonfabric_core_identity::Role::Reader,
+        ..device
+    };
     let enroll = |chain, home| {
         open_enrolled(
             server.addr,
@@ -105,6 +115,10 @@ async fn device_enrollment_establishes_only_the_verified_issuers_home() {
         ),
         (link(1, Kind::ActsFor, start, 60_000), genesis(1, 1, start)),
         (
+            scoped(1, Kind::Represents, reader, start, month),
+            genesis(1, 1, start),
+        ),
+        (
             link(1, Kind::Represents, start, month + 1000),
             genesis(1, 1, start),
         ),
@@ -121,8 +135,11 @@ async fn device_enrollment_establishes_only_the_verified_issuers_home() {
         server.open(2, vec![grant.clone()]).await.1,
         Control::Refused { .. }
     ));
-    for time in [start, start + 1] {
-        let (_, reply, _) = enroll(grant.clone(), genesis(1, 1, time)).await;
+    for (chain, time) in [
+        (grant.clone(), start),
+        (link(1, Kind::Represents, start, month), start + 1),
+    ] {
+        let (_, reply, _) = enroll(chain, genesis(1, 1, time)).await;
         assert!(matches!(reply, Control::Welcome { .. }));
     }
     assert!(matches!(

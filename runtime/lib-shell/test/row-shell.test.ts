@@ -36,6 +36,7 @@ import {
   decodeRevocation,
   descriptionStatement,
   detachDelegation,
+  DeviceKey,
   encodeDelegation,
   fullScope,
   issueDelegation,
@@ -1011,8 +1012,7 @@ describe("Compiled-row shell", () => {
     const data = await savedDevice(storage);
     expect(data.chain).toEqual(records);
     expect(data.principal).toBe(root.did);
-    expect(data.deviceSeed).not.toEqual(seed);
-    const device = new SigningKey(data.deviceSeed);
+    const device = DeviceKey.restore(data.deviceKey);
     const link = decodeDelegation(records[0]);
     expect(link.kind).toBe("represents");
     expect(
@@ -1026,7 +1026,7 @@ describe("Compiled-row shell", () => {
     ).toBe(root.did);
     const restored = (await DeviceIdentity.restore(storage))!;
     const nonce = new Uint8Array(16);
-    const handshake = restored.open(origin, server.did, {
+    const handshake = await restored.open(origin, server.did, {
       kind: "challenge",
       identity: server.did,
       nonce,
@@ -1069,7 +1069,7 @@ describe("Compiled-row shell", () => {
       verifyCose(
         device.publicKey,
         Uint8Array.of(...encoder.encode("cf-row/renew-v2\0"), ...nonce),
-        restored.renew(nonce).signature,
+        (await restored.renew(nonce)).signature,
       ),
     ).toBe(device.did);
     expect(prompts).toBe(1);
@@ -1088,18 +1088,32 @@ describe("Compiled-row shell", () => {
     expect(prompts).toBe(2);
     const key = "cf.row.device.v1";
     await DeviceIdentity.unlink(storage);
+    const oldSeed = crypto.getRandomValues(new Uint8Array(32));
+    const old = new SigningKey(oldSeed);
+    const statement = encodeDelegation(issueDelegation(new SigningKey(seed), {
+      ...link,
+      delegate: old.did,
+    }));
     storage.setItem(
       key,
       JSON.stringify({
-        ...data,
-        deviceSeed: data.deviceSeed.toHex(),
-        chain: [records[0].toBase64()],
+        principal: root.did,
+        deviceSeed: oldSeed.toHex(),
+        chain: [statement.toBase64()],
       }),
     );
-    expect((await DeviceIdentity.restore(storage))?.principal).toBe(root.did);
+    expect((await DeviceIdentity.restore(storage))?.did).toBe(old.did);
     expect(storage.getItem(key)).toBeNull();
-    expect(await savedDevice(storage)).toEqual(data);
-    await binaryRecords(storage).write(key, { ...data, deviceSeed: seed });
+    const moved = await savedDevice(storage);
+    expect(moved.principal).toBe(root.did);
+    expect(moved.chain).toEqual([statement]);
+    expect(DeviceKey.restore(moved.deviceKey).did).toBe(old.did);
+    // A record whose link names another key opens nothing.
+    await binaryRecords(storage).write(key, {
+      principal: root.did,
+      deviceSeed: seed,
+      chain: moved.chain,
+    });
     await expect(DeviceIdentity.restore(storage)).rejects.toThrow();
     storage.setItem(key, "unreadable");
     await DeviceIdentity.unlink(storage);

@@ -6,7 +6,9 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import {
   didFromDigest,
   didFromPublicKey,
-  type SigningKey,
+  type SessionKey,
+  type Signs,
+  signWith,
   verifyCose,
 } from "../identity/mod.ts";
 import {
@@ -774,17 +776,32 @@ export function signingPayload(
       return cat(start("cf-gesture-v2"), body, review(a, true));
   }
 }
-export function sign(
+export function sign<K extends SessionKey>(
   i: Interaction,
   anchor: Bytes,
-  key: SigningKey,
+  key: K,
   sealTarget?: Target,
-): Signed {
-  return {
-    ...i,
-    signature: key.signCose(signingPayload(i, anchor, sealTarget)),
-  };
+): Signs<K, Signed> {
+  return signWith(
+    key,
+    signingPayload(i, anchor, sealTarget),
+    (signature): Signed => ({ ...i, signature }),
+  );
 }
+
+/** Signs `i` for `binding` and returns the message that carries it. */
+function signMessage<K extends SessionKey>(
+  i: Interaction,
+  binding: Session,
+  key: K,
+): Signs<K, Bytes> {
+  return signWith(
+    key,
+    signingPayload(i, binding.sessionAnchor),
+    (signature) => encodeSigned({ ...i, signature }),
+  );
+}
+
 export function verify(
   i: Signed,
   session: Session,
@@ -1102,16 +1119,16 @@ export function templateEvidence(
 }
 
 /** Signs the logical invocation at send time, including after session replacement. */
-export function signInvocation(
+export function signInvocation<K extends SessionKey>(
   request: EventMessage,
   spaceId: Bytes,
   binding: Session,
-  key: SigningKey,
+  key: K,
   eventSeq: bigint,
   requestId: number,
   reviewedSpace: boolean | "terminal" = false,
   exported = false,
-) {
+): Signs<K, Bytes> {
   if (
     !request.planHash || (reviewedSpace && !!request.evidence) ||
     didFromPublicKey(spaceId) !==
@@ -1131,7 +1148,7 @@ export function signInvocation(
     check(authority.kind === "review");
     r.end();
   }
-  return encodeSigned(sign(
+  return signMessage(
     {
       kind: "event",
       spaceId,
@@ -1152,9 +1169,9 @@ export function signInvocation(
       dependencies: dependencyBytes(request.dependencies),
       authority,
     },
-    binding.sessionAnchor,
+    binding,
     key,
-  ));
+  );
 }
 
 /** Addresses the installation receipt independently of the source request ID. */
@@ -1173,14 +1190,14 @@ export function saveOutcomeQuery(
 }
 
 /** Signs the same source ABI fields consumed by the installation writer. */
-export function signSave(
+export function signSave<K extends SessionKey>(
   request: SavePattern,
   spaceId: Bytes,
   binding: Session,
-  key: SigningKey,
+  key: K,
   eventSeq: bigint,
   createdAtMs = BigInt(Date.now()),
-) {
+): Signs<K, Bytes> {
   if (
     request.check || !request.clientEventId ||
     didFromPublicKey(spaceId) !==
@@ -1190,7 +1207,7 @@ export function signSave(
   writeAdministration(request, fields);
   const field = (tag: number) =>
     fields.find(([id]) => id === tag)?.[1] ?? new Uint8Array();
-  return encodeSigned(sign(
+  return signMessage(
     {
       kind: "save",
       requestId: request.requestId,
@@ -1210,7 +1227,7 @@ export function signSave(
         : undefined,
       condition: field(7),
     },
-    binding.sessionAnchor,
+    binding,
     key,
-  ));
+  );
 }

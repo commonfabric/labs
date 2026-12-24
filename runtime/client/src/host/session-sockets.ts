@@ -9,6 +9,7 @@ import {
   type Welcome,
 } from "../protocol/session.ts";
 import { decodeFailure, encodeFailure } from "../trusted/interaction.ts";
+import { signingQueue } from "./signing-queue.ts";
 
 /**
  * The deployment's key that a connection's first `welcome` carried, once a
@@ -75,12 +76,16 @@ export class SessionSockets {
     return channel;
   }
 
-  /** Ends every session, including pending handshakes. */
+  /**
+   * Ends every session, including pending handshakes. A connection first sends
+   * the messages its sessions are still signing: a page that is being left
+   * sends its last ones and calls this in the same step.
+   */
   close() {
     this.#closed = true;
     for (const channel of this.#waiting) channel.finish();
     this.#waiting.clear();
-    for (const wire of this.#wires) wire.stop();
+    for (const wire of this.#wires) wire.drain();
   }
 
   /** Serializes further handshakes and falls back to a fresh socket at capacity. */
@@ -363,6 +368,15 @@ class Wire {
     } else {
       this.#socket.send(encodeRelease(channel.slot));
     }
+  }
+
+  /** Stops at once, or after the messages its sessions are still signing. */
+  drain() {
+    const signing = [...this.#sessions.values()].flatMap((channel) =>
+      signingQueue(channel)?.pending ?? []
+    );
+    if (signing.length) Promise.all(signing).then(() => this.stop());
+    else this.stop();
   }
 
   /** Closes all remaining sessions and removes the transport from the pool. */

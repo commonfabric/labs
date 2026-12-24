@@ -2,9 +2,10 @@
 
 import {
   bindBootstrapKey,
-  nextSigningSequence,
   onSigningLookup,
+  sendInOrder,
 } from "../host/transport.ts";
+import { signingQueue } from "../host/signing-queue.ts";
 import {
   type Bytes,
   type Described,
@@ -192,9 +193,9 @@ export class EngineSession {
     return ++this.#request;
   }
 
-  /** Uses the same signing sequence for exported verbs and rendered gestures. */
-  nextSequence() {
-    return nextSigningSequence(this.#socket);
+  /** The one order of exported verbs and rendered gestures. */
+  get signing() {
+    return signingQueue(this.#socket);
   }
 
   /** Makes verified directory coordinates available to gestures in any view. */
@@ -319,13 +320,16 @@ export class EngineView {
   open(sub: Omit<SubscribeMessage, "kind" | "requestId" | "heldPlanHashes">) {
     const requestId = this.nextRequest();
     const ready = this.expectFirst(requestId);
-    this.#socket.send(encodeMessage({
-      ...sub,
-      kind: "subscribe",
-      subId: this.#id,
-      requestId,
-      heldPlanHashes: [],
-    }));
+    sendInOrder(
+      this.#socket,
+      encodeMessage({
+        ...sub,
+        kind: "subscribe",
+        subId: this.#id,
+        requestId,
+        heldPlanHashes: [],
+      }),
+    );
     return ready;
   }
 
@@ -477,7 +481,8 @@ export class EngineView {
     this.#listener = undefined;
     this.#opening?.reject(new Error("Engine connection closed"));
     if (this.#socket.readyState === WebSocket.OPEN) {
-      this.#socket.send(
+      sendInOrder(
+        this.#socket,
         encodeMessage({ kind: "unsubscribe", subId: this.#id }),
       );
     }
