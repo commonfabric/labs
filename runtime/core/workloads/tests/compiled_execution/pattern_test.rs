@@ -1002,7 +1002,7 @@ const add=handler<{text:string},State>(({text},s)=>{s.orders.push({text});});
 export default pattern((s:PatternState<State>)=>{
  const send=take(s);
  const first=s.orders.at(0);
- const sent=once(send,first===undefined?undefined:{text:`${first.text} ${s.shop} ${s.orders.length}`},s.orders.length);
+ const sent=once(send,first===undefined?undefined:{text:`${first.text} ${s.shop} ${s.orders.length}`},{key:s.orders.length});
  return {send,add:add(s),got:s.got,[UI]:<div>{s.shop}{sent.pending}</div>};
 });"#,
         r#"import {test} from "@commonfabric/pattern-language/test";
@@ -1091,7 +1091,7 @@ const take=handler<{text:string},State>(({text},s)=>{s.got=`${s.got}${text};`;})
 const add=handler<{text:string},State>(({text},s)=>{s.orders.push({text});});
 export default pattern((s:PatternState<State>)=>{
  const send=take(s);
- const sent=s.orders.map(order=>once(send,{text:order.text},order.text));
+ const sent=s.orders.map(order=>once(send,{text:order.text},{key:order.text}));
  return {send,add:add(s),got:s.got,
   area:(q:{text:string})=>`${q.text}${sent.some(one=>one.pending)}`};
 });"#,

@@ -263,7 +263,7 @@ impl Live {
             let user = user.map(PrincipalId);
             let row = self.reader.borrow_mut().read(|s| s.instance(id))?;
             let installed = match row {
-                Some(row) => installed_plan(&mut self.reader.borrow_mut(), id, row.plan)?,
+                Some(row) => self.installed_plan(id, row.plan)?,
                 None => None,
             };
             // An upgrade can leave out a call or change its scope, and an

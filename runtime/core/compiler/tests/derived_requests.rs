@@ -533,8 +533,15 @@ fn a_period_is_a_literal_of_at_least_one_minute_in_the_body_of_a_pattern() {
         assert_eq!(rule.trigger, RuleTrigger::Schedule { minutes });
     }
     for (bad, message) in [
-        ("every({minutes:0},send,{text:s.last})", "from 1 to"),
-        ("every({},send,{text:s.last})", "from 1 to"),
+        (
+            "every({minutes:0},send,{text:s.last})",
+            "at least one minute",
+        ),
+        ("every({},send,{text:s.last})", "at least one minute"),
+        (
+            "every({minutes:150119987580},send,{text:s.last})",
+            "at most 150,119,987,579 minutes",
+        ),
         (
             "every({minutes:0.5},send,{text:s.last})",
             "whole hours and minutes",
@@ -869,7 +876,7 @@ fn a_new_query_leaves_the_rule_of_an_earlier_request_alone() {
 #[test]
 fn a_request_for_each_row_that_only_a_function_reads_has_a_query() {
     let each = r#"
-    const each = s.orders.map((order) => once(send, { text: order.text }, order.text));
+    const each = s.orders.map((order) => once(send, { text: order.text }, { key: order.text }));
     return { send, tell, "#;
     let source = SILENT.replace("\n    return { send, tell, ", each).replace(
         "EXPORTS",

@@ -807,7 +807,7 @@ impl Live {
             let id = Id::from_bytes(instance);
             let row = self.reader.borrow_mut().read(|s| s.instance(id))?;
             let installed = match row {
-                Some(row) => installed_plan(&mut self.reader.borrow_mut(), id, row.plan)?,
+                Some(row) => self.installed_plan(id, row.plan)?,
                 None => None,
             };
             let mut retry = None;
@@ -1469,7 +1469,7 @@ impl Live {
                         self.application.busy_sources.get_mut().extend(busy);
                         let mut next = EventOverlay::new(EventOutcome::Accepted(vec![]));
                         if let Some(scan) = local.as_ref().filter(|s| s.time.is_some() && !staged) {
-                            let plan = (&**plan, installed.hash);
+                            let plan = (&***plan, installed.hash);
                             let before = scan.before.clone();
                             self.stage_timed((&queued, began), instance, plan, before, &mut next)?;
                         }
