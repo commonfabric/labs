@@ -38,9 +38,10 @@ the plan declares, and also if the row lacks the field.
 
 Two places send rows for another reason. Where the engine does not evaluate the
 whole page (`projected_only` in `exec_core/demand.rs` is false), the browser
-evaluates it from the rows of `reader_rows` and `Demand::support`. These are chosen by partition and owner, so `Release::rows` is
-the only check of their labels, and it refuses the page. Leaving out a row there
-would give a wrong count. 5.7 removes both.
+evaluates it from the rows of `reader_rows` and `Demand::support`. These are
+chosen by partition and owner, so `Release::rows` is the only check of their
+labels, and it refuses the page. Leaving out a row there would give a wrong
+count. 5.7 removes both.
 
 ## Target
 
