@@ -2386,6 +2386,14 @@ impl Execution<'_> {
             };
             Ok((EventOverlay::new(outcome), vec![], Effects::default()))
         };
+        // A call without the limits of a session has the access that its person
+        // has now.
+        let unlimited = match input {
+            Input::Call(call) if call.session.is_none() => {
+                Some(Peer::detached(actor).map_err(|_| ReasonClass::Unavailable)?)
+            }
+            _ => None,
+        };
         let (peer, definition, required) = match input {
             Input::Verb(peer, m, required, _) => {
                 let definition = verified
@@ -2407,7 +2415,7 @@ impl Execution<'_> {
                 verb_role(plan, handler).max(Role::Writer),
             ),
             Input::Call(call) => (
-                call.session,
+                call.session.or(unlimited.as_deref()),
                 plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
                 verb_role(plan, handler),
             ),
@@ -3346,15 +3354,7 @@ impl Execution<'_> {
                 refused.0.commit_decision.record_observation(observation);
                 return Ok(refused);
             }
-            // A call without the limits of a session has the access that its
-            // person has now.
-            let unlimited = match input {
-                Input::Call(call) if call.session.is_none() => {
-                    Some(Peer::detached(actor).map_err(|_| ReasonClass::Unavailable)?)
-                }
-                _ => None,
-            };
-            let (Some(live), Some(peer)) = (self.live, peer.or(unlimited.as_deref())) else {
+            let (Some(live), Some(peer)) = (self.live, peer) else {
                 return Err(ReasonClass::Policy);
             };
             if installed.branch.is_some() {

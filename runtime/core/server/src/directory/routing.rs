@@ -280,8 +280,8 @@ impl Peer {
     }
 
     /// The server's own session for `principal`. A rule uses it to load what it
-    /// reads as the instance's creator (VIEW-90), and a call from another space
-    /// to send an event as its person (XSPACE-70). Nothing is sent to it.
+    /// reads as the instance's creator (VIEW-90). A call from another space uses
+    /// it to act as its person (XSPACE-70). Nothing is sent to it.
     pub(super) fn detached(principal: PrincipalId) -> HostResult<Arc<Self>> {
         let (registry, verified, token) = crate::lifecycle::Sessions::detached(principal)?;
         let authority = commonfabric_core_address::Authority::new("localhost", None)

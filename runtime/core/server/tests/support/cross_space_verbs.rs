@@ -1779,6 +1779,150 @@ async fn an_agent_calls_a_verb_that_calls_another_instance() {
     spaces.stop().await;
 }
 
+/// A board with a verb that gives a pattern to another instance of its space. One
+/// input of the pattern is already bound.
+async fn with_shelf() -> Spaces {
+    let board = r#"
+import {pattern,handler,type PatternState,type Default,type InstanceRef,type PatternRef,type Verb,type JSX,UI}
+    from "@commonfabric/pattern-language";
+interface Shown {[UI]:JSX.Element}
+interface Shelf {n:number;made:number;install:Verb<{kind:Kind}>;add:Verb<{by:number}>;reset:Verb<{}>}
+type Kind = PatternRef<{sign:Verb<void>},Shown>;
+type CardState = {shelf:InstanceRef<Shelf>;sign:Verb<void>};
+const press = handler<void,CardState>((_,s)=>{s.sign();});
+export const Card = pattern<CardState,Shown>((s:PatternState<CardState>)=>({
+    [UI]:<button onClick={press(s)}>Sign for {s.shelf.n}</button>
+}));
+interface Entry {signed:Default<boolean,false>;card?:InstanceRef<Shown>}
+type ShelfState = {
+    kinds:Default<{kind:Kind}[],[]>;entries:Default<Entry[],[]>;resets:Default<number,0>;
+};
+const sign = handler<void,{entry:Entry}>((_,{entry})=>{entry.signed=true;});
+const install = handler<{kind:Kind},ShelfState>(({kind},s)=>{s.kinds.push({kind});});
+const open = handler<{by:number},ShelfState>((_,s)=>{
+    const choice=s.kinds.at(0);
+    if (choice===undefined) throw new Error("Nothing is installed.");
+    s.entries.push({signed:false});
+    const entry=s.entries.at(-1);
+    if (entry===undefined) throw new Error("No entry.");
+    const card: InstanceRef<Shown> = choice.kind({sign:sign({entry})});
+    entry.card=card;
+});
+const clear = handler<{},ShelfState>((_,s)=>{s.resets=s.resets+1;});
+export const Shelves = pattern<ShelfState,Shelf>((s:PatternState<ShelfState>)=>({
+    n:s.kinds.length,made:s.entries.length,install:install(s),add:open(s),reset:clear(s),
+    [UI]:<p>{s.entries.length}</p>
+}));
+type State = {shelf?:InstanceRef<Shelf>;resets:Default<number,0>};
+const start = handler<void,State>((_,s)=>{
+    const shelf: InstanceRef<Shelf> = Shelves({});
+    s.shelf=shelf;
+});
+const add = handler<{by:number},State>((_,{shelf})=>{
+    if (shelf===undefined) throw new Error("Not started.");
+    shelf.install({kind:Card.bind({shelf})});
+});
+const reset = handler<{},State>((_,s)=>{s.resets=s.resets+1;});
+export const Board = pattern((s:PatternState<State>)=>({
+    n:s.shelf?.n??0,add:add(s),start:start(s),reset:reset(s),[UI]:<p>{s.shelf?.n??0}</p>
+}));
+"#;
+    let mut spaces = Spaces::with(board, VIEW).await;
+    let started = spaces.direct("start", vec![]).await;
+    assert_eq!(refused(&started), None, "{started:?}");
+    spaces
+}
+
+#[tokio::test]
+async fn a_called_verb_can_give_another_instance_a_pattern_with_arguments() {
+    let mut spaces = with_shelf().await;
+    for n in [1.0, 2.0] {
+        let called = spaces.verb("addOne", []).await;
+        assert_eq!(refused(&called), None, "{called:?}");
+        spaces.count(n).await;
+    }
+    spaces.stop().await;
+}
+
+#[tokio::test]
+async fn a_called_verb_can_create_an_instance_that_calls_back() {
+    let mut spaces = with_shelf().await;
+    let installed = spaces
+        .direct("add", vec![Argument::Number(Number::new(1.0))])
+        .await;
+    assert_eq!(refused(&installed), None, "{installed:?}");
+    let query = "SELECT id FROM instances WHERE id<>?";
+    let shelf = spaces
+        .database(spaces.board)
+        .query_row(query, [spaces.board.1], |row| row.get(0));
+    spaces.board.1 = shelf.unwrap();
+    spaces.board_shape = described(&mut spaces.tab, spaces.board).await;
+    let shelf = spaces.receiver();
+    let connected = spaces.verb("connect", [shelf]).await;
+    assert_eq!(refused(&connected), None, "{connected:?}");
+
+    let instances = |spaces: &Spaces| -> i64 {
+        let count = "SELECT count(*) FROM instances";
+        let database = spaces.database(spaces.board);
+        database.query_row(count, [], |row| row.get(0)).unwrap()
+    };
+    let before = instances(&spaces);
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces
+        .board_shows("made", Value::Number(1.0_f64.to_bits()))
+        .await;
+    assert_eq!(instances(&spaces), before + 1);
+    spaces.stop().await;
+}
+
+/// The board first counts from an instance beside it, and then from one in a third
+/// space.
+#[tokio::test]
+async fn a_called_verb_can_read_another_instance() {
+    let board = r#"
+import {pattern,handler,type PatternState,type Default,type InstanceRef,UI}
+    from "@commonfabric/pattern-language";
+interface Counter {n:number}
+type CountState = {n:Default<number,0>};
+export const Count = pattern<CountState,Counter>((s:PatternState<CountState>)=>({
+    n:s.n,[UI]:<p>{s.n}</p>
+}));
+type State = {n:Default<number,0>;count?:InstanceRef<Counter>};
+const start = handler<void,State>((_,s)=>{
+    const count: InstanceRef<Counter> = Count({n:3});
+    s.count=count;
+});
+const follow = handler<{count:InstanceRef<Counter>},State>(({count},s)=>{s.count=count;});
+const add = handler<{by:number},State>(({by},s)=>{
+    const {count}=s;
+    if (count===undefined) return;
+    if (count.n===0) throw new Error("Nothing is counted.");
+    s.n=count.n+by;
+});
+const reset = handler<{},State>((_,s)=>{s.n=0;});
+export const Board = pattern((s:PatternState<State>)=>({
+    n:s.n,add:add(s),start:start(s),follow:follow(s),reset:reset(s),[UI]:<p>{s.n}</p>
+}));
+"#;
+    let mut spaces = Spaces::with(board, VIEW).await;
+    let started = spaces.direct("start", vec![]).await;
+    assert_eq!(refused(&started), None, "{started:?}");
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(4.0).await;
+
+    let server = spaces.server.as_ref().unwrap();
+    let (_, (space, instance), _) = installed(server, 12, BOARD, &[]).await;
+    let other = Argument::ExternalInstance { space, instance };
+    let followed = spaces.direct("follow", vec![other]).await;
+    assert_eq!(refused(&followed), None, "{followed:?}");
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), Some(ReasonClass::Handler), "{called:?}");
+    spaces.count(4.0).await;
+    spaces.stop().await;
+}
+
 /// A call changes what an instance in a third space reads. The event of its
 /// `once` call runs as the creator of that instance, whoever made the change.
 /// That of its `agent` call runs for the person who made it, within the grant of
