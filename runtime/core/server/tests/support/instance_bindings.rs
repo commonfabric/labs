@@ -7384,9 +7384,9 @@ async fn a_private_input_passes_on_its_fields_only_to_its_readers() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-// DATA-10, DATA-12. A person can bind a wrapper whose input they may not read, because
-// a reference shows its values to nobody. They get the values that the wrapper
-// declares for the input, and the answer is the same as for its owner.
+// LANG-61, DATA-12. A person can bind a wrapper whose input they may not read, because
+// a reference shows its values to nobody. The page that they make shows the values to
+// the readers of the input only.
 #[tokio::test]
 async fn a_wrapper_can_be_bound_by_a_person_who_may_not_read_its_input() {
     let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
@@ -7459,6 +7459,126 @@ export const Page = pattern(({card}:PatternState<{card:InstanceRef<CONTRACT>}>)=
                         wrong.push(format!("{private} {viewer}: {reader} misses {title}"));
                     }
                 }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
+
+// LANG-61, XSPACE-37. A person who may not read the input of a wrapper gets the same
+// answers wherever it leads: to an instance of the space or of another one, to another
+// wrapper, to an instance that they may not know of, or to one behind a reference with a
+// label. What they bind does not stop an upgrade of the wrapper or of their page.
+#[tokio::test]
+async fn a_private_input_decides_neither_a_binding_nor_an_upgrade() {
+    let page = |contract: &str, more: &str| {
+        r#"
+import {isUnavailable,pattern,type InstanceRef,type PatternState,type Verb,UI} from "@commonfabric/pattern-language";
+export const Page = pattern(({card}:PatternState<{card:InstanceRef<CONTRACT>}>)=>({MORE
+    [UI]:<p>{isUnavailable(card.title)?"gone":card.title}</p>
+}));
+"#
+        .replace("CONTRACT", contract)
+        .replace("MORE", more)
+    };
+    let (dir, server, mut owner, [near, _, far]) = three_spaces().await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, near, 1, grant).await;
+    let title = [("title", text("first"))];
+    let lock = pattern(&mut owner, near, PASSED, 2).await;
+    let note = instance(&mut owner, near, &lock, 3, &title).await;
+    let guarded = instance(&mut owner, near, &lock, 4, &title).await;
+    let lock = pattern(&mut owner, far, PASSED, 5).await;
+    let distant = instance(&mut owner, far, &lock, 6, &title).await;
+    let wrapper = pattern(&mut owner, near, &passing_on(true), 7).await;
+    let mut wrappers = vec![];
+    for (n, (name, target)) in (8..).zip([
+        ("near", Value::Ref(note.1)),
+        ("far", address(&server, distant)),
+        ("guarded", Value::Ref(guarded.1)),
+        ("labelled", Value::Ref(note.1)),
+    ]) {
+        let bound = [("card", target)];
+        let made = instance(&mut owner, near, &wrapper, n, &bound).await;
+        wrappers.push((name, made));
+    }
+    let bound = [("card", Value::Ref(wrappers[0].1.1))];
+    let outer = instance(&mut owner, near, &wrapper, 12, &bound).await;
+    wrappers.push(("wrapper", outer));
+    let contracts = [
+        ("{title:string;rename:Verb<{}>}", None),
+        ("{title:number}", Some(ReasonClass::Invalid)),
+        ("{title:string;later:string}", Some(ReasonClass::Invalid)),
+    ];
+    let mut pages = vec![];
+    for (n, (contract, expected)) in (13..).zip(contracts) {
+        let source = if expected.is_none() {
+            page(contract, "")
+        } else {
+            page(contract, "").replace("{isUnavailable(card.title)?\"gone\":card.title}", "nothing")
+        };
+        pages.push((pattern(&mut owner, near, &source, n).await, expected));
+    }
+    drop(owner);
+    server.stop().await;
+    protect(dir.path(), guarded);
+    let class = intern(dir.path(), near.0, alice());
+    super::root_upgrades::label_link(dir.path(), wrappers[3].1, &wrapper, class);
+
+    let server = Server::start(dir.path(), 99).await;
+    let mut other = server.connect(2).await;
+    let mut wrong = vec![];
+    let mut made = vec![];
+    let mut n = 20;
+    for &(name, wrapper) in &wrappers {
+        for (page, expected) in &pages {
+            let input = page.exports.active["input:entry#Page.card"];
+            let mut request = instantiate(near, page, [(input, Value::Ref(wrapper.1))].into());
+            request.client_event_id = vec![n; 32];
+            n += 1;
+            let reply = invoke(&mut other, request).await;
+            let refused = match &reply.outcomes[0].kind {
+                Outcome::Refused { reason } => Some(reason.class()),
+                _ => None,
+            };
+            if refused != *expected {
+                wrong.push(format!("{name}: {refused:?} instead of {expected:?}"));
+            }
+            if refused.is_none() {
+                let Value::Bytes(app) = result(&reply) else {
+                    panic!("{reply:?}")
+                };
+                made.push((name, (near.0, app.as_slice().try_into().unwrap())));
+            }
+        }
+    }
+    drop(other);
+
+    let mut owner = server.connect(1).await;
+    let wider = passing_on(true).replace("({...card})", "({...card,more:\"more\"})");
+    let changed = page(contracts[0].0, "more:\"more\",");
+    for (n, source, lock) in [(50, &wider, &wrapper), (51, &changed, &pages[0].0)] {
+        let updated = upgrade(&mut owner, near, source, lock, n, 1).await;
+        if !matches!(updated, SaveResult::Accepted { .. }) {
+            wrong.push(format!("{n}: {updated:?}"));
+        }
+    }
+    drop(owner);
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    for (name, app) in made {
+        for viewer in [1, 2] {
+            let first = match open(&server, viewer, app, &pages[0].0).await {
+                ServerMessage::First(first) => first,
+                refused => panic!("{name} {viewer}: {refused:?}"),
+            };
+            let shown = match (viewer, name) {
+                (1, "near" | "labelled" | "wrapper") => "first",
+                _ => "gone",
+            };
+            if !contains_value(&first.rows, text(shown)) {
+                wrong.push(format!("{name}: {viewer} does not get {shown}"));
             }
         }
     }
