@@ -5348,7 +5348,7 @@ fn check_delivery(
             !labels
                 .label(class)
                 .and_then(|label| labels.dictionary().resolve(label).ok())
-                .is_some_and(&allows)
+                .is_some_and(allows)
         })
     {
         receipt.disposition = Disposition::Undisclosed;
@@ -5431,12 +5431,11 @@ fn check_delivery(
                 *result = Shown::Withheld;
             }
         }
-        Disposition::Refused { reason } => {
+        Disposition::Refused { reason }
             if !show_detail
-                || matches!(reason.detail(), Some(call::Detail::Row(id)) if !visible(id)?)
-            {
-                *reason = Reason::new(reason.class());
-            }
+                || matches!(reason.detail(), Some(call::Detail::Row(id)) if !visible(id)?) =>
+        {
+            *reason = Reason::new(reason.class());
         }
         _ => {}
     }
