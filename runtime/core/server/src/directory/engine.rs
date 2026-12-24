@@ -2451,7 +2451,7 @@ impl Live {
         let (store, resume) = self.core.pause_rows()?;
         let mut running = engine.paused.take().unwrap().resume(store);
         let editor = control.editor;
-        if running.editor(engine.core.get_mut(), &session, control)? {
+        if running.editor(engine.core.get_mut(), &session, control) {
             peer.rooms.lock().unwrap().insert(editor);
         } else {
             peer.rooms.lock().unwrap().remove(&editor);
