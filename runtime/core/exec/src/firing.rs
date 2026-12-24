@@ -366,6 +366,16 @@ impl Marker {
     }
 }
 
+/// Whether a value of the type can be a boolean.
+fn includes_bool(plan: &ExecutablePlan, ty: TypeId) -> bool {
+    match &plan.types[ty.0 as usize] {
+        TypeDef::Bool => true,
+        TypeDef::Optional { value } => includes_bool(plan, *value),
+        TypeDef::Union { cases } => cases.values().any(|&case| includes_bool(plan, case)),
+        _ => false,
+    }
+}
+
 /// The value and label that a `once` call reads after its handler ran. The value
 /// is absent if the handler returned none. An agent run has neither until its
 /// response arrives.
@@ -388,19 +398,28 @@ pub fn returned(
     let value = run.result.as_ref().map_err(|_| Refusal::InvalidInput)?;
     let handler = &plan.handlers[&definition.handler];
     // The result of a call that names no type is a boolean. It reads `true` when
-    // the handler returns something else, and says nothing about that value.
-    let is_bool = |ty: TypeId| match plan.types[ty.0 as usize] {
+    // the handler returned something else. A handler that never returns a boolean
+    // gives a `true` that says nothing about its value.
+    let untyped = match plan.types[ty.0 as usize] {
         TypeDef::Optional { value } => matches!(plan.types[value.0 as usize], TypeDef::Bool),
         ref ty => matches!(ty, TypeDef::Bool),
     };
-    let (result, label) = if is_bool(ty) && !is_bool(handler.result) {
+    let (result, label) = if untyped && !includes_bool(plan, handler.result) {
         (Some(Stored::Bool(true)), labels.public())
     } else {
         let label = native::disclosure(value, labels).ok_or(Refusal::Refused)?;
         let unit = matches!(plan.types[ty.0 as usize], TypeDef::Unit);
-        let absent = !unit && matches!(*value.value, Value::Undefined);
-        let stored = (!absent).then(|| crate::client::encode_result(plan, ty, value));
-        (stored.transpose()?, label)
+        let mut content = value;
+        while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*content.value {
+            content = inner;
+        }
+        let stored = match &*content.value {
+            Value::Undefined if !unit => None,
+            Value::Bool(returned) if untyped => Some(Stored::Bool(*returned)),
+            _ if untyped => Some(Stored::Bool(true)),
+            _ => Some(crate::client::encode_result(plan, ty, value)?),
+        };
+        (stored, label)
     };
     let label = labels
         .join_ids(&label, &run.branch_label)

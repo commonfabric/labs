@@ -72,7 +72,7 @@ pub(crate) fn wrapped(
         (TypeDef::Optional { value } | TypeDef::Available { value }, Value::Some(inner)) => {
             Value::Some(child(*value, inner)?)
         }
-        // The value of an optional field can have a wrapper of its own.
+        // A `once` call can name the type of a result without its `undefined`.
         (_, Value::Some(inner)) => Value::Some(child(ty, inner)?),
         (TypeDef::Optional { .. }, Value::Undefined | Value::Reason(_)) => return None,
         (TypeDef::Optional { value }, _) => {

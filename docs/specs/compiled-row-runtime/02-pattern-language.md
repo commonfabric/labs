@@ -1364,10 +1364,11 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   result carries that of what the verb returned. If the verb returned nothing,
   a call that names a type for its result has neither a result nor an error,
   and `pending` is false. A call that names no type reads `true` once its event
-  ran. For a verb whose result is a boolean it reads that boolean instead, and
-  no result where the verb returned none. That `true` carries only the label of
-  what decided that the handler ran to its end. A row of a list that cannot be
-  evaluated does not hold back
+  ran. That `true` carries only the label of what decided that the handler ran
+  to its end. If the result type of the verb includes a boolean, such a call
+  reads the boolean that the verb returned, no result if the verb returned
+  nothing, and `true` for any other value, with the label of what the verb
+  returned. A row of a list that cannot be evaluated does not hold back
   the events of the other rows where each callback reads only its own row
   ([VIEW-110](07-queries-views-and-rules.md#rules)). An event that reads a
   session-scope or a presence field is a compile error (CLIENT-56). So is

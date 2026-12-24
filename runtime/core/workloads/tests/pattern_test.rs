@@ -2419,7 +2419,8 @@ fn an_event_is_sent_once_for_each_row() {
 }
 
 /// A call that names no type for its result reads `true` once its event ran, or
-/// the boolean that the handler returns, if it returns one.
+/// the boolean that the handler returned. Without a value it reads no result, if
+/// the handler could have returned a boolean.
 #[test]
 fn a_call_can_leave_out_the_type_of_a_result() {
     for (returned, result) in [
@@ -2428,6 +2429,13 @@ fn a_call_can_leave_out_the_type_of_a_result() {
         ("false", ", result: false"),
         ("s.copies.length > 0 ? false : undefined", ", result: false"),
         ("s.copies.length > 1 ? false : undefined", ""),
+        ("s.copies.length > 0 ? true : undefined", ", result: true"),
+        ("name === \"fig\" ? false : name", ", result: false"),
+        ("name === \"plum\" ? false : name", ", result: true"),
+        (
+            "name === \"plum\" ? false : s.copies.find(copy => copy.name === \"plum\")?.name",
+            "",
+        ),
     ] {
         let handlers = format!(
             r#"const copy = handler<{{ name: string }}, State>(({{ name }}, s) => {{ s.copies.push({{ name }}); return {returned}; }});"#
