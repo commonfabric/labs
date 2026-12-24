@@ -28,7 +28,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 7 | Where a press or a drop happened |  | | | ☐ | | | ☐ | ☐ | not started; after 6 |
 | 21 | A page with a required wish can be the root of a space | SHOW-40 | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 1 |
 | 25 | A button can use an action of an instance of which the page shows nothing else | SHOW-44 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | after its work on SIDE-31; found while running SHOW-34 again |
-| 26 | A button in another view can use an action that also writes a tab value | SHOW-4 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | after its work on SIDE-31; Berni first decides whose tab holds the value; still broken after #10874 |
+| 26 | A button in another view can use an action that also writes a tab value | SHOW-4 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | after its work on SIDE-31; decided: the value belongs to the tab in which the button is pressed; still broken after #10874 |
 | 27 | A refused press leaves the page as it is | SHOW-32 | | | ☐ | | | ☐ | ☐ | not started; happens in every run of the script |
 | 28 | A row that uses many shared values is not refused as too large | SHOW-45 | session of #10885 | | ☐ | | | ☐ | ☐ | asked on 23 December; since #10885, not #10882 |
 
@@ -46,7 +46,7 @@ Fix sessions started before this plan keep these. Do not start them.
 | SHOW-14 to 18 | Fast typing ends the session; tab values are lost; `once` in a browser | fix session "pages" | #11018 for SHOW-16 | SHOW-16: draft in review. The others: in work |
 | SHOW-19 | A profile or home in use refuses a press | fix session "keep plans" | #10959 | Review findings being fixed |
 | SHOW-20, SHOW-21 | Unread wishes cost much; a wish in a part of a page | fix session "keep plans" | | 21 building, 20 next |
-| SHOW-23 | A file of another space is not shown | fix session "removed instances" | #11023 | Open; its merge waits for an answer from Berni |
+| SHOW-23 | A file of another space is not shown | fix session "removed instances" | #11023 | Open; answered: a file that only another server's answer names is delivered |
 | SHOW-24 | Storing a file of another space stops the space | fix session "removed instances" | #10975 | Merged |
 | SHOW-43 | The front page (root) of a space cannot read or embed another instance; its whole page is refused | fix session "removed instances" | | After SHOW-23. Item 25 is another fault: its pages are not roots |
 | SHOW-25 | Private text in an avatar or a copy button empties the page | fix session "removed instances" | #10953 | After #10891 |
@@ -486,13 +486,19 @@ Test patterns: `verb-with-tab-state`, now in [`cases/26-tab-value`](cases/26-tab
 `cf test` can use it. A button in another view cannot: "This action is not allowed by the space's policy." Without the line
 that writes the `PerSession` field, the button works. I ran both on `eaf2a5ecd3`, which has #10874.
 
-**Build.** The person has a tab that shows the other view and may have none that shows the board. Decide which one `held`
-means, write it in the specification and make all four ways agree. My proposal: the value belongs to the tab in which the
-person pressed. If that is not possible, the compiler refuses to export such an action, with a message that names the field.
+**Decided by Berni on 23 December** (passed on by the runtime review): the value belongs to the tab in which the button is
+pressed. `PerSession` has one set of values for each tab, so this follows from it.
+
+**Cause,** traced by the runtime review: two places in the server refuse the write and check no policy.
+
+**Build.**
+- The server accepts the write, and the browser applies it in its own tab.
+- `cf call`, the board's own button, a button in another view and `cf test` all follow the same rule. The specification says it.
 
 **Confirm.**
 - [ ] The press in the view sets `free`, and the board says so.
-- [ ] A value that the same person has in another tab of the board does not change.
+- [ ] The pressing tab has the new value: a view of the board in the same tab shows it. Another tab of the same person, and
+  every tab of another person, keep theirs.
 - [ ] The board's own button and `cf call` do what they did before.
 - [ ] `cf test` finds the difference if there still is one.
 
