@@ -1433,7 +1433,7 @@ export const Page = pattern((s:PatternState<State>)=>{
     for (nonce, draft, note, reason) in [
         (12, "empty", "nothing", None),
         (13, "typed", "nothing", policy),
-        (14, "empty", "given", policy),
+        (14, "empty", "merged", policy),
     ] {
         let mut call = unit_event(&mut owner, app, "add", nonce).await;
         call.arguments = arguments(&[(0, text(draft)), (1, text(note))].into()).unwrap();
@@ -1451,6 +1451,8 @@ export const Page = pattern((s:PatternState<State>)=>{
     let mine = rows(&mut owner, app, items, None).await;
     assert_eq!(ids(&mine).len(), 3);
     assert!(holds(&mine, "added") && !holds(&mine, "typed"));
+    let others = rows(&mut other, app, items, None).await;
+    assert!(holds(&mine, "merged") && !holds(&others, "merged"));
     server.stop().await;
 }
 

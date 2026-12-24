@@ -1661,8 +1661,8 @@ impl Execution<'_> {
             reader
                 .read(|s| crate::exec_core::columns::flags(s, plan, &principal, &mut rows))
                 .ok()?;
-            // The merge of a branch has no live space. It reads the defaults, as
-            // the branch did.
+            // The merge of a branch has no live space. It reads the defaults of
+            // the fields that belong to a session.
             if let (Some(peer), Some(core)) = (peer, self.core) {
                 let flags = peer.columns.lock().ok()?;
                 for row in &mut rows {
