@@ -362,6 +362,12 @@ fn encode_scalar_key(key: &IdentityKey<'_>, out: &mut impl FnMut(&[u8])) {
     }
 }
 
+/// Computes a blob address over the exact bytes supplied.
+pub fn content_hash(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    Sha256::digest(bytes).into()
+}
+
 /// The canonical principal text is public and independent of the space mint.
 pub fn home_space(principal: impl AsRef<[u8]>) -> [u8; 32] {
     use sha2::Digest;
