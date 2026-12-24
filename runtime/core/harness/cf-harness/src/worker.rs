@@ -429,7 +429,8 @@ fn command(label: &Label, subject: &str, prompt: &str) -> Option<PromptEvidence>
 /// Says before a command where the requester gave it. Another pattern than the
 /// one with the control can ask for the run and put its own words beside the
 /// command, so the model has to know what the requester saw. `surface` is a
-/// control as the server names it.
+/// control as the server names it. The text does not say that the turn may act:
+/// an earlier turn can have used the press.
 fn origin(surface: &str) -> String {
     type Control = (String, String, IgnoredAny, IgnoredAny, IgnoredAny);
     // The author of the pattern chose both names. They must not read as words
@@ -447,8 +448,8 @@ fn origin(surface: &str) -> String {
         Err(_) => "a control of another pattern".into(),
     };
     format!(
-        "The next text is a command. The requester gave it by using {place}. The requester did not \
-         give the other texts of this request, and the command may not be an answer to them."
+        "The requester gave the next text by using {place}. The requester did not give the other \
+         texts of this request, and the next text may not be an answer to them."
     )
 }
 

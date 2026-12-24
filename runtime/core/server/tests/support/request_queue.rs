@@ -149,12 +149,13 @@ pub fn home(dir: &Path) {
 }
 
 pub fn install_work(dir: &Path, source: &str) -> (ExecutablePlan, String) {
-    install_pattern(dir, 10, source)
+    install_pattern(dir, 10, "Work", source)
 }
 
-/// Installs the export `Work` of `source` in the space `n`. The first pattern
-/// of a space gives the lineage of its root.
-pub fn install_pattern(dir: &Path, n: u8, source: &str) -> (ExecutablePlan, String) {
+/// Installs an export of `source` in the space `n`. The first pattern of a
+/// space gives the lineage of its root. Patterns that one space holds need
+/// exports with different names, which give them different lineages.
+pub fn install_pattern(dir: &Path, n: u8, export: &str, source: &str) -> (ExecutablePlan, String) {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
@@ -186,7 +187,7 @@ pub fn install_pattern(dir: &Path, n: u8, source: &str) -> (ExecutablePlan, Stri
             &[SourcePlan {
                 plan: &plan,
                 entry: "main.tsx",
-                export: "Work",
+                export,
                 debug: Some(&compiled.debug_frame),
             }],
             &files.record("test").unwrap(),

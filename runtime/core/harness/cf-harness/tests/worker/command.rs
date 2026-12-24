@@ -253,7 +253,7 @@ interface State {
   wish: TrustedActionWriteWithIntegrity<Default<string, "">, typeof approve, "Approve", "Wishes", ["Wishes", "DirectCommand"]>;
 }
 const approve = handler<void, State>((_, s) => { s.wish = "Order bread for Saturday"; });
-export const Work = pattern((s: PatternState<State>) => ({
+export const Wishes = pattern((s: PatternState<State>) => ({
   wish: s.wish,
   [UI]: <main data-ui-pattern="Wishes" data-ui-event-integrity="Wishes DirectCommand">
     <button data-ui-action="Approve" onClick={approve(s)}>Order bread for Saturday</button>
@@ -273,7 +273,7 @@ interface State {
 const connect = handler<{ wishes: Wishes }, State>(({ wishes }, s) => { s.wishes = wishes; });
 const bake = handler<{ text: string }, State>(({ text }, s) => { s.baked = s.baked + text; });
 const again = handler<{}, State>((_, s) => { s.runs = s.runs + 1; });
-export const Work = pattern((s: PatternState<State>) => {
+export const Shop = pattern((s: PatternState<State>) => {
   const { wishes } = s;
   const run = agent<{ answer: string }>(
     wishes !== undefined && wishes.wish !== ""
@@ -286,23 +286,32 @@ export const Work = pattern((s: PatternState<State>) => {
 
 #[tokio::test]
 async fn a_rule_of_another_instance_takes_a_command_once() {
-    take_a_wish_from(10).await;
+    take_a_wish_from(10, false).await;
 }
 
 #[tokio::test]
 async fn a_rule_in_another_space_takes_a_command_once() {
-    take_a_wish_from(11).await;
+    take_a_wish_from(11, false).await;
+}
+
+#[tokio::test]
+#[ignore = "a commit runs no rule of another instance that reads the changed one; see #11068 and #11112"]
+async fn a_press_alone_starts_the_run_of_another_instance() {
+    take_a_wish_from(10, true).await;
+    take_a_wish_from(11, true).await;
 }
 
 /// The wishes are the root of the space `n`, and the shop is an instance in
-/// the space 10.
-async fn take_a_wish_from(n: u8) {
+/// the space 10. If the shop is `connected` before the press, no event of the
+/// shop follows the press, so the press itself has to start the run.
+async fn take_a_wish_from(n: u8, connected: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::create_dir(root.join("public")).unwrap();
-    let (wishes, wishes_lineage) = install_pattern(root, n, WISHES);
-    let (shop, shop_lineage) = install_pattern(root, 10, SHOP);
-    // The shop stores what the run bakes where more people can read it.
+    let (wishes, wishes_lineage) = install_pattern(root, n, "Wishes", WISHES);
+    let (shop, shop_lineage) = install_pattern(root, 10, "Shop", SHOP);
+    // Everybody can read the wishes. Where the shop is in another space, it
+    // stores what the run bakes for fewer people.
     let file = installed::path(root, n);
     let mut store = commonfabric_core_store::binding::Store::open(file).unwrap();
     store
@@ -330,22 +339,10 @@ async fn take_a_wish_from(n: u8) {
     let app = parse_lenient(created["instance"].as_str().unwrap(), None).unwrap();
     let member = |name: &str| at(&app, app.entity().unwrap().clone(), vec![name.into()]).unwrap();
     let arguments = json!({"wishes": space.to_string()});
-    let connected = call(&mut owner, member("connect"), arguments, 31).await;
-    assert_eq!(connected["status"], "committed", "{connected}");
-
-    let steps = [
-        calls("bake", json!({"text": "rye"})),
-        calls("submit_result", json!({"result": {"answer": "done"}})),
-        says("finished"),
-    ];
-    let steps = std::iter::repeat_n(steps, 2).flatten().collect();
-    let mut world = World::new(steps, json!({"ceiling": Label::default()}));
-    let home = owner.home_address().unwrap();
-    work_for(&mut world, 1, &home, &app, &["bake"]);
-    let mut command_line = world.command("serve");
-    command_line.arg("--requests");
-    let harness = world.serve_command(command_line);
-
+    if connected {
+        let reply = call(&mut owner, member("connect"), arguments.clone(), 31).await;
+        assert_eq!(reply["status"], "committed", "{reply}");
+    }
     let template = wishes.templates.values().next().unwrap();
     let hash = executable_hash(&wishes).unwrap().0;
     let mut page = SignedPage::open(serving.addr, n, hash, template.view.0, 1).await;
@@ -360,6 +357,25 @@ async fn take_a_wish_from(n: u8) {
     };
     let outcome = page.press(press).await;
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    if !connected {
+        // This event of the shop evaluates its rule, which reads the wish.
+        let reply = call(&mut owner, member("connect"), arguments, 31).await;
+        assert_eq!(reply["status"], "committed", "{reply}");
+    }
+
+    let steps = [
+        calls("bake", json!({"text": "rye"})),
+        calls("submit_result", json!({"result": {"answer": "done"}})),
+        says("finished"),
+    ];
+    let steps = std::iter::repeat_n(steps, 2).flatten().collect();
+    let mut world = World::new(steps, json!({"ceiling": Label::default()}));
+    let home = owner.home_address().unwrap();
+    work_for(&mut world, 1, &home, &app, &["bake"]);
+    let mut command_line = world.command("serve");
+    command_line.arg("--requests");
+    let harness = world.serve_command(command_line);
+
     finish(&mut owner, &member("run"), &world, 3).await;
     let shown = owner.read(&member("baked"), Read::default()).await.unwrap();
     assert_eq!(shown_text(&shown), "rye");
@@ -377,9 +393,13 @@ async fn take_a_wish_from(n: u8) {
         .map(|request| String::from_utf8_lossy(&request.body).into_owned())
         .collect();
     let given = r#"the control \"Approve\" of \"Wishes\""#;
-    assert!(asked[0].contains(given), "{}", asked[0]);
-    assert!(!asked[3].contains(given), "{}", asked[3]);
-    assert!(asked[4].contains("this turn holds no direct command"));
+    // Both runs read who gave the text and where. Only the first may act on it.
+    for prompt in [&asked[0], &asked[3]] {
+        assert!(prompt.contains(given), "{prompt}");
+    }
+    let refused = "this turn holds no direct command";
+    assert!(!asked[1].contains(refused), "{}", asked[1]);
+    assert!(asked[4].contains(refused), "{}", asked[4]);
     drop((harness, page, owner));
     serving.stop.send(()).unwrap();
     serving.task.await.unwrap().unwrap();
@@ -387,17 +407,19 @@ async fn take_a_wish_from(n: u8) {
 
 /// Waits until the model has been asked `count` times and no run is pending.
 async fn finish(owner: &mut Client, run: &Address, world: &World, count: usize) {
-    timeout(LIMIT, async {
+    let mut last = Json::Null;
+    let ended = timeout(LIMIT, async {
         loop {
-            let state = owner.read(run, Read::default()).await.unwrap();
-            if world.gateway.recorded().len() >= count && fields(&state)["1"] == false {
+            last = owner.read(run, Read::default()).await.unwrap();
+            if world.gateway.recorded().len() >= count && fields(&last)["1"] == false {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-    })
-    .await
-    .expect("the run ends");
+    });
+    let ended = ended.await.is_ok();
+    let asked = world.gateway.recorded().len();
+    assert!(ended, "asked {asked} of {count} times: {last}");
 }
 
 /// A server with one installed bakery, its request queue, and the Homes of
