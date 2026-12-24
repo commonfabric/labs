@@ -208,7 +208,7 @@ configuration trusts to state this itself (`TrustKind::Mediator`).
 | A tool that answers several requests | Each answer, and the parts within it |
 | A tool endpoint | What it states. One that states no parts has one label, as today |
 | A web search, a page of a site | Each hit or the page, with its own origin |
-| A process in the sandbox | Its whole output, because nobody can tell which file a byte comes from.  |
+| A process in the sandbox | Its whole output, because nobody can tell which file a byte comes from. |
 | `delegate`, `agent()` | The whole answer, because a model wrote it after reading everything |
 
 **One gate, by where a call goes.** A call that stays inside passes: the server

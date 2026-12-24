@@ -232,20 +232,24 @@ row leaves the list of another member whole. +600 −300. Depends on 5.
 
 **7. An undo looks up the version that each row uses.** `Policy::load` in
 `store/src/history/policy.rs` collects the declarations of every pattern in the
-space, by lineage, for each undo, merge, event on a branch and restore. For a
-pattern that is not installed by itself, such as a card that a list creates, no
-version is marked as the current one, so it reads every version that the space
-keeps. If two of them declare a relation differently, it fails with
-`AmbiguousPlan`, and nothing in the space can be undone. After labs#11040, it is
-also refused as `unavailable` if one version can no longer be read. Instead, a
-row uses the declarations of the plan that its own instance runs, and `load`
-reads only the plans of the instances that the undo touches. This comes from
-reading the code. *Tests,* `store/tests/`: first the failing one, with a list
-that creates cards and an update that adds a field to the card; then an undo of
-a card and one of an unrelated row, with an old version that cannot be read; two
-cards on two versions in one undo; a change that a declaration of the row's own
-version forbids is still refused. *A person notices:* after an update of the
-cards, "Undo" still works. +200 −60. Depends on labs#11040.
+space, by lineage, for each undo, merge, event on a branch and restore. A part
+from the same source as an installed pattern shares its lineage, and `load` uses
+the installed version. A lineage without an installation of its own, for example
+of a card that a list creates from another pattern, has no current version, so
+`load` reads every version that the space keeps. If two of them declare a
+relation differently, it fails with `AmbiguousPlan` for the whole space. After
+labs#11040, a row of such a lineage is also refused as `unavailable` if one
+version can no longer be read. Instead, a row uses the declarations of the plan
+that its own instance runs, and `load` reads only the plans of the instances
+that the undo touches. This comes from reading the code, and the first test says
+how often it happens. *Tests,* first through the server: a list creates cards,
+once from its own source and once from a pattern of another lineage, an update
+adds a field to the card, and then somebody undoes something unrelated. In
+`store/tests/`: an undo of a card and one of an unrelated row, with an old
+version that cannot be read; two cards on two versions in one undo; a change
+that a declaration of the row's own version forbids is still refused. *A person
+notices:* after an update of the cards, "Undo" still works. +200 −60. Depends on
+labs#11040.
 
 **8. Later: a version that cannot be read takes only its own pattern from a
 branch.** Opening a branch replays its events in order. If one of them saved a
