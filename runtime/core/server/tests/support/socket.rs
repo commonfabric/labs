@@ -174,19 +174,19 @@ pub(super) async fn authenticate(addr: SocketAddr, _n: u8, signer: u8) -> Socket
     authenticate_url(format!("ws://{addr}/ws"), signer).await
 }
 
+/// What a browser says of itself when it opens a session.
+pub(super) fn browser() -> ClientKind {
+    ClientKind::Engine(CoreSupport {
+        formats: vec![1],
+        profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+    })
+}
+
 pub(super) async fn authenticate_url(url: String, signer: u8) -> Socket {
     open_engine(url, signer).await.0
 }
 pub(super) async fn open_engine(url: String, signer: u8) -> (Socket, [u8; 32]) {
-    open_kind(
-        url,
-        signer,
-        ClientKind::Engine(CoreSupport {
-            formats: vec![1],
-            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
-        }),
-    )
-    .await
+    open_kind(url, signer, browser()).await
 }
 
 pub(super) async fn open_kind(url: String, signer: u8, kind: ClientKind) -> (Socket, [u8; 32]) {
@@ -290,10 +290,7 @@ pub(super) async fn signed_view(
     let (socket, token, session) = open_session(
         format!("ws://{addr}/ws"),
         signer,
-        ClientKind::Engine(CoreSupport {
-            formats: vec![1],
-            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
-        }),
+        browser(),
         None,
         vec!["base".into(), "d52".into(), "d52-compact".into()],
     )

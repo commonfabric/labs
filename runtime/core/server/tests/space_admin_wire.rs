@@ -1349,13 +1349,15 @@ async fn install_instance(
     ) -> std::collections::BTreeMap<u32, Value>,
     rooted: bool,
 ) -> (FrameMessage, commonfabric_core_compiler::PlanLock, Space) {
-    install_with(server, number, entry, modules, bindings, rooted, None).await
+    install_instance_of(server, 1, number, entry, modules, bindings, rooted).await
 }
 
-/// Installs an instance as `install_instance` does. The setup of a home also
-/// names the texts of its first rows in `texts`, as JSON.
-async fn install_with(
+/// Creates the space `number` for the person `owner` and installs an instance
+/// in it. The space with the owner's own number is that person's home. In the
+/// other spaces of the first person, the second one can write.
+async fn install_instance_of(
     server: &Server,
+    owner: u8,
     number: u8,
     entry: &str,
     modules: &[(&str, &str)],
@@ -1363,18 +1365,46 @@ async fn install_with(
         &commonfabric_core_compiler::PlanLock,
     ) -> std::collections::BTreeMap<u32, Value>,
     rooted: bool,
-    texts: Option<&str>,
 ) -> (FrameMessage, commonfabric_core_compiler::PlanLock, Space) {
+    let (mut owner, lock, target) = save_first(server, owner, number, entry, modules, rooted).await;
+    let args = arguments(
+        &[
+            (1, Value::Bytes(hex::decode(&lock.lineage).unwrap())),
+            (2, Value::Record(bindings(&lock))),
+            (3, Value::Bool(rooted)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let frame = invoke(
+        &mut owner,
+        event(target, 2, SpaceVerbId::Instantiate, args, None),
+    )
+    .await;
+    (frame, lock, target)
+}
+
+/// Creates a space as `install_instance_of` does and saves the first revision
+/// of a pattern in it. Returns the owner's session, the lock and the space.
+async fn save_first(
+    server: &Server,
+    owner: u8,
+    number: u8,
+    entry: &str,
+    modules: &[(&str, &str)],
+    rooted: bool,
+) -> (Socket, commonfabric_core_compiler::PlanLock, Space) {
     use commonfabric_core_compiler::PlanLock;
     use commonfabric_core_ir::plan::LineageId;
 
-    let mut owner = server.connect(1).await;
+    let shared = owner == 1 && number != 1;
     let lineage = LineageId([42; 32]);
-    let mut space = genesis(number, 1, 7);
+    let mut space = genesis(number, owner, 7);
+    let mut owner = server.connect(owner).await;
     space.genesis.root = rooted.then_some(lineage);
     space.genesis.sign(&key(number)).unwrap();
     let target = (id(number), create(&mut owner, &space).await);
-    if number != 1 {
+    if shared {
         commit(
             &mut owner,
             target,
@@ -1403,22 +1433,7 @@ async fn install_with(
         panic!("{response:?}")
     };
     let lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
-    let mut args: std::collections::BTreeMap<_, _> = [
-        (1, Value::Bytes(lineage.0.to_vec())),
-        (2, Value::Record(bindings(&lock))),
-        (3, Value::Bool(rooted)),
-    ]
-    .into();
-    if let Some(texts) = texts {
-        args.insert(4, Value::Bytes(texts.into()));
-    }
-    let args = arguments(&args).unwrap();
-    let frame = invoke(
-        &mut owner,
-        event(target, 2, SpaceVerbId::Instantiate, args, None),
-    )
-    .await;
-    (frame, lock, target)
+    (owner, lock, target)
 }
 
 async fn fresh_ui(entry: &str, modules: &[(&str, &str)]) {
@@ -6087,6 +6102,8 @@ mod cross_space_verbs;
 
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/part_lookups.rs"]
+mod part_lookups;
 #[path = "support/plan_loads.rs"]
 mod plan_loads;
 #[path = "support/removed_instances.rs"]

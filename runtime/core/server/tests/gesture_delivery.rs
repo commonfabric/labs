@@ -350,6 +350,57 @@ const Card = pattern((s: PatternState<Counter>) => ({
     app.shutdown().await;
 }
 
+/// A part whose button sends the name that the part itself looks up.
+const SIGN: &str = r#"
+import {
+  type Default, handler, pattern, type PatternState, UI, type Verb, type Wish,
+} from "@commonfabric/pattern-language";
+type State = { notes: Default<{ text: string }[], []> };
+const sign = handler<{ name: string }, State>(({ name }, s) => {
+  s.notes.push({ text: name });
+});
+const Sign = pattern((
+  s: PatternState<{
+    sign: Verb<{ name: string }>;
+    name?: Wish<string, "home", "title">;
+  }>,
+) => ({
+  [UI]: (
+    <button type="button" onClick={() => s.sign({ name: s.name ?? "nobody" })}>
+      Sign
+    </button>
+  ),
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main><Sign sign={sign(s)} />{s.notes.map((n) => <p>{n.text}</p>)}</main>,
+}));"#;
+
+const HOME: &str = r#"
+import { pattern, type PatternState } from "@commonfabric/pattern-language";
+export default pattern((_s: PatternState<{}>) => ({ title: "Ada" }));"#;
+
+#[tokio::test]
+async fn a_button_in_a_part_sends_the_name_that_the_part_looks_up() {
+    let (page, home) = (compile(SIGN), compile(HOME));
+    let dir = Harness::seed(&page, &[1, 2]);
+    let home = commonfabric_core_ir::plan::decode_executable(&home.plan_bytes).unwrap();
+    installed::root(dir.path(), 1, &socket::key(1), &home);
+    // The second viewer has no home.
+    let mut app = Harness::start(dir, page, &[1, 2]).await;
+    for viewer in 0..2 {
+        let result = app.fire(viewer, click("Sign")).await;
+        assert!(
+            matches!(result.outcome, Some(Outcome::Committed { .. })),
+            "{:?}",
+            result.outcome
+        );
+    }
+    for viewer in 0..2 {
+        assert_eq!(texts(app.view(viewer), "p"), ["Ada", "nobody"]);
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_child_reads_the_rows_that_a_stored_list_names() {
     let source = r#"
@@ -1706,6 +1757,50 @@ async fn forwarded_verbs_keep_the_actor_without_signing_generated_text() {
         let result = app.fire(actor, click(button)).await;
         assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
         assert_eq!(app.view(provider).one("strong").text, expected);
+    }
+    app.shutdown().await;
+}
+
+/// The browser keeps an optional tab field of an instance that the page shows,
+/// one for each tab. The instance also has an optional field that all share.
+#[tokio::test]
+async fn a_page_shows_an_instance_with_an_optional_draft() {
+    const NOTE: &str = r#"
+interface Drafts { draft: PerSession<string | undefined>; saved?: string }
+const type = handler<{ detail: { value: string } }, Pick<Drafts, "draft">>(
+  ({ detail }, s) => { s.draft = detail.value; });
+const save = handler<void, Drafts>((_, s) => { s.saved = s.draft ?? "No draft"; s.draft = undefined; });
+export const Note = pattern((s: PatternState<Drafts>) => ({
+  title: "Note", toggle: save(s), [UI]: <main>
+    <cf-input value={s.draft ?? ""} oncf-input={type(s)} /><em>{s.draft ?? "Nothing typed"}</em>
+    <button onClick={save(s)}>Save</button><p>{s.saved ?? "Nothing saved"}</p>
+  </main>
+}));
+export const Poll"#;
+    let (before, rest) = MEMBERS.split_once("export const Note").unwrap();
+    let (_, after) = rest.split_once("export const Poll").unwrap();
+    let before = before.replace("type PerUser,", "type PerUser, type PerSession,");
+    // The page's own list has paragraphs as well.
+    let after = after.replace("<p>{card.name}</p>", "<i>{card.name}</i>");
+    let source = format!("{before}{NOTE}{after}");
+    // The third viewer is another tab of the first person.
+    let mut app = Harness::members(compile(&source), &[1, 2, 1], None).await;
+    assert_eq!(app.view(1).one("p").text, "Nothing saved");
+    let typed = app.fire(0, edit("Milk")).await;
+    assert!(typed.submission.event.is_none());
+    assert_eq!(app.view(0).one("em").text, "Milk");
+    for stored in ["Milk", "No draft"] {
+        let saved = app.fire(0, click("Save")).await;
+        assert!(
+            matches!(saved.outcome, Some(Outcome::Committed { .. })),
+            "{stored}: {:?}",
+            saved.outcome
+        );
+        assert_eq!(app.view(0).one("em").text, "Nothing typed");
+        for other in [1, 2] {
+            assert_eq!(app.view(other).one("p").text, stored);
+            assert_eq!(app.view(other).one("em").text, "Nothing typed");
+        }
     }
     app.shutdown().await;
 }
