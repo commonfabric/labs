@@ -239,7 +239,7 @@ pub(super) fn agent_request(
         return Err(ReasonClass::Policy);
     };
     let instance = world.issue_instance.ok_or(ReasonClass::Invalid)?;
-    let origin = (*space.as_bytes(), *instance.as_bytes());
+    let origin = (space, *instance.as_bytes());
     let bytes =
         agent_bytes(payload, labels, origin, ceiling.is_none()).ok_or(ReasonClass::Invalid)?;
     let Some(policy) = ceiling else {
