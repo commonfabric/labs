@@ -16630,7 +16630,7 @@ export const Relay=pattern((s:PatternState<State>)=>{
                 }
                 if then == AfterChange::Evicted {
                     shared.close(turn).unwrap();
-                    shared.heads.remove(board.id);
+                    shared.heads.retain(|&id| id != board.id);
                     std::fs::rename(file, aside).unwrap();
                 }
             }
