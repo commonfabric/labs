@@ -293,7 +293,8 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
 - **CLIENT-16.** The outcome of an event and the delta that holds its writes
   arrive in one `frame`. The client removes the pending event and applies its
   confirmed writes in one step, so no row is counted twice and none is
-  missing between the two.
+  missing between the two. While another space that the page reads is in
+  use, the outcome comes first and the delta follows.
 - **CLIENT-17.** The client event identifier is the retry key of
   [Store and commit](06-store-and-commit.md#events). Independent cores on
   one session use distinct subscription identifiers in their event
@@ -794,7 +795,8 @@ server's durable store (DATA-24).
   - One of the values is a pattern reference or names a row of a session-scope
     list, whose rows the client's run creates.
   - The handler belongs to a parent pattern and an embedded child calls it.
-  - The outcome reaches the client without the rows of its frame, or from
+  - The event is on a branch.
+  - The outcome reaches the client without the deltas of its frame, or from
     the receipt of an earlier run.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a

@@ -3697,7 +3697,7 @@ export const Page=pattern((s:PatternState<State>)=>({
                     )
                     // The view shows nothing of another space, so the rows of the
                     // rule go out as soon as it has run.
-                    .replace("<p>{s.card?.title}</p>", "<p>{s.marks.length}</p>");
+                    .replace("<p>{s.card?.title}</p>", "<p>{`${s.marks.length} marks`}</p>");
             }
             let (page, lock) = install_bound(&mut client, 20, &code, &note).await?;
             let Some(Entity::Row(instance)) = page.entity() else {
@@ -3729,6 +3729,7 @@ export const Page=pattern((s:PatternState<State>)=>({
                 drop(consumer);
                 let bytes = crate::protocol::ClientMessage::Event(press.clone()).encode()?;
                 reader.send(Message::Binary(bytes.into())).await?;
+                let mut before = false;
                 loop {
                     let ServerMessage::Frame(frame) = socket::receive(&mut reader).await else {
                         panic!("Expected the outcome")
@@ -3737,9 +3738,12 @@ export const Page=pattern((s:PatternState<State>)=>({
                     let settled = !frame.replies.is_empty();
                     assert_eq!(left(&press.client_event_id), settled, "{frame:?}");
                     if settled {
+                        assert!(before, "The rule did not come first");
                         assert!(left(&text("1 rows")));
                         break;
                     }
+                    let mut deltas = frame.deltas.iter();
+                    before |= deltas.any(|d| has_text(&d.delta, true, "1 marks"));
                 }
                 stop.cancel();
                 server.await??;
@@ -3799,6 +3803,8 @@ export const Page=pattern((s:PatternState<State>)=>({
             assert!(holds(&delta.delta, &press.client_event_id));
             assert!(holds(&delta.delta, &text("0 rows")));
             assert!(!holds(&delta.delta, &text("After")));
+            // It has no policy, which would repeat the rows of embedded pages.
+            assert!(settled.dictionaries.identifiers.is_empty());
 
             // The next press sends that value under the tab's own row, while
             // the rows of the page still wait, and its handler stores it.

@@ -1613,7 +1613,7 @@ impl Browser {
 
     /// Releases the results alone, for a page whose rows wait for another
     /// space. A browser uses a result only in the frame that settles its event.
-    /// The page keeps the policy and the positions of its last delivery.
+    /// It keeps the rows, the policy and the positions of its last delivery.
     pub(super) fn release_results(
         &self,
         sub: u32,
@@ -1640,7 +1640,7 @@ impl Browser {
                 subscription: sub,
                 request_id: None,
                 window: None,
-                policy: Some(policy.clone()),
+                policy: None,
                 space_position: positions.space,
                 user_position: positions.user,
                 edits: vec![],
@@ -1934,6 +1934,10 @@ pub(in crate::directory) fn append_delta(
         *tables = next;
         return Some(());
     }
+    // A delta without rows leaves the policy of its subscription as it is.
+    if next.identifiers.is_empty() {
+        return merge_classes(tables, &next);
+    }
     let policies = count(&tables.identifiers)?.checked_add(count(&next.identifiers)?)?;
     merge_classes(tables, &next)?;
     tables.identifiers[..4].copy_from_slice(&policies.to_le_bytes());
@@ -1964,14 +1968,19 @@ pub(in crate::directory) fn combine_deliveries(
         batch.dictionaries.identifiers = bindings;
     } else if engine_policies.is_some() || !bindings.is_empty() {
         let directory = batch.dictionaries.identifiers.as_slice();
-        let tables = match engine_policies.as_deref() {
-            Some(engine) => &[directory, engine][..],
-            None => &[directory][..],
-        };
+        let tables = [Some(directory), engine_policies.as_deref()];
+        let tables = tables.into_iter().flatten().filter(|t| !t.is_empty());
         let (identifiers, ranges) =
-            commonfabric_core_abi::join_frame_identifiers(tables, &bindings)?;
+            commonfabric_core_abi::join_frame_identifiers(&tables.collect::<Vec<_>>(), &bindings)?;
         batch.dictionaries.identifiers = identifiers;
-        *policies = ranges;
+        let table = &batch.dictionaries.identifiers;
+        let range = |delta: &crate::protocol::SubscriptionDelta| {
+            let id = delta.sub_id.to_le_bytes();
+            let mut ranges = ranges.iter().cloned();
+            let range = ranges.find(|range| table[range.clone()].starts_with(&id));
+            range.unwrap_or_default()
+        };
+        *policies = batch.deltas.iter().map(range).collect();
     }
     if !rows.deltas.is_empty() {
         batch.deltas.append(&mut rows.deltas);
@@ -3610,5 +3619,69 @@ export const Links=pattern((s:PatternState<State>)=>({
                 .flat_map(u32::to_le_bytes)
                 .collect::<Vec<_>>()
         );
+        // A delta that brings only values of the session has no policy.
+        let none = Dictionaries {
+            identifiers: vec![],
+            ..tables(9, &[])
+        };
+        let both = frame.clone();
+        append_delta(&mut frame, none.clone()).unwrap();
+        assert_eq!(frame, both);
+        let mut frame = none;
+        append_delta(&mut frame, tables(8, &[1, 2])).unwrap();
+        assert_eq!(frame, tables(8, &[1, 2]));
+    }
+
+    #[test]
+    fn a_delta_without_a_policy_leaves_the_others_their_own() {
+        use crate::{
+            protocol::{FrameMessage, SubscriptionDelta},
+            queue::FrameDelivery,
+        };
+        let delta = |sub_id| SubscriptionDelta {
+            sub_id,
+            request_id: None,
+            positions: Default::default(),
+            delta: vec![],
+        };
+        let empty = || Dictionaries {
+            plans: vec![0; 4],
+            identifiers: vec![],
+            labels: vec![0; 4],
+        };
+        // One policy with empty access, bindings, floors and inputs.
+        let mut policy: Vec<_> = [1u32, 5].into_iter().flat_map(u32::to_le_bytes).collect();
+        policy.extend([0; 28]);
+        policy.extend(12u32.to_le_bytes());
+        policy.extend([0; 24]);
+        let row = FrameDelivery {
+            dictionaries: Dictionaries {
+                identifiers: vec![0; 73],
+                ..empty()
+            },
+            deltas: vec![delta(0)],
+        };
+        let engine = FrameDelivery {
+            dictionaries: Dictionaries {
+                identifiers: policy,
+                ..empty()
+            },
+            deltas: vec![delta(5)],
+        };
+        let mut batch = FrameMessage {
+            seq: 1,
+            dictionaries: empty(),
+            deltas: vec![delta(7)],
+            outcomes: vec![],
+            replies: vec![],
+        };
+        let mut policies = vec![0..0];
+        combine_deliveries(&mut batch, Some(engine), row, &mut policies).unwrap();
+        let [none, own, rows] = &policies[..] else {
+            panic!("{policies:?}")
+        };
+        assert!(none.is_empty() && rows.is_empty());
+        let table = &batch.dictionaries.identifiers;
+        assert!(table[own.clone()].starts_with(&5u32.to_le_bytes()));
     }
 }
