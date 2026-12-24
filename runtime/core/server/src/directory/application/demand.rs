@@ -316,10 +316,13 @@ impl Activation {
         fuel: &mut u64,
     ) -> Result<Vec<Datum>, ReasonClass> {
         // A request waits like one over the rate if it reads a space that is in
-        // use, or if that can be why it fails.
+        // use, or if its rows cannot be loaded meanwhile.
         let (viewer, busy) = self.rows(execution, reader);
-        let refusal = |class| if busy { ReasonClass::Budget } else { class };
-        let mut viewer = viewer.ok_or(refusal(ReasonClass::Policy))?;
+        let missing = match busy {
+            true => ReasonClass::Budget,
+            false => ReasonClass::Policy,
+        };
+        let mut viewer = viewer.ok_or(missing)?;
         let (session, _) = viewer.policy.session(&viewer.session, 0, &viewer.labels)?;
         let bindings = Default::default();
         let authority = Default::default();
@@ -343,12 +346,12 @@ impl Activation {
             let result = match result {
                 // The query can go on without a value that was not loaded.
                 _ if viewer.world.withheld.take_read().is_some() => {
-                    return Err(refusal(ReasonClass::Policy));
+                    return Err(missing);
                 }
                 Ok(result) => result,
                 // A request that alone needs more than all fuel never passes.
                 Err(Refusal::Limit) if *fuel == whole => return Err(ReasonClass::Invalid),
-                Err(error) => return Err(refusal(error.into())),
+                Err(refusal) => return Err(refusal.into()),
             };
             *fuel = fuel.saturating_sub(work.fuel_used);
             let [row] = result.rows.as_slice() else {
