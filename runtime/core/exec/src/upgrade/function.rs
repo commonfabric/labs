@@ -43,9 +43,9 @@ impl<'a> Runner<'a> {
         })
     }
 
-    /// Joins the rows of one identity into its row in `dest`. A label of the
-    /// new row is never below those of its sources, and what a function
-    /// computed has no evidence of its own (LIFE-7).
+    /// Joins the rows of one identity into its row in `dest`. Whoever may know
+    /// of the new row may know of each source, and what a function computed has
+    /// no evidence of its own (LIFE-7).
     pub fn migrate(
         &mut self,
         input: &UpgradeCheckInput<'_>,
@@ -147,13 +147,7 @@ impl<'a> Runner<'a> {
             }
             let relation = &input.current.relations[&source.relation];
             let field = &relation.fields[&source.field];
-            for policy in [
-                relation.policies.declared_floor,
-                relation.policies.existence,
-                field.floor,
-            ]
-            .into_iter()
-            .flatten()
+            for policy in labels::existence_rules(input.current, source.relation).chain(field.floor)
             {
                 let floor = self
                     .labels

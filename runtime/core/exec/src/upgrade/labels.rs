@@ -173,9 +173,8 @@ impl Classes {
         source: RelationId,
         row: &mut Row,
     ) -> Result<()> {
-        let policies = &plan.relations[&source].policies;
-        for id in [policies.declared_floor, policies.existence] {
-            let bound = self.intern(declaration(plan, id)?)?;
+        for id in existence_rules(plan, source) {
+            let bound = self.intern(declaration(plan, Some(id))?)?;
             row.labels.existence = self.restrict(row.labels.existence, bound)?;
         }
         Ok(())
@@ -312,6 +311,21 @@ fn satisfies(expr: &IntegrityExpr, evidence: &[IntegrityAtom]) -> bool {
             integrity_satisfies_floor(evidence, &[pattern], &Default::default())
         }
     }
+}
+
+/// The rules of a relation that restrict who may know of its rows. Every read
+/// of a row adds them, and its ceiling is one (LABEL-80).
+pub(super) fn existence_rules(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+) -> impl Iterator<Item = PolicyId> {
+    let policies = &plan.relations[&relation].policies;
+    let ids = [
+        policies.declared_floor,
+        policies.existence,
+        policies.write_ceiling,
+    ];
+    ids.into_iter().flatten()
 }
 
 pub(super) fn declaration(
