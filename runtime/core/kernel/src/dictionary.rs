@@ -75,6 +75,9 @@ pub enum KernelFault {
         current: MemoPosition,
         clearance: MemoPosition,
     },
+
+    /// A policy in the label could not be evaluated.
+    Exchange(crate::ExchangeFailure),
 }
 
 impl fmt::Display for KernelFault {
@@ -95,6 +98,7 @@ impl fmt::Display for KernelFault {
                     "clearance at {clearance:?} requires that position in the dictionary, which is at {current:?}"
                 )
             }
+            Self::Exchange(failure) => write!(formatter, "policy exchange: {failure:?}"),
         }
     }
 }
@@ -445,7 +449,7 @@ impl LabelDictionary {
     ) -> Result<TimedLabel, KernelFault> {
         let stamped = self.stamp(value, inputs, operation)?;
         match self.resolve(&stamped)?.exchange(&self.policies, &[]) {
-            Some(std::borrow::Cow::Owned(label)) => self.intern(label),
+            Ok(std::borrow::Cow::Owned(label)) => self.intern(label),
             _ => Ok(stamped),
         }
     }
@@ -459,7 +463,18 @@ impl LabelDictionary {
         Ok(self
             .resolve(source)?
             .exchange(&self.policies, &[])
-            .is_some_and(|s| s.fits(target)))
+            .is_ok_and(|s| s.fits(target)))
+    }
+
+    /// The decisions below answer `false` for a label whose policy cannot be
+    /// evaluated. This tells that case from a refusal.
+    pub(crate) fn check_exchange(
+        &self,
+        label: &TimedLabel,
+        facts: &[crate::Atom],
+    ) -> Result<(), KernelFault> {
+        let exchanged = self.resolve(label)?.exchange(&self.policies, facts);
+        exchanged.map(drop).map_err(KernelFault::Exchange)
     }
 
     /// Computes the pinned confidentiality writer-fit decision.
@@ -530,7 +545,7 @@ impl LabelDictionary {
         if resolved.has_module_policy() {
             return Ok(resolved
                 .exchange(&self.policies, &clearance.requirements.facts)
-                .is_some_and(|v| clearance.allows_with_value_digest(&v, value_digest)));
+                .is_ok_and(|v| clearance.allows_with_value_digest(&v, value_digest)));
         }
         // The same label ID can describe values with different digests.
         if label.resolved.is_some() || clearance.uses_trust_closure() || value_digest.is_some() {

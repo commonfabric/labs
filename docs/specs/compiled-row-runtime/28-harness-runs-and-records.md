@@ -455,8 +455,9 @@ and this section is built on its proposal.
 - **RUN-23.** A failure names the boundary that failed: the gateway, the
   configuration, the sandbox, a mediator, a tool, a child, the store, or
   the caller (AH-DIAG-1). `run` exits with 0 for `completed`, 1 for
-  `failed`, 2 for arguments it could not use, and 3 for `cancelled`, and
-  prints a failure as one JSON object on standard error.
+  `failed`, 2 for arguments it could not use or a session or turn the harness
+  refused, and 3 for `cancelled`, and prints a failure as one JSON object on
+  standard error.
 - **RUN-24.** A session that runs with reduced assurance says so in its
   snapshot and in its terminal report: a mode weaker than enforcing, a
   provider that is unvouched, a sandbox with general network access

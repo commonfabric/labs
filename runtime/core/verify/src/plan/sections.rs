@@ -22,6 +22,8 @@ enum EventSource {
 struct Scene<'t> {
     id: TemplateId,
     template: &'t TemplateDef,
+    /// The row type of the template's view.
+    row: TypeId,
     /// The reviewed events by node.
     sites: PlanTable<u32, ReviewedSite<'t>>,
     /// The holes that a reviewed event can disclose.
@@ -142,6 +144,7 @@ impl Schema<'_> {
                 DuplicateReviewedTemplate,
             )?;
         }
+        let drawings = self.drawings()?;
         for (&template_id, template) in &self.plan.templates {
             let view = self.view(template.view)?;
             for hole in template.holes.values() {
@@ -176,16 +179,17 @@ impl Schema<'_> {
             let scene = Scene {
                 id: template_id,
                 template,
+                row: view.row_type,
                 sites: template.reviewed_sites(),
                 shown: template.root.shown_holes(),
             };
             self.template_node(
                 &scene,
                 &template.root,
-                view.row_type,
                 &mut editors,
                 &mut bound,
                 &mut PlanTable::new(),
+                drawings.contains(&template_id),
             )?;
         }
         if !self.predecessor || writers != self.plan.interface.reviewed_writers {
@@ -1399,49 +1403,85 @@ impl Schema<'_> {
         Ok(value)
     }
 
-    /// Accepts static geometry and paint, with a fixed name for assistive
-    /// technology. No other template node inherits this namespace.
-    fn static_svg(&self, node: &TemplateNode) -> Check {
-        let children = match node {
-            TemplateNode::Text { value }
-                if value.index_key().iter().all(u8::is_ascii_whitespace) =>
-            {
-                return Ok(());
-            }
-            TemplateNode::Fragment { children } => children,
-            TemplateNode::Element {
-                tag,
-                events,
-                attributes,
-                children,
-            } if events.is_empty()
-                && matches!(
-                    tag.index_key(),
-                    b"svg"
-                        | b"g"
-                        | b"path"
-                        | b"circle"
-                        | b"rect"
-                        | b"line"
-                        | b"polyline"
-                        | b"polygon"
-                        | b"ellipse"
-                ) =>
-            {
-                for (name, attribute) in attributes {
-                    let Attribute::Constant { value } = attribute else {
-                        return Err(InvalidTemplate);
-                    };
-                    let value = self.attribute_constant(*value)?;
-                    let valid = drawing_attribute(name, value) == Some(true);
-                    require(valid, InvalidTemplate)?;
+    /// Finds the templates whose nodes are put inside an `svg` of another
+    /// template. The browser gives those nodes another namespace, so no template
+    /// may be used both inside and outside a drawing.
+    fn drawings(&self) -> Check<PlanKeys<TemplateId>> {
+        let mut drawings = PlanKeys::new();
+        let mut inside = Vec::new();
+        // The templates that each template refers to outside its own drawings.
+        let mut uses = PlanTable::<TemplateId, Vec<TemplateId>>::new();
+        for (&id, template) in &self.plan.templates {
+            let mut nodes = vec![(&template.root, false)];
+            while let Some((node, drawn)) = nodes.pop() {
+                let mut refer = |target| {
+                    if drawn {
+                        inside.push(target);
+                    } else {
+                        uses.entry(id).or_default().push(target);
+                    }
+                };
+                match node {
+                    TemplateNode::Element { tag, children, .. } => {
+                        let drawn = drawn || tag.index_key() == b"svg";
+                        nodes.extend(children.iter().map(|child| (child, drawn)));
+                    }
+                    TemplateNode::Component { children, .. }
+                    | TemplateNode::Fragment { children } => {
+                        nodes.extend(children.iter().map(|child| (child, drawn)));
+                    }
+                    TemplateNode::Region { arms, default, .. } => {
+                        arms.values().chain(default).copied().for_each(refer);
+                    }
+                    TemplateNode::List { item, .. } => refer(*item),
+                    _ => {}
                 }
-                children
+                self.charge(1)?;
             }
-            _ => return Err(InvalidTemplate),
-        };
-        for child in children {
-            self.static_svg(child)?;
+        }
+        while let Some(id) = inside.pop() {
+            if drawings.insert(id) {
+                inside.extend(uses.get(&id).into_iter().flatten());
+            }
+        }
+        for (id, targets) in &uses {
+            self.charge_scan(targets.len())?;
+            require(
+                drawings.contains(id) || !targets.iter().any(|id| drawings.contains(id)),
+                InvalidTemplate,
+            )?;
+        }
+        Ok(drawings)
+    }
+
+    /// Checks an element of a drawing, apart from its children.
+    fn drawing(
+        &self,
+        scene: &Scene<'_>,
+        tag: &Text,
+        attributes: &PlanTable<Text, Attribute>,
+        attributes_by_hole: &mut PlanTable<HoleId, bool>,
+    ) -> Check {
+        require(drawing_element(tag), InvalidTemplate)?;
+        for (name, attribute) in attributes {
+            let valid = match attribute {
+                Attribute::Constant { value } => {
+                    drawing_attribute(name, self.attribute_constant(*value)?) == Some(true)
+                }
+                Attribute::Hole { hole: id } => {
+                    let hole = scene.template.holes.get(id).ok_or(UnknownHole(*id))?;
+                    // The browser checks the value, and leaves out the attribute
+                    // if the value is refused. The hole must not write a style.
+                    computed_drawing_attribute(name)
+                        && hole.sink == SinkClass::Attribute
+                        && self.present_kind(hole.ty, kind::DRAWN)?
+                        && attributes_by_hole
+                            .insert(*id, false)
+                            .is_none_or(|style| !style)
+                }
+                Attribute::Named { .. } => false,
+            };
+            require(valid, InvalidTemplate)?;
         }
         Ok(())
     }
@@ -1516,13 +1556,38 @@ impl Schema<'_> {
         &self,
         scene: &Scene<'_>,
         node: &TemplateNode,
-        row: TypeId,
         editors: &mut editors::Editors,
         bound: &mut PlanKeys<HandlerId>,
         attributes_by_hole: &mut PlanTable<HoleId, bool>,
+        drawing: bool,
     ) -> Check {
-        let template = scene.template;
+        let Scene { template, row, .. } = *scene;
         match node {
+            TemplateNode::Element {
+                tag,
+                attributes,
+                children,
+                events,
+            } if drawing || tag.index_key() == b"svg" => {
+                require(events.is_empty(), InvalidTemplate)?;
+                self.drawing(scene, tag, attributes, attributes_by_hole)?;
+                for child in children {
+                    self.template_node(scene, child, editors, bound, attributes_by_hole, true)?;
+                }
+            }
+            TemplateNode::Text { value } if drawing => {
+                let blank = value.index_key().iter().all(u8::is_ascii_whitespace);
+                require(blank, InvalidTemplate)?;
+            }
+            TemplateNode::Component { .. }
+            | TemplateNode::Hole { .. }
+            | TemplateNode::Guest { .. }
+            | TemplateNode::Application { .. }
+            | TemplateNode::MemberView { .. }
+                if drawing =>
+            {
+                return Err(InvalidTemplate);
+            }
             TemplateNode::Element {
                 tag,
                 attributes,
@@ -1537,9 +1602,6 @@ impl Schema<'_> {
                 events,
                 ..
             } => {
-                if tag.index_key() == b"svg" {
-                    return self.static_svg(node);
-                }
                 let native = node.uses_native_properties();
                 require(allowed_tag(tag, native), InvalidTemplate)?;
                 if tag.index_key() == b"cf-space-act" {
@@ -1838,12 +1900,12 @@ impl Schema<'_> {
                     return Ok(());
                 }
                 for child in children {
-                    self.template_node(scene, child, row, editors, bound, attributes_by_hole)?;
+                    self.template_node(scene, child, editors, bound, attributes_by_hole, false)?;
                 }
             }
             TemplateNode::Fragment { children } => {
                 for child in children {
-                    self.template_node(scene, child, row, editors, bound, attributes_by_hole)?;
+                    self.template_node(scene, child, editors, bound, attributes_by_hole, drawing)?;
                 }
             }
             TemplateNode::Text { .. } => {}
@@ -1967,11 +2029,16 @@ impl Schema<'_> {
     }
 
     /// Checks whether every value of the hole type decodes to a browser scalar.
-    fn native_property_type(&self, mut id: TypeId) -> Check<bool> {
+    fn native_property_type(&self, id: TypeId) -> Check<bool> {
+        self.present_kind(id, kind::NATIVE)
+    }
+
+    /// Whether the type, apart from absence, is in one of the families.
+    fn present_kind(&self, mut id: TypeId, mask: u16) -> Check<bool> {
         loop {
             match self.ty(id)? {
                 TypeDef::Optional { value } | TypeDef::Available { value } => id = *value,
-                ty => return Ok(kind::accepts(ty, kind::NATIVE)),
+                ty => return Ok(kind::accepts(ty, mask)),
             }
         }
     }
@@ -2870,6 +2937,29 @@ fn constant_sink(tag: &Text, name: &Text, value: &Literal, native: bool) -> bool
     }
 }
 
+/// Whether an element belongs to a drawing. None of them is an HTML element.
+pub fn drawing_element(tag: &Text) -> bool {
+    matches!(
+        tag.index_key(),
+        b"svg"
+            | b"g"
+            | b"path"
+            | b"circle"
+            | b"rect"
+            | b"line"
+            | b"polyline"
+            | b"polygon"
+            | b"ellipse"
+    )
+}
+
+/// Whether an element of a drawing can have a computed value for the attribute.
+/// The role is fixed, because it says what kind of thing the drawing is.
+pub fn computed_drawing_attribute(name: &Text) -> bool {
+    let any = Literal::Bool { value: true };
+    name.index_key() != b"role" && drawing_attribute(name, &any).is_some()
+}
+
 /// Whether an element of a drawing accepts this value of the attribute. The
 /// answer is `None` for a name that no element of a drawing has.
 pub fn drawing_attribute(name: &Text, value: &Literal) -> Option<bool> {
@@ -2891,7 +2981,9 @@ pub fn drawing_attribute(name: &Text, value: &Literal) -> Option<bool> {
         }
         b"stroke-linecap" => matches!(text, "butt" | "round" | "square"),
         b"stroke-linejoin" => matches!(text, "round" | "bevel" | "miter"),
-        b"opacity" => is_svg_number(text) && is_unit_decimal(text),
+        b"opacity" | b"fill-opacity" | b"stroke-opacity" => {
+            is_svg_number(text) && is_unit_decimal(text)
+        }
         b"viewBox" | b"points" => {
             let mut values = text
                 .split(|c: char| c.is_ascii_whitespace() || c == ',')

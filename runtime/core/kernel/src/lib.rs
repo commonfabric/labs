@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub mod clearance;
 mod command;
 pub mod decisions;
+mod denied;
 pub mod dictionary;
 mod exchange;
 pub use exchange::*;
@@ -35,6 +36,7 @@ pub use decisions::{
     atom_le, can_access, can_write, is_more_restrictive_cnf, join_confidentiality, join_integrity,
     join_labels, make_principal,
 };
+pub use denied::{Access, Check, Checked, Denied};
 pub use dictionary::{
     KernelFault, LabelClass, LabelDictionary, LabelId, MemoPosition, PrincipalClaim, TimedLabel,
 };
