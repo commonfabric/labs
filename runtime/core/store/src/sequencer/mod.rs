@@ -8,6 +8,7 @@ mod overlay;
 pub mod text;
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     ops::{Deref, DerefMut},
 };
@@ -396,7 +397,7 @@ pub struct SequencerState {
     coarse_time_ms: i64,
     needs_reopen: bool,
     /// The fields that the log already named for a refused row.
-    unfit: BTreeSet<(RelationKey, Option<u32>)>,
+    unfit: RefCell<BTreeSet<(RelationKey, Option<u32>)>>,
 }
 
 enum State<'a> {
@@ -439,7 +440,7 @@ impl SequencerState {
             durable: SpacePositions::default(),
             coarse_time_ms: 0,
             needs_reopen: true,
-            unfit: BTreeSet::new(),
+            unfit: RefCell::default(),
         }
     }
 
@@ -453,7 +454,7 @@ impl SequencerState {
             durable,
             coarse_time_ms,
             needs_reopen: false,
-            unfit: BTreeSet::new(),
+            unfit: RefCell::default(),
         })
     }
 
@@ -1182,7 +1183,8 @@ impl<'a> Sequencer<'a> {
                 if !matches!(mode, BatchMode::Live) {
                     return Err(Error::Format(unfit.reason));
                 }
-                if self.state.unfit.insert((unfit.relation, unfit.field)) {
+                let mut logged = self.state.unfit.borrow_mut();
+                if logged.insert((unfit.relation, unfit.field)) {
                     eprintln!("Refused event with a row that its table cannot hold: {unfit}");
                 }
                 overlay
