@@ -5,7 +5,7 @@ use super::{
         create::{Live, Shared, Turn},
         views,
     },
-    compose::{Observation, Program},
+    compose::{Observation, Program, Trail},
     *,
 };
 use crate::{
@@ -379,10 +379,11 @@ impl SourceRead<'_> {
             instance,
             installed,
             true,
-            LabelDictionary::new(),
+            &mut LabelDictionary::new(),
             None,
         )?;
-        let mut nested = live.compose_projection(self.peer, installed, true, current, 0)?;
+        let trail = Trail::new(instance);
+        let mut nested = live.compose_projection(self.peer, installed, true, current, &trail)?;
         let frame = nested.frame(installed.hash)?;
         let mut labels = LabelDictionary::new();
         let audience = labels.intern(audience.clone()).ok()?;

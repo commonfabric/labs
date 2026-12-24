@@ -987,7 +987,7 @@ impl Read<'_> {
                     demand,
                     worlds,
                     applied: &mut applied,
-                    mounts: vec![],
+                    places: Default::default(),
                 };
                 mounts::collect(
                     &mut children,
@@ -996,13 +996,11 @@ impl Read<'_> {
                     &display,
                     &result,
                     dictionary,
-                    0,
-                    0,
                     audience,
                     &with_members,
                 )
                 .ok_or("Child projection unavailable")?;
-                Some(children.mounts)
+                Some(children.places)
             } else {
                 views::check(evaluator, request, display, &result, dictionary)
                     .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
@@ -1343,7 +1341,7 @@ impl ExecSpaceCore {
             &mut Worlds::default(),
             ProjectionMode::Historical,
         )?;
-        policy.mounts = mounts;
+        mounts::Places::deliver(mounts, &mut policy);
         let inputs = policy.inputs.clone();
         let mut rows = host.reader_rows(
             old.sequenced(),
@@ -1479,12 +1477,9 @@ impl ExecSpaceCore {
                 id: row.row.id,
             });
         }
-        policy.mounts = peer
-            .recipient
-            .policy(sub)
-            .ok_or("Missing current policy")?
-            .mounts
-            .clone();
+        let shown = peer.recipient.policy(sub).ok_or("Missing current policy")?;
+        policy.mounts = shown.mounts.clone();
+        policy.undrawn = shown.undrawn.clone();
         host.bind_slots(&mut policy, current, &current.applied, &rows)?;
         let release = Release {
             plan: &verified,

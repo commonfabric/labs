@@ -810,6 +810,7 @@ pub(super) fn declarations<'a>(
                 state: sites::parameter(callback.params, 1),
             };
             let mut instances = Vec::new();
+            let mut fetches = Vec::new();
             for (key, (site, ty, _)) in graph.facts.calls.range(
                 (module.clone(), callback.body.span.start, 0)
                     ..(module.clone(), callback.body.span.end, 0),
@@ -912,21 +913,9 @@ pub(super) fn declarations<'a>(
                         },
                     );
                 }
-                if matches!(ty,Ty::Author(n) if n=="fetch") {
-                    let path = format!(
-                        "{name}/fetch/{}",
-                        sites
-                            .values()
-                            .filter(|s| s.starts_with(&format!("{name}/fetch/")))
-                            .count()
-                    );
-                    if fresh {
-                        decl.relations.push((path.clone(), vec![]));
-                        decl.handlers.push(format!("{path}/receive"));
-                        decl.derived_sites.push(path.clone());
-                    }
-                    counted.insert((key.0.clone(), key.1));
-                    sites.insert((key.0.clone(), key.1), path);
+                if matches!(ty, Ty::Author(n) if n == "fetch") {
+                    fetches.push((key.1, *site));
+                    counted.insert((module.clone(), key.1));
                 }
                 if matches!(ty, Ty::Method(receiver, n) if n == "push"
                     && matches!(receiver.as_ref(), Ty::Array(_, crate::types::Mode::Collection)))
@@ -968,6 +957,24 @@ pub(super) fn declarations<'a>(
                 // Another pattern can run the same handler.
                 if !decl.derived_sites.contains(&path) {
                     decl.derived_sites.push(path.clone());
+                }
+                sites.insert((module.clone(), site.start), path);
+            }
+            let mut requests = Vec::new();
+            for (number, (start, call)) in fetches.into_iter().enumerate() {
+                requests.push(Site {
+                    start,
+                    prefix: sites::FETCH,
+                    number,
+                    target: sites::fetch_target(graph, &owner, call)?,
+                });
+            }
+            let paths = sites::paths(graph, &owner, &requests, decl)?;
+            for (site, path) in requests.into_iter().zip(paths) {
+                if !decl.derived_sites.contains(&path) {
+                    decl.derived_sites.push(path.clone());
+                    decl.relations.push((path.clone(), vec![]));
+                    decl.handlers.push(format!("{path}/receive"));
                 }
                 sites.insert((module.clone(), site.start), path);
             }
