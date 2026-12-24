@@ -363,8 +363,14 @@ impl Tab {
     /// Opens a page and returns what it paints first.
     async fn open(server: &Server, page: &str, app: Space, lock: &PlanLock) -> (Self, Vec<u8>) {
         let url = format!("ws://{}/ws", server.addr);
+        let socket = socket::authenticate_url(url, 1).await;
+        Self::show(socket, page, app, lock).await
+    }
+
+    /// Opens a page on a connection and returns what it paints first.
+    async fn show(socket: Socket, page: &str, app: Space, lock: &PlanLock) -> (Self, Vec<u8>) {
         let mut tab = Self {
-            socket: socket::authenticate_url(url, 1).await,
+            socket,
             browser: Default::default(),
         };
         let view = lock.views.active["entry#Page.[UI]"];
@@ -373,8 +379,17 @@ impl Tab {
             matches!(reply, ServerMessage::First(_)),
             "{page}: {reply:?}"
         );
-        let render = paint(&mut tab.browser, &reply.encode().unwrap());
+        let render = tab.paint(&reply.encode().unwrap());
         (tab, render)
+    }
+
+    fn paint(&mut self, message: &[u8]) -> Vec<u8> {
+        let reply = self.browser.deliver(message);
+        assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
+        let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+        let render = self.browser.tick(&clock);
+        assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
+        render
     }
 
     /// Waits until the open page has painted each text.
@@ -389,20 +404,10 @@ impl Tab {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 other => panic!("{page}: {other:?} before a view with {texts:?}"),
             };
-            let render = paint(&mut self.browser, &message);
+            let render = self.paint(&message);
             texts.retain(|text| !paints(&render, text));
         }
     }
-}
-
-/// What a browser paints once it has received the message.
-fn paint(browser: &mut commonfabric_core_abi::Core, message: &[u8]) -> Vec<u8> {
-    let reply = browser.deliver(message);
-    assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
-    let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
-    let render = browser.tick(&clock);
-    assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
-    render
 }
 
 fn paints(render: &[u8], text: &str) -> bool {
@@ -498,18 +503,12 @@ async fn a_part_finds_the_own_profile_of_a_viewer_that_reads_for_a_person() {
         pages.push((page.name, app, lock));
     }
     assert_eq!(pages.len(), 2);
-    let session = observations::read_session(&server, &mut owner, 1, false).await;
+    let grant = observations::read_grant(1, false);
     for (page, app, lock) in pages {
-        let view = lock.views.active["entry#Page.[UI]"];
-        let request = subscription(app.0, app.1, view);
-        let reply = multiplex::routed(&mut owner, session, request).await;
-        let first = ServerMessage::decode(&reply).unwrap();
-        assert!(
-            matches!(first, ServerMessage::First(_)),
-            "{page}: {first:?}"
-        );
-        let render = paint(&mut Default::default(), &first.encode().unwrap());
-        assert_eq!(shown(&render), ["Ada", "Hopper"], "{page}");
+        let url = format!("ws://{}/ws", server.addr);
+        let (socket, _) = socket::open_with_reader(url, 2, socket::browser(), Some(&grant)).await;
+        let (_, first) = Tab::show(socket, page, app, &lock).await;
+        assert_eq!(shown(&first), ["Ada", "Hopper"], "{page}");
     }
 }
 
