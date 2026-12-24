@@ -1758,8 +1758,8 @@ export default pattern((s: PatternState<State>) => {
 #[tokio::test]
 async fn a_page_stays_open_when_another_window_removes_a_row_that_it_refers_to() {
     let source = r#"import { type Default, handler, pattern, type PatternState, type PerSession, type PerUser, UI } from "@commonfabric/pattern-language";
-type Stop = { name: string };
-type Photo = { caption: string; stop: Stop; also?: Stop };
+interface Stop { name: string }
+interface Photo { caption: string; stop: Stop; also?: Stop }
 type State = {
   stops: Default<Stop[], []>;
   photos: Default<Photo[], []>;
@@ -1772,7 +1772,10 @@ const photo = handler<void, State>((_, s) => {
   if (stop === undefined) return;
   s.photos.push({ caption: "Boats", stop, also: stop });
 });
-const keep = handler<void, State>((_, s) => { s.kept = s.stops.at(0); });
+const keep = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop !== undefined) s.kept = stop;
+});
 const show = handler<void, State>((_, s) => { s.open = s.stops.at(0); });
 const report = handler<void, State>((_, s) => {
   const photo = s.photos.at(0);
