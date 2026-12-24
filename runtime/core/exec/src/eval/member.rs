@@ -167,18 +167,32 @@ fn join(
     labels.join_ids(a, b).map_err(|_| Refusal::Refused)
 }
 
+/// Whether the reader gets a new value, with fields selected from this one. Of a
+/// union, the case that the value has decides.
+fn selects(shape: &Translation, value: &Value) -> bool {
+    match (shape, value) {
+        (Translation::Union(cases), Value::Union { tag, payload }) => cases
+            .get(tag)
+            .is_none_or(|case| selects(case, &payload.value)),
+        (Translation::Optional(ty) | Translation::OptionalColumn(ty), Value::Some(inner)) => {
+            selects(ty, &inner.value)
+        }
+        _ => shape.selects_fields(),
+    }
+}
+
 /// Adds the label of what the read of a value depended on. The value itself
 /// keeps its integrity, unless it is a new one with selected fields (LABEL-116).
 fn read(
     labels: &mut LabelDictionary,
     shape: &Translation,
-    value: &TimedLabel,
+    value: &Datum,
     observation: &TimedLabel,
 ) -> Result<TimedLabel, Refusal> {
-    if shape.selects_fields() {
-        join(labels, value, observation)
+    if selects(shape, &value.value) {
+        join(labels, &value.label, observation)
     } else {
-        cfc::observe(labels, value, observation)
+        cfc::observe(labels, &value.label, observation)
     }
 }
 
@@ -192,6 +206,11 @@ fn translate(
     let data = match (shape, &*value.value) {
         (Translation::Copy, _)
         | (Translation::Optional(_) | Translation::OptionalColumn(_), Value::Undefined) => {
+            return Ok(value.clone());
+        }
+        (Translation::Union(cases), Value::Union { tag, .. })
+            if matches!(cases.get(tag), Some(Translation::Copy)) =>
+        {
             return Ok(value.clone());
         }
         (_, Value::Reason(reason)) => Value::Reason(*reason),
@@ -241,7 +260,7 @@ fn translate(
                         let mut value =
                             translate(next.unwrap_or(v), &column.value, labels, remaining)?;
                         if next.is_some() {
-                            value.label = read(labels, &column.value, &value.label, &v.label)?;
+                            value.label = read(labels, &column.value, &value, &v.label)?;
                         }
                         result.insert(column.target, value);
                     }
@@ -375,7 +394,7 @@ fn window_result(
             }
         }
         let mut value = translate(source, &shape.value, labels, remaining)?;
-        value.label = read(labels, &shape.value, &value.label, &row.record.label)?;
+        value.label = read(labels, &shape.value, &value, &row.record.label)?;
         if shape.sequence {
             value.set_occurrence(row.id, values.len() as u64);
         }
@@ -383,9 +402,9 @@ fn window_result(
     }
     // The caller reads the whole list, so each value has the label of all rows.
     for value in &mut values {
-        value.label = read(labels, &shape.value, &value.label, &membership)?;
+        value.label = read(labels, &shape.value, value, &membership)?;
         if let Some(floor) = floor {
-            value.label = match shape.value.selects_fields() {
+            value.label = match selects(&shape.value, &value.value) {
                 true => join(labels, &value.label, floor)?,
                 false => cfc::declare(labels, &value.label, floor)?,
             };
@@ -646,10 +665,14 @@ mod tests {
             };
             labels.intern(label).unwrap()
         });
-        let row = |n: u8| {
+        let row = |n: u8, tag: Option<u32>| {
             let name = Datum::new(Value::Text("Ada".into()), evidence.clone());
             let person = Value::Record([(0, name.clone()), (1, name)].into());
-            let person = Datum::new(person, evidence.clone());
+            let mut person = Datum::new(person, evidence.clone());
+            if let Some(tag) = tag {
+                let payload = person;
+                person = Datum::new(Value::Union { tag, payload }, evidence.clone());
+            }
             OutputRow {
                 id: Id::from_bytes([n; 32]),
                 record: Datum::new(Value::Record([(7, person)].into()), chosen.clone()),
@@ -663,12 +686,18 @@ mod tests {
             optional: false,
             value: Translation::Copy,
         }]);
-        for (sequence, wrap, value) in [
-            (true, false, &whole),
-            (false, false, &whole),
-            (false, true, &whole),
-            (true, false, &selected),
-            (false, false, &selected),
+        // The reader names every field of the first case and one of the second.
+        let either = Translation::Union([(0, whole.clone()), (1, selected.clone())].into());
+        for (sequence, wrap, value, tag, kept) in [
+            (true, false, &whole, None, true),
+            (false, false, &whole, None, true),
+            (false, true, &whole, None, true),
+            (true, false, &selected, None, false),
+            (false, false, &selected, None, false),
+            (true, false, &either, Some(0), true),
+            (false, false, &either, Some(0), true),
+            (true, false, &either, Some(1), false),
+            (false, false, &either, Some(1), false),
         ] {
             let shape = MemberResult {
                 view: ViewId(0),
@@ -678,7 +707,9 @@ mod tests {
                 value: value.clone(),
             };
             let output = QueryOutput {
-                rows: (0..if sequence { 2 } else { 1 }).map(row).collect(),
+                rows: (0..if sequence { 2 } else { 1 })
+                    .map(|n| row(n, tag))
+                    .collect(),
                 existence: listed.clone(),
                 cursors: Default::default(),
             };
@@ -692,13 +723,12 @@ mod tests {
             assert_eq!(people.len(), output.rows.len());
             for person in people {
                 let label = labels.resolve(&person.label).unwrap();
-                let kept: &[_] = if value.selects_fields() {
-                    &[]
-                } else {
-                    &integrity
-                };
-                assert_eq!(label.integrity(), kept);
+                assert_eq!(label.integrity(), if kept { &*integrity } else { &[] });
                 assert_eq!(label.confidentiality().len(), 3, "{label:?}");
+                let person = match &*person.value {
+                    Value::Union { payload, .. } => payload,
+                    _ => &person,
+                };
                 let Value::Record(fields) = &*person.value else {
                     panic!("expected a record")
                 };
