@@ -13,6 +13,7 @@ declare const defaultValue: unique symbol;
 declare const statement: unique symbol;
 declare const field: unique symbol;
 declare const verb: unique symbol;
+declare const reads: unique symbol;
 declare const instance: unique symbol;
 
 /** A file in this space. Only its media type and byte length are readable. */
@@ -269,7 +270,19 @@ export interface HandlerContext {
 }
 
 /** A handler bound to its state and exposed for a later event. */
-export type Verb<Event> = ((event: Event) => void) & { readonly [verb]: true };
+export type Verb<Event> =
+  & ((event: Event) => void)
+  & { readonly [verb]: true }
+  & BoundReading<Event>;
+
+/**
+ * A bound handler that reads no more than `Event`. Unlike a `Verb` it has no
+ * call signature, so a control that accepts one can still say what an inline
+ * arrow's parameter is.
+ */
+export type BoundReading<Event> = {
+  readonly [reads]: (event: Event) => void;
+};
 
 /**
  * Reads the viewer's role in this space or the space containing `ref`.
