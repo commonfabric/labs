@@ -1416,6 +1416,48 @@ describe("Compiled-row shell", () => {
       .toEqual(["e1", "e2", "e3"]);
   });
 
+  it("settles the actions, positions and refusals that a frame carries", async () => {
+    const { original, submit, order } = run(disk());
+    for (const subId of [1, 2, 3]) {
+      await original.receive("aa", first(1n, subId));
+    }
+    submit();
+    const frame = (space: bigint) => ({
+      ...first(1n),
+      kind: "frame" as const,
+      deltas: [{
+        subId: 1,
+        positions: { generation: 1n, space },
+        delta: Uint8Array.of(5),
+      }],
+      refusals: [{
+        subId: 2,
+        requestId: 1,
+        code: "not-found" as const,
+      }],
+      outcomes: [{
+        kind: "committed" as const,
+        clientEventId: "e1",
+        generation: 1n,
+        positions: { space },
+        result: { kind: "withheld" as const },
+        minted: [],
+      }],
+    });
+    expect(await original.receive("aa", frame(50n))).toBe(true);
+    expect(original.pending.map((action) => action.clientEventId))
+      .toEqual(["e2", "e3"]);
+    expect(original.baseline("aa", 1)).toEqual(Uint8Array.of(77));
+    expect(original.baseline("aa", 2)).toBeUndefined();
+    original.releaseBaseline("aa", 3);
+    expect(original.baseline("aa", 3)).toBeUndefined();
+
+    // The position of the frame counts from now on.
+    order.length = 0;
+    expect(await original.receive("aa", frame(49n))).toBe(false);
+    expect(order.slice(0, 2)).toEqual(["regression aa", "fresh aa"]);
+  });
+
   it("reports a position regression and resubscribes without the stale image", async () => {
     const { original, order } = run(disk());
     await original.receive("aa", first(1n));

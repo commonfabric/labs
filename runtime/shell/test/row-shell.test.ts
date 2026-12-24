@@ -43,6 +43,7 @@ import {
   matchesDelegation,
   openingAddress,
   sendRowAction,
+  showEnd,
   startRowShell,
 } from "../src/row/entry.ts";
 import { openExternalUrl } from "../src/row/location.ts";
@@ -683,6 +684,42 @@ describe("openingAddress()", () => {
           ),
         ).toBeUndefined();
       }
+    } finally {
+      restore();
+    }
+  });
+});
+
+describe("showEnd()", () => {
+  it("shows the reason, the kept changes and the way to continue", () => {
+    const body = new Control();
+    let reloads = 0;
+    const restore = installGlobals({
+      document: { body, createElement: () => new Control() },
+      location: { reload: () => reloads++ },
+    });
+    const shown = () => body.children.map((c) => c.textContent).filter(Boolean);
+    const reopen = "Reopen the invitation link to try again.";
+    try {
+      showEnd("Ended.", 0, true);
+      expect(shown()).toEqual(["Ended.", "Reconnect"]);
+      showEnd("Ended.", 1, true);
+      expect(shown()).toEqual([
+        "Ended.",
+        "1 change is kept in this tab. Keep it open and reconnect.",
+        "Reconnect",
+      ]);
+      const reconnect = body.children[2];
+      reconnect.onclick!({ isTrusted: false });
+      expect(reloads).toBe(0);
+      reconnect.onclick!({ isTrusted: true });
+      expect(reloads).toBe(1);
+      showEnd("Ended.", 2, false);
+      expect(shown()).toEqual([
+        "Ended.",
+        "2 changes are kept in this tab. Keep it open and reconnect.",
+        reopen,
+      ]);
     } finally {
       restore();
     }

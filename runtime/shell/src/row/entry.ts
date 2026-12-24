@@ -116,6 +116,34 @@ async function deployment(initial?: SignedDescription): Promise<Deployment> {
   return server;
 }
 
+/**
+ * Replaces the page with why its session ended and a way to continue. `kept`
+ * is the number of actions that wait for the next session. A page that has no
+ * address of its own cannot reconnect.
+ */
+export function showEnd(reason: string, kept: number, reconnects: boolean) {
+  document.body.replaceChildren(element("p", reason));
+  if (kept) {
+    document.body.append(
+      element(
+        "p",
+        (kept === 1 ? "1 change is" : kept + " changes are") +
+          " kept in this tab. Keep it open and reconnect.",
+      ),
+    );
+  }
+  if (reconnects) {
+    action(document.body, "Reconnect", () => {
+      location.reload();
+      return Promise.resolve();
+    });
+  } else {
+    document.body.append(
+      element("p", "Reopen the invitation link to try again."),
+    );
+  }
+}
+
 /** Shares an in-flight handshake and its space drivers for one active identity. */
 export function identityConnections<
   T extends Pick<DeviceConnection, "driver" | "socket">,
@@ -402,33 +430,16 @@ async function browserRuntime(
     release();
     try {
       if (await session.end(message)) return;
-      showEnd("Session ended (" + message.reason + ").");
-    } catch {
-      showEnd("Could not verify the replacement build.");
-    }
-  }
-
-  /** Replaces the page with why its session ended and a way to continue. */
-  function showEnd(reason: string) {
-    document.body.replaceChildren(element("p", reason));
-    const { kept } = session;
-    if (kept) {
-      document.body.append(
-        element(
-          "p",
-          (kept === 1 ? "1 change is" : kept + " changes are") +
-            " kept in this tab. Keep it open and reconnect.",
-        ),
+      showEnd(
+        "Session ended (" + message.reason + ").",
+        session.kept,
+        !!current,
       );
-    }
-    if (current) {
-      action(document.body, "Reconnect", () => {
-        location.reload();
-        return Promise.resolve();
-      });
-    } else {
-      document.body.append(
-        element("p", "Reopen the invitation link to try again."),
+    } catch {
+      showEnd(
+        "Could not verify the replacement build.",
+        session.kept,
+        !!current,
       );
     }
   }
@@ -570,6 +581,8 @@ async function browserRuntime(
               showEnd(
                 "Could not reconnect" +
                   (error instanceof Error ? ": " + error.message : "."),
+                session.kept,
+                !!current,
               );
             });
           }
