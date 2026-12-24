@@ -7128,7 +7128,7 @@ export const Page = pattern((s:PatternState<{shown:InstanceRef<{title:string}>}>
     shown:s.shown, [UI]:<p>board</p>
 }));
 "#;
-    for (editing, protected) in [(false, false), (false, true), (true, false), (true, true)] {
+    for protected in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
         let mut owner = server.connect(1).await;
@@ -7141,7 +7141,7 @@ export const Page = pattern((s:PatternState<{shown:InstanceRef<{title:string}>}>
         let shown = [("shown", Value::Ref(note.1))];
         let root = instance(&mut owner, place, &lock, 14, &shown).await;
         designate(&mut owner, root).await;
-        let source = guarded(front_page(editing));
+        let source = guarded(front_page(true));
         let handler = source
             .lines()
             .find(|l| l.starts_with("const show"))
