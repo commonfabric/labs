@@ -164,6 +164,23 @@ impl Classes {
         )
     }
 
+    /// Restricts who may know of `row` by the rules of the relation that it
+    /// comes from. A stored row does not hold them, and the relation that it
+    /// moves to can state others (LIFE-7).
+    pub fn keep_existence(
+        &mut self,
+        plan: &ExecutablePlan,
+        source: RelationId,
+        row: &mut Row,
+    ) -> Result<()> {
+        let policies = &plan.relations[&source].policies;
+        for id in [policies.declared_floor, policies.existence] {
+            let bound = self.intern(declaration(plan, id)?)?;
+            row.labels.existence = self.restrict(row.labels.existence, bound)?;
+        }
+        Ok(())
+    }
+
     pub fn apply(
         &mut self,
         plan: &ExecutablePlan,

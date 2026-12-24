@@ -134,7 +134,7 @@ fn transform(
         row.labels.existence = classes.restrict(0, row.labels.existence)?;
         row.labels.link = classes.restrict(0, row.labels.link)?;
     }
-    for other in sources.values() {
+    for (&source, other) in &sources {
         if (row.owner, row.partition, row.issuer, &row.occurrence)
             != (
                 other.owner,
@@ -148,6 +148,9 @@ fn transform(
         row.expiry = row.expiry.into_iter().chain(other.expiry).min();
         row.labels.existence = classes.restrict(row.labels.existence, other.labels.existence)?;
         row.labels.declared = classes.restrict(row.labels.declared, other.labels.declared)?;
+        if source != dest {
+            classes.keep_existence(input.current, source, &mut row)?;
+        }
     }
     for field in input
         .migrations

@@ -378,7 +378,7 @@ impl<'a, 's> UpgradeEngine<'a, 's> {
             row.labels.existence = self.classes.restrict(0, row.labels.existence)?;
             row.labels.link = self.classes.restrict(0, row.labels.link)?;
         }
-        for other in sources.values() {
+        for (&source, other) in &sources {
             if (
                 row.owner,
                 row.partition,
@@ -399,6 +399,10 @@ impl<'a, 's> UpgradeEngine<'a, 's> {
             row.labels.declared = self
                 .classes
                 .restrict(row.labels.declared, other.labels.declared)?;
+            if source != dest {
+                self.classes
+                    .keep_existence(self.input.current, source, &mut row)?;
+            }
         }
         for field in self.input.migrations.keys().filter(|f| f.relation == dest) {
             // An attestation to the original bytes cannot certify the new row.

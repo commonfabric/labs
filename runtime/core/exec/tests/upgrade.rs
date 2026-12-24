@@ -1471,6 +1471,50 @@ fn split_and_merge_by_row_identity_then_retire_the_source_relation() {
     }
 }
 
+/// LIFE-7: a row that a migration makes has no label below those of its
+/// sources. A new row does not store the rules of its relation.
+#[test]
+fn a_moved_row_keeps_the_rule_about_who_may_know_of_it() {
+    let other = RelationId(9);
+    for target in [Target::Relation(R), Target::Existence(R)] {
+        let fixture = Fixture::new();
+        let a = labeled(target, policy(&["Ada"], IntegrityExpr::None));
+        let mut b = a.clone();
+        let mut second = plan();
+        stored(&mut second, &[(G, field(INT))]);
+        let mut other_def = second.relations.remove(&R).unwrap();
+        other_def.row_type = TypeId(3);
+        b.types.push(second.types[2].clone());
+        b.relations.insert(other, other_def);
+        let old = lock(&[POLICY]);
+        let split = lock(&[
+            POLICY,
+            (9, LockScope::Relation, Some("second")),
+            (3, LockScope::Fields(other), Some("other")),
+        ]);
+        let mut module = plan();
+        constant(&mut module, vec![INT], INT, FunctionKind::Pure, param(0));
+        module.functions[0].body.instructions[0].operation =
+            Operation::IntNegate { value: ValueId(0) };
+        let (a, b) = (verify_plan(&a).unwrap(), verify_plan(&b).unwrap());
+        let mut input = check(&a, &b, &old, &split);
+        let dest = FieldUse {
+            relation: other,
+            field: G,
+        };
+        input.migrations.insert(dest, mapping(&module, &[(R, F)]));
+        let mut store = fixture.populate(&a, 1);
+        let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+        finish(&mut space, input, event(1)).unwrap();
+        let row = space.row(other, id(0)).unwrap().unwrap();
+        let ada = [vec![Atom::User("Ada".into())]];
+        for class in [row.field_labels[&G.0], row.labels.existence] {
+            let label = space.label(class).unwrap();
+            assert_eq!(label.confidentiality(), ada, "{target:?}");
+        }
+    }
+}
+
 #[test]
 fn interruption_before_publication_keeps_the_old_plan_and_live_writes() {
     let fixture = Fixture::new();
