@@ -305,7 +305,8 @@ describe("A page with editors that shows other cards", {
         const turn = page.getByRole("button", { name: "Turn" });
         const header = page.locator("header");
         const part = header.locator("textarea");
-        const sections = page.locator("section");
+        // An editor has a section of its own inside.
+        const sections = page.locator("main > section");
         const items = sections.locator("textarea");
 
         for (const count of [1, 2]) {
