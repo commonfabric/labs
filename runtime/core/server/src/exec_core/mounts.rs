@@ -746,6 +746,7 @@ pub(crate) fn captured_world(
         member_queries: parent.member_queries.clone(),
         member_arrays: Default::default(),
         member_values: parent.member_values.clone(),
+        plain_members: parent.plain_members.clone(),
         member_text: parent.member_text.clone(),
         borrowed_text: parent.borrowed_text.clone(),
         positions: parent.positions.clone(),

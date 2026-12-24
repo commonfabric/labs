@@ -32,6 +32,7 @@ pub(super) struct Demand {
     pub withdrawn: Option<Box<FirstMessage>>,
     pub remote: BTreeSet<ViewId>,
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
+    pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
     pub viewer_role: Option<Role>,
     pub role_revision: u64,
@@ -179,8 +180,15 @@ impl Demand {
             .collect()
     }
 
-    pub fn commit_controls(&mut self, batch: u64, edits: &crate::directory::application::Controls) {
+    /// Writes the values of `call`, or of an event or a refresh.
+    pub fn commit_controls(
+        &mut self,
+        batch: u64,
+        edits: &crate::directory::application::Controls,
+        call: Option<u64>,
+    ) {
         self.cache.park();
+        self.waiting.overwrite(edits, call);
         for (key, value) in edits {
             self.controls.insert(key.clone(), (batch, value.clone()));
         }
@@ -652,6 +660,7 @@ impl Demand {
             },
             withdrawn: None,
             controls: Default::default(),
+            waiting: Default::default(),
             position: policy.position,
             viewer_role: policy.viewer_role,
             role_revision: 0,

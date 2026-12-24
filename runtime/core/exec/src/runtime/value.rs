@@ -299,6 +299,28 @@ impl Datum {
         self.alias.is_some() || self.nested_aliases
     }
 
+    /// The instance that this reference names, if it is one and is present.
+    pub fn instance(&self) -> Option<Id> {
+        match &*self.value {
+            Value::Reference(Reference::Handle(id)) => Some(*id),
+            Value::Some(value) => value.instance(),
+            _ => None,
+        }
+    }
+
+    /// Every instance that this value names, at any depth.
+    pub fn instances(&self) -> Vec<Id> {
+        let mut found = vec![];
+        let mut parts = vec![self];
+        while let Some(part) = parts.pop() {
+            match &*part.value {
+                Value::Reference(Reference::Handle(id)) => found.push(*id),
+                _ => parts.extend(part.children()),
+            }
+        }
+        found
+    }
+
     /// Visits the children in the value's deterministic structural order.
     pub fn children(&self) -> impl Iterator<Item = &Self> {
         self.value.children()

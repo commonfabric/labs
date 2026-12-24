@@ -1123,7 +1123,12 @@ pub(super) struct RuleCause {
 }
 
 impl RuleCause {
-    fn session(peer: &Arc<Peer>) -> Self {
+    /// A cause whose writer has no session in the changed space.
+    pub(super) fn detached(writer: RuleWriter) -> Self {
+        Self { writer, peer: None }
+    }
+
+    pub(super) fn session(peer: &Arc<Peer>) -> Self {
         Self {
             writer: RuleWriter::new(peer.session.principal, Some(peer)),
             peer: Some(peer.clone()),
@@ -2471,22 +2476,15 @@ impl Shared {
             );
         }
         if home && write {
-            if let Some(live) = slot.live.as_ref() {
-                if live.engine.is_none() {
-                    live.with_space_engine(|engine| {
-                        engine.directory_home(&live.core, &self.homes)
-                    })?;
-                } else if let Some(engine) = &live.engine {
-                    engine.mount_home(id);
-                }
-            } else {
-                self.homes.remove(id);
-            }
+            self.publish_home(id, slot)?;
         }
         if write && (result.is_ok() || slot.live.is_some()) {
             self.invalidate_from(id, Some(RuleCause::session(peer)))?;
         }
         slot.last_activity = std::time::Instant::now();
+        if let Some(live) = slot.live.as_ref() {
+            self.deliver_calls(id, &live.application.calls.routes);
+        }
         if slot.live.as_ref().is_some_and(|l| l.application.pending) {
             if self.gate.is_some() && turn.permit.is_none() {
                 drop(turn);
@@ -2496,6 +2494,19 @@ impl Shared {
             }
         }
         result
+    }
+
+    /// Shows other spaces what a write left in the Home space `id`.
+    pub(super) fn publish_home(&self, id: SpaceId, slot: &SpaceSlot) -> HostResult<()> {
+        let Some(live) = slot.live.as_ref() else {
+            self.homes.remove(id);
+            return Ok(());
+        };
+        if let Some(engine) = &live.engine {
+            engine.mount_home(id);
+            return Ok(());
+        }
+        live.with_space_engine(|engine| engine.directory_home(&live.core, &self.homes))
     }
 
     // Resolve each target on its first acquire. A peer can release its
@@ -3558,6 +3569,9 @@ impl Shared {
                     return Ok(Break(vec![]));
                 }
                 turn.slot.wake(&shared, id)?;
+                if let Some(live) = turn.slot.live.as_ref() {
+                    shared.deliver_calls(id, &live.application.calls.routes);
+                }
                 while turn
                     .slot
                     .live
@@ -5744,7 +5758,7 @@ impl Live {
 }
 
 use commonfabric_core_exec::space_instance::{
-    Presentation, PrincipalId, QueueLimits, QueueSlot, SenderQueueQuota, Subject,
+    Busy, Presentation, PrincipalId, QueueLimits, QueueSlot, SenderQueueQuota, Subject,
 };
 
 /// A snapshot used only to select the queue share. The writer rechecks
@@ -5786,6 +5800,24 @@ impl Ingress {
 
     pub fn refresh(&mut self, live: &Live) {
         self.roles = live.core.queue_roles().collect();
+    }
+
+    /// Charges an event to the share of its principal's role, up to `cap`.
+    pub(super) fn charge(
+        &mut self,
+        actor: PrincipalId,
+        cap: Role,
+        now: u64,
+    ) -> Result<QueueSlot, Busy> {
+        let role = self
+            .roles
+            .get(&Subject::Principal(actor))
+            .max(self.roles.get(&Subject::Everyone))
+            .copied()
+            .unwrap_or(Role::Sender)
+            .min(cap);
+        self.charged = Some(now / 1000);
+        self.events.admit(role, actor, now)
     }
 }
 
@@ -5893,15 +5925,7 @@ impl Shared {
                     peer.refuse(request);
                     return None;
                 };
-                let role = q
-                    .roles
-                    .get(&Subject::Principal(actor))
-                    .max(q.roles.get(&Subject::Everyone))
-                    .copied()
-                    .unwrap_or(Role::Sender)
-                    .min(peer.verified.cap());
-                q.charged = Some(now / 1000);
-                q.events.admit(role, actor, now).map_err(|_| {
+                q.charge(actor, peer.verified.cap(), now).map_err(|_| {
                     let mut f = frame();
                     f.outcomes.push(EventOutcome {
                         client_event_id: m.client_event_id.clone(),
@@ -18098,7 +18122,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         let mut live = Live {
             journal_gap_gen: 0,
             core,
-            application,
+            application: Box::new(application),
             reader: reader.into(),
             instance: [6; 32],
             generation: 1,

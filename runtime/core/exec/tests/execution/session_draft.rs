@@ -512,6 +512,32 @@ fn using_a_counter_that_the_page_lacks_requires_the_server() {
     }
 }
 
+/// A page sends its drafts with an event. The space holds the other fields of
+/// the session as the instance was created with them.
+#[test]
+fn a_run_tells_what_the_session_sent_from_what_the_space_stores() {
+    let mut app = json::App::new(
+        r#"
+    import {handler, pattern, type Default, type PatternState, type PerSession}
+        from "@commonfabric/pattern-language";
+    type State = {
+        draft: PerSession<Default<string, "">>;
+        note: PerSession<Default<string, "">>;
+    };
+    const copy = handler<void, State>((_, s) => { s.note = s.draft; });
+    const clear = handler<void, State>((_, s) => { s.note = ""; });
+    export default pattern((s: PatternState<State>) => ({
+        draft: s.draft, note: s.note, copy: copy(s), clear: clear(s),
+    }));
+    "#,
+    );
+    let sent = |name| [(name, Value::Text("Milk".into()))];
+    assert!(!app.reads_stored("copy", &sent("draft")));
+    assert!(app.reads_stored("copy", &sent("note")));
+    assert!(app.reads_stored("copy", &[]));
+    assert!(!app.reads_stored("clear", &[]));
+}
+
 /// Types into a page whose saved plan passes an unused counter to the handler,
 /// as plans of earlier compilers do. The compiler keeps the counter only for an
 /// integrity requirement, which this takes out of the plan again.

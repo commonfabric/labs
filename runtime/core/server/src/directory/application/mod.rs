@@ -12,6 +12,7 @@ pub(crate) mod inputs;
 mod pattern;
 pub(super) use context::Edit;
 mod event;
+pub(super) use event::calls::{Answer, Delivered, Delivery};
 pub(crate) mod exports;
 mod member;
 pub(super) use member::Members;
@@ -39,7 +40,7 @@ use crate::{
     lifecycle::now,
     protocol::Positions,
 };
-pub(crate) use bindings::Controls;
+pub(crate) use bindings::{Controls, Waiting};
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     World,
@@ -139,6 +140,7 @@ pub(super) struct Worker {
     pub effects: std::sync::Arc<crate::connectors::Registry>,
     pub receipts: Receipts,
     pub pending: bool,
+    pub(super) calls: event::calls::Calls,
     pub(super) refresh_demand: std::collections::BTreeSet<(super::SpaceId, u32)>,
     /// Subscriptions with a request over the rate, and when it can be sent.
     held_demand: BTreeMap<(super::SpaceId, u32), u64>,
@@ -507,6 +509,7 @@ impl Worker {
             identity: Arc::new(store.space_identity()?),
             receipts,
             pending: false,
+            calls: Default::default(),
             refresh_demand: Default::default(),
             held_demand: Default::default(),
             composition: policy.composition,

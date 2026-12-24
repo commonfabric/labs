@@ -352,6 +352,7 @@ impl Engine {
         hash: commonfabric_core_ir::plan::PlanHash,
         batch: u64,
         edits: Option<&super::application::Controls>,
+        call: Option<u64>,
         returned: Option<commonfabric_core_exec::client::SessionResult>,
         columns_changed: bool,
     ) {
@@ -362,10 +363,38 @@ impl Engine {
                 hash,
                 batch,
                 edits,
+                call,
                 returned,
                 columns_changed,
             );
         }
+    }
+
+    /// Leaves in the page of `peer` what `call` changes there when it commits.
+    /// Gives false if no page shows the instance on its own.
+    pub(super) fn await_call(
+        &mut self,
+        peer: &Peer,
+        page: (SpaceId, commonfabric_core_ir::plan::PlanHash),
+        call: u64,
+        values: &super::application::Controls,
+    ) -> bool {
+        self.clients.get(&peer.id).is_some_and(|client| {
+            let session = client.session.acting.id;
+            self.core.get_mut().await_call(session, page, call, values)
+        })
+    }
+
+    /// Takes what `call` still changes in the page of `peer`. Gives nothing if
+    /// the page has gone.
+    pub(super) fn awaited(
+        &mut self,
+        peer: &Peer,
+        page: (SpaceId, commonfabric_core_ir::plan::PlanHash),
+        call: u64,
+    ) -> Option<super::application::Controls> {
+        let session = self.clients.get(&peer.id)?.session.acting.id;
+        self.core.get_mut().awaited(session, page, call)
     }
 
     pub(super) fn delivered_file(
@@ -937,8 +966,9 @@ pub(super) enum Invocation {
     Export(VerbId),
 }
 
-/// Selects the authenticated engine writer for reviewed actions and row
-/// verbs. A mounted browser uses its handler namespace for ordinary input.
+/// Selects the authenticated engine writer for reviewed actions, row verbs
+/// and calls into another space. A mounted browser uses its handler namespace
+/// for ordinary input.
 pub(super) fn invocation(
     live: &Live,
     peer: &Peer,
@@ -1044,7 +1074,8 @@ pub(super) fn invocation(
         || event.evidence.is_some()
         || peer.verified.paired_bytes(event).is_some()
         || policy.requires_review(&installed, handler)
-        || installed.plan.interface.opened_handlers.contains(&handler))
+        || installed.plan.interface.opened_handlers.contains(&handler)
+        || live.calls_elsewhere(peer, event, instance, &installed))
     .then_some(Invocation::Action)
 }
 
