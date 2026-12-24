@@ -103,11 +103,22 @@ impl List {
 
     /// The page as the browser of a person gets it, or nothing if it is refused.
     async fn opens(&self, reader: u8, branch: Option<u64>) -> Option<Delivered> {
+        self.opens_with(reader, None, branch).await
+    }
+
+    /// The same for a session that has a grant to read for the first person.
+    async fn opens_with(
+        &self,
+        reader: u8,
+        grant: Option<&[u8]>,
+        branch: Option<u64>,
+    ) -> Option<Delivered> {
         let view = self.lock.views.active["entry#Page.[UI]"];
         let request = subscription(self.page.0, self.page.1, view);
         let request = ClientMessage::decode(&request).unwrap();
         let url = format!("ws://{}/ws", self.server.addr);
-        let mut browser = socket::authenticate_url(url, reader).await;
+        let (mut browser, _) =
+            socket::open_with_reader(url, reader, socket::browser(), grant).await;
         let bytes = exchange(&mut browser, request.encode_scoped(branch).unwrap()).await;
         let ServerMessage::First(first) = ServerMessage::decode(&bytes).unwrap() else {
             return None;
@@ -165,4 +176,19 @@ async fn another_person_does_not_get_a_row_that_lacks_its_private_field() {
         assert_eq!(other.stored, 0, "{branch:?}: {other:?}");
     }
     list.server.stop().await;
+}
+
+/// A session that reads for the first person gets the rows which that person gets.
+#[tokio::test]
+async fn a_session_gets_the_rows_of_the_person_it_reads_for() {
+    for (note, stored) in [("same", 1), ("else", 0)] {
+        let item = r#"{ rank: 1, title: "same", note }"#;
+        let list = List::start(&source("note: Private<string>", item), note).await;
+        let own = list.opens(1, None).await.unwrap();
+        let grant = super::observations::read_grant(11, false);
+        let session = list.opens_with(2, Some(&grant), None).await.unwrap();
+        assert_eq!(session.stored, stored, "{note}");
+        assert_eq!(session, own, "{note}");
+        list.server.stop().await;
+    }
 }

@@ -41,7 +41,10 @@ single rows that the inputs of the page are bound to, and `Demand::support` the
 rows that a sent row refers to. Both choose by partition and owner. The browser
 cannot decode the page without these rows, so leaving one out closes the page
 too, and `Release::rows` stays the only check of their labels until the server
-sends no rows for them. `editor_rows` sends only the fields that a control shows.
+sends no rows for them. It checks the fields that a row has. So on these two
+paths a page opens while a row lacks its private field, and is refused once the
+row has one: its reader learns that there is a value, and not which one. Change 7
+of plan 5 ends that. `editor_rows` sends only the fields that a control shows.
 
 ## Target
 

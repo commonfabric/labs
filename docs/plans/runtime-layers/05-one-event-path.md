@@ -226,7 +226,12 @@ position gets one owner: delete `take_newer_epoch` (in
 (`directory/engine.rs`, `queue/worker.rs`), `return_ingress`
 (`directory/application/mod.rs`) and `refresh_admission` (`queue/worker.rs`).
 Remove the compiler's error for `htmlToMarkdown` with a `PerSession` value
-(`lower/function.rs`). *A person notices:* a page behaves the same after its
+(`lower/function.rs`). Delete `reader_rows` (`exec_core/seed.rs`) and
+`Demand::support` (`exec_core/demand.rs`), which send rows for the browser's
+handlers. Such a row tells its reader whether a private field has a value: the
+page opens while the row lacks the field, and is refused once it has one. If a
+page still needs one of these rows, the field counts as withheld in both cases.
+*A person notices:* a page behaves the same after its
 author adds a rule or an effect.
 
 **8. One function for the inputs of events and pages.** (+800/-1,200) `resolve`
