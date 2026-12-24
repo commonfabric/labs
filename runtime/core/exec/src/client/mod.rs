@@ -3093,13 +3093,16 @@ mod tests {
         };
         let mut labels = LabelDictionary::new();
         let public = labels.public();
-        let private = labels
-            .intern(commonfabric_core_kernel::Label {
-                confidentiality: vec![vec![Atom::User("Ada".into())]],
-                integrity: vec![],
-            })
-            .unwrap();
-        let authored = labels.intern(supplied_label("Ada".into())).unwrap();
+        let author = supplied_label("Ada".into());
+        let authored = labels.intern(author.clone()).unwrap();
+        let private = [vec![], author.integrity].map(|integrity| {
+            let confidentiality = vec![vec![Atom::User("Ada".into())]];
+            let label = commonfabric_core_kernel::Label {
+                confidentiality,
+                integrity,
+            };
+            labels.intern(label).unwrap()
+        });
         let run = |erase, thread, label| {
             let event = PlanTable::from([
                 (0, Datum::new(Value::Bool(erase), label)),
@@ -3120,6 +3123,8 @@ mod tests {
             Some((ParameterId(2), ConstantId(4)))
         );
         assert_eq!(run(true, true, public.clone()), None);
-        assert_eq!(run(false, false, private), None);
+        for private in private {
+            assert_eq!(run(false, false, private), None);
+        }
     }
 }

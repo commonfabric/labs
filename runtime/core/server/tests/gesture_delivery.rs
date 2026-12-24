@@ -728,7 +728,7 @@ fn optional_draft(scope: &str, save: &str) -> CompiledPlan {
         .replace("PerSession<", &format!("{scope}<"))
         .replace("((_, s) =>", "((_, s, { issuer }) =>")
         .replace(r#"s.saved = s.draft ?? "No draft";"#, save);
-    assert!(source.contains(save));
+    assert!(source.contains(save) && source.contains(&format!("{scope}<")));
     compile(&source)
 }
 
