@@ -17473,7 +17473,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         // The server evaluates the calls of the new instance on its own.
         shared.tasks.close();
         shared.tasks.wait().await;
-        directory.park_idle(Duration::ZERO)?;
+        directory.park_idle(std::time::Duration::ZERO)?;
         let path = super::super::sharded_path(&dir.path().join("data"), id).join("space.sqlite");
         let mut store = Store::open(&path)?;
         store.set_member(
