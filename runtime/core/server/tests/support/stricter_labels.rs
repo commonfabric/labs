@@ -39,6 +39,35 @@ export const Shelf = pattern<State, Output>((s: PatternState<State>) => ({
 }));
 "#;
 
+/// A page that gives its list to an instance that it creates. A save moves the
+/// page to the new version, and the instance keeps the version that it has.
+const LENDER: &str = r#"
+import {
+    handler, pattern, UI, type Confidential, type Default, type InstanceRef, type JSX,
+    type PatternState, type Verb,
+} from '@commonfabric/pattern-language';
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
+type Words<T> = T;
+interface Bare {}
+interface Line { text: Words<string> }
+type LentState = { lines: Line[] };
+export const Lent = pattern((s: PatternState<LentState>) => ({
+    [UI]: <p>{s.lines.map(line => <b>{line.text}</b>)}</p>,
+}));
+type State = { lines: Line[]; lent: Default<{ piece: InstanceRef<Bare> }[], []> };
+const add = handler<void, State>((_, s) => { s.lines.push({ text: "alpha" }); });
+const lend = handler<void, State>((_, s) => {
+    const piece: InstanceRef<Bare> = Lent({ lines: s.lines });
+    s.lent.push({ piece });
+});
+type Output = { add: Verb<void>; lend: Verb<void>; [UI]: JSX.Element };
+export const Shelf = pattern<State, Output>((s: PatternState<State>) => ({
+    add: add(s),
+    lend: lend(s),
+    [UI]: <main>{s.lines.map(line => <b>{line.text}</b>)}</main>,
+}));
+"#;
+
 /// A part of the state, and a place that shows it: an output of `Shelf`, what
 /// the page holds, and the text that a reader receives. A withheld value can
 /// close its whole page, so each way of reading has a page of its own.
@@ -118,9 +147,12 @@ impl Shelf {
     }
 
     async fn install(page: &str, root: bool) -> Self {
+        Self::open(SHELF.replace("PAGE", page), root).await
+    }
+
+    async fn open(source: String, root: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
-        let source = SHELF.replace("PAGE", page);
         let (shelf, lock, space) = install(&server, 11, &source, root).await;
         let mut owner = server.connect(OWNER).await;
         invoke_unit(&mut owner, shelf, "add", 5).await;
@@ -358,6 +390,33 @@ async fn a_stricter_label_withdraws_the_value_from_open_pages() {
                 break;
             }
         }
+    }
+    shelf.server.stop().await;
+}
+
+/// An instance keeps the version that it was created with. The rows that it was
+/// given belong to the page, so it reads them with the label that the page's
+/// version declares now.
+#[tokio::test]
+async fn a_stricter_label_closes_the_rows_that_a_page_gave_to_an_instance() {
+    let mut shelf = Shelf::open(LENDER.into(), false).await;
+    let before = ids(&rows(&mut shelf.owner, shelf.space, 9, None).await);
+    invoke_unit(&mut shelf.owner, shelf.shelf, "lend", 6).await;
+    let after = ids(&rows(&mut shelf.owner, shelf.space, 9, None).await);
+    let created = after.into_iter().find(|id| !before.contains(id)).unwrap();
+    let lent = (shelf.space.0, created);
+    let view = shelf.lock.views.active["entry#Lent.[UI]"];
+    let places = [(shelf.shelf, shelf.view("[UI]")), (lent, view)];
+    for (target, view) in places {
+        let open = shelf.receives(OTHER, None, target, view, "alpha").await;
+        assert!(open, "view {view} before the save");
+    }
+    shelf.restrict(&["Words"], &[]).await;
+    for (target, view) in places {
+        let open = shelf.receives(OWNER, None, target, view, "alpha").await;
+        assert!(open, "view {view} for the owner after the save");
+        let open = shelf.receives(OTHER, None, target, view, "alpha").await;
+        assert!(!open, "view {view} after the save");
     }
     shelf.server.stop().await;
 }
