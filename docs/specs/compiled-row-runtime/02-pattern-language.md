@@ -1790,6 +1790,19 @@ declarations. Compiling a pattern requires no TypeScript type check.
   - A regular expression reads a text of at most 4,096 UTF-16 code units. A
     longer one ends the event with a `Range` fault. `matchAll` puts a copy of
     the text into each match as `m.input`, and is charged for it.
+- **LANG-156.** A function on a text costs what it reads.
+  - `length`, a read by index, `at`, `charAt`, `charCodeAt` and `codePointAt`
+    cost the same at every position of a text of any length. In a text with
+    characters outside ASCII they cost a little more.
+  - `slice`, `substring`, `startsWith` and `endsWith` cost as much as the part
+    that they copy or compare is long. `indexOf`, `lastIndexOf` and `includes`
+    cost the distance from the position where they start to the match, or to
+    the end of the text. A loop that finds each line of a text with
+    `text.indexOf("\n", start)` therefore reads the text once.
+  - `+`, `concat` and a template literal copy all their parts. A loop that
+    appends to a text copies the text in each pass. An array with one `join`
+    after the loop copies it once.
+  - Every other function reads the whole text.
 - **LANG-141.** `JSON.parse(text)` takes its type from the declaration that
   receives the result, as in `const page: Page = JSON.parse(text)`, or from
   `as`. The type is built from booleans, numbers, strings, `null`, literals of

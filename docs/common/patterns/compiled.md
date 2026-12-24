@@ -157,6 +157,12 @@ A loop that does not end uses up the budget of its event. The event is refused
 and changes nothing. In a function whose result a view uses, such a loop refuses
 the query of that view with `Limit`.
 
+A loop can go through a text by position, as above. `text.length`, `text[i]` and
+`text.charCodeAt(i)` cost the same in a long text as in a short one, and
+`text.indexOf("\n", start)` costs the distance to the next line. `result += part`
+copies `result` each time. For a long result, `push` the parts to an array and
+call `join("")` after the loop.
+
 Labels are not supported. To leave two loops at once, move the inner loops to a
 function and leave them with `return`. In place of `for ... in`, write
 `for (const key of Object.keys(record))`. The keys come in the order of their
