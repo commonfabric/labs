@@ -43,7 +43,7 @@ A sink's declaration holds:
 | --- | --- |
 | Name and connector | Which connector handles a request |
 | Request and response types | What the core encodes and decodes at the boundary |
-| Ceiling | The most confidential label a request to this sink may carry |
+| Ceiling | The most confidential label a request to this sink may carry. The integrity of a request, such as who typed a text in it, does not count |
 | Response label | The integrity and the confidentiality a response carries, beyond what the request carried |
 | Repeatable | Whether issuing a request again changes nothing outside |
 | Idempotency | Whether the sink honors an idempotency key |

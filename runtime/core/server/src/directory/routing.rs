@@ -13439,6 +13439,74 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// The stored text is private to one person and was written by another. No
+    /// event before it had a label with both.
+    #[tokio::test]
+    async fn a_call_stores_the_text_of_another_person_in_a_private_field() -> HostResult<()> {
+        use commonfabric_core_kernel::{Atom, IntegrityAtom};
+        use commonfabric_core_store::{labels::LabelStore, members::Subject, schema::Value};
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, reader, _out_a) = connect(&host);
+        let (_b, author, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,type AuthoredByCurrentUser,type Confidential,type CurrentPrincipal,type PatternState,type Default,type PerUser,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+interface Note {text:AuthoredByCurrentUser<WriteAuthorizedBy<string,typeof add>>}
+interface State {notes:Default<Note[],[]>; seen:Default<{copy?:string}[],[]>; open:PerUser<Confidential<Default<boolean,false>,Own>>; kept:PerUser<Confidential<Default<string,"">,Own>>}
+const add=handler<void,State>((_,s)=>{s.notes.push({text:"note"});});
+const start=handler<void,State>((_,s)=>{s.open=true;});
+const keep=handler<{text:string},State>(({text},s)=>{s.kept=text;});
+const copy=handler<{text:string},State>(({text},s)=>{s.seen.push({copy:text});});
+export const Notes=pattern((s:PatternState<State>)=>{
+ const send=keep(s);
+ const see=copy(s);
+ return {add:add(s),start:start(s),send,see,
+ copied:s.notes.map(note=>once(see,{text:note.text}).pending),
+ saved:once<PerUser<boolean>>(send,s.open?{text:s.notes.at(0)?.text??""}:undefined).pending};
+});"#;
+        let space = RuleSpace::install(&directory, &reader, code, |_| {}).await?;
+        let path = super::super::sharded_path(&dir.path().join("data"), space.id);
+        let mut store = Store::open(path.join("space.sqlite"))?;
+        let member = Subject::Principal(author.session.principal);
+        store.set_member(member, Some(Role::Writer))?;
+        store.park()?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        space.submit(shared, &mut turn, 1, &author, "add")?;
+        space.submit(shared, &mut turn, 2, &reader, "start")?;
+        let user = Atom::User(crate::auth::did(&reader.session.principal.0));
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        // The field of the shared list is optional.
+        for (name, readers) in [("kept", vec![vec![user]]), ("copy", vec![])] {
+            let mut fields = space.lock.fields.iter();
+            let (&relation, names) = fields.find(|(_, f)| f.active.contains_key(name)).unwrap();
+            let field = names.active[name];
+            let rows = store.read(|s| s.scan_relation(space.key(relation)))?;
+            let stored = |row: &&commonfabric_core_store::binding::Row| {
+                row.fields.get(&field) == Some(&Value::text(&"note".into()))
+            };
+            let [row] = rows.iter().filter(stored).collect::<Vec<_>>()[..] else {
+                panic!("{name}: {rows:?}")
+            };
+            let label = LabelStore::open(store)?;
+            let label = label.class_shape(row.field_labels[&field]).unwrap();
+            assert_eq!(label.confidentiality(), readers, "{name}");
+            let written = IntegrityAtom::AuthoredBy {
+                sender: crate::auth::did(&author.session.principal.0),
+                message_id: None,
+            };
+            assert_eq!(label.integrity(), [written], "{name}");
+        }
+        Ok(())
+    }
+
     /// A second person's first read sends one event for each row, and the
     /// allowance is one for each second.
     #[tokio::test]
