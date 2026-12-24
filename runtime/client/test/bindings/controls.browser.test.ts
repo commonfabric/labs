@@ -442,6 +442,31 @@ describe("controls", { ignore: unitOnly }, () => {
           return [host.heard.length, host.opened.length];
         }),
       ).toEqual(before);
+      // The faces drawn under a root keep the people they first found, so a
+      // root's provider is neither replaced nor removed: both are refused.
+      expect(
+        await page.evaluate(async () => {
+          const { providePeople } = await import("/controls.js" + "");
+          const main = document.querySelector("main")!;
+          const refused = [];
+          for (
+            const provider of [
+              { resolve: () => Promise.resolve([]) },
+              undefined,
+            ]
+          ) {
+            try {
+              providePeople(main, provider);
+              refused.push(false);
+            } catch {
+              refused.push(true);
+            }
+          }
+          // A root with no provider stays without one, and says so quietly.
+          providePeople(document.body, undefined);
+          return refused;
+        }),
+      ).toEqual([true, true]);
       expect(errors).toEqual([]);
     });
   });
@@ -655,6 +680,27 @@ describe("controls", { ignore: unitOnly }, () => {
       await page.evaluate(() => new Promise((done) => setTimeout(done)));
       expect(await rows.count()).toBe(0);
       expect(await finder.locator("[role=status]").isHidden()).toBe(true);
+
+      // A new search clears the people the last one found: while the host
+      // is still answering, no one from the older text is left to pick.
+      await find([
+        { reference: { address: "ada@example.com" }, adds: "ada@example.com" },
+      ]);
+      await input.fill("ada");
+      await rows.nth(0).waitFor();
+      await page.evaluate(() => {
+        Reflect.get(globalThis, "host").hold = true;
+      });
+      await input.fill("grace");
+      expect(await rows.count()).toBe(0);
+      await input.press("Enter");
+      expect((await host<unknown[]>("heard")).length).toBe(2);
+      await page.evaluate(() => {
+        const host = Reflect.get(globalThis, "host");
+        for (const done of host.pending.splice(0)) done([]);
+      });
+      await finder.locator("[role=status]", { hasText: "No one found" })
+        .waitFor();
 
       // An older search that answers late does not replace the newer one.
       await page.evaluate(() => {
@@ -890,6 +936,12 @@ describe("controls", { ignore: unitOnly }, () => {
       expect(
         (await host<number[]>("batches")).reduce((sum, one) => sum + one, 0),
       ).toBeLessThanOrEqual(201);
+      // The list the host opens is the whole group, those not asked about too.
+      await group.click();
+      expect((await host<unknown[][]>("opened")).at(-1)?.length).toBe(205);
+      await page.evaluate(() => {
+        Reflect.get(globalThis, "host").opened.length = 1;
+      });
 
       // A list the host cannot read is one quiet line: no face, no count.
       await page.evaluate(() => {
@@ -916,6 +968,56 @@ describe("controls", { ignore: unitOnly }, () => {
       ).waitFor();
       expect(await bare.locator("cf-profile-badge").count()).toBe(2);
       expect(errors).toEqual([]);
+    });
+  });
+
+  it("registers the people controls in a document that holds the older ones", async () => {
+    const { js } = await buildShell("src/bindings/mod.ts");
+    await chrome(async (page) => {
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      await page.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        if (url.origin !== origin) return route.abort();
+        if (url.pathname === "/controls.js") {
+          return route.fulfill({
+            contentType: "text/javascript",
+            body: new TextDecoder().decode(js),
+          });
+        }
+        return route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html>
+            <script type="module">
+              // An earlier build registered the controls it had.
+              globalThis.older = ["cf-submit-input", "cf-copy-button",
+                "cf-profile-badge", "cf-cell-link"].map((tag) => {
+                const type = class extends HTMLElement {};
+                customElements.define(tag, type);
+                return [tag, type];
+              });
+              const {componentBindings} = await import("/controls.js");
+              componentBindings.register();
+              document.body.dataset.registered = "true";
+            </script>`,
+        });
+      });
+      await page.goto(origin);
+      await page.locator("body[data-registered]").waitFor({
+        state: "attached",
+      });
+      expect(errors).toEqual([]);
+      expect(
+        await page.evaluate(() => [
+          ["cf-person-input", "cf-people"].map((tag) =>
+            !!customElements.get(tag)
+          ),
+          // What was registered before stays as it was.
+          Reflect.get(globalThis, "older").every((
+            [tag, type]: [string, CustomElementConstructor],
+          ) => customElements.get(tag) === type),
+        ]),
+      ).toEqual([[true, true], true]);
     });
   });
 });

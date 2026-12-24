@@ -77,12 +77,19 @@ export function linkPath(value: unknown, spaceName: string, page: URL) {
   }
 }
 
+/** The tags registered here: each has its class in `registerRowControls`. */
+const ROW_CONTROLS = [
+  "cf-submit-input",
+  "cf-copy-button",
+  "cf-profile-badge",
+  "cf-person-input",
+  "cf-people",
+  "cf-cell-link",
+] as const;
+
 /** Registers controls that have no cell subscription or runtime dependency. */
 export function registerRowControls() {
-  if (
-    ["cf-submit-input", "cf-copy-button", "cf-profile-badge", "cf-cell-link"]
-      .every((tag) => customElements.get(tag))
-  ) return;
+  if (ROW_CONTROLS.every((tag) => customElements.get(tag))) return;
 
   /** Common styling and attribute updates for a template-owned control. */
   abstract class Control extends HTMLElement {
@@ -730,8 +737,11 @@ export function registerRowControls() {
       // The search this one replaces is told to stop.
       this.#asking?.abort();
       this.#asking = undefined;
+      // What the last search found does not answer this one: it is cleared,
+      // so nothing found for the older text can be picked meanwhile.
+      this.#say("");
       const text = this.#input.value.trim();
-      if (!text) return this.#close();
+      if (!text) return;
       const people = peopleFor(this);
       if (!people) return this.#say("People are not available here");
       const asking = this.#asking = new AbortController();
@@ -883,6 +893,7 @@ export function registerRowControls() {
     >();
     #people: People | undefined;
     #references: PersonReference[] = [];
+    #listed: PersonReference[] = [];
     #unasked = 0;
     #drawn = "";
     #principals: readonly PersonReference[] = [];
@@ -936,7 +947,8 @@ export function registerRowControls() {
 
     #open() {
       if (!this.#quiet.hidden || !this.#references.length) return;
-      this.#people?.openList(this.#references);
+      // The whole group, those past the most the host is asked about too.
+      this.#people?.openList(this.#listed);
     }
 
     /** The people named by a principal. */
@@ -976,16 +988,17 @@ export function registerRowControls() {
     /** @inheritDoc */
     render() {
       const references = new Map<string, PersonReference>();
-      const unasked = new Set<string>();
+      const unasked = new Map<string, PersonReference>();
       for (const one of [...this.#principals, ...this.#addresses]) {
         const reference = personReference(one);
         if (!reference) continue;
         const key = referenceKey(reference);
         if (references.has(key)) continue;
         if (references.size < GROUP_LIMIT) references.set(key, reference);
-        else unasked.add(key);
+        else unasked.set(key, reference);
       }
       this.#references = [...references.values()];
+      this.#listed = [...this.#references, ...unasked.values()];
       if (unasked.size !== this.#unasked) this.#drawn = "";
       this.#unasked = unasked.size;
       this.#people = peopleFor(this);
@@ -1119,16 +1132,18 @@ export function registerRowControls() {
     }
   }
 
-  for (
-    const [tag, type] of Object.entries({
-      "cf-submit-input": SubmitInput,
-      "cf-copy-button": CopyButton,
-      "cf-profile-badge": ProfileBadge,
-      "cf-person-input": PersonInput,
-      "cf-people": PeopleGroup,
-      "cf-cell-link": CellLink,
-    })
-  ) {
-    if (!customElements.get(tag)) customElements.define(tag, type);
+  const types: Record<
+    typeof ROW_CONTROLS[number],
+    CustomElementConstructor
+  > = {
+    "cf-submit-input": SubmitInput,
+    "cf-copy-button": CopyButton,
+    "cf-profile-badge": ProfileBadge,
+    "cf-person-input": PersonInput,
+    "cf-people": PeopleGroup,
+    "cf-cell-link": CellLink,
+  };
+  for (const tag of ROW_CONTROLS) {
+    if (!customElements.get(tag)) customElements.define(tag, types[tag]);
   }
 }

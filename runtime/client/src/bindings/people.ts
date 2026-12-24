@@ -518,10 +518,14 @@ export class People {
 
 const provided = new WeakMap<Node, People>();
 
-/** Makes `provider` answer the faces drawn under `root`. */
+/**
+ * Makes `provider` answer the faces drawn under `root`, once. The faces drawn
+ * there keep the people they first found, so a root's provider is neither
+ * replaced nor removed: a second call for the same root is refused.
+ */
 export function providePeople(root: Node, provider?: PeopleProvider) {
+  if (provided.has(root)) throw new Error("This root has its people already");
   if (provider) provided.set(root, new People(provider));
-  else provided.delete(root);
 }
 
 /** The people of the nearest providing ancestor, through shadow roots. */
