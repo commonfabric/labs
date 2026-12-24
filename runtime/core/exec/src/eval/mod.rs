@@ -937,3 +937,5 @@ pub fn constant_datum(value: &Literal, label: &TimedLabel) -> Datum {
     let value = Value::literal(value, label);
     Datum::new(value, label.clone())
 }
+
+pub use query::EVALUATIONS;

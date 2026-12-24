@@ -203,7 +203,12 @@ pub(super) fn evaluate(
         row_bytes: 0,
         unavailable: Vec::new(),
     };
+    let scanned = read.counts.rows_scanned;
     let result = read.query(query, arguments);
+    if read.counts.rows_scanned - scanned >= 900 {
+        EVALUATIONS[usize::from(evaluator.unread_as_pending)]
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     // VIEW-8 includes the first refusal and its observation. Check headroom
     // after the final projection, whose cost depends on the returned rows.
     #[cfg(not(target_arch = "wasm32"))]
@@ -3655,3 +3660,7 @@ mod tests {
         }
     }
 }
+
+/// TEMPORARY: evaluations of long lists, first and repeated.
+pub static EVALUATIONS: [std::sync::atomic::AtomicUsize; 2] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 2];

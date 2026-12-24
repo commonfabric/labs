@@ -5130,3 +5130,56 @@ async fn a_returned_tab_value_preserves_newer_typing() {
     assert_eq!(app.view(0).one("cf-input").value, "Rolls");
     app.shutdown().await;
 }
+
+/// TEMPORARY: how often a long list is computed while calls finish that its
+/// filter uses.
+#[tokio::test]
+async fn measure_a_page_with_a_list_that_waits_for_calls() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let taken = || [0, 1].map(|i| commonfabric_core_exec::eval::EVALUATIONS[i].swap(0, Relaxed));
+    let mut lines = Vec::new();
+    for (private, calls) in [(false, 0), (false, 1), (false, 10), (true, 1), (true, 10)] {
+        let state = r#"rooms: Default<{ name: string }[], []>; note: PerUser<Confidential<Default<string, "plan">, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]>>;"#;
+        let result = if private { "s.note" } else { "`note ${by}`" };
+        let used: String = (0..calls)
+            .map(|n| format!("${{t{n}.result ?? \"\"}}"))
+            .collect();
+        let body = format!(
+            "<ul>{{s.rooms.filter((r) => r.name !== `${{s.count}}{used}`).map((r) => <li>{{r.name}}</li>)}}</ul><b>{{s.done}}</b>"
+        );
+        let own: String = (0..calls)
+            .map(|n| format!("  const t{n} = once<string>(telling, s.count > 5 ? {{ by: {n} }} : undefined);\n"))
+            .collect();
+        let rows: Vec<_> = (0..200).map(|n| format!("\"r{n}\"")).collect();
+        let source = page_with_call(&format!("{state} done: Default<number, 0>;"), &body, "")
+            .replace(
+                "const add =",
+                &format!("const tell = handler<{{ by: number }}, State>(({{ by }}, s) => {{ s.done += 1; return {result}; }});\nconst add ="),
+            )
+            .replace(
+                "s.count += 1; });",
+                &format!("s.count += 1; if (s.count < 6) {{ for (const name of [{}]) s.rooms.push({{ name }}); }} }});", rows.join(",")),
+            )
+            .replace("  return { marking,", &format!("  const telling = tell(s);\n{own}  return {{ telling, marking,"));
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        for _ in 0..5 {
+            app.fire(0, click("Add")).await;
+        }
+        app.wait(1, |view| view.one("h1").text == "5").await;
+        taken();
+        app.fire(0, click("Add")).await;
+        for viewer in 0..2 {
+            app.wait(viewer, |view| {
+                view.one("h1").text == "6" && view.one("b").text == calls.to_string()
+            })
+            .await;
+        }
+        let [first, repeated] = taken();
+        lines.push(format!(
+            "private {private}, rows 1000, {calls} calls: list computed {first} times, repeated {repeated}, 2 viewers, server and browser"
+        ));
+        app.shutdown().await;
+    }
+    panic!("MEASURED {lines:#?}");
+}
