@@ -1387,6 +1387,49 @@ export const Page = pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
+/// An instance adds a row to a list that belongs to the instance that created
+/// it. The fields keep the scopes that the owner of the list gave them.
+#[tokio::test]
+async fn an_instance_gives_a_new_row_of_a_lent_list_its_scoped_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 10, grant).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Default,type InstanceRef,type PerSession,type PerUser,UI} from "@commonfabric/pattern-language";
+interface Item {title:string;note:PerUser<Default<string,"nothing">>;draft:PerSession<Default<string,"empty">>}
+interface Shown {total:number}
+const add = handler<void,{items:Item[]}>((_,s)=>{s.items.push({title:"item",note:"given",draft:"typed"});});
+export const Adder = pattern((s:PatternState<{items:Item[]}>)=>({
+    add:add(s), total:s.items.length, [UI]:<p>{s.items.length}</p>
+}));
+type State = {items:Item[];adders:Default<{adder:InstanceRef<Shown>}[],[]>};
+const lend = handler<void,State>((_,s)=>{
+    const adder:InstanceRef<Shown> = Adder({items:s.items});
+    s.adders.push({adder});
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    lend:lend(s), items:s.items.map(({title,note,draft})=>({title,note,draft})), [UI]:<p>{s.adders.length}</p>
+}));
+"#;
+    let page = pattern(&mut owner, target, source, 1).await;
+    let app = instance(&mut owner, target, &page, 2, &[]).await;
+    invoke_unit(&mut owner, app, "lend", 3).await;
+    let instances = ids(&rows(&mut owner, target, 9, None).await);
+    let adder = instances.into_iter().find(|id| *id != app.1).unwrap();
+    invoke_unit(&mut owner, (target.0, adder), "add", 4).await;
+
+    let items = page.views.active["entry#Page.items"];
+    let mine = rows(&mut owner, app, items, None).await;
+    assert_eq!(ids(&mine).len(), 1);
+    assert!(holds(&mine, "given") && holds(&mine, "typed"));
+    let mut other = server.connect(2).await;
+    let others = rows(&mut other, app, items, None).await;
+    assert!(holds(&others, "nothing") && holds(&others, "empty"));
+    server.stop().await;
+}
+
 /// A rule runs for a person who has no session, and an event on a branch stores
 /// no value for a person or a session. A new row can have only the default
 /// there.
