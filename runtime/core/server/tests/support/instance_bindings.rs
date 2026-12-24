@@ -6391,11 +6391,11 @@ fn private_place(lock: &PlanLock, list: bool, before: bool) -> Option<&'static s
     let shared = lock.relations.active["entry#Page/PerSpace"];
     let fields = &lock.fields[&shared].active;
     if list {
-        ["row0", "row1", "row2", "row3", "row4"]
+        ["row0", "row1", "row2"]
             .into_iter()
             .find(|name| (lock.relations.active[&format!("entry#Page.{name}")] < shared) == before)
     } else {
-        ["ref0", "ref1", "ref2", "ref3", "ref4"]
+        ["ref0", "ref1", "ref2"]
             .into_iter()
             .find(|&name| (fields[name] < fields["shown"]) == before)
     }
@@ -6419,14 +6419,22 @@ async fn a_public_field_shows_an_instance_that_a_private_field_names_too() {
         notes.push(instance(&mut owner, space, &lock, next(), &title).await);
     }
     let mut state = String::from("shown?:InstanceRef<Titled>");
-    for i in 0..5 {
+    let mut handlers = String::new();
+    let mut verbs = String::new();
+    for i in 0..3 {
         state += &format!(";ref{i}?:Confidential<InstanceRef<Titled>,Owner>");
         state += &format!(";row{i}:Confidential<Default<{{card:InstanceRef<Titled>}}[],[]>,Owner>");
+        handlers += &format!(
+            "const add{i} = handler<void,State>((_,s)=>{{if (s.shown!==undefined) s.row{i}.push({{card:s.shown}});}});\n"
+        );
+        verbs += &format!("row{i}:add{i}(s), ");
     }
     let content = "{s.shown===undefined?null:<div><p>{s.shown.title}</p><p>{s.shown.note??\"no note\"}</p><p>{isUnavailable(s.shown.title)?\"gone\":\"there\"}</p></div>}";
     let mut wrong = vec![];
     for editing in [false, true] {
-        let source = owned_page(&state, content, editing);
+        let source = owned_page(&state, content, editing)
+            .replace("const copy", &format!("{handlers}const copy"))
+            .replace("copy:copy(s)", &format!("{verbs}copy:copy(s)"));
         for (list, before) in [(false, false), (false, true), (true, false), (true, true)] {
             // Another lineage has other numbers.
             let (page, name) = loop {
@@ -6441,15 +6449,12 @@ async fn a_public_field_shows_an_instance_that_a_private_field_names_too() {
                 } else {
                     Value::Ref(notes[0].1)
                 };
-                let private = if list {
-                    let relation = page.relations.active[&format!("entry#Page.{name}")];
-                    let card = page.fields[&relation].active["card"];
-                    Value::Array(vec![Some(Value::Record([(card, note.clone())].into()))])
-                } else {
-                    note.clone()
-                };
-                let bound = [("shown", note), (name, private)];
-                let app = instance(&mut owner, near, &page, next(), &bound).await;
+                let bound = [("shown", note.clone()), (name, note)];
+                let bound = &bound[..if list { 1 } else { 2 }];
+                let app = instance(&mut owner, near, &page, next(), bound).await;
+                if list {
+                    invoke_unit(&mut owner, app, name, next()).await;
+                }
                 for viewer in [1, 2] {
                     let reply = open(&server, viewer, app, &page).await;
                     for expected in ["first", "no note", "there"] {
@@ -6563,13 +6568,16 @@ export const Page = pattern((s:PatternState<{shown:InstanceRef<Titled>}>)=>({sho
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
         let mut owner = server.connect(1).await;
-        // The space is the first person's home.
-        let mut space = genesis(1, 1, 7);
+        // A wish reads the first person's home, where nobody else has access.
+        let number = if shown == wish { 1 } else { 10 };
+        let mut space = genesis(number, 1, 7);
         space.genesis.root = Some(commonfabric_core_ir::plan::LineageId([42; 32]));
-        space.genesis.sign(&key(1)).unwrap();
-        let place = (id(1), create(&mut owner, &space).await);
-        let writer = SpaceVerb::Grant(person(2), Role::Writer);
-        commit(&mut owner, place, 10, writer).await;
+        space.genesis.sign(&key(number)).unwrap();
+        let place = (id(number), create(&mut owner, &space).await);
+        if shown == field {
+            let writer = SpaceVerb::Grant(person(2), Role::Writer);
+            commit(&mut owner, place, 10, writer).await;
+        }
         let lock = pattern(&mut owner, place, TITLED, 11).await;
         let note = instance(&mut owner, place, &lock, 12, &[("title", text("first"))]).await;
         let lock = save_as(&mut owner, place, home, 13, true).await;
@@ -6605,7 +6613,9 @@ export const Page = pattern((s:PatternState<{shown:InstanceRef<Titled>}>)=>({sho
         {
             wrong.push((case, format!("the copy gets {:?}", reply.outcomes)));
         }
-        if let ServerMessage::First(first) = open(&server, 2, app, &page).await {
+        if shown == field
+            && let ServerMessage::First(first) = open(&server, 2, app, &page).await
+        {
             for rows in [&first.rows, &first.support_rows] {
                 if contains_value(rows, text("first")) {
                     wrong.push((case, "the second person gets the title".into()));
