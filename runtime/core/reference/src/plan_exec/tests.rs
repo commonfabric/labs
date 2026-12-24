@@ -10,7 +10,7 @@ use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, MemoPosition,
     TimedLabel, make_principal,
 };
-use commonfabric_core_oplib::{Fuel, collections::Family};
+use commonfabric_core_oplib::{Fuel, collections::Family, profile::BootstrapLibraryOp as Profile};
 
 use super::*;
 
@@ -305,6 +305,8 @@ struct Fixture {
     viewer: Clearance,
     world: World,
     row: RowKey,
+    origin: EventOrigin,
+    delegate: Option<&'static str>,
 }
 
 impl Fixture {
@@ -370,6 +372,8 @@ impl Fixture {
             viewer,
             world,
             row,
+            origin: EventOrigin::default(),
+            delegate: None,
         }
     }
 
@@ -416,7 +420,8 @@ impl Fixture {
             (LibraryOpId(5), LibraryOp::Collection(Family::Json, "parse")),
         ]);
         let environment = Environment {
-            origin: Default::default(),
+            delegate: self.delegate,
+            origin: self.origin,
             world,
             clearance: &self.reader,
             reader: Some(&TestReader),
@@ -960,6 +965,36 @@ fn nested_local_mutation_is_visible_to_aliases_and_staged_values_are_snapshots()
 }
 
 #[test]
+fn a_record_holds_the_value_of_an_optional_field() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let optional = add_type(&mut plan, TypeDef::Optional { value: INT });
+    let field = |ty| FieldType {
+        ty,
+        optional: true,
+        requires_integrity: None,
+    };
+    // A field whose own type has a tag keeps it.
+    let fields = [(0, field(INT)), (1, field(optional))].into();
+    let record = add_type(&mut plan, TypeDef::Record { fields });
+    let mut body = Body::new(&[optional]);
+    let fields = [0, 1].map(|field| RecordEntry { field, value: v(0) });
+    let operation = Operation::RecordNew {
+        fields: fields.into(),
+    };
+    let built = body.add(operation, Some(record));
+    let main = handler(&mut plan, body.finish(ret(built.0)), &[]);
+    let present = fixture.hidden(Value::Some(fixture.public(Value::Int(3))));
+    let run = fixture.run(&plan, main, vec![present.clone()], 128);
+    let result = run.result.unwrap();
+    let Value::Record(fields) = &*result.value else {
+        panic!("expected a record")
+    };
+    assert_eq!(fields[&0], fixture.hidden(Value::Int(3)));
+    assert_eq!(fields[&1], present);
+}
+
+#[test]
 fn kernel_refusals_discard_changes_and_enforce_integrity_and_deadlines() {
     use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern};
 
@@ -1081,6 +1116,7 @@ fn unknown_label_handles_fail_closed() {
         fixture.public(Value::Number(Number::new(0.0))),
     ];
     let environment = Environment {
+        delegate: None,
         origin: Default::default(),
         world: &fixture.world,
         clearance: &fixture.reader,
@@ -1170,6 +1206,7 @@ fn pure_function_pairs_have_the_same_caller_visible_result_and_fuel() {
     ));
     let args = [false, true].map(|secret| fixture.hidden(Value::Bool(secret)));
     let environment = Environment {
+        delegate: None,
         origin: Default::default(),
         world: &fixture.world,
         clearance: &fixture.reader,
@@ -1197,6 +1234,126 @@ fn pure_function_pairs_have_the_same_caller_visible_result_and_fuel() {
         fixture.view(&left).comparison_bytes(),
         fixture.view(&right).comparison_bytes()
     );
+}
+
+/// The engine's tests compare more cases with this interpreter
+/// (`exec/tests/execution/elements.rs`).
+#[test]
+fn an_operation_that_chooses_elements_keeps_the_label_of_each() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let list = add_type(&mut plan, TypeDef::Array { element: TEXT });
+    let found = add_type(&mut plan, TypeDef::Optional { value: TEXT });
+    let mut run = |op: Profile, arguments: Vec<(TypeId, Datum)>| {
+        let (types, arguments): (Vec<_>, _) = arguments.into_iter().unzip();
+        let op = LibraryOpId(op as u32);
+        let mut body = Body::new(&types);
+        let operation = Operation::Library {
+            op,
+            arguments: (0..types.len() as u32).map(v).collect(),
+            regex: None,
+        };
+        let result = match op.0 == Profile::ArrayAt as u32 {
+            true => found,
+            false => list,
+        };
+        let result = body.add(operation, Some(result));
+        let body = function(body.finish(ret(result.0)), &[], FunctionKind::Pure);
+        plan.functions.push(body);
+        let environment = Environment {
+            delegate: None,
+            origin: Default::default(),
+            world: &fixture.world,
+            clearance: &fixture.reader,
+            reader: None,
+            library: &[(op, LibraryOp::Collection(Family::Array, "at"))].into(),
+            identity: &fixture.identity,
+            ingress: 1,
+        };
+        let id = FunctionId(plan.functions.len() as u32 - 1);
+        interpret(
+            &plan,
+            id,
+            arguments,
+            &environment,
+            &mut fixture.labels,
+            1_000,
+        )
+        .unwrap()
+        .result
+    };
+    let (public, secret) = (fixture.public.clone(), fixture.secret.clone());
+    let word = |name: &str, label: &TimedLabel| Datum::new(Value::Text(text(name)), label.clone());
+    let place = |n, label: &TimedLabel| {
+        let place = Value::Number(Number::new(n));
+        (NUMBER, Datum::new(place, label.clone()))
+    };
+    let (b, a, c) = (word("b", &public), word("a", &secret), word("c", &public));
+    let many = |items: &[&Datum], label: &TimedLabel| {
+        let items = items.iter().map(|&item| item.clone()).collect();
+        Datum::new(Value::Array(items), label.clone())
+    };
+    let array = || (list, many(&[&b, &a], &public));
+    let item = || (TEXT, c.clone());
+    for (op, arguments, expected) in [
+        (
+            Profile::ArrayConcat,
+            vec![array(), item(), array()],
+            many(&[&b, &a, &c, &b, &a], &public),
+        ),
+        (
+            Profile::ArrayWith,
+            vec![array(), place(1., &public), item()],
+            many(&[&b, &c], &public),
+        ),
+        (
+            Profile::ArrayToSpliced,
+            vec![array(), place(1., &secret)],
+            many(&[&b], &secret),
+        ),
+        // The order says something about each text.
+        (
+            Profile::ArrayToSorted,
+            vec![array()],
+            many(&[&a, &b], &secret),
+        ),
+        (
+            Profile::ArrayAt,
+            vec![array(), place(0., &public)],
+            b.clone(),
+        ),
+        (
+            Profile::ArrayAt,
+            vec![array(), place(1., &public)],
+            a.clone(),
+        ),
+        (
+            Profile::ArrayAt,
+            vec![array(), place(0., &secret)],
+            word("b", &secret),
+        ),
+        (
+            Profile::ArrayAt,
+            vec![array(), place(2., &public)],
+            Datum::new(Value::Undefined, public.clone()),
+        ),
+    ] {
+        assert_eq!(run(op, arguments).unwrap(), expected, "{op:?}");
+    }
+    for (op, arguments, fault) in [
+        (
+            Profile::ArrayWith,
+            vec![array(), place(2., &public), item()],
+            RunFault::Range,
+        ),
+        (
+            Profile::ArrayConcat,
+            vec![item(), array()],
+            RunFault::InvalidValue,
+        ),
+    ] {
+        assert_eq!(run(op, arguments).unwrap_err().fault, fault, "{op:?}");
+    }
 }
 
 #[test]
@@ -1628,7 +1785,8 @@ fn assert_certified_overwrite(requires_floor: bool) {
 
     let replacement = Datum::new(Value::Int(17), certified);
     let run = overwrite_field(&mut fixture, replacement.clone());
-    assert_eq!(run.result.as_ref().unwrap().label, fixture.public);
+    // The handler returns its argument unchanged.
+    assert_eq!(run.result.as_ref().unwrap(), &replacement);
     let mut snapshot = fixture.world.clone();
     run.apply_rows(&mut snapshot);
     assert_eq!(snapshot.rows[&fixture.row].fields[&FIELD], replacement);
@@ -2086,7 +2244,11 @@ fn required_claims_match_the_authenticated_subject_and_do_not_substitute_for_eac
         ContextValue::Principal,
         fixture.public(Value::Principal(text("alice"))),
     );
-    for kind in [atom_kind::AUTHORED_BY, atom_kind::REPRESENTS_PRINCIPAL] {
+    for kind in [
+        atom_kind::AUTHORED_BY,
+        atom_kind::AUTHORED_FOR,
+        atom_kind::REPRESENTS_PRINCIPAL,
+    ] {
         plan.policies.insert(
             id,
             PolicyDef {
@@ -2118,6 +2280,13 @@ fn required_claims_match_the_authenticated_subject_and_do_not_substitute_for_eac
                     },
                 ),
                 (
+                    atom_kind::AUTHORED_FOR,
+                    IntegrityAtom::AuthoredFor {
+                        principal: subject.into(),
+                        delegate: "agent".into(),
+                    },
+                ),
+                (
                     atom_kind::REPRESENTS_PRINCIPAL,
                     IntegrityAtom::RepresentsPrincipal {
                         subject: subject.into(),
@@ -2141,11 +2310,112 @@ fn required_claims_match_the_authenticated_subject_and_do_not_substitute_for_eac
                     .unwrap()
                     .label = label;
                 let run = fixture.run(&plan, main, vec![fixture.link()], 256);
-                if claim == kind && subject == "alice" {
+                let met = claim == kind
+                    || (claim, kind) == (atom_kind::AUTHORED_BY, atom_kind::AUTHORED_FOR);
+                if met && subject == "alice" {
                     assert_eq!(*run.result.unwrap().value, Value::Int(9));
                 } else {
                     assert_eq!(run.result.unwrap_err().fault, RunFault::ReadRefused);
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn t_label_45_a_write_claims_only_what_its_origin_shows() {
+    let by = IntegrityAtom::AuthoredBy {
+        sender: "alice".into(),
+        message_id: None,
+    };
+    let for_alice = IntegrityAtom::AuthoredFor {
+        principal: "alice".into(),
+        delegate: "agent".into(),
+    };
+    let represents = IntegrityAtom::RepresentsPrincipal {
+        subject: "alice".into(),
+    };
+    for (origin, delegate, authored) in [
+        (EventOrigin::Session, None, Some(by)),
+        (EventOrigin::Delegate, Some("agent"), Some(for_alice)),
+        (EventOrigin::Delegate, None, None),
+        (EventOrigin::Engine, None, None),
+    ] {
+        for kind in [atom_kind::AUTHORED_BY, atom_kind::AUTHORED_FOR] {
+            let mut fixture = Fixture::new();
+            fixture.origin = origin;
+            fixture.delegate = delegate;
+            let alice = fixture.public(Value::Principal(text("alice")));
+            fixture
+                .world
+                .context
+                .insert(ContextValue::Principal, alice.clone());
+
+            let mut plan = plan();
+            let claim = |kind| PolicyAtom {
+                kind,
+                parameters: vec![AtomParameter::Context {
+                    value: ContextValue::Principal,
+                }],
+                guards: BTreeMap::new(),
+                evidence: BTreeMap::new(),
+            };
+            plan.policies.insert(
+                PolicyId(0),
+                PolicyDef {
+                    integrity: IntegrityExpr::None,
+                    confidentiality: Confidentiality {
+                        clauses: BTreeSet::new(),
+                    },
+                    authorship: Some(claim(kind)),
+                    represented_principal: Some(claim(atom_kind::REPRESENTS_PRINCIPAL)),
+                    authorized_writers: None,
+                },
+            );
+            let principal = add_type(&mut plan, TypeDef::Principal);
+            let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+                panic!()
+            };
+            fields.get_mut(&FIELD).unwrap().ty = principal;
+            let field = plan
+                .relations
+                .get_mut(&RELATION)
+                .unwrap()
+                .fields
+                .get_mut(&FIELD)
+                .unwrap();
+            field.ty.ty = principal;
+            field.floor = Some(PolicyId(0));
+
+            let mut body = Body::new(&[ROW]);
+            let row = body.add(
+                Operation::RowCreate {
+                    relation: RELATION,
+                    site: SiteId([2; 32]),
+                    record: v(0),
+                },
+                Some(OTHER),
+            );
+            let create = handler(&mut plan, body.finish(ret(row.0)), &[]);
+            plan.handlers
+                .get_mut(&create)
+                .unwrap()
+                .effects
+                .creates
+                .insert(RELATION);
+
+            let record = fixture.public(Value::Record(BTreeMap::from([(FIELD.0, alice)])));
+            let run = fixture.run(&plan, create, vec![record], 256);
+            assert!(run.result.is_ok(), "{origin:?}: {:?}", run.result);
+            let Change::Create(_, row) = &run.changes[0].change else {
+                panic!()
+            };
+            let represented = (origin != EventOrigin::Engine).then(|| represents.clone());
+            let expected: Vec<_> = authored.clone().into_iter().chain(represented).collect();
+            let label = fixture.labels.resolve(&row.fields[&FIELD].label).unwrap();
+            assert_eq!(label.integrity().len(), expected.len(), "{origin:?} {kind}");
+            for atom in &expected {
+                assert!(label.integrity().contains(atom), "{origin:?} {kind}");
             }
         }
     }
@@ -2457,6 +2727,34 @@ fn json_text_converts_to_and_from_a_typed_value_with_the_label_of_the_text() {
     let event = fixture.hidden(Value::Text(text(source)));
     let run = fixture.run(&plan, handler, vec![event], 100_000);
     assert_eq!(run.result.unwrap_err().fault, RunFault::InvalidPlan);
+}
+
+#[test]
+fn a_byte_conversion_gives_bytes_text_or_the_reason_of_a_refusal() {
+    let public = LabelDictionary::new().public();
+    let run = |op, value| {
+        let value = Datum::new(value, public.clone());
+        LibraryOp::Bytes(op).run(&[value], None, &public, &mut Fuel::new(1_000))
+    };
+    let (bytes, hex) = (Value::Bytes(Bytes(vec![0, 255])), Value::Text(text("00ff")));
+    for (op, value, expected) in [
+        (Profile::BytesFromHex, hex.clone(), Ok(bytes.clone())),
+        (Profile::BytesToHex, bytes, Ok(hex)),
+        (
+            Profile::BytesFromHex,
+            Value::Text(text("0")),
+            Err(RunFault::FailedAssertion(text(
+                "Uint8Array.fromHex expects two hexadecimal digits for each byte",
+            ))),
+        ),
+        (
+            Profile::BytesToHex,
+            Value::Null,
+            Err(RunFault::InvalidValue),
+        ),
+    ] {
+        assert_eq!(run(op, value), expected);
+    }
 }
 
 #[test]

@@ -11,7 +11,7 @@ frames.
 From `runtime/core`, run the compiler on a trusted local entry.
 
 ```sh
-cargo run --offline -p commonfabric-core-compiler --bin commonfabric-compiler -- \
+cargo run --offline --bin commonfabric-compiler -- \
   --compile compiler/tests/fixtures/tasting.tsx \
   --out-dir /tmp/tasting
 ```
@@ -22,11 +22,17 @@ The compiler follows static relative imports and re-exports within that
 directory, including extensionless paths and directory indexes. It writes
 `root.plan`, `root.debug`, `root.lock` and a plan and debug frame for each link.
 `manifest.json` lists the files, plan hashes, flow counts and links in
-installation order. When the checker reports a flow notice it also includes the
-bundle's `flowNotices` count. The command prints notices to standard error and
-the manifest path to standard output. A notice with the rule LANG-126 marks a
-lookup in a handler that reads every row, and is not part of the count. Append a
-plan's debug frame to its executable to decode it with `decode_plan`.
+installation order, and names the compiler's version as `compilerVersion`. When
+the checker reports a flow notice it also includes the bundle's `flowNotices`
+count. The command prints notices to standard error and the manifest path to
+standard output. A notice with the rule LANG-126 marks a lookup in a handler
+that reads every row, and is not part of the count. Append a plan's debug frame
+to its executable to decode it with `decode_plan`.
+
+A change after which the compiler can give another plan for the same source or
+refuse it, or the verifier can refuse an installed plan, adds a line to the list
+in `src/version.rs`. The length of that list is the compiler's version, which
+each plan's source record names.
 
 Before parsing, the compiler checks each source module for excessive nesting,
 long operator chains and a total of more than 2,048 syntax markers such as
@@ -46,6 +52,12 @@ Choose one flag for a durable lock. Its path may be the output directory's
   overwrite an existing lock.
 - `--lock FILE` reconciles an existing lock and saves changes.
 - `--check-lock FILE` rejects declaration changes and leaves the lock untouched.
+- `--stored-lock FILE` compiles the source that the lock was made from. It also
+  leaves the lock untouched, and it accepts a lock that numbers requests, child
+  patterns and other calls by their order. The compiler cannot check that the
+  lock belongs to the source. With the lock of another source, a request can
+  take the stored state of a different one, so use the two only as they were
+  stored together.
 
 For independent saves, pass `LockMode::InitWithLineage([u8; 32])` with a fresh
 identity from the caller. Reusing that input reproduces the same plan. Use
@@ -64,6 +76,15 @@ total number of cases on success. It writes no plans and runs no steps. Use
 `deno task check-row-patterns` uses both `--compile` and `--check-tests`. The
 library's `check_types` alone cannot detect errors in lowering or plan
 verification.
+
+`commonfabric-compiler --compare BEFORE_DIR AFTER_DIR` lists the differences
+between two output directories of one entry as JSON, each with a kind from the
+fixed list in [`compare.rs`](../verify/src/upgrade/compare.rs). `urgent` marks
+the kinds that a reviewer looks at first. The later compile has to start from
+the lock that the earlier one wrote. `refused` lists the earlier plans that this
+build's verifier no longer accepts. `deno task compare-row-plans` runs it over
+every pattern of the base commit, and over those of the language survey that
+tests install.
 
 ## Module exchange declarations
 
@@ -119,15 +140,15 @@ depend on the row into one function. The query calls it when it reaches the
 first row and passes its results to each row, so an empty list calculates
 nothing. Work written directly in the callback counts too.
 
-Each value reaches the row as if the row had calculated it. It keeps its label,
-and an array of references can hold more rows than an array value may. Every row
-joins the labels of everything the shared function read. A fault in the function
-fails the list even when no row uses the value. If a row would also have failed,
-the shared fault is the one reported.
+Each value reaches the row as if the row had calculated it. It keeps its label
+unless it travels in a record, as described below, and an array of references
+can hold more rows than an array value may. Every row joins the labels of
+everything the shared function read. A fault in the function fails the list even
+when no row uses the value. If a row would also have failed, the shared fault is
+the one reported.
 
-A step that can fail, such as a check that throws, removes authorship from the
-values after it, because they depend on its success. When the rows share such a
-step, the row's function keeps a marker in its place, which has the same effect.
+A step that can fail, such as a check that throws, takes no authorship from the
+values after it, whether or not the rows share it (LABEL-116).
 
 These stay with the row:
 
@@ -137,22 +158,40 @@ These stay with the row:
   the row.
 - A new array that the callback passes to a function that changes it.
 - All work, when the pattern's body asks for an embedding or files an issue.
+- All work, when more of its results are lists of rows than there are parameters
+  left for them, as described below.
+- All work of a list that needs more than is left of the compiler's allowance
+  for sharing, which is 262,144 instructions looked at in a build. The allowance
+  is separate from the work budget, so sharing does not use up that budget.
+
+The compiler reports the last two with a notice at the list.
+
+A function has at most 64 parameters, because the verifier keeps the parameters
+that a value comes from as the bits of one number. When the rows use more shared
+values, the last parameter before the row is a record that holds the others, and
+each row takes them out again. Single values and texts go into the record before
+lists, maps and objects do, and values that are calculated late before early
+ones. A value in the record can also take the label of what the shared work read
+for the others, so it can be more confidential than in a parameter of its own,
+and never less. A list of rows never goes into the record, because such a list
+can be longer than a list in a record.
 
 Each `filter`, `map` and rendered list shares its own values. A value that two
 of them use is calculated once for each.
 
 ## Handler state bindings
 
-An edit to a `PerSession` draft can run locally even when its state type also
-lists a private `PerUser` field. The compiler omits unused implicit references
-to defaulted or optional value columns from handlers and their helpers. Passing
-a reference unchanged into a conditional arm or back to the start of a loop does
-not count as a use. Reading the field counts even when the handler discards the
-result.
+A handler's state type can list fields that the handler never uses. The compiler
+omits these fields from the handler and its helpers, as if the author had left
+them out of the type. So an edit to a `PerSession` draft runs in the browser
+even when the browser does not hold every other field of the state type, such as
+a list of people given as an input. Passing a reference unchanged into a
+conditional arm or back to the start of a loop does not count as a use. Reading
+the field counts even when the handler discards the result.
 
-Required inputs, explicit references, parent bindings, wishes, policy inputs and
-integrity requirements keep their bindings. The compiler derives the handler's
-effects and binds its verbs after assigning the remaining slots.
+An input that requires integrity (LABEL-93) keeps its binding, and so does a row
+that the handler captures. The compiler derives the handler's effects and binds
+its verbs after assigning the remaining slots.
 
 ## Handler draws and display properties
 
@@ -214,10 +253,25 @@ group's `cf-resize` carries an array of sizes, which an event cannot, so no
 handler binds it.
 
 The component table accepts `cf-empty-state`, `cf-link-preview`,
-`cf-message-input` and `cf-image-input`. Their property bindings require public
-values. A preview URL must also pass the HTTP or HTTPS destination check.
-Component registration does not add a browser control implementation or extend
-the event payload types the verifier accepts.
+`cf-message-input` and `cf-image-input`. Each takes its values as properties. A
+property takes public data only, unless `viewer_property` in the
+[verifier](../verify/src/plan/viewer.rs) lists it as one that stays in the
+viewer's page. The compiler refuses a `Confidential` value for any other
+property, even where the page shows it only under a condition or for some rows.
+A `cf-code-editor` can still be bound to a private `Text` with `$value`, because
+that text comes in the editor's own stream, whose readers the server checks. The
+compiler leaves a case to the server when it cannot be sure, such as:
+
+- a reference to a row or an instance, whose label is known only at run time;
+- a private `value` of a text control, which follows CLIENT-62;
+- a private list of an editor's decorations, for which the server sends an empty
+  one;
+- a part of a record or list that the pattern makes from public and private
+  values, and a result of a pattern called with both.
+
+A preview URL must also pass the HTTP or HTTPS destination check. Component
+registration does not add a browser control implementation or extend the event
+payload types the verifier accepts.
 
 The CFC components accept public bindings. `cf-cfc-label` observes `$value`.
 `cf-cfc-authorship` takes `$value`, one of `author` or `$author` and an optional
@@ -327,11 +381,10 @@ applications.
 
 ## Survey coverage
 
-Run `cargo test --offline -p commonfabric-core-compiler --test survey` from
-`runtime/core`. The tests read the survey files from
-`base/pattern-language/survey`. Topics has two entry points. Each run collects
-and checks the selected entry's reachable modules. The compiler rejects a bundle
-with surplus modules under PLAN-91.
+Run `cargo test --offline --workspace --test survey` from `runtime/core`. The
+tests read the survey files from `base/pattern-language/survey`. Topics has two
+entry points. Each run collects and checks the selected entry's reachable
+modules. The compiler rejects a bundle with surplus modules under PLAN-91.
 
 Lunch Poll (`main.tsx`), Topics (`main.ts`), and Topics UI (`ui.tsx`) require a
 single declaration of each field and its policies. Put `WriteAuthorizedBy`
@@ -346,11 +399,11 @@ mode. The checked-in Lunch Poll, Topics, Home and FabriChat fixture locks have
 different declarations. Check mode rejects them with PLAN-11. Migrating those
 declarations requires explicit decisions about identity and retirement.
 
-Run `cargo test -p commonfabric-core-workloads --test compiled_execution` from
-`runtime/core` to execute the plans in the native evaluator. The compiler does
-not depend on the evaluator, so the tests are in the `workloads` crate, which
-links both. The tests supply an authenticated in-memory snapshot, apply admitted
-changes, and read back projections. Lunch Poll exercises profile integrity, host
+Run `cargo test --workspace --test compiled_execution` from `runtime/core` to
+execute the plans in the native evaluator. The compiler does not depend on the
+evaluator, so the tests are in the `workloads` crate, which links both. The
+tests supply an authenticated in-memory snapshot, apply admitted changes, and
+read back projections. Lunch Poll exercises profile integrity, host
 authorization, public write ceilings, vote authorship, tallies, and vote
 removal. Topics exercises tagged actions, comment counts, and text search.
 Topics UI files a batch, selects a topic, posts a reply, and filters the
@@ -537,7 +590,7 @@ For the single-plan example under “Compiling local files”, run this command 
 `runtime/core`.
 
 ```sh
-cargo run --offline -p commonfabric-core-compiler --example flow_demand -- /tmp/tasting/root.plan
+cargo run --offline --example flow_demand -- /tmp/tasting/root.plan
 ```
 
 Each row gives the parameters the verifier sees used by a multi-argument pure

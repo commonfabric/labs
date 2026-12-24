@@ -27,6 +27,7 @@ import {
 import {
   type DeviceIdentity,
   didFromDigest,
+  DirectoryBusy,
   newSpace,
   type RootPrompt,
   RowDriver,
@@ -34,6 +35,13 @@ import {
   spaceDigest,
 } from "./device-identity.ts";
 import { type Deployment, deviceChannel } from "./reload.ts";
+import {
+  describeSettled,
+  invokeSettled,
+  lookupSettled,
+  resolveSettled,
+  SETTLE_BUDGET_MS,
+} from "./settle.ts";
 
 /** The transport closed before the server accepted or refused the device. */
 export class DeviceHandshakeInterrupted extends Error {}
@@ -150,7 +158,6 @@ export async function connectDevice(
 /** A connection owns one driver's subscription and request sequence. */
 export type DeviceConnection = Awaited<ReturnType<typeof connectDevice>>;
 
-const GENESIS_BUSY_BUDGET_MS = 15_000;
 const GENESIS_DEFAULT_RETRY_MS = 250;
 const GENESIS_MAX_RETRY_MS = 2_000;
 
@@ -175,26 +182,26 @@ function waitForRetry(socket: WebSocket, ms: number): Promise<void> {
 function receiveWithTimeout<T>(
   promise: Promise<T>,
   remainingMs: number,
+  late: Error,
 ): Promise<T> {
-  if (remainingMs <= 0) {
-    return Promise.reject(new Error("Space operation refused"));
-  }
+  if (remainingMs <= 0) return Promise.reject(late);
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
     promise.finally(() => clearTimeout(timer)),
     new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () => reject(new Error("Space operation refused")),
-        remainingMs,
-      );
+      timer = setTimeout(() => reject(late), remainingMs);
     }),
   ]);
 }
 
-/** Matches the creation result on a socket that can also carry view updates.
- * Retries `"busy"` refusals or busy creation replies (such as on-demand
- * placement in a distributed router) within a bounded deadline using a fresh
- * request ID per attempt. */
+/**
+ * Matches the creation result on a socket that can also carry view updates.
+ * Retries `busy` refusals or busy creation replies (such as on-demand
+ * placement in a distributed router) using a fresh request ID per attempt.
+ *
+ * The first reply has to arrive within `maxWaitMs`. The first busy one starts
+ * that time again for the retries, and `DirectoryBusy` is thrown at its end.
+ */
 export async function exchangeGenesis(
   socket: WebSocket,
   driver: RowDriver,
@@ -202,8 +209,9 @@ export async function exchangeGenesis(
   nextRequest?: () => number,
   options?: { maxWaitMs?: number },
 ) {
-  const maxWaitMs = options?.maxWaitMs ?? GENESIS_BUSY_BUDGET_MS;
-  const deadline = performance.now() + maxWaitMs;
+  const maxWaitMs = options?.maxWaitMs ?? SETTLE_BUDGET_MS;
+  let deadline = performance.now() + maxWaitMs;
+  let late: Error = new Error("Space operation refused");
   let current = request;
   let fallbackId = request.requestId;
   while (true) {
@@ -214,6 +222,7 @@ export async function exchangeGenesis(
       const reply = await receiveWithTimeout(
         driver.receive(index++),
         deadline - performance.now(),
+        late,
       );
       if (!("requestId" in reply) || reply.requestId !== current.requestId) {
         continue;
@@ -234,10 +243,12 @@ export async function exchangeGenesis(
         throw new Error("Space operation refused");
       }
     }
-    const remaining = deadline - performance.now();
-    if (remaining <= 0) {
-      throw new Error("Space operation refused");
+    if (!(late instanceof DirectoryBusy)) {
+      deadline = performance.now() + maxWaitMs;
+      late = new DirectoryBusy();
     }
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw late;
     const delay = Math.min(
       remaining,
       Math.max(
@@ -251,17 +262,45 @@ export async function exchangeGenesis(
       ),
     );
     await waitForRetry(socket, delay);
-    if (performance.now() >= deadline) {
-      throw new Error("Space operation refused");
-    }
+    if (performance.now() >= deadline) throw late;
     const nextId = nextRequest ? nextRequest() : --fallbackId;
     current = { ...current, requestId: nextId };
   }
 }
 
+/** Finds a space's permanent instance, waiting while the space is busy. */
+function spaceInstanceSettled(driver: Pick<RowDriver, "spaceInstance">) {
+  return lookupSettled(() => driver.spaceInstance());
+}
+
+/**
+ * Sends one verb to `instance` until the server settles it, and returns what it
+ * committed. Throws an error starting with `failure` if it did not commit.
+ */
+async function commitSettled(
+  driver: Pick<RowDriver, "event" | "invoke">,
+  instance: string,
+  handler: number,
+  args: ReadonlyMap<number, ResultValue>,
+  failure: string,
+) {
+  const outcome = await invokeSettled(
+    driver,
+    driver.event(handler, spaceArguments(args), undefined, { instance }),
+  );
+  if (outcome.kind !== "committed") {
+    throw new Error(
+      failure + " " + handler + " " + outcome.kind +
+        ("reason" in outcome ? " " + outcome.reason.class : ""),
+    );
+  }
+  return outcome.result;
+}
+
 /**
  * Establishes the local revocation authority and its advertised Home root.
- * Only this short-lived session signs as the principal.
+ * Only this short-lived session signs as the principal. Waits while Home is
+ * moving or waking, and throws `DirectoryBusy` if that takes too long.
  */
 export async function registerHome(
   { base, identity, channels }: Deployment,
@@ -280,11 +319,14 @@ export async function registerHome(
       authority: base.host,
     });
     const [result, existing] = await Promise.all([
-      driver.resolve(`cf://${base.host}/${key.did}/~space`),
+      resolveSettled(driver, `cf://${base.host}/${key.did}/~space`),
       homeRoot
-        ? driver.resolve(`cf://${base.host}/${key.did}/~root`)
+        ? resolveSettled(driver, `cf://${base.host}/${key.did}/~root`)
         : undefined,
     ]);
+    if (result.kind === "unavailable" || existing?.kind === "unavailable") {
+      throw new DirectoryBusy();
+    }
     if (result.kind === "notFound") {
       let createRequestId = 0xffff_ffff;
       await exchangeGenesis(
@@ -300,7 +342,7 @@ export async function registerHome(
     }
     // A miss can race another tab creating Home. Check again after genesis.
     await Promise.all([
-      driver.spaceInstance(),
+      spaceInstanceSettled(driver),
       result.kind === "found" && existing?.kind === "found"
         ? undefined
         : ensurePersonalRoot({ base, identity }, {
@@ -315,7 +357,11 @@ export async function registerHome(
   }
 }
 
-/** Completes installation for a personal space with the advertised Home lineage. */
+/**
+ * Completes installation for a personal space with the advertised Home lineage.
+ * Waits while the space is moving or waking, and throws `DirectoryBusy` if that
+ * takes too long.
+ */
 export async function ensurePersonalRoot(
   { base, identity }: Deployment,
   { driver, homeRoot, profileRoot }: Pick<
@@ -325,19 +371,20 @@ export async function ensurePersonalRoot(
 ) {
   if (!homeRoot) return;
   const address = `cf://${base.host}/${driver.principal}/~root`;
-  const root = await driver.resolve(address);
+  const root = await resolveSettled(driver, address);
   if (root.kind === "found") return;
-  if (root.kind === "unavailable") throw new Error("Home unavailable");
-  const instance = await driver.spaceInstance();
+  if (root.kind === "unavailable") throw new DirectoryBusy();
+  const instance = await spaceInstanceSettled(driver);
   // A personal space can have a custom lineage or no declared root.
-  const metadata = await driver.read(2, { instance });
+  const metadata = await lookupSettled(() => driver.read(2, { instance }));
   const declared = metadata.edits.find((e) => e.kind === "update")?.fields
     .get(2)?.value;
   if (declared?.kind !== "bytes" || declared.value.toHex() !== homeRoot) {
     return;
   }
   await installHome(driver, instance, homeRoot, identity, profileRoot);
-  const installed = await driver.resolve(address);
+  const installed = await resolveSettled(driver, address);
+  if (installed.kind === "unavailable") throw new DirectoryBusy();
   if (
     installed.kind !== "found" || installed.target.kind !== "instance" ||
     installed.space !== spaceDigest(driver.principal) ||
@@ -347,13 +394,28 @@ export async function ensurePersonalRoot(
   }
 }
 
-/** Waits for a review follow row in view 17 to stage its release number. */
-export async function stagedFollowRelease(
+/** Selects a follow by its row, or by what it follows. */
+type FollowTarget =
+  | { kind: "id"; follow: string }
+  | { kind: "match"; lineage: string; source: string; publisher: string };
+
+/**
+ * Waits for a review follow row in view 17 to stage its release number. Reads
+ * the view again from the start if the space moves meanwhile.
+ */
+export function stagedFollowRelease(
   driver: RowDriver,
   instance: string,
-  target:
-    | { kind: "id"; follow: string }
-    | { kind: "match"; lineage: string; source: string; publisher: string },
+  target: FollowTarget,
+) {
+  return lookupSettled(() => followRelease(driver, instance, target));
+}
+
+/** Helper for `stagedFollowRelease()`, which follows the view once. */
+async function followRelease(
+  driver: RowDriver,
+  instance: string,
+  target: FollowTarget,
 ): Promise<{ readonly kind: "bytes"; readonly value: Bytes }> {
   const description = await driver.describe(instance);
   let followId = target.kind === "id" ? target.follow : undefined;
@@ -424,20 +486,16 @@ async function installHome(
     kind: "bytes",
     value: Uint8Array.fromHex(hex),
   });
-  const call = async (handler: number, ...args: [number, ResultValue][]) => {
-    const result = await driver.call(handler, spaceArguments(new Map(args)), {
+  const call = (handler: number, ...args: [number, ResultValue][]) =>
+    commitSettled(
+      driver,
       instance,
-    });
-    if (result.kind !== "committed") {
-      throw new Error(
-        "Home setup refused " + handler + " " + result.kind +
-          ("reason" in result ? " " + result.reason.class : ""),
-      );
-    }
-    return result.result;
-  };
+      handler,
+      new Map(args),
+      "Home setup refused",
+    );
   const installed = async () => {
-    const rows = await driver.read(8, { instance });
+    const rows = await lookupSettled(() => driver.read(8, { instance }));
     if (rows.hasMore) throw new Error("Incomplete Home catalog");
     for (const row of rows.edits) {
       if (row.kind !== "update") continue;
@@ -472,7 +530,7 @@ async function installHome(
     plan = await installed();
   }
   if (!plan) throw new Error("Missing Home installation");
-  const { result } = await driver.source(plan);
+  const { result } = await lookupSettled(() => driver.source(plan));
   if (result.kind !== "found" || !result.lock || result.planHash !== plan) {
     throw new Error("Home source unavailable");
   }
@@ -510,17 +568,14 @@ async function installSystemRoot(
     kind: "bytes",
     value: Uint8Array.fromHex(hex),
   });
-  const call = async (handler: number, ...args: [number, ResultValue][]) => {
-    const result = await driver.call(handler, spaceArguments(new Map(args)), {
+  const call = (handler: number, ...args: [number, ResultValue][]) =>
+    commitSettled(
+      driver,
       instance,
-    });
-    if (result.kind !== "committed") {
-      throw new Error(
-        "System root setup refused " + handler + " " + result.kind,
-      );
-    }
-    return result.result;
-  };
+      handler,
+      new Map(args),
+      "System root setup refused",
+    );
   const publisher = spaceDigest(identity);
   const follow = await call(
     25,
@@ -542,6 +597,66 @@ async function installSystemRoot(
     [2, { kind: "record", fields: new Map() }],
     [3, { kind: "bool", value: true }],
   );
+}
+
+/**
+ * Adds a profile space to a persona's Home. Either space can still be moving
+ * or waking when it is asked for, so each request waits for its answer to
+ * settle.
+ */
+export async function registerProfile(
+  driver: Pick<RowDriver, "describe" | "event" | "invoke" | "resolve">,
+  homeAddress: string,
+  profileAddress: string,
+) {
+  const resolvedProfile = await resolveSettled(driver, profileAddress);
+  const resolvedHome = await resolveSettled(driver, homeAddress);
+  if (
+    resolvedProfile.kind !== "found" ||
+    resolvedProfile.target.kind !== "instance" ||
+    resolvedHome.kind !== "found" ||
+    resolvedHome.target.kind !== "instance"
+  ) {
+    throw new Error("Could not resolve persona profile or Home root");
+  }
+  const homeApi = await describeSettled(driver, resolvedHome.entity);
+  const addProfile = homeApi.exports.find((e) =>
+    e.kind === "verb" && e.name === "addProfile"
+  );
+  if (addProfile?.kind !== "verb" || addProfile.event.kind !== "record") {
+    throw new Error("Home does not expose addProfile");
+  }
+  const targetField = addProfile.event.fields.find((f) =>
+    f.name === "target" && f.type.kind === "instance"
+  );
+  const rootField = addProfile.event.fields.find((f) => f.name === "root");
+  if (!targetField || !rootField) {
+    throw new Error("Home addProfile is missing required fields");
+  }
+  const w = new FrameWriter("payload");
+  w.u32(2);
+  w.u32(rootField.id);
+  w.u8(4);
+  w.text(profileAddress);
+  w.u32(targetField.id);
+  w.u8(29);
+  w.bytes(Uint8Array.fromHex(resolvedProfile.space));
+  w.bytes(Uint8Array.fromHex(resolvedProfile.entity));
+  const added = await invokeSettled(
+    driver,
+    driver.event(
+      addProfile.id,
+      w.finish(),
+      crypto.getRandomValues(new Uint8Array(16)).toHex(),
+      {
+        instance: addProfile.origin?.instance ?? resolvedHome.entity,
+        planHash: addProfile.origin?.planHash ?? homeApi.planHash,
+      },
+    ),
+  );
+  if (added.kind !== "committed") {
+    throw new Error("Registering persona profile in Home failed");
+  }
 }
 
 /**
@@ -579,20 +694,19 @@ export async function mintPersona(
       deployment.identity,
       { authority: deployment.base.host },
     );
-    const spaceInst = await setupDriver.spaceInstance();
-    const api = await setupDriver.describe(spaceInst);
+    const spaceInst = await spaceInstanceSettled(setupDriver);
+    const api = await describeSettled(setupDriver, spaceInst);
     const recordVerb = api.exports.find((e) =>
       e.kind === "verb" && e.name === "record-delegation"
     );
     if (recordVerb) {
-      const recorded = await setupDriver.call(
+      await commitSettled(
+        setupDriver,
+        spaceInst,
         recordVerb.id,
-        spaceArguments(new Map([[1, { kind: "bytes", value: control }]])),
-        { instance: spaceInst },
+        new Map([[1, { kind: "bytes", value: control }]]),
+        "Failed to record persona control statement",
       );
-      if (recorded.kind !== "committed") {
-        throw new Error("Failed to record persona control statement");
-      }
     }
   } finally {
     if (setupDriver) await setupDriver.close();
@@ -629,7 +743,7 @@ export async function mintPersona(
         noopEnd,
       );
       try {
-        const profileInst = await profileConn.driver.spaceInstance();
+        const profileInst = await spaceInstanceSettled(profileConn.driver);
         await installSystemRoot(
           profileConn.driver,
           profileInst,
@@ -666,55 +780,11 @@ export async function mintPersona(
         profileConn.socket.close();
       }
       profileAddress = `cf://${deployment.base.host}/${profileDid}/~root`;
-      const resolvedProfile = await homeConn.driver.resolve(profileAddress);
-      const resolvedHome = await homeConn.driver.resolve(
+      await registerProfile(
+        homeConn.driver,
         `cf://${deployment.base.host}/${principal}/~root`,
+        profileAddress,
       );
-      if (
-        resolvedProfile.kind !== "found" ||
-        resolvedProfile.target.kind !== "instance" ||
-        resolvedHome.kind !== "found" ||
-        resolvedHome.target.kind !== "instance"
-      ) {
-        throw new Error("Could not resolve persona profile or Home root");
-      }
-      const homeApi = await homeConn.driver.describe(resolvedHome.entity);
-      const addProfile = homeApi.exports.find((e) =>
-        e.kind === "verb" && e.name === "addProfile"
-      );
-      if (addProfile?.kind !== "verb" || addProfile.event.kind !== "record") {
-        throw new Error("Home does not expose addProfile");
-      }
-      const targetField = addProfile.event.fields.find((f) =>
-        f.name === "target" && f.type.kind === "instance"
-      );
-      const rootField = addProfile.event.fields.find((f) => f.name === "root");
-      if (!targetField || !rootField) {
-        throw new Error("Home addProfile is missing required fields");
-      }
-      const w = new FrameWriter("payload");
-      w.u32(2);
-      w.u32(rootField.id);
-      w.u8(4);
-      w.text(profileAddress);
-      w.u32(targetField.id);
-      w.u8(29);
-      w.bytes(Uint8Array.fromHex(resolvedProfile.space));
-      w.bytes(Uint8Array.fromHex(resolvedProfile.entity));
-      const added = await homeConn.driver.invoke(
-        homeConn.driver.event(
-          addProfile.id,
-          w.finish(),
-          crypto.getRandomValues(new Uint8Array(16)).toHex(),
-          {
-            instance: addProfile.origin?.instance ?? resolvedHome.entity,
-            planHash: addProfile.origin?.planHash ?? homeApi.planHash,
-          },
-        ),
-      );
-      if (added.kind !== "committed") {
-        throw new Error("Registering persona profile in Home failed");
-      }
     } finally {
       homeConn.socket.close();
     }

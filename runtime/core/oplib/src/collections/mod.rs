@@ -51,10 +51,14 @@ pub fn stable_sort_by<T>(values: &mut [T], compare: impl Fn(&T, &T) -> std::cmp:
 pub use callback::run_array_with_callback;
 pub use json::{Forms, canonical_json, parse_json, read_json, read_json_as, steps, stringify_json};
 #[cfg(feature = "text")]
-pub use regexp::{RegExpReplacement, replace_regexp_with, validate_regexp};
+pub use regexp::{
+    RegExpGroup, RegExpReplacement, regexp_groups, replace_regexp_with, validate_regexp,
+};
 
 pub const MAX_VALUE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_ELEMENTS: usize = 4096;
+/// The elements that an array moves in memory for one unit of fuel.
+pub const MOVED_ELEMENTS: usize = 64;
 pub const MAX_DEPTH: usize = 32;
 const VALUE_HEADER: usize = 32;
 
@@ -64,6 +68,7 @@ const VALUE_HEADER: usize = 32;
 pub enum Data {
     Scalar(ScalarValue),
     Null,
+    Bytes(Vec<u8>),
     Array(Vec<Data>),
     Record(Vec<(Vec<u16>, Data)>),
 }
@@ -86,6 +91,8 @@ pub enum Error {
     Fault(Fault),
     InvalidOperands,
     UnknownOperation,
+    /// The value cannot be converted, for the reason that its sender reads.
+    Refused(&'static str),
 }
 
 impl From<Fault> for Error {
@@ -120,6 +127,10 @@ impl Data {
                 let bytes = text_bytes(units)?;
                 charge(bytes as u64)?;
                 bytes
+            }
+            Self::Bytes(value) => {
+                charge(value.len() as u64)?;
+                value.len()
             }
             Self::Array(values) => {
                 elements(values.len())?;
@@ -156,6 +167,19 @@ impl ProfileCollection {
             Self::Record(op) => record::run(op, args, fuel),
         })
     }
+}
+
+/// The positions of the elements of an array in the order of `toSorted`.
+pub fn sorted_positions(array: Data, fuel: &mut Fuel) -> Result<Data> {
+    checked((), vec![array], fuel, |(), args, fuel| {
+        let Some(Data::Array(values)) = args.into_iter().next() else {
+            return Err(Error::InvalidOperands);
+        };
+        let order = array::sort_order(&values, false, fuel)?;
+        Ok(Data::Array(
+            order.into_iter().map(|i| Data::number(i as f64)).collect(),
+        ))
+    })
 }
 
 /// Runs a local operation and charges work before copying counted bytes.

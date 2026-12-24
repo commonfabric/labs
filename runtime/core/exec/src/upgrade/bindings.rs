@@ -337,16 +337,25 @@ fn provider_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBi
             let Some((a, b)) = old.relations.get(&id).zip(new.relations.get(&id)) else {
                 return false;
             };
+            // The rows of a list stay in the partitions of its old scope.
+            if a.scope != b.scope {
+                return false;
+            }
             std::iter::once(&link.field)
                 .chain(edge.binding.fields.values())
                 .all(|&f| {
-                    let id = FieldId(f);
+                    let field = FieldId(f);
+                    let scope = own_scope(new, id, field);
                     a.fields
-                        .get(&id)
-                        .zip(b.fields.get(&id))
+                        .get(&field)
+                        .zip(b.fields.get(&field))
                         .is_some_and(|(x, y)| {
                             x.storage == y.storage && field_fits(old, &x.ty, new, &y.ty)
                         })
+                        // A link gives every reader one value, so it cannot follow a
+                        // field that gets a value for each of them. A link to a field
+                        // that already had them does not stop other updates.
+                        && (scope.is_none() || scope == own_scope(old, id, field))
                 })
         }
         Source::Query { query_id, .. } => {
@@ -434,6 +443,12 @@ fn load_plan(
         }
     }
     Ok(true)
+}
+
+/// Returns the scope of a field that has another one than its row.
+fn own_scope(plan: &PlanSchema<'_>, relation: RelationId, field: FieldId) -> Option<Scope> {
+    let column = FieldUse { relation, field };
+    plan.interface.field_scopes.get(&column).copied()
 }
 
 fn field_fits(old: &PlanSchema<'_>, a: &FieldType, new: &PlanSchema<'_>, b: &FieldType) -> bool {
@@ -626,12 +641,16 @@ fn handle_fits(
                 && actual.scope == expected.scope
                 && expected.kind == actual.kind
                 && expected.fields.len() == actual.fields.len()
-                && expected.fields.iter().all(|(id, field)| {
-                    actual.fields.get(id).is_some_and(|column| {
-                        field.storage == column.storage
-                            && accepts_field(reader, &field.ty, provider, &column.ty)
-                            && accepts_field(provider, &column.ty, reader, &field.ty)
-                    })
+                && expected.fields.iter().all(|(&field, declared)| {
+                    // The child reads the field in the scope of its own plan. A
+                    // child whose plan already differs does not stop other updates.
+                    let scope = own_scope(provider, *id, field);
+                    actual.fields.get(&field).is_some_and(|column| {
+                        declared.storage == column.storage
+                            && accepts_field(reader, &declared.ty, provider, &column.ty)
+                            && accepts_field(provider, &column.ty, reader, &declared.ty)
+                    }) && (scope == own_scope(reader, *id, field)
+                        || scope == own_scope(bound, *id, field))
                 });
         }
         (Source::Instance(t), RefKind::Instance { interface }) if t.interface == interface.0 => {
@@ -688,6 +707,7 @@ fn minimum_fits(
         bound,
         verbs: Default::default(),
         views: Default::default(),
+        read: Default::default(),
         queries: Default::default(),
     };
     let retain_columns =
@@ -712,12 +732,13 @@ fn minimum_fits(
                         return false;
                     }
                     columns.insert(key);
+                    contract.read.insert((view, key));
                 }
             }
             true
         };
     for field in minimum.outputs.values() {
-        if let Some(shape) = reader.array_result(field, provider) {
+        if let Some(shape) = reader.field_result(field, provider) {
             let optional = field.ty.optional
                 || matches!(
                     reader.types[field.ty.ty.0 as usize],
@@ -737,11 +758,15 @@ fn minimum_fits(
             }
             continue;
         }
+        let copies = reader.copies_field(field, provider);
         for (&view, output) in &bound.interface.outputs {
             if output.name.accepts(&field.name) {
                 for (&column, f) in &output.fields {
                     if f.name.accepts(&field.name) {
                         contract.views.entry(view).or_default().insert(column);
+                        if copies {
+                            contract.read.insert((view, column));
+                        }
                     }
                 }
             }
@@ -844,6 +869,7 @@ fn verb_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, v: &VerbSource) -> bo
         bound: old,
         verbs: a.exported_verb.into_iter().collect(),
         views: Default::default(),
+        read: Default::default(),
         queries: Default::default(),
     };
     contract.accepts(new)

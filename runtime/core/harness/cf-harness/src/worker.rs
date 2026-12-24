@@ -12,13 +12,13 @@ use commonfabric_core_client::{
     self as client, Address, Id, Read, Result, TypedEdit, TypedField, TypedValue as Value,
 };
 use commonfabric_core_ir::plan::Text;
-use commonfabric_core_kernel::{IntegrityAtom, can_write};
+use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom, can_write, links::is_direct_event};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use harness_fabric::{Delegated, Settings};
 use harness_loop::{Canceled, Clock};
 use harness_records::{
-    CapturedCommand, Digest, EventBody, IdempotencyKey, Label, NoticeBody, ProfileChoice,
-    ProfileName, PromptEvidence, PromptPart, PromptRole, ProtocolError, ProviderSource, RunOutcome,
+    Digest, EventBody, IdempotencyKey, Label, NoticeBody, ProfileChoice, ProfileName, PromptPart,
+    PromptRole, ProtocolError, ProviderSource, RESULT_SCHEMA_HEADING, ResultSchema, RunOutcome,
     RunStatus, SessionId, SessionOpenParams, SessionStatus, Timestamp, TurnStartParams,
 };
 use serde::Deserialize;
@@ -37,7 +37,6 @@ use crate::{
 pub struct Queue {
     fabric: Settings,
     profile: ProfileName,
-    surface: String,
     #[serde(default)]
     home: bool,
     #[serde(default = "default_lease")]
@@ -95,7 +94,7 @@ struct Task {
     parts: Vec<(String, Label)>,
     tools: Vec<String>,
     profile: String,
-    schema: serde_json::Value,
+    schema: ResultSchema,
     ceiling: Option<Label>,
     inputs: serde_json::Value,
 }
@@ -397,6 +396,30 @@ fn request(field: &TypedField, issuer: &str, signer: &str) -> Option<Request> {
     })
 }
 
+/// The role of a prompt part labeled `label` in a run for `subject`. The
+/// worker takes no stored text as a direct command because of its author: a
+/// label names who wrote a value and not what it was written for. Text of
+/// another person or of an outside source is quoted material.
+fn role(label: &Label, subject: &str) -> PromptRole {
+    let another = label.0.integrity.iter().any(|atom| match atom {
+        IntegrityAtom::AuthoredBy { sender, .. } => sender != subject,
+        IntegrityAtom::AuthoredFor { principal, .. } => principal != subject,
+        // The marker of a control's value names the person who entered it.
+        IntegrityAtom::ExternalIngest(ExternalIngest::Channel { audience, .. })
+            if is_direct_event(atom) =>
+        {
+            audience != subject
+        }
+        IntegrityAtom::ExternalIngest(_) => true,
+        _ => false,
+    });
+    if another {
+        PromptRole::Quote
+    } else {
+        PromptRole::Context
+    }
+}
+
 // Only an explicit removal sends None. A disconnected subscription drops
 // its senders without making any assertion about ownership.
 type Updates = watch::Receiver<Option<Request>>;
@@ -471,29 +494,33 @@ impl Worker {
         format!("{PREFIX}{}:{}", Digest::of(namespace.as_bytes()), row.id).into()
     }
 
-    /// Binds only the prompt itself. The connector keeps the authenticated
-    /// event's authorship on that field and leaves generated text unvouched.
+    /// The parts of the request's prompt, each with its own label. None holds
+    /// evidence of a direct command, because the worker captures none.
     fn parts(&self, row: &Request) -> Vec<PromptPart> {
         let subject = self.engine.issuer.to_string();
         let mut parts = vec![];
-        if row.claims > 1 {
-            let mut context = row.response.clone();
-            context.0.integrity.clear();
+        let mut context = |content: String| {
+            let mut label = row.response.clone();
+            label.0.integrity.clear();
             parts.push(PromptPart {
                 role: PromptRole::Context,
-                content: "An earlier run may have acted on this request.".into(),
-                label: (!context.is_public()).then_some(context),
+                content: content.into(),
+                label: (!label.is_public()).then_some(label),
                 evidence: None,
                 data: None,
             });
+        };
+        if row.claims > 1 {
+            context("An earlier run may have acted on this request.".into());
+        }
+        if let Some(task) = &row.task {
+            context(format!("{RESULT_SCHEMA_HEADING}\n{}", task.schema.text()));
         }
         let direct = [(row.prompt.clone(), row.label.clone())];
-        for (index, (prompt, label)) in row
+        for (prompt, label) in row
             .task
             .as_ref()
             .map_or(direct.as_slice(), |task| task.parts.as_slice())
-            .iter()
-            .enumerate()
         {
             let mut label = label.clone();
             if unbounded(row) && !can_write(&row.response.0, &label.0) {
@@ -502,39 +529,11 @@ impl Worker {
                     &row.response.0.confidentiality,
                 );
             }
-            let authored = label
-                .0
-                .integrity
-                .iter()
-                .any(|a| matches!(a,IntegrityAtom::AuthoredBy{sender,..} if sender==&subject))
-                && self.grant.commands.admit(&self.queue.surface, &subject);
-            let evidence = authored.then(|| {
-                PromptEvidence::direct_command(
-                    CapturedCommand {
-                        source: "request".into(),
-                        kernel_name: "cf-harness".into(),
-                        surface: self.queue.surface.clone(),
-                        subject: subject.clone(),
-                        capture: if row.task.is_some() {
-                            format!("{}:{index}", self.key(row))
-                        } else {
-                            self.key(row).to_string()
-                        },
-                        slot_digest: Digest::of(b"requests.prompt").to_bytes(),
-                        label: label.clone(),
-                    },
-                    prompt,
-                )
-            });
             parts.push(PromptPart {
-                role: if authored {
-                    PromptRole::DirectCommand
-                } else {
-                    PromptRole::Context
-                },
+                role: role(&label, &subject),
                 content: prompt.clone().into(),
                 label: (!label.is_public()).then_some(label),
-                evidence,
+                evidence: None,
                 data: None,
             });
         }
@@ -818,7 +817,7 @@ impl Worker {
     }
 
     fn choice(&self, row: &Request) -> Result<ProfileChoice> {
-        use harness_records::{LoopTool, ProfileOwed};
+        use harness_records::{LoopTool, ProfileOwed, SchemaPlace};
         let Some(task) = &row.task else {
             return Ok(ProfileChoice::Name(self.queue.profile.clone()));
         };
@@ -875,8 +874,11 @@ impl Worker {
         profile
             .owes
             .retain(|o| !matches!(o, ProfileOwed::Result { .. }));
+        // The pattern wrote the words of the schema, so they reach the model
+        // in a part of the prompt and not with the profile's instructions.
         profile.owes.push(ProfileOwed::Result {
             schema: task.schema.clone(),
+            shown: Some(SchemaPlace::Prompt),
         });
         if !task.inputs.is_object() {
             return Err("Invalid request inputs".into());
@@ -1213,68 +1215,47 @@ impl Worker {
             client::Entity::Root,
             vec!["agentNotices".into()],
         )?;
-        let mut stream = client
-            .follow_handle(
-                &address,
-                Read {
-                    count: Some(client.limits.window),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        // Home projects a single array. Reconcile by request, keeping
-        // existing followers alive when another notice arrives or settles.
+        let mut list = client.follow_list(&address).await?;
+        // Reconcile by request, keeping existing followers alive when
+        // another notice arrives or settles.
         let mut watching = HashMap::new();
         let mut active = FuturesUnordered::new();
         loop {
-            let delivery = tokio::select! {
+            let notices = tokio::select! {
                 Some(_) = active.next(), if !active.is_empty() => continue,
-                delivery = stream.next() => delivery?,
+                // An unavailable list says nothing about its notices.
+                notices = list.next() => match notices {
+                    Err(client::ClientError::Unavailable(_)) => continue,
+                    notices => notices?,
+                },
             };
-            for edit in delivery.changes.into_values().flatten() {
-                let rows = match edit {
-                    TypedEdit::Remove(_) => vec![],
-                    TypedEdit::Update(update) if update.support.is_none() => {
-                        let Some(Value::Array(rows)) = update
-                            .fields
-                            .into_iter()
-                            .find(|field| field.field_name.as_deref() == Some("agentNotices"))
-                            .and_then(|field| field.value)
-                        else {
-                            continue;
-                        };
-                        rows
-                    }
-                    _ => continue,
+            let mut seen = HashSet::new();
+            for value in notices.into_iter().flatten() {
+                let Value::Record(record) = value else {
+                    continue;
                 };
-                let mut seen = HashSet::new();
-                for value in rows.into_iter().flatten() {
-                    let Value::Record(record) = value else {
-                        continue;
-                    };
-                    let (Some(Value::Text(queue)), Some(Value::Text(id)), Some(Value::Text(space))) =
-                        (record.get(&0), record.get(&1), record.get(&2))
-                    else {
-                        continue;
-                    };
-                    let (Ok(queue), Ok(id)) = (client::fixed(queue), client::fixed(id)) else {
-                        continue;
-                    };
-                    let key = (space.clone(), queue, id);
-                    seen.insert(key.clone());
-                    watching.entry(key).or_insert_with(|| {
-                        let space = space.clone();
-                        let (listing, listed) = watch::channel(());
-                        active.push(notice_loop(listed.clone(), move || {
-                            self.announced(space.clone(), queue, id, listed.clone())
-                        }));
-                        listing
-                    });
-                }
-                // Home can report the end of a request before the queue
-                // does. Its follower still has to stop a canceled run.
-                watching.retain(|key, _| seen.contains(key));
+                let (Some(Value::Text(queue)), Some(Value::Text(id)), Some(Value::Text(space))) =
+                    (record.get(&0), record.get(&1), record.get(&2))
+                else {
+                    continue;
+                };
+                let (Ok(queue), Ok(id)) = (client::fixed(queue), client::fixed(id)) else {
+                    continue;
+                };
+                let key = (space.clone(), queue, id);
+                seen.insert(key.clone());
+                watching.entry(key).or_insert_with(|| {
+                    let space = space.clone();
+                    let (listing, listed) = watch::channel(());
+                    active.push(notice_loop(listed.clone(), move || {
+                        self.announced(space.clone(), queue, id, listed.clone())
+                    }));
+                    listing
+                });
             }
+            // Home can report the end of a request before the queue
+            // does. Its follower still has to stop a canceled run.
+            watching.retain(|key, _| seen.contains(key));
         }
     }
 
@@ -1519,7 +1500,6 @@ pub(crate) fn serve(
             queue.clone(),
             profile.ceiling.clone(),
             Grant {
-                commands: config.surfaces.clone(),
                 any_owner: true,
                 ..Grant::default()
             },
@@ -1731,6 +1711,54 @@ mod stock_tests {
             wrapped: false,
             reason: None,
             references: Default::default(),
+        }
+    }
+
+    #[test]
+    fn run_15_a_label_makes_a_part_context_or_quoted_material() {
+        let digest = || "sha256:rye".to_string();
+        let by = |sender: &str| IntegrityAtom::AuthoredBy {
+            sender: sender.into(),
+            message_id: None,
+        };
+        let on_behalf_of = |principal: &str| IntegrityAtom::AuthoredFor {
+            principal: principal.into(),
+            delegate: "did:agent".into(),
+        };
+        let entered = |person: &str| commonfabric_core_kernel::links::direct_event(person.into());
+        let uploaded = IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
+            channel: "upload".into(),
+            audience: "did:ada".into(),
+            received_at: "2026-12-23T00:00:00Z".into(),
+            value_digest: digest(),
+        });
+        let fetched = IntegrityAtom::ExternalIngest(ExternalIngest::UrlFetch {
+            url: "https://bakery.test/rye".into(),
+            final_url: "https://bakery.test/rye".into(),
+            received_at: "2026-12-23T00:00:00Z".into(),
+            value_digest: digest(),
+        });
+        let certified = IntegrityAtom::PolicyCertified {
+            policy_id: "harness".into(),
+            enforcer: None,
+        };
+        for (integrity, expected) in [
+            (vec![], PromptRole::Context),
+            (vec![certified], PromptRole::Context),
+            (vec![by("did:ada")], PromptRole::Context),
+            (vec![by("did:ada"), entered("did:ada")], PromptRole::Context),
+            (vec![on_behalf_of("did:ada")], PromptRole::Context),
+            (vec![by("did:ben")], PromptRole::Quote),
+            (vec![by("did:ada"), entered("did:ben")], PromptRole::Quote),
+            (vec![on_behalf_of("did:ben")], PromptRole::Quote),
+            (vec![by("did:ada"), uploaded], PromptRole::Quote),
+            (vec![fetched], PromptRole::Quote),
+        ] {
+            let label = Label(commonfabric_core_kernel::Label {
+                integrity,
+                ..Default::default()
+            });
+            assert_eq!(role(&label, "did:ada"), expected, "{label:?}");
         }
     }
 

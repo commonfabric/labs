@@ -3,6 +3,7 @@
 //! until the last writer turn drains them and publishes the catalog.
 
 use super::*;
+use crate::labels::LabelPosition;
 use std::collections::VecDeque;
 
 type Id = [u8; 32];
@@ -36,6 +37,7 @@ struct Job {
     indexes: Vec<Index>,
 }
 
+#[derive(Clone)]
 struct Scan {
     dest: RelationKey,
     source: RelationKey,
@@ -143,12 +145,12 @@ impl ReleaseMigration {
 
     // The signed cutover only names generations. Each scan or dirty
     // page already committed its transformed rows with a replay step.
-    pub(crate) fn image(&self, writer: &Writer<'_>) -> Result<Vec<MigrationImage>> {
+    pub(crate) fn image(&self, db: &Database) -> Result<Vec<MigrationImage>> {
         self.jobs
             .iter()
             .map(|(key, job)| {
                 Ok(MigrationImage {
-                    payload: MigrationPayload::Digest(page_digest(writer.db(), job.schema.layout)?),
+                    payload: MigrationPayload::Digest(page_digest(db, job.schema.layout)?),
                     relation: key.relation.0,
                     layout: job.schema.layout,
                 })
@@ -199,7 +201,8 @@ impl ReleaseMigration {
     }
 
     /// Copies one primary-key page, or revisits a page changed by writers.
-    /// The caller discards the stage after any failed transaction.
+    /// A page over the frame ceiling leaves the stage where it was, so the
+    /// caller can retry with a smaller limit. Discard it after other errors.
     pub fn turn(
         &mut self,
         store: &mut Store,
@@ -228,7 +231,8 @@ impl ReleaseMigration {
             return Err(STALE);
         }
         let limit = limit.min(1024);
-        store.write_batch(|w| {
+        let scans = self.scans.clone();
+        let result = store.write_batch(|w| {
             w.write_op(|db| {
                 let (dest, ids) = if let Some(scan) = self.scans.front_mut() {
                     let src = &self.jobs[&scan.dest].sources[&scan.source];
@@ -272,8 +276,28 @@ impl ReleaseMigration {
                             db.query(sql, params![dest.lineage.0, dest.relation.0, id], |r| {
                                 Ok((r.get::<_, u32>(0)?, r.get::<_, i64>(1)?))
                             })?;
+                        let held: Vec<_> = sources
+                            .get(&dest.relation)
+                            .filter(|_| !deadlines.is_empty())
+                            .map(|row| crate::labels::row_label_positions(row).collect())
+                            .unwrap_or_default();
                         let row = transform(dest.relation, sources, &job.indexes, &mut additions)?;
                         for (class, position) in deadlines {
+                            // A removed slot takes its binding along, unless a
+                            // migration moved the label to another field.
+                            let moved = || {
+                                crate::labels::row_label_positions(&row).any(|(p, c)| {
+                                    c == class
+                                        && !matches!(p, LabelPosition::Visibility(_))
+                                        && !held.contains(&(p, c))
+                                })
+                            };
+                            let kept = job.sources.get(&dest).is_none_or(|previous| {
+                                LabelPosition::kept(position, previous, &job.schema)
+                            });
+                            if !kept && !moved() {
+                                continue;
+                            }
                             let preserved =
                                 crate::labels::row_label_positions(&row).any(|(p, c)| {
                                     c == class && (position == -1 || p.encode() == position)
@@ -317,7 +341,11 @@ impl ReleaseMigration {
                 }
                 Ok(self.scans.is_empty() && self.dirty(db, 1)?.is_none())
             })
-        })
+        });
+        if result.is_err() {
+            self.scans = scans;
+        }
+        result
     }
 
     fn dirty(&self, db: &Database, limit: u32) -> Result<Option<(RelationKey, Vec<Id>)>> {
@@ -431,6 +459,7 @@ impl ReleaseMigration {
                 }
             }
             if let Some(old) = catalog.schemas.insert(key, schema.clone()) {
+                crate::labels::retire_bindings(db, key, &old, schema)?;
                 spare(db, key, &old)?;
             }
             db.execute(
@@ -581,9 +610,28 @@ fn remove(db: &Database, catalog: &Catalog, name: &str, schema: &Schema, id: Id)
     Ok(())
 }
 
+/// What differs between the table that a space holds and the one a plan needs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LayoutChange {
+    /// A field was added or removed, or got another type or place in its value.
+    Fields,
+    /// Only the indexes changed, or the columns that serve them.
+    Indexes,
+}
+
 impl Store {
     /// Detects changes such as promoting a packed column for a new query.
     pub fn changed_release_layouts(&self, candidate: &ExecutablePlan) -> Result<Vec<RelationId>> {
+        let changes = self.layout_changes(candidate)?;
+        Ok(changes.into_iter().map(|(relation, _)| relation).collect())
+    }
+
+    /// The relations of a plan whose stored tables have another layout. A
+    /// relation without a table does not count.
+    pub fn layout_changes(
+        &self,
+        candidate: &ExecutablePlan,
+    ) -> Result<Vec<(RelationId, LayoutChange)>> {
         let mut changed = Vec::new();
         for (relation, mut schema) in Schema::derive(candidate).map_err(Error::Format)? {
             let key = RelationKey {
@@ -594,7 +642,19 @@ impl Store {
                 schema.generation = prior.generation;
                 schema.layout = prior.layout;
                 if &schema != prior {
-                    changed.push(relation);
+                    let same = schema.fields.len() == prior.fields.len()
+                        && prior.fields.iter().all(|(id, field)| {
+                            let next = schema.fields.get(id);
+                            next.is_some_and(|next| {
+                                next.same_type(field) && next.path == field.path
+                            })
+                        });
+                    let change = if same {
+                        LayoutChange::Indexes
+                    } else {
+                        LayoutChange::Fields
+                    };
+                    changed.push((relation, change));
                 }
             }
         }

@@ -263,10 +263,22 @@ CREATE TABLE search_stats (
   plan upgrade (VIEW-22). A call site that a plan upgrade adds to a
   populated space has its index filled in bounded transactions off the
   commit path, and until it is complete its searches run on the recomputing
-  evaluator (VIEW-23). A batch that changes rows and does not write their
-  entries unpublishes, in its own transaction, every text index over the
-  collections it changed. A recovery (LIFE-24) and a rewind (LIFE-87) are
-  such batches, because they write every row of the space. An unpublished
+  evaluator (VIEW-23). An upgrade keeps the index of each call site that
+  searches the same stored fields of the same relation in the same order,
+  and fills no index for it, because an index's entries depend on nothing
+  else in the plan. A weight, an option of the search, and the site's place
+  in the plan are read at the search and may change. It keeps no index over a
+  derived relation, whose rows also depend on the query that derives them.
+  The store keeps only the indexes of the plan the instance ran until the
+  upgrade, because that plan's commits wrote their entries. It fills an index again after a
+  release that writes the rows into another schema, after a change of the
+  index's format, and where the index lacks a row. A search that runs
+  without an index, because the store gave up maintaining it, still does so
+  after an upgrade that keeps its fields. A batch that changes rows and does
+  not write their entries unpublishes, in its own transaction, every text
+  index over the collections it changed. A recovery (LIFE-24) and a rewind
+  (LIFE-87) are such batches, because they write every row of the space. The
+  creation of an instance that has starting rows is one too. An unpublished
   index is filled again like a new one.
 - **SEARCH-18.** The text index has FTS5's `secure-delete` option set, so
   the `delete` command of SEARCH-16 removes a row's entries from the
@@ -458,20 +470,33 @@ export default pattern((state: PatternState<Input>) => {
   and there is one element per row, so the statistics are those of the
   collection mapped. The result's elements are the mapped ones.
 - **SEARCH-39.** A search over a `filter` of a collection reads the
-  collection's index, divided into parts, when the predicate is a
-  conjunction by `&&` of terms of two kinds: a term computed from the row
-  alone, and a comparison by `===` of a value computed from the row alone
-  with a parameter. A _parameter_ is a value that is the same for every row
-  the filter tests, such as an input, a session-scope field, or a field of
-  one row the query looked up. A row is indexed only where its terms of the
-  first kind are true, and its part is its contribution class with the
-  values its comparisons compute. The class also joins the labels of the
-  values the predicate reads, as the filtered row's existence label does
-  (VIEW-4). A search for one viewer reads the parts whose values equal the
-  parameters' (SEARCH-19). The statistics are sums over those parts, so
-  each score equals the score over the filtered collection, and the work is
-  that of SEARCH-20 and SEARCH-26 over those parts. A filter and a map
-  compose in either order, with SEARCH-38.
+  collection's index, divided into parts, when the predicate is a conjunction
+  by `&&` of terms of two kinds: a term computed from the row alone, and a
+  comparison by `===` of a value computed from the row alone with a parameter.
+  A _parameter_ is a value that is the same for every row the filter tests,
+  such as an input, a session-scope field, the viewer, or a field of one row
+  the query looked up. A row is indexed only where its terms of the first kind
+  are true, and its part is its contribution class with the values its
+  comparisons compute. The class also joins the labels of the values the
+  predicate reads, as the filtered row's existence label does (VIEW-4). A
+  search for one viewer reads the parts whose values equal the parameters'
+  (SEARCH-19). The statistics are sums over those parts, so each score equals
+  the score over the filtered collection, and the work is that of SEARCH-20 and
+  SEARCH-26 over those parts. A filter and a map compose in either order, with
+  SEARCH-38.
+  The predicate reads every row of the collection, so a strict search is
+  refused where the viewer may not read a value that decided about a row
+  outside the filter (SEARCH-13, LABEL-39). The store keeps the label classes
+  of those values with the values they were compared with, and a search reads
+  the classes that stand under its own. A term of the first kind that follows
+  a comparison in the predicate is itself a comparison, with `true`. The
+  terms then run in the order of the predicate, and a search reads and fails
+  on the rows that the predicate reads. Where a function of a row fails, the
+  store keeps that it failed, and a search whose earlier comparisons hold for
+  such a row runs on the recomputing evaluator, which gives the failure. A
+  mapped value that neither the search nor a filter reads is computed only
+  for the rows that the filter admits. Because it can fail, the class of such
+  a row also joins the labels of the values that the map reads.
 - **SEARCH-40.** A search over any other computed collection reads an
   index only when the collection is kept (LANG-83). That includes a map
   whose function follows a reference or reads another collection, a filter

@@ -58,6 +58,16 @@ struct Signature<'s, 'p> {
 }
 
 impl Signature<'_, '_> {
+    /// An optional array is one too: `concat` adds the elements of an array
+    /// that is present, and one element for any other value.
+    fn may_be_array(&self, id: TypeId) -> Check<bool> {
+        let mut ty = self.schema.ty(id)?;
+        while let TypeDef::Optional { value } = ty {
+            ty = self.schema.ty(*value)?;
+        }
+        Ok(matches!(ty, TypeDef::Array { .. }))
+    }
+
     fn matches(&mut self, id: TypeId, shape: Shape) -> Check<bool> {
         self.schema.charge(1)?;
         let ty = self.schema.ty(id)?;
@@ -66,10 +76,11 @@ impl Signature<'_, '_> {
             | (Shape::Int, TypeDef::Int)
             | (Shape::Number, TypeDef::Number)
             | (Shape::String, TypeDef::String)
+            | (Shape::Bytes, TypeDef::Bytes)
             | (Shape::Null, TypeDef::Null) => true,
             (Shape::Variable, _) => bind(&mut self.element, id) && self.schema.library_data(id)?,
-            (Shape::NonArrayVariable, ty) => {
-                !matches!(ty, TypeDef::Array { .. })
+            (Shape::NonArrayVariable, _) => {
+                !self.may_be_array(id)?
                     && bind(&mut self.element, id)
                     && self.schema.library_data(id)?
             }

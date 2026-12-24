@@ -20,6 +20,28 @@ const HEAD: &str = r#"
         for (const part of parts) sum += part.amount;
         return sum;
     }
+    function above(amounts: readonly number[], limit: number): number {
+        let count = 0;
+        for (const amount of amounts) if (amount > limit) count += 1;
+        return count;
+    }
+    function priced(parts: readonly Part[]): number {
+        let count = 0;
+        for (const part of parts) {
+            if (part.amount === 20) continue;
+            if (part.amount < 5) break;
+            count++;
+        }
+        return count;
+    }
+    function steps(n: number): number {
+        let count = 0;
+        do {
+            count++;
+            if (count > n) break;
+        } while (true);
+        return count;
+    }
     function add(list: number[], value: number): number {
         list.push(value);
         return list.length;
@@ -110,6 +132,7 @@ impl List {
             MemoPosition::default(),
         );
         let environment = reference::Environment {
+            delegate: None,
             origin: Default::default(),
             world: &world,
             clearance: &clearance,
@@ -284,6 +307,18 @@ fn cases() -> Vec<Case> {
             &["100", "101", "102", "103", "104", "105"],
         ),
         case(
+            "a loop that a jump ends",
+            "",
+            "s.items.map(r => <li>{priced(s.parts) + r.n}</li>)",
+            &["3", "4", "5", "6", "7", "8"],
+        ),
+        case(
+            "a loop of the row after a shared loop",
+            "",
+            "s.items.map(r => <li>{priced(s.parts) + steps(r.n)}</li>)",
+            &["4", "5", "6", "7", "8", "9"],
+        ),
+        case(
             "a condition in the row",
             NAMED,
             &format!("s.items.map(r => <li>{{r.n > 2 ? {USE} : -1}}</li>)"),
@@ -456,12 +491,10 @@ fn a_conditional_find_compares_each_item_with_a_shared_value() {
 }
 
 /// Counts the items of each group in a value that the rows share.
-fn counts_per_group(items: u32, body: &str) -> Vec<String> {
-    let mut list = board(
-        body,
-        "<ul>{s.groups.map(g => <li>{open.filter(r => r.n === g.n).length}</li>)}</ul>",
-        "/list/0",
-    );
+fn counts_per_group(items: u32, body: &str, count: &str) -> Vec<String> {
+    let ui = format!("<ul>{{s.groups.map(g => <li>{{{count}}}</li>)}}</ul>");
+    let mut list = board(body, &ui, "/list/0");
+    assert!(parameters(&list).is_some());
     list.fill(0, 0);
     let app = &mut list.app;
     let relation = app.relation("items");
@@ -492,8 +525,15 @@ fn counts_per_group(items: u32, body: &str) -> Vec<String> {
 
 #[test]
 fn rows_can_share_more_references_than_an_array_value_holds() {
-    let counts = counts_per_group(4100, "const open = s.items.filter(r => r.group === 0);");
-    assert_eq!(counts, ["1025"; 4]);
+    let open = "const open = s.items.filter(r => r.group === 0);";
+    let rows = "open.filter(r => r.n === g.n).length";
+    assert_eq!(counts_per_group(4100, open, rows), ["1025"; 4]);
+    // No record can hold such a list, so it stays an argument of its own.
+    let sizes = (0..70).map(|k| format!("const v{k} = s.parts.filter(p => p.id > {k}).length;"));
+    let body = format!("{open} {}", sizes.collect::<String>());
+    let sizes = (0..70).map(|k| format!("v{k}")).collect::<Vec<_>>();
+    let rows = format!("{rows} + g.n * ({})", sizes.join(" + "));
+    assert_eq!(counts_per_group(4100, &body, &rows), ["1025"; 4]);
 }
 
 #[test]
@@ -503,16 +543,13 @@ fn rows_can_share_a_value_larger_than_a_function_may_receive() {
         "const open = s.items.map(r => ({{ n: r.n, {} }}));",
         fields.join(", ")
     );
-    assert_eq!(counts_per_group(4000, &body), ["1000"; 4]);
+    let rows = "open.filter(r => r.n === g.n).length";
+    assert_eq!(counts_per_group(4000, &body, rows), ["1000"; 4]);
 }
 
 #[test]
-fn a_step_that_can_throw_removes_authorship_from_the_rows_after_it() {
-    // The check runs once, but no row would exist if it had failed.
-    for (check, kept) in [
-        ("if (all > 1000) throw new Error('large');", false),
-        ("", true),
-    ] {
+fn a_step_that_can_throw_keeps_the_authors_of_the_rows_after_it() {
+    for check in ["if (all > 1000) throw new Error('large');", ""] {
         let ui = format!(
             "<ul>{{s.items.map(r => {{
                 const all = total(s.parts);
@@ -548,7 +585,146 @@ fn a_step_that_can_throw_removes_authorship_from_the_rows_after_it() {
                 let label = list.app.labels.resolve(&value.label).unwrap();
                 !label.integrity().is_empty()
             });
-            assert_eq!(authored, kept, "{check}");
+            assert!(authored, "{check}");
         }
+    }
+}
+
+/// Every number that a row shows, in order.
+fn cells(row: &Datum) -> Vec<String> {
+    let Value::Record(fields) = &*row.value else {
+        panic!("{row:?}")
+    };
+    let text = |field: &Datum| match unwrap_present((*field.value).clone()) {
+        Value::Number(value) => f64::from_bits(value.bits()).to_string(),
+        value => panic!("{value:?}"),
+    };
+    fields.values().map(text).collect()
+}
+
+/// Shows `body` once for each number `k` below `count`, through a fixed list.
+fn each(count: usize, body: &str) -> String {
+    let numbers = (0..count).map(|k| k.to_string()).collect::<Vec<_>>();
+    format!("{{[{}].map(k => {body})}}", numbers.join(", "))
+}
+
+/// The parameters of the function that makes the rows, and how many of them
+/// are values that the rows share. `None` if the rows share nothing.
+fn parameters(list: &List) -> Option<(usize, usize)> {
+    let plan = &list.app.plan;
+    plan.queries[&list.query].nodes.iter().find_map(|node| {
+        let Operator::Project {
+            function,
+            arguments,
+            ..
+        } = &node.operator
+        else {
+            return None;
+        };
+        let (_, shared) = QueryArgument::split_shared(arguments);
+        let function = &plan.functions[function.0 as usize];
+        (!shared.is_empty()).then_some((function.body.parameters.len(), shared.len()))
+    })
+}
+
+const AMOUNTS: &str = "const amounts = s.parts.map(p => p.amount);";
+
+#[test]
+fn a_row_can_use_any_number_of_shared_values() {
+    // A function has at most 64 parameters. Two are the parts and the row.
+    for count in [62, 63, 200] {
+        let shown = each(count, "<i>{above(amounts, 10 * k) + r.n}</i>");
+        let ui = format!("<ul>{{s.items.map(r => <li>{shown}</li>)}}</ul>");
+        let per_rows = [1, 30].map(|parts| {
+            let filled = |items| {
+                let mut list = board(AMOUNTS, &ui, "/list/0");
+                assert_eq!(parameters(&list), Some((64, 62)), "{count}");
+                list.fill(items, parts);
+                list
+            };
+            let mut list = filled(8);
+            list.assert_matches_reference();
+            for (n, row) in list.rows().iter().enumerate() {
+                let above = |k| (usize::from(parts) - 1).saturating_sub(k);
+                let expected = (0..count).map(|k| (above(k) + n).to_string());
+                assert_eq!(cells(row), expected.collect::<Vec<_>>(), "{count} {parts}");
+            }
+            filled(24).fuel() - list.fuel()
+        });
+        assert_eq!(per_rows[0], per_rows[1], "{count}");
+    }
+}
+
+#[test]
+fn every_kind_of_shared_value_reaches_a_row_beside_many_others() {
+    // Each entry of a fixed list is `k` here, and `n` counts the rows.
+    type Expected = fn(i64, i64) -> i64;
+    let cases: [(&str, &str, Expected); 3] = [
+        (
+            "rows that a condition reads",
+            "const part = s.parts.find(p => p.id === k);
+            return <i>{r.n > 0 ? part?.amount ?? 0 : -1}</i>;",
+            |n, k| match (n, k) {
+                (0, _) => -1,
+                (_, 5..) => 0,
+                _ => 10 * k,
+            },
+        ),
+        (
+            "lists",
+            "const ids = s.parts.map(p => p.id + k);
+            return <i>{above(ids, r.n)}</i>;",
+            |n, k| (4 - n + k).min(5),
+        ),
+        (
+            "variables",
+            "let sum = total(s.parts) + k;
+            return <i>{sum + r.n}</i>;",
+            |n, k| 100 + k + n,
+        ),
+    ];
+    for (name, body, expected) in cases {
+        let shown = each(63, &format!("{{ {body} }}"));
+        let ui = format!("<ul>{{s.items.map(r => <li>{shown}</li>)}}</ul>");
+        let mut list = board("", &ui, "/list/0");
+        assert_eq!(parameters(&list), Some((64, 62)), "{name}");
+        list.fill(3, 5);
+        list.assert_matches_reference();
+        for (n, row) in (0..).zip(&list.rows()) {
+            let expected = (0..63).map(|k| expected(n, k).to_string());
+            assert_eq!(cells(row), expected.collect::<Vec<_>>(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_private_value_stays_private_beside_many_others() {
+    let shown = each(63, "<i>{s.parts.find(p => p.id === k)?.amount ?? 0}</i>");
+    let ui = format!("<ul>{{s.items.map(r => <li>{shown}</li>)}}</ul>");
+    let mut list = board("", &ui, "/list/0");
+    assert_eq!(parameters(&list), Some((64, 62)));
+    list.fill(2, 63);
+    let public = list.app.labels.public();
+    let private = Label {
+        confidentiality: vec![vec![Atom::User("alice".into())]],
+        integrity: vec![],
+    };
+    let private = list.app.labels.intern(private).unwrap();
+    let parts = list.app.relation("parts");
+    let amount = list.app.field(parts, "amount");
+    // Only the last value is private. The first stored part has its amount.
+    let mut rows = list.app.world.rows.iter_mut();
+    let (_, row) = rows.find(|(key, _)| key.relation == parts).unwrap();
+    row.fields.get_mut(&amount).unwrap().label = private.clone();
+    list.assert_matches_reference();
+    for row in list.rows() {
+        let Value::Record(fields) = &*row.value else {
+            panic!("{row:?}")
+        };
+        // The rows receive the last two values in one record, which has the
+        // label of everything that was read for it.
+        let labels = fields.values().map(|field| &field.label);
+        let expected = (0..63).map(|k| if k < 61 { &public } else { &private });
+        assert!(labels.eq(expected), "{fields:?}");
     }
 }

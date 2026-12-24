@@ -287,6 +287,14 @@ sends and retries. Disconnecting expires unanswered sends. Replies retained
 during recovery can settle after recovery, and a `plan-changed` outcome can
 still reload mounted views in the same space.
 
+While it is open, a page sends at most `EVENT_WINDOW` events ahead of what the
+server has read (CLIENT-136). A reply to an event shows that the server has read
+all events sent before it. Later events wait. With `recoverEvents`, the
+transport keeps a journal and applies the limit itself, so the host hands it
+every event at once. When the page closes, `RowSession` sends more of the
+waiting events first. `boot/browser.ts` sends the events it saved before a
+reload without this limit.
+
 Queued deliveries and deferred frames share a limit of 256 messages and a
 default byte budget of two maximum-size CRAB frames. Set
 `maxQueuedDeliveryBytes` to change the byte budget. Overflow closes the session
@@ -464,8 +472,10 @@ buffers changes.
 During IME composition the renderer suppresses editing and submit events,
 including `cf-submit`, `keydown`, `keypress`, `cf-keydown`, and `cf-keypress`.
 It keeps the latest core value write for each composing control's destination
-and applies it on `compositionend`. The optional `onDeferredIssue` callback
-receives sink violations from these deferred writes.
+and applies it on `compositionend`. A value from the server also waits while the
+server has yet to answer an edit of the same text control, because it can be
+older than the text that the control shows. The optional `onDeferredIssue`
+callback receives sink violations from these deferred writes.
 
 `ComponentBindingRegistry` can bind component properties and supply handles and
 scalar payload fields. Its optional `readPayload` receives the detail field name

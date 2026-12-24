@@ -1,11 +1,12 @@
 //! Bootstrap library operation IDs, type signatures, and entry points.
 
 use crate::{
-    Fuel,
+    Fuel, bytes,
     collections::{self, ArrayOp, Data, Error, ProfileCollection},
     markdown,
     numeric::{self, Approximation, Predicate, Unary},
     text::Text,
+    time_zone,
     value::ScalarValue,
 };
 
@@ -29,6 +30,7 @@ pub enum Shape {
     Int,
     Number,
     String,
+    Bytes,
     Null,
     ScalarVariable,
     NonArrayVariable,
@@ -173,6 +175,37 @@ impl BootstrapLibraryOp {
     /// handler can use it, and the browser does not predict that handler.
     pub fn server_only(id: u32) -> bool {
         id == Self::HtmlToMarkdown as u32
+    }
+
+    /// For an operation that only chooses and orders the elements of an array,
+    /// the position of the first argument after the array that is an element or
+    /// holds some. The arguments before it are numbers. The list holds the
+    /// operations that the compiler emits for texts. An element that another
+    /// such operation gives back is a new value without an author.
+    pub fn elements_from(id: u32) -> Option<usize> {
+        let ops = [
+            (Self::ArrayConcat, 1),
+            (Self::ArrayToSorted, 1),
+            (Self::ArrayAt, 2),
+            (Self::ArrayWith, 2),
+            (Self::ArrayToSpliced, 3),
+        ];
+        let op = ops.into_iter().find(|(op, _)| *op as u32 == id);
+        op.map(|(_, from)| from)
+    }
+
+    /// Runs an operation of [`Self::elements_from`] on numbers that stand for
+    /// the elements. It gives the same choice for them. Only `ArrayToSorted`
+    /// needs the elements themselves, and gives their positions.
+    pub fn choose(id: u32, mut args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
+        match args.as_mut_slice() {
+            [array] if id == Self::ArrayToSorted as u32 => {
+                collections::sorted_positions(std::mem::replace(array, Data::Null), fuel)
+            }
+            _ => operation(id)
+                .ok_or(Error::UnknownOperation)?
+                .run(args, None, fuel),
+        }
     }
 }
 
@@ -363,8 +396,27 @@ profile! {
     106 => RecordEntries [HOMOGENEOUS_RECORD] [] None, Array(&Record(&[String, ITEM])), None,
         Execute::Direct(|args, fuel| entries(ProfileCollection::Record("Object.entries"), args, fuel));
     107 => RecordAssign [RECORD] [] Some(RECORD), RECORD, None, Execute::Collection(ProfileCollection::Record("Object.assign"));
+    108 => BytesFromBase64 [String, Bool] [] None, Bytes, None, Execute::Direct(bytes::from_base64);
+    109 => BytesFromHex [String] [] None, Bytes, None, Execute::Direct(bytes::from_hex);
+    110 => BytesToBase64 [Bytes, Bool, Bool] [] None, String, None, Execute::Direct(bytes::to_base64);
+    111 => BytesToHex [Bytes] [] None, String, None, Execute::Direct(bytes::to_hex);
+    112 => BytesFromText [String] [] None, Bytes, None, Execute::Direct(bytes::encode);
+    113 => BytesToText [Bytes, Bool, Bool] [] None, String, None, Execute::Direct(bytes::decode);
     114 => HtmlToMarkdown [String] [] None, String, None,
         Execute::Direct(|args, fuel| Ok(string_value(markdown::from_html(&text(&args, 0)?, fuel)?)));
+    115 => BytesSha256 [Bytes] [] None, Bytes, None, Execute::Direct(bytes::sha256);
+    116 => TimeZoneName [String] [] None, OPTIONAL_STRING, None,
+        Execute::Direct(|args, fuel| Ok(time_zone::identifier(&text(&args, 0)?, fuel)?
+            .map_or(collections::UNDEFINED, |name| Data::text(&name))));
+    117 => TimeZoneOffset [String, Number] [] None, Optional(&Number), None,
+        Execute::Direct(|args, fuel| Ok(time_zone::offset(&text(&args, 0)?, number(&args, 1)?, fuel)?
+            .map_or(collections::UNDEFINED, |seconds| Data::number(seconds as f64))));
+    118 => TimeZoneInstant [String, Number, Bool] [] None, Optional(&Number), None,
+        Execute::Direct(|args, fuel| {
+            let start = *scalar(&args, 2)? == ScalarValue::Bool(true);
+            Ok(time_zone::instant(&text(&args, 0)?, number(&args, 1)?, start, fuel)?
+                .map_or(collections::UNDEFINED, Data::number))
+        });
 }
 
 /// Looks up an operation by its portable profile ID.

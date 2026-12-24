@@ -344,9 +344,9 @@ export type NetworkPosture = { "posture": "none" } | {
   "posture": "constrained";
 } | { "posture": "general" };
 
-export type ProfileOwed = { "result": { "schema": unknown } } | {
-  "receipt": { "name": string };
-};
+export type ProfileOwed = {
+  "result": { "schema": unknown; "shown"?: SchemaPlace | null };
+} | { "receipt": { "name": string } };
 
 export type ProviderEntry = {
   "default_label"?: Label | null;
@@ -430,6 +430,7 @@ export type IntegrityAtom =
   | { "external_ingest": ExternalIngest }
   | { "runtime_image": { "image_hash": string } }
   | { "represents_principal": { "subject": string } }
+  | { "authored_for": { "delegate": string; "principal": string } }
   | { "prompt_slot_influence": PromptSlotInfluence };
 
 export type SessionOpened = { "profile"?: ProfileName | null };
@@ -523,6 +524,8 @@ export type EventKind =
   | "usage";
 
 export type CostLimit = { "amount": number; "currency": string };
+
+export type SchemaPlace = "instructions" | "prompt";
 
 export type Destination = { "kind": "open-internet" } | {
   "kind": "tool-endpoint";

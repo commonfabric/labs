@@ -18,7 +18,9 @@
 //! little-endian length and then that many bytes. Towards the host a frame
 //! is one CRAB v1 message. Towards the router it is a [`HostMsg`]: a CRAB
 //! message, or a refusal of the whole stream, which is the stream's last
-//! frame. The layout is the one `cf-crab-wire`'s `link` module defines on
+//! frame. A CRAB `closing` with the reason `authority` is also a last frame:
+//! a delegation of the session is revoked, so the client's whole session is
+//! over. The layout is the one `cf-crab-wire`'s `link` module defines on
 //! the router.
 
 use std::{
@@ -29,6 +31,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 
+use commonfabric_core_abi::peer;
 use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_protocol::session::{ClientKind, CoreSupport};
 use commonfabric_core_store::events::PrincipalId;
@@ -742,6 +745,25 @@ impl StreamOpenHeader {
         }
     }
 
+    /// This session's evidence as this server forwards it to another
+    /// (XSPACE-17), if it has any. The caller has checked the binding proof
+    /// against `authority`.
+    pub(crate) fn forwarded(&self, authority: &str) -> Option<peer::ForwardedSession> {
+        let binding = self.binding.as_ref()?;
+        Some(peer::ForwardedSession {
+            principal: self.principal.0,
+            binding: peer::Binding {
+                slot: binding.slot,
+                anchor: binding.anchor,
+                render_validity_ms: binding.render_validity_ms,
+                public_key: binding.public_key.to_vec(),
+            },
+            binding_proof: self.extensions.get(&EXTENSION_BINDING_PROOF)?.clone(),
+            delegation: self.extensions.get(&EXTENSION_DELEGATION).cloned(),
+            authority: authority.to_owned(),
+        })
+    }
+
     /// The server that the client signed its `open` to, where the binding
     /// proof is an `OPN1` proof. It is the identity the router's `challenge`
     /// named. The caller has checked the proof, and the router checked that
@@ -1181,10 +1203,11 @@ pub trait InterconnectGate: Send + Sync + 'static {
     fn admit_local(&self, space: &str) -> Result<WritePermit, GateRefusal>;
 
     /// Changes whenever the gate's answer or [`space_location`](Self::space_location)
-    /// for `space` may have changed, so an idle stream is refused and deferred
-    /// local work re-checks promptly. Implementations that override
-    /// `space_location` must signal `changes(space)` whenever its value
-    /// changes. Its sender lives as long as the gate.
+    /// for `space` may have changed, so an idle stream is refused, deferred
+    /// local work re-checks promptly and views of `space` follow its move.
+    /// Implementations that override `space_location` must signal
+    /// `changes(space)` whenever its value changes. Its sender lives as long as
+    /// the gate.
     fn changes(&self, space: &str) -> watch::Receiver<()>;
 
     /// Resolves once no admitted write to `space` is outstanding. It means
@@ -1212,6 +1235,11 @@ pub trait InterconnectGate: Send + Sync + 'static {
     ///   space, allowing deferred local work to stop waiting after
     ///   [`admit_local`](Self::admit_local) returns
     ///   [`GateRefusal::GateClosed`] with `current: None`.
+    ///
+    /// When a space leaves this host, this must return its new location before
+    /// the gate forgets the space. With [`SpaceLocation::Unknown`], readers on
+    /// other servers are refused as if the space did not exist, and hide its
+    /// values for at least a [`LEASE`](crate::peer_protocol::consumer::LEASE).
     fn space_location(&self, space: &str) -> SpaceLocation {
         if self.known_remote(space) {
             SpaceLocation::Elsewhere
@@ -1753,7 +1781,9 @@ impl SpaceControl {
     /// Only for a space that is not open: one never opened, or
     /// [evicted](Self::evict_space). The next request the gate admits
     /// opens it from `root`, recovering it first if it had effects still to
-    /// deliver. Mounting a space at the root it has already is a no-op.
+    /// deliver. A mount reads the revocations in the space's files and ends
+    /// each session whose delegation they revoke. At the root the space has
+    /// already, a mount does nothing else.
     pub async fn mount_space(&self, space: &str, root: PathBuf) -> crate::HostResult<()> {
         let (directory, id) = self.resolve(space)?;
         directory.mount(id, &root).await

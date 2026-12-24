@@ -382,9 +382,8 @@ impl<'p> Machine<'p, '_, '_> {
             Operator::Sort { from, compare } => {
                 let input = rows(from)?;
                 self.reserve_query_values(input.len(), 256)?;
-                let mut ordered = self.sort(input, *compare, &[], calls, false, |_, row| {
-                    Ok(row.record.clone())
-                })?;
+                let mut ordered =
+                    self.sort(input, *compare, &[], calls, |row| row.record.clone())?;
                 for (index, row) in ordered.iter_mut().enumerate() {
                     row.order = self.query_order(QueryOrder::Ordinal(index as u64))?;
                 }
@@ -462,10 +461,7 @@ impl<'p> Machine<'p, '_, '_> {
             }
             Operator::Input { input, arguments } if arguments.is_empty() => {
                 let binding = self.plan.inputs.get(input).ok_or(RunFault::InvalidPlan)?;
-                if !matches!(
-                    self.plan.types.get(binding.ty.0 as usize),
-                    Some(TypeDef::Array { .. })
-                ) {
+                if !self.plan.is_list(binding.ty) {
                     return Err(RunFault::PolicyUnavailable.into());
                 }
                 let value = self
@@ -476,6 +472,11 @@ impl<'p> Machine<'p, '_, '_> {
                     .ok_or(RunFault::PolicyUnavailable)?;
                 self.use_read_label(&value.label)?;
                 self.check_integrity(binding.requires_integrity, &value.label)?;
+                let value = match &*value.value {
+                    Value::Undefined => return Ok(vec![]),
+                    Value::Some(value) => value,
+                    _ => value,
+                };
                 let mut site = [0; 32];
                 site[..4].copy_from_slice(&input.0.to_le_bytes());
                 self.array_query_rows(value, SiteId(site))
@@ -1012,7 +1013,6 @@ impl<'p> Machine<'p, '_, '_> {
             function,
             arguments.into_iter().map(Slot::immutable).collect(),
             calls,
-            false,
         )?;
         let result = self.freeze(result, 0)?;
         self.operands = None;
@@ -1358,7 +1358,7 @@ impl<'p> Machine<'p, '_, '_> {
                 .cloned()
                 .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
             self.check_field_integrity(&definition.ty, &value.label)?;
-            value.label = self.labels.observe(&value.label, declared)?;
+            value.label = self.labels.declare(&value.label, declared)?;
             fields.insert(field.0, value);
         }
         let label = self.operation_label()?;

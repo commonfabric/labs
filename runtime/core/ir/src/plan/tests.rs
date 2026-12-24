@@ -3,6 +3,9 @@ use commonfabric_core_oplib::{Fault, Fuel, collections::Error};
 use super::*;
 
 mod golden;
+mod operands;
+#[cfg(not(target_arch = "wasm32"))]
+mod search;
 mod wire;
 
 const ROW: TypeId = TypeId(7);
@@ -1048,6 +1051,99 @@ fn an_instance_is_found_at_any_depth_of_a_type() {
     assert!(!plan.holds_instance(ADDED, None));
 }
 
+// DATA-32. A creating handler can write only values that hold no reference.
+#[test]
+fn a_type_is_data_unless_it_holds_a_reference_at_some_depth() {
+    type Wrap = fn(TypeId) -> TypeDef;
+    let wrappers: [Wrap; 7] = [
+        |ty| TypeDef::Record {
+            fields: PlanTable::from([(0, typed(3)), (1, typed(ty.0))]),
+        },
+        |element| TypeDef::Array { element },
+        |element| TypeDef::Set { element },
+        |value| TypeDef::Optional { value },
+        |key| TypeDef::Map {
+            key,
+            value: TypeId(3),
+        },
+        |value| TypeDef::Map {
+            key: TypeId(3),
+            value,
+        },
+        |ty| TypeDef::Union {
+            cases: PlanTable::from([(0, TypeId(3)), (1, ty)]),
+        },
+    ];
+    for (i, wrap) in wrappers.into_iter().enumerate() {
+        let mut plan = generated_plan(0).executable;
+        plan.types.extend([
+            TypeDef::String,
+            wrap(ADDED),
+            instance_type(1),
+            wrap(TypeId(14)),
+        ]);
+        assert!(plan.is_data(TypeId(13)), "{i}");
+        assert!(!plan.is_data(TypeId(15)), "{i}");
+    }
+
+    for (scalar, data) in [
+        (TypeDef::Decimal { scale: 2 }, true),
+        (TypeDef::Time, true),
+        (TypeDef::Date, true),
+        (TypeDef::Null, true),
+        (TypeDef::Blob, false),
+        (TypeDef::Opaque, false),
+    ] {
+        let mut plan = generated_plan(0).executable;
+        plan.types.push(scalar.clone());
+        assert_eq!(plan.is_data(ADDED), data, "{scalar:?}");
+    }
+
+    // A type can contain itself, and an unknown type is not data.
+    let mut plan = generated_plan(0).executable;
+    plan.types.push(TypeDef::Array { element: ADDED });
+    assert!(plan.is_data(ADDED));
+    assert!(!plan.is_data(TypeId(99)));
+}
+
+// DATA-32, LANG-59. An instance keeps a list that has a default. It takes any
+// other list as a reference to the rows of a collection.
+#[test]
+fn a_list_input_names_the_row_type_of_its_collection() {
+    let mut plan = generated_plan(0).executable;
+    let (rows, collection) = (TypeId(13), TypeId(14));
+    plan.types.extend([
+        TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ROW },
+        },
+        TypeDef::Array { element: ADDED },
+        TypeDef::Reference {
+            kind: RefKind::Collection { row_type: ROW },
+        },
+        TypeDef::Array {
+            element: collection,
+        },
+    ]);
+    assert_eq!(plan.row_list(rows), Some(ROW));
+    assert_eq!(plan.row_list(collection), Some(ROW));
+    for other in [ADDED, TypeId(15), ROW, TypeId(99)] {
+        assert_eq!(plan.row_list(other), None, "{other:?}");
+    }
+
+    let input = *plan.inputs.keys().next().unwrap();
+    let mut list = |ty, default| {
+        let slot = plan.inputs.get_mut(&input).unwrap();
+        slot.ty = ty;
+        slot.default = default;
+        plan.list_input(input)
+    };
+    assert_eq!(list(rows, Some(ConstantId(0))), Some(ROW));
+    assert_eq!(list(rows, None), None);
+    assert_eq!(list(collection, None), Some(ROW));
+    assert_eq!(list(ROW, None), None);
+    assert_eq!(plan.list_input(InputId(99)), None);
+}
+
 /// A plan that reads one member of an instance only through a window.
 fn windowed() -> ExecutablePlan {
     let mut plan = generated_plan(0).executable;
@@ -1103,9 +1199,10 @@ fn a_member_read_another_way_needs_more_than_its_window() {
         assert!(window_only(&plan), "{i}");
     }
 
-    let complete: [Change; 5] = [
+    let complete: [Change; 6] = [
         |plan| read_member(plan, LibraryOpId::MEMBER_VALUE, 0),
         |plan| read_member(plan, LibraryOpId::MEMBER_UNAVAILABLE, 0),
+        |plan| read_member(plan, LibraryOpId::MEMBER_SYNCING, 0),
         |plan| {
             let query = plan.queries.get_mut(&QUERY).unwrap();
             query.nodes[0].operator = Operator::Input {
@@ -1286,7 +1383,7 @@ fn a_function_reads_nothing_only_if_every_part_of_its_summary_is_empty() {
 
 #[test]
 fn member_operations_name_their_kind_contract_and_field() {
-    for kind in LibraryOpId::MEMBER_VALUE..=LibraryOpId::MEMBER_WINDOW {
+    for kind in LibraryOpId::MEMBER_VALUE..=LibraryOpId::MEMBER_SYNCING {
         let operation = LibraryOpId::member(kind, TypeId(3), ExportFieldId(4095)).unwrap();
         assert_eq!(
             operation.member_parts(),
@@ -1294,7 +1391,7 @@ fn member_operations_name_their_kind_contract_and_field() {
         );
     }
     for (kind, interface, field) in [
-        (LibraryOpId::MEMBER_WINDOW + 1, 0, 0),
+        (LibraryOpId::MEMBER_SYNCING + 1, 0, 0),
         (LibraryOpId::MEMBER_WINDOW, 4096, 0),
         (LibraryOpId::MEMBER_WINDOW, 0, 4096),
     ] {
@@ -1912,6 +2009,69 @@ fn t_life_15_succession_rejects_noncanonical_frames() {
     );
 }
 
+#[test]
+fn direct_authorship_implies_writing_for_the_same_principal_and_nothing_else() {
+    let atom = |kind, value| PolicyAtom {
+        kind,
+        parameters: vec![AtomParameter::Context { value }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let direct = atom(atom_kind::AUTHORED_BY, ContextValue::Principal);
+    let either = atom(atom_kind::AUTHORED_FOR, ContextValue::Principal);
+    assert!(direct.implies(&direct));
+    assert!(either.implies(&either));
+    assert!(direct.implies(&either));
+    assert!(!either.implies(&direct));
+
+    let represents = atom(atom_kind::REPRESENTS_PRINCIPAL, ContextValue::Principal);
+    assert!(!direct.implies(&represents));
+    assert!(!represents.implies(&either));
+    let other = PolicyAtom {
+        parameters: vec![AtomParameter::Int { value: 1 }],
+        ..either.clone()
+    };
+    assert!(!direct.implies(&other));
+}
+
+#[test]
+fn a_policy_names_its_sole_handler_beside_its_write_conditions() {
+    let atom = |kind, value| PolicyAtom {
+        kind,
+        parameters: vec![AtomParameter::Int { value }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let policy = |atoms: &[PolicyAtom]| PolicyDef {
+        integrity: IntegrityExpr::None,
+        confidentiality: Confidentiality {
+            clauses: Default::default(),
+        },
+        authorship: None,
+        represented_principal: None,
+        authorized_writers: Some(Confidentiality {
+            clauses: atoms
+                .iter()
+                .map(|atom| PolicyClause {
+                    alternatives: [atom.clone()].into(),
+                })
+                .collect(),
+        }),
+    };
+    let first = atom(atom_kind::HANDLER, 1);
+    let owner = atom(atom_kind::OWNER_PRINCIPAL, 0);
+    let one = policy(&[first.clone(), owner.clone()]);
+    assert_eq!(one.sole_handler(), Some(HandlerId(1)));
+    assert!(one.has_write_conditions());
+    assert_eq!(one.condition(atom_kind::OWNER_PRINCIPAL), Some(&owner));
+    assert_eq!(one.condition(atom_kind::UI_ACTION), None);
+
+    let two = policy(&[first, atom(atom_kind::HANDLER, 2)]);
+    assert_eq!(two.sole_handler(), None);
+    assert!(!two.has_write_conditions());
+    assert_eq!(policy(&[]).sole_handler(), None);
+}
+
 /// A plan whose last constant is the shape of
 /// `{ kind: "a"; list?: number[]; mark?: true } | { kind: "b"; "é.": [string, "x" | "y"] }`.
 fn json_plan() -> (ExecutablePlan, ConstantId) {
@@ -2148,6 +2308,67 @@ fn json_keeps_the_place_of_an_absent_element() {
         json_refusal(&plan, shape, "[null]"),
         "JSON.parse at [0]: expected a number, found null"
     );
+}
+
+#[test]
+fn json_keeps_the_text_of_an_unknown_value() {
+    let record = |types: &[u32]| TypeDef::Record {
+        fields: (0..).zip(types.iter().map(|&ty| typed(ty))).collect(),
+    };
+    let shape = ConstantId;
+    let named = |name: &str, id| JsonField {
+        name: name.into(),
+        shape: shape(id),
+    };
+    let (plan, page) = json_shapes(
+        vec![
+            TypeDef::Opaque,
+            TypeDef::String,
+            TypeDef::Array { element: TypeId(0) },
+            record(&[1, 0]),
+            record(&[2, 3]),
+        ],
+        vec![
+            (0, JsonShape::Scalar),
+            (1, JsonShape::Scalar),
+            (2, JsonShape::Array { element: shape(0) }),
+            (
+                3,
+                JsonShape::Tuple {
+                    elements: vec![shape(1), shape(0)],
+                },
+            ),
+            (
+                4,
+                JsonShape::Record {
+                    fields: vec![named("items", 2), named("pair", 3)],
+                },
+            ),
+        ],
+    );
+    let item = |text: &str| Bytes(text.as_bytes().to_vec());
+    let mut fuel = Fuel::new(1_000_000);
+    let source = r#"{"pair":["x",{"b":1.50,"a":[null]}],"other":1,"items":[7," y "]}"#;
+    let value = plan.parse_json(page, &source.into(), &mut fuel).unwrap();
+    assert_eq!(
+        plan.stringify_json(page, value.clone(), &mut fuel),
+        Ok(r#"{"items":[7," y "],"pair":["x",{"a":[null],"b":1.5}]}"#.into())
+    );
+    // An item is read again with the same rules.
+    assert_eq!(plan.decode_json(page, &item(source), &mut fuel), Ok(value));
+    let Err(JsonError::Refused(message)) = plan.decode_json(page, &item("[]"), &mut fuel) else {
+        panic!("expected a refusal")
+    };
+    let expected = "decode: expected an object, found an array";
+    assert_eq!(message, expected.into());
+    // No JSON text gave these values.
+    for text in [b"{".to_vec(), vec![0xff]] {
+        let value = Literal::Opaque { value: Bytes(text) };
+        assert_eq!(
+            plan.stringify_json(shape(0), value, &mut fuel),
+            Err(Error::InvalidOperands)
+        );
+    }
 }
 
 #[test]
@@ -2962,4 +3183,16 @@ fn only_a_module_policy_atom_refers_to_a_module() {
     let mut short = atom;
     short.parameters.pop();
     assert_eq!(short.module_reference(), None);
+}
+
+#[test]
+fn only_the_date_and_a_time_bucket_have_a_period() {
+    let bucket = |seconds| ViewInput::TimeBucket { seconds };
+    assert_eq!(ViewInput::CurrentDate.period(), Some(86_400));
+    assert_eq!(bucket(3600).period(), Some(3600));
+    // The verifier refuses this bucket. Without a length it never ends.
+    assert_eq!(bucket(0).period(), None);
+    assert_eq!(ViewInput::Viewer.period(), None);
+    let expiry = ViewInput::NextExpiry { relation: RELATION };
+    assert_eq!(expiry.period(), None);
 }

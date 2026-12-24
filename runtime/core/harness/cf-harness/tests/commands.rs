@@ -619,7 +619,8 @@ fn t_run_15_describe_lists_what_the_harness_has_and_sends_nothing() {
     let schema = json!({ "type": "object", "required": ["flavor"] });
     let mut helper = world.profile.clone();
     helper.owes = vec![harness_records::ProfileOwed::Result {
-        schema: schema.clone(),
+        schema: schema.clone().into(),
+        shown: None,
     }];
     helper.limits.model_requests = 3;
     let mut parent = world.profile.clone();

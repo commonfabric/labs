@@ -5,7 +5,9 @@ import {
   bindWasmCore,
   type Bytes,
   type Change,
+  changedReview,
   type Clock,
+  componentBindings,
   type CoreBridge,
   type CoreEntry,
   type CoreReply,
@@ -13,6 +15,7 @@ import {
   decodeServerMessage,
   encodeMessage,
   encodeSignedGestureEvidence,
+  type EventArgument,
   type EventMessage,
   type EventOutcome,
   type FirstMessage,
@@ -35,6 +38,7 @@ import {
   type UnsubscribeTarget,
 } from "../src/mod.ts";
 import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
+import { EVENT_WINDOW } from "../src/host/pending-events.ts";
 import { baselineMode, readEnvelope } from "../src/protocol/binary.ts";
 import { editorCodec } from "../src/boot/editors.ts";
 import {
@@ -251,13 +255,16 @@ function fixture(
       | "shutdownTimeoutMs"
       | "releaseCore"
       | "onLoadingChange"
+      | "onSubscriptionRefused"
       | "onTick"
       | "confirmReview"
+      | "recoverEvents"
     >
     & {
       callerOwnedCore?: boolean;
       paired?: boolean;
       pendingDisplay?: boolean;
+      editor?: boolean;
       prepare?: boolean | "error" | "stall";
       commit?: CoreBridge["submit"];
     },
@@ -268,6 +275,7 @@ function fixture(
     onLoadingChange,
     paired,
     pendingDisplay,
+    editor,
     prepare,
     commit,
     ...limits
@@ -287,8 +295,11 @@ function fixture(
   const batches = new Map<number, RenderBatch>();
   const gestures: SubmitResult[] = [];
   const submissions: string[] = [];
+  const overtaken: unknown[] = [];
   const committedReply = Promise.withResolvers<void>();
   let nextBatch = 0;
+  let deadlineMs: number | undefined;
+  let typing = false;
   let changes: Change[] = [];
   let templates = [...initialTemplates];
   if (pendingDisplay) {
@@ -307,6 +318,30 @@ function fixture(
         children: [button, output],
       }, [{ kind: "Text" }]),
       constants: new Map([[0, "choice"], [1, "pending"]]),
+    };
+  }
+  if (editor) {
+    const edit = {
+      ...binding(),
+      arguments: new Map<number, EventArgument>([
+        [0, { kind: "Payload", name: "value" }],
+      ]),
+    };
+    templates[0] = {
+      ...templates[0]!,
+      definition: template({
+        kind: "Fragment",
+        children: [
+          {
+            kind: "Component",
+            component: "cf-input",
+            children: [],
+            properties: new Map([["value", { kind: "Hole", hole: 0 }]]),
+            events: new Map([["cf-input", edit]]),
+          },
+          element("button", [], [], [["click", binding()]]),
+        ],
+      }, [{ kind: "ComponentProperty", property: "value" }]),
     };
   }
   if (options?.confirmReview) {
@@ -338,6 +373,7 @@ function fixture(
   }
   let heldPlanHashes = [oldHash];
   let releases = 0;
+  const resumed = new Map<number, Bytes>();
   let onDeliver = (_message: KnownServerMessage): CoreReply => success();
   let onSessionUnsubscribe = (): CoreReply => success();
   let onTick = (): void => {};
@@ -358,9 +394,11 @@ function fixture(
   }
 
   const codec: HostCoreCodec = {
-    encodeGesture(gesture) {
+    encodeGesture(gesture, behind = 0) {
+      overtaken.push(behind);
       const writer = new FrameWriter();
       writer.text(gesture.eventType);
+      writer.u32(behind);
       return writer.finish();
     },
     decodeSubmit: decodeBatch,
@@ -374,7 +412,17 @@ function fixture(
 
   const core: CoreBridge = {
     deliver(bytes) {
-      if (readEnvelope(bytes).kind === 0x47) return success();
+      if (readEnvelope(bytes).kind === 0x47) {
+        const writer = new FrameWriter();
+        writer.u8(0);
+        if (!resumed.size) return writer.finish();
+        writer.u32(resumed.size);
+        for (const [subId, values] of resumed) {
+          writer.u32(subId);
+          writer.blob(values);
+        }
+        return writer.finish();
+      }
       const message = decodeServerMessage(bytes);
       if (message.kind === "unknown") throw new Error("Unexpected delivery");
       deliveries.push(message);
@@ -386,7 +434,10 @@ function fixture(
       times.push({ entry: "submit", now });
       const reader = new FrameReader(bytes);
       const eventType = reader.text();
-      if (eventType !== "click") throw new Error("Unexpected gesture");
+      if (eventType !== (typing ? "cf-input" : "click")) {
+        throw new Error("Unexpected gesture");
+      }
+      reader.u32();
       reader.end();
       if (mode === "prepare") {
         if (prepare === "stall") return new Promise<Bytes>(() => {});
@@ -401,7 +452,12 @@ function fixture(
       }
       if (commit) return commit(bytes, now, mode, dispatched);
       dispatched?.();
-      const result = gestures.shift()!;
+      // The core paints what it received before this gesture as well.
+      const result = editor
+        ? { ...gestures[0]!, changes: [...changes, ...gestures[0]!.changes] }
+        : gestures[0]!;
+      if (editor) changes = [];
+      gestures.shift();
       if (!prepare && !pendingDisplay) return reply(result);
       return committedReply.promise.then(() =>
         reply(
@@ -414,7 +470,8 @@ function fixture(
     tick(now) {
       times.push({ entry: "tick", now });
       onTick();
-      const bytes = reply({ templates, changes });
+      const bytes = reply({ templates, changes, deadlineMs });
+      deadlineMs = undefined;
       changes = [];
       templates = [];
       return bytes;
@@ -449,6 +506,7 @@ function fixture(
       onLoadingChange?.(...change);
     },
     renderer: {
+      ...(editor ? { components: componentBindings } : {}),
       onRefused(notice) {
         notices.push(notice);
         onNotice?.();
@@ -484,6 +542,22 @@ function fixture(
     scheduler.paint();
   }
 
+  /** Types into the text field, which shows the new text before the core runs. */
+  function type(
+    value: string,
+    result: RenderBatch & { readonly event?: EventMessage },
+  ): void {
+    const { event } = result;
+    gestures.push(
+      event ? { ...result, event, subId: 1 } : { ...result, event },
+    );
+    const [field] = root.elements("cf-input");
+    field!.value = value;
+    typing = true;
+    field!.dispatch(new CustomEvent("cf-input", { detail: { value } }));
+    typing = false;
+  }
+
   function submit(
     result: RenderBatch & { readonly event?: EventMessage },
     subId = 1,
@@ -503,8 +577,11 @@ function fixture(
     host,
     entries,
     submissions,
+    /** How many new baselines overtook each gesture. */
+    overtaken,
     committedReply,
     deliveries,
+    resumed,
     modes,
     targets,
     notices,
@@ -515,11 +592,20 @@ function fixture(
     open,
     show,
     submit,
+    type,
+    typed: () => root.elements("cf-input")[0]?.value,
     get releases() {
       return releases;
     },
     stage(batch: Change[]) {
       for (const change of batch) changes.push(change);
+    },
+    /** Sends a new baseline on its own. The next paint contains it. */
+    rebase(seq: bigint) {
+      changes.push({ kind: "Baseline" });
+      const bytes = encodeMessage(first(transport.subscriptions()[0]!, seq));
+      baselineMode.set(bytes, "live");
+      transport.listener!.receive(bytes);
     },
     onDeliver(handler: (message: KnownServerMessage) => CoreReply) {
       onDeliver = handler;
@@ -529,6 +615,10 @@ function fixture(
     },
     onTick(handler: () => void) {
       onTick = handler;
+    },
+    /** Lets the next tick name the time of the one after it. */
+    expire(at: number) {
+      deadlineMs = at;
     },
     install(hash: string) {
       heldPlanHashes = [hash];
@@ -598,6 +688,209 @@ describe("host", () => {
       expect(f.transport.events()).toEqual([]);
       expect(f.errors).toEqual([]);
       await f.host.close();
+    });
+  });
+
+  it("gives a new session the values of the tab once", async () => {
+    const f = fixture();
+    f.show();
+    f.open(2);
+    f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
+    f.scheduler.paint();
+    const values = Uint8Array.of(1, 2, 3);
+    f.resumed.set(1, values);
+    const reconnect = () => {
+      const before = f.transport.subscriptions().length;
+      f.transport.setConnected(false);
+      f.transport.setConnected(true);
+      return f.transport.subscriptions().slice(before);
+    };
+    expect(reconnect().map((s) => s.sessionValues)).toEqual([
+      values,
+      undefined,
+    ]);
+    // This connection drops too, before the server has answered.
+    const [again, other] = reconnect();
+    expect(again!.sessionValues).toEqual(values);
+    f.transport.receive(first(again!, 1n));
+    f.transport.receive(first(other!, 2n));
+    f.resumed.clear();
+    const without = reconnect();
+    expect(without.map((s) => s.sessionValues)).toEqual([undefined, undefined]);
+    expect(without.every((s) => s.positions)).toBe(true);
+    f.transport.receive(first(without[0]!, 1n));
+    f.transport.receive(first(without[1]!, 2n));
+    // The page holds a value that it cannot send, so changes are not enough.
+    f.resumed.set(1, new Uint8Array());
+    const [withheld, unchanged] = reconnect();
+    expect(withheld!.positions).toBeUndefined();
+    expect(unchanged!.positions).toBeDefined();
+    f.resumed.clear();
+    const [unanswered] = reconnect();
+    expect(unanswered!.positions).toBeUndefined();
+    f.transport.receive(first(unanswered!, 1n));
+    expect(reconnect()[0]!.positions).toBeDefined();
+    expect(f.errors).toEqual([]);
+    await f.host.close();
+  });
+
+  describe("a text field with unanswered gestures", () => {
+    /** Delivers outcomes with the value that the server's view shows. */
+    function answers(options: { readonly pendingDisplay?: boolean } = {}) {
+      const f = fixture(undefined, { editor: true, ...options });
+      f.show();
+      let seq = 1n;
+      const deliver = (value: string, ...outcomes: EventOutcome[]) => {
+        f.onDeliver(() => {
+          f.stage([setHole(1, 0, value)]);
+          return success();
+        });
+        f.transport.receive(frame(++seq, outcomes));
+      };
+      return {
+        ...f,
+        deliver,
+        answer(value: string, ...outcomes: EventOutcome[]) {
+          deliver(value, ...outcomes);
+          f.scheduler.paint();
+        },
+      };
+    }
+    const typed = (value: string) => ({
+      event: event(value),
+      changes: [setHole(1, 0, value)],
+    });
+
+    it("keeps later letters when an answer shows an earlier text", () => {
+      const f = answers();
+      for (const value of ["M", "Mi"]) f.type(value, typed(value));
+      f.answer("M", committed("M"));
+      expect(f.typed()).toBe("Mi");
+      f.type("Mil", typed("Mil"));
+      f.answer("Mi", committed("Mi"));
+      expect(f.typed()).toBe("Mil");
+      f.answer("Mil", committed("Mil"));
+      expect(f.typed()).toBe("Mil");
+      expect(f.errors).toEqual([]);
+    });
+
+    for (const next of ["letter", "button"] as const) {
+      it(`keeps the text when an answer is unpainted at the next ${next}`, () => {
+        const f = answers();
+        // Only the server computes the field, so the core predicts nothing.
+        for (const value of ["M", "Mi"]) {
+          f.type(value, { event: event(value), changes: [] });
+        }
+        f.deliver("M", committed("M"));
+        const text = next === "letter" ? "Mil" : "Mi";
+        const result = { event: event("next"), changes: [] };
+        if (next === "letter") f.type(text, result);
+        else f.submit(result);
+        expect(f.typed()).toBe(text);
+        f.scheduler.paint();
+        expect(f.typed()).toBe(text);
+        f.answer(text, committed("Mi"), committed("next"));
+        expect(f.typed()).toBe(text);
+        expect(f.errors).toEqual([]);
+      });
+    }
+
+    it("keeps a letter typed while the view waits for a new baseline", () => {
+      const f = answers();
+      for (const value of ["M", "Mi"]) {
+        f.type(value, { event: event(value), changes: [] });
+      }
+      f.deliver("M", committed("M"));
+      // The missing message starts a recovery, which paints nothing.
+      f.transport.receive(frame(5n));
+      f.type("Mil", { event: event("Mil"), changes: [] });
+      expect(f.typed()).toBe("Mil");
+      f.scheduler.paint();
+      expect(f.typed()).toBe("Mil");
+      expect(f.errors).toEqual([]);
+    });
+
+    it("keeps a field empty that a later gesture cleared", () => {
+      const f = answers();
+      f.type("Milk", typed("Milk"));
+      f.submit({ event: event("save"), changes: [setHole(1, 0, "")] });
+      expect(f.typed()).toBe("");
+      f.answer("Milk", committed("Milk"));
+      expect(f.typed()).toBe("");
+      f.answer("", committed("save"));
+      expect(f.typed()).toBe("");
+    });
+
+    it("clears a field when a view's deadline passes before the reply", async () => {
+      // The worker answers each gesture in a later turn.
+      const f = answers({ pendingDisplay: true });
+      f.committedReply.resolve();
+      const settle = () => new Promise<void>((done) => setTimeout(done));
+      f.type("Milk", typed("Milk"));
+      await settle();
+      f.expire(f.scheduler.now() + 50);
+      f.answer("Milk");
+      f.submit({ event: event("save"), changes: [setHole(1, 0, "")] });
+      f.scheduler.advance(60);
+      await settle();
+      expect(f.typed()).toBe("");
+      f.scheduler.paint();
+      expect(f.typed()).toBe("");
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("keeps the text when the server refuses or changes earlier letters", () => {
+      const f = answers();
+      for (const value of ["Milk", "Mik", "Mi", "Mint"]) {
+        f.type(value, typed(value));
+      }
+      f.answer("Milk", committed("Milk"));
+      expect(f.typed()).toBe("Mint");
+      const refusal = {
+        kind: "refused" as const,
+        generation: 1n,
+        reason: { class: "policy" as const },
+      };
+      f.answer("Milk", { ...refusal, clientEventId: id("Mik") });
+      f.answer("theirs", committed("Mi"));
+      expect(f.typed()).toBe("Mint");
+      f.answer("Mint", committed("Mint"));
+      expect(f.typed()).toBe("Mint");
+    });
+
+    it("stops waiting when a gesture's reply refuses an earlier edit", () => {
+      const f = answers();
+      f.type("mine", typed("mine"));
+      f.answer("theirs");
+      expect(f.typed()).toBe("mine");
+      f.submit({
+        changes: [{ ...refused("mine", { class: "handler" }) }],
+      });
+      expect(f.typed()).toBe("theirs");
+      expect(f.errors).toEqual([]);
+    });
+
+    it("shows the latest other value after the last answer", () => {
+      const f = answers();
+      f.type("mine", typed("mine"));
+      f.answer("theirs");
+      f.answer("later", {
+        kind: "busy",
+        clientEventId: id("mine"),
+        retryAfterMs: 5,
+      });
+      expect(f.typed()).toBe("mine");
+      f.answer("later", {
+        kind: "refused",
+        clientEventId: id("mine"),
+        generation: 1n,
+        reason: { class: "policy" },
+      });
+      expect(f.typed()).toBe("later");
+      f.type("local", { changes: [setHole(1, 0, "local")] });
+      f.answer("theirs");
+      expect(f.typed()).toBe("theirs");
     });
   });
 
@@ -1168,6 +1461,29 @@ describe("host", () => {
       expect(f.issues).toEqual([]);
     });
 
+    it("counts the new baselines that the page painted after each gesture", () => {
+      const f = fixture();
+      f.show();
+      const press = (name: string) =>
+        f.submit({ event: event(name), changes: [] });
+      press("shown");
+      // The core is already painting the new baseline when these are made.
+      f.onTick(() => {
+        f.onTick(() => {});
+        press("first");
+        press("second");
+      });
+      f.rebase(2n);
+      f.scheduler.paint();
+      press("after");
+      expect(f.overtaken).toEqual([0, 1, 1, 0]);
+      expect(f.transport.events().map((event) => event.clientEventId)).toEqual(
+        ["shown", "first", "second", "after"].map(id),
+      );
+      expect(f.issues).toEqual([]);
+      expect(f.errors).toEqual([]);
+    });
+
     it("paints a stream as text inside the server frame batch", () => {
       const f = fixture();
       f.show();
@@ -1261,6 +1577,59 @@ describe("host", () => {
       });
       await f.host.close();
       expect(f.errors).toEqual([]);
+    });
+
+    it("subscribes again after the named delay when a busy reply ends an open view", () => {
+      const f = fixture();
+      f.show();
+      const opened = f.transport.subscriptions()[0]!;
+      const busy = (seq: bigint, retryAfterMs: number) =>
+        f.transport.receive({
+          kind: "refusal",
+          seq,
+          subId: 1,
+          requestId: opened.requestId,
+          reason: "busy",
+          retryAfterMs,
+        });
+      busy(2n, 10);
+      f.scheduler.advance(9);
+      expect(f.transport.subscriptions()).toHaveLength(1);
+      f.scheduler.advance(1);
+      const again = f.transport.subscriptions()[1]!;
+      expect(again.requestId).not.toBe(opened.requestId);
+      expect(again.positions).toEqual({ space: 10n, user: 1n });
+
+      // The reply names a request that the client has replaced.
+      busy(3n, 0);
+      f.scheduler.advance(0);
+      expect(f.transport.subscriptions()).toHaveLength(2);
+
+      f.transport.receive(first(again, 4n));
+      f.transport.receive(frame(5n, [], [
+        { subId: 1, positions: { space: 11n, user: 1n }, delta: empty },
+      ]));
+      expect(f.deliveries.at(-1)?.seq).toBe(5n);
+      expect(f.scheduler.timers.size).toBe(0);
+      expect(f.errors).toEqual([]);
+    });
+
+    it("subscribes again in place of a window change that the ended view left open", () => {
+      const f = fixture();
+      f.show();
+      const opened = f.transport.subscriptions()[0]!;
+      const window = { cursor: empty, count: 7 };
+      f.host.window(1, window);
+      f.transport.receive({
+        kind: "refusal",
+        seq: 2n,
+        subId: 1,
+        requestId: opened.requestId,
+        reason: "busy",
+        retryAfterMs: 0,
+      });
+      f.scheduler.advance(0);
+      expect(f.transport.subscriptions()[1]?.window).toEqual(window);
     });
 
     it("fences frames and event replay after a busy recovery reply", () => {
@@ -2246,6 +2615,30 @@ describe("host", () => {
       expect(f.loading).toEqual([[1, true], [1, false], [1, true], [1, false]]);
     });
 
+    it("gives the embedder the limit that a refused view reached", () => {
+      const refusals: unknown[][] = [];
+      const f = fixture(undefined, {
+        onSubscriptionRefused: (...refusal) => refusals.push(refusal),
+      });
+      f.open();
+      const request = f.transport.sent.at(-1)!;
+      if (request.kind !== "subscribe") {
+        throw new Error("Expected a subscribe request");
+      }
+      const refusal = {
+        kind: "refusal",
+        seq: 1n,
+        subId: 1,
+        requestId: request.requestId,
+        reason: "refused",
+        code: "budget",
+        bound: { limit: "fuel", value: 16_777_216n },
+      } as const;
+      f.transport.receive(refusal);
+      f.scheduler.paint();
+      expect(refusals).toEqual([[1, "subscribe", refusal.bound]]);
+    });
+
     it("keeps the loading deadline when a busy window is replaced by a reconnect subscribe", () => {
       const f = fixture();
       f.show();
@@ -2292,6 +2685,30 @@ describe("host", () => {
         space: 10n,
         user: 1n,
       });
+    });
+  });
+
+  describe("a burst of events", () => {
+    const names = Array.from({ length: 40 }, (_, i) => "step" + i);
+    const sent = (f: ReturnType<typeof fixture>) =>
+      f.transport.events().map((event) => event.clientEventId);
+
+    it("sends a window of them and one more for each reply", () => {
+      const f = fixture();
+      f.show();
+      for (const name of names) f.submit({ event: event(name), changes: [] });
+      expect(sent(f)).toEqual(names.slice(0, EVENT_WINDOW).map(id));
+      names.forEach((name, i) => {
+        f.transport.receive(frame(BigInt(2 + i), [committed(name)]));
+        expect(sent(f)).toEqual(names.slice(0, EVENT_WINDOW + i + 1).map(id));
+      });
+    });
+
+    it("hands all of them to a transport that keeps a journal", () => {
+      const f = fixture(undefined, { recoverEvents: () => Promise.resolve() });
+      f.show();
+      for (const name of names) f.submit({ event: event(name), changes: [] });
+      expect(sent(f)).toEqual(names.map(id));
     });
   });
 
@@ -2591,7 +3008,7 @@ describe("host", () => {
         2,
       );
       expect(f.root.childNodes).toHaveLength(0);
-      expect(f.root.listeners.get("compositionstart")?.size).toBe(0);
+      expect(f.root.captures.get("compositionstart")?.size).toBe(0);
       expect(f.transport.listener).toBeUndefined();
       expect(f.transport.closed).toBe(true);
       expect(f.scheduler.frames.size).toBe(0);
@@ -2643,8 +3060,6 @@ describe("host", () => {
           "run",
           "--locked",
           "-q",
-          "-p",
-          "commonfabric-core-abi",
           "--example",
           "browser_vectors",
         ),
@@ -3031,6 +3446,56 @@ describe("host", () => {
       expect(errors).toEqual([]);
     });
 
+    it("takes a gesture between a new baseline and its paint", async () => {
+      const { instance, scan } = await releaseCore();
+      const { document, root } = testDom();
+      const scheduler = new TestScheduler();
+      const transport = new MemoryTransport();
+      const errors: unknown[] = [];
+      const notices: unknown[] = [];
+      const host = new RowClientHost({
+        document,
+        root,
+        scheduler,
+        clock: scheduler,
+        transport,
+        sessionId: "01",
+        core: bindWasmCore(instance.exports),
+        codec: browserCoreCodec,
+        entryCounter: { count() {} },
+        onError: (error) => errors.push(error),
+        renderer: { onRefused: (notice) => notices.push(notice) },
+      });
+      host.subscribe({
+        subId: 1,
+        space: "01",
+        instance: "02",
+        view: 0,
+        parameters: empty,
+        window: { cursor: empty, count: 5 },
+        includeChanges: true,
+      });
+      transport.receive(scan);
+      scheduler.paint();
+      transport.setConnected(false);
+      transport.setConnected(true);
+      const { requestId } = transport.subscriptions().at(-1)!;
+      // The new connection has a session of its own.
+      const identifiers = scan.identifiers.slice();
+      identifiers[4] = 2;
+      transport.receive({ ...scan, identifiers, requestId });
+      for (let i = 0; i < 2; i++) {
+        root.elements("button")[0]!.dispatch(new Event("click"));
+      }
+      scheduler.paint();
+      expect(errors).toEqual([]);
+      expect(notices).toEqual([]);
+      const ids = transport.events().map((event) => event.clientEventId);
+      expect(ids).toHaveLength(2);
+      expect(new Set(ids).size).toBe(2);
+      await host.close();
+    });
+
     it("cancels a dependent event before reconnecting between delivery and paint", async () => {
       const { instance, scan } = await releaseCore();
       const { document, root } = testDom();
@@ -3341,7 +3806,11 @@ for (
     "confirm",
     "cancel",
     "advance",
+    "new baseline",
+    "new baseline after focus",
     "reconnect",
+    "leave",
+    "leave and cancel",
     "expire",
     "preview error",
     "refuse",
@@ -3371,6 +3840,10 @@ for (
       nonce: oldHash,
       expiresAtMs: 60000n,
     }));
+    if (action === "new baseline after focus") {
+      f.rebase(3n);
+      f.scheduler.paint();
+    }
     f.submit(
       action === "refuse"
         ? { changes: [refused("approved", { class: "evidence" })] }
@@ -3391,16 +3864,22 @@ for (
         }]),
       );
     }
+    if (action === "new baseline") {
+      f.rebase(3n);
+      f.scheduler.paint();
+    }
     if (action === "reconnect") {
       f.transport.setConnected(false);
       f.transport.setConnected(true);
     }
+    const left = action.startsWith("leave");
+    if (left) f.host.unmount(1);
     if (action === "expire") f.scheduler.time += 1000;
-    if (action === "cancel") confirmation.reject(new Error("Canceled"));
+    if (action.endsWith("cancel")) confirmation.reject(new Error("Canceled"));
     else confirmation.resolve(signed);
     await Promise.resolve();
-    const fast = action === "confirm";
-    const canceled = action === "cancel" || action === "reconnect";
+    const fast = ["confirm", "new baseline after focus"].includes(action);
+    const canceled = left || ["cancel", "reconnect"].includes(action);
     expect(f.submissions).toEqual(
       canceled ? ["prepare"] : ["prepare", "commit"],
     );
@@ -3410,7 +3889,25 @@ for (
     await new Promise<void>((resolve) => queueMicrotask(resolve));
     const sent = !canceled && action !== "refuse";
     expect(f.transport.events()).toHaveLength(sent ? 1 : 0);
+    if (action === "reconnect") {
+      expect(f.notices).toEqual([{
+        kind: "Refused",
+        event: undefined,
+        reason: changedReview,
+      }]);
+    }
+    if (action === "cancel") {
+      expect(f.notices).toEqual([{
+        kind: "Refused",
+        event: undefined,
+        reason: { class: "evidence" },
+      }]);
+    }
+    if (left) expect(f.notices).toEqual([]);
+    // The core refuses a reviewed gesture that a new baseline overtook. The
+    // server checks one whose evidence is older than the page.
     if (sent) {
+      expect(f.overtaken.at(-1)).toBe(action === "new baseline" ? 1 : 0);
       expect(f.transport.events()[0]?.evidence).toEqual(
         encodeSignedGestureEvidence(signed),
       );

@@ -6,6 +6,7 @@ import {
   type Deployment,
   type DeviceConnection,
   DeviceIdentity,
+  DirectoryBusy,
   hostChannel,
   hostProofBytes,
   RowDisconnected,
@@ -52,6 +53,7 @@ import {
   pageParameters,
   readLocation,
   rowLocation,
+  showRowPath,
   showUnconfirmed,
   startSession,
 } from "../src/row/mod.ts";
@@ -1083,7 +1085,17 @@ describe("Row shell browser", () => {
   it("binds the signed Home approval to the decimal D52 action node", async () => {
     const identity = await linked(() => 1234n);
     const lease = directory(identity);
-    const verb = { id: 12, name: "approve" };
+    const text = { kind: "scalar" as const, name: "string" };
+    const field = { label: "", optional: false, type: text };
+    const verb = {
+      id: 12,
+      name: "approve",
+      event: {
+        kind: "record" as const,
+        fields: ["proposalId", "settlement"]
+          .map((name, id) => ({ ...field, id, name })),
+      },
+    };
     const settlement = "11".repeat(32);
     const proposal = {
       proposalId: "p",
@@ -1099,7 +1111,7 @@ describe("Row shell browser", () => {
       identity.device,
       lease.driver,
       verb,
-      lease.instance,
+      lease,
       proposal,
       settlement,
       { seq: 1n, subId: 2, positions: { space: 3n } },
@@ -1400,6 +1412,59 @@ describe("Row shell browser", () => {
     ).toThrow();
   });
 
+  it("leaves out the deployment that serves the page and reads links that name it (ADDR-21)", () => {
+    const base = new URL("https://server.invalid/");
+    const path = space + "/~space/a%2Fb";
+    for (const embed of [true, false]) {
+      const state = {
+        address: "cf://server.invalid/" + path,
+        panel: "history" as const,
+        embed,
+        parameters: new Map([["topic", "1"]]),
+      };
+      const prefix = embed ? "/.embed/" : "/";
+      const url = rowLocation(base, state);
+      expect(url.href).toBe(
+        base.origin + prefix + path + "?panel=history#topic=1",
+      );
+      expect(readLocation(url)).toEqual(state);
+      const full = new URL(url);
+      full.pathname = prefix + encodeURIComponent(state.address);
+      expect(readLocation(full)).toEqual(state);
+      url.pathname += "/";
+      expect(() => readLocation(url)).toThrow();
+    }
+  });
+
+  it("replaces a full link in the address bar with the short one", () => {
+    const more = "?panel=history#topic=1";
+    for (const prefix of ["/", "/.embed/"]) {
+      const short = "https://server.invalid" + prefix + space + "/~space" +
+        more;
+      for (const path of [address, address.replace("~", "%7E")]) {
+        using page = browser(
+          "https://server.invalid" + prefix + encodeURIComponent(path)
+            .replace("%257E", "%7E") +
+            more,
+        );
+        const state = readLocation(new URL(page.location.href));
+        showRowPath(state);
+        expect(page.location.href).toBe(short);
+        expect(page.writes).toHaveLength(2);
+        showRowPath(state);
+        expect(page.writes).toHaveLength(2);
+      }
+    }
+  });
+
+  it("leaves a link to another deployment in the address bar", () => {
+    const href = "https://shell.invalid/" + encodeURIComponent(address);
+    using page = browser(href);
+    showRowPath(readLocation(new URL(href)));
+    expect(page.location.href).toBe(href);
+    expect(page.writes).toEqual([]);
+  });
+
   it("keeps the pattern's parameters after the `#`, where no server receives them (SHARE-29)", () => {
     const base = rowLocation(new URL(origin), { address, embed: false }).href;
     const parameters = new Map([["topic", "4819"], ["q", "a b+c&d"]]);
@@ -1613,12 +1678,11 @@ describe("Row shell browser", () => {
       expect(first.isClosed()).toBe(false);
     }
 
-    // 4. Distributed router where probe returns notFound/unavailable or throws
+    // 4. Distributed router where probe returns notFound or throws
     //    RowUnavailable/RowDisconnected: closes first socket, runs registerHome, reconnects.
     for (
       const probeResult of [
         () => Promise.resolve({ kind: "notFound" }),
-        () => Promise.resolve({ kind: "unavailable" }),
         () => Promise.reject(new RowUnavailable("refused")),
         () => Promise.reject(new RowDisconnected("closed")),
       ]
@@ -1724,6 +1788,84 @@ describe("Row shell browser", () => {
         }),
       ).rejects.toThrow("authentication");
       expect(established).toBe(0);
+    }
+  });
+
+  describe("openEnrolledConnection() with a parked personal space", () => {
+    /** Signs in while the probe of the space gives `answers`, then the last. */
+    function enroll(...answers: ({ kind: string } | Error)[]) {
+      const root = new SigningKey();
+      let probes = 0;
+      let established = 0;
+      const connection = {
+        socket: { close() {} },
+        welcome: { offers: ["base"] },
+        driver: {
+          resolve() {
+            const answer = answers[Math.min(probes++, answers.length - 1)];
+            return answer instanceof Error
+              ? Promise.reject(answer)
+              : Promise.resolve(answer);
+          },
+        },
+      } as unknown as DeviceConnection;
+      const result = openEnrolledConnection(
+        {
+          base: new URL("https://watershed.example/"),
+          identity: new SigningKey().did,
+        },
+        root,
+        { principal: root.did } as unknown as DeviceIdentity,
+        false,
+        {
+          connect: () => Promise.resolve(connection),
+          establish: () => {
+            established++;
+            return Promise.resolve();
+          },
+        },
+      );
+      return {
+        connection,
+        result,
+        probes: () => probes,
+        established: () => established,
+      };
+    }
+
+    /** Advances the clock from one wait to the next until `result` is there. */
+    async function elapse<T>(time: FakeTime, result: Promise<T>) {
+      let waiting = true;
+      const done = result.finally(() => waiting = false);
+      while (waiting) await time.nextAsync();
+      return done;
+    }
+
+    const waking = { kind: "unavailable", retryAfterMs: 250 };
+
+    it("returns the first connection once the space is awake", async () => {
+      using time = new FakeTime();
+      const { connection, result, probes, established } = enroll(
+        new DirectoryBusy(),
+        waking,
+        new DirectoryBusy(),
+        { kind: "found" },
+      );
+      expect(await elapse(time, result)).toBe(connection);
+      expect(probes()).toBe(4);
+      expect(established()).toBe(0);
+    });
+
+    for (const answer of [new DirectoryBusy(), waking]) {
+      const name = answer instanceof Error ? "busy" : answer.kind;
+      it(`throws \`DirectoryBusy\` if the space stays \`${name}\``, async () => {
+        using time = new FakeTime();
+        const { result, probes, established } = enroll(answer);
+        const failed = await elapse(time, result.catch((error) => error));
+        expect(failed).toBeInstanceOf(DirectoryBusy);
+        expect(probes()).toBeGreaterThan(2);
+        expect(established()).toBe(0);
+      });
     }
   });
 

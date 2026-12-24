@@ -5,7 +5,7 @@ use super::{
         create::{Live, Shared, Turn},
         views,
     },
-    compose::{Observation, Program},
+    compose::{Observation, Program, Trail},
     *,
 };
 use crate::{
@@ -119,7 +119,7 @@ impl Basis {
 
 /// Gives a worker the reading state of one outside read, and restores the
 /// worker's own afterwards.
-struct Isolated<'a> {
+pub(in crate::directory) struct Isolated<'a> {
     worker: &'a Worker,
     state: ReadingState,
 }
@@ -128,9 +128,8 @@ struct Isolated<'a> {
 struct ReadingState {
     held: Vec<SpaceId>,
     observed: BTreeMap<SpaceId, Observation>,
-    busy: BTreeSet<SpaceId>,
+    attempt: Attempt,
     cuts: BTreeSet<SpaceId>,
-    dependencies: BTreeSet<SpaceId>,
     sources: BTreeMap<SpaceId, Turn>,
     remote: Pass,
     height: usize,
@@ -140,12 +139,8 @@ impl ReadingState {
     fn swap(&mut self, worker: &Worker) {
         std::mem::swap(&mut self.held, &mut worker.held.borrow_mut());
         std::mem::swap(&mut self.observed, &mut worker.observed.borrow_mut());
-        std::mem::swap(&mut self.busy, &mut worker.busy_sources.borrow_mut());
+        self.attempt.swap(worker);
         std::mem::swap(&mut self.cuts, &mut worker.cuts.borrow_mut());
-        std::mem::swap(
-            &mut self.dependencies,
-            &mut worker.remote_dependencies.borrow_mut(),
-        );
         std::mem::swap(&mut self.sources, &mut worker.sources.borrow_mut());
         std::mem::swap(&mut self.remote, &mut worker.remote.borrow_mut());
         self.height = worker.height.replace(self.height);
@@ -153,7 +148,7 @@ impl ReadingState {
 }
 
 impl<'a> Isolated<'a> {
-    fn new(worker: &'a Worker, path: &[SpaceId]) -> Self {
+    pub(in crate::directory) fn new(worker: &'a Worker, path: &[SpaceId]) -> Self {
         let mut state = ReadingState {
             held: path.to_vec(),
             ..Default::default()
@@ -168,7 +163,7 @@ impl<'a> Isolated<'a> {
         read.swap(self.worker);
         read.sources.clear();
         // This server does not read through a third one for a peer.
-        read.busy.append(&mut read.remote.touched);
+        read.attempt.busy.append(&mut read.remote.touched);
         read
     }
 }
@@ -258,10 +253,10 @@ impl SourceRead<'_> {
         let read = isolated.finish();
         let (mut fields, expiry) = match projected {
             Some(projected) => projected,
-            None if read.busy.is_empty() => return None,
+            None if read.attempt.busy.is_empty() => return None,
             None => Default::default(),
         };
-        if !read.busy.is_empty() {
+        if !read.attempt.busy.is_empty() {
             // An export can hide a busy source behind a default, so none of
             // them is known to be complete.
             fields.clear();
@@ -313,8 +308,8 @@ impl SourceRead<'_> {
                         .saturating_mul(1000)
                 }),
                 read_at,
-                dependencies: read.dependencies,
-                busy: read.busy,
+                dependencies: read.attempt.all().collect(),
+                busy: read.attempt.busy,
             },
         })
     }
@@ -379,10 +374,11 @@ impl SourceRead<'_> {
             instance,
             installed,
             true,
-            LabelDictionary::new(),
+            &mut LabelDictionary::new(),
             None,
         )?;
-        let mut nested = live.compose_projection(self.peer, installed, true, current, 0)?;
+        let trail = Trail::new(instance);
+        let mut nested = live.compose_projection(self.peer, installed, true, current, &trail)?;
         let frame = nested.frame(installed.hash)?;
         let mut labels = LabelDictionary::new();
         let audience = labels.intern(audience.clone()).ok()?;
@@ -443,12 +439,8 @@ impl SourceRead<'_> {
 
     /// The homes a wish in the instance or its children can read.
     fn homes(&self, installed: &InstancePlan) -> BTreeMap<SpaceId, Option<Weak<Snapshot>>> {
-        let reads_home = !installed.plan.interface.requires.is_empty()
-            || installed.plan.inputs.values().any(|slot| {
-                slot.wish
-                    .as_ref()
-                    .is_some_and(|wish| wish.source == WishSource::Home)
-            });
+        let reads_home =
+            !installed.plan.interface.requires.is_empty() || installed.plan.reads_home();
         [
             Some(self.peer.session.principal),
             self.peer.verified.read_home(),
@@ -464,7 +456,8 @@ impl SourceRead<'_> {
     }
 }
 
-fn export_name(name: &str) -> ExportName {
+/// A name as a reader requires it.
+pub(crate) fn export_name(name: &str) -> ExportName {
     ExportName {
         current: name.into(),
         former: Default::default(),

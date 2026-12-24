@@ -87,11 +87,13 @@ impl Live {
             let label = number(get(2)?)?;
             let classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())
                 .map_err(|_| invalid())?;
-            let shape = classes.class_shape(label).ok_or_else(invalid)?;
-            if !shape.integrity().is_empty()
-                || !shape.exchange_units().is_empty()
-                || !crate::describe::clearance(peer.session.principal, &classes).allows(shape)
-            {
+            // An unknown class and one that the caller may not read have the
+            // same answer.
+            if !classes.class_shape(label).is_some_and(|shape| {
+                shape.integrity().is_empty()
+                    && shape.exchange_units().is_empty()
+                    && crate::describe::clearance(peer.session.principal, &classes).allows(shape)
+            }) {
                 return Err(ReasonClass::Policy.into());
             }
             match get(1)? {
@@ -109,6 +111,16 @@ impl Live {
                         lineage: installed.plan.header.lineage,
                         relation: commonfabric_core_ir::plan::RelationId(relation),
                     };
+                    let column = commonfabric_core_ir::plan::FieldUse {
+                        relation: key.relation,
+                        field: commonfabric_core_ir::plan::FieldId(field),
+                    };
+                    let interface = &installed.plan.interface;
+                    if !installed.plan.relations.contains_key(&key.relation)
+                        || interface.field_scopes.contains_key(&column)
+                    {
+                        return Err(ReasonClass::NotFound.into());
+                    }
                     let stored = self
                         .reader
                         .borrow_mut()

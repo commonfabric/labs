@@ -82,7 +82,7 @@ as [`check-row-patterns`](../../../../tasks/check-row-patterns.ts) does for
 ```sh
 # Compile the entry and initialize the lockfile.
 cargo run --locked --manifest-path runtime/core/Cargo.toml \
-  -p commonfabric-core-compiler --bin commonfabric-compiler -- \
+  --bin commonfabric-compiler -- \
   --compile main.tsx --out-dir ./out --init-lock root.lock
 
 # Run deterministic multi-principal tests.

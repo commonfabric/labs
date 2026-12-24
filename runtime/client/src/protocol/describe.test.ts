@@ -74,6 +74,24 @@ describe("describe", () => {
     expect(decodeDescription(encodeDescription(shadowed))).toEqual(shadowed);
   });
 
+  it("keeps the server's mark on a system pattern", () => {
+    const plain = decodeDescription(
+      Uint8Array.fromHex(vectors.reads.delivery.interface),
+    );
+    if (plain.kind !== "described") throw new TypeError("Expected interface");
+    expect(plain.system).toBeUndefined();
+    const marked = { ...plain, system: true as const };
+    const bytes = encodeDescription(marked);
+    expect(decodeDescription(bytes)).toEqual(marked);
+    // The mark is the last field and has no content.
+    expect(bytes.slice(-5).toHex()).toBe("0900000000");
+    const filled = new Uint8Array(bytes.length + 1);
+    filled.set(bytes);
+    filled[bytes.length - 4] = 1;
+    new DataView(filled.buffer).setUint32(6, filled.length - 10, true);
+    expect(() => decodeDescription(filled)).toThrow("Invalid system mark");
+  });
+
   it("round trips an instance contract inside an optional", () => {
     const packet = decodeDescription(
       Uint8Array.fromHex(vectors.reads.delivery.interface),
@@ -282,6 +300,38 @@ describe("row deliveries from the signed socket", () => {
     expect(decodeRows(flat, subId, description)).toEqual(
       decodeRows(frame, 1, description),
     );
+  });
+
+  it("keeps the labels of a review beside the values of a tab", () => {
+    const w = new FrameWriter("payload");
+    // The label of one window, then what an event left in its tab.
+    w.u32(2);
+    w.u8(3);
+    for (const word of [1, 7, 0, 1]) w.u32(word);
+    w.u8(3);
+    w.u32(0);
+    w.blob(Uint8Array.of(5));
+    w.u8(4);
+    w.blob(Uint8Array.of(1, 2, 3));
+    const bytes = w.finish();
+    for (const mode of ["review", "row"] as const) {
+      expect(projectionEdits(bytes, true, mode)).toEqual([{
+        view: 7,
+        template: 0,
+        edits: [{ kind: "existence", label: Uint8Array.of(5) }],
+      }]);
+    }
+  });
+
+  it("reads a delta that brings only what an event left in the tab", () => {
+    const { description, frame } = exportedFrame();
+    const w = new FrameWriter("payload");
+    w.u32(1);
+    w.u8(4);
+    w.blob(Uint8Array.of(1, 2, 3));
+    const deltas = [{ ...frame.deltas[0], delta: w.finish() }];
+    expect(decodeRows({ ...frame, deltas }, 1, description).edits)
+      .toEqual([]);
   });
 
   it("reads the reason of a column that has no value", () => {

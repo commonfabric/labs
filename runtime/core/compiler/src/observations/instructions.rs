@@ -205,6 +205,21 @@ impl Recorder<'_> {
                 self.values(Slot, arguments)?;
                 self.cardinality(Source::Query(query), cardinality)
             }
+            Request {
+                rule,
+                ref arguments,
+                owner,
+            } => {
+                self.values(Slot, arguments)?;
+                if let Some(owner) = owner {
+                    self.observe(Slot, Value(owner))?;
+                }
+                self.observe(Payload, Source::Query(plan.rules[&rule].query))?;
+                self.aspects(
+                    Source::Field(RelationId(rule.0), ExecutablePlan::REPLY),
+                    &[Slot, Payload, Absence],
+                )
+            }
             TextSearch {
                 query,
                 ref arguments,
@@ -516,9 +531,12 @@ impl Recorder<'_> {
                     self.observe(Membership, Source::Grants)?;
                 }
                 let aspect = match op.member_parts() {
-                    Some((LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::VIEW_UNAVAILABLE, ..)) => {
-                        Absence
-                    }
+                    Some((
+                        LibraryOpId::MEMBER_UNAVAILABLE
+                        | LibraryOpId::MEMBER_SYNCING
+                        | LibraryOpId::VIEW_UNAVAILABLE,
+                        ..,
+                    )) => Absence,
                     _ if op == LibraryOpId::UNAVAILABLE => Absence,
                     _ => Payload,
                 };

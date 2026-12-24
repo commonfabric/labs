@@ -15,6 +15,14 @@
         "provider": "browser"
       },
       {
+        "reason": "unvouched-provider",
+        "provider": "drafts"
+      },
+      {
+        "reason": "unvouched-provider",
+        "provider": "comments"
+      },
+      {
         "reason": "general-network"
       }
     ],

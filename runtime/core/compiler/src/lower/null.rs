@@ -178,24 +178,39 @@ impl<'a> Lower<'a, '_> {
         self.match_null(f, v, payload, |_, _| Ok(None), |_, _, value| Ok(value))
     }
 
-    /// Reads the other type where a guard has excluded `null`. The checker
-    /// records the narrower type at each expression.
-    pub(super) fn narrow_null(
+    /// Reads what a guard left of a value that can be absent or `null`. The
+    /// checker records the narrower type at each expression. A row stays as it
+    /// is: its uses accept one that can be absent, and a new value would hide
+    /// from the check of removed rows that two names hold the same row.
+    pub(super) fn narrow(
         &mut self,
         f: &mut Frame,
         e: &'a Expression<'a>,
         v: Value,
     ) -> Result<Value> {
-        if !self.admits_null(v.ty) {
+        let optional = matches!(self.plan.types[v.ty.0 as usize], TypeDef::Optional { .. })
+            && !self.is_row(&v);
+        if !optional && !self.admits_null(v.ty) {
             return Ok(v);
         }
         let span = e.get_inner_expression().span();
-        match self.graph.checked(&f.file, span) {
-            Ok(Ty::Null) if !self.is_null(v.ty) => {
+        let Ok(checked) = self.graph.checked(&f.file, span).cloned() else {
+            return Ok(v);
+        };
+        let v = if optional && checked.excludes_absence() {
+            self.present_or(f, v, None)?
+        } else {
+            v
+        };
+        if !self.admits_null(v.ty) {
+            return Ok(v);
+        }
+        match checked {
+            Ty::Null if !self.is_null(v.ty) => {
                 let null = self.null_type();
                 return Ok(f.push(null, Operation::Null, v.trace));
             }
-            Ok(ty) if !ty.admits_null() => {}
+            ty if !ty.admits_null() => {}
             _ => return Ok(v),
         }
         self.map_optional(f, v, |this, f, value| this.not_null(f, value))
@@ -335,10 +350,7 @@ impl<'a> Lower<'a, '_> {
             let Some(payload) = this.nullable_payload(v.ty) else {
                 return Ok(v);
             };
-            if !matches!(
-                this.plan.types[payload.0 as usize],
-                TypeDef::Reference { .. }
-            ) {
+            if !this.always_true(payload) {
                 return Ok(v);
             }
             let null = this.null_type();

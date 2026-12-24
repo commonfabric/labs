@@ -201,6 +201,11 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
         "Only a writer rule's pure projection can hold it, and the reference \
          interpreter returns a fixed record instead of evaluating it.",
     ),
+    (
+        "Request",
+        "Only a pure function can ask for the reply that a demand rule stores, \
+         and the reference interpreter stores none, so each request is pending.",
+    ),
 ];
 
 /// Operations that only a handler can run.
@@ -582,7 +587,9 @@ impl<'a> Builder<'a> {
                 "ArrayConcat",
             ],
             ty if ty == t.pair => &["RecordNew", "RecordWith", "RowGet"],
-            ty if ty == t.maybe_int => &["ArrayPop", "MapGet", "OptionalSome", "RowGet"],
+            ty if ty == t.maybe_int => {
+                &["ArrayPop", "ArrayShift", "MapGet", "OptionalSome", "RowGet"]
+            }
             ty if ty == t.vector => &["ToVector"],
             ty if ty == t.time => &["Context"],
             ty if ty == t.principal => &["Context", "RowGet"],
@@ -1549,7 +1556,7 @@ impl Builder<'_> {
             }
             "ArrayShift" => {
                 let array = self.owned(t.ints)?;
-                self.push(ArrayShift { array }, Some(t.ints), 0)
+                self.push(ArrayShift { array }, Some(t.maybe_int), 0)
             }
             "ArraySplice" => {
                 let array = self.owned(t.ints)?;

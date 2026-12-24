@@ -1,6 +1,6 @@
 //! Keeps the search tables in the same transaction as their source rows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use commonfabric_core_oplib::{Fuel, search::MAX_TERM_BYTES, tokenize};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
@@ -8,8 +8,12 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::V
 use crate::binding::{Error, Result, Store, TextMaintenance, Writer};
 use crate::schema::{RelationKey, Schema};
 
-use super::{Document, Index, fts5, sqlite_version};
+use super::{DIRECTORY_BASE, Document, Index, fts5, sqlite_version};
 
+/// The layout of the index. It also stands for how the engine computes the
+/// texts and parts of a filtered or mapped row: raise it when a change to the
+/// engine, or to its Unicode or time zone data, gives another result for the
+/// same plan and row.
 pub const FORMAT: i64 = 4;
 
 const USER_MERGE: u64 = 16;
@@ -60,9 +64,10 @@ CREATE TABLE IF NOT EXISTS search_formats (
 );";
 
 impl Store {
-    /// Root ownership survives unpublication and every WAL-sized purge.
-    /// Kept relations and directory sites share the search tables.
-    pub fn clear_removed_root_sites(&mut self, count: u32) -> Result<()> {
+    /// Clears every root index whose number is not in `kept`. Root ownership
+    /// survives unpublication and every WAL-sized purge. Kept relations and
+    /// directory sites share the search tables.
+    pub fn clear_removed_root_sites(&mut self, kept: &BTreeSet<u32>) -> Result<()> {
         let removed = self.read(|s| {
             let db = s.db();
             let tables = db.query(
@@ -70,25 +75,21 @@ impl Store {
                 [],
                 |r| r.get::<_, String>(0),
             )?;
-            let mut ids = Vec::new();
+            let mut ids = BTreeSet::new();
             if tables.iter().any(|t| t == "text_sites") {
                 ids.extend(db.query(
-                    "SELECT idx FROM text_sites WHERE idx>=?1 AND idx<2147483648
-                     UNION SELECT idx FROM text_classes WHERE idx>=?1 AND idx<2147483648",
-                    [count],
+                    "SELECT idx FROM text_sites WHERE idx<?1
+                     UNION SELECT idx FROM text_classes WHERE idx<?1",
+                    [DIRECTORY_BASE],
                     |r| r.get::<_, u32>(0),
                 )?);
             }
             if tables.iter().any(|t| t == "root_text_sites") {
-                ids.extend(db.query(
-                    "SELECT idx FROM root_text_sites WHERE idx>=?",
-                    [count],
-                    |r| r.get::<_, u32>(0),
-                )?);
+                ids.extend(db.query("SELECT idx FROM root_text_sites", [], |r| {
+                    r.get::<_, u32>(0)
+                })?);
             }
-            ids.sort_unstable();
-            ids.dedup();
-            Ok(ids)
+            Ok(&ids - kept)
         })?;
         for id in removed {
             self.clear_text_site(id)?;
@@ -101,7 +102,7 @@ impl Store {
     pub fn clear_text_site(&mut self, id: u32) -> Result<()> {
         let index = Index { id, fields: 1 };
         self.write(|w| {
-            if id < 1 << 31 {
+            if id < DIRECTORY_BASE {
                 w.write_op(|db| crate::binding::register_root_text_site(db, id))?;
             }
             w.start_text_reset(index)
@@ -111,7 +112,7 @@ impl Store {
             w.write_op(|db| {
                 db.execute("DELETE FROM search_formats WHERE idx=? AND ready=-2", [id])?;
                 db.execute("DELETE FROM meta WHERE k=?", [index.cleanup_key()])?;
-                if id < 1 << 31 {
+                if id < DIRECTORY_BASE {
                     db.execute("DELETE FROM root_text_sites WHERE idx=?", [id])?;
                 }
                 Ok(())
@@ -608,6 +609,7 @@ impl Index {
             && old.contribution == new.contribution
             && old.existence == new.existence
             && old.equality == new.equality
+            && old.tested == new.tested
             && old.fields == new.fields
         {
             if old.position != new.position {
@@ -731,7 +733,7 @@ impl Index {
              WHERE part = ?1 AND field = ?2 AND n_rows >= 1 AND n_tokens >= ?3
              AND (n_rows > 1 OR n_tokens = ?3)"
         })?;
-        let mut distinct = std::collections::BTreeSet::new();
+        let mut distinct = BTreeSet::new();
         for (field, text) in row.fields.iter().enumerate() {
             let tokens = tokenize::tokenize(text, &mut Fuel::new(u64::MAX))
                 .map_err(|_| Error::Format("Cannot tokenize text search field"))?;
@@ -775,29 +777,22 @@ impl Index {
         }
         db.prepare_cached(&sql)?
             .execute(params_from_iter(&values))?;
-        db.prepare_cached(
-            "INSERT INTO search_presence VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (idx, vals, existence, conf)
-             DO UPDATE SET n_rows = n_rows + ?5",
-        )?
-        .execute(params![
-            self.id,
-            row.equality,
-            row.existence,
-            row.contribution,
-            direction
-        ])?;
-        if direction < 0 {
+        let part = (row.equality, row.contribution);
+        let tested = row.tested.iter().map(|(vals, class)| (&**vals, *class));
+        for (vals, class) in std::iter::once(part).chain(tested) {
             db.prepare_cached(
-                "DELETE FROM search_presence WHERE idx = ? AND vals = ? AND existence = ?
-                 AND conf = ? AND n_rows = 0",
+                "INSERT INTO search_presence VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (idx, vals, existence, conf)
+                 DO UPDATE SET n_rows = n_rows + ?5",
             )?
-            .execute(params![
-                self.id,
-                row.equality,
-                row.existence,
-                row.contribution
-            ])?;
+            .execute(params![self.id, vals, row.existence, class, direction])?;
+            if direction < 0 {
+                db.prepare_cached(
+                    "DELETE FROM search_presence WHERE idx = ? AND vals = ? AND existence = ?
+                     AND conf = ? AND n_rows = 0",
+                )?
+                .execute(params![self.id, vals, row.existence, class])?;
+            }
         }
         Ok(())
     }

@@ -176,6 +176,12 @@ impl World {
         world
     }
 
+    /// Checks that model request `index` gives `reason` for a refused call.
+    pub fn refused(&self, index: usize, reason: &str) {
+        let asked = String::from_utf8_lossy(&self.gateway.recorded()[index].body).into_owned();
+        assert!(asked.contains(reason), "{asked}");
+    }
+
     /// Writes the profile into the home under the name `main`.
     pub fn write_profiles(&self) {
         let set = ProfileSet {
@@ -222,7 +228,7 @@ impl World {
                 let path = Path::new(server).with_file_name(BINARY);
                 assert!(
                     path.is_file(),
-                    "Missing `{}`. Run `cargo build --locked -p harness-binary --bin cf-harness` before the server worker tests.",
+                    "Missing `{}`. Run `cargo build --locked --workspace --bin cf-harness` before the server worker tests.",
                     path.display()
                 );
                 path

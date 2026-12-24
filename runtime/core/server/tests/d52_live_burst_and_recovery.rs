@@ -103,7 +103,7 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
     let server = Server::start(temp.path(), 99).await;
     let (mut s, a) = signed_socket(&server).await;
     let challenge = exchange(&mut s, Further.encode()).await;
-    let b = authenticate(&mut s, &server, &challenge, 1, 1, false).await;
+    let b = authenticate(&mut s, server.addr, &challenge, 1, 1, false, &[]).await;
     assert_ne!(a.session_anchor, b.session_anchor);
     assert_ne!(
         a.welcome.as_ref().unwrap().micro_mac_key,
@@ -1234,6 +1234,7 @@ async fn mixed_live_frame_keeps_the_binding_only_for_the_confirmed_export() {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         })
         .encode()
         .unwrap()
