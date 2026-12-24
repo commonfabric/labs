@@ -1060,8 +1060,9 @@ Give each request a constant that holds nothing else, such as
 as `const { result, pending } = agent(...)`, is named by all of its fields, so
 the save also asks after you add one. Two requests with the same name cannot be
 told apart, and the compiler asks for a constant for each. To show a pattern
-reference twice in one view, give the reference two constants, as in
-`const First = s.editor`, and write `<First/>`.
+reference twice in one view, give the reference two constants, such as
+`const First = s.editor` and `const Second = s.editor`, and write
+`<First/><Second/>`.
 
 The call runs as the person whose change caused it. Members can share a list in
 which one of them may not read every row, or not every result of a call. Write
