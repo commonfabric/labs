@@ -96,12 +96,10 @@ a restart and through a restore that the restore journal covers
   An event that fails a check is not admitted. It gets a _response_ and no
   outcome, and nothing about it is recorded.
 - **CALL-7.** There are two responses that are not outcomes. `busy` says
-  when to send again (SERVER-23, SERVER-24). An event also gets it if it read
-  another space of the same server while that space was in use or changed.
-  `rejected` carries one reason of the table in CALL-14 and says that this
-  message will be rejected again unless something it names changes. After
-  either, the client event identifier is unused, and a query for it
-  (CALL-18) finds no record.
+  when to send again (SERVER-21, SERVER-23, SERVER-24). `rejected` carries
+  one reason of the table in CALL-14 and says that this message will be
+  rejected again unless something it names changes. After either, the client
+  event identifier is unused, and a query for it (CALL-18) finds no record.
 - **CALL-8.** Every admitted event settles, and settles once. Its outcome is
   one of four: committed, refused, `fault`, or `plan-changed`, with the
   meanings of [the outcome table](09-client-and-rendering.md#the-protocol).
@@ -241,7 +239,7 @@ enum Shown<T> { Value(T), Withheld }
   | `evidence` | A trusted action's evidence is absent or does not verify (CLIENT-66) | Which covered field | Refused |
   | `stale-render` | A reviewed action's `render_seq` delivery age exceeds `render_validity_ms` (`commit_time_ms - rendered_at_ms > render_validity_ms`, with no separate `history_floor` check on the base batch), so the render is outside the validity window and the shell must refresh and ask for a fresh gesture (CLIENT-68) | None | Refused |
   | `budget` | The handler used its fuel, the event passed the hop bound (SERVER-27), a run or its commit reached another bound of the server, or the message (or `sealed_burst` pair) is larger than one event or one batch may be | The bound and its value (CALL-29) | Refused, and `rejected` for a message or pair rejected before admission |
-  | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34) | None | Refused |
+  | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34), or the event creates an instance of a pattern whose tables the space holds in an earlier layout | None | Refused |
 
   A detail is an observation and is delivered as CALL-15 says. A client
   shows a class it does not know as a refusal with no detail.

@@ -156,7 +156,10 @@ impl Groups<'_> {
                     filter.push_str(&format!(" AND {g}>?"));
                     parameters.push(Sql::Blob(key.to_vec()));
                 }
-                suffix.push_str(" LIMIT 1");
+                suffix = format!(
+                    " ORDER BY {} LIMIT 1",
+                    schema.order_present(order, false, 0)
+                );
             }
         }
         let sql = format!(

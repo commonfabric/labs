@@ -632,15 +632,33 @@ fn query(plan: &ExecutablePlan, id: QueryId) -> Option<BTreeSet<RelationId>> {
 /// The relations that the trigger query of `rule` reads, with the markers of
 /// the calls that it reaches. One of them is the marker relation of `rule`.
 pub(crate) fn rule(plan: &ExecutablePlan, rule: RuleId) -> Option<Named> {
-    Some(Named {
+    Some(scans(query(plan, plan.rules.get(&rule)?.query)?))
+}
+
+/// The relations that the exported `views` and their queries read, with the
+/// markers of the calls that the queries reach. Nothing renders these views,
+/// so no template can reach another call.
+pub(crate) fn exports(plan: &ExecutablePlan, views: &[ViewId]) -> Option<Named> {
+    let mut relations = BTreeSet::new();
+    for view in views {
+        let view = plan.views.get(view)?;
+        relations.extend(sources(plan, &view.inputs)?);
+        relations.extend(query(plan, view.query)?);
+    }
+    Some(scans(relations))
+}
+
+/// A request that reads all rows of `relations`.
+fn scans(relations: BTreeSet<RelationId>) -> Named {
+    Named {
         posting_query: None,
         seeks: BTreeSet::new(),
-        relations: query(plan, plan.rules.get(&rule)?.query)?,
+        relations,
         windows: BTreeMap::new(),
         search: None,
         appends: BTreeSet::new(),
         evaluates: false,
-    })
+    }
 }
 
 /// The relations whose one row for each scope holds the plan's inputs, as the

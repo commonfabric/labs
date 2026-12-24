@@ -12,11 +12,12 @@ use std::{
 use commonfabric_core_ir::plan::{
     Direction, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IndexDef, LineageId,
     NestedMember, NestedPath, OrderColumn, OrderKey, ProfileHash, RefKind, RelationDef, RelationId,
-    RelationSource, RowKind, Scope, SearchIndexId, StorageClass, TypeDef, TypeId,
+    RelationSource, RowKind, Scope, SearchIndexId, StorageClass, TypeDef, TypeId, executable_hash,
 };
 use commonfabric_core_oplib::text::Text;
 use commonfabric_core_store::{
     binding::{Error, Reader, ReferenceLabels, Row, RowLabels, Store, Window},
+    image::Cursor,
     schema::{Index, RelationKey, Value},
 };
 use rusqlite::Connection;
@@ -444,6 +445,113 @@ fn an_index_keeps_absent_null_and_a_value_apart_after_a_restart() {
     check(&store);
     store.park().unwrap();
     check(&Store::open(&path).unwrap());
+}
+
+#[test]
+fn t_store_9_a_next_page_reads_only_its_own_rows() {
+    const ROWS: u64 = 600;
+    let dir = tempfile::tempdir().unwrap();
+    let mut plan = plan();
+    let relation = plan.relations.get_mut(&RELATION.relation).unwrap();
+    // One row in ten lacks the number, one in ten the text, and every row
+    // lacks the last field.
+    for (id, ty) in [(80, 0), (81, 4), (82, 0)] {
+        let def = field(ty, StorageClass::Column);
+        relation.fields.insert(FieldId(id), def);
+    }
+    // Each order names its fields and whether they descend.
+    let orders = [
+        vec![(80, false)],
+        vec![(80, true)],
+        vec![(81, false)],
+        vec![(81, true)],
+        vec![(82, false)],
+        vec![(82, true), (80, true)],
+        vec![(2, false), (80, true)],
+        vec![(80, true), (81, false)],
+    ];
+    let indexes: Vec<_> = (40..).map(SearchIndexId).take(orders.len()).collect();
+    for (&index, order) in indexes.iter().zip(&orders) {
+        let key = |&(field, descending): &(u32, bool)| OrderKey {
+            column: OrderColumn::Field {
+                field: FieldId(field),
+            },
+            direction: if descending {
+                Direction::Descending
+            } else {
+                Direction::Ascending
+            },
+        };
+        let keys = order.iter().map(key).collect();
+        relation.indexes.insert(index, IndexDef::Ordered { keys });
+    }
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    store.install_plan(&plan).unwrap();
+    for start in (0..ROWS).step_by(50) {
+        store
+            .write(|write| {
+                for number in start..start + 50 {
+                    let mut row = row(number, GRANTED);
+                    row.fields.insert(2, Value::number((number % 3) as f64));
+                    if number % 10 != 0 {
+                        // Several rows share a value, also across two pages.
+                        row.fields.insert(80, Value::number((number % 200) as f64));
+                    }
+                    if number % 10 != 1 {
+                        // The index holds only the start of a long text.
+                        let length = if number % 4 == 0 { 200 } else { 1 };
+                        let text = format!("{:03}", number % 150).repeat(length);
+                        row.fields.insert(81, Value::text(&text.as_str().into()));
+                    }
+                    for index in &indexes {
+                        row.visibility.insert(Index::Declared(index.0), GRANTED);
+                    }
+                    write.upsert(RELATION, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let mut reader = store.reader().unwrap();
+    let both = [false, true];
+    let reads = indexes.iter().zip(&orders);
+    for ((index, order), reverse) in reads.flat_map(|read| both.map(|reverse| (read, reverse))) {
+        let mut page = |limit, after: Option<&Cursor>| {
+            reader.read(|_| Ok(())).unwrap();
+            reader.take_work();
+            let window = Window {
+                limit,
+                reverse,
+                ..window(Index::Declared(index.0))
+            };
+            let rows = reader
+                .read(|read| read.ordered_page(RELATION, window, after))
+                .unwrap();
+            let ids: Vec<_> = rows.iter().map(|(_, _, row)| row.id).collect();
+            let last = rows.into_iter().last().map(|(_, cursor, _)| cursor);
+            (ids, last, reader.take_work())
+        };
+        let (all, ..) = page(ROWS as u32 + 1, None);
+        assert_eq!(all.len(), ROWS as usize);
+        // The value is present in 540 rows, so a page of 20 also ends exactly
+        // before the first row that lacks it.
+        for size in [7, 20] {
+            let (mut found, mut after, _) = page(size, None);
+            while let Some(cursor) = after {
+                let (ids, last, work) = page(size, Some(&cursor));
+                let place = format!("{order:?}, {reverse}, {size} rows after {}", found.len());
+                assert_eq!(work.read_sorts, 0, "{place}: {work:?}");
+                // An order with a text key takes a seek of its own for each
+                // different value of its keys, and each counts as a row read.
+                let size = u64::from(size);
+                assert!(work.rows_read < 4 * size + 8, "{place}: {work:?}");
+                assert!(work.read_steps < 1_000 + 250 * size, "{place}: {work:?}");
+                found.extend(ids);
+                after = last;
+            }
+            assert_eq!(found, all, "{order:?}, {reverse}");
+        }
+    }
 }
 
 #[test]
@@ -2585,4 +2693,75 @@ fn external_handles_share_a_snapshot_and_skip_an_empty_mapping() {
         reader.read(|s| s.external_instance(last.handle())),
         Err(Error::Format("Mismatched instance address"))
     ));
+}
+
+/// A server that keeps verified plans asks a store which plans it has, and
+/// which lineages have an installation.
+#[test]
+fn a_store_names_the_lineage_of_each_plan_and_installation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.retained_lineages().unwrap(), []);
+    assert_eq!(store.installed_lineages().unwrap(), []);
+
+    let [first, second, linked] = [42, 0xab, 7].map(|n| {
+        let mut plan = plan();
+        plan.header.lineage = LineageId([n; 32]);
+        plan
+    });
+    for plan in [&second, &first] {
+        let lineage = plan.header.lineage;
+        store.install_plan(plan).unwrap();
+        store.record_installation(lineage, b"descriptor").unwrap();
+    }
+    store
+        .write(|write| write.retain_executable(&linked))
+        .unwrap();
+    let named = |plans: &[&ExecutablePlan]| {
+        plans
+            .iter()
+            .map(|plan| (executable_hash(plan).unwrap(), plan.header.lineage))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let retained = |store: &Store| store.retained_lineages().map(BTreeMap::from_iter);
+    let all = named(&[&first, &second, &linked]);
+    assert_eq!(retained(&store).unwrap(), all);
+    assert_eq!(
+        store.installed_lineages().unwrap(),
+        [first.header.lineage, second.header.lineage],
+        "a retained plan without an installation is left out"
+    );
+
+    // The store checks a plan the first time that it names it.
+    let damaged = executable_hash(&linked).unwrap();
+    let inspect = Connection::open(&path).unwrap();
+    let damage = "UPDATE plans SET executable = x'00' WHERE hash = ?";
+    assert_eq!(inspect.execute(damage, [damaged.0]).unwrap(), 1);
+    assert_eq!(retained(&store).unwrap(), all);
+    drop(inspect);
+    store.park().unwrap();
+    assert!(retained(&Store::open(&path).unwrap()).is_err());
+}
+
+#[test]
+fn a_store_refuses_an_installation_key_that_names_no_lineage() {
+    for lineage in ["2a", &"é".repeat(32), &"zz".repeat(32)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("space");
+        let mut store = Store::open(&path).unwrap();
+        store.record_installation(LINEAGE, b"descriptor").unwrap();
+        assert_eq!(store.installed_lineages().unwrap(), [LINEAGE]);
+        let key = format!("installation/{lineage}");
+        let insert = "INSERT INTO meta VALUES (?, x'00')";
+        Connection::open(&path)
+            .unwrap()
+            .execute(insert, [key])
+            .unwrap();
+        let error = store.installed_lineages().unwrap_err();
+        assert!(
+            matches!(error, Error::Format("Invalid installation key")),
+            "{lineage}: {error:?}"
+        );
+    }
 }

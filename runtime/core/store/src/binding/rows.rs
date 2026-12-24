@@ -857,12 +857,27 @@ impl WindowRead<'_> {
         self.limit - self.rows.len()
     }
 
+    /// Reads the rows of `query` in the order of the keys from `position` on.
     fn seek(&mut self, query: &Seek, position: usize) -> Result<()> {
+        self.seek_keys(query, position, false)
+    }
+
+    /// The same for a query that excludes rows without a value for the key at
+    /// `position`.
+    fn seek_present(&mut self, query: &Seek, position: usize) -> Result<()> {
+        self.seek_keys(query, position, true)
+    }
+
+    fn seek_keys(&mut self, query: &Seek, position: usize, first_present: bool) -> Result<()> {
         if !self.access.keys[position..]
             .iter()
             .any(|&(column, _)| self.external(column))
         {
-            let order = self.schema.order(self.access, position);
+            let order = if first_present {
+                self.schema.order_present(self.access, position)
+            } else {
+                self.schema.order(self.access, position)
+            };
             self.rows.extend(select_rows(
                 self.db,
                 &query.select(&self.columns, &order),
@@ -874,7 +889,7 @@ impl WindowRead<'_> {
 
         let (column, descending) = self.access.keys[position];
         let (name, key, _) = self.schema.column(column);
-        let nullable = matches!(column, Column::Field(_) | Column::Occurrence);
+        let nullable = !first_present && matches!(column, Column::Field(_) | Column::Occurrence);
         let present = if nullable {
             query
                 .clone()
@@ -2126,10 +2141,10 @@ impl WindowRead<'_> {
             } else {
                 present.constrain(&format!("{key} {op} ?"), [Sql::Blob(boundary)])
             };
-            self.seek(&rest, pos)?;
+            self.seek_present(&rest, pos)?;
             if nullable && self.remaining() > 0 {
                 self.seek(
-                    &seek.constrain(&format!("({name} IS NULL) = 1"), []),
+                    &seek.constrain(&format!("({name} IS NULL) = 1 AND {key} IS NULL"), []),
                     pos + 1,
                 )?;
             }

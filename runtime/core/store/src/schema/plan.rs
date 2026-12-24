@@ -582,11 +582,24 @@ impl Schema {
     }
 
     pub(crate) fn order(&self, access: &Access, prefix: usize) -> String {
+        self.order_terms(access, prefix, false)
+    }
+
+    /// The order for a query that excludes rows without a value for the first
+    /// key after `prefix`. SQLite recognizes a fixed column in ORDER BY but not
+    /// a fixed expression, so to name the test for a value here would make it
+    /// read and sort every remaining row.
+    pub(crate) fn order_present(&self, access: &Access, prefix: usize) -> String {
+        self.order_terms(access, prefix, true)
+    }
+
+    fn order_terms(&self, access: &Access, prefix: usize, first_present: bool) -> String {
         let mut order = Vec::new();
         // SQLite can scan the index in suffix order once these terms are fixed.
-        for &(column, descending) in &access.keys[prefix..] {
+        for (position, &(column, descending)) in access.keys[prefix..].iter().enumerate() {
             let (name, key, _) = self.column(column);
-            if matches!(column, Column::Field(_) | Column::Occurrence) {
+            let present = first_present && position == 0;
+            if !present && matches!(column, Column::Field(_) | Column::Occurrence) {
                 order.push(format!("({name} IS NULL) ASC"));
             }
             let direction = if descending { "DESC" } else { "ASC" };

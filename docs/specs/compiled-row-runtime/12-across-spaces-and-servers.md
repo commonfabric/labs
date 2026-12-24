@@ -121,7 +121,8 @@ cross-space queries (D51).
   `MAX_DERIVATION_HOPS`, fixed at `16`. Adding or retargeting a derived
   dependency edge that creates a cycle or exceeds `16` hops marks that
   foreign input `Unavailable` with reason `Error` (VIEW-79, VIEW-80) at
-  once, without recursion or waiting.
+  once, without recursion or waiting. A reference or a wish that closes a
+  cycle inside one space is unavailable to its reader in the same way.
 - **XSPACE-60.** Parked spaces with only non-rule-backed `DerivedExport`
   edges stay parked when an upstream space commits (SERVER-62). When a
   parked consumer $A$ wakes at the head of a cold chain $C \to B \to A$,
@@ -347,8 +348,11 @@ over authenticated peer connections as follows:
   reference to the instance and an interface that names the verb. The same
   event can change the person's own session state. The runtime does not
   support a write, an effect, or a second call in it yet.
-  1. The event passes the checks of the calling space. Its record holds the
-     call and no outcome, so the client sees the event as admitted (CALL-18).
+  1. The event passes the checks of the calling space. A control needs only a
+     person who can read the page if its handler can change nothing there except
+     session state and does not require the owner (SHARE-22). The event's record
+     holds the call and no outcome, so the client sees the event as admitted
+     (CALL-18).
   2. The called space finds the verb through the caller's interface, as a
      reference in one space does, and checks the acting person's current role
      and access. The person who made the pattern gives the call no authority.
@@ -357,6 +361,11 @@ over authenticated peer connections as follows:
      call whose verb reads a third space waits while that space is in use.
   3. The calling space records the outcome in the batch that removes the
      call, and answers the sessions that wait for it.
+  4. The evidence of a reviewed press covers the calling verb and does not go
+     with the call. While the call waits, no other event can use that evidence.
+     The batch of step 3 consumes it if the call committed, as LABEL-77 says.
+     After a refusal or a fault the person can use it again, and after an
+     outcome that does not say whether the verb ran, nobody can.
 
   One person's calls from one space to another run in the order they were
   made. They do not wait for the calls of another person or to another space,
@@ -515,6 +524,12 @@ agreement between the two clocks, and a slow answer only shortens the time. All
 images on one stream take the cut of its latest confirmation. A lapsed or
 refused image is removed, and the views that used it are computed again. Only
 display uses an image. No commit depends on one, so these reads need no fence.
+
+A view follows a space that moves. When a server gives up a space or opens one,
+it computes the views that read the space again, through an image or in place.
+While the space is closed for a move, those views keep what they show. A view
+that wishes for its viewer's home keeps its value while the home is on another
+server, because a wish reads the home only in place.
 
 ### Mirrors and leases
 

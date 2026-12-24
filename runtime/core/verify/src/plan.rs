@@ -59,7 +59,10 @@ pub use lookup::{Equality, Lookup, ReferenceLookup, member_lookup, reference_loo
 pub use query::{numeric_window_sort, row_field_sort, sorted_window_key};
 mod schema;
 mod sections;
-pub use sections::{drawing_attribute, safe_preview_url, safe_property, safe_url, url_parameter};
+pub use sections::{
+    computed_drawing_attribute, drawing_attribute, drawing_element, safe_preview_url,
+    safe_property, safe_url, url_parameter,
+};
 mod viewer;
 pub use viewer::{drawn_properties, emptied_property, viewer_property};
 
@@ -705,6 +708,10 @@ fn installed_schemas<'a>(imports: &[&'a InstalledPlan]) -> Vec<(PlanHash, &'a Ex
     imports.iter().map(|p| (p.hash, &p.plan)).collect()
 }
 
+/// Counts the plans checked in isolated measurements.
+#[cfg(feature = "measure")]
+pub static CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Checks the schema and its dependent sections against one shared work budget.
 fn check_sections(
     plan: &ExecutablePlan,
@@ -712,6 +719,8 @@ fn check_sections(
     budget: &schema::Budget,
     predecessor: bool,
 ) -> Check<Artifacts> {
+    #[cfg(feature = "measure")]
+    CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     require(
         plan.header.execution_profile.is_supported(),
         reasons::UnsupportedExecutionProfile(plan.header.execution_profile),
@@ -768,6 +777,7 @@ mod kind {
     pub const INDEX: u16 = INT | NUMBER;
     pub const NUMERIC: u16 = INDEX | DECIMAL;
     pub const ORDERED: u16 = BOOL | NUMERIC | STRING | DATE_TIME_ENUM | OPAQUE;
+    pub const DRAWN: u16 = BOOL | INDEX | STRING | DATE_TIME_ENUM;
     pub const NATIVE: u16 = UNIT | BOOL | INDEX | STRING | PRINCIPAL | DATE_TIME_ENUM | REASON;
 
     pub fn accepts(ty: &TypeDef, mask: u16) -> bool {
