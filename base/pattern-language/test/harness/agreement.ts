@@ -254,7 +254,8 @@ const typeErrors = new Set([
 // patterns fixtures. The native checker stops at the first error in each: the
 // invalid tone, and the row without an issuer. The board survey, the loop over
 // property names, the label and the mutating collection probe also have specific
-// native diagnostics.
+// native diagnostics. TypeScript gives `exact[0]` the type of an element, and the
+// native checker adds `undefined` (LANG-17).
 const rejections = new Map([
   ["test/authoring-controls.tsx", {
     rule: "Type error",
@@ -273,6 +274,12 @@ const rejections = new Map([
     message: "the event sends no detail",
     line: 260,
     column: 23,
+  }],
+  ["authoring-10", {
+    rule: "Type error",
+    message: "narrow the receiver before reading this field",
+    line: 9,
+    column: 34,
   }],
   ["syntax-48", {
     rule: "LANG-35",
