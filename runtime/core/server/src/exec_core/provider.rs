@@ -28,6 +28,7 @@ struct Reach<'a> {
     protected: Box<dyn Fn(Id) -> HostResult<bool> + 'a>,
     reader: crate::resolve::PathReader<'a>,
     labels: &'a LabelStore,
+    time: u64,
 }
 
 pub(crate) struct Provider<'a> {
@@ -846,8 +847,13 @@ impl BrowserBindings {
                 break None;
             };
             let unassigned = Default::default();
-            let directory = state.selection.directory.as_ref();
-            let roles = directory.map_or(&unassigned, |directory| &directory.roles);
+            let roles = match &state.selection.directory {
+                Some(directory) => directory.members(&policies, reach.time),
+                None => Some(&unassigned),
+            };
+            let Some(roles) = roles else {
+                break None;
+            };
             let next = self
                 .instance_inputs(edge.instance)
                 .find(|e| e.input == input.0 && e.consumer == edge.provider);
@@ -897,6 +903,7 @@ impl BrowserBindings {
                 admits: Box::new(admits),
             },
             labels,
+            time,
         }
     }
 

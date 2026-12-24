@@ -679,6 +679,18 @@ pub(crate) fn policies<'a>(
         .collect()
 }
 
+/// Whether no role that these policies use has expired at `time`. A role that
+/// is a field of another row ends with that row.
+pub(crate) fn current(policies: &[&PolicyDef], references: &References, time: u64) -> bool {
+    policy_parameters(policies.iter().copied()).all(|parameter| match parameter {
+        AtomParameter::Input { input } => references
+            .get(input)
+            .and_then(|role| role.expiry)
+            .is_none_or(|end| end >= time as i64),
+        _ => true,
+    })
+}
+
 /// The members of the roles that these policies use. None if a role has no
 /// members at this snapshot, or if not everyone may know them.
 pub(crate) fn policy_roles(
@@ -687,7 +699,6 @@ pub(crate) fn policy_roles(
     policies: &[&PolicyDef],
     bindings: &BTreeMap<InputId, Binding>,
 ) -> commonfabric_core_store::binding::Result<Option<BTreeMap<InputId, Vec<String>>>> {
-    let now = (crate::lifecycle::now() / 1000) as i64;
     let used = || policy_parameters(policies.iter().copied());
     let mut references = References::new();
     for parameter in used() {
@@ -697,11 +708,12 @@ pub(crate) fn policy_roles(
         let Some(binding) = bindings.get(input) else {
             return Ok(None);
         };
-        if let Some(role) = reference(snapshot, labels, binding, |_| true)?
-            && role.expiry.is_none_or(|end| end >= now)
-        {
+        if let Some(role) = reference(snapshot, labels, binding, |_| true)? {
             references.insert(*input, role);
         }
+    }
+    if !current(policies, &references, crate::lifecycle::now() / 1000) {
+        return Ok(None);
     }
     Ok(resolve_roles(used(), bindings, &references))
 }
@@ -1300,4 +1312,44 @@ pub(in crate::directory) fn rebind(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_ir::plan::{Confidentiality, IntegrityExpr, PolicyAtom, PolicyClause};
+
+    // A role that is a field of another row ends with that row, for each policy that
+    // uses it and for no other.
+    #[test]
+    fn a_role_from_another_row_ends_with_that_row() {
+        let (role, other) = (InputId(1), InputId(2));
+        let uses = |input| PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: [PolicyClause {
+                    alternatives: [PolicyAtom {
+                        kind: 0,
+                        parameters: vec![AtomParameter::Input { input }],
+                        guards: Default::default(),
+                        evidence: Default::default(),
+                    }]
+                    .into(),
+                }]
+                .into(),
+            },
+            integrity: IntegrityExpr::None,
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: None,
+        };
+        let ends = Reference {
+            value: Value::Array(vec![]),
+            label: Default::default(),
+            expiry: Some(100),
+        };
+        let references = References::from([(role, ends)]);
+        for (input, time, expected) in [(role, 100, true), (role, 101, false), (other, 101, true)] {
+            assert_eq!(current(&[&uses(input)], &references, time), expected);
+        }
+    }
 }

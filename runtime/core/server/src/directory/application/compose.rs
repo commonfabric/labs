@@ -1054,6 +1054,11 @@ impl Live {
                 .fields
                 .insert(field);
         }
+        // The role does not depend on the inputs that lead to the fields.
+        let viewer = wrapper.0.actor.principal.as_str().into();
+        world
+            .instance_roles
+            .insert(site.handle, (viewer, site.role, site.audience.clone()));
         let mut expiry = ProviderExpiry(None);
         for (owner, (installed, path, fields)) in owners {
             wrapper.2.insert(owner);
@@ -1755,6 +1760,42 @@ impl Live {
         let mut providers = BTreeMap::new();
         let mut exports = BTreeMap::new();
         for (id, edges) in targets {
+            // Whether the page opens must not depend on where a reference leads
+            // that this person may not read.
+            let mut readable = false;
+            for (row, field, _) in &edges {
+                let mark = host.world.stored_label(row, *field, &mut current.labels);
+                readable |= mark.ok()?.is_none_or(|mark| {
+                    current
+                        .labels
+                        .can_access_id(host.session.clearance(), &mark)
+                        == Ok(true)
+                });
+            }
+            if !readable {
+                for (_, _, interface) in edges {
+                    // A wish can have supplied the instance already.
+                    let view = (id, interface, None);
+                    if !host.world.member_unavailable.contains_key(&view) {
+                        let reason = UnavailableReason::Refused;
+                        let public = current.labels.public();
+                        unavailable_instance(
+                            &mut host.world,
+                            &d.plan,
+                            id,
+                            interface,
+                            public,
+                            reason,
+                        );
+                    }
+                    current.home_inputs.extend(
+                        program
+                            .external_arguments(id, interface, &mut current.labels, &mut host.world)
+                            .ok()?,
+                    );
+                }
+                continue;
+            }
             current.dependencies.insert(*id.as_bytes());
             let external = self
                 .reader

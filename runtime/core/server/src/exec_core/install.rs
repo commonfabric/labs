@@ -132,6 +132,18 @@ impl DirectoryInputs {
         self.references.is_some()
     }
 
+    /// The members of the roles that `policies` use, unless a role has expired.
+    pub(super) fn members(
+        &self,
+        policies: &[&PolicyDef],
+        time: u64,
+    ) -> Option<&BTreeMap<InputId, Vec<String>>> {
+        self.references
+            .iter()
+            .all(|references| inputs::current(policies, references, time))
+            .then_some(&self.roles)
+    }
+
     pub fn readable(&self, principal: PrincipalId, labels: &LabelStore, time: u64) -> bool {
         let clearance = crate::describe::clearance_at(principal, labels, time);
         let (Some(bindings), Some(references)) = (&self.bindings, &self.references) else {

@@ -7175,11 +7175,14 @@ async fn a_private_input_passes_on_its_fields_only_to_its_readers() {
             };
             for (case, elsewhere, app, page) in &pages {
                 let reply = open(&server, viewer, *app, page).await;
-                let seen = matches!(&reply, ServerMessage::First(first)
-                    if [&first.rows, &first.support_rows]
-                        .iter()
-                        .any(|rows| contains_value(rows, text("first"))));
-                check(format!("page, {case}"), seen, expected);
+                let seen = |wanted| {
+                    matches!(&reply, ServerMessage::First(first)
+                        if [&first.rows, &first.support_rows]
+                            .iter()
+                            .any(|rows| contains_value(rows, text(wanted))))
+                };
+                check(format!("page, {case}"), seen("first"), expected);
+                check(format!("placeholder, {case}"), seen("gone"), !expected);
                 // Nobody can put a value of a private input, or one of another
                 // space, where others read it.
                 let mut socket = server.connect(viewer).await;
@@ -7223,4 +7226,80 @@ async fn a_private_input_passes_on_its_fields_only_to_its_readers() {
         server.stop().await;
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// DATA-12. A page opens for a person who may not read its private input, or that of
+// an instance on it, whether or not they may read the instance that the input names.
+// Their role in the space of the instance on the page does not depend on that either.
+#[tokio::test]
+async fn a_page_does_not_tell_what_a_private_input_leads_to() {
+    // Nobody may open a note without a team, because its secret has no reader.
+    let note = r#"
+import {pattern,type Confidential,type PatternState,type Principal,type UserRole,UI} from "@commonfabric/pattern-language";
+type State = {team:Principal[];title:string;secret:Confidential<string,readonly [UserRole<"team">]>};
+export const Page = pattern((s:PatternState<State>)=>({title:s.title,[UI]:<p>{s.secret}</p>}));
+"#;
+    let wrapper = r#"
+import {pattern,type Confidential,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+export const Page = pattern(({card}:PatternState<{card:Confidential<InstanceRef<{title:string}>,Owner>}>)=>({...card}));
+"#
+    .replace("OWNER", &did(&id(1)));
+    let reads = r#"
+import {isUnavailable,myRole,pattern,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
+type State = {card:InstanceRef<{title:string}>;body:Default<Text,"">};
+export const Page = pattern((s:PatternState<State>)=>({
+    [UI]:<div>EDITOR<p>{myRole(s.card)==="writer"?"writes":"other"}</p><p>{isUnavailable(s.card.title)?"gone":s.card.title}</p></div>
+}));
+"#;
+    let state = "card:Confidential<InstanceRef<{title:string}>,Owner>";
+    let (_dir, server, mut owner, [near, far, _]) = three_spaces().await;
+    let mut n = 0;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    for space in [near, far] {
+        let writer = SpaceVerb::Grant(person(2), Role::Writer);
+        commit(&mut owner, space, next(), writer).await;
+    }
+    let lock = pattern(&mut owner, near, note, next()).await;
+    let passes = pattern(&mut owner, near, &wrapper, next()).await;
+    let mut wrong = vec![];
+    for (readable, team) in [(true, team(2)), (false, Value::Array(vec![]))] {
+        let bound = [
+            ("team", team),
+            ("title", text("first")),
+            ("secret", text("secret")),
+        ];
+        let note = instance(&mut owner, near, &lock, next(), &bound).await;
+        let bound = [("card", Value::Ref(note.1))];
+        let middle = instance(&mut owner, near, &passes, next(), &bound).await;
+        for editing in [false, true] {
+            let editor = if editing {
+                "<cf-code-editor $value={s.body}/>"
+            } else {
+                ""
+            };
+            let reads = reads.replace("EDITOR", editor);
+            let holds = owned_page(state, "<p>open</p>", editing);
+            for (source, space, card, expected) in [
+                (&holds, near, Value::Ref(note.1), &["open"][..]),
+                (&reads, near, Value::Ref(middle.1), &["gone", "writes"]),
+                (&reads, far, address(&server, middle), &["gone", "writes"]),
+            ] {
+                let page = pattern(&mut owner, space, source, next()).await;
+                let app = instance(&mut owner, space, &page, next(), &[("card", card)]).await;
+                let reply = open(&server, 2, app, &page).await;
+                let shown = matches!(&reply, ServerMessage::First(first)
+                    if expected.iter().all(|t| contains_value(&first.rows, text(t))));
+                if !shown {
+                    let elsewhere = space == far;
+                    wrong.push((readable, editing, elsewhere, expected, format!("{reply:?}")));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
 }
