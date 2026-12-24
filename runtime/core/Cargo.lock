@@ -402,6 +402,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "notify",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",
@@ -431,6 +432,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -483,6 +485,7 @@ dependencies = [
  "commonfabric-core-reference",
  "commonfabric-core-store",
  "commonfabric-core-verify",
+ "rusqlite",
  "serde_json",
 ]
 
@@ -589,6 +592,7 @@ dependencies = [
 name = "commonfabric-core-server"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
  "base64",
  "commonfabric-core-abi",
@@ -616,7 +620,6 @@ dependencies = [
  "quinn",
  "rayon-core",
  "rcgen",
- "ring",
  "rmp-serde",
  "rusqlite",
  "rustls",
@@ -698,6 +701,7 @@ dependencies = [
  "commonfabric-core-identity",
  "commonfabric-core-ir",
  "commonfabric-core-kernel",
+ "commonfabric-core-oplib",
  "commonfabric-core-protocol",
  "commonfabric-core-reference",
  "commonfabric-core-server",
@@ -1189,6 +1193,7 @@ dependencies = [
  "commonfabric-core-kernel",
  "harness-records",
  "harness-store",
+ "regex-lite",
  "serde",
  "serde_json",
  "tempfile",
@@ -2724,6 +2729,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "regex-lite"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
 
 [[package]]
 name = "ring"

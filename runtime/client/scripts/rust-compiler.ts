@@ -68,8 +68,7 @@ export async function compileRust(
       "commonfabric-compiler",
       [
         "--offline",
-        "-p",
-        "commonfabric-core-compiler",
+        "--workspace",
         "--bin",
         "commonfabric-compiler",
       ],

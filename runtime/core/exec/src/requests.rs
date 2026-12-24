@@ -34,8 +34,8 @@ pub trait Host {
         labels: &LabelDictionary,
     ) -> Result<(), &'static str>;
 
-    /// Reports a stored response that is pending or failed.
-    fn unsettled(&self, asked: Asked);
+    /// Reports a stored response that is `pending` or failed.
+    fn unsettled(&self, asked: Asked, pending: bool);
 }
 
 /// Answers with an error where no part of the host sends a request.
@@ -55,7 +55,7 @@ impl Host for Unsent {
         Err("MissingPayer")
     }
 
-    fn unsettled(&self, _: Asked) {}
+    fn unsettled(&self, _: Asked, _: bool) {}
 }
 
 /// Names the label class of each request in one evaluation. A label that has no

@@ -18,7 +18,9 @@
 //! little-endian length and then that many bytes. Towards the host a frame
 //! is one CRAB v1 message. Towards the router it is a [`HostMsg`]: a CRAB
 //! message, or a refusal of the whole stream, which is the stream's last
-//! frame. The layout is the one `cf-crab-wire`'s `link` module defines on
+//! frame. A CRAB `closing` with the reason `authority` is also a last frame:
+//! a delegation of the session is revoked, so the client's whole session is
+//! over. The layout is the one `cf-crab-wire`'s `link` module defines on
 //! the router.
 
 use std::{
@@ -1773,7 +1775,9 @@ impl SpaceControl {
     /// Only for a space that is not open: one never opened, or
     /// [evicted](Self::evict_space). The next request the gate admits
     /// opens it from `root`, recovering it first if it had effects still to
-    /// deliver. Mounting a space at the root it has already is a no-op.
+    /// deliver. A mount reads the revocations in the space's files and ends
+    /// each session whose delegation they revoke. At the root the space has
+    /// already, a mount does nothing else.
     pub async fn mount_space(&self, space: &str, root: PathBuf) -> crate::HostResult<()> {
         let (directory, id) = self.resolve(space)?;
         directory.mount(id, &root).await

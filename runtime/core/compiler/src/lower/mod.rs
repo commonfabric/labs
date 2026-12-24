@@ -9,7 +9,7 @@ use crate::{
     lock::{self, Declarations},
     resolve::{Body, Graph, PatternHandlers, Result},
     spans::{GetSpan, Span},
-    types::{Field, Fields, Key, Ty, UNKNOWN},
+    types::{Field, Fields, Key, TIME, Ty, UNKNOWN},
 };
 use commonfabric_core_ir::plan::*;
 use std::{
@@ -29,11 +29,15 @@ mod issue;
 mod iteration;
 mod json;
 mod null;
+mod period;
 mod query;
 mod removal;
 mod schema;
+mod temporal;
+mod text;
 mod view;
 use crate::LinkedPlan;
+use crate::types::matches::Group;
 use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
 use composition::{Application, Pattern, declarations, entry, order};
 use first_rows::{Columns, FirstRows};
@@ -72,10 +76,16 @@ struct Lower<'a, 'b> {
     plan: ExecutablePlan,
     lock: PlanLock,
     operations: Map<FunctionId, (String, String)>,
+    /// The functions of `dates.ts` in use, by name and types of arguments.
+    dates: Map<(String, Vec<TypeId>), temporal::SharedDate>,
     policy_inputs: Map<String, InputId>,
     state: Map<String, Slot>,
     names: Map<TypeId, Vec<String>>,
     variants: Map<TypeId, Vec<Ty>>,
+    /// The types of matches, with the groups of their regular expressions.
+    matches: Map<TypeId, Rc<[Group]>>,
+    /// Whether each field of the `groups` of a match is always present.
+    named_groups: Map<TypeId, Vec<bool>>,
     row_types: Map<Key, (TypeId, Fields)>,
     handlers: Map<(String, u32), HandlerId>,
     events: Map<HandlerId, Map<String, FieldId>>,
@@ -88,6 +98,8 @@ struct Lower<'a, 'b> {
     private_texts: Vec<(TemplateId, HoleId, PrivateText)>,
     notices: Vec<Error>,
     active: Set<Key>,
+    /// The call whose sign orders the elements of a sort.
+    ordering: Option<(String, Span)>,
     loop_assignments: Option<LoopAssignments>,
     /// The names that hold a copy of a stored collection's rows.
     copies: Set<Key>,
@@ -244,6 +256,29 @@ pub(crate) fn build(
     }
     if patterns.is_empty() {
         return Ok(None);
+    }
+    for pattern in patterns.values() {
+        let mut fields = pattern.state.iter();
+        let member = fields.find_map(|(name, field)| interface::unmatched(name, &field.ty));
+        let state = (&pattern.body_file, &pattern.body, member);
+        let events = pattern.handlers.iter().map(|((file, _), _, body, types)| {
+            let member = interface::unmatched("", &types[0]);
+            (file, body, member)
+        });
+        for (file, body, member) in std::iter::once(state).chain(events) {
+            if let Some(member) = member {
+                return Err(graph.error(
+                    file,
+                    body.params.span,
+                    "PLAN-14",
+                    format!(
+                        "No instance can supply `{member}`, because it mixes record types. Declare \
+                         one record type with a field that names the kind and optional fields for \
+                         the rest, or one list or query for each record type."
+                    ),
+                ));
+            }
+        }
     }
     let selected = entry(&graph, &patterns)?;
     if let Some(types) = types {
@@ -404,10 +439,13 @@ pub(crate) fn build(
             plan: emit::new_plan(LineageId(bytes)),
             lock,
             operations: Map::new(),
+            dates: Map::new(),
             policy_inputs: Map::new(),
             state: Map::new(),
             names: Map::new(),
             variants: Map::new(),
+            matches: Map::new(),
+            named_groups: Map::new(),
             row_types: Map::new(),
             handlers: Map::new(),
             events: Map::new(),
@@ -420,6 +458,7 @@ pub(crate) fn build(
             private_texts: vec![],
             notices: vec![],
             active: Set::new(),
+            ordering: None,
             loop_assignments: None,
             copies: Set::new(),
             sites,

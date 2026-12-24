@@ -215,9 +215,10 @@ function cargo(machine: Machine, args: readonly string[]): DriverProcess {
       }),
     );
   }
-  const packages = args.flatMap((arg, at) =>
-    args[at - 1] === "-p" ? [arg] : []
-  );
+  // The driver selects the whole workspace: every package the machine holds.
+  const packages = args.includes("--workspace")
+    ? Object.keys(machine.tests).map((unit) => unit.split("/")[1]!)
+    : [];
   const lines: string[] = [];
   for (const unit of Object.keys(machine.tests)) {
     const name = unit.split("/")[1]!;
@@ -334,7 +335,6 @@ async function planFile(
   const full: CargoPlan = {
     root: machine.root,
     workspace: `${machine.root}/core`,
-    packages: [...new Set(targets.map((target) => target.package))],
     cargoArgs: ["--locked"],
     features: [],
     env: { CARGO_PROFILE_DEV_DEBUG: "0" },
@@ -533,7 +533,7 @@ describe("run", () => {
       });
       expect([...results.failures.values()]).toEqual([
         `Cargo built no test binary for ${LIB}\n` +
-        "`cargo test --no-run --no-fail-fast --lib -p sums -p other --locked` " +
+        "`cargo test --no-run --no-fail-fast --lib --workspace --locked` " +
         "exited 101\nerror in sums",
       ]);
     });
@@ -542,15 +542,14 @@ describe("run", () => {
       const machine = await machineWith({ tests: { [LIB]: ["adds"] } });
       const { deps, started } = scripted(machine);
       const plan = await planFile(machine, {
-        builds: [{ args: ["-p", "tools", "--bin", "helper"], units: [LIB] }],
+        builds: [{ bins: ["helper"], units: [LIB] }],
       });
       expect(await main([plan], deps)).toBe(0);
       const [build] = cargoRuns(started, "build");
       const [test] = cargoRuns(started, "test");
       expect(build!.args).toEqual([
         "build",
-        "-p",
-        "tools",
+        "--workspace",
         "--bin",
         "helper",
         "--locked",
@@ -561,8 +560,7 @@ describe("run", () => {
         "--no-run",
         "--no-fail-fast",
         "--lib",
-        "-p",
-        "sums",
+        "--workspace",
         "--locked",
         "--message-format=json",
       ]);
@@ -593,7 +591,7 @@ describe("run", () => {
       const plan = await planFile(machine, {
         targets: [planned(LIB), planned(OTHER)],
         coverage: [{ directory, units: [LIB] }],
-        builds: [{ args: ["-p", "tools", "--bin", "helper"], units: [LIB] }],
+        builds: [{ bins: ["helper"], units: [LIB] }],
       });
       expect(await main([plan], deps)).toBe(0);
       const wrapper = path.join(machine.work, "target/instrument-coverage");
@@ -763,13 +761,13 @@ describe("run", () => {
       const { deps, started } = scripted(machine);
       const plan = await planFile(machine, {
         targets: [planned(LIB), planned(OTHER)],
-        builds: [{ args: ["-p", "tools", "--bin", "helper"], units: [LIB] }],
+        builds: [{ bins: ["helper"], units: [LIB] }],
       });
       expect(await main([plan], deps)).toBe(1);
       const results = await recorded(machine);
       expect(results.outcomes).toEqual({ [LIB]: "fail", [OTHER]: "fail" });
       expect([...results.failures.values()][0]).toBe(
-        "`cargo build -p tools --bin helper --locked` exited 101\n" +
+        "`cargo build --workspace --bin helper --locked` exited 101\n" +
           "error in tools",
       );
       expect(cargoRuns(started, "test")).toEqual([]);
@@ -958,13 +956,12 @@ describe("run", () => {
       );
     });
 
-    it("selects every package of the suite and each target kind once", async () => {
+    it("selects the whole workspace and each target kind once", async () => {
       const machine = await machineWith({
         tests: { [LIB]: ["adds"], [WHOLE]: [], [OTHER]: ["works"] },
       });
       const { deps, started } = scripted(machine);
       const plan = await planFile(machine, {
-        packages: ["other", "sums", "tools"],
         features: ["sums/search", "verbose"],
         targets: [
           planned(LIB),
@@ -980,12 +977,7 @@ describe("run", () => {
         "--lib",
         "--test",
         "figures",
-        "-p",
-        "other",
-        "-p",
-        "sums",
-        "-p",
-        "tools",
+        "--workspace",
         "--features",
         "sums/search,verbose",
         "--locked",

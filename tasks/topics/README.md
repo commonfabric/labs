@@ -56,8 +56,8 @@ When the server closes the connection for a restart or an expired session, or
 refuses a new one as unavailable, follow opens a new `cf session` and compares
 against the same seen file, so changes made in between are reported. Once it has
 recorded a baseline, it also reconnects to a server that cannot be reached. It
-waits at least as long as the server asks. The first new connection is otherwise
-immediate, and the wait then doubles from 1 to 60 seconds while connections keep
+first waits as long as the server asks, and then for a random time in the upper
+half of a range. The range doubles from 1 to 60 seconds while connections keep
 failing before a complete observation. Each wait is reported on stderr. Other
 failures end the command with status 1.
 
@@ -121,8 +121,7 @@ when it next starts. A draft cannot be edited while its write is under way.
 Quitting waits for the writes under way, and asking to quit again stops waiting:
 no write that has not yet been sent is then sent, and quitting names every write
 that may not have landed and every write that was not made. Only one browser can
-run for the same board and signer at a time. If the session disconnects, reopen
-the task.
+run for the same board and signer at a time.
 
 The browser keeps the newest activity it saw when it first ran, as the board
 timed it, read timestamps, drafts, the name writes are signed with and whether
@@ -142,7 +141,20 @@ arrives as a card that types its content in and glows, and the Topic lights up
 in the list. A Topic that comes into the list is compared with how the list last
 showed it: its title, and the comments and links its own timestamps place after
 that. Without a terminal, `watch` prints the recent activity each time it
-changes.
+changes, and any loss of the connection on standard error.
+
+Both views reach the board through `connection.ts`, which opens a new
+`cf session` when the server closes the connection or cannot be reached, even at
+the start. It waits between attempts as `follow` does, for as long as it takes.
+The views meanwhile show what they last read, under an **offline** mark, with
+the problem and the wait. On the new session every view is followed again from a
+whole first window, a few at a time, since the server ends a session with more
+than 32 unanswered requests. Reads are made again. A write is sent only once:
+one not yet sent waits for the connection, and the outcome of one cut off is
+unknown. A failure that `cf` reports and a new connection cannot fix, such as a
+refused key, leaves the view offline. A connection that dies silently, as when
+the computer sleeps, is found out by TCP keepalive after about a minute without
+an answer.
 
 Both views run through `terminal.ts`, which takes the screen and the keys, draws
 only the rows that change, and gives the terminal back however the view ends.

@@ -7,9 +7,7 @@ use std::{
 };
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{
-    ExternalIngest, IntegrityAtom, KernelFault, LabelDictionary, TimedLabel,
-};
+use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom, LabelDictionary, TimedLabel};
 
 use super::QueryCursor;
 
@@ -96,20 +94,17 @@ pub(super) struct CollectionIndex {
     pub scanned: usize,
     heights: [u16; commonfabric_core_oplib::collections::MAX_DEPTH],
     aliases: usize,
-    pending_selections: usize,
 }
 
 impl CollectionIndex {
     pub fn add(&mut self, value: &Datum) {
         self.heights[value.height] += 1;
         self.aliases += usize::from(value.has_aliases());
-        self.pending_selections += usize::from(value.pending_selection);
     }
 
     pub fn remove(&mut self, value: &Datum) {
         self.heights[value.height] -= 1;
         self.aliases -= usize::from(value.has_aliases());
-        self.pending_selections -= usize::from(value.pending_selection);
     }
 
     pub fn apply(&self, datum: &mut Datum) {
@@ -119,7 +114,6 @@ impl CollectionIndex {
             .rposition(|n| *n > 0)
             .map_or(0, |i| i + 1);
         datum.nested_aliases = self.aliases != 0;
-        datum.pending_selection = self.pending_selections != 0;
     }
 }
 
@@ -187,10 +181,6 @@ pub struct Datum {
     // Put the discriminant niche first on Wasm so Option and Result
     // can copy the remaining fields together.
     nested_aliases: bool,
-    // Selection follows projections and aliases, even after a snapshot.
-    // Only paths with deferred work need rebuilding at the boundary.
-    pub(super) pending_selection: bool,
-    pub(super) selected: bool,
     pub value: Rc<Value>,
     pub(super) query_cursor: Option<Rc<QueryCursor>>,
     height: usize,
@@ -255,29 +245,14 @@ impl Datum {
 
     /// Labels a scalar or the shape of a compound value.
     pub fn new(value: Value, label: TimedLabel) -> Self {
-        let (height, nested_aliases, pending_selection) = value.shape();
+        let (height, nested_aliases) = value.shape();
         Self {
             value: Rc::new(value),
             label,
             query_cursor: None,
             height,
             nested_aliases,
-            pending_selection,
-            selected: false,
             alias: None,
-        }
-    }
-
-    /// The same occurrence, with the same label and selection, sharing the
-    /// data of another value.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn with_data(&self, other: Self) -> Self {
-        Self {
-            query_cursor: self.query_cursor.clone(),
-            label: self.label.clone(),
-            selected: self.selected || other.selected,
-            pending_selection: other.pending_selection || (self.selected && other.height != 0),
-            ..other
         }
     }
 
@@ -297,12 +272,11 @@ impl Datum {
         self.query_cursor.as_deref()
     }
 
-    pub(super) fn replace_data(&mut self, other: &Self) {
+    /// Takes the data of another value and keeps the label.
+    pub(crate) fn replace_data(&mut self, other: &Self) {
         self.value = other.value.clone();
         self.height = other.height;
         self.nested_aliases = other.nested_aliases;
-        self.selected |= other.selected;
-        self.pending_selection = other.pending_selection || (self.selected && self.height != 0);
     }
 
     pub(super) fn fits_child(&self) -> bool {
@@ -310,28 +284,12 @@ impl Datum {
     }
 
     pub(super) fn refresh_shape(&mut self) {
-        (self.height, self.nested_aliases, self.pending_selection) = self.value.shape();
+        (self.height, self.nested_aliases) = self.value.shape();
     }
 
     pub(super) fn append_child(&mut self, child: &Datum) {
         self.height = self.height.max(child.height + 1);
         self.nested_aliases |= child.has_aliases();
-        self.pending_selection |= child.pending_selection;
-    }
-
-    /// Selection drops authorship on this path and on later projections of its fields.
-    pub(crate) fn strip_authorship(
-        &mut self,
-        labels: &mut LabelDictionary,
-    ) -> Result<(), KernelFault> {
-        self.label = labels.without_authorship(&self.label)?;
-        self.mark_selected();
-        Ok(())
-    }
-
-    pub(super) fn mark_selected(&mut self) {
-        self.pending_selection |= !self.selected && self.height != 0;
-        self.selected = true;
     }
 
     pub(super) fn has_aliases(&self) -> bool {
@@ -392,16 +350,14 @@ impl Value {
     }
 
     /// Collects shape properties in one traversal of the immediate children.
-    fn shape(&self) -> (usize, bool, bool) {
+    fn shape(&self) -> (usize, bool) {
         let mut height = 0;
         let mut aliases = false;
-        let mut pending = false;
         for child in self.children() {
             height = height.max(child.height.saturating_add(1));
             aliases |= child.has_aliases();
-            pending |= child.pending_selection;
         }
-        (height, aliases, pending)
+        (height, aliases)
     }
 
     /// Estimates the allocation of this value's own data and shared child slots.
@@ -926,23 +882,4 @@ fn same_key_uses_blob_identity_without_upload_evidence() {
         media_type: "text/html".into(),
         ..file
     })));
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_selected_place_stays_selected_when_its_data_changes() {
-        let mut labels = LabelDictionary::new();
-        let public = labels.public();
-        let new = |value| Datum::new(value, public.clone());
-        let mut place = new(Value::Int(1));
-        place.strip_authorship(&mut labels).unwrap();
-        assert!(place.selected && !place.pending_selection);
-
-        let nested = new(Value::Record([(0, new(Value::Int(2)))].into()));
-        let changed = place.with_data(nested);
-        assert!(changed.selected && changed.pending_selection);
-    }
 }

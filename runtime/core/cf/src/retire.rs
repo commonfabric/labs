@@ -33,28 +33,17 @@ async fn owns(client: &Client, space: &Address) -> Result<Option<bool>> {
 /// row of `spaces` and the `address` of a row of `profiles`. Any other shape
 /// is an error.
 async fn first_texts(client: &Client, home: &Address, name: &str) -> Result<Vec<String>> {
-    let view = at(home, Entity::Root, vec![name.into()])?;
-    let delivery = client.read_typed(&view, Read::default()).await?;
-    let unexpected = || format!("Unexpected entry in the home space's {name}");
+    let list = at(home, Entity::Root, vec![name.into()])?;
     let mut texts = Vec::new();
-    for edit in delivery.changes.into_values().flatten() {
-        let TypedEdit::Update(row) = edit else {
-            continue;
+    for item in client.read_list(&list).await? {
+        let text = match &item {
+            Some(TypedValue::Record(fields)) => fields.get(&0),
+            _ => None,
         };
-        for field in row.fields {
-            let Some(TypedValue::Array(records)) = field.value else {
-                return Err(unexpected().into());
-            };
-            for record in records {
-                let Some(TypedValue::Record(fields)) = record else {
-                    return Err(unexpected().into());
-                };
-                match fields.get(&0) {
-                    Some(TypedValue::Text(text)) if text.is_empty() => (),
-                    Some(TypedValue::Text(text)) => texts.push(text.clone()),
-                    _ => return Err(unexpected().into()),
-                }
-            }
+        match text {
+            Some(TypedValue::Text(text)) if text.is_empty() => (),
+            Some(TypedValue::Text(text)) => texts.push(text.clone()),
+            _ => return Err(format!("Unexpected entry in the home space's {name}").into()),
         }
     }
     Ok(texts)
