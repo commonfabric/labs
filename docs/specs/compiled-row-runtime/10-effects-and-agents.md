@@ -635,8 +635,11 @@ and the server treats its events as it treats any session's.
   that ends says nothing about the run, so the number of claims is no count of
   failures. `remove-request` deletes the lease, the text of the request and the
   answer from the outbox, and keeps the request's key, so the same request is
-  never sent again. The files that the space keeps for a restore and its
-  history hold them until their own retention ends.
+  never sent again. The history of the space records each step of a lease, and
+  a store that replays it has the same leases (`leases.rs`,
+  `the_steps_in_the_history_keep_their_bytes`). The files that the space keeps
+  for a restore and its history hold the deleted texts until their own
+  retention ends.
 
   The stock connector opens no lease. Its requests are rows of
   `HarnessRequests` (EFFECT-55).

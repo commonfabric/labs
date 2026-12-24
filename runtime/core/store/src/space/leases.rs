@@ -27,6 +27,12 @@ CREATE TABLE IF NOT EXISTS outbox_leases(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS lease_principal ON outbox_leases(principal);";
 
+/// Names the columns, so that a later server can add one.
+const INSERT: &str = "INSERT INTO outbox_leases(request_id,principal,phase,holder,claims,
+    claimed_at_ms,until_ms,reports,reported_at_ms,message,message_label,result,result_label)";
+/// What `INSERT` puts after the person: phase 0 is `Phase::Waiting`.
+const WAITING: &str = "0,NULL,0,0,0,0,0,NULL,0,NULL,0";
+
 /// How far a request has come. The codes are stored.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Phase {
@@ -234,11 +240,12 @@ impl Writer<'_> {
         self.write_op(|db| {
             db.batch(TABLE)?;
             let opened = db.execute(
-                "INSERT INTO outbox_leases
-                 SELECT idempotency_key,principal,?,NULL,0,0,0,0,0,NULL,0,NULL,0
-                 FROM outbox WHERE idempotency_key=? AND binding IS NOT NULL
-                 ON CONFLICT DO NOTHING",
-                params![Phase::Waiting as u8, id],
+                &format!(
+                    "{INSERT} SELECT idempotency_key,principal,{WAITING}
+                     FROM outbox WHERE idempotency_key=? AND binding IS NOT NULL
+                     ON CONFLICT DO NOTHING"
+                ),
+                [id],
             )?;
             if opened == 0 && read(&db.read_only(), id)?.is_none() {
                 return Err(Error::Format("Missing request of a lease"));
@@ -272,18 +279,43 @@ impl Writer<'_> {
             let Some(next) = lease.after(&step, now_ms) else {
                 return Ok(false);
             };
-            if step == Step::Remove {
-                remove(db, id)?;
-            } else {
-                write(db, id, &next)?;
-            }
+            write(db, id, &step, &next)?;
             self.record_space_change(|| Mutation::Lease(person, id, step, now_ms));
             Ok(true)
         })
     }
+
+    /// Applies a step that the history of the space records. The history says
+    /// neither that a lease was opened nor how far the outbox has come. So a
+    /// step that finds no lease opens it, and only the lease can refuse it.
+    pub(super) fn replay_lease(
+        &self,
+        person: PrincipalId,
+        id: RequestId,
+        step: &Step,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.write_op(|db| {
+            db.batch(TABLE)?;
+            crate::schema::install_outbox(db)?;
+            db.execute(
+                &format!("{INSERT} VALUES(?,?,{WAITING}) ON CONFLICT DO NOTHING"),
+                params![id, person.0],
+            )?;
+            let next = read(&db.read_only(), id)?
+                .filter(|(owner, _)| *owner == person)
+                .and_then(|(_, lease)| lease.after(step, now_ms))
+                .ok_or(Error::Format("Conflicting lease replay"))?;
+            write(db, id, step, &next)
+        })
+    }
 }
 
-fn write(db: &crate::binding::Database, id: RequestId, lease: &Lease) -> Result<()> {
+/// Stores the lease that `step` leads to.
+fn write(db: &crate::binding::Database, id: RequestId, step: &Step, lease: &Lease) -> Result<()> {
+    if *step == Step::Remove {
+        return remove(db, id);
+    }
     let report = lease.report.as_ref();
     let result = lease.result.as_ref();
     db.execute(
@@ -421,6 +453,40 @@ mod tests {
             by,
             result,
             label: 8,
+        }
+    }
+
+    /// A server that is one release older reads these records.
+    #[test]
+    fn the_steps_in_the_history_keep_their_bytes() {
+        let steps = [
+            claim(FIRST),
+            Step::Renew {
+                by: FIRST,
+                for_ms: 5,
+            },
+            report(FIRST, "one"),
+            settle(FIRST),
+            Step::Cancel,
+            Step::Remove,
+        ];
+        let key = |byte: &str| format!("dc0020{}", byte.repeat(32));
+        let by = key("02");
+        for (step, stored) in steps.into_iter().zip([
+            format!("81a5436c61696d92{by}64"),
+            format!("81a552656e657792{by}05"),
+            format!("81a65265706f727493{by}a36f6e6507"),
+            format!("81a6536574746c6593{by}c404646f6e6508"),
+            "a643616e63656c".into(),
+            "a652656d6f7665".into(),
+        ]) {
+            let change = Mutation::Lease(PERSON, ID, step, 1000);
+            let bytes = rmp_serde::to_vec(&change).unwrap();
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            let [person, id] = [key("01"), key("04")];
+            assert_eq!(hex, format!("81a54c6561736594{person}{id}{stored}cd03e8"));
+            let read: Mutation = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(rmp_serde::to_vec(&read).unwrap(), bytes);
         }
     }
 

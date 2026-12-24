@@ -325,11 +325,7 @@ impl Changes {
                         crate::events::record_limit(writer, batch, through)?;
                     }
                 }
-                Lease(person, id, step, time) => {
-                    if !writer.step_lease(person, id, step, time)? {
-                        return Err(Error::Format("Conflicting lease replay"));
-                    }
-                }
+                Lease(person, id, step, time) => writer.replay_lease(person, id, &step, time)?,
                 ExternalInstance(space, instance) => {
                     writer.bind_external_instance(crate::instances::ExternalInstance {
                         space,
