@@ -674,7 +674,23 @@ fn calls_that_change_places_keep_their_numbers() {
         (NEAR, NEAREST),
         (SIGNED, SIGNED_NOTES),
     ] {
-        let base = first(&calls(&made, &[one, two])).updated_lock;
+        let source = calls(&made, &[one, two]);
+        let base = first(&source).updated_lock;
+        // The name of the state does not matter, in the pattern or the handler.
+        let mut renamed = source;
+        for (from, to) in [
+            (" s.", " board."),
+            (";s.", ";board."),
+            ("(s.", "(board."),
+            ("{s.", "{board."),
+            ("(s)", "(board)"),
+            (", s)", ", board)"),
+            ("(s:", "(board:"),
+        ] {
+            renamed = renamed.replace(from, to);
+        }
+        let renamed = compiled(compile(&renamed, Some(&base), LockMode::Check));
+        assert_eq!(renamed.updated_lock, base);
         let swapped = calls(&turned, &[two, one]);
         let swapped = compiled(compile(&swapped, Some(&base), LockMode::Check));
         assert_eq!(swapped.updated_lock, base);
@@ -712,6 +728,10 @@ fn calls_that_share_a_name_need_constants() {
     let response = compile(&branches(set, set), None, LockMode::Init);
     let message = refused(response, "PLAN-12");
     assert!(message.contains("a constant with its own"), "{message}");
+    assert!(
+        message.contains("the constant inside each branch"),
+        "{message}"
+    );
     first(&branches(
         "const blank = s.make({title}); s.one = blank;",
         "const card = s.make({title}); s.one = card;",
@@ -751,7 +771,7 @@ fn a_stored_source_names_the_calls_that_its_lock_numbers() {
             ),
         ],
     );
-    // Nothing uses the entry of a list that a slice cuts from its end.
+    // A slice that counts from the end of a list also had a number.
     let slices = [("entry#default/slice/1", 1), ("entry#default/slice/4", 4)];
     for (name, id) in slices {
         old.derived_sites.active.insert(name.into(), id);
@@ -817,6 +837,11 @@ fn a_handler_of_two_patterns_has_one_name_for_a_call() {
     let source = source.replace("<div>{first", &format!("<div>{shown}{{first"));
     let alone = source.replace(FIRST, "").replace("{first.pending}", "");
     first(&alone);
+    let named = "const Tag = pattern((s: PatternState<Card>) => ({title: s.title}));\nconst add = ";
+    let direct = source
+        .replace("const add = ", named)
+        .replace("s.make({title})", "Tag({title})");
+    first(&direct);
     let plan = first(&source);
     let named = &plan.updated_lock;
     let id = numbers(named, MAKE_SITE);
@@ -834,10 +859,39 @@ fn a_handler_of_two_patterns_has_one_name_for_a_call() {
     let mut taken = old;
     taken.take_site_names(&names, &BTreeMap::new());
     assert!(!taken.numbers_sites());
-    let kept = taken.derived_sites.active[MAKE_SITE];
-    assert_eq!(
-        [kept, taken.derived_sites.retired[0]].iter().max(),
-        Some(&id.max(7))
-    );
+    let mut found = vec![taken.derived_sites.active[MAKE_SITE]];
+    found.extend(&taken.derived_sites.retired);
+    found.sort_unstable();
+    assert_eq!(found, [7, id]);
     assert_eq!(update(&source, &taken), taken);
+}
+
+/// The path of a module can look like a number, before the `#` of a name and
+/// after what applies one of its patterns.
+#[test]
+fn a_directory_of_a_child_does_not_look_like_a_number() {
+    let path = "lib/slice/1/nearest/2/cards.tsx";
+    let cards = r#"import {pattern, UI, type PatternState} from "@commonfabric/pattern-language";
+type State = {title: string};
+export const Card = pattern((s: PatternState<State>) => ({[UI]: <b>{s.title}</b>}));
+export const Tile = pattern((s: PatternState<State>) => ({[UI]: <i>{s.title}</i>}));"#;
+    let compile = |child: &str, lock: Option<&PlanLock>, lock_mode| {
+        let entry = format!(
+            r#"import {{pattern, UI, type PatternState}} from "@commonfabric/pattern-language";
+import {{{child}}} from "./{path}";
+export default pattern((s: PatternState<{{title: string}}>) => ({{[UI]: <{child} title={{s.title}}/>}}));"#
+        );
+        compile_in_process(&CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), entry), (path.into(), cards.into())].into(),
+            lock: lock.cloned(),
+            edits: Default::default(),
+            lock_mode,
+            limits: Limits::default(),
+        })
+    };
+    let base = compiled(compile("Card", None, LockMode::Init)).updated_lock;
+    assert!(!base.numbers_sites());
+    let message = refused(compile("Tile", Some(&base), LockMode::Update), "PLAN-11");
+    assert!(message.contains("cards.tsx#Card"), "{message}");
 }

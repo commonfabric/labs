@@ -171,26 +171,32 @@ with it.
   moving another site in the same declaration changes no site's identifier
   (DATA-64). Where two sites of one declaration cannot be told apart, the
   compiler reports them, and the author says which entry each continues.
-  A request, a search, a call of `requireIntegrity`, and a child or an
-  instance that is made through a reference are named by the pattern or the
-  handler, by every constant, property and attribute whose value contains
-  them, by the lists whose `map` contains them, and by what they call. In a
-  handler, the name also has the field that is set to the value and the list
-  whose `push` takes it. These are the names that the source uses, such as
-  `room.editor`, without the parameter that holds the state. A constant that binds a handler, as in
+  A request, a search, a call of `requireIntegrity`, and a child or an instance
+  that is made through a reference are named by the pattern or the handler, by
+  every constant, property and attribute whose value contains them, by the lists
+  whose `map` contains them, and by what they call. In a handler, the name also
+  has the field that is set to the value and the list whose `push` takes it.
+  These are the names that the source uses, such as `room.editor`, without the
+  parameter that holds the state. A constant that binds a handler, as in
   `const speak = say(s)`, is named by the handler. Any other constant is named
-  by its own name and not by what it stands for, so another value for it
-  changes no name. A constant that takes several fields out of a value is named
-  by all of them. A property name can hold a character that separates the parts
-  of a name, such as `/`, and the lock then has the code of that character. Two
-  sites with the same name are refused, and a constant for each one gives them
-  names. A slice of a list allocates nothing and has no entry.
+  by its own name and not by what it stands for, so another value for it changes
+  no name. A constant that takes several fields out of a value is named by all of
+  them. A property name can hold a character that separates the parts of a name,
+  such as `/`, and the lock then has the code of that character. Two sites with
+  the same name are refused, and a constant for each one gives them names. A
+  slice of a list allocates nothing and has no entry.
+
+  The compiler still numbers the `fetch` calls of a handler by their order in
+  the handler. A call that is added, removed or moved can therefore give its
+  entry to another one.
 
   A lock can also number these sites by their order. Such a lock says
   which entry a site continues only together with the source that it was made
   from. A server has that source and gives the entries their names when it
   saves the next one. A save that may not change the lock compares the names
-  in the same way and fails if a site would continue the entry of another.
+  in the same way and fails if a site would continue the entry of another. It
+  also fails if the lock has two numbers for one site, which the call of a
+  handler that two patterns run can have.
 
   Without that source, or when the compiler cannot compile it, the author
   decides about each numbered entry. A space that does not have the pattern yet

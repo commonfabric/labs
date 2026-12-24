@@ -28,7 +28,8 @@ pub enum LockMode {
     Stored,
 
     /// Like `Stored`, but the result has a name for each site that the lock
-    /// numbers by its order. Every identifier stays the same.
+    /// numbers by its order. The site keeps its identifier. If the lock has two
+    /// numbers for it, the other identifier is retired.
     NameSites,
 }
 
@@ -439,18 +440,22 @@ pub(crate) fn is_numbered(name: &str) -> bool {
 }
 
 fn has_number(name: &str, kind: &str) -> bool {
-    // The part before `#` is the path of a module.
+    // The path of a module is before `#` and after what applies one of its
+    // patterns.
     let path = name.split_once('#').map_or(name, |(_, path)| path);
+    let applied = ["/apply:", "/instance:"].map(|kind| path.find(kind).unwrap_or(path.len()));
+    let path = &path[..applied[0].min(applied[1])];
     path.match_indices(kind).any(|(start, _)| {
         let number = path[start + kind.len()..].split(['/', ':']).next();
         number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     })
 }
 
-/// Returns true for the entry of a slice that counts from the end of a list.
-/// Only a lock from an earlier compiler has one, and nothing uses it. It leaves
-/// the lock with the next change, and the author has nothing to decide.
-fn is_unused(section: &str, name: &str) -> bool {
+/// Returns true for the entry of a slice that counts from the end of a list,
+/// such as `entry#List/slice/0`. Only an earlier compiler made one, and a plan
+/// of this compiler does not use it. It leaves the lock with the next change,
+/// and the author has nothing to decide.
+fn is_slice(section: &str, name: &str) -> bool {
     section == "derivedSites" && has_number(name, "/slice/")
 }
 
@@ -519,8 +524,9 @@ impl PlanLock {
     }
 
     /// Gives sites other names. The identifiers of everything that a site
-    /// declares stay the same. If two sites get one name, as one call in a
-    /// handler of two patterns does, the name keeps the later identifier.
+    /// declares stay the same. The call of a handler that two patterns run can
+    /// have two numbers. Its name then takes the identifier of the last rename
+    /// for it, and the other one is retired.
     pub(crate) fn rename_sites(&mut self, renames: &[(String, String)]) {
         for (_, scope) in self.sections() {
             for (from, to) in renames {
@@ -755,7 +761,7 @@ impl Reconcile<'_> {
                 .keys()
                 .filter(|n| {
                     !label(n)
-                        && !is_unused(key, n)
+                        && !is_slice(key, n)
                         && !declared.contains(*n)
                         && !confirmed.contains(*n)
                 })
@@ -777,7 +783,7 @@ impl Reconcile<'_> {
             }
         }
         for (name, id) in std::mem::take(&mut scope.active) {
-            let kept = self.mode.keeps_numbers() && is_unused(key, &name);
+            let kept = self.mode.keeps_numbers() && is_slice(key, &name);
             if declared.remove(&name) || kept {
                 scope.active.insert(name, id);
             } else {

@@ -1301,10 +1301,13 @@ lists around it, and by the operation and the handler that it calls. It
 recognizes a pattern reference in the same way, by the name that you apply, such
 as `room.editor`. The same holds for a call of `searchText`, `nearest` or
 `requireIntegrity`, and for an instance that a handler makes through a
-reference. A handler can also tell its instances apart by the field that it sets
+reference. The name of such an instance also has the field that the handler sets
 or the list that it adds to. Adding, removing or moving one of these leaves the
 others with their stored state. After a new name for one, the save asks whether
 it is still the same one.
+
+A `fetch` in a handler is the exception. An update recognizes it by its order
+among the `fetch` calls of that handler.
 
 Give each request a constant that holds nothing else, such as
 `const summary = agent(...)`. A constant that takes fields out of a request, such

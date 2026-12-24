@@ -671,8 +671,8 @@ pub(super) fn declarations<'a>(
             let position = (module.clone(), *start);
             let name = match op {
                 Ty::Author(name) => name,
-                // Nothing in the plan belongs to a slice. An earlier compiler
-                // gave each one that counts from the end of a list a number.
+                // A slice allocates nothing. An earlier compiler gave each one
+                // that counts from the end of a list a number.
                 Ty::Method(_, name) if name == "slice" => {
                     let from_end = |arg: &Argument| match arg {
                         Argument::UnaryExpression(u) => u.operator.as_str() == "-",
@@ -840,7 +840,9 @@ pub(super) fn declarations<'a>(
                     let target = path(graph, &target.0, declaration);
                     let arguments = site.arguments.as_slice();
                     let site = format!("{name}/instance:{target}");
-                    decl.derived_sites.push(site.clone());
+                    if fresh {
+                        decl.derived_sites.push(site.clone());
+                    }
                     let inputs = match ty {
                         Ty::Pattern(i, _) => i
                             .fields()

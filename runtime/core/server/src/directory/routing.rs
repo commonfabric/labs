@@ -12433,8 +12433,8 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         Ok(())
     }
 
-    /// The stored source shows which request has which number in a lock that
-    /// numbers requests by their order (PLAN-12).
+    /// The stored source shows which request or search has which number in a lock
+    /// that numbers them by their order (PLAN-12).
     #[tokio::test]
     async fn a_save_names_the_requests_that_the_stored_lock_numbers() -> HostResult<()> {
         use commonfabric_core_abi::{
@@ -12445,15 +12445,18 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         use compiler::PlanLock;
         const FIRST: &str = "const first = once(send, {text: \"one\"});";
         const SECOND: &str = "const second = once(send, {text: \"two\"});";
+        const SEARCH: &str = "/const:found/searchText:items";
         let source = |requests: &str, shown: &str| {
             format!(
-                r#"import {{handler, once, pattern, type Default, type PatternState}} from "@commonfabric/pattern-language";
-type State = {{log: Default<string, "">}};
+                r#"import {{handler, once, pattern, searchText, type Default, type PatternState}} from "@commonfabric/pattern-language";
+interface Item {{title: string}}
+type State = {{log: Default<string, "">; items: Default<Item[], []>}};
 const say = handler<{{text: string}}, State>(({{text}}, s) => {{ s.log = text; }});
 export default pattern((s: PatternState<State>) => {{
   const send = say(s);
+  const found = searchText(s.items, s.log, {{fields: (row) => [row.title]}}).map((hit) => hit.row.title);
   {requests}
-  return {{send, shown: {shown}}};
+  return {{send, found, shown: {shown}}};
 }});"#
             )
         };
@@ -12498,7 +12501,8 @@ export default pattern((s: PatternState<State>) => {{
             let numbered = PlanLock::parse(
                 &named
                     .replace("/const:first/once:say", "/request/0")
-                    .replace("/const:second/once:say", "/request/1"),
+                    .replace("/const:second/once:say", "/request/1")
+                    .replace(SEARCH, "/searchText/0"),
             )
             .unwrap();
             assert!(numbered.numbers_sites());
@@ -12690,6 +12694,9 @@ export default pattern((s: PatternState<State>) => {{
             assert_eq!(new[name], old["entry#default/request/1"]);
             let removed = old["entry#default/request/0"];
             assert!(updated.relations.retired.contains(&removed));
+            let site =
+                |lock: &PlanLock, name| lock.derived_sites.active[&format!("entry#default{name}")];
+            assert_eq!(site(updated, SEARCH), site(&space.1, "/searchText/0"));
             assert!(!updated.numbers_sites());
         };
         named(&keep(&space, None, &second).await?);

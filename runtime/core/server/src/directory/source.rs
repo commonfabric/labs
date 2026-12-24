@@ -545,8 +545,9 @@ impl Save {
         crate::source::stored_request(&source).ok()
     }
 
-    /// Compiles the source. Requests and children that the lock only numbers
-    /// first get their names from the source that the lock was made from.
+    /// Compiles the source. Requests, children and other calls that the lock
+    /// only numbers first get their names from the source that the lock was made
+    /// from.
     async fn compile(self, pool: &CompilePool, peer: &Peer) -> Compilation {
         let Self {
             mut request,

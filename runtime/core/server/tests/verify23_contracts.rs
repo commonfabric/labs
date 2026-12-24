@@ -771,10 +771,16 @@ async fn t_search_5_empty_index_tracks_directory_writes_across_restarts_and_upgr
     assert!(shows_result(&search_view(&server, app, &desc).await.1.rows));
     // The first site now searches only bodies. A second site searches
     // titles and displays the matching row's body.
-    let source = LIST.replace("[r.title,r.body],weights:[2,1]", "[r.body]").replace(
-        "</div>",
-        "{searchText(s.items,s.needle,{fields:r=>[r.title]}).slice(0,10).map(hit=><p>{hit.row.body}</p>)}</div>",
-    );
+    let source = LIST
+        .replace("[r.title,r.body],weights:[2,1]", "[r.body]")
+        .replace(
+            "=>({\n",
+            "=>{const titles=searchText(s.items,s.needle,{fields:r=>[r.title]}).slice(0,10);return {\n",
+        )
+        .replace(
+            "</div>\n}));",
+            "{titles.map(hit=><p>{hit.row.body}</p>)}</div>\n};});",
+        );
     let (_, hash) = save_source(&mut owner, app.0, lock, 2, source).await;
     let upgraded = describe(&mut owner, app).await;
     assert_eq!(upgraded.plan_hash.0, hash);

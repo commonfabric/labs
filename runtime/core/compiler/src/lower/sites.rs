@@ -54,7 +54,8 @@ fn escaped(name: &str) -> String {
     text
 }
 
-/// The name of a member, such as `room.editor`. An index has the name of its list.
+/// The name of a member, such as `room.editor`. An index has the name of its
+/// list.
 fn member_name<'a>(
     graph: &Graph<'a, '_>,
     file: &str,
@@ -352,12 +353,18 @@ pub(super) fn paths(
             .then(|| format!("{root}{}{}", site.prefix, site.number))
             .filter(|path| locked(path) && !locked(name));
         if uses[name] > 1 && old.is_none() {
-            // Other JSX cannot show a constant that holds an element.
-            let example = if site.prefix == SLOT {
-                " A child in a view has the name of the constant for its reference, such as \
-                 `First` in `const First = s.editor` and `<First/>`."
-            } else {
-                ""
+            let example = match site.prefix {
+                // Other JSX cannot show a constant that holds an element.
+                SLOT => {
+                    " A child in a view has the name of the constant for its reference, such as \
+                     `First` in `const First = s.editor` and `<First/>`."
+                }
+                // A constant outside a conditional would make both instances.
+                DYNAMIC => {
+                    " To make only one of them, use `if` and `else`, with the constant inside \
+                     each branch."
+                }
+                _ => "",
             };
             let kind = match site.prefix {
                 REQUEST | CALL | SLOT => "request or child",
