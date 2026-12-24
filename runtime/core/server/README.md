@@ -137,16 +137,17 @@ and restore each space directory whole, so `space.sqlite`, its `-wal` file and
 its `-synced` file come from one moment. A space whose log is older than its
 `-synced` file does not open.
 
-A start fails and removes nothing if `records` is absent, or if there is no
-catalog and a space with content in `data` has no registration. The message says
-how many registrations are missing and names the directories under `records`
-where up to five of them belong. Restore `records` from the backup that holds
-`data` and start again. If you do not want one of the spaces, move its directory
-out of `data` instead. Do not start an earlier version of the server on these
-files, because it deletes spaces that have no registration.
+A start fails and removes nothing if a space with content in `data` has no
+registration and either `records` or the catalog is absent. The message says how
+many registrations are missing and names the directories under `records` where
+up to five of them belong. Restore `records` from the backup that holds `data`
+and start again. If you do not want one of the spaces, move its directory out of
+`data` instead. Do not start an earlier version of the server on these files,
+because it deletes spaces that have no registration.
 
-A creation that stopped before its registration has no content. The next start
-removes its files and logs this.
+A creation can stop before its registration. If its directory in `data` has only
+the files of a new database and the database has no content, the next start
+removes them and logs this. Any other file in that directory keeps all of them.
 
 With a catalog, the server starts, does not serve a space whose registration is
 missing, and keeps its files. Only the deployment's own space is needed for the

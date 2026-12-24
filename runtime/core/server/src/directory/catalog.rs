@@ -595,7 +595,9 @@ fn import_directory(root: &Path, tx: &Connection) -> HostResult<()> {
         match read_registration(root, id)? {
             Registration::Active { .. } => {}
             Registration::Unknown if super::create::unfinished(root, id)? => unpublished.push(id),
-            Registration::Unknown => return Err(unregistered(root)?.into()),
+            Registration::Unknown => {
+                return Err(unregistered(root)?.ok_or("Missing registration")?.into());
+            }
             _ => deleted.push(id),
         }
     }
@@ -616,8 +618,8 @@ fn import_directory(root: &Path, tx: &Connection) -> HostResult<()> {
 
 /// Tells an operator which registrations are missing. The server serves a
 /// space only under its registration, so the directory keeps files that have
-/// none and does not open.
-pub(super) fn unregistered(root: &Path) -> HostResult<String> {
+/// none and does not open. Gives nothing if no space with content lacks one.
+pub(super) fn unregistered(root: &Path) -> HostResult<Option<String>> {
     let mut missing = vec![];
     for id in entries(&root.join("data"))? {
         if matches!(read_registration(root, id)?, Registration::Unknown)
@@ -626,7 +628,7 @@ pub(super) fn unregistered(root: &Path) -> HostResult<String> {
             missing.push(id);
         }
     }
-    Ok(missing_registrations(root, &missing))
+    Ok((!missing.is_empty()).then(|| missing_registrations(root, &missing)))
 }
 
 /// Tells an operator what to do about `missing`, whose files have no

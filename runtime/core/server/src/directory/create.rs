@@ -1185,9 +1185,13 @@ impl Directory {
             .write(true)
             .open(root.join("writer.lock"))?;
         let lock = WriterLock::acquire(file)?;
-        let import = root.join("records").try_exists()?;
-        if !import && root.join("data").try_exists()? {
-            return Err(super::catalog::unregistered(&root)?.into());
+        let records = root.join("records").try_exists()?;
+        let data = root.join("data").try_exists()?;
+        if data
+            && !records
+            && let Some(message) = super::catalog::unregistered(&root)?
+        {
+            return Err(message.into());
         }
         for name in ["records", "data", "restore"] {
             let dir = root.join(name);
@@ -1196,7 +1200,7 @@ impl Directory {
                 return Err("Invalid directory layout".into());
             }
         }
-        let catalog = Catalog::open(&root, import)?;
+        let catalog = Catalog::open(&root, records || data)?;
         let worlds = super::engine::WorldPool::new(workers)?;
         let homes = crate::exec_core::roots::Homes::default();
         let cold = Mutex::new(super::catchup::Mounted::new()?);
@@ -1476,6 +1480,16 @@ fn publish(root: &Path, id: SpaceId, record: &Registration) -> HostResult<File> 
     persist(&path, &serde_json::to_vec(record)?)
 }
 
+/// The database that a creation writes, and the files that SQLite and the store
+/// keep beside it.
+const CREATION_FILES: [&str; 5] = [
+    "space.sqlite",
+    "space.sqlite-journal",
+    "space.sqlite-wal",
+    "space.sqlite-shm",
+    "space.sqlite-synced",
+];
+
 /// Whether an unregistered space has only the files that its creation writes
 /// before it registers the space. The genesis key is kept once the creation
 /// has finished, the journal's entries begin with the first event, and the
@@ -1494,8 +1508,9 @@ pub(super) fn unfinished(root: &Path, id: SpaceId) -> HostResult<bool> {
     }
     let mut files = 0;
     for file in fs::read_dir(&path)? {
-        let name = file?.file_name();
-        if !name.as_encoded_bytes().starts_with(b"space.sqlite") {
+        let file = file?;
+        let name = file.file_name();
+        if !CREATION_FILES.iter().any(|known| name == *known) || !file.file_type()?.is_file() {
             return Ok(false);
         }
         files += 1;

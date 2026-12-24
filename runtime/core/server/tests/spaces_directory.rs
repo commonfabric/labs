@@ -557,10 +557,14 @@ async fn t_space_1_a_start_without_a_catalog_removes_only_unfinished_creations()
     };
     drop(core::SpaceInstance::create(store, start, false).unwrap());
     // Its genesis key shows that a creation has finished, and a file that
-    // creation does not make shows that a space was in use.
+    // creation does not make shows that somebody used or saved the space.
     let key_file = sharded_path(&root.join("restore"), id(14)).with_extension("pub");
     fs::create_dir_all(key_file.parent().unwrap()).unwrap();
-    for sign in [key_file, unfinished[0].join("files.sqlite")] {
+    for sign in [
+        key_file,
+        unfinished[0].join("files.sqlite"),
+        unfinished[1].join("space.sqlite.bak"),
+    ] {
         fs::write(&sign, b"sign").unwrap();
         let Err(refusal) = Directory::open(&root, policy()) else {
             panic!("The directory opened with {}", sign.display());
@@ -576,6 +580,20 @@ async fn t_space_1_a_start_without_a_catalog_removes_only_unfinished_creations()
     for (space, _) in spaces {
         assert!(sharded_path(&root.join("data"), space).is_dir());
     }
+}
+
+#[tokio::test]
+async fn t_space_1_a_start_without_records_removes_unfinished_creations() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("directory");
+    let unfinished = [12, 13].map(|n| sharded_path(&root.join("data"), id(n)));
+    for data in &unfinished {
+        fs::create_dir_all(data).unwrap();
+    }
+    fs::write(unfinished[1].join("space.sqlite"), b"").unwrap();
+    drop(Directory::open(&root, policy()).unwrap());
+    assert!(unfinished.iter().all(|data| !data.exists()));
+    assert!(root.join("records").is_dir());
 }
 
 #[tokio::test]
