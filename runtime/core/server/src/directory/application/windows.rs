@@ -22,7 +22,7 @@ pub(super) struct Windows {
     /// The position in the space at which the page is read.
     pub position: u64,
     assets: BTreeMap<PlanHash, std::sync::Arc<PlanAssets>>,
-    pub mounts: Vec<views::Mount>,
+    pub places: mounts::Places,
     pub reads_membership: bool,
     pub plans: BTreeMap<PlanHash, Vec<u8>>,
     pub dependencies: std::collections::BTreeSet<[u8; 32]>,
@@ -66,8 +66,6 @@ impl Windows {
         display: &Clearance,
         image: &views::Image,
         labels: &mut LabelDictionary,
-        parent: u32,
-        depth: usize,
         audience: views::LinkAudience,
         with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
     ) -> Option<()> {
@@ -83,11 +81,8 @@ impl Windows {
             display,
             image,
             labels,
-            parent,
-            depth,
             audience,
             with_members,
-            &mut Default::default(),
         )
     }
 }
@@ -156,7 +151,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         &mut self,
         id: Id,
         labels: &mut LabelDictionary,
-        depth: usize,
+        trail: &Trail,
     ) -> Option<mounts::Member> {
         let (live, peer) = (self.live, self.peer);
         // The instance's row decides which plan it runs. The set at hand can
@@ -176,15 +171,9 @@ impl mounts::Source for DirectoryWindows<'_> {
         )?);
         let mut execution = live.execution();
         execution.member_asset = Some(asset);
-        let projection = execution.composed(
-            peer,
-            *id.as_bytes(),
-            &installed,
-            true,
-            std::mem::take(labels),
-            depth + 1,
-        )?;
-        self.windows.dependencies.insert(*id.as_bytes());
+        // Its values are those of its own page, whichever page draws it.
+        let trail = trail.restart(*id.as_bytes());
+        let projection = execution.composed(peer, &installed, true, labels, &trail)?;
         self.windows.dependencies.extend(projection.dependencies);
         self.windows.expiry.include(projection.provider_expiry);
 
@@ -325,8 +314,8 @@ impl mounts::Source for DirectoryWindows<'_> {
 
         Some(())
     }
-    fn mounts(&mut self) -> &mut Vec<views::Mount> {
-        &mut self.windows.mounts
+    fn places(&mut self) -> &mut mounts::Places {
+        &mut self.windows.places
     }
 }
 
@@ -517,8 +506,9 @@ impl Live {
     ) -> Option<Action> {
         let mut execution = self.execution();
         execution.render_positions = Some(action.positions);
+        let labels = &mut LabelDictionary::new();
         let mut original =
-            execution.composed(peer, instance, installed, true, LabelDictionary::new(), 0)?;
+            execution.composed(peer, installed, true, labels, &Trail::new(instance))?;
         self.review_action(
             peer,
             instance,
@@ -564,14 +554,10 @@ impl Live {
         let mut fresh;
         let (projection, dictionary) = match source {
             Review::Fresh(dictionary) => {
-                fresh = self.execution().composed(
-                    peer,
-                    instance,
-                    &installed,
-                    true,
-                    std::mem::take(dictionary),
-                    0,
-                )?;
+                let trail = Trail::new(instance);
+                fresh = self
+                    .execution()
+                    .composed(peer, &installed, true, dictionary, &trail)?;
                 (&mut fresh, Some(dictionary))
             }
             Review::Shared(hash, projection) => {

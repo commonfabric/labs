@@ -343,6 +343,9 @@ fn hidden_region(
     Ok(false)
 }
 
+/// Shown where a member cannot be drawn.
+const UNAVAILABLE: &str = "This item is not available.";
+
 #[derive(Clone)]
 struct Entry {
     id: u32,
@@ -431,6 +434,7 @@ impl Windows {
         root: &Subscription,
         plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
         mounts: &[views::Mount],
+        undrawn: &[views::Undrawn],
         confirmed: &views::Delivered,
         evaluator: &Evaluator,
         roots: &mut RenderBatch,
@@ -750,6 +754,67 @@ impl Windows {
                 plan: m.plan,
                 verbs,
             });
+        }
+        for place in undrawn {
+            // An ancestor of the place can be hidden, as for a window.
+            let (parent, host) = if place.parent == 0 {
+                (0, root.plan)
+            } else {
+                let index = place.parent as usize - 1;
+                let Some(entry) = *rendered.get(index).ok_or(Refusal::Missing)? else {
+                    continue;
+                };
+                (self.entries[entry].id, self.entries[entry].plan)
+            };
+            let host = plans.get(&host).ok_or(Refusal::Missing)?.verified();
+            let definition = host
+                .templates
+                .get(&place.template)
+                .ok_or(Refusal::Missing)?;
+            let slots = sites(&definition.root);
+            let Some(TemplateNode::MemberView { member: hole, .. }) =
+                slots.get(place.slot as usize)
+            else {
+                return Err(Refusal::InvalidInput);
+            };
+            let field = definition.holes[hole].field;
+            let owner = self.addresses.iter().find(|(p, addr)| {
+                let node = if parent == 0 {
+                    nodes.get(addr).copied()
+                } else {
+                    self.renderer
+                        .mounted(addr)
+                        .and_then(|(id, node)| (id == parent).then_some(node))
+                };
+                *p == parent
+                    && node.is_some_and(|node| {
+                        node.template == place.template
+                            && node.row.as_ref().is_some_and(|row| {
+                                // A pending gesture can have cleared the reference.
+                                row.id == place.row
+                                    && row.fields().is_ok_and(|fields| {
+                                        fields.get(&field.0).and_then(member).is_some()
+                                    })
+                            })
+                    })
+            });
+            let Some((_, owner)) = owner else {
+                continue;
+            };
+            let mut slot = SlotRef {
+                instance: owner.clone(),
+                slot: place.slot,
+            };
+            if parent == 0 {
+                *slots::explicit(&mut slot.instance) |= slots::CHILD;
+            }
+            if !old_texts.contains(&slot) || !self.retained(&slot, subscriptions, id, &regions) {
+                output.push(Command::Minimum {
+                    parent: slot.clone(),
+                    text: Some(Datum::new(Value::Text(UNAVAILABLE.into()), labels.public())),
+                });
+            }
+            self.texts.push(slot);
         }
         let mut removals = vec![];
         for parent in old_texts {
