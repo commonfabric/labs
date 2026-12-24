@@ -708,12 +708,15 @@ impl BrowserBindings {
 
     /// Collection rows can carry instance handles without a declared input
     /// edge. Bind the local role only for live instances visible to this reader.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn bind_local_roles(
         &self,
         plan: &ExecutablePlan,
         policy: &BrowserPolicy,
         reader: &BrowserSession,
         projection: &mut world::Projection,
+        classes: &LabelStore,
+        source: columns::Source,
         visible: impl Fn(Id) -> bool,
     ) -> HostResult<()> {
         let Some(live) = &self.directory_instances else {
@@ -737,9 +740,7 @@ impl BrowserBindings {
                     plan,
                     relation.fields[field].ty.ty,
                     value,
-                    &row.existence,
-                    labels,
-                    &mut |id, _, _| {
+                    &mut |id, _| {
                         if live.contains(&id) && !world.instance_roles.contains_key(&id) {
                             handles.insert(id);
                         }
@@ -748,10 +749,10 @@ impl BrowserBindings {
             }
         }
         for id in handles.into_iter().filter(|&id| visible(id)) {
-            world.instance_roles.insert(
-                id,
-                (reader.principal.as_str().into(), role, labels.public()),
-            );
+            let existence = instance_existence(source, classes, id, labels)?;
+            world
+                .instance_roles
+                .insert(id, (reader.principal.as_str().into(), role, existence));
         }
         Ok(())
     }
@@ -865,8 +866,8 @@ impl BrowserBindings {
                 .ok_or("Missing consumer declaration")?;
             let input = InputId(edge.input);
             let name = reader.input_name(input).ok_or("Missing instance input")?;
-            let (row, field) = parent.world.inputs.get(&input).ok_or("Unbound instance")?;
-            let row = parent.world.rows.get(row).ok_or("Missing input row")?;
+            let (key, field) = parent.world.inputs.get(&input).ok_or("Unbound instance")?;
+            let row = parent.world.rows.get(key).ok_or("Missing input row")?;
             let interface = InterfaceId(edge.interface);
             let consumer = reader.declaration().plan;
             let slot = consumer
@@ -887,7 +888,15 @@ impl BrowserBindings {
             let Value::Reference(Reference::Handle(id)) = *datum.value else {
                 return Err("Mismatched instance binding".into());
             };
-            let mut mark = parent.dictionary.join_ids(&row.existence, &datum.label)?;
+            let mark = checked(
+                parent
+                    .world
+                    .stored_label(key, *field, &mut parent.dictionary),
+            )?
+            .ok_or("Unlabeled input")?;
+            // The readers of the instance's space or the label of its existence,
+            // once they are known.
+            let mut audience = parent.dictionary.public();
             if let Some(demand) = demand.as_deref_mut() {
                 demand.targets_read.insert(Target::Handle(*id.as_bytes()));
             }
@@ -908,7 +917,7 @@ impl BrowserBindings {
                         &mut parent.dictionary,
                         id,
                         interface,
-                        &mut mark,
+                        &mut audience,
                         demand.is_some(),
                     )?
                 } else {
@@ -925,16 +934,20 @@ impl BrowserBindings {
                         &consumer,
                         id,
                         interface,
-                        mark,
+                        audience,
                         reason,
                     ),
                 }
                 // Clear the previous query parameters on withdrawal, even
                 // when the parent projection came from the same viewer's cache.
-                let projected =
-                    reader
-                        .declaration()
-                        .input_arguments(name, id, interface, &mut parent.world)?;
+                let projected = reader.declaration().input_arguments(
+                    name,
+                    id,
+                    interface,
+                    &mark,
+                    &mut parent.dictionary,
+                    &mut parent.world,
+                )?;
                 if resolved.is_ok() {
                     arguments.extend(projected);
                 }
@@ -960,14 +973,22 @@ impl BrowserBindings {
                     &consumer,
                     id,
                     interface,
-                    mark,
+                    audience,
                     UnavailableReason::Refused,
                 );
-                reader
-                    .declaration()
-                    .input_arguments(name, id, interface, &mut parent.world)?;
+                reader.declaration().input_arguments(
+                    name,
+                    id,
+                    interface,
+                    &mark,
+                    &mut parent.dictionary,
+                    &mut parent.world,
+                )?;
                 continue;
             };
+            if visible(id) {
+                audience = instance_existence(source, labels, id, &mut parent.dictionary)?;
+            }
             let contract = &consumer.interface.requires[&interface];
             let delegated = self
                 .programs
@@ -979,7 +1000,7 @@ impl BrowserBindings {
                 parent.world.member_values.remove(&slot);
                 parent.world.member_unavailable.insert(
                     slot,
-                    Datum::new(commonfabric_core_exec::Value::Bool(true), mark.clone()),
+                    Datum::new(commonfabric_core_exec::Value::Bool(true), audience.clone()),
                 );
             };
             if delegated {
@@ -988,7 +1009,7 @@ impl BrowserBindings {
                     .field_provider(edge, "[UI]", visible)?
                     .and_then(|owner| self.programs.get(&PlanHash(owner.provider)))
                     .map(|p| crate::http::web_view(&p.declaration().plan).is_some());
-                composition::Frame::project_view(&mut parent.world, id, interface, &mark, view);
+                composition::Frame::project_view(&mut parent.world, id, interface, &audience, view);
                 for (&field, required) in &contract.outputs {
                     let name = String::from_utf16(&required.name.current.to_utf16())?;
                     let Some(owner) = self.field_provider(edge, &name, visible)? else {
@@ -1032,7 +1053,7 @@ impl BrowserBindings {
                             &consumer,
                             id,
                             interface,
-                            mark.clone(),
+                            audience.clone(),
                             UnavailableReason::Refused,
                         );
                     }
@@ -1119,8 +1140,7 @@ impl BrowserBindings {
                     handle: id,
                     interface,
                     selected,
-                    label: mark.clone(),
-                    audience: parent.dictionary.public(),
+                    audience: audience.clone(),
                     role: nested.viewer_role.ok_or("Missing reader role")?,
                 };
                 // A query may run after this projection returns. Its dictionary
@@ -1136,6 +1156,7 @@ impl BrowserBindings {
                 };
                 let projected = reader.project_input(
                     name,
+                    &mark,
                     site,
                     provider,
                     &frame,
@@ -1166,17 +1187,36 @@ impl BrowserBindings {
                 }
             }
             // Members withheld above still need their reasons.
-            reader
-                .declaration()
-                .input_arguments(name, id, interface, &mut parent.world)?;
+            reader.declaration().input_arguments(
+                name,
+                id,
+                interface,
+                &mark,
+                &mut parent.dictionary,
+                &mut parent.world,
+            )?;
         }
         Ok(arguments)
     }
 }
 
-/// The contracts that a reader has for each instance, and the label of the
-/// value that named it.
-pub(crate) type Handles = BTreeMap<Id, Vec<(InterfaceId, TimedLabel)>>;
+/// The label of an instance's existence. The values of the instance carry it,
+/// because a handle whose label does not tell of the instance can name it too.
+fn instance_existence(
+    source: columns::Source,
+    classes: &LabelStore,
+    id: Id,
+    labels: &mut LabelDictionary,
+) -> HostResult<TimedLabel> {
+    let class = match source {
+        columns::Source::Store(store) => store.read(|s| s.instance_label(id))?,
+        columns::Source::Overlay(view) => view.durable_snapshot().instance_label(id)?,
+    };
+    Ok(labels.intern(portable_class(classes, class.unwrap_or(0))?)?)
+}
+
+/// The contracts that a reader has for each instance.
+pub(crate) type Handles = BTreeMap<Id, BTreeSet<InterfaceId>>;
 
 /// Adds the instances that the `selected` wishes of a plan return. `supplied`
 /// holds the wishes whose value does not come from the designated root.
@@ -1188,7 +1228,6 @@ pub(crate) fn wished_handles(
     handles: &mut Handles,
 ) -> Result<(), Refusal> {
     let plan = eval.plan().executable();
-    let public = labels.public();
     for (&input, slot) in &plan.inputs {
         if slot.wish.is_none()
             || !selected(&input)
@@ -1211,10 +1250,8 @@ pub(crate) fn wished_handles(
             plan,
             slot.ty,
             datum,
-            &public,
-            labels,
-            &mut |id, interface, mark| {
-                handles.entry(id).or_default().push((interface, mark));
+            &mut |id, interface| {
+                handles.entry(id).or_default().insert(interface);
             },
         )?;
     }
@@ -1254,10 +1291,8 @@ pub(super) fn resolve_external_handles(
                 plan,
                 relation.fields[field].ty.ty,
                 value,
-                &row.existence,
-                labels,
-                &mut |id, interface, mark| {
-                    handles.entry(id).or_default().push((interface, mark));
+                &mut |id, interface| {
+                    handles.entry(id).or_default().insert(interface);
                 },
             ))?;
         }
@@ -1296,8 +1331,10 @@ pub(super) fn project_handles(
 ) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
     let plan = verified.executable();
     let mut resolved = Vec::new();
-    for (id, edges) in handles {
-        for (interface, mut mark) in edges {
+    for (id, contracts) in handles {
+        for interface in contracts {
+            // The readers of the instance's space, once they are known.
+            let mut audience = labels.public();
             if world
                 .member_unavailable
                 .contains_key(&(id, interface, None))
@@ -1321,7 +1358,7 @@ pub(super) fn project_handles(
                     labels,
                     id,
                     interface,
-                    &mut mark,
+                    &mut audience,
                     read.is_some(),
                 )?,
                 None => Err(UnavailableReason::Refused),
@@ -1334,7 +1371,7 @@ pub(super) fn project_handles(
                     resolved.push(target);
                 }
                 Err(reason) => crate::directory::application::unavailable_instance(
-                    world, plan, id, interface, mark, reason,
+                    world, plan, id, interface, audience, reason,
                 ),
             }
         }
