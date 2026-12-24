@@ -7462,12 +7462,23 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
         let bound = [("card", Value::Ref(middle.1))];
         let app = instance(&mut owner, near, &page, next(), &bound).await;
         for (viewer, expected) in [(1, true), (2, !private)] {
-            let shown = matches!(open(&server, viewer, app, &page).await, ServerMessage::First(first)
-                if [&first.rows, &first.support_rows, &first.dictionaries.identifiers]
-                    .iter()
-                    .any(|table| contains_value(table, text("first"))));
+            // The page opens for everyone. Its place for the instance can be empty.
+            let first = match open(&server, viewer, app, &page).await {
+                ServerMessage::First(first) => first,
+                refused => {
+                    wrong.push((private, viewer, format!("{refused:?}")));
+                    continue;
+                }
+            };
+            let shown = [
+                &first.rows,
+                &first.support_rows,
+                &first.dictionaries.identifiers,
+            ]
+            .iter()
+            .any(|table| contains_value(table, text("first")));
             if shown != expected {
-                wrong.push((private, viewer, shown));
+                wrong.push((private, viewer, format!("shown: {shown}")));
             }
         }
     }
