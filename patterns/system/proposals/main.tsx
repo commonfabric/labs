@@ -21,6 +21,16 @@ interface Proposal {
   delegate: string;
   status: string;
   settlement: string;
+  /**
+   * The hash of the target's plan that the person was shown when they
+   * approved.
+   */
+  plan: Default<string, "">;
+  /**
+   * The server's time of the last decision, in seconds, or 0 while the row is
+   * pending.
+   */
+  decidedAt: Default<number, 0>;
 }
 
 interface Inbox {
@@ -57,6 +67,8 @@ const propose = handler<
       delegate,
       status: "pending",
       settlement: "",
+      plan: "",
+      decidedAt: 0,
     });
   },
 );
@@ -66,20 +78,23 @@ interface Decision {
   settlement: string;
 }
 
-const approve = handler<Decision, Inbox>(
-  ({ proposalId, settlement }, state, { issuer }) => {
+/** Names the target's plan, so an approval holds for what the person saw. */
+const approve = handler<Decision & { plan: string }, Inbox>(
+  ({ proposalId, settlement, plan }, state, { issuer, time }) => {
     const row = state.proposals.find((r) => r.proposalId === proposalId);
     if (
       issuer !== state.owner || row === undefined || row.status !== "pending" ||
-      settlement === ""
+      settlement === "" || plan === ""
     ) throw new Error("Pending proposal required");
     row.status = "approved";
     row.settlement = settlement;
+    row.plan = plan;
+    row.decidedAt = time;
   },
 );
 
 const reject = handler<Decision, Inbox>(
-  ({ proposalId, settlement }, state, { issuer }) => {
+  ({ proposalId, settlement }, state, { issuer, time }) => {
     const row = state.proposals.find((r) => r.proposalId === proposalId);
     if (
       issuer !== state.owner || row === undefined || row.status !== "pending" ||
@@ -87,11 +102,12 @@ const reject = handler<Decision, Inbox>(
     ) throw new Error("Pending proposal required");
     row.status = "rejected";
     row.settlement = settlement;
+    row.decidedAt = time;
   },
 );
 
 const expire = handler<Decision, Inbox>(
-  ({ proposalId, settlement }, state, { issuer }) => {
+  ({ proposalId, settlement }, state, { issuer, time }) => {
     const row = state.proposals.find((r) => r.proposalId === proposalId);
     if (
       issuer !== state.owner || row === undefined || row.status !== "pending" ||
@@ -99,6 +115,20 @@ const expire = handler<Decision, Inbox>(
     ) throw new Error("Pending proposal required");
     row.status = "expired";
     row.settlement = settlement;
+    row.decidedAt = time;
+  },
+);
+
+/** Cancels the approval that has this settlement. */
+const cancel = handler<Decision, Inbox>(
+  ({ proposalId, settlement }, state, { issuer, time }) => {
+    const row = state.proposals.find((r) => r.proposalId === proposalId);
+    if (
+      issuer !== state.owner || row === undefined ||
+      row.status !== "approved" || row.settlement !== settlement
+    ) throw new Error("Approved proposal required");
+    row.status = "canceled";
+    row.decidedAt = time;
   },
 );
 
@@ -115,11 +145,14 @@ export const Proposals = pattern((state: PatternState<Inbox>, { viewer }) => {
       delegate: r.delegate,
       status: r.status,
       settlement: r.settlement,
+      plan: r.plan,
+      decidedAt: r.decidedAt,
     })),
     propose: propose(state),
     approve: approve(state),
     reject: reject(state),
     expire: expire(state),
+    cancel: cancel(state),
     [UI]: (
       <section>
         <h2>Agent proposals</h2>

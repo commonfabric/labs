@@ -31,7 +31,7 @@ async fn t_read_9_and_t_effect_18() {
         if e.callable.is_some() {
             assert_eq!(
                 e.needs_person,
-                matches!(e.name.as_str(), "approve" | "reject" | "expire")
+                matches!(e.name.as_str(), "approve" | "reject" | "expire" | "cancel")
             );
         }
     }
@@ -82,13 +82,18 @@ async fn t_read_9_and_t_effect_18() {
         let offered = invoke(&mut agent, call(n, "propose", &args)).await;
         assert_eq!(result(&offered), &Value::Unit);
         assert_value(&offered.deltas[0].delta, Value::text(&"pending".into()));
-        let denied = invoke(&mut agent, call(n + 1, decision, &[&pid, "fake"])).await;
+        let decide = |n, settlement| {
+            let mut m = app.call(n, decision);
+            m.arguments = inputs(&decision_inputs(decision, &pid, settlement));
+            m
+        };
+        let denied = invoke(&mut agent, decide(n + 1, "fake")).await;
         assert!(matches!(
             denied.replies[0].kind,
             Outcome::Rejected { .. } | Outcome::Refused { .. }
         ));
         assert!(denied.deltas.is_empty());
-        let mut m = call(n + 2, decision, &[&pid, "receipt"]);
+        let mut m = decide(n + 2, "receipt");
         let refused = invoke(&mut owner, m.clone()).await;
         assert!(
             matches!(&refused.replies[0].kind,Outcome::Receipt(r) if matches!(r.disposition,Disposition::Refused{..})),
@@ -119,7 +124,7 @@ async fn t_read_9_and_t_effect_18() {
             "instance":instance, "owning_row":instance,
             "positions":{"space":position},
             "disclosed_digest":hex::encode(content_hash(b"[]")),
-            "user_inputs":{"proposalId":pid,"settlement":"receipt"},
+            "user_inputs":decision_inputs(decision, &pid, "receipt"),
             "nonce":hex::encode(challenge.nonce),
             "gesture_time":now()
         })
@@ -231,6 +236,7 @@ async fn a_signed_confirmation_decides_a_home_proposal_once() {
             proposal,
             confirmed: (verb, proposal),
             view: "proposals",
+            settlement: n + 9,
             nonce: n + 9,
         };
         let mut refusals = vec![
@@ -264,6 +270,20 @@ async fn a_signed_confirmation_decides_a_home_proposal_once() {
         assert_value(&stored, Value::text(&status.into()));
     }
 
+    // Cancels the first decision, which its settlement names.
+    let decision = Decision {
+        verb: "cancel",
+        proposal: "proposal-10",
+        confirmed: ("cancel", "proposal-10"),
+        view: "proposals",
+        settlement: 19,
+        nonce: 58,
+    };
+    let canceled = decide(&mut shell, 1, &app, 58, decision).await;
+    assert_eq!(result(&canceled), &Value::Unit);
+    let stored = rows(&mut owner, app.app, app.export("proposals"), None).await;
+    assert_value(&stored, Value::text(&"canceled".into()));
+
     // An agent whose scope admits the verb has no gesture to give.
     let proposal = "proposal-40";
     let offered = invoke(&mut owner, propose(40, proposal)).await;
@@ -273,6 +293,7 @@ async fn a_signed_confirmation_decides_a_home_proposal_once() {
         proposal,
         confirmed: ("approve", proposal),
         view: "proposals",
+        settlement: 49,
         nonce: 49,
     };
     let start = now() - 500;
@@ -360,6 +381,7 @@ async fn a_signed_confirmation_decides_in_an_earlier_release() {
         proposal,
         confirmed: ("approve", proposal),
         view: "proposals",
+        settlement: 19,
         nonce: 19,
     };
     let mut shell = delegated_socket(addr, 1, true, &[]).await;
@@ -408,7 +430,8 @@ async fn a_signed_confirmation_decides_in_an_earlier_release() {
 }
 
 /// A call to decide `proposal` with `verb`, and what the person confirmed: the
-/// verb, the proposal and the view that showed it. Where `proposal` is empty,
+/// verb, the proposal and the view that showed it. An approval also names the
+/// plan of the target that the person was shown. Where `proposal` is empty,
 /// neither the call nor the confirmation has an argument.
 #[derive(Clone, Copy)]
 struct Decision<'a> {
@@ -416,6 +439,7 @@ struct Decision<'a> {
     proposal: &'a str,
     confirmed: (&'a str, &'a str),
     view: &'a str,
+    settlement: u8,
     nonce: u8,
 }
 
@@ -499,13 +523,23 @@ fn texts(fields: &[&str]) -> Vec<u8> {
 
 /// The arguments of a decision, in the order of their numbers.
 fn decision_inputs<'a>(
+    verb: &str,
     proposal: &'a str,
     settlement: &'a str,
 ) -> std::collections::BTreeMap<&'static str, &'a str> {
     if proposal.is_empty() {
         return Default::default();
     }
-    [("proposalId", proposal), ("settlement", settlement)].into()
+    let mut inputs: std::collections::BTreeMap<_, _> =
+        [("proposalId", proposal), ("settlement", settlement)].into();
+    if verb == "approve" {
+        inputs.insert("plan", "shown");
+    }
+    inputs
+}
+
+fn inputs(named: &std::collections::BTreeMap<&str, &str>) -> Vec<u8> {
+    texts(&named.values().copied().collect::<Vec<_>>())
 }
 
 /// The unsigned invocation of a decision on the delivery `first`.
@@ -516,9 +550,9 @@ fn confirmation(app: &Inbox, first: &FirstMessage, n: u8, decision: Decision<'_>
     let instance = app.app.1;
     let plan = app.description.plan_hash.0;
     let created = now();
-    let settlement = hex::encode([n; 32]);
+    let settlement = hex::encode([decision.settlement; 32]);
     let (verb, proposal) = decision.confirmed;
-    let confirmed = decision_inputs(proposal, &settlement);
+    let confirmed = decision_inputs(verb, proposal, &settlement);
     let action_node = app.export(verb);
     let mut positions = json!({"space":first.positions.space});
     let mut rendered_positions = first.positions.space.to_le_bytes().to_vec();
@@ -579,11 +613,11 @@ fn confirmation(app: &Inbox, first: &FirstMessage, n: u8, decision: Decision<'_>
                     owning_row: None,
                 },
                 plan_hash: plan,
-                arguments: texts(
-                    &decision_inputs(decision.proposal, &settlement)
-                        .into_values()
-                        .collect::<Vec<_>>(),
-                ),
+                arguments: inputs(&decision_inputs(
+                    decision.verb,
+                    decision.proposal,
+                    &settlement,
+                )),
                 authority: wire::Authority::Reviewed(Box::new(review)),
                 dependencies: vec![],
                 session_scope_values: vec![0; 4],

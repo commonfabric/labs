@@ -1092,33 +1092,32 @@ describe("Row shell browser", () => {
       name: "approve",
       event: {
         kind: "record" as const,
-        fields: ["proposalId", "settlement"]
+        fields: ["plan", "proposalId", "settlement"]
           .map((name, id) => ({ ...field, id, name })),
       },
     };
     const settlement = "11".repeat(32);
-    const proposal = {
-      proposalId: "p",
-      status: "pending",
-      summary: "Send",
-      args: "{}",
-      delegate: "agent",
-      target: "item",
-      verb: "send",
-    };
+    const inputs = { proposalId: "p", settlement, plan: "22".repeat(32) };
     using page = browser();
     const review = proposalEvent(
       identity.device,
       lease.driver,
       verb,
       lease,
-      proposal,
-      settlement,
+      {
+        ...inputs,
+        title: "Approve",
+        details: [{ label: "Action", values: ["Send the item"] }],
+      },
       { seq: 1n, subId: 2, positions: { space: 3n } },
       4,
     );
     const modal = await page.shown;
-    expect(modal.children[0].textContent).toBe("approve proposal");
+    expect(modal.children[0].textContent).toBe("Approve");
+    expect(modal.children[2].children.map((node) => node.textContent)).toEqual([
+      "Action",
+      "Send the item",
+    ]);
     modal.children[3].onclick!({ isTrusted: true });
     const event = await review;
     await lease.driver.invoke(event);
@@ -1132,7 +1131,7 @@ describe("Row shell browser", () => {
       plan_hash: signed.planHash.toHex(),
       action_node: String(actionNode),
       gesture_time: Number(signed.createdAtMs),
-      user_inputs: { proposalId: proposal.proposalId, settlement },
+      user_inputs: inputs,
     });
   });
 

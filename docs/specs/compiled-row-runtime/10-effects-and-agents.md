@@ -545,23 +545,62 @@ declared input and result types.
   verb, arguments, summary, the delegate's signing principal and a status.
   It starts `pending`. Only the owner's direct session with a fresh
   [trusted action](09-client-and-rendering.md#trusted-actions) can mark
-  it `approved`, `rejected` or `expired`. The decision stores its
-  settlement reference and reaches subscribers through the same view.
+  it `approved`, `rejected` or `expired`, or `cancel` an approval, which
+  makes it `canceled`. The decision stores its settlement reference and the
+  server's time and reaches subscribers through the same view. An approval
+  also stores the hash of the target's plan that the person was shown.
   Approval records the decision. The target verb still checks its own
   authority and evidence. The shell finds the instance by its lineage and
   offers a decision only where the server's description says that it supplies
   the plan ([READ-4](19-interface-and-reads.md#describing)). The evidence
   names the plan and the instance that the person was shown. These verbs have
   no template. The verb's number is the action node of the evidence, the
-  proposal ID and the settlement reference are its inputs, and it discloses
-  no binding. The server accepts it only from a delivery of the `proposals`
-  view. Every verb except `propose` is such a decision. These rules hold for
-  each release of the pattern that the deployment had published when the
-  server started, since a Home can run an earlier one. The newest release can
-  differ from the plan in the server's code as well, because its lock reserves
-  the numbers of all earlier releases. Where the deployment has lost the plan
-  or the lock of a release, the server starts, logs this, and refuses every
-  verb of that release.
+  proposal ID and the settlement reference are its inputs, with the target's
+  plan for an approval, and it discloses no binding. The server accepts it
+  only from a delivery of the `proposals` view. Every verb except `propose` is
+  such a decision. These rules hold for each release of the pattern that the
+  deployment had published when the server started, since a Home can run an
+  earlier one. The newest release can differ from the plan in the server's code
+  as well, because its lock reserves the numbers of all earlier releases.
+  Where the deployment has lost the plan or the lock of a release, the server
+  starts, logs this, and refuses every verb of that release.
+
+  The shell shows each pending proposal at once, with the text that the agent
+  filed and a rejection. It reads the targets' descriptions on up to four
+  further sessions of the person, one target at a time on each. A server
+  answers the requests of one session in order, and it ends the session of a
+  request for a space that it cannot open. The session that lists and decides
+  the proposals makes no such request. A target that does not answer keeps one
+  of the four sessions until its proposal is rejected, and it delays the other
+  approvals only once four such targets do so. Where a session ends, the shell
+  says that its target cannot be read now, and reads it again only when the
+  person asks for that. The further sessions end with the connection of the
+  page, and as soon as the page shows something else.
+
+  The shell then shows the title and address of the space and of the instance
+  that the address resolves to, and those of the instance that runs an
+  inherited verb. The verb with its description and each argument under the
+  name of the field that takes it come next, with the optional arguments that
+  are missing.
+  The agent's principal and the proposal's summary follow. Text that others
+  wrote is quoted, and each such text has an indented element of its own.
+  Characters that leave no mark are escaped, and so are repeated spaces.
+  A number is shown as it is stored.
+
+  The shell offers an approval only where the person can open the target, it
+  has the verb, the person's role allows the verb, the arguments have the
+  names and types that the verb takes, and the browser can show each number as
+  it is stored. Otherwise it says which of these is missing. It
+  offers none for a target on another server either, because a page has a
+  session with its own server only. That is a limit of the page and not a rule
+  about servers. The plan in an approval is the one in the description. The
+  shell reads the target again when the person chooses to approve. It shows
+  the proposal again if the plan, an address, the verb, its description, the
+  person's role or an argument differs. A title can change with the data of
+  the instance, so another title alone does not count, and the confirmation
+  shows the title that was read last. An approval can be
+  canceled for as long as the proposal is `approved`, and the shell says when
+  the target has another plan than the approved one.
 
 ### The agent harness
 
@@ -886,15 +925,25 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
 
 - **T-EFFECT-18. Home decisions.** An agent acting for the owner with
   permission to propose subscribes and submits proposals. It cannot decide
-  them. An unsigned owner decision fails. Signed approval, rejection and
-  expiration by ID each reach the agent's open subscription. The shell signs
+  them. An unsigned owner decision fails. Signed approval, rejection,
+  expiration and cancellation by ID each reach the agent's open subscription.
+  An approval without a plan fails, and so does a cancellation of a proposal
+  that is not approved or has another settlement. The shell signs
   each decision together with its event. Evidence for another proposal, for
   another verb, or from another view is refused. So is a decision by an
   agent whose scope admits the verb, and a second use of the same evidence,
   before and after a restart. A Home that runs an earlier release refuses
   the same calls. It accepts no verb once the deployment has lost the lock or
   the plan of that release. A signed decision that names no argument is refused
-  as well.
+  as well. With forty proposals, one of which has a target that never answers,
+  the shell shows all of them with a rejection, has at most four unanswered
+  requests about targets, and offers the other 39 approvals. The same holds
+  if that target ends the session that asks for it. The shell asks for it
+  again only when the person does. Once four targets that never answer keep
+  all sessions, the rejection of one proposal lets the shell read the next
+  target. All four sessions end with the connection, and also when the page
+  shows something else. The shell offers no approval for an argument of
+  another type than the verb declares.
 - **T-EFFECT-19. Harness delivery.** A handler enqueues a person's prompt.
   Check the local row's sink and authorship integrity, with no outgoing
   connection. Two worker clients race to claim it. Only the winner

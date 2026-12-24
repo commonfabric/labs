@@ -1,7 +1,11 @@
 /** Maps authenticated space-instance reads to membership protocol steps. */
 
 import { parseAddressStrict } from "@commonfabric/client/address";
-import type { Column, RowDelivery } from "@commonfabric/client/protocol";
+import type {
+  Column,
+  Described,
+  RowDelivery,
+} from "@commonfabric/client/protocol";
 import {
   describeSettled,
   type DeviceConnection,
@@ -64,8 +68,17 @@ export async function rootTitle(driver: RowDriver, did: string) {
     root.kind !== "found" || root.target.kind !== "instance" ||
     root.space !== space
   ) return;
-  const instance = root.entity;
-  const api = await driver.describe(instance, { space });
+  const api = await driver.describe(root.entity, { space });
+  return await instanceTitle(driver, space, root.entity, api);
+}
+
+/** Reads the title that an instance releases to this session. */
+export async function instanceTitle(
+  driver: RowDriver,
+  space: string,
+  instance: string,
+  api: Described,
+) {
   // Some roots publish their name as an ordinary output. A refused or
   // empty title still takes precedence over that output.
   const title = api.exports.find((e) => e.kind === "title") ??

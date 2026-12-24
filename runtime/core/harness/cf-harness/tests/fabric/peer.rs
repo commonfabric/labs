@@ -13,7 +13,7 @@ use commonfabric_core_protocol::{
     interaction::{Action, Authority as EventAuthority, Signed},
     lifecycle::{D52_COMPACT, PROTOCOL, WRITE_BOUND, sign_description, welcome_bytes},
     outcome::{self, Disposition, ObservationLabel, Shown, Value as Data},
-    outcome_query::{OutcomeQuery, Settled, SettledState, installation_target},
+    outcome_query::{OutcomeQuery, RestoreGeneration, Settled, SettledState, installation_target},
     payload::{evidence, server},
     protocol::{
         ClientMessage, EventMessage, EventOutcome, FirstMessage, FrameMessage, Outcome,
@@ -48,6 +48,8 @@ const COPY: Id = [4; 32];
 const ADMIN: Id = [5; 32];
 const ACTION: Id = [9; 32];
 const PLAN: PlanHash = PlanHash([1; 32]);
+/// A plan of the shop that no longer has the verb `confirm`.
+const WITHOUT_CONFIRM: PlanHash = PlanHash([3; 32]);
 
 fn now() -> u64 {
     SystemTime::now()
@@ -261,6 +263,18 @@ impl Peer {
                     Entity::Row(id) => *id,
                     _ => panic!("Unexpected instance"),
                 };
+                if matches!(case, Case::ApproveGone | Case::CancelGone)
+                    && !calls.is_empty()
+                    && entity == SHOP
+                {
+                    let missing = ResolvedMessage {
+                        seq,
+                        request_id: r.request_id,
+                        result: Resolved::NotFound,
+                    };
+                    send(&mut ws, missing.encode().unwrap());
+                    continue;
+                }
                 ResolvedMessage {
                     seq,
                     request_id: r.request_id,
@@ -284,7 +298,10 @@ impl Peer {
                     lineage: lineage(d.instance),
                     plan_hash: plan,
                     system: d.instance == INBOX,
-                    exports: exports(d.instance, plan),
+                    exports: exports(d.instance, plan)
+                        .into_iter()
+                        .filter(|e| plan != WITHOUT_CONFIRM || e.name != "confirm")
+                        .collect(),
                     existence: Some(ObservationLabel {
                         id: 1,
                         label: if case == Case::PrivateRead && d.instance == SECOND {
@@ -301,7 +318,27 @@ impl Peer {
             } else if let Some(q) = OutcomeQuery::decode(&bytes) {
                 queries.push(q.client_event_id);
                 let state = match case {
-                    Case::Approve | Case::PrivateApproval if q.client_event_id == ACTION => {
+                    Case::CancelGap if q.client_event_id == ACTION => {
+                        SettledState::NotRecordedWithRestore {
+                            trimmed_before_ms: 0,
+                            restore: RestoreGeneration {
+                                generation: 2,
+                                journal_gap_gen: Some(2),
+                            },
+                        }
+                    }
+                    Case::Cancel | Case::CancelEpoch | Case::CancelTrimmed
+                        if q.client_event_id == ACTION =>
+                    {
+                        SettledState::NotRecorded {
+                            trimmed_before_ms: match case {
+                                Case::Cancel => 0,
+                                Case::CancelEpoch => -1,
+                                _ => now() as i64 + 1,
+                            },
+                        }
+                    }
+                    _ if case.ran() && q.client_event_id == ACTION => {
                         assert_eq!(orders, [ACTION]);
                         if queries.iter().filter(|id| **id == ACTION).count() == 1 {
                             SettledState::Admitted
@@ -418,7 +455,7 @@ impl Peer {
                         } else if case == Case::Named {
                             let handler = [12, 13][calls.len() - 1];
                             assert_eq!((e.target.instance, e.target.handler), (SHOP, handler));
-                        } else if case.approved() || case == Case::Decline {
+                        } else if case.proposes() {
                             assert_eq!((e.target.instance, e.target.handler), (INBOX, 5));
                         } else {
                             assert_eq!((e.target.instance, e.target.handler), (SHOP, 1));
@@ -534,16 +571,24 @@ impl Peer {
                             6 => {
                                 assert_eq!(calls.len(), 1);
                                 assert!(orders.is_empty());
-                                let status = if case.approved() {
+                                if case.ran() {
                                     orders.push(ACTION);
-                                    "approved"
-                                } else {
-                                    "rejected"
+                                }
+                                if case == Case::CancelRenamed {
+                                    plan = WITHOUT_CONFIRM;
+                                }
+                                let status = match case {
+                                    Case::Decline => "rejected",
+                                    Case::Approve | Case::ApproveGone | Case::PrivateApproval => {
+                                        "approved"
+                                    }
+                                    _ => "canceled",
                                 };
                                 let fields = [
                                     "{}",
                                     "food",
                                     self.agent.did().as_str(),
+                                    &hex::encode(PLAN.0),
                                     &hex::encode(calls[0]),
                                     &hex::encode(ACTION),
                                     status,
@@ -623,10 +668,12 @@ impl Peer {
                 assert_eq!(queries, [calls[0], calls[0]]);
             }
             Case::Trimmed => assert_eq!((calls.len(), queries.len()), (1, 1)),
-            Case::Approve | Case::PrivateApproval | Case::Decline => {
+            _ => {
+                assert!(case.proposes());
                 assert_eq!(calls.len(), 1);
-                assert_eq!(orders.len(), usize::from(case.approved()));
-                assert_eq!(queries.contains(&ACTION), case.approved());
+                assert_eq!(orders.len(), usize::from(case.ran()));
+                let asked = case.approved() && !case.gone();
+                assert_eq!(queries.contains(&ACTION), asked);
             }
         }
     }
@@ -770,6 +817,7 @@ fn exports(instance: Id, plan: PlanHash) -> Vec<Export> {
                         "args",
                         "category",
                         "delegate",
+                        "plan",
                         "proposalId",
                         "settlement",
                         "status",
@@ -851,11 +899,51 @@ enum Case {
     Save,
     Approve,
     Decline,
+    /// The person canceled the approval before the action ran.
+    Cancel,
+    /// Like `Cancel`, on a server that keeps every outcome since before 1970.
+    CancelEpoch,
+    /// The person canceled the approval after the action ran.
+    CancelLate,
+    /// Like `Cancel`, on a server that keeps no outcome of that time.
+    CancelTrimmed,
+    /// Like `Cancel`, on a server that lost outcomes in a restore.
+    CancelGap,
+    /// Like `Approve`, and the target no longer exists.
+    ApproveGone,
+    /// Like `Cancel`, and the target no longer exists.
+    CancelGone,
+    /// Like `Cancel`, and the target no longer has the verb.
+    CancelRenamed,
 }
 
 impl Case {
+    /// The person's approval names an event, which the harness looks up.
     fn approved(self) -> bool {
-        matches!(self, Self::Approve | Self::PrivateApproval)
+        self.ran() || self.unknown() || matches!(self, Self::Cancel | Self::CancelEpoch)
+    }
+
+    /// Nobody can say whether the action ran.
+    fn unknown(self) -> bool {
+        self.gone() || matches!(self, Self::CancelTrimmed | Self::CancelGap)
+    }
+
+    fn gone(self) -> bool {
+        matches!(
+            self,
+            Self::ApproveGone | Self::CancelGone | Self::CancelRenamed
+        )
+    }
+
+    fn ran(self) -> bool {
+        matches!(
+            self,
+            Self::Approve | Self::PrivateApproval | Self::CancelLate
+        )
+    }
+
+    fn proposes(self) -> bool {
+        self.approved() || self == Self::Decline
     }
 }
 
@@ -868,7 +956,7 @@ fn exercise(case: Case) -> (Vec<Value>, String) {
             "fabric_save",
             json!({"entry":"bad.tsx","modules":{"bad.tsx":"invalid source"}}),
         ),
-        Case::Approve | Case::PrivateApproval | Case::Decline => calls("confirm", json!({})),
+        _ if case.proposes() => calls("confirm", json!({})),
         _ => order(),
     };
     let count = if case == Case::Responses {
@@ -930,15 +1018,30 @@ fn t_tool_4_6_and_t_agent_4_quoted_descriptions_and_server_diagnostics() {
 
 #[test]
 fn t_tool_14_only_the_person_places_an_order() {
-    for case in [Case::Approve, Case::Decline] {
+    for case in [
+        Case::Approve,
+        Case::Decline,
+        Case::Cancel,
+        Case::CancelEpoch,
+        Case::CancelLate,
+        Case::CancelTrimmed,
+        Case::CancelGap,
+        Case::ApproveGone,
+        Case::CancelGone,
+        Case::CancelRenamed,
+    ] {
         let (events, body) = exercise(case);
         let log = json!(events).to_string();
         assert!(
             log.contains("awaiting") && log.contains("person"),
             "{events:#?}"
         );
-        if case.approved() {
+        if case.ran() {
             assert_eq!(states(&events).last(), Some(&"ok"), "{events:#?}");
+            assert!(!body.contains("declined"), "{events:#?}");
+        } else if case.unknown() {
+            assert!(log.contains("unknown-effect"), "{case:?} {events:#?}");
+            assert!(!body.contains("declined"), "{events:#?}");
         } else {
             assert!(body.contains("declined"), "{events:#?}");
         }

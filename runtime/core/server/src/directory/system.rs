@@ -382,7 +382,7 @@ fn only_a_decision_on_a_proposal_names_the_view_that_shows_it() {
             surface.unwrap().1
         };
         assert_eq!(view("propose"), None);
-        for name in ["approve", "reject", last] {
+        for name in ["approve", "reject", last, "cancel"] {
             assert!(view(name).is_some(), "{name}");
         }
     }

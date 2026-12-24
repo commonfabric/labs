@@ -392,7 +392,10 @@ impl Engine {
             if phase == Phase::Invoke {
                 return Ok(Some(pending(PendingOn::Person, &self.ceiling)));
             }
-            out = self.decision(&offer, phase == Phase::Settle).await?;
+            let created = created.ok_or("Missing request")?;
+            out = self
+                .decision(&offer, created, phase == Phase::Settle)
+                .await?;
         }
         if matches!(&out.disposition,Disposition::Failed{class,..} if *class==Class::plan_changed())
             || (name == "fabric_save" && out.disposition == Disposition::Ok)

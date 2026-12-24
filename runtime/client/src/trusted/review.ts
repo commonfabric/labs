@@ -11,6 +11,12 @@ import {
   coseToBeSigned,
 } from "@commonfabric/identity/cose";
 
+/** A label of the shell with the texts it names, which others can have written. */
+export interface ReviewEntry {
+  readonly label: string;
+  readonly values: readonly string[];
+}
+
 /** A server-issued challenge with the exact disclosure tree for this row. */
 export interface Review {
   readonly plan_hash: string;
@@ -21,11 +27,15 @@ export interface Review {
   readonly positions: Record<string, number>;
   readonly disclosed_bindings: Record<string, string>;
   readonly inputs: readonly string[];
-  /** Shell-owned decisions show the exact fixed inputs and the selected row. */
+  /**
+   * Shell-owned decisions show `details`, or else the exact fixed inputs and
+   * the selected row.
+   */
   readonly decision?: {
     readonly title?: string;
+    readonly details?: readonly ReviewEntry[];
     readonly values: Record<string, string>;
-    readonly proposal: Record<string, string>;
+    readonly proposal?: Record<string, string>;
   };
   readonly nonce: string;
 }
@@ -81,6 +91,30 @@ function digest(bindings: Record<string, string>) {
   return sha256(bytes).toHex();
 }
 
+/** Keeps a long value inside the dialog, also one without spaces. */
+const wrapped = "white-space:pre-wrap; overflow-wrap:anywhere";
+
+/**
+ * Draws each value in an element of its own. All its lines are indented, so a
+ * long value cannot show a line that looks like a label.
+ */
+export function reviewList(entries: readonly ReviewEntry[]) {
+  const list = document.createElement("dl");
+  for (const { label, values } of entries) {
+    const term = document.createElement("dt");
+    term.textContent = label;
+    list.append(term);
+    for (const value of values) {
+      const item = document.createElement("dd");
+      item.style.cssText = "margin:0 0 0 2em; padding-left:1em; " +
+        "text-indent:-1em; " + wrapped;
+      item.textContent = value;
+      list.append(item);
+    }
+  }
+  return list;
+}
+
 /** Encodes the same frozen action for direct and separately confirmed gestures. */
 export function gesturePayload(
   review: Review,
@@ -122,11 +156,13 @@ export function confirmAction(
   const heading = document.createElement("h2");
   heading.textContent = decision?.title ?? action_node;
   const content = document.createElement("pre");
+  content.style.cssText = wrapped;
   content.textContent = JSON.stringify(disclosed_bindings, null, 2);
   dialog.append(heading, content);
-  if (decision) {
+  if (decision?.details) dialog.append(reviewList(decision.details));
+  else if (decision) {
     const details = document.createElement("pre");
-    details.style.whiteSpace = "pre-wrap";
+    details.style.cssText = wrapped;
     details.textContent = JSON.stringify(decision, null, 2);
     dialog.append(details);
   }
