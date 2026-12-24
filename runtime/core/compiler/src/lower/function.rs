@@ -1375,7 +1375,7 @@ impl<'a> Lower<'a, '_> {
                 .map_err(|error| self.locate(&f.file, span, error))?;
             fields.push((index, value));
         }
-        Ok(self.record_of(f, ty, fields))
+        self.record_of(f, ty, fields)
     }
 
     fn expression(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {

@@ -804,6 +804,7 @@ fn accessibility_type(tag: &str, name: &str) -> Option<Ty> {
 
 /// Fields the browser host supplies for this binding (CLIENT-30). A handler
 /// can ignore fields or take no argument. Every unlisted event sends none.
+/// Never add a property that `commonfabric_core_verify::drawn_properties` lists.
 fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
     match (tag, attribute) {
         ("input", "onInput" | "onChange") => match checkable(open) {

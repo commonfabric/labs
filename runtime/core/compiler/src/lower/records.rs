@@ -240,7 +240,7 @@ impl<'a> Lower<'a, '_> {
                 .ok_or_else(|| f.fail("expected a record"))?;
             self.spread(f, &mut fields, (&source, given), ty, c.span)?;
         }
-        Ok(self.record_of(f, ty, fields))
+        self.record_of(f, ty, fields)
     }
 
     /// Reads the fields of a patch that is not written as a literal.
