@@ -102,10 +102,11 @@ that cannot be missing. `Space(here)` and the `PolicyRef.space` of an exported
 policy (`PolicyOf`) both come from it, so `reference` and `records` in
 `exec/src/cfc/exchange.rs` take a space in place of an `Option`. The rule of
 such a policy for the readers of the space (`ExchangeRule::Reader`) asks the
-membership in the clearance. Today only `exec_core.rs` and
-`exec_core/composition` set `policy_space`, and nothing under
-`server/src/directory` does. So on a space server a list with an exported policy
-is refused to everybody, also to its owner and while it is empty.
+membership in the clearance. Today two places set `policy_space`: `exec_core.rs`
+on the server, from where `exec_core/composition` copies it, and `bind_space` in
+`exchange.rs` for the browser. `bind_space` goes too. Nothing under
+`server/src/directory` sets it. So on a space server a list with an exported
+policy is refused to everybody, also to its owner and while it is empty.
 
 _Agents:_ a session with an empty read bound now reads only what everyone may
 read. So the default profile (`harness/cf-harness/src/init.rs`) names its
@@ -127,11 +128,11 @@ space still sends nothing to an `everyone` service. An agent with the default
 profile that read only Family adds a row to Family's list, and Ben reads it.
 After it reads a note in a private space, only its person reads what it writes
 into another space. In `server/tests/`, a list whose titles have the type
-`Confidential<string, readonly [PolicyOf<typeof forReaders>]>`, with the rule of
-`patterns/examples/cfc-exchange-rules/direct-release.tsx`: the owner opens the
-page while the list is empty, adds a row and sees it. Another reader of the
-space sees it too, and a person with the role `sender` does not. Compare CPU for
-1,000 rows (`server/tests/topics_scale.rs`). +380 −250. Depends on 1,
+`Confidential<string, readonly [PolicyOf<typeof directReleaseRules>]>`, with the
+rule of `patterns/examples/cfc-exchange-rules/direct-release.tsx`: the owner
+opens the page while the list is empty, adds a row and sees it. Another reader
+of the space sees it too, and a person with the role `sender` does not. Compare
+CPU for 1,000 rows (`server/tests/topics_scale.rs`). +380 −250. Depends on 1,
 labs#11075, and change 1 of plan 14 on every server.
 
 **3a. Membership of any space on the same server.** `Live` answers `Unknown`
