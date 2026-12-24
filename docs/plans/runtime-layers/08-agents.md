@@ -180,7 +180,7 @@ for its parts:
 
 ```rust
 struct Part {
-        at: Place,   // a pointer into `fields`, or a position in `text`
+    at: Place,   // a pointer into `fields`, or a position in `text`
     label: u32,  // into the list of labels of this result
     origin: Option<StatedOrigin>, // where this part comes from, if it differs
 }
