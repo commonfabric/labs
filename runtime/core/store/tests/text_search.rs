@@ -2493,21 +2493,21 @@ fn scheduled_text_merges_yield_to_writes_and_resume_after_reopen() {
         .write(|w| change(w, FIRST, Some(&first), Some(&edited)))
         .unwrap();
     assert_eq!(store.take_work().transactions, 2);
-    assert!(store.text_maintenance_pending());
-    store.maintain_text_indexes().unwrap();
+    assert!(store.index_maintenance_pending());
+    store.maintain_indexes().unwrap();
     assert_eq!(store.take_work().transactions, 1);
-    assert!(store.text_maintenance_pending());
+    assert!(store.index_maintenance_pending());
     drop(store);
 
     let mut store = Store::open(&path).unwrap();
     store.schedule_text_maintenance();
-    assert!(store.text_maintenance_pending());
+    assert!(store.index_maintenance_pending());
     for _ in 0..8 {
         store.take_work();
-        store.maintain_text_indexes().unwrap();
+        store.maintain_indexes().unwrap();
         assert!(store.take_work().transactions <= 1);
     }
-    assert!(!store.text_maintenance_pending());
+    assert!(!store.index_maintenance_pending());
     assert_eq!(segments(&db), 1);
     assert_eq!(ranked(&store, "edited", false, 0, 1).hits.len(), 1);
     assert!(ranked(&store, "first", false, 0, 1).hits.is_empty());
@@ -2531,9 +2531,9 @@ fn scheduled_text_merges_leave_the_log_for_a_later_checkpoint() {
 
     store.take_work();
     for _ in 0..32 {
-        store.maintain_text_indexes().unwrap();
+        store.maintain_indexes().unwrap();
     }
-    assert!(!store.text_maintenance_pending());
+    assert!(!store.index_maintenance_pending());
     let merged = store.take_work();
     assert!(merged.transactions > 1);
     // Together the steps write more than one ordinary transaction may.
@@ -2556,8 +2556,8 @@ fn t_store_8_a_text_merge_drains_a_full_log() {
     }
     store.fill_wal_for_test().unwrap();
     let full = store.wal_bytes().unwrap();
-    assert!(store.text_maintenance_pending());
-    store.maintain_text_indexes().unwrap();
+    assert!(store.index_maintenance_pending());
+    store.maintain_indexes().unwrap();
     assert!(store.wal_bytes().unwrap() < full);
 }
 
@@ -2578,7 +2578,7 @@ fn consecutive_oversized_postings_each_need_only_one_failed_probe_after_recovery
     let mut store = Store::open(&path).unwrap();
     store.schedule_text_maintenance();
     for _ in 0..4 {
-        store.maintain_text_indexes().unwrap();
+        store.maintain_indexes().unwrap();
         assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
     }
     assert_eq!(store.wal_budget_rollbacks(), 2);

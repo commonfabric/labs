@@ -176,7 +176,6 @@ fn store_39_windows_apply_both_commits_after_a_paused_index_build() {
         index: ORDERED,
         class: 0,
         prefix: &[],
-        reverse: false,
         limit: 10,
     };
     let upsert = |number, score| RowChange::Upsert {
@@ -425,7 +424,6 @@ fn sorted_load_preserves_sparse_columns_and_slot_identity_across_edits() {
         index: Index::Declared(1),
         class: 1,
         prefix: &[],
-        reverse: true,
         limit: 35,
     };
     assert_eq!(
@@ -612,7 +610,6 @@ fn an_oversized_pass_is_refused_before_the_first_row_and_index_builds_roll_back(
             index: Index::Owner,
             class: 0,
             prefix: &[],
-            reverse: false,
             limit: 1
         }),
         Err(Error::BUDGET_EXCEEDED)

@@ -17,7 +17,7 @@ use super::{
     Error, FieldKind, ReferenceLabels, RelationColumnSpec, Result, Row, RowChange, RowId,
     RowLabels, Slot, Window,
     columns::{Column, FieldColumns, FixedChunk, HeaderColumns, RefColumn, Sparse},
-    order::{KeyColumn, OrderColumn, OrderedIndex, keys, prefix},
+    order::{KeyColumn, OrderColumn, OrderedIndex, key, prefix},
     storage::{Allocation, Charge, Directory, Map, MemoryAccounting, arc_bytes},
 };
 
@@ -97,8 +97,7 @@ struct IndexState {
     order: Arc<Allocation<OrderState>>,
 }
 
-type IndexKeys = [Vec<u8>; 2];
-type IndexEdit = (Slot, Option<IndexKeys>, Option<IndexKeys>);
+type IndexEdit = (Slot, Option<Vec<u8>>, Option<Vec<u8>>);
 
 /// Holds the predecessor's cache and the edits needed to reuse it.
 struct OrderPatch {
@@ -112,9 +111,7 @@ impl OrderPatch {
             + self
                 .edits
                 .iter()
-                .flat_map(|(_, before, after)| {
-                    before.iter().chain(after).flatten().map(Vec::capacity)
-                })
+                .flat_map(|(_, before, after)| before.iter().chain(after).map(Vec::capacity))
                 .sum::<usize>()
     }
 
@@ -509,14 +506,14 @@ impl RelationImage {
             on_scan();
             let mut order = OrderedIndex::default();
             for slot in self.slots() {
-                let key = self.slot_keys(slot, layout, state)?;
-                self.arena.check_room(key.iter().map(Vec::capacity).sum())?;
+                let key = self.slot_key(slot, layout, state)?;
+                self.arena.check_room(key.capacity())?;
                 order.replace(&self.arena, slot, None, Some(key));
                 self.arena.check_room(0)?;
             }
             Ok(order)
         })?;
-        Ok(order.seek(&prefix, window.reverse, window.limit))
+        Ok(order.seek(&prefix, window.limit))
     }
 
     /// Returns the index if a window has initialized it.
@@ -669,11 +666,11 @@ impl RelationImage {
             for &slot in &slots {
                 let old = before
                     .live_id(slot)
-                    .map(|_| before.slot_keys(slot, layout, previous))
+                    .map(|_| before.slot_key(slot, layout, previous))
                     .transpose()?;
                 let new = self
                     .live_id(slot)
-                    .map(|_| self.slot_keys(slot, layout, current))
+                    .map(|_| self.slot_key(slot, layout, current))
                     .transpose()?;
                 if old != new {
                     edits.push((slot, old, new));
@@ -899,7 +896,7 @@ impl RelationImage {
             .map_err(|_| Error::Format("Index is absent from the loaded relation"))
     }
 
-    fn slot_keys(&self, slot: Slot, layout: &IndexLayout, state: &IndexState) -> Result<IndexKeys> {
+    fn slot_key(&self, slot: Slot, layout: &IndexLayout, state: &IndexState) -> Result<Vec<u8>> {
         let header = self.header.row(slot);
         let values = layout
             .columns
@@ -909,7 +906,7 @@ impl RelationImage {
                 other => Ok(self.order_value(&header, other, |_| unreachable!())),
             })
             .collect::<Result<Vec<_>>>()?;
-        keys(
+        key(
             state
                 .visibility
                 .get(slot)
@@ -988,14 +985,7 @@ impl RelationImage {
         self.window(Window { limit: 1, ..window })?;
         let layout = &self.layout.indexes[self.index_position(window.index)?];
         let start = after
-            .map(|cursor| {
-                cursor.encode(
-                    layout
-                        .columns
-                        .iter()
-                        .map(|c| (c.kind, c.key.descending ^ window.reverse)),
-                )
-            })
+            .map(|cursor| cursor.encode(layout.columns.iter().map(|c| (c.kind, c.key.descending))))
             .transpose()?;
         let order = self
             .ordered_index(window.index)
@@ -1005,7 +995,7 @@ impl RelationImage {
             return Err(Error::Format("Cursor outside index prefix"));
         }
         order
-            .page(&prefix, start.as_deref(), window.reverse, window.limit)
+            .page(&prefix, start.as_deref(), window.limit)
             .into_iter()
             .map(|(key, slot)| {
                 let row = self
@@ -1037,7 +1027,6 @@ impl RelationImage {
             class: 0,
             prefix: &[],
             limit: 1,
-            reverse: false,
         })?;
         let order = self
             .ordered_index(index)

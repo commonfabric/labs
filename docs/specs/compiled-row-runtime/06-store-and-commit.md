@@ -120,7 +120,13 @@ CREATE INDEX r_4f2a_exp   ON r_4f2a (expiry) WHERE expiry IS NOT NULL;
   viewer's read seeks once per class the viewer may read and never reads an
   index entry of a class that is withheld from it. The partial index on
   `expiry` is the one index with no label class. Only the engine's expiry
-  sweep reads it (VIEW-38), and no viewer's read does.
+  sweep reads it (VIEW-38), and no viewer's read does. An index is stored
+  in its declared order only, once for the rows of all owners and once
+  with each owner's rows together. A list in the opposite order declares
+  an index of its own. A further index for each order lists only the
+  entries whose visibility class differs from their row's existence
+  label. It lets a read find the classes of one owner's entries without
+  passing the classes of another owner's.
 - **STORE-73.** An index's visibility class is the class of everything that
   decides whether a row may appear at a key of that index: the row's
   existence label, the label of each field in the key, and, for a key that
@@ -1169,10 +1175,10 @@ after the database is closed and reopened.
   schema when a connection first runs a statement, so a wake reads every
   table and index definition in the file. STORE-58 bounds the pages a wake
   reads by the space's history but not by the number of installed plans.
-  Keeping an index in both orders, or letting a window's index hold the
-  row's columns, which STORE-7 rules out, multiplies the count. The bytes
-  and the wake time per installed relation are not measured, and whether
-  the small relations of one plan should share a table is not decided.
+  Letting a window's index hold the row's columns, which STORE-7 rules
+  out, multiplies the bytes. The bytes and the wake time per installed
+  relation are not measured, and whether the small relations of one plan
+  should share a table is not decided.
   One production backend keeps every table and index of a deployment in
   two tables, one of row versions and one of index entries keyed by index
   identifier and key bytes

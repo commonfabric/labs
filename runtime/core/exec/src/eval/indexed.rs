@@ -41,7 +41,6 @@ pub struct WindowRead<'a> {
     pub prefix: &'a [Option<Value>],
     pub after: Option<&'a Cursor>,
     pub offset: usize,
-    pub reverse: bool,
     pub now: i64,
 }
 
@@ -55,7 +54,6 @@ impl WindowRead<'_> {
             prefix: &[],
             after: None,
             offset: 0,
-            reverse: false,
             now: 0,
         }
     }
@@ -74,7 +72,6 @@ impl WindowRead<'_> {
                     index,
                     class: 0,
                     prefix,
-                    reverse: false,
                     limit,
                 })
                 .ok()?
@@ -92,7 +89,6 @@ impl WindowRead<'_> {
                         index,
                         class: 0,
                         prefix,
-                        reverse: false,
                         limit,
                     },
                     self.now,
@@ -112,12 +108,7 @@ impl WindowRead<'_> {
         limit: u32,
         after: Option<&Cursor>,
     ) -> Result<Page, Refusal> {
-        let Self {
-            index,
-            reverse,
-            prefix,
-            ..
-        } = *self;
+        let Self { index, prefix, .. } = *self;
         match source {
             Source::Loaded(relation) => relation
                 .ordered_page(
@@ -125,7 +116,6 @@ impl WindowRead<'_> {
                         index,
                         class,
                         prefix,
-                        reverse,
                         limit,
                     },
                     after,
@@ -139,7 +129,6 @@ impl WindowRead<'_> {
                         index,
                         class,
                         prefix,
-                        reverse,
                         limit,
                     },
                     after,
@@ -251,7 +240,7 @@ impl WindowRead<'_> {
         partition: u32,
     ) -> Result<Tracked, Refusal> {
         use super::invalidation::{Interest, Range, Stream};
-        if self.reverse || self.after.is_some() || !self.prefix.is_empty() {
+        if self.after.is_some() || !self.prefix.is_empty() {
             return Err(Refusal::InvalidInput);
         }
         let relation = source.relation();
@@ -711,7 +700,6 @@ impl SortedWindow {
                     index: self.index,
                     class,
                     prefix,
-                    reverse: false,
                     limit,
                 },
                 Some((owner, time)),
@@ -754,7 +742,6 @@ impl SortedWindow {
                             index: self.index,
                             class: classes[i],
                             prefix,
-                            reverse: false,
                             limit: 1,
                         },
                         after,

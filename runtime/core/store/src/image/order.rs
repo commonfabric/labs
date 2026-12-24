@@ -64,11 +64,10 @@ impl Ord for Bytes {
     }
 }
 
-/// Stores both directions because the position of an absent value is fixed
-/// when the direction changes.
+/// The rows of a relation in the declared order of one index.
 #[derive(Clone, Default)]
 pub struct OrderedIndex {
-    directions: [Map<Bytes, Slot>; 2],
+    entries: Map<Bytes, Slot>,
 }
 
 impl OrderedIndex {
@@ -76,27 +75,24 @@ impl OrderedIndex {
         &mut self,
         arena: &MemoryAccounting,
         slot: Slot,
-        before: Option<[Vec<u8>; 2]>,
-        after: Option<[Vec<u8>; 2]>,
+        before: Option<Vec<u8>>,
+        after: Option<Vec<u8>>,
     ) {
         if before == after {
             return;
         }
-        for (index, entries) in self.directions.iter_mut().enumerate() {
-            if let Some(keys) = &before {
-                entries.remove(keys[index].as_slice());
-            }
+        if let Some(key) = &before {
+            self.entries.remove(key.as_slice());
         }
-        if let Some(keys) = after {
-            for (entries, key) in self.directions.iter_mut().zip(keys) {
-                let capacity = key.capacity();
-                entries.insert(arena, Bytes(arena.allocate(key, capacity)), slot);
-            }
+        if let Some(key) = after {
+            let capacity = key.capacity();
+            self.entries
+                .insert(arena, Bytes(arena.allocate(key, capacity)), slot);
         }
     }
 
-    pub(super) fn seek(&self, prefix: &[u8], reverse: bool, limit: u32) -> Vec<Slot> {
-        self.directions[usize::from(reverse)]
+    pub(super) fn seek(&self, prefix: &[u8], limit: u32) -> Vec<Slot> {
+        self.entries
             .range_from(prefix)
             .take_while(|(key, _)| key.0.starts_with(prefix))
             .take(limit as usize)
@@ -105,9 +101,8 @@ impl OrderedIndex {
     }
 
     pub(super) fn bytes(&self) -> usize {
-        self.directions
+        self.entries
             .iter()
-            .flat_map(Map::iter)
             .map(|(key, _)| Map::<Bytes, Slot>::node_bytes() + key.0.bytes())
             .sum()
     }
@@ -121,37 +116,29 @@ pub(super) fn prefix(columns: &[KeyColumn], window: &Window<'_>) -> Result<Vec<u
         window.class,
         columns,
         window.prefix.iter().map(Option::as_ref),
-        window.reverse,
     )
 }
 
-pub(super) fn keys(
+pub(super) fn key(
     class: LabelClassId,
     columns: &[KeyColumn],
     values: &[Option<Value>],
     id: RowId,
-) -> Result<[Vec<u8>; 2]> {
-    let mut forward = encode(class, columns, values.iter().map(Option::as_ref), false)?;
-    let mut reverse = encode(class, columns, values.iter().map(Option::as_ref), true)?;
-    // The implicit tie breaker is ascending in either direction.
-    forward.extend(id);
-    reverse.extend(id);
-    Ok([forward, reverse])
+) -> Result<Vec<u8>> {
+    let mut key = encode(class, columns, values.iter().map(Option::as_ref))?;
+    // The implicit tie breaker is ascending.
+    key.extend(id);
+    Ok(key)
 }
 
 fn encode<'a>(
     class: LabelClassId,
     columns: &[KeyColumn],
     values: impl Iterator<Item = Option<&'a Value>>,
-    reverse: bool,
 ) -> Result<Vec<u8>> {
     let mut bytes = class.to_be_bytes().to_vec();
     for (column, value) in columns.iter().zip(values) {
-        bytes.extend(key::encode(
-            column.kind,
-            value,
-            column.key.descending ^ reverse,
-        )?);
+        bytes.extend(key::encode(column.kind, value, column.key.descending)?);
     }
     Ok(bytes)
 }
@@ -193,12 +180,11 @@ impl OrderedIndex {
         &self,
         prefix: &[u8],
         after: Option<&[u8]>,
-        reverse: bool,
         limit: u32,
     ) -> Vec<(Vec<u8>, Slot)> {
         let start = after.map(|key| [&prefix[..4], key].concat());
         let low = start.as_deref().map_or(prefix, |s| s.max(prefix));
-        self.directions[usize::from(reverse)]
+        self.entries
             .range_from(low)
             .take_while(|(key, _)| key.0.starts_with(prefix))
             .filter(|(key, _)| {
@@ -217,7 +203,7 @@ impl OrderedIndex {
         let mut classes = vec![];
         let mut low = 0u32;
         loop {
-            let mut entries = self.directions[0].range_from(&low.to_be_bytes()[..]);
+            let mut entries = self.entries.range_from(&low.to_be_bytes()[..]);
             let Some((key, slot)) = entries.next() else {
                 break;
             };

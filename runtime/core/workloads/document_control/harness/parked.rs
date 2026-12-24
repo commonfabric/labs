@@ -95,7 +95,6 @@ pub fn run() {
                                     index,
                                     class: 0,
                                     prefix: &[],
-                                    reverse: false,
                                     limit: 50,
                                 },
                             )?

@@ -572,18 +572,16 @@ impl Schema {
             ));
         }
         for (name, access) in &self.indexes {
-            for reversed in [false, true] {
-                let order = self.order(access, reversed, 0);
-                let index = physical_index(table, name, reversed);
-                indexes.push(format!(
-                    "CREATE INDEX {index} ON {table} (v_{name}, {order})"
-                ));
-            }
+            let order = self.order(access, 0);
+            let index = physical_index(table, name);
+            indexes.push(format!(
+                "CREATE INDEX {index} ON {table} (v_{name}, {order})"
+            ));
         }
         indexes
     }
 
-    pub(crate) fn order(&self, access: &Access, reversed: bool, prefix: usize) -> String {
+    pub(crate) fn order(&self, access: &Access, prefix: usize) -> String {
         let mut order = Vec::new();
         // SQLite can scan the index in suffix order once these terms are fixed.
         for &(column, descending) in &access.keys[prefix..] {
@@ -591,7 +589,7 @@ impl Schema {
             if matches!(column, Column::Field(_) | Column::Occurrence) {
                 order.push(format!("({name} IS NULL) ASC"));
             }
-            let direction = if descending ^ reversed { "DESC" } else { "ASC" };
+            let direction = if descending { "DESC" } else { "ASC" };
             order.push(format!("{key} {direction}"));
         }
         if !access.keys.iter().any(|(column, _)| *column == Column::Id) {
@@ -615,8 +613,8 @@ impl Schema {
     }
 }
 
-pub(crate) fn physical_index(table: &str, name: &str, reverse: bool) -> String {
-    format!("{table}_{name}{}", if reverse { "_rev" } else { "" })
+pub(crate) fn physical_index(table: &str, name: &str) -> String {
+    format!("{table}_{name}")
 }
 
 fn order_column(key: &OrderKey, occurrence: Option<FieldId>) -> (Column, bool) {

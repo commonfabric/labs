@@ -399,7 +399,6 @@ fn commit(
                         index: SourceIndex::Declared(ROOM_INDEX.0),
                         class: 0,
                         prefix: &[Some(Value::Int(number(id).try_into().unwrap()))],
-                        reverse: false,
                         limit: u32::MAX,
                     },
                 )?;

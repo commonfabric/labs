@@ -148,7 +148,6 @@ impl Refresh {
                             class: range.visibility,
                             prefix: &range.prefix,
                             limit: CHUNK as u32,
-                            reverse: false,
                         },
                         cursor.as_ref(),
                     )?;

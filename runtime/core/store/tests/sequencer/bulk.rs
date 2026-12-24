@@ -132,7 +132,6 @@ fn t_store_27_one_sync_recovers_every_row_key_and_posting() {
                     index: ORDERED,
                     class: 8,
                     prefix: &[],
-                    reverse: false,
                     limit: ROWS as u32 + 1,
                 },
             )?;

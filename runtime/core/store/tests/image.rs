@@ -421,14 +421,13 @@ fn store_39_builds_index_on_first_window_and_updates_only_affected_paths() {
         }
         row
     }
-    fn window(root: &Root, reverse: bool, prefix: &[Option<Value>], limit: u32) -> Vec<[u8; 32]> {
+    fn window(root: &Root, prefix: &[Option<Value>], limit: u32) -> Vec<[u8; 32]> {
         let relation = root.relation(RELATION).unwrap();
         relation
             .window(Window {
                 index: ORDERED,
                 class: CLASS,
                 prefix,
-                reverse,
                 limit,
             })
             .unwrap()
@@ -477,8 +476,8 @@ fn store_39_builds_index_on_first_window_and_updates_only_affected_paths() {
             ],
         ))
         .unwrap();
-    assert_eq!(window(&old, false, &[], 10), [id(1), id(2), id(3)]);
-    assert_eq!(window(&old, true, &[None], 10), [id(3)]);
+    assert_eq!(window(&old, &[], 10), [id(1), id(2), id(3)]);
+    assert_eq!(window(&old, &[None], 10), [id(3)]);
     assert!(loaded.ordered_index(ORDERED).is_some());
     let before = baseline + image.relation_bytes(RELATION);
     image.publish_durable();
@@ -489,10 +488,10 @@ fn store_39_builds_index_on_first_window_and_updates_only_affected_paths() {
             .ordered_index(ORDERED)
             .is_some()
     );
-    assert_eq!(window(&new, false, &[], 2), [id(2), id(0)]);
-    assert_eq!(window(&new, true, &[], 10), [id(0), id(2), id(2_005)]);
-    assert_eq!(window(&new, false, &[Some(Value::Int(7))], 10), [id(2)]);
-    assert_eq!(window(&old, false, &[], 10), [id(1), id(2), id(3)]);
+    assert_eq!(window(&new, &[], 2), [id(2), id(0)]);
+    assert_eq!(window(&new, &[], 10), [id(2), id(0), id(2_005)]);
+    assert_eq!(window(&new, &[Some(Value::Int(7))], 10), [id(2)]);
+    assert_eq!(window(&old, &[], 10), [id(1), id(2), id(3)]);
     assert!(
         image.total_bytes() - before < 64 * 1024,
         "an edit must share the large class's index"
@@ -1016,7 +1015,6 @@ mod server {
         indexed.types[0] = ty;
         const DESCENDING: Index = Index::Declared(2);
         // Verified plans end each order with an explicit row identity.
-        // Reversing a whole index would reverse that key too.
         let indexes = &mut indexed
             .relations
             .get_mut(&RELATION.relation)
@@ -1122,7 +1120,6 @@ mod server {
                             index,
                             class: CLASS,
                             prefix,
-                            reverse: false,
                             limit,
                         },
                     )?;
@@ -1131,7 +1128,6 @@ mod server {
                             index,
                             class: CLASS,
                             prefix,
-                            reverse: false,
                             limit,
                         })
                         .unwrap();
@@ -1265,7 +1261,7 @@ mod server {
                         .collect::<Vec<_>>(),
                     stored
                 );
-                for reverse in [false, true] {
+                {
                     for prefix in [&[][..], &[Some(Value::number(0.0))][..]] {
                         let stored = snapshot
                             .window(
@@ -1274,7 +1270,6 @@ mod server {
                                     index: ORDERED,
                                     class: CLASS,
                                     prefix,
-                                    reverse,
                                     limit: 10,
                                 },
                             )?
@@ -1286,7 +1281,6 @@ mod server {
                                 index: ORDERED,
                                 class: CLASS,
                                 prefix,
-                                reverse,
                                 limit: 10,
                             })
                             .unwrap();

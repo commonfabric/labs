@@ -2805,7 +2805,6 @@ impl Execution<'_> {
                                 index,
                                 class,
                                 prefix: &prefix,
-                                reverse: false,
                                 limit: limit as u32,
                             },
                             Some((&instance, policy.time as i64)),

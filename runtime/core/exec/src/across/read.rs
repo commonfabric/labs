@@ -463,7 +463,6 @@ impl Binding<'_> {
                     index,
                     class,
                     prefix: &prefix,
-                    reverse: false,
                     limit: u32::MAX,
                 };
                 matches.extend(

@@ -252,7 +252,6 @@ impl<'a, 's> UpgradeEngine<'a, 's> {
                             index: Index::Owner,
                             class: scan.class,
                             prefix: &[],
-                            reverse: false,
                             limit,
                         },
                         scan.after.as_ref(),

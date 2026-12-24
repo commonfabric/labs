@@ -169,7 +169,6 @@ impl Layout {
         table: u32,
         index: u32,
         prefix: &[Value],
-        reverse: bool,
         limit: usize,
     ) -> Vec<Fields> {
         let key = self.key(table);
@@ -182,7 +181,6 @@ impl Layout {
                         index: Index::Declared(index),
                         class: 0,
                         prefix: &prefix,
-                        reverse,
                         limit: limit as u32,
                     },
                 )
@@ -206,9 +204,6 @@ impl Layout {
         let mut rows = self.scan(s, table);
         rows.retain(|(_, f)| prefix.iter().zip(&columns).all(|(v, &i)| v == &f[i]));
         rows.sort_unstable_by_key(|(n, f)| (columns.get(prefix.len()).map(|&i| int(&f[i])), *n));
-        if reverse {
-            rows.reverse();
-        }
         rows.into_iter().take(limit).map(|(_, f)| f).collect()
     }
 }
