@@ -1934,7 +1934,7 @@ fn wal_high_water_bytes(page_size: u64, pages: u32) -> u64 {
 /// promoted to a writer, so it has the same condition.
 fn writable_metadata(db: &Database) -> Result<bool> {
     let indexed = db.query(
-        "SELECT 1 FROM sqlite_schema WHERE name='events_pending' AND type='index'",
+        "SELECT 1 FROM sqlite_schema WHERE name='waiting_batch' AND type='index'",
         [],
         |_| Ok(()),
     )?;

@@ -261,7 +261,7 @@ mod tests {
     fn pending_events_are_read_without_the_events_that_have_an_outcome() {
         assert_eq!(
             query_plan(PENDING, []),
-            ["SCAN events USING INDEX events_pending"]
+            ["SCAN events USING INDEX waiting_batch"]
         );
     }
 

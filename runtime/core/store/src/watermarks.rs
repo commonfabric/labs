@@ -674,21 +674,21 @@ mod tests {
     /// A server reads the head of a parked store before it opens the store to
     /// write for the first time.
     #[test]
-    fn a_parked_read_accepts_a_store_without_the_index_of_pending_events() {
+    fn a_parked_read_accepts_a_store_without_the_index_of_waiting_events() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("space");
         let mut store = Store::open(&path).unwrap();
         store
-            .write(|w| w.write_op(|db| db.batch("DROP INDEX events_pending")))
+            .write(|w| w.write_op(|db| db.batch("DROP INDEX waiting_batch")))
             .unwrap();
         store.park().unwrap();
         let reader = ParkedRead::open(&path).unwrap();
         let (store, _) = reader.promote(Default::default()).unwrap();
-        let index = "SELECT name FROM sqlite_schema WHERE name='events_pending'";
+        let index = "SELECT name FROM sqlite_schema WHERE name='waiting_batch'";
         let found = store
             .read(|s| s.db().query(index, [], |r| r.get::<_, String>(0)))
             .unwrap();
-        assert_eq!(found, ["events_pending"]);
+        assert_eq!(found, ["waiting_batch"]);
     }
 
     #[test]
