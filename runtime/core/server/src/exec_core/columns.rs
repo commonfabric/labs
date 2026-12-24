@@ -236,8 +236,7 @@ impl Viewer<'_, '_> {
         let Some((host, _, _)) = self.access else {
             return Ok(vec![]);
         };
-        let identity = host.identity.as_ref().ok_or("Missing identity")?;
-        host.user_defaults(identity, plan, policy, &self.reader, labels, held)
+        host.user_defaults(plan, policy, &self.reader, labels, held)
     }
 
     /// Restore labels and values together before the normal row decoder

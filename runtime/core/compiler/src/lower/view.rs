@@ -12,6 +12,7 @@ mod presence;
 mod selection;
 mod shared;
 mod style;
+pub(super) use shared::TOTAL_WORK as SHARE_WORK;
 pub(super) use style::TOTAL_WORK as STYLE_WORK;
 
 const COLLECTION_MUTATION: &str =

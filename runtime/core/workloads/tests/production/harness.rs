@@ -556,6 +556,7 @@ impl Socket {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         }))
         .await;
         let reply = self.receive().await;
