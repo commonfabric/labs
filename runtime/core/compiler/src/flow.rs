@@ -862,6 +862,7 @@ pub(crate) fn derive(
                     let e = &plan.functions[function.0 as usize].effects;
                     effects.context.extend(e.context.iter().cloned());
                     effects.creates.extend(&e.creates);
+                    effects.creates_instances.extend(&e.creates_instances);
                     effects.effects.extend(&e.effects);
                     effects.sends.extend(e.sends.iter().cloned());
                     effects.writes.extend(e.writes.iter().cloned());

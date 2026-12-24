@@ -1070,6 +1070,7 @@ impl BrowserBindings {
                 &mut source.dictionary,
                 worlds,
                 demand,
+                &|_| true,
                 depth + 1,
             )?;
         }
@@ -1414,6 +1415,7 @@ impl projection::Read<'_> {
         dictionary: &mut LabelDictionary,
         worlds: &mut Worlds,
         demand: &mut Demand,
+        is_read: &dyn Fn(InputId) -> bool,
         depth: usize,
     ) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
         resolve_external_handles(
@@ -1429,6 +1431,7 @@ impl projection::Read<'_> {
                 .get(&self.actor.id)
                 .map(Arc::as_ref),
             &|id| Ok(self.store.read(|s| s.external_instance(id))?),
+            is_read,
             Some(Neighbors::new(self, worlds, demand, depth)),
         )
     }
@@ -1662,8 +1665,8 @@ impl<'a, 'r> Neighbors<'a, 'r> {
     }
 }
 
-/// Projects the `InstanceRef` handles stored in rows or returned by Home wishes.
-/// Only a projection with `neighbors` reads the instances of its own space.
+/// Projects the `InstanceRef` handles stored in rows or returned by the wishes
+/// for which `is_read` holds. Only a projection with `neighbors` reads the instances of its own space.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_external_handles(
     verified: &VerifiedPlan,
@@ -1678,6 +1681,7 @@ pub(super) fn resolve_external_handles(
         Id,
     )
         -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>>,
+    is_read: &dyn Fn(InputId) -> bool,
     neighbors: Option<Neighbors>,
 ) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
     let plan = verified.executable();
@@ -1705,13 +1709,13 @@ pub(super) fn resolve_external_handles(
     let bindings = BTreeMap::new();
     let authority = BTreeMap::new();
     let eval = Evaluator::new(verified, world, session, identity, &bindings, &authority);
-    let unbound = |id: &InputId| !world.inputs.contains_key(id);
+    let selected = |id: &InputId| !world.inputs.contains_key(id) && is_read(*id);
     let mut wished = Handles::new();
     checked(wished_handles(
         &eval,
         supplied,
         labels,
-        unbound,
+        selected,
         &mut wished,
     ))?;
     for (id, edges) in wished {

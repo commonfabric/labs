@@ -1883,9 +1883,10 @@ impl Engine {
         let founder = store.root_founder()?.unwrap_or(actor);
         let space = SpaceInstance::open(store, policy.sender_role)?;
         let assets = PlanAssets::directory(&space, root, plans)?;
-        let seed = match root.and_then(|r| assets.root(r.plan)) {
-            Some(asset) => {
-                install::bindings(space.store(), asset.installed.verified().executable())?
+        let seed = match root.and_then(|r| Some((r.plan, assets.root(r.plan)?))) {
+            Some((hash, asset)) => {
+                let plan = asset.installed.verified().executable();
+                install::bindings(space.store(), plan, hash)?
             }
             None => Default::default(),
         };

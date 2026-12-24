@@ -661,7 +661,7 @@ async fn carry(profile: &Installed, from: &Host, to: &Host) {
     };
     std::fs::create_dir_all(journal(to).parent().unwrap()).unwrap();
     std::fs::copy(journal(from), journal(to)).unwrap();
-    from.gate.forget(name);
+    from.gate.depart(name);
 }
 
 /// Opens the profile's space on `to` at `epoch`, after [`carry`] from `from`.
