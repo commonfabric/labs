@@ -6044,8 +6044,8 @@ impl Front {
         (tab, reply)
     }
 
-    /// Starts the server again and returns the page that a new reader gets.
-    async fn restarted(self, dir: &Path, viewer: u8) -> ServerMessage {
+    /// Starts the server again for each viewer and returns the page that they get.
+    async fn restarted<const N: usize>(self, dir: &Path, viewers: [u8; N]) -> [ServerMessage; N] {
         let Self {
             server,
             client,
@@ -6055,10 +6055,13 @@ impl Front {
         } = self;
         drop(client);
         server.stop().await;
-        let server = Server::start(dir, 99).await;
-        let reply = open(&server, viewer, app, &page).await;
-        server.stop().await;
-        reply
+        let mut pages = vec![];
+        for viewer in viewers {
+            let server = Server::start(dir, 99).await;
+            pages.push(open(&server, viewer, app, &page).await);
+            server.stop().await;
+        }
+        pages.try_into().unwrap()
     }
 }
 
@@ -6255,7 +6258,8 @@ async fn a_root_keeps_its_page_when_the_instance_that_it_reads_is_gone() {
             let page = shows(front.open(2).await, "gone");
             assert_eq!(withheld, (page.rows, page.support_rows));
         }
-        let page = shows(front.restarted(dir.path(), 2).await, "gone");
+        let [page] = front.restarted(dir.path(), [2]).await;
+        let page = shows(page, "gone");
         assert_value(&page.rows, text("mine"));
     })
     .await;
@@ -6416,4 +6420,135 @@ async fn a_page_that_draws_an_instance_does_not_open_without_it() {
         })
         .await;
     }
+}
+
+#[tokio::test]
+async fn a_root_shows_the_instances_that_its_own_handler_makes() {
+    each_front(|rooted, editing| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let source = if editing {
+            editing_front()
+        } else {
+            FRONT.into()
+        };
+        let source = source
+            .replace("show:show(s),", "show:show(s), make:make(s),")
+            .replace(
+                "export const Page",
+                r#"export const Note = pattern((s:PatternState<{title:string}>)=>({title:s.title}));
+const make = handler<{title:string},State>(({title},s)=>{
+    const note:InstanceRef<Titled> = Note({title});
+    s.shown = note;
+});
+export const Page"#,
+            );
+        let mut front = Front::new(dir.path(), &source, NOTE, rooted, false).await;
+        let (mut reader, _) = front.read(2).await;
+        for (n, title) in (20..).zip(["made", "made again"]) {
+            let args = serde_json::json!({ "title": title });
+            front.call(front.app, "make", args, n).await;
+            follows(&mut reader, title).await;
+            shows(front.open(2).await, title);
+        }
+    })
+    .await;
+}
+
+/// Has a page show a note, starts the server again and reads the page as its
+/// owner and as another person.
+async fn reads_after_a_restart(note: &str, verb: Option<&str>, expected: [&str; 2]) {
+    for rooted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut front = Front::new(dir.path(), FRONT, note, rooted, false).await;
+        front.show_note(20).await;
+        if let Some(verb) = verb {
+            let args = serde_json::json!({ "text": "marked" });
+            front.call(front.note, verb, args, 21).await;
+        }
+        let pages = front.restarted(dir.path(), [1, 2]).await;
+        for (page, expected) in pages.into_iter().zip(expected) {
+            shows(page, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_root_reads_what_each_person_stored_after_a_restart() {
+    let local = tokio::task::LocalSet::new();
+    let note = r#"
+import {handler,pattern,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type State = {title:string;mine:PerUser<Default<string,"nothing">>};
+const mark = handler<{text:string},State>(({text},s)=>{s.mine=text;});
+export const Page = pattern((s:PatternState<State>)=>({title:s.title+" "+s.mine, mark:mark(s)}));
+"#;
+    let read = reads_after_a_restart(note, Some("mark"), ["first marked", "first nothing"]);
+    local.run_until(read).await;
+}
+
+#[tokio::test]
+async fn a_root_reads_what_each_person_stored_in_a_row_after_a_restart() {
+    let local = tokio::task::LocalSet::new();
+    let note = r#"
+import {handler,pattern,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type Item = {name:string;mine:PerUser<Default<string,"nothing">>};
+type State = {title:string;items:Default<Item[],[]>};
+const add = handler<{text:string},State>(({text},s)=>{s.items.push({name:"item",mine:text});});
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.items.map(i=>i.name+" "+i.mine).join(","), add:add(s)
+}));
+"#;
+    let read = reads_after_a_restart(note, Some("add"), ["item marked", "item nothing"]);
+    local.run_until(read).await;
+}
+
+#[tokio::test]
+async fn a_root_reads_a_field_that_a_later_version_added_after_a_restart() {
+    let local = tokio::task::LocalSet::new();
+    let read = async {
+        for rooted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut front = Front::new(dir.path(), FRONT, NOTE, rooted, false).await;
+            front.show_note(20).await;
+            let later = NOTE
+                .replace("type PatternState,", "type Default,type PatternState,")
+                .replace(
+                    "{title:string};\nconst",
+                    "{title:string;mood:Default<string,\"calm\">};\nconst",
+                )
+                .replace("title:s.title,", "title:s.title+\" \"+s.mood,");
+            let mut owner = front.server.connect(1).await;
+            let saved = upgrade(&mut owner, front.spaces[1], &later, &front.card, 30, 1).await;
+            assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+            drop(owner);
+            for page in front.restarted(dir.path(), [1, 2]).await {
+                shows(page, "first calm");
+            }
+        }
+    };
+    local.run_until(read).await;
+}
+
+// The note takes its title from an instance that one of its inputs names.
+#[tokio::test]
+async fn a_root_reads_a_bound_field_after_a_restart() {
+    let local = tokio::task::LocalSet::new();
+    let read = async {
+        for rooted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut front = Front::new(dir.path(), FRONT, NOTE, rooted, false).await;
+            let source = DIRECT.replace("=>({[UI]", "=>({title:s.card.title,[UI]");
+            let mut owner = front.server.connect(1).await;
+            let place = front.spaces[1];
+            let lock = pattern(&mut owner, place, &source, 30).await;
+            let card = text(&front.at(front.note, &[]).to_string());
+            let bound = instance(&mut owner, place, &lock, 31, &[("card", card)]).await;
+            drop(owner);
+            front.show(front.app, bound, 20).await;
+            shows(front.open(2).await, "first");
+            for page in front.restarted(dir.path(), [1, 2]).await {
+                shows(page, "first");
+            }
+        }
+    };
+    local.run_until(read).await;
 }
