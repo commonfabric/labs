@@ -27,7 +27,7 @@ use commonfabric_core_server::{
 use commonfabric_core_store::{
     binding::Store,
     events::{AdmissionConfig, EventAdmission, EventTarget, PrincipalId, pending_internal},
-    labels::{Grant, LabelStore},
+    labels::LabelStore,
     log::EventOutcome,
     members::{Role, Subject},
     sequencer::{BatchLimits, BatchOptions, EventOverlay, QueuedEvent, Sequencer},
@@ -41,7 +41,6 @@ use tokio::{
 
 const OWNER: PrincipalId = PrincipalId([1; 32]);
 const SINK: SinkId = [3; 32];
-const GRANT: [u8; 32] = [4; 32];
 const NOW: i64 = 1000;
 const END: i64 = NOW + 30_000;
 const AUTH: &str = "Bearer host-only-token";
@@ -95,13 +94,6 @@ impl Effect {
                 tx.intern_class(Label {
                     confidentiality: label().confidentiality,
                     ..Default::default()
-                })?;
-                tx.record_grant(Grant {
-                    id: GRANT,
-                    kind: "send".into(),
-                    resource: SINK,
-                    grantee: Atom::User(did(&OWNER.0)),
-                    deadline: None,
                 })
             })
             .unwrap();
@@ -122,7 +114,6 @@ impl Effect {
             payload_bytes: payload,
             request_label: 1,
             branch_label: 0,
-            grant: GRANT,
             expires_at_ms: END,
             response_target: target,
         };
@@ -137,10 +128,7 @@ impl Effect {
             admitted_at_ms: NOW,
             random_seed: [8; 32],
         };
-        let check = OutboxCheck {
-            sinks: &sinks(),
-            subject: did,
-        };
+        let check = OutboxCheck { sinks: &sinks() };
         let mut seq = Sequencer::open(d.store_mut(), BatchLimits::default()).unwrap();
         let report = check
             .submit(

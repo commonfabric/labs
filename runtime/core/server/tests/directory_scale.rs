@@ -1441,7 +1441,6 @@ fn a_space_that_opens_removes_old_answers_from_its_journal() {
         let journal = || drop(OutboxDispatcher::open(open(), Default::default()).unwrap());
         journal();
         let binding = Binding {
-            grant: [3; 32],
             idempotent: false,
             response_label: Default::default(),
             instance: [22; 32],

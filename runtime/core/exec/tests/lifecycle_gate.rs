@@ -1606,14 +1606,12 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
     store
         .set_member(Subject::Principal(WRITER), Some(Role::Owner))
         .unwrap();
-    let grant = grant(1);
-    let sink_id = grant.resource;
+    let sink_id = [8; 32];
     let binding = Binding {
         sink_id,
         parameters: embedding_parameters([7; 32], 256),
         allow_demand: true,
         payer: Some(PayerConfig::Viewer),
-        grant: grant.id,
         expires_at_ms: 150,
         debounce_ms: 0,
         max_requests: 10,
@@ -1621,10 +1619,6 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
         charge_limit: 10,
         interval_ms: 1000.try_into().unwrap(),
     };
-    LabelStore::open(&store)
-        .unwrap()
-        .write(&mut store, |tx| tx.record_grant(grant))
-        .unwrap();
     drop(store);
     let sink = SinkSpec {
         sink_id,
@@ -1638,7 +1632,6 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
     };
     let check = OutboxCheck {
         sinks: &[(sink_id, sink)].into(),
-        subject: |_| "Ada".into(),
     };
     let mut pending = None;
     for i in 1..=2 {

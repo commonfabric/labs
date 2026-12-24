@@ -19,7 +19,7 @@ use commonfabric_core_store::{
     LabelClassId,
     binding::{Error, Result, Row, RowLabels, Store},
     events::{EventTarget, PrincipalId, pending_internal},
-    labels::{GrantId, LabelStore},
+    labels::LabelStore,
     log::{EventOutcome, LoggedArgument},
     outbox::Outbox,
     schema::{Index, RelationKey, Value},
@@ -226,7 +226,6 @@ pub struct Budget {
 #[derive(Clone, Copy)]
 pub struct Destination {
     pub sink: SinkId,
-    pub grant: GrantId,
     pub site: SiteId,
     pub receiver: u32,
     pub expires_at_ms: i64,
@@ -765,13 +764,9 @@ impl Turn<'_, '_> {
             && (!external || !sink.repeatable)
             && !sink.integrity.iter().any(IntegrityAtom::is_authorship)
             && sink.fits(&label)
-            && self.check.authorized(
-                &self.labels,
+            && super::authorized(
                 &SpaceRoles::new(self.outbox.store().members()),
                 self.dialog.principal,
-                dest.sink,
-                dest.grant,
-                self.event.admitted_at_ms,
             ))
     }
 
@@ -783,7 +778,6 @@ impl Turn<'_, '_> {
             payload_bytes: payload,
             request_label: class,
             branch_label: class,
-            grant: dest.grant,
             expires_at_ms: dest.expires_at_ms,
             response_target: EventTarget {
                 instance: self.dialog.instance,

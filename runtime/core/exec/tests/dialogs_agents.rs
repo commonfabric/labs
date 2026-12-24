@@ -18,7 +18,7 @@ use commonfabric_core_kernel::{
 use commonfabric_core_store::{
     binding::{Result, Row, Store},
     events::{AdmissionConfig, EventAdmission, EventTarget, PrincipalId},
-    labels::{Grant, LabelStore},
+    labels::LabelStore,
     members::{Role, Subject},
     outbox::{Egress, Outbox},
     schema::{Index, RelationKey, Value},
@@ -114,7 +114,6 @@ fn plan() -> ExecutablePlan {
 fn destination(n: u8) -> Destination {
     Destination {
         sink: [n; 32],
-        grant: [n + 1; 32],
         site: SiteId([n + 2; 32]),
         receiver: n.into(),
         expires_at_ms: 10000,
@@ -216,13 +215,6 @@ impl Fixture {
                     2
                 );
                 for dest in [destination(20), destination(30)] {
-                    tx.record_grant(Grant {
-                        id: dest.grant,
-                        kind: "send".into(),
-                        resource: dest.sink,
-                        grantee: Atom::User("alice".into()),
-                        deadline: None,
-                    })?;
                     sinks.insert(
                         dest.sink,
                         SinkSpec {
@@ -456,10 +448,7 @@ impl Fixture {
         };
         d.run_compiled(
             self.outbox.as_mut().unwrap(),
-            &OutboxCheck {
-                sinks: &self.sinks,
-                subject: |_| "alice".into(),
-            },
+            &OutboxCheck { sinks: &self.sinks },
             event,
             Command::Action(action),
             &mut |_, _, _, _, _| {

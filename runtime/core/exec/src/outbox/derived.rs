@@ -23,7 +23,7 @@ use commonfabric_core_store::{
     LabelClassId,
     binding::{Error, Result, Row, RowLabels},
     events::{EventTarget, PrincipalId},
-    labels::{GrantId, LabelStore},
+    labels::LabelStore,
     log::EventOutcome,
     outbox::Outbox,
     schema::{RelationKey, Value},
@@ -114,8 +114,8 @@ pub enum DerivedState {
     },
 }
 
-/// The host chooses a payer for each bound sink. The grant authorizing a send
-/// belongs to the rule principal independently of the billing account.
+/// Whom the host charges for a request. The role that a request needs is the one
+/// of the rule's principal, independently of the payer.
 #[derive(Clone, Copy, Debug)]
 pub enum PayerConfig {
     Installer(PrincipalId),
@@ -129,7 +129,6 @@ pub struct Binding {
     pub parameters: Vec<u8>,
     pub allow_demand: bool,
     pub payer: Option<PayerConfig>,
-    pub grant: GrantId,
     pub expires_at_ms: i64,
     pub debounce_ms: u64,
     pub max_requests: u32,
@@ -747,7 +746,6 @@ impl DerivedRequests {
                         payload_bytes: input.payload.clone(),
                         request_label: input.class,
                         branch_label: input.class,
-                        grant: binding.grant,
                         expires_at_ms: binding.expires_at_ms,
                         response_target: EventTarget {
                             instance: key.instance,

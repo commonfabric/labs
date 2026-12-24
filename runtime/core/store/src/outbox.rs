@@ -9,7 +9,7 @@ use crate::{
     LabelClassId,
     binding::{Error, ReadOnlyDb, Result, Snapshot, Store, Writer},
     events::{EventAdmission, EventTarget, PrincipalId, enqueue_internal},
-    labels::{GrantId, LabelStore},
+    labels::LabelStore,
     log::LoggedArgument,
     schema::install_outbox,
     sequencer::{BatchLimits, queued_len},
@@ -223,10 +223,9 @@ pub enum OutboxResponse {
     Unknown,
 }
 
-/// Authority and response destination captured from the accepted event.
+/// How the answer is stored, captured from the accepted event.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Binding {
-    pub grant: GrantId,
     pub idempotent: bool,
     pub response_label: Label,
     pub instance: [u8; 32],

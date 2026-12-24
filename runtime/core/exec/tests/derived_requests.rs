@@ -18,7 +18,7 @@ use commonfabric_core_kernel::{
 use commonfabric_core_store::{
     binding::{Row, Store},
     events::{AdmissionConfig, EventAdmission, EventTarget, PrincipalId},
-    labels::{Grant, LabelStore},
+    labels::LabelStore,
     members::{Role, Subject},
     outbox::{Egress, Outbox},
     schema::Value,
@@ -28,7 +28,6 @@ use commonfabric_core_store::{
 const INSTANCE: [u8; 32] = [5; 32];
 const SINK: [u8; 32] = [6; 32];
 const WRITER: PrincipalId = PrincipalId([1; 32]);
-const GRANT: [u8; 32] = [7; 32];
 
 struct Temp(PathBuf);
 impl Temp {
@@ -145,13 +144,7 @@ impl Fixture {
                     })?,
                     2
                 );
-                tx.record_grant(Grant {
-                    id: GRANT,
-                    kind: "send".into(),
-                    resource: SINK,
-                    grantee: Atom::User(subject(&WRITER.0)),
-                    deadline: None,
-                })
+                Ok(())
             })
             .unwrap();
         let sinks = BTreeMap::from([(
@@ -172,7 +165,6 @@ impl Fixture {
             parameters: embedding_parameters([7; 32], 256),
             allow_demand: true,
             payer: Some(PayerConfig::Viewer),
-            grant: GRANT,
             expires_at_ms: 1_000_000,
             debounce_ms: 0,
             max_requests: 64,
@@ -227,10 +219,7 @@ impl Fixture {
         self.rule
             .fire(
                 &mut self.outbox,
-                &OutboxCheck {
-                    sinks: &self.sinks,
-                    subject,
-                },
+                &OutboxCheck { sinks: &self.sinks },
                 event,
             )
             .unwrap()
@@ -379,10 +368,7 @@ fn standing_embedding_advances_only_the_sole_readers_partition() {
         .write(
             [(Id::from_bytes([3; 32]), Some(text))],
             &mut f.outbox,
-            &OutboxCheck {
-                sinks: &f.sinks,
-                subject,
-            },
+            &OutboxCheck { sinks: &f.sinks },
             event,
         )
         .unwrap();

@@ -21,7 +21,7 @@ use commonfabric_core_server::{auth::did, connectors::OutboxDispatcher};
 use commonfabric_core_store::{
     binding::Store,
     events::{AdmissionConfig, EventAdmission, PrincipalId},
-    labels::{Grant, LabelStore},
+    labels::LabelStore,
     members::{Role, Subject},
     outbox::Outbox,
     sequencer::{BatchReport, QueuedEvent},
@@ -38,7 +38,6 @@ pub const FIRST: EmbeddingBinding = EmbeddingBinding {
     dimension: 768,
 };
 const OWNER: PrincipalId = PrincipalId([4; 32]);
-const GRANT: [u8; 32] = [7; 32];
 
 pub fn secret() -> Atom {
     Atom::Service("private".into())
@@ -115,13 +114,6 @@ impl Space {
         let secret_class = LabelStore::open(&store)
             .unwrap()
             .write(&mut store, |tx| {
-                tx.record_grant(Grant {
-                    id: GRANT,
-                    kind: "send".into(),
-                    resource: FIRST.sink_id,
-                    grantee: Atom::User(did(&OWNER.0)),
-                    deadline: None,
-                })?;
                 tx.intern_class(Label {
                     confidentiality: vec![vec![secret()]],
                     ..Default::default()
@@ -143,7 +135,6 @@ impl Space {
             parameters: FIRST.parameters(),
             allow_demand: true,
             payer: Some(PayerConfig::SpaceBudget([9; 32])),
-            grant: GRANT,
             expires_at_ms: 100_000,
             debounce_ms: 0,
             max_requests: ROWS,
@@ -186,10 +177,7 @@ impl Space {
         now: i64,
         rows: impl IntoIterator<Item = (Id, Option<EmbeddingText>)>,
     ) -> BatchReport {
-        let check = OutboxCheck {
-            sinks: &self.sinks,
-            subject: did,
-        };
+        let check = OutboxCheck { sinks: &self.sinks };
         self.index
             .write(rows, outbox, &check, self.event(now))
             .unwrap()
@@ -201,10 +189,7 @@ impl Space {
         now: i64,
         binding: EmbeddingBinding,
     ) -> BatchReport {
-        let check = OutboxCheck {
-            sinks: &self.sinks,
-            subject: did,
-        };
+        let check = OutboxCheck { sinks: &self.sinks };
         let report = self
             .index
             .rebind(binding, outbox, &check, self.event(now))

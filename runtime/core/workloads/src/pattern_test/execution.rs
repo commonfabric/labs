@@ -1940,7 +1940,6 @@ impl Runner<'_> {
                 payload_bytes: bytes,
                 request_label: class(&label)?,
                 branch_label: class(&branch)?,
-                grant: effects::grant(sink_id, principal),
                 expires_at_ms: i64::MAX,
                 response_target: EventTarget {
                     instance: instance.id,
@@ -2126,7 +2125,6 @@ impl Runner<'_> {
         let mut pending = Some(overlay);
         let report = commonfabric_core_exec::outbox::OutboxCheck {
             sinks: &self.effects.sinks,
-            subject: effects::did,
         }
         .submit(
             &mut sequencer,

@@ -3079,10 +3079,7 @@ mod recovery {
         use super::super::routing::tests::{connect, create_space};
         use crate::connectors::{Connector, Delivery, Frame, OutboxDispatcher, Registry, Reply};
         use commonfabric_core_exec::outbox::SinkSpec;
-        use commonfabric_core_store::{
-            events::pending_internal,
-            labels::{Grant, LabelStore},
-        };
+        use commonfabric_core_store::events::pending_internal;
 
         /// Keeps the channel of each request open.
         #[derive(Clone, Default)]
@@ -3150,16 +3147,6 @@ mod recovery {
             dispatcher.drive(&Default::default(), 0, std::task::Waker::noop(), long)?;
             let mut store = dispatcher.into_store();
             assert_eq!(store.read(pending_internal)?.len(), responses);
-            let user = commonfabric_core_kernel::Atom::User(crate::auth::did(&principal.0));
-            LabelStore::open(&store)?.write(&mut store, |tx| {
-                tx.record_grant(Grant {
-                    id: [6; 32],
-                    kind: "send".into(),
-                    resource: [5; 32],
-                    grantee: user,
-                    deadline: None,
-                })
-            })?;
             for _ in 0..requests {
                 store = suspend_connector(store, principal, root, None)?.0;
             }
@@ -3552,7 +3539,6 @@ mod recovery {
         let time = sequencer.coarse_time_ms();
         // An unavailable destination produces a terminal reply without row changes.
         let binding = Binding {
-            grant: [6; 32],
             idempotent: false,
             response_label: Default::default(),
             instance,

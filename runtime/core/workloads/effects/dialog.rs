@@ -269,7 +269,6 @@ pub async fn run(
         system: "Organize captured text into notes.".into(),
         model: Destination {
             sink: SINK,
-            grant: GRANT,
             site: SiteId([13; 32]),
             receiver: 20,
             expires_at_ms: 100_000,

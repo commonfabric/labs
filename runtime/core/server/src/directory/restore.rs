@@ -2529,7 +2529,6 @@ async fn independent_journal_writers_schedule_checkpoints() -> HostResult<()> {
                         digest: [3; 32],
                         principal: id,
                         binding: Binding {
-                            grant: [4; 32],
                             idempotent: true,
                             response_label: Default::default(),
                             instance: [5; 32],

@@ -92,7 +92,6 @@ pub async fn run(root: &Path, connector: &mut ModelConnector, approved: &mut Vec
         parameters: b"small".to_vec(),
         allow_demand: true,
         payer: Some(PayerConfig::Viewer),
-        grant: GRANT,
         expires_at_ms: 1_000_000,
         debounce_ms: 0,
         max_requests: 8,

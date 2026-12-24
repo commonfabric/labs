@@ -15,7 +15,7 @@ use commonfabric_core_store::{
     LabelClassId,
     binding::{Error, Result, Store},
     events::{EventTarget, PrincipalId},
-    labels::{GrantId, LabelStore},
+    labels::LabelStore,
     log::RefusalReason,
     outbox::{Binding, Outbox, Request, bind},
     schema::outcome::ReasonClass,
@@ -84,7 +84,6 @@ pub struct OutboxRequest {
     pub payload_bytes: Vec<u8>,
     pub request_label: LabelClassId,
     pub branch_label: LabelClassId,
-    pub grant: GrantId,
     pub expires_at_ms: i64,
     pub response_target: EventTarget,
 }
@@ -124,32 +123,17 @@ fn current_labels(store: &Store) -> Result<LabelStore> {
     LabelStore::open(store).map_err(|_| Error::Format("Cannot resolve outbox labels"))
 }
 
-/// Trusted space bindings and the host's canonical principal encoding.
+/// Whether somebody may cause a request, whose answer the space stores.
+fn authorized(roles: &SpaceRoles, principal: PrincipalId) -> bool {
+    role(principal, roles).is_some_and(Role::can_write)
+}
+
+/// The services that the operator configured.
 pub struct OutboxCheck<'a> {
     pub sinks: &'a BTreeMap<SinkId, SinkSpec>,
-    pub subject: fn(&[u8; 32]) -> String,
 }
 
 impl OutboxCheck<'_> {
-    fn authorized(
-        &self,
-        labels: &LabelStore,
-        roles: &SpaceRoles,
-        principal: PrincipalId,
-        sink: SinkId,
-        grant: GrantId,
-        now_ms: i64,
-    ) -> bool {
-        role(principal, roles).is_some_and(Role::can_write)
-            && labels.grant(&grant).is_some_and(|g| {
-                g.kind == "send"
-                    && g.resource == sink
-                    && g.grantee == Atom::User((self.subject)(&principal.0))
-                    && g.deadline
-                        .is_none_or(|end| u64::try_from(now_ms).is_ok_and(|t| t < end.millis()))
-            })
-    }
-
     /// Submits handler or rule overlays through the sequencer. The joined
     /// request class must be installed with the plan's other data classes.
     pub fn submit(
@@ -223,14 +207,7 @@ impl OutboxCheck<'_> {
                 };
                 if sink.sink_id != request.sink_id
                     || !sink.fits(&source)
-                    || !self.authorized(
-                        &labels,
-                        &roles,
-                        PrincipalId(event.principal),
-                        request.sink_id,
-                        request.grant,
-                        event.admitted_at_ms,
-                    )
+                    || !authorized(&roles, PrincipalId(event.principal))
                 {
                     invalid.set(true);
                     break;
@@ -249,7 +226,6 @@ impl OutboxCheck<'_> {
                     event.admitted_at_ms,
                     sink.repeatable,
                     Binding {
-                        grant: request.grant,
                         idempotent: sink.idempotent,
                         response_label: sink.stamp(&source),
                         instance: request.response_target.instance,
@@ -301,7 +277,7 @@ impl OutboxCheck<'_> {
         )
     }
 
-    /// Reopens the grant snapshot on every attempt, including crash retries.
+    /// Checks the roles again on every attempt, including crash retries.
     pub fn verify(
         &self,
         store: &Store,
@@ -328,14 +304,7 @@ impl OutboxCheck<'_> {
             || sink.repeatable != request.repeatable
             || !sink.fits(&source)
             || sink.stamp(&source) != request.binding.response_label
-            || !self.authorized(
-                &labels,
-                &SpaceRoles::new(store.members()),
-                request.principal,
-                request.sink_id,
-                request.binding.grant,
-                now_ms,
-            )
+            || !authorized(&SpaceRoles::new(store.members()), request.principal)
         {
             return Err(Failure::Denied);
         }

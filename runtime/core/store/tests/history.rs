@@ -988,7 +988,6 @@ fn bind_effect(s: &mut Store) {
             10,
             false,
             &outbox::Binding {
-                grant: grant(2).id,
                 idempotent: true,
                 response_label: Default::default(),
                 instance: [1; 32],

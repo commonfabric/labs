@@ -32,7 +32,7 @@ use commonfabric_core_store::{
     events::{
         Admission, AdmissionConfig, EventAdmission, EventTarget, PrincipalId, pending_internal,
     },
-    labels::{Grant, LabelStore},
+    labels::LabelStore,
     log::{EventOutcome, RefusalReason},
     members::{Role, Subject},
     outbox::Attempt,
@@ -46,7 +46,6 @@ use tokio_util::sync::CancellationToken;
 const OWNER: PrincipalId = PrincipalId([1; 32]);
 const WRITER: PrincipalId = PrincipalId([2; 32]);
 const SINK: SinkId = [3; 32];
-const GRANT: [u8; 32] = [4; 32];
 const SITE: SiteId = SiteId([5; 32]);
 const DEADLINE: i64 = 2000;
 
@@ -211,13 +210,6 @@ fn setup(dir: &Path) {
                     message_id: None,
                 }],
                 ..restricted()
-            })?;
-            tx.record_grant(Grant {
-                id: GRANT,
-                kind: "send".into(),
-                resource: SINK,
-                grantee: Atom::User(did(&WRITER.0)),
-                deadline: None,
             })
         })
         .unwrap();
@@ -246,7 +238,6 @@ fn request() -> OutboxRequest {
         payload_bytes: b"/value".to_vec(),
         request_label: 2,
         branch_label: 0,
-        grant: GRANT,
         expires_at_ms: DEADLINE,
         response_target: EventTarget {
             instance: [6; 32],
@@ -277,10 +268,7 @@ fn submit(
     requests: Vec<OutboxRequest>,
 ) -> BatchReport {
     let sinks = BTreeMap::from([(SINK, spec)]);
-    let check = OutboxCheck {
-        sinks: &sinks,
-        subject: did,
-    };
+    let check = OutboxCheck { sinks: &sinks };
     let mut seq = Sequencer::open(d.store_mut(), BatchLimits::default()).unwrap();
     check
         .submit(
@@ -419,21 +407,6 @@ fn stopped(change: impl FnOnce(&mut OutboxDispatcher, RequestId), at: i64, reaso
 fn a_tightened_ceiling_stops_dispatch() {
     stopped(
         |d, _| d.sinks_mut().get_mut(&SINK).unwrap().ceiling.clear(),
-        1010,
-        Failure::Denied,
-    );
-}
-
-#[test]
-fn revoking_the_grant_stops_dispatch() {
-    stopped(
-        |d, _| {
-            let store = d.store_mut();
-            LabelStore::open(store)
-                .unwrap()
-                .write(store, |tx| tx.record_revocation(GRANT))
-                .unwrap();
-        },
         1010,
         Failure::Denied,
     );
@@ -678,10 +651,7 @@ fn paired_worlds_send_identical_bytes_keys_and_ticks_to_the_sink() {
                 label: 1,
             });
         let sinks = BTreeMap::from([(SINK, public.clone())]);
-        let check = OutboxCheck {
-            sinks: &sinks,
-            subject: did,
-        };
+        let check = OutboxCheck { sinks: &sinks };
         let mut seq = Sequencer::open(d.store_mut(), BatchLimits::default()).unwrap();
         let report = check
             .submit(
@@ -1003,10 +973,7 @@ fn a_handler_can_commit_before_the_first_dispatcher_opens() {
     setup(dir.path());
     let mut store = Store::open(dir.path().join("space")).unwrap();
     let sinks = BTreeMap::from([(SINK, spec(true))]);
-    let check = OutboxCheck {
-        sinks: &sinks,
-        subject: did,
-    };
+    let check = OutboxCheck { sinks: &sinks };
     let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
     let report = check
         .submit(&mut seq, vec![event(1)], BatchOptions::default(), |_, _| {
@@ -1040,10 +1007,7 @@ fn the_second_check_rejects_a_payload_that_no_longer_matches_its_digest() {
     let mut altered = d.outbox().request(id).unwrap().unwrap();
     altered.payload_bytes.push(1);
     let sinks = BTreeMap::from([(SINK, spec(true))]);
-    let check = OutboxCheck {
-        sinks: &sinks,
-        subject: did,
-    };
+    let check = OutboxCheck { sinks: &sinks };
     assert_eq!(
         check
             .verify(d.outbox().store(), &altered, 1010)
@@ -1079,10 +1043,7 @@ fn a_refusal_by_another_commit_check_discards_the_outbox_entry() {
     setup(dir.path());
     let mut d = open(dir.path(), spec(true));
     let sinks = BTreeMap::from([(SINK, spec(true))]);
-    let check = OutboxCheck {
-        sinks: &sinks,
-        subject: did,
-    };
+    let check = OutboxCheck { sinks: &sinks };
     let mut seq = Sequencer::open(d.store_mut(), BatchLimits::default()).unwrap();
     let mut deny =
         |_: &QueuedEvent,
