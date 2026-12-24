@@ -135,8 +135,10 @@ all five visitors, the first included. This stops every pattern that is shared b
 - [x] One person's `PerUser` value is not visible to another in the page or with `cf read`.
 
 **Confirmed at `dd7a842f75`** with an optimized build, a new server and twelve people in Chrome, three of them with a profile.
-- Each page let every person in, one after another, and again after the server started anew. Bar 42 ran without its script.
-- People who may only read get in too.
+- `1-new-visitors` with six people and `profile-wish` with six others: all got in, one after another, and all twelve again
+  after the server started anew.
+- Bar 42 without its script: six people got in, and the three who opened it again after the restart.
+- A page for people who may only read: five got in, and the three who opened it again after the restart.
 - A personal text is in its owner's page and `cf read` only. Four other people, among them the owner of the space, get the
   default.
 - Control: `main` at `dec2a34013` refuses the second person on two of these pages. The fixed build then lets them in on the same
