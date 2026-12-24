@@ -273,6 +273,14 @@ fn text(units: &[u16], out: &mut impl FnMut(&[u8])) {
     }
 }
 
+/// The canonical bytes of a key. Two keys have the same bytes only if they
+/// are equal, and no key's bytes begin with another's.
+pub fn key_bytes(key: &IdentityKey<'_>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    encode_key(key, &mut |part| bytes.extend_from_slice(part));
+    bytes
+}
+
 fn encode_key(key: &IdentityKey<'_>, out: &mut impl FnMut(&[u8])) {
     let IdentityKey::Tuple(keys) = key else {
         return encode_scalar_key(key, out);

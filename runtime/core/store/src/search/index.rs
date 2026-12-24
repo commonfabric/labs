@@ -10,6 +10,10 @@ use crate::schema::{RelationKey, Schema};
 
 use super::{DIRECTORY_BASE, Document, Index, fts5, sqlite_version};
 
+/// The layout of the index. It also stands for how the engine computes the
+/// texts and parts of a filtered or mapped row: raise it when a change to the
+/// engine, or to its Unicode or time zone data, gives another result for the
+/// same plan and row.
 pub const FORMAT: i64 = 4;
 
 const USER_MERGE: u64 = 16;
@@ -605,6 +609,7 @@ impl Index {
             && old.contribution == new.contribution
             && old.existence == new.existence
             && old.equality == new.equality
+            && old.tested == new.tested
             && old.fields == new.fields
         {
             if old.position != new.position {
@@ -772,29 +777,22 @@ impl Index {
         }
         db.prepare_cached(&sql)?
             .execute(params_from_iter(&values))?;
-        db.prepare_cached(
-            "INSERT INTO search_presence VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (idx, vals, existence, conf)
-             DO UPDATE SET n_rows = n_rows + ?5",
-        )?
-        .execute(params![
-            self.id,
-            row.equality,
-            row.existence,
-            row.contribution,
-            direction
-        ])?;
-        if direction < 0 {
+        let part = (row.equality, row.contribution);
+        let tested = row.tested.iter().map(|(vals, class)| (&**vals, *class));
+        for (vals, class) in std::iter::once(part).chain(tested) {
             db.prepare_cached(
-                "DELETE FROM search_presence WHERE idx = ? AND vals = ? AND existence = ?
-                 AND conf = ? AND n_rows = 0",
+                "INSERT INTO search_presence VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (idx, vals, existence, conf)
+                 DO UPDATE SET n_rows = n_rows + ?5",
             )?
-            .execute(params![
-                self.id,
-                row.equality,
-                row.existence,
-                row.contribution
-            ])?;
+            .execute(params![self.id, vals, row.existence, class, direction])?;
+            if direction < 0 {
+                db.prepare_cached(
+                    "DELETE FROM search_presence WHERE idx = ? AND vals = ? AND existence = ?
+                     AND conf = ? AND n_rows = 0",
+                )?
+                .execute(params![self.id, vals, row.existence, class])?;
+            }
         }
         Ok(())
     }
