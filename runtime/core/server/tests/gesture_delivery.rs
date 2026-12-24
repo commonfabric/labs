@@ -3179,6 +3179,25 @@ export default pattern((s: PatternState<State>) => {{ {body} }});
     )
 }
 
+/// How long a page can go without an update while it waits for answers. Many
+/// tests run at the same time, so this is much longer than an update takes.
+const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Counts the requests by their state, and the answers that no commit has taken
+/// yet. The server can have the store open.
+fn stored_requests(root: &std::path::Path) -> Vec<(String, i64)> {
+    use rusqlite::{Connection, OpenFlags};
+
+    let store = installed::path(root, 7);
+    let store = Connection::open_with_flags(store, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let count = "SELECT 'requests in state ' || state, count(*) FROM outbox GROUP BY state
+        UNION ALL SELECT 'waiting answers', count(*) FROM outbox_responses
+            JOIN events USING (ingress) WHERE outcome IS NULL";
+    let mut query = store.prepare(count).unwrap();
+    let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+    rows.unwrap().collect::<Result<_, _>>().unwrap()
+}
+
 /// Returns the size of each commit that sent requests, in commit order.
 fn request_commits(
     root: &std::path::Path,
@@ -3272,7 +3291,17 @@ async fn answers_for_a_viewer(count: usize) -> Vec<usize> {
                 .unwrap();
             let mut shown = BTreeSet::new();
             while shown.len() < if click == 1 { count } else { 1 } {
-                let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
+                let update = tokio::time::timeout(LONGEST_WAIT, socket::receive(&mut browser));
+                let Ok(update) = update.await else {
+                    panic!(
+                        "No update for {LONGEST_WAIT:?} after click {click}. The page shows {} \
+                         answers, the service got {} prompts, and the store has {:?}",
+                        shown.len(),
+                        prompts.lock().unwrap().len(),
+                        stored_requests(dir.path())
+                    )
+                };
+                let ServerMessage::Frame(frame) = update else {
                     panic!("Expected an update")
                 };
                 let prompts = prompts.lock().unwrap();
