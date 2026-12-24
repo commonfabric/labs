@@ -73,7 +73,9 @@ def main():
         "contexts": contexts,
     }
     output = Path(__file__).with_name("casing.json")
-    output.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+    with output.open("w", encoding="utf-8") as file:
+        json.dump(data, file, ensure_ascii=False, indent=2)
+        file.write("\n")
 
 
 if __name__ == "__main__":
