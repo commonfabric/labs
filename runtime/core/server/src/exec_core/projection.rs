@@ -424,10 +424,15 @@ impl Read<'_> {
         }
         self.roots
             .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
-        self.host
-            .bind_local_roles(plan, self.policy, self.session, projection, |id| {
-                crate::describe::visible(self.store, self.actor.principal, self.labels, id)
-            })?;
+        self.host.bind_local_roles(
+            plan,
+            self.policy,
+            self.session,
+            projection,
+            self.labels,
+            columns::Source::Store(self.store),
+            |id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+        )?;
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
         let dictionary = &mut projection.dictionary;

@@ -670,9 +670,10 @@ describe("browserCoreCodec.encodeGesture", () => {
     }
   });
 
-  it("sorts record Map entries in ascending field order", () => {
+  it("sorts record Map entries and appends the number of new baselines", () => {
     const encoded = abi.browserCoreCodec.encodeGesture(
       gesture({ rec: new Map([[3, "b"], [1, "a"]]) }),
+      2,
     );
     const reader = new FrameReader(encoded);
     expect(reader.u8()).toBe(0);
@@ -686,6 +687,7 @@ describe("browserCoreCodec.encodeGesture", () => {
     expect(reader.u32()).toBe(2);
     expect([reader.u32(), reader.u8(), reader.text()]).toEqual([1, 4, "a"]);
     expect([reader.u32(), reader.u8(), reader.text()]).toEqual([3, 4, "b"]);
+    expect(reader.u32()).toBe(2);
     reader.end();
   });
 });
