@@ -300,11 +300,13 @@ impl Activation {
         let named = crate::exec_core::cursor::rule(&installed.plan, self.id);
         let windows = Default::default();
         let worker = &live.application;
-        let before = worker.busy_sources.take();
+        // The page does not wait for what the request waits for.
+        let before = (worker.busy_sources.take(), worker.blocked.take());
         worker.remote.borrow_mut().request = true;
         let rows = live.projection_of(peer, instance, installed, false, named, &windows, None);
         worker.remote.borrow_mut().request = false;
-        (rows, !worker.busy_sources.replace(before).is_empty())
+        worker.blocked.replace(before.1);
+        (rows, !worker.busy_sources.replace(before.0).is_empty())
     }
 
     fn checked_arguments(

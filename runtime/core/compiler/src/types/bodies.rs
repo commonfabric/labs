@@ -135,7 +135,9 @@ impl<'a> Checker<'a, '_> {
                         for f in &o.properties {
                             fs.remove(&c.property_key(&f.key)?);
                         }
-                        c.bind(&r.argument, T::Record(fs.into()))?
+                        let others = T::Record(fs.into());
+                        c.record_at(r.argument.span(), &others);
+                        c.bind(&r.argument, others)?
                     }
                 }
                 BindingPattern::ArrayPattern(a) => {
@@ -146,18 +148,64 @@ impl<'a> Checker<'a, '_> {
                         }
                     }
                     if let Some(r) = &a.rest {
-                        c.bind(&r.argument, ty)?
+                        let T::Array(item, _) = &ty else {
+                            return Err(c.bad(r.span, "only an array has a rest here"));
+                        };
+                        c.bind(&r.argument, (**item).clone().array())?
                     }
                 }
                 BindingPattern::AssignmentPattern(a) => {
-                    let base = ty.present();
+                    // A default replaces `undefined` and keeps `null`.
+                    let base = ty.without_absence();
                     c.checked(&a.right, &base)?;
+                    c.record_at(a.span, &base);
                     c.bind(&a.left, base)?
                 }
             }
             Ok(())
         })
     }
+    /// The type of an array literal that a pattern takes apart, as in
+    /// `const [a, b] = [1, "x"]`. As in TypeScript it is a tuple, so each
+    /// variable has the type of its own element.
+    fn taken_apart(
+        &mut self,
+        pattern: &'a BindingPattern<'a>,
+        e: &'a Expression<'a>,
+    ) -> Result<Option<Ty>> {
+        let pattern = match pattern {
+            BindingPattern::AssignmentPattern(a) => &a.left,
+            pattern => pattern,
+        };
+        let (BindingPattern::ArrayPattern(parts), Expression::ArrayExpression(list)) =
+            (pattern, e.get_inner_expression())
+        else {
+            return Ok(None);
+        };
+        if parts.rest.is_some()
+            || parts.elements.len() > list.elements.len()
+            || list.elements.iter().any(|item| !item.is_expression())
+        {
+            return Ok(None);
+        }
+        self.step(|c| {
+            let mut types = vec![];
+            for (i, item) in list.elements.iter().enumerate() {
+                let item = item.to_expression();
+                let part = parts.elements.get(i).and_then(|part| part.as_ref());
+                let nested = match part {
+                    Some(part) => c.taken_apart(part, item)?,
+                    None => None,
+                };
+                types.push(match nested {
+                    Some(tuple) => tuple,
+                    None => c.expr(item, None)?.wide(),
+                });
+            }
+            Ok(Some(T::Tuple(types.into())))
+        })
+    }
+
     fn variable(&mut self, v: &'a VariableDeclarator<'a>) -> Result<Ty> {
         let key =
             v.id.get_binding_identifier()
@@ -220,7 +268,10 @@ impl<'a> Checker<'a, '_> {
                 }
             }
             (Some(e), None) => {
-                let t = self.expr(e, None)?;
+                let t = match self.taken_apart(&v.id, e)? {
+                    Some(tuple) => self.checked(e, &tuple)?,
+                    None => self.expr(e, None)?,
+                };
                 if v.kind == VariableDeclarationKind::Const {
                     t
                 } else {
