@@ -21,6 +21,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A lock keeps its number for the input of a response.",
     "A derived value can read the start of a period with `time`.",
     "A function in a pattern body takes only the context values that it uses.",
+    "A call can wait for a time and can repeat, and `once` takes its key in a record.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.
