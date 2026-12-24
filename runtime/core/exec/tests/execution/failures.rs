@@ -261,6 +261,8 @@ const total = (tasks: readonly { text: string }[]): number => {
   for (const task of tasks) n += first(task.text).length;
   return n;
 };
+const above = (tasks: readonly { rank: number }[], least: number): number =>
+  tasks.filter((task) => task.rank > least).length;
 "#;
     for (value, bad) in [
         ("total(s.tasks) + t.rank", None),
@@ -270,8 +272,7 @@ const total = (tasks: readonly { text: string }[]): number => {
         let functions = format!("{FUNCTIONS}{TOTAL}");
         // Above 64 parameters, the rows receive the last values in one record.
         for others in [0, 70] {
-            let numbers = (0..others)
-                .map(|k| format!("<b>{{s.tasks.filter((u) => u.rank > {k}).length + t.rank}}</b>"));
+            let numbers = (0..others).map(|k| format!("<b>{{above(s.tasks, {k}) + t.rank}}</b>"));
             // The first and the last value use the shared work in every case.
             let list = format!(
                 "{{ [UI]: <main>{{s.tasks.map((t) =>
