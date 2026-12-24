@@ -107,8 +107,9 @@ pub struct Mount {
 }
 
 /// The slot of an instance or a sub-pattern that the server could not draw
-/// (CLIENT-41). `parent` counts as in [`Mount`]. The reason stays on the server, so a viewer cannot
-/// tell an instance that is missing from one that is refused.
+/// (CLIENT-41). `parent` counts as in [`Mount`]. The reason stays on the
+/// server, so a viewer cannot tell an instance that is missing from one that is
+/// refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Undrawn {
     pub parent: u32,
