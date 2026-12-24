@@ -495,7 +495,7 @@ fn a_time_starts_only_the_agents_that_it_makes_due() {
         let at = at.duration_since(UNIX_EPOCH)?.as_millis() as u64;
         r.wake(at).await?;
         let first = r.first.session.principal.0.to_vec();
-        assert_eq!(r.runs()?, [first.clone()]);
+        assert_eq!(r.runs()?, std::slice::from_ref(&first));
         r.call(&r.first, "offer").await?;
         assert_eq!(r.runs()?, [first.clone(), first.clone(), first]);
         Ok(())
@@ -545,7 +545,7 @@ fn a_chain_of_a_time_goes_on_after_a_stop() {
         r.directory().shutdown().await;
         r.directory = None;
         let first = r.first.session.principal.0.to_vec();
-        assert_eq!(r.runs()?, [first.clone()]);
+        assert_eq!(r.runs()?, std::slice::from_ref(&first));
         // The record as it was before the chain first went on.
         let db = rusqlite::Connection::open(r.path())?;
         let sql = "SELECT ingress FROM deferred_issue_scans";
