@@ -16931,8 +16931,8 @@ export const Letter=pattern((s:PatternState<State>)=>({{send:send(s),sent:s.sent
         // The author gives the number of the request to the new one. An answer
         // to the first version could then reach the wrong receiver.
         request.modules = [("main.tsx".into(), code(&format!("{AUDIT}{SAVE}")))].into();
-        let lock = space.lock.to_json()?.replace("%2Fsave", "%2Faudit");
-        request.lock = Some(PlanLock::parse(&lock)?);
+        let lock = space.lock.to_json().unwrap().replace("%2Fsave", "%2Faudit");
+        request.lock = Some(PlanLock::parse(&lock).unwrap());
         request.lock_mode = LockMode::Update;
         let CompileResponse::Analyzed {
             executable: Some(compiled),
