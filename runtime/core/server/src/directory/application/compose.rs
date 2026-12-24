@@ -3682,7 +3682,9 @@ export const Page=pattern((s:PatternState<State>)=>({
                         "    [UI]:",
                         "    mark:mark(s),marked:once(mark(s),s.rows.length>0?{n:s.rows.length}:undefined,`${s.rows.length}`).pending,\n    [UI]:",
                     )
-                    .replace("<p>{s.count}</p>", "<p>{s.count}</p><p>{s.marks.length}</p>");
+                    // The page shows nothing of another space, so the rows of the
+                    // rule go out as soon as it has run.
+                    .replace("<p>{s.card.title}</p>", "<p>{s.marks.length}</p>");
             }
             let (page, lock) = install_bound(&mut client, 20, &code, &note).await?;
             let Some(Entity::Row(instance)) = page.entity() else {
@@ -3698,7 +3700,7 @@ export const Page=pattern((s:PatternState<State>)=>({
                 lock.views.active["entry#Page.[UI]"],
             )
             .await;
-            assert!(has_text(&first.rows, false, "Before"));
+            assert!(rule || has_text(&first.rows, false, "Before"));
             let hash = client.describe_labeled(&page).await?.plan_hash;
             let press = event(id, *instance, lock.handlers.active["entry#tally"], hash, 70);
 
@@ -3726,16 +3728,39 @@ export const Page=pattern((s:PatternState<State>)=>({
                 return Ok(());
             }
 
-            let consumer = shared.turn(id).await.unwrap();
+            let mut consumer = shared.turn(id).await.unwrap();
             let rename = parse_lenient(&format!("{note}/rename"), None)?;
             let reply = client
                 .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
                 .await?;
             assert_eq!(reply["status"], "committed", "{reply}");
             let held = shared.turn(space(&note)?).await.unwrap();
-            let bytes = crate::protocol::ClientMessage::Event(press.clone()).encode()?;
-            reader.send(Message::Binary(bytes.into())).await?;
-            drop(consumer);
+            // The update for the new title waits for both spaces. Run the
+            // presses here, so they come before it and meet the busy space.
+            let subscribers = &consumer.slot.live.as_ref().unwrap().subscribers;
+            let peer = subscribers.values().find_map(|s| s.peer.upgrade()).unwrap();
+            let mut run = |message: &crate::protocol::EventMessage| {
+                consumer.slot.update(|live| {
+                    use crate::directory::routing::Publication;
+                    let effects = live.application.effects.clone();
+                    let (mut live, kind, publication) =
+                        live.application_event(&peer, message, &shared.policy, &effects, None)?;
+                    let reply = crate::protocol::EventOutcome {
+                        client_event_id: message.client_event_id.clone(),
+                        kind: kind.expect("an outcome"),
+                    };
+                    live.release_frames(
+                        [(&*peer, reply)],
+                        Default::default(),
+                        publication.is_some(),
+                        None,
+                        publication.unwrap_or(Publication::Private),
+                    )?;
+                    shared.finish_sources(&mut live)?;
+                    Ok(live)
+                })
+            };
+            run(&press)?;
             let ServerMessage::Frame(settled) = socket::receive(&mut reader).await else {
                 panic!("Expected the outcome")
             };
@@ -3762,7 +3787,10 @@ export const Page=pattern((s:PatternState<State>)=>({
             let count = Datum::new(count, LabelDictionary::new().public());
             next.session_values.insert((row, field), count);
             let bytes = commonfabric_core_abi::Core::encode_event(&next).unwrap();
-            reader.send(Message::Binary(bytes.into())).await?;
+            let ClientMessage::Event(next) = ClientMessage::decode(&bytes)? else {
+                panic!("Expected an event")
+            };
+            run(&next)?;
             let ServerMessage::Frame(settled) = socket::receive(&mut reader).await else {
                 panic!("Expected the outcome")
             };
@@ -3779,7 +3807,7 @@ export const Page=pattern((s:PatternState<State>)=>({
                 "{disposition:?}"
             );
 
-            drop(held);
+            drop((held, consumer));
             let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
                 panic!("Expected the renamed title")
             };

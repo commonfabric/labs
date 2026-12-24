@@ -476,11 +476,11 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
     const edit = handler<{ detail: { value: string } }, Draft>(({ detail }, s) => {
         s.draft = detail.value;
     });
-    const recall = handler<void, List>((_, s) => { s.draft = s.saved; });
+    const append = handler<void, List>((_, s) => { s.draft += s.saved; });
     export const ListView = pattern((s: PatternState<List>) => ({
         [UI]: <div>
             <cf-input value={s.draft} oncf-input={edit(s)} />
-            <button onClick={recall(s)}>Recall</button>
+            <button onClick={append(s)}>Append</button>
         </div>
     }));
     "#;
