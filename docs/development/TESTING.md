@@ -16,8 +16,8 @@ Choose the suite by what the change exercises. Run from the checkout root.
 | Browser and deployment integration | `deno task integration` |
 
 A focused Rust run selects the whole workspace and names its targets, as in
-`cargo test --locked --workspace --test space_admin_wire`; "Choosing what Cargo
-builds" in `runtime/core/README.md` says why.
+`(cd runtime/core && cargo test --locked --workspace --test space_admin_wire)`;
+"Choosing what Cargo builds" in `runtime/core/README.md` says why.
 
 Run the workspace type check separately. Package tasks can pass
 `--no-check` to Deno. For a focused pattern run, pass its directory to

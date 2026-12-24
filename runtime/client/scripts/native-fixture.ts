@@ -41,7 +41,15 @@ export async function buildFixture(
     source,
     fixture,
     binary,
-    ["--workspace", "--bin", binary, "--bin", "commonfabric-compiler"],
+    // A benchmark measures the release build with its own packages' features.
+    release
+      ? [
+        "-p",
+        binary === "cf" ? "commonfabric-core-cf" : "commonfabric-core-server",
+        "-p",
+        "commonfabric-core-compiler",
+      ]
+      : ["--workspace", "--bin", binary, "--bin", "commonfabric-compiler"],
     release,
   );
   return { fixture, server };
