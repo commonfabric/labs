@@ -9,11 +9,11 @@ use super::{
 
 const MAKER: &str = r#"
 import {pattern,handler,UI,type InstanceRef,type PatternState,type Default,type PerSession,type PerUser} from "@commonfabric/pattern-language";
-type Notes = {items:Default<{title:string}[],[]>; last:Default<string,"">; mine:PerUser<Default<number,0>>};
-const note = handler<void,Notes>((_,s)=>{s.items.push({title:"noted"}); s.last = "noted";});
+type Notes = {items:Default<{title:string}[],[]>; mine:PerUser<Default<number,0>>};
+const note = handler<void,Notes>((_,s)=>{s.items.push({title:"noted"});});
 const mark = handler<void,Notes>((_,s)=>{s.mine = s.mine + 1;});
 const Card = pattern((s:PatternState<Notes>)=>({
-    note:note(s), mark:mark(s), count:s.items.length, last:s.last, mine:s.mine, [UI]:<b>{s.items.length}{s.last}{s.mine}</b>
+    note:note(s), mark:mark(s), count:s.items.length, mine:s.mine, [UI]:<b>{s.items.length}{s.mine}</b>
 }));
 type CardRef = InstanceRef<{count:number}>;
 type State = {items:Default<{card:CardRef}[],[]>; draft:PerSession<Default<string,"">>};
@@ -25,12 +25,14 @@ export const Page = pattern((s:PatternState<State>)=>({
 
 /// Each entry has a text for the first owner of the space.
 const RESERVED: &str = r#"
-import {pattern,handler,UI,type PatternState,type Default,type PerSession,type Confidential} from "@commonfabric/pattern-language";
+import {pattern,handler,UI,type PatternState,type Default,type PerSession,type Confidential,type Verb,type JSX} from "@commonfabric/pattern-language";
 type Reader = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:"READER"}];
-type State = {items:Default<{open:string; text:Confidential<string,Reader>}[],[]>; draft:PerSession<Default<string,"">>};
+type Entry = {open:string; text:Confidential<string,Reader>};
+type State = {items:Default<Entry[],[]>; draft:PerSession<Default<string,"">>};
+type Output = {add:Verb<void>; count:number; opens:string[]; texts:Entry[]; [UI]:JSX.Element};
 const add = handler<void,State>((_,s)=>{s.items.push({open:"for everybody",text:"for one person"});});
-export const Page = pattern((s:PatternState<State>)=>({
-    add:add(s), count:s.items.length, opens:s.items.map(i=>i.open), texts:s.items.map(i=>i.text),
+export const Page = pattern<State,Output>((s:PatternState<State>)=>({
+    add:add(s), count:s.items.length, opens:s.items.map(i=>i.open), texts:s.items,
     [UI]:<p>NAME {s.items.map(i=><b>{i.open}{i.text}</b>)}{s.draft}</p>
 }));
 "#;
@@ -143,7 +145,7 @@ async fn an_update_of_a_card_keeps_undo_for_every_pattern_of_the_space() {
     desk.add(&app).await;
     let updated = source.replace(
         "type Notes = {",
-        "type Notes = {pinned:Default<boolean,false>; starred:PerUser<Default<boolean,false>>; ",
+        "type Notes = {pinned:Default<boolean,false>; ",
     );
     let save = SourceMessage::SavePattern {
         request_id: 4,
