@@ -9,10 +9,30 @@ use commonfabric_core_store::schema::Value as Stored;
 /// press sends the number.
 fn cards(list: bool) -> ExecutablePlan {
     let mut plan = fixture();
-    let button = scan_template(&mut plan, REL, ROW);
+    scan_template(&mut plan, REL, ROW);
+    buttons(plan, list)
+}
+
+/// Shows one button for all cards with the same number. The browser computes
+/// these rows, and so it also makes their identifiers.
+fn numbers(list: bool) -> ExecutablePlan {
+    let mut plan = fixture();
+    let button = plan.templates.get_mut(&TemplateId(0)).unwrap();
+    button.holes.get_mut(&HoleId(0)).unwrap().field = KEY;
+    buttons(plan, list)
+}
+
+fn buttons(mut plan: ExecutablePlan, list: bool) -> ExecutablePlan {
+    let TemplateNode::Element { events, .. } =
+        &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
+    else {
+        unreachable!()
+    };
+    let button = events.get_mut(&"click".into()).unwrap();
     button.prediction = Prediction::ConfirmedOnly;
     button.arguments = [(KEY, EventArgument::Column { field: KEY })].into();
     if list {
+        let key = plan.queries[&plan.views[&VIEW].query].identity.clone();
         let item = TemplateId(1);
         let root = plan.templates.get_mut(&TemplateId(0)).unwrap();
         let list = TemplateDef {
@@ -21,7 +41,7 @@ fn cards(list: bool) -> ExecutablePlan {
             root: TemplateNode::List {
                 view: VIEW,
                 item,
-                key: ElementIdentity::Input { from: NodeId(0) },
+                key,
                 window: Window {
                     order: [OrderColumn::InputOrder, OrderColumn::RowIdentity]
                         .map(|column| OrderKey {
@@ -102,6 +122,14 @@ fn page(plan: &ExecutablePlan, cards: &[(u8, i64)]) -> (BrowserCore, u32) {
     (core, hole(&paint, 7))
 }
 
+/// The first message for `plan` on a new connection.
+fn reconnected(plan: &ExecutablePlan, cards: &[(u8, i64)]) -> First {
+    let mut first = view(plan, 2, cards);
+    first.request_id = 2;
+    first.session.id = vec![2];
+    first
+}
+
 fn press(core: &mut BrowserCore, button: u32, behind: u32) -> Submission {
     core.gesture_with(click(button), 0., GestureMode::Commit { behind }, Ok)
         .unwrap()
@@ -150,6 +178,87 @@ fn a_press_acts_on_the_card_that_the_page_showed_or_on_none() {
             if let Some(event) = submission.event {
                 assert_eq!(event.owning_row, Some([1; 32]), "{case}");
             }
+        }
+    }
+}
+
+#[test]
+fn a_computed_row_stays_the_same_row_on_a_new_connection() {
+    let before = [(1, 7), (2, 9)];
+    for (list, after, expected) in [
+        (true, &before[..], Some(7)),
+        (true, &[(3, 9), (4, 7)], Some(7)),
+        (true, &[(2, 9)], None),
+        (false, &before, Some(7)),
+        (false, &[(2, 9)], None),
+    ] {
+        let plan = numbers(list);
+        for painted in [false, true] {
+            let (mut core, button) = page(&plan, &before);
+            core.reconnect();
+            core.first(reconnected(&plan, after)).unwrap();
+            let case = format!("{list} {after:?} {painted}");
+            if painted {
+                let paint = core.tick(0.).unwrap();
+                // The items of a list keep their elements.
+                if after == before {
+                    assert_eq!(paint.changes, [Change::Baseline], "{case}");
+                }
+            }
+            let submission = press(&mut core, button, painted.into());
+            assert_eq!(sent(&submission), expected, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_computed_row_gets_another_identifier_for_another_person() {
+    let plan = numbers(true);
+    let mut core = BrowserCore::default();
+    let mut keys = vec![];
+    for (session, person) in [(1, "reader"), (2, "other")] {
+        let mut first = view(&plan, 1, &[(1, 7)]);
+        first.session = BrowserSession {
+            id: vec![session],
+            principal: person.into(),
+        };
+        core.first(first).unwrap();
+        for change in core.tick(0.).unwrap().changes {
+            if let Change::ListInsert { key, .. } = change {
+                keys.push(key);
+            }
+        }
+        core.unsubscribe_session(&[session]).unwrap();
+    }
+    assert!(matches!(keys[..], [one, other] if one != other), "{keys:?}");
+}
+
+/// The page counts the new baselines of all its views together.
+#[test]
+fn new_baselines_of_other_views_do_not_refuse_a_press() {
+    let plan = cards(true);
+    let other = |sequence| {
+        let mut first = view(&plan, sequence, &[(3, 5)]);
+        first.subscription.id = 2;
+        first.subscription.instance = vec![3];
+        first
+    };
+    for (after, expected) in [(&[(1, 7), (2, 9)][..], Some(7)), (&[(2, 9)], None)] {
+        for own in 3..=5 {
+            let (mut core, button) = page(&plan, &[(1, 7), (2, 9)]);
+            core.first(other(2)).unwrap();
+            core.tick(0.).unwrap();
+            for sequence in 3..=5 {
+                core.first(if sequence == own {
+                    view(&plan, sequence, after)
+                } else {
+                    other(sequence)
+                })
+                .unwrap();
+                let paint = core.tick(0.).unwrap();
+                assert!(paint.changes.contains(&Change::Baseline));
+            }
+            assert_eq!(sent(&press(&mut core, button, 3)), expected, "{own}");
         }
     }
 }

@@ -395,6 +395,17 @@ enum Shown {
     Outdated,
 }
 
+/// A view as the page showed it before a new baseline. The page can still show
+/// it when a person makes a gesture. The first gesture that a person made after
+/// the paint of the baseline drops the mounts.
+#[derive(Default)]
+struct Earlier {
+    /// The values of [`BrowserCore::baselines`] at which the page showed it.
+    shown: std::ops::Range<u32>,
+    mounts: BrowserMounts,
+    trees: slots::Trees,
+}
+
 fn same_row(a: &Option<OutputRow>, b: &Option<OutputRow>) -> bool {
     a.as_ref().map(|row| row.id) == b.as_ref().map(|row| row.id)
 }
@@ -411,10 +422,10 @@ pub struct BrowserCore {
     presence: PlanMap<(u32, FieldUse), presence::Entries>,
     watermarks: PlanMap<Vec<u8>, MemoPosition>,
     subscriptions: BrowserMounts,
-    /// The mounts and embedded views before the last paint of a new baseline.
-    /// The page can still show them when a person makes a gesture. The first
-    /// gesture that a person made after that paint drops them.
-    replaced: Option<(BrowserMounts, slots::Trees)>,
+    /// How many paints contained a new baseline of a view on the page.
+    baselines: u32,
+    /// What the page showed of each view before the last new baseline of it.
+    earlier: PlanMap<u32, Earlier>,
     trees: slots::Trees,
     pending: Vec<Pending>,
     session_local: Vec<SessionOverlay>,
@@ -422,6 +433,10 @@ pub struct BrowserCore {
     // survive a failed publication and precede the next diff.
     staged: Vec<Change>,
     session: Option<BrowserSession>,
+    /// The identifier of the first session. It names the rows that this core
+    /// computes or predicts, so they keep their identity on the page when a
+    /// reconnect starts another session.
+    first_session: Vec<u8>,
     // Catch-ups carry no session ID. Keep the retired ID until a First
     // names the new session, even across several interrupted reconnects.
     session_id_pending: bool,
@@ -630,7 +645,7 @@ impl BrowserCore {
         }
         let mut values = PlanTable::new();
         let browser = self.session.clone().ok_or(Refusal::Missing)?;
-        let identity = prediction_identity(&browser);
+        let identity = prediction_identity(&self.first_session);
         let (session, _) = policy.session(&browser, 0, &self.labels)?;
         let world = self.world(&request, &policy)?;
         let authority = PlanTable::new();
@@ -859,6 +874,9 @@ impl BrowserCore {
             self.subscriptions.unsubscribe(id, &mut self.staged);
         }
         self.painted = None;
+        if self.session.is_none() {
+            self.first_session.clone_from(&first.session.id);
+        }
         self.session = Some(first.session);
         self.session_id_pending = false;
         self.plans = plans;
@@ -1353,32 +1371,40 @@ impl BrowserCore {
             },
             ..Default::default()
         };
-        // Gestures arrive in the order in which people made them.
-        if mode == (GestureMode::Commit { behind: 0 }) {
-            self.replaced = None;
+        let made = self.baselines.saturating_sub(behind);
+        if !preview {
+            // Gestures arrive in the order in which people made them.
+            for earlier in self.earlier.values_mut() {
+                let end = earlier.shown.end;
+                if end <= made {
+                    *earlier = Earlier {
+                        shown: end..end,
+                        ..Default::default()
+                    };
+                }
+            }
         }
         let mut gesture = gesture;
-        let (id, plan, template, row, child) = match self.shown(&gesture.instance, behind, time)? {
+        let (id, plan, template, row, child) = match self.shown(&gesture.instance, made, time)? {
             Shown::Mount(id, plan, template, row) => (id, plan, template, row, None),
             Shown::Outdated => return publish(outdated()),
             Shown::Embedded => {
                 let instance = gesture.instance.clone();
-                let trees = match &self.replaced {
-                    Some((_, trees)) if behind != 0 => trees,
-                    _ => &self.trees,
-                };
-                let Some(mut child) = trees.event(&mut gesture, &self.plans) else {
+                let Some(mut child) = self.snapshots.keys().find_map(|&id| {
+                    let (_, trees) = self.page(id, made)?;
+                    gesture.instance.clone_from(&instance);
+                    trees.event(id, &mut gesture, &self.plans)
+                }) else {
                     return publish(outdated());
                 };
-                let Some(snapshot) = self.snapshots.get(&child.id) else {
-                    return publish(outdated());
-                };
+                let snapshot = &self.snapshots[&child.id];
+                let overtaken = self.overtaken(child.id, made);
                 let now = time
                     .max(i64::try_from(snapshot.policy.time).map_err(|_| Refusal::InvalidInput)?);
                 let refresh = snapshot.deadlines.needs_refresh(now);
                 // Only a deadline can have changed what the page shows.
-                let expired = behind == 0 && snapshot.deadlines.painted_at.is_some();
-                if refresh || behind != 0 {
+                let expired = !overtaken && snapshot.deadlines.painted_at.is_some();
+                if refresh || overtaken {
                     // Resolve the same mount through its current ancestors. Keep
                     // the repaint unpublished until the submission succeeds.
                     let next;
@@ -1389,9 +1415,9 @@ impl BrowserCore {
                         &self.trees
                     };
                     gesture.instance = instance;
-                    let current = trees.event(&mut gesture, &self.plans).filter(|current| {
-                        current.id == child.id
-                            && current.plan == child.plan
+                    let current = trees.event(child.id, &mut gesture, &self.plans);
+                    let current = current.filter(|current| {
+                        current.plan == child.plan
                             && current.instance == child.instance
                             && current.projected == child.projected
                             && current.binding == child.binding
@@ -1443,14 +1469,14 @@ impl BrowserCore {
         if preview && !reviewed {
             return Err(Refusal::Refused);
         }
-        if reviewed && (behind != 0 || self.snapshots[&id].needs_paint) {
+        if reviewed && (self.overtaken(id, made) || self.snapshots[&id].needs_paint) {
             return publish(outdated());
         }
         let session_local = binding.prediction == Prediction::SessionLocal;
         if !session_local && self.pending.len() >= MAX_PENDING {
             return Err(Refusal::Limit);
         }
-        let identity = prediction_identity(&browser);
+        let identity = prediction_identity(&self.first_session);
         let mut policy = self.delivery_policy(id)?;
         policy.time = policy.time.max(time as u64);
         let (session, display) = policy.session(&browser, time, &self.labels)?;
@@ -1883,25 +1909,38 @@ impl BrowserCore {
         Ok(reply)
     }
 
+    /// Whether the page painted a new baseline of the view after a gesture that a
+    /// person made at `made` baselines.
+    fn overtaken(&self, id: u32, made: u32) -> bool {
+        self.earlier.get(&id).is_some_and(|e| made < e.shown.end)
+    }
+
+    /// Returns what the page showed of a view at `made` baselines. Two new
+    /// baselines of the same view can have replaced it. Then the core cannot
+    /// tell any more.
+    fn page(&self, id: u32, made: u32) -> Option<(&BrowserMounts, &slots::Trees)> {
+        if !self.overtaken(id, made) {
+            return Some((&self.subscriptions, &self.trees));
+        }
+        let earlier = &self.earlier[&id];
+        let known = earlier.shown.contains(&made);
+        known.then_some((&earlier.mounts, &earlier.trees))
+    }
+
     /// Finds the view and the row that the page showed at `instance` to the
     /// person who made a gesture. A new baseline, painted or not, must have
     /// kept both there.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    fn shown(&mut self, instance: &InstanceRef, behind: u32, time: i64) -> Result<Shown, Refusal> {
-        let page = match (behind, &self.replaced) {
-            (0, _) => &self.subscriptions,
-            (1, Some((replaced, _))) => replaced,
-            _ => return Ok(Shown::Outdated),
-        };
-        let Some((id, mount)) = page.mounted(instance) else {
+    fn shown(&mut self, instance: &InstanceRef, made: u32, time: i64) -> Result<Shown, Refusal> {
+        let Some((id, mount)) = self.snapshots.keys().find_map(|&id| {
+            let (mounts, _) = self.page(id, made)?;
+            Some((id, mounts.root(id)?.find(instance)?))
+        }) else {
             return Ok(Shown::Embedded);
         };
         let (plan, template, row) = (mount.plan, mount.template, mount.row.clone());
-        let Some(snapshot) = self.snapshots.get(&id) else {
-            return Ok(Shown::Outdated);
-        };
-        let unpainted = snapshot.needs_paint;
-        if behind != 0 || unpainted {
+        let unpainted = self.snapshots[&id].needs_paint;
+        if unpainted || self.overtaken(id, made) {
             let next;
             let current = if unpainted {
                 next = self.prepare_tick(time, Some(id))?.0;
@@ -1909,8 +1948,9 @@ impl BrowserCore {
             } else {
                 &self.subscriptions
             };
-            if !current.mounted(instance).is_some_and(|(owner, now)| {
-                (owner, now.plan, now.template) == (id, plan, template) && same_row(&now.row, &row)
+            let current = current.root(id).and_then(|root| root.find(instance));
+            if !current.is_some_and(|now| {
+                (now.plan, now.template) == (plan, template) && same_row(&now.row, &row)
             }) {
                 return Ok(Shown::Outdated);
             }
@@ -1984,27 +2024,37 @@ impl BrowserCore {
     ) -> Result<R, Refusal> {
         let time = seconds(now_ms)?;
         let (subscriptions, trees, mut batch) = self.prepare_tick(time, None)?;
-        let replacing = self.snapshots.values().any(|s| s.needs_paint);
-        if replacing {
+        if self.snapshots.values().any(|s| s.needs_paint) {
             batch.roots.changes.push(Change::Baseline);
         }
         let result = publish(batch)?;
-        for snapshot in self.snapshots.values_mut() {
-            snapshot.needs_paint = false;
+        self.show(time, subscriptions, trees);
+        Ok(result)
+    }
+
+    /// Takes over the mounts of a published paint. The earlier mounts of a view
+    /// that got a new baseline stay for the gestures that are on their way.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn show(&mut self, time: i64, subscriptions: BrowserMounts, trees: slots::Trees) {
+        let mut mounts = std::mem::replace(&mut self.subscriptions, subscriptions);
+        let mut children = std::mem::replace(&mut self.trees, trees);
+        let next = self.baselines.saturating_add(1);
+        for (&id, snapshot) in self.snapshots.iter_mut() {
             snapshot.deadlines.painted_at = Some(time);
+            if std::mem::take(&mut snapshot.needs_paint) {
+                self.baselines = next;
+                let earlier = self.earlier.entry(id).or_default();
+                *earlier = Earlier {
+                    shown: earlier.shown.end..next,
+                    mounts: mounts.take(id),
+                    trees: children.take(id),
+                };
+            }
         }
         self.painted = Some((self.last_sequence, time));
-        let page = (
-            std::mem::replace(&mut self.subscriptions, subscriptions),
-            std::mem::replace(&mut self.trees, trees),
-        );
-        if replacing {
-            self.replaced = Some(page);
-        }
         #[cfg(test)]
         self.reconcile_local_models();
         self.staged.clear();
-        Ok(result)
     }
 
     /// A failed paint or publisher leaves the current mounts and queue intact.
@@ -2049,6 +2099,7 @@ impl BrowserCore {
     fn remove_subscription(&mut self, id: u32) {
         self.painted = None;
         self.trees.remove(id);
+        self.earlier.remove(&id);
         self.snapshots.remove(&id);
         #[cfg(test)]
         self.reconcile_local_models();
@@ -2181,7 +2232,7 @@ impl BrowserCore {
         let (session, _) = policy.session(browser, 0, &self.labels)?;
         let session = session.at_event_time(event.time);
         let verified = self.plans[&event.plan].verified();
-        let identity = prediction_identity(browser);
+        let identity = prediction_identity(&self.first_session);
         let bindings = PlanTable::new();
         let authority = PlanTable::new();
         let mut evaluator =
@@ -2255,7 +2306,7 @@ impl BrowserCore {
         let Some(browser) = self.session.clone() else {
             return;
         };
-        let identity = prediction_identity(&browser);
+        let identity = prediction_identity(&self.first_session);
         let mut pending = std::mem::take(&mut self.pending);
         let mut owners = PlanSet::new();
         for event in &pending {
@@ -2298,7 +2349,7 @@ impl BrowserCore {
         let Some(browser) = self.session.clone() else {
             return Ok(());
         };
-        let identity = prediction_identity(&browser);
+        let identity = prediction_identity(&self.first_session);
         let requests = match only {
             Some(id) => vec![self.snapshots[&id].request.clone()],
             None => crate::map_vec(self.snapshots.values(), |snapshot| snapshot.request.clone()),
@@ -2960,9 +3011,13 @@ impl BrowserPolicy {
     }
 }
 
-fn prediction_identity(browser: &BrowserSession) -> SpaceIdentity {
+/// Mints the identifiers of the rows that a browser computes or predicts. The
+/// server never compares them with its own. `session` is the first session of
+/// the page, because an element belongs to the identifier of its row and must
+/// survive a reconnect.
+fn prediction_identity(session: &[u8]) -> SpaceIdentity {
     let mut key = [0; 32];
-    for (index, byte) in browser.id.iter().enumerate() {
+    for (index, byte) in session.iter().enumerate() {
         key[index % 32] ^= byte;
     }
     SpaceIdentity::new(&key)

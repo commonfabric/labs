@@ -625,9 +625,9 @@ export class RowClientHost {
       }
     }
     const epoch = this.#recoveryEpoch;
-    const baselines = this.#baselines;
     return (event: RenderEvent) => {
       const mounted = activation(event);
+      const baselines = this.#baselines;
       // Native form submission can be requested by script. Only a
       // forwarded submitter activation can replace shell confirmation.
       const activate = direct && (mounted !== undefined ||
@@ -641,10 +641,13 @@ export class RowClientHost {
         )
       ) return;
       void reply.promise.then(async (challenge) => {
-        if (this.#closing) return;
+        // A person who left the view needs no message about its button.
+        const left = () =>
+          this.#closing || !this.#subscriptions.has(sub.view.subId);
         const replaced = () =>
           epoch !== this.#recoveryEpoch ||
           this.#subscriptions.get(sub.view.subId) !== sub;
+        if (left()) return;
         if (replaced()) return this.#refuseChanged();
         if (!challenge) return;
         const values = Object.fromEntries(
@@ -721,7 +724,7 @@ export class RowClientHost {
             this.#prepareWhenIdle = undefined;
           }
         }
-        if (this.#closing) return;
+        if (left()) return;
         if (replaced()) return this.#refuseChanged();
         const evidence = render
           ? templateEvidence(render, sub.view, positions, proof.payload)

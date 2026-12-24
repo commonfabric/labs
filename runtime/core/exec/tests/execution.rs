@@ -1152,6 +1152,13 @@ fn click(instance: u32) -> Gesture {
     click_on(InstanceRef::Explicit(instance))
 }
 
+/// Checks that a press on an element that the page removed sends nothing.
+fn assert_gone(core: &mut BrowserCore, instance: u32, now: f64) {
+    let submission = core.submit(click(instance), now).unwrap();
+    assert_eq!(submission.render.changes, [Change::Outdated]);
+    assert!(submission.event.is_none());
+}
+
 fn click_on(instance: InstanceRef) -> Gesture {
     Gesture {
         instance,
@@ -3328,7 +3335,7 @@ fn retiring_the_newest_grant_or_policy_never_reopens_a_sibling() {
         );
         core.unsubscribe(2);
         assert!(core.tick(2.).unwrap().changes.is_empty());
-        assert!(core.submit(click(old), 2.).is_err());
+        assert_gone(&mut core, old, 2.);
         let mut independent = baseline(&plan);
         independent.subscription.id = 3;
         independent.subscription.space = vec![2];
@@ -3884,10 +3891,10 @@ fn reconnect_baseline_for_the_same_view_keeps_mounted_elements() {
     first.session.id = vec![2];
     core.first(first).unwrap();
     let renewed = core.tick(1000.).unwrap();
-    assert!(
-        renewed.changes.is_empty(),
-        "expected no DOM teardown on identical renewal baseline, got {:?}",
-        renewed.changes
+    assert_eq!(
+        renewed.changes,
+        [Change::Baseline],
+        "expected no DOM teardown on identical renewal baseline"
     );
 }
 

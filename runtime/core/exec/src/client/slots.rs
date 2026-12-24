@@ -136,26 +136,27 @@ impl Trees {
         self.trees.remove(&id);
     }
 
+    /// Moves the embedded views of one subscription out.
+    pub fn take(&mut self, id: u32) -> Self {
+        let taken = self.trees.remove(&id).map(|it| (id, it));
+        Self {
+            trees: taken.into_iter().collect(),
+            next: 0,
+        }
+    }
+
+    /// Finds the event binding of a gesture in an embedded view of a
+    /// subscription. Returns nothing if none shows its element any more.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    /// Finds the event binding of a gesture in an embedded view. Returns nothing
-    /// if no embedded view shows its element any more.
     pub fn event(
         &self,
+        id: u32,
         gesture: &mut Gesture,
         plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
     ) -> Option<EventSource> {
+        let tree = self.trees.get(&id)?;
         let target = explicit(&mut gesture.instance);
-        let (id, tree, local) = 'resolve: {
-            for (&id, tree) in &self.trees {
-                for (&local, global) in &tree.ids {
-                    if *global == *target {
-                        break 'resolve (id, tree, local);
-                    }
-                }
-            }
-            return None;
-        };
-        *target = local;
+        *target = *tree.ids.iter().find(|(_, global)| *global == target)?.0;
         if let Some(windows) = &tree.windows {
             return windows.event(gesture, plans, id);
         }

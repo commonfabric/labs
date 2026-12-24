@@ -3809,6 +3809,7 @@ for (
     "new baseline",
     "new baseline after focus",
     "reconnect",
+    "leave",
     "expire",
     "preview error",
     "refuse",
@@ -3870,12 +3871,13 @@ for (
       f.transport.setConnected(false);
       f.transport.setConnected(true);
     }
+    if (action === "leave") f.host.unmount(1);
     if (action === "expire") f.scheduler.time += 1000;
     if (action === "cancel") confirmation.reject(new Error("Canceled"));
     else confirmation.resolve(signed);
     await Promise.resolve();
-    const fast = action === "confirm";
-    const canceled = action === "cancel" || action === "reconnect";
+    const fast = ["confirm", "new baseline after focus"].includes(action);
+    const canceled = ["cancel", "reconnect", "leave"].includes(action);
     expect(f.submissions).toEqual(
       canceled ? ["prepare"] : ["prepare", "commit"],
     );
@@ -3892,11 +3894,11 @@ for (
         reason: changedReview,
       }]);
     }
-    // The core refuses a reviewed gesture that a new baseline overtook.
-    if (action.startsWith("new baseline")) {
-      expect(f.overtaken.at(-1)).toBe(1);
-    }
+    if (action === "leave") expect(f.notices).toEqual([]);
+    // The core refuses a reviewed gesture that a new baseline overtook. The
+    // server checks one whose evidence is older than the page.
     if (sent) {
+      expect(f.overtaken.at(-1)).toBe(action === "new baseline" ? 1 : 0);
       expect(f.transport.events()[0]?.evidence).toEqual(
         encodeSignedGestureEvidence(signed),
       );
