@@ -53,6 +53,7 @@ _Build_: infrastructure is missing. _Remove_: no label requires the restriction.
 | Call from a rule, a response or a branch | `calls.rs:453` | `policy` | build |
 | Argument with a reference, file or vector | `portable`, `calls.rs:326` | `policy` | build |
 | Call of an agent or a device after a restart | `limited`, `calls.rs:1197` | `unavailable` | build |
+| Run of an agent that waits in its own space after the tab was closed | `RuleWriter`, `directory/routing.rs:1141` | Refused | remove, build |
 | Call to a verb that asks for a signed act | `calls.rs:1240` | `evidence` | build |
 | Any call to another server | `hosts`, `calls.rs:1707` | `not-found` | build |
 | Handler reads a value of another server | `project_remote`, `application/compose.rs:929` | Withheld | remove |
@@ -152,13 +153,15 @@ operator blocked the server.
 
 ## Changes
 
-Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now.
+Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
+3a after labs#11154 and labs#11168.
 
 | Change | Needs | Lines | Tests | A person notices |
 | --- | --- | --- | --- | --- |
 | 1. One test, five places | nothing | +120 | It is the test | nothing |
 | 2. Several calls, and calls with writes | Change 4a of plan 5; signed acts: change 2 of plan 10 | +600, −250 | `support/cross_space_verbs.rs`: two boards and a write, the second refuses; a restart after each step; the same event twice; after stops at random, each call has one receipt; a person without access to the second board learns only "not found"; an act for one space is refused in another | "Order" fills both lists |
-| 3. Calls that no open page makes | 2 | +350, −200 | A waiting call by an agent runs after a restart, and is refused if the delegation was revoked; a waiting call continues when only the calling space opens, when only the called one does, and when that one is a Home; a rule calls a board once | A reminder reaches the family list |
+| 3a. Work that waits in its own space | labs#11154, labs#11168 | +250, −150 | 200 new rows with an `agent` call each: the tab closes, or the server restarts, and all runs start; the same in the session of an agent, whose runs keep its limits; the person unlinks the device in between, and all runs still start; the delegation of the agent is revoked or ends in between, and the calls that wait read as `session`; the person loses access, and they read as `role` | A long list gets done with no page open |
+| 3b. Calls that no open page makes | 2, 3a | +300, −200 | A waiting call by an agent runs after a restart, and is refused if the delegation was revoked; a waiting call continues when only the calling space opens, when only the called one does, and when that one is a Home; a rule calls a board once | A reminder reaches the family list |
 | 4. References and vectors as arguments | 2 | +300, −80 | A reference that returns equals the original; a person without access to the target sees "not found" there | A page can be shared by a button |
 | 5. Files | 2, the release of plan 3 | +450, −120 | Ana posts a photo from Home to a group, and Ben, who has no access to that Home, sees it; a photo that is not released is refused | Attaching works |
 | 6. The statement and the decision | The ruling below, changes 1 to 4 of plan 2; the router, in another repository, changes first | +400, −300 | `peer_protocol.rs`: another receiver, presenter or space, an ended statement and a changed byte are refused with equal bytes; an owner has an owner's role | nothing yet |
@@ -176,11 +179,46 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now.
    ends a circle. Receipts stay for two days, because the clocks of two servers
    differ. Changes to the tab still wait for the answers (`Edits`,
    `calls.rs:71`), so a refused text is not lost.
-3. `outgoing` accepts every `Input`. A rule's call runs as the creator of its
-   instance, and a merge sends the calls of a branch. `Call` stores the signed
-   `open`, and `receive_call` verifies its delegations again. Opening either
-   space, for whatever reason, continues the calls that wait there. Remove
-   `makers` and `limited`.
+3. _3a._ An event that waits in its own space runs without a connection: an
+   `agent` run, the event of a `once` for one person, the answer of a connector.
+   What makes the event due and the person that it runs as stay as they are: a
+   `once` for one person runs as that person, and only their own act or first
+   read makes it due. New is that the server runs it in a session of its own,
+   like the one that it has for the creator of an instance (VIEW-90). When
+   labs#10985 has merged, the handler can also read the members of another
+   instance in that session. What the session may do depends on who acted:
+   - _A tab on the person's own device_ has no limits (`Peer::has_limits` in
+     labs#11154). `RuleWriter::new` counts it as limited, because it has a
+     chain. The work belongs to the person and not to the device. So nothing
+     about the device is stored, and the event needs only the person's access
+     when it runs, as a call into another space does (XSPACE-70). It also runs
+     if the person has unlinked the device since.
+   - _A session with limits,_ for example that of an agent, or one that also
+     reads for somebody else (`has_read_grant`): the server stores its signed
+     `open` with the event, and the public keys that the connection had
+     presented before. When the event runs, `reopened` verifies the chain again
+     and gives the new session the same limits. A delegation that ended or was
+     revoked refuses the event with the reason `session`. If nobody can say
+     whether it was revoked, the event waits.
+
+   An act of an agent also keeps the request that its run carries out, so the
+   count of steps (VIEW-70) goes on from there and does not start again. Agents
+   that start each other then stop at the limit. This is an exception that
+   VIEW-70 and VIEW-90 have to state with the code: the answer of a model or a
+   service still starts the count again, and what an agent does or records does
+   not. A waiting event keeps the request and the count beside what this change
+   stores.
+
+   Before change 1 of plan 1, these reasons read `unavailable`, and `policy` for
+   a person without access. The stored `open` is no credential, because its
+   signature covers the nonces of one connection. XSPACE-70 and VIEW-90 change
+   with the code.
+
+   _3b._ `outgoing` accepts every `Input`. A rule's call runs as the creator of
+   its instance, and a merge sends the calls of a branch. `Call` stores what 3a
+   stores, and `receive_call` uses `reopened`. Opening either space, for
+   whatever reason, continues the calls that wait there. Remove `makers` and
+   `limited`.
 4. A translation replaces `portable`: a handle becomes `ExternalInstance`, and
    in its own space a handle again. A reference to a row stays "not supported
    yet", because it names a relation of the caller's plan.
