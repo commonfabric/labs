@@ -6324,6 +6324,16 @@ impl Front {
 
     /// Starts the server again for each viewer and returns the page that they get.
     async fn restarted<const N: usize>(self, dir: &Path, viewers: [u8; N]) -> [ServerMessage; N] {
+        self.restarted_after(dir, viewers, || {}).await
+    }
+
+    /// The same, with a `change` while no server runs.
+    async fn restarted_after<const N: usize>(
+        self,
+        dir: &Path,
+        viewers: [u8; N],
+        change: impl FnOnce(),
+    ) -> [ServerMessage; N] {
         let Self {
             server,
             client,
@@ -6333,6 +6343,7 @@ impl Front {
         } = self;
         drop(client);
         server.stop().await;
+        change();
         let mut pages = vec![];
         for viewer in viewers {
             let server = Server::start(dir, 99).await;
@@ -6949,21 +6960,22 @@ async fn a_root_reads_a_bound_field_after_a_restart() {
     .await;
 }
 
-// A `...note` in a pattern's result gives the exports of the other instance.
-#[tokio::test]
-async fn a_root_reads_what_an_instance_passes_on() {
-    each_case("text editor", |rooted, editing| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let mut front = Front::new(dir.path(), &front_page(editing), NOTE, rooted, false).await;
-        let source = r#"
+/// A `...note` in a pattern's result gives the exports of the other instance.
+const PASSING: &str = r#"
 import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
 export const Page = pattern(({note}:PatternState<{note:InstanceRef<{title:string}>}>)=>({
     ...note, own:"own"
 }));
 "#;
+
+#[tokio::test]
+async fn a_root_reads_what_an_instance_passes_on() {
+    each_case("text editor", |rooted, editing| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut front = Front::new(dir.path(), &front_page(editing), NOTE, rooted, false).await;
         let mut owner = front.server.connect(1).await;
         let place = front.spaces[0];
-        let lock = pattern(&mut owner, place, source, 30).await;
+        let lock = pattern(&mut owner, place, PASSING, 30).await;
         let note = [("note", Value::Ref(front.note.1))];
         let passing = instance(&mut owner, place, &lock, 31, &note).await;
         front.show(front.app, passing, 20).await;
@@ -7008,6 +7020,100 @@ async fn an_input_of_a_page_with_a_text_editor_reads_through_another_instance() 
     local.run_until(read).await;
 }
 
+// Everyone may know the instance on the page, but not the one that it passes on.
+#[tokio::test]
+async fn a_root_does_not_show_a_protected_instance_that_another_one_passes_on() {
+    each_case("text editor", |rooted, editing| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let source = guarded(front_page(editing));
+        let mut front = Front::new(dir.path(), &source, NOTE, rooted, false).await;
+        let mut owner = front.server.connect(1).await;
+        let place = front.spaces[0];
+        let lock = pattern(&mut owner, place, PASSING, 30).await;
+        let note = front.note.1;
+        let passing = instance(&mut owner, place, &lock, 31, &[("note", Value::Ref(note))]).await;
+        drop(owner);
+        front.show(front.app, passing, 20).await;
+        shows(front.open(2).await, "first");
+        let protect = || {
+            let class = intern(dir.path(), place.0, alice());
+            let data = sharded_path(&dir.path().join("directory/data"), place.0);
+            let mut store = Store::open(data.join("space.sqlite")).unwrap();
+            let id = Id::from_bytes(note);
+            store.write(|w| w.label_instance(id, class)).unwrap();
+        };
+        for page in front.restarted_after(dir.path(), [1, 2], protect).await {
+            let page = shows(page, "gone");
+            assert_value(&page.rows, text("mine"));
+            for rows in [&page.rows, &page.support_rows] {
+                assert!(!contains_value(rows, text("first")));
+            }
+        }
+    })
+    .await;
+}
+
+// Collaborative text lives beside the rows.
+#[tokio::test]
+async fn a_root_reads_the_collaborative_text_of_an_instance_after_a_restart() {
+    let note = r#"
+import {pattern,type Default,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
+type State = {title:string;body:Default<Text,"written">};
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.title+" "+s.body, [UI]:<cf-code-editor $value={s.body}/>
+}));
+"#;
+    each_case("text editor", |rooted, editing| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut front = Front::new(dir.path(), &front_page(editing), note, rooted, false).await;
+        front.show_note(20).await;
+        shows(front.open(2).await, "first written");
+        for page in front.restarted(dir.path(), [1, 2]).await {
+            shows(page, "first written");
+        }
+    })
+    .await;
+}
+
+// The server evaluates a page only if the page shows a value of another
+// instance. A pattern that a handler makes is no part of the page.
+#[tokio::test]
+async fn a_root_keeps_its_rows_unless_it_shows_a_value_of_another_instance() {
+    let reads = FRONT
+        .replace("{handler,", "{handler,type Default,")
+        .replace(
+            "type State = {",
+            "type State = {unused:Default<string,\"unseen\">,",
+        );
+    let plain = reads.replace("<p>{s.shown.title}</p>", "<p>shown</p>");
+    let makes = plain
+        .replace(
+            "export const Page",
+            r#"export const Note = pattern((s:PatternState<{name:string;shown?:InstanceRef<Titled>}>)=>({
+    title:s.name, [UI]:<b>{s.shown === undefined ? s.name : s.shown.title}</b>
+}));
+const make = handler<{title:string},{made?:InstanceRef<Titled>}>(({title},s)=>{
+    const note:InstanceRef<Titled> = Note({name:title});
+    s.made = note;
+});
+const NewNote = pattern((s:PatternState<{made?:InstanceRef<Titled>}>)=>({make:make(s),[UI]:<b>new</b>}));
+export const Page"#,
+        )
+        .replace("<p>Hello you</p>", "<NewNote made={s.shown}/>");
+    for (source, evaluated) in [(plain, false), (makes, false), (reads, true)] {
+        let local = tokio::task::LocalSet::new();
+        let read = async {
+            let dir = tempfile::tempdir().unwrap();
+            let front = Front::new(dir.path(), &source, NOTE, true, false).await;
+            let (_, first) = front.read(1).await;
+            let kept = [&first.rows, &first.support_rows];
+            let kept = kept.iter().any(|rows| contains_value(rows, text("unseen")));
+            assert_eq!(kept, !evaluated, "{source}");
+        };
+        local.run_until(read).await;
+    }
+}
+
 // Each note's title reads the titles of other notes, and all of them lead back to
 // every note.
 #[tokio::test]
@@ -7050,10 +7156,8 @@ export const Page = pattern((s:PatternState<State>)=>({title:s.title+PARTS, link
             let args = serde_json::Value::Object(args.collect());
             front.call(notes[n], "link", args, 100 + n as u8).await;
         }
-        let start = std::time::Instant::now();
         let page = shows(front.open(2).await, "first and and and and and");
         assert_value(&page.rows, text("mine"));
-        eprintln!("EXPLORE opened in {:?}", start.elapsed());
     };
     local.run_until(read).await;
 }

@@ -1405,7 +1405,8 @@ fn loads_alone(plan: &ExecutablePlan, relation: RelationId, input: bool) -> bool
 impl projection::Read<'_> {
     /// Whether the existence of an instance has a label of its own.
     fn protected(&self, id: Id) -> HostResult<bool> {
-        Ok(self.store.read(|s| s.instance_label(id))?.is_some())
+        let class = self.store.read(|s| s.instance_label(id))?;
+        Ok(class.is_some_and(|class| class != 0))
     }
 
     /// Projects the exports of the instances whose handles the world holds.
