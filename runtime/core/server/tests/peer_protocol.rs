@@ -34,7 +34,7 @@ use commonfabric_core_ir::{
 use commonfabric_core_server::{
     HostResult,
     auth::{Auth, did},
-    directory::{CreationPolicy, remote::RemoteView},
+    directory::{CreationPolicy, remote::RemoteView, sharded_path},
     http::serve_directory,
     interconnect::{
         self, GateRefusal, GateTable, Interconnect, InterconnectGate, SessionBinding,
@@ -328,7 +328,15 @@ impl Host {
     /// Serves at `authority` in place of the listen address, and reads other
     /// servers through `remote`.
     async fn start_with(authority: Option<&str>, remote: Option<Arc<dyn RemoteView>>) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::start_in(tempfile::tempdir().unwrap(), authority, remote).await
+    }
+
+    /// Serves the spaces that `dir` holds.
+    async fn start_in(
+        dir: tempfile::TempDir,
+        authority: Option<&str>,
+        remote: Option<Arc<dyn RemoteView>>,
+    ) -> Self {
         let public = dir.path().join("public");
         std::fs::create_dir_all(&public).unwrap();
         let gate = Arc::new(Gate::default());
@@ -390,9 +398,11 @@ impl Host {
         }
     }
 
-    async fn stop(self) {
+    /// Stops the server, and returns the directory that holds its spaces.
+    async fn stop(self) -> tempfile::TempDir {
         self.stop.send(()).unwrap();
         timeout(LIMIT, self.task).await.unwrap().unwrap().unwrap();
+        self.dir
     }
 
     async fn client(&self, n: u8) -> Client {
@@ -1319,6 +1329,29 @@ async fn a_stopping_server_closes_its_streams() {
     peer.ended(EndReason::Closing).await;
     let (reader, writer) = tokio::io::split(tokio::io::duplex(1).0);
     assert!(peers.accept(reader, writer).await.is_err());
+}
+
+/// The reader is not told that it may not read the space, so it keeps what it
+/// shows and asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_space_that_cannot_be_opened_is_unavailable_and_not_refused() {
+    let host = Host::start().await;
+    let mut owner = host.client(OWNER).await;
+    let profile = host.install(&mut owner, 10, PROFILE).await;
+    drop(owner);
+    let dir = host.stop().await;
+    let data = dir.path().canonicalize().unwrap().join("directory/data");
+    let file = sharded_path(&data, profile.space()).join("space.sqlite");
+    let aside = file.with_extension("aside");
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir(&file).unwrap();
+
+    let host = Host::start_in(dir, None, None).await;
+    host.gate.open(profile.name(), 1);
+    let mut peer = host.open(OWNER, profile.space()).await;
+    peer.watch(1, &profile, ["name"]).await;
+    peer.ended(EndReason::Closing).await;
+    host.stop().await;
 }
 
 /// One watch reads the exports that one plan declares.
