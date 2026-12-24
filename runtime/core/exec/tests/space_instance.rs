@@ -631,9 +631,10 @@ fn reject_invalid_reviews(surface_kind: ReviewSurface) {
     drop(s);
     let mut s = dir.open();
     check(&mut s);
-    for (verb, fresh) in &outstanding {
+    // One millisecond before the signed time, and at the end of the claim.
+    for ((verb, fresh), now) in outstanding.iter().zip([110, 120].into_iter().cycle()) {
         s.reviews()
-            .verify_and_consume_evidence(&Crypto, session(A), *verb, digest, Some(fresh), 120)
+            .verify_and_consume_evidence(&Crypto, session(A), *verb, digest, Some(fresh), now)
             .unwrap();
     }
     let reject_replay = |s: &mut SpaceInstance| {
