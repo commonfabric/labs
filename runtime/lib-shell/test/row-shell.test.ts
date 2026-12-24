@@ -59,6 +59,7 @@ import {
   interfaceView,
   type RecoveryPeer,
   RowSession,
+  ServerUnavailable,
   signGenesis,
   type UnconfirmedAction,
 } from "../src/row/mod.ts";
@@ -721,6 +722,32 @@ describe("Compiled-row shell", () => {
     expect(connection.welcome.principal).toBe(device.principal);
     deliver({ kind: "closing", reason: "authority" });
     expect(ended).toEqual(["authority"]);
+    expect(socket.readyState).toBe(WebSocket.CLOSED);
+  });
+
+  it("leaves a refusal of an unavailable server to the caller (CONN-11)", async () => {
+    const { server, device, socket, listening, deliver } = await handshake();
+    const ended: string[] = [];
+    const opening = connectDevice(
+      server,
+      device,
+      device.principal,
+      (message) => {
+        ended.push(message.reason);
+        return Promise.resolve();
+      },
+    );
+    await listening;
+    deliver({
+      kind: "refused",
+      reason: "unavailable",
+      features: [],
+      retryAfterMs: 1000,
+    });
+    const error = await opening.catch((error) => error);
+    expect(error).toBeInstanceOf(ServerUnavailable);
+    expect(error.retryAfterMs).toBe(1000);
+    expect(ended).toEqual([]);
     expect(socket.readyState).toBe(WebSocket.CLOSED);
   });
 

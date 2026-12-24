@@ -16,6 +16,7 @@ import {
   RowUnavailable,
   signingKeyFromRecoveryPhrase,
   signingKeyFromSeed,
+  whenAvailable,
 } from "@commonfabric/lib-shell/row";
 
 import {
@@ -320,12 +321,14 @@ export async function openEnrolledConnection(
   const establishHome = options.establish ?? registerHome;
   let connection: DeviceConnection | undefined;
   const connect = () =>
-    openDevice(
-      server,
-      candidate,
-      candidate.principal,
-      (message) => options.end?.(message) ?? Promise.resolve(),
-      options.firstView,
+    whenAvailable(() =>
+      openDevice(
+        server,
+        candidate,
+        candidate.principal,
+        (message) => options.end?.(message) ?? Promise.resolve(),
+        options.firstView,
+      )
     );
   const establishAndReconnect = async () => {
     connection?.socket.close();

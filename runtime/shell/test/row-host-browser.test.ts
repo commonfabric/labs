@@ -230,6 +230,9 @@ interface Network {
 
   /** Called for each socket that closed for that reason. */
   onRefused?: () => void;
+
+  /** The number of next sockets that the server refuses as unavailable. */
+  unavailable: number;
 }
 
 /** One session socket of the page, as its route saw it. */
@@ -260,6 +263,17 @@ async function routeSessions(page: Page, server: string, network: Network) {
     if (network.down) {
       route.close();
       network.onRefused?.();
+      return;
+    }
+    if (network.unavailable) {
+      network.unavailable--;
+      route.send(Buffer.from(encodeControl({
+        kind: "refused",
+        reason: "unavailable",
+        features: [],
+        retryAfterMs: 100,
+      })));
+      route.close();
       return;
     }
     const upstream = route.connectToServer();
@@ -373,7 +387,7 @@ async function drive(page: Page) {
         }
         listed.publish(build, deployment, served);
         unlisted.publish(build, deployment, served);
-        const network: Network = { down: false };
+        const network: Network = { down: false, unavailable: 0 };
         const sessions = await routeSessions(page, deployment.url, network);
         const ready = () =>
           page.locator("body[data-ready=true]").waitFor({ state: "attached" });
@@ -437,7 +451,10 @@ async function drive(page: Page) {
             [first, owner.did],
           ),
         ).toEqual([owner.did, did, expect.any(String)]);
+        // An unavailable server delays a mount and does not end it.
+        network.unavailable = 2;
         await mount("first");
+        expect(network.unavailable).toBe(0);
         await mount("second");
         await both(1);
         expect(sessions.map((s) => s.kind)).toEqual(["engine", "engine"]);
@@ -531,8 +548,10 @@ async function drive(page: Page) {
           })));
           session.page.close();
         }
+        network.unavailable = 3;
         await counter("first", 4).click();
         await kept(5);
+        expect(network.unavailable).toBe(0);
         expect(await page.evaluate(() => host.errors)).toEqual([]);
 
         // After a reload the page restores the renewed device.

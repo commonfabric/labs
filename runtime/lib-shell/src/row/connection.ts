@@ -39,7 +39,19 @@ import { describeSettled, invokeSettled, resolveSettled } from "./settle.ts";
 /** The transport closed before the server accepted or refused the device. */
 export class DeviceHandshakeInterrupted extends Error {}
 
-/** Starts control handling before the first challenge and keeps it through renewal. */
+/** The server cannot open a session now, and may say how long to wait. */
+export class ServerUnavailable extends DeviceHandshakeInterrupted {
+  /** Constructs an instance with the wait in milliseconds, where one is given. */
+  constructor(readonly retryAfterMs?: number) {
+    super("Server unavailable");
+  }
+}
+
+/**
+ * Starts control handling before the first challenge and keeps it through
+ * renewal. `end` receives what ended the session, except a refusal because the
+ * server is unavailable, which rejects with `ServerUnavailable`.
+ */
 export async function connectDevice(
   deployment: Deployment,
   device: DeviceIdentity,
@@ -73,6 +85,10 @@ export async function connectDevice(
       if (message.kind === "closing" || message.kind === "refused") {
         ending = true;
         socket.close();
+        if (message.kind === "refused" && message.reason === "unavailable") {
+          ready.reject(new ServerUnavailable(message.retryAfterMs));
+          return;
+        }
         end(message).then(
           () =>
             ready.reject(new Error("Session ended (" + message.reason + ")")),

@@ -9,6 +9,7 @@ import { didFromDigest } from "@commonfabric/lib-shell/row";
 
 import {
   decodeServerMessage,
+  encodeControl,
   FrameReader,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -429,6 +430,52 @@ describe("directory instances", { ignore: unavailable }, () => {
         expect(await kept.count()).toBe(1);
         await page.reload();
         await page.locator('p:text-is("Bread")').waitFor();
+      },
+    );
+  });
+  it("waits while the server is unavailable, when it opens and when it returns (T-CONN-5)", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page) => {
+        const draft = page.locator("cf-input input");
+        await draft.waitFor();
+        const sockets: WebSocketRoute[] = [];
+        let refusals = 2;
+        let refused = 0;
+        await page.routeWebSocket(/\/ws$/, (route) => {
+          if (!refusals) {
+            route.connectToServer();
+            sockets.push(route);
+            return;
+          }
+          refusals--;
+          refused++;
+          route.send(Buffer.from(encodeControl({
+            kind: "refused",
+            reason: "unavailable",
+            features: [],
+            retryAfterMs: 300,
+          })));
+          route.close();
+        });
+        await page.reload();
+        const busy = page.getByText("The server is busy. Trying again…");
+        await busy.waitFor();
+        await draft.waitFor();
+        expect(refused).toBe(2);
+        expect(await busy.count()).toBe(0);
+
+        await draft.pressSequentially("Milk");
+        const shown = page.locator('span:text-is("Milk")');
+        await shown.waitFor();
+        await shown.evaluate((span) => span.dataset.drawn = "once");
+        refusals = 2;
+        for (const socket of sockets.splice(0)) socket.close();
+        await page.getByText("Connection interrupted.").waitFor();
+        await page.getByRole("button", { name: "Save draft" }).click();
+        await page.locator('p:text-is("Milk")').waitFor();
+        expect(refused).toBe(4);
+        expect(await page.locator("span[data-drawn=once]").count()).toBe(1);
       },
     );
   });

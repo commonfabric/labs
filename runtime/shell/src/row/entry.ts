@@ -16,6 +16,7 @@ import {
   type RowSession,
   spaceDigest,
   verifiedBuild,
+  whenAvailable,
 } from "@commonfabric/lib-shell/row";
 import { newestBuild, type SignedDescription } from "@commonfabric/client";
 import { parseAddressStrict } from "@commonfabric/client/address";
@@ -221,9 +222,6 @@ async function browserRuntime(
   let stopped = false;
   let ending = false;
   let restartDelay: number | undefined;
-  // An unavailable server is no end while the page tries again. Attempts can
-  // overlap when a new connection closes at once.
-  const recovering = new Set<symbol>();
   const backoff = new Backoff();
   const statementKey = "cf.row.delegation." + server.identity;
   const statements = binaryRecords();
@@ -248,13 +246,29 @@ async function browserRuntime(
     end,
     requestedPersona ? undefined : firstView,
   );
+  /** Opens a session, and says so while it waits for the server. */
+  const open = async (as: typeof rootDevice, did: string, address?: string) => {
+    const notice = element("output", "The server is busy. Trying again…");
+    try {
+      return await whenAvailable(
+        () => connectDevice(server, as, did, end, address),
+        () => !stopped && !ending,
+        () => {
+          // A page that is drawn already says that it reconnects.
+          if (!panels) document.body.append(notice);
+        },
+      );
+    } finally {
+      notice.remove();
+    }
+  };
   let initial = enrolled;
   const connectRoot = (did: string, address?: string) => {
     const linked = initial;
     initial = undefined;
     return linked?.socket.readyState === WebSocket.OPEN
       ? Promise.resolve(linked)
-      : connectDevice(server, rootDevice, did, end, address);
+      : open(rootDevice, did, address);
   };
   let device = rootDevice;
   if (requestedPersona && requestedPersona !== rootDevice.principal) {
@@ -341,10 +355,6 @@ async function browserRuntime(
   }
   async function end(message: EndSession) {
     if (ending || stopped) return;
-    if (recovering.size && message.reason === "unavailable") {
-      restartDelay = message.retryAfterMs;
-      throw new DeviceHandshakeInterrupted("Server unavailable");
-    }
     if (!session) {
       // Initial enrollment can require an update before a principal or
       // journal has been selected. No pending actions have been opened yet.
@@ -406,14 +416,12 @@ async function browserRuntime(
     // A restart can end every session on a connection. Retire the whole
     // group before the remaining close notices can start another recovery.
     const previous = primary;
-    const attempt = Symbol();
     while (!stopped && !ending) {
       retire();
-      const delay = Math.max(backoff.next(), restartDelay ?? 0);
+      const delay = backoff.next(restartDelay);
       restartDelay = undefined;
       await server.channels?.refresh(delay);
       if (stopped || ending) return;
-      recovering.add(attempt);
       try {
         if (!await moveViews()) await session.boot();
         return;
@@ -424,8 +432,6 @@ async function browserRuntime(
         ) {
           throw error;
         }
-      } finally {
-        recovering.delete(attempt);
       }
     }
   }
@@ -436,7 +442,7 @@ async function browserRuntime(
       const address = movable() ? undefined : firstView(device);
       return device === rootDevice
         ? connectRoot(did, address)
-        : connectDevice(server, device, did, end, address);
+        : open(device, did, address);
     },
     () => stopped || ending,
   );

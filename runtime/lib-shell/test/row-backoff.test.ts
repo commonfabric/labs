@@ -2,12 +2,13 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { Backoff } from "../src/row/backoff.ts";
+import { Backoff, whenAvailable } from "../src/row/backoff.ts";
+import { ServerUnavailable } from "../src/row/connection.ts";
 
 describe("Backoff", () => {
   it("waits longer before each attempt of a series and starts over later", () => {
     let now = 0;
-    const backoff = new Backoff(() => now);
+    const backoff = new Backoff(() => now, () => 0);
     const attempt = () => {
       const delay = backoff.next();
       now += delay;
@@ -21,5 +22,66 @@ describe("Backoff", () => {
     expect(attempt()).toBe(10_000);
     now += 30_000;
     expect(attempt()).toBe(0);
+  });
+
+  it("waits at least as long as the server asked, and longer each time", () => {
+    const backoff = new Backoff(() => 0, () => 0);
+    expect([1000, 1000, 5000, 0].map((least) => backoff.next(least)))
+      .toEqual([1000, 2000, 5000, 10_000]);
+  });
+
+  it("adds up to half of an interval at random", () => {
+    for (const [random, wait] of [[0, 1000], [0.5, 1250], [0.998, 1499]]) {
+      expect(new Backoff(() => 0, () => random).next(1000)).toBe(wait);
+    }
+  });
+});
+
+describe("whenAvailable()", () => {
+  it("opens again while the server is unavailable (CONN-11)", async () => {
+    const refusals = [0, undefined];
+    let waits = 0;
+    const opened = await whenAvailable(
+      () =>
+        refusals.length
+          ? Promise.reject(new ServerUnavailable(refusals.shift()))
+          : Promise.resolve("open"),
+      undefined,
+      () => waits++,
+    );
+    expect(opened).toBe("open");
+    expect(waits).toBe(2);
+  });
+
+  it("does not try again after another failure, or when it is not wanted", async () => {
+    for (
+      const [error, wanted] of [
+        [new Error("Refused"), true],
+        [new ServerUnavailable(0), false],
+      ] as const
+    ) {
+      let attempts = 0;
+      const opening = whenAvailable(() => {
+        attempts++;
+        return Promise.reject(error);
+      }, () => wanted);
+      await expect(opening).rejects.toBe(error);
+      expect(attempts).toBe(1);
+    }
+  });
+
+  it("stops when it is no longer wanted after a wait", async () => {
+    let attempts = 0;
+    const opening = whenAvailable(
+      () => {
+        attempts++;
+        return Promise.reject(new ServerUnavailable(0));
+      },
+      () => attempts < 1 || !waited,
+      () => waited = true,
+    );
+    let waited = false;
+    await expect(opening).rejects.toThrow("Server unavailable");
+    expect(attempts).toBe(1);
   });
 });
