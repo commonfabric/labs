@@ -3456,6 +3456,7 @@ const sign=handler<void,State>((_,s)=>{s.last="view";});
 export const Page=pattern((s:PatternState<State>)=>({
     last:s.last, sign:sign(s),
     [UI]:<section data-ui-pattern="Board" data-ui-event-integrity="Board">
+        <p>{s.last}</p>
         <button data-ui-action="Sign" discloses={[s.last]} onClick={sign(s)}>Sign</button>
     </section>
 }));

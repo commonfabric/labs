@@ -205,7 +205,7 @@ async fn exercise(kind: Call) {
     let receipt = call(&mut sender, parent, 42, child_id).await;
     if kind == Call::Unreviewed {
         assert!(
-            matches!(&receipt, Outcome::Refused { reason } if reason.class() == outcome::ReasonClass::Evidence),
+            matches!(&receipt, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence),
             "{receipt:?}"
         );
     } else if kind == Call::Unproved {
