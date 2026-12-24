@@ -411,12 +411,66 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     await press.wait(200);
     await press.click(row);
     await press.expect({});
-    await press.wait(200);
-    await page.locator(row).press("Enter");
-    await press.expect({});
+    // A key after a click is not the second half of a double press.
+    for (const result of [changed, {}]) {
+      await press.wait(100);
+      await page.locator(row).press("Enter");
+      await press.expect(result);
+    }
     await press.wait(SETTLED);
     await page.locator(row).press("Enter");
     await press.expect({ pressed: ["share Share"] });
+  },
+
+  async "a fast press on another control that has just changed"(press) {
+    await press.wait(SETTLED);
+    await press.click(labeled);
+    await press.expect({ pressed: ["to Ana"] });
+    await press.apply([setHole(1, 0, "Send 900 euros")]);
+    await press.wait(200);
+    await press.click(share);
+    await press.expect(changed);
+  },
+
+  async "a list that fades out over the control"(press, page) {
+    await page.locator("section").evaluate((section) => {
+      const list = document.createElement("cf-vscroll");
+      list.setAttribute("fade-edges", "");
+      list.style.cssText = "display:block;height:200px";
+      section.before(list);
+      const space = document.createElement("div");
+      space.style.height = "900px";
+      list.append(section, space);
+    });
+    /** Scrolls the control to a distance from the edge that fades out. */
+    const scroll = async (distance: number) => {
+      await page.locator("cf-vscroll").evaluate(async (list, wanted) => {
+        const [share, distance] = wanted;
+        const inner = list.shadowRoot!.querySelector(".scroll-container")!;
+        const at = document.querySelector(share as string)!;
+        const scrolled = new Promise((resolve) =>
+          inner.addEventListener("scroll", resolve, { once: true })
+        );
+        inner.scrollTop += at.getBoundingClientRect().top -
+          list.getBoundingClientRect().top - (distance as number);
+        await scrolled;
+      }, [share, distance] as const);
+      await press.wait(SETTLED);
+      await page.locator("cf-vscroll").evaluate((list) => {
+        const wrapper = list.shadowRoot!.querySelector(".scroll-wrapper")!;
+        for (const fade of wrapper.getAnimations({ subtree: true })) {
+          fade.finish();
+        }
+      });
+    };
+    await press.wait(SETTLED);
+    await scroll(0);
+    await press.click(share);
+    await press.expect(covered);
+    // The text above the button, which it discloses too, is in the fade.
+    await scroll(40);
+    await press.click(share);
+    await press.expect(sent);
   },
 
   async "text that the person typed just now"(press, page) {
@@ -452,6 +506,26 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
       );
       for (const animation of section.getAnimations()) animation.finish();
       return ended.then(() => undefined);
+    });
+    await press.wait(100);
+    await page.locator(share).press("Enter");
+    await press.expect(changed);
+    await press.wait(SETTLED);
+    await page.locator(share).press("Enter");
+    await press.expect(sent);
+    // A canceled transition jumps to its end.
+    await press.wait(SETTLED);
+    await page.locator("section").evaluate(async (section) => {
+      const { style } = section as HTMLElement;
+      style.opacity = "0.5";
+      void getComputedStyle(section).opacity;
+      const canceled = new Promise((resolve) =>
+        section.addEventListener("transitioncancel", resolve, { once: true })
+      );
+      style.transition = "none";
+      style.opacity = "1";
+      void getComputedStyle(section).opacity;
+      await canceled;
     });
     await press.wait(100);
     await page.locator(share).press("Enter");

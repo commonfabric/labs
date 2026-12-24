@@ -80,6 +80,9 @@ const SETTLED = 500;
 /** A state of the page that lasted less, in milliseconds, is not kept. */
 const NOTICED = 100;
 
+/** How far apart, in pixels, the two halves of a double press can be. */
+const DOUBLE_REACH = 24;
+
 const events = ["pointerdown", "pointercancel", "click", "keydown", "keyup"];
 
 /** Keys with which a person moves the page or the focus. */
@@ -92,6 +95,9 @@ const TYPED_KEPT = 32;
 /** The parts of a component that a person presses, or types into. */
 const PRESSED =
   "button, cf-button, [role=button], input, textarea, [contenteditable]";
+
+/** How a transition ends. A canceled one jumps to its last state. */
+const transitionEnds = ["transitionend", "transitioncancel"];
 
 const moving = { capture: true, passive: true };
 
@@ -117,7 +123,7 @@ export class ReviewPresses {
   #typed: string[] = [];
   #past: Past[] = [];
   #movedAt = -Infinity;
-  #pressedAt = -Infinity;
+  #pressed?: { time: number; pointer?: PointerEvent };
 
   /** A component can forward a trusted activation during keydown itself. */
   activated() {
@@ -134,7 +140,9 @@ export class ReviewPresses {
     for (const type of ["wheel", "touchmove"]) {
       root.addEventListener(type, this.#moved, moving);
     }
-    root.addEventListener("transitionend", this.#transitioned, true);
+    for (const type of transitionEnds) {
+      root.addEventListener(type, this.#transitioned, true);
+    }
     root.addEventListener("input", this.#type, true);
     globalThis.addEventListener("resize", this.#moved);
   }
@@ -221,7 +229,9 @@ export class ReviewPresses {
     for (const type of ["wheel", "touchmove"]) {
       this.#root.removeEventListener(type, this.#moved, true);
     }
-    this.#root.removeEventListener("transitionend", this.#transitioned, true);
+    for (const type of transitionEnds) {
+      this.#root.removeEventListener(type, this.#transitioned, true);
+    }
     this.#root.removeEventListener("input", this.#type, true);
     globalThis.removeEventListener("resize", this.#moved);
     this.#past = [];
@@ -290,7 +300,7 @@ export class ReviewPresses {
   }
 
   /** The button or the field in the control that takes the press. */
-  #pressed({ element, eventType }: Control, event: Event) {
+  #target({ element, eventType }: Control, event: Event) {
     if (eventType === "click") return element;
     for (const at of event.composedPath()) {
       if (at === element) break;
@@ -303,7 +313,7 @@ export class ReviewPresses {
     if (!this.#isSettled(control, event)) return "changed";
     return unseen({
       control: control.element,
-      pressed: this.#pressed(control, event),
+      pressed: this.#target(control, event),
       values: control.disclosed().nodes,
     });
   }
@@ -335,13 +345,30 @@ export class ReviewPresses {
     }
   }
 
+  /** Whether the press follows another one at once and at the same place. */
+  #isRepeated(event: Event) {
+    const last = this.#pressed;
+    const time = performance.now();
+    const pointer =
+      event instanceof PointerEvent && event.type === "pointerdown"
+        ? event
+        : undefined;
+    this.#pressed = { time, pointer };
+    if (
+      !last || time - last.time >= SETTLED || last.time < this.#movedAt
+    ) return false;
+    if (!pointer || !last.pointer) return pointer === last.pointer;
+    return Math.hypot(
+      pointer.clientX - last.pointer.clientX,
+      pointer.clientY - last.pointer.clientY,
+    ) <= DOUBLE_REACH;
+  }
+
   #begin(event: Event): Press | undefined {
     const control = this.#control(event);
     const unchanged = control?.capture();
     if (!control || !unchanged) return;
-    const now = performance.now();
-    const repeated = now - this.#pressedAt < SETTLED;
-    this.#pressedAt = now;
+    const repeated = this.#isRepeated(event);
     const problem = this.#problem(control, event);
     return { control, unchanged, stale: false, problem, repeated };
   }
@@ -360,7 +387,7 @@ export class ReviewPresses {
     event.preventDefault();
     event.stopImmediatePropagation();
     if (reason === "away") {
-      this.#pressed(control, event).scrollIntoView({ block: "nearest" });
+      this.#target(control, event).scrollIntoView({ block: "nearest" });
       // The page can scroll only so far. Then the rest is cut off.
       if (this.#problem(control, event) === "away") reason = "covered";
     }

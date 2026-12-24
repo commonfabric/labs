@@ -1721,10 +1721,11 @@ press. A deployment can require independent
 
 A press counts only if the person could see the text of the control and every
 value in `discloses`. The page ignores a press on something covered,
-transparent, cut off or smaller than 8 pixels, and says so. If the control is
-scrolled out of view, the page scrolls to it and asks for another press. A
-disclosed value outside of the control may be scrolled away. After a disclosed
-value changes, a press counts again after half a second. Do not disclose a value
+transparent or cut off, or on text less than 8 pixels high, and says so. If the
+control is scrolled out of view, the page scrolls to it and asks for another
+press. A disclosed value outside of the control may be scrolled away. A change
+of a disclosed value cancels a press that has begun, and a new press counts half
+a second later. Text that the person has just typed needs no such wait. Do not disclose a value
 that changes all the time, and do not place a sticky header or a badge over a
 disclosed value. Text that is not disclosed, such as a count of votes, can change
 at any time.

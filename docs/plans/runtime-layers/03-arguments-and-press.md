@@ -53,7 +53,8 @@ server's own, and refuses a session that acts for somebody. `review_action`
 (`server/src/directory/application/windows.rs`) evaluates the view again, and
 the server's `captures` replace the sent arguments. A press on "Post" with a
 private draft is therefore refused today: the evidence is valid, and nothing
-releases. Nothing checks that the person could see the control.
+releases. The browser counts a press only if the person could see the control and
+what it discloses (CLIENT-65).
 
 **Four rules compensate:**
 

@@ -109,15 +109,32 @@ export function colorOpacity(color: string) {
   return match[1].endsWith("%") ? parseFloat(match[1]) / 100 : +match[1];
 }
 
+/** A gradient from one side to the other, as a list fades out at its edge. */
+const FADE =
+  /^linear-gradient\((?:to (top|bottom|left|right), )?([a-z]+\([^()]*\)), ([a-z]+\([^()]*\))\)$/;
+
 /**
- * The least opacity of a computed background image. Only components have one,
- * such as the gradient with which a list fades out at its edge.
+ * The opacity of a computed background image at a point of its box. Only
+ * components have one. Anything but a plain fade counts with its most opaque
+ * color.
  */
-function imageOpacity(image: string) {
+function imageOpacity(image: string, box: Box, x: number, y: number) {
   if (image === "none") return 0;
-  if (image.includes("url(")) return 1;
-  const colors = image.match(/[a-z]+\([^()]*\)/g) ?? [];
-  return colors.reduce((least, one) => Math.min(least, colorOpacity(one)), 1);
+  const fade = FADE.exec(image);
+  if (!fade) {
+    const colors = image.match(/[a-z]+\([^()]*\)/g);
+    if (image.includes("url(") || !colors) return 1;
+    return colors.reduce((most, one) => Math.max(most, colorOpacity(one)), 0);
+  }
+  const across = (x - box.left) / (box.right - box.left);
+  const down = (y - box.top) / (box.bottom - box.top);
+  const way = {
+    top: 1 - down,
+    bottom: down,
+    left: 1 - across,
+    right: across,
+  }[fade[1] ?? "bottom"]!;
+  return colorOpacity(fade[2]) * (1 - way) + colorOpacity(fade[3]) * way;
 }
 
 /** The opacity that an element has together with everything around it. */
@@ -228,6 +245,47 @@ function stack(tree: Tree, x: number, y: number) {
   return tree.elementsFromPoint(x, y).filter((at) => at.getRootNode() === tree);
 }
 
+/** What a component lays over its content with `::before` or `::after`. */
+interface Veil {
+  readonly box: Box;
+  readonly opacity: number;
+  readonly color: string;
+  readonly image: string;
+}
+
+function veils(element: Element): Veil[] {
+  if (getComputedStyle(element).position === "static") return [];
+  const inner = contentBox(element);
+  return ["::before", "::after"].flatMap((name) => {
+    const style = getComputedStyle(element, name);
+    if (
+      style.content === "none" || style.position !== "absolute" ||
+      !(Number(style.zIndex) > 0) || style.transform !== "none"
+    ) return [];
+    const left = inner.left + parseFloat(style.left);
+    const top = inner.top + parseFloat(style.top);
+    const right = left + parseFloat(style.width);
+    const bottom = top + parseFloat(style.height);
+    return [{
+      box: { left, top, right, bottom },
+      opacity: opacity(element) * Number(style.opacity),
+      color: style.backgroundColor,
+      image: style.backgroundImage,
+    }];
+  });
+}
+
+/** How much of what lies behind the veils shows at a point, from 0 to 1. */
+function throughVeils(over: readonly Veil[], x: number, y: number) {
+  let clear = 1;
+  for (const { box, opacity, color, image } of over) {
+    if (!contains(box, x, y)) continue;
+    clear *= 1 - opacity * colorOpacity(color);
+    clear *= 1 - opacity * imageOpacity(image, box, x, y);
+  }
+  return clear;
+}
+
 /** How much of what lies behind an element shows at a point, from 0 to 1. */
 function transparency(
   element: Element,
@@ -244,9 +302,14 @@ function transparency(
   if (element.matches(REPLACED)) return 1 - own;
   const style = getComputedStyle(element);
   let clear = 1 - own * colorOpacity(style.backgroundColor);
-  clear *= 1 - own * imageOpacity(style.backgroundImage);
+  const box = element.getBoundingClientRect();
+  clear *= 1 - own * imageOpacity(style.backgroundImage, box, x, y);
+  // Only the style sheet of a component adds content.
+  if (element.getRootNode() instanceof ShadowRoot) {
+    clear *= throughVeils(veils(element), x, y);
+  }
   if (!contains(contentBox(element), x, y)) {
-    const { left, right, top, bottom } = element.getBoundingClientRect();
+    const { left, right, top, bottom } = box;
     const near = [
       [x - left, style.borderLeftWidth, style.borderLeftColor],
       [right - x, style.borderRightWidth, style.borderRightColor],
@@ -426,9 +489,10 @@ function showsAt(
   x: number,
   y: number,
   cast: readonly Shadow[],
+  over: readonly Veil[],
 ) {
   const { at, within } = drawn;
-  let clear = 1;
+  let clear = throughVeils(over, x, y);
   // An element without a box of its own is not in the list. The one around
   // it is, and draws the text.
   let target: Element = at;
@@ -570,26 +634,36 @@ function withEveryElement<T>(test: () => T): T {
 interface Found {
   readonly part: Drawn;
   readonly result: "seen" | Unseen;
+
+  /** What the components around the part lay over it. */
+  readonly over: readonly Veil[];
 }
 
 /** Finds a part that has to be in view. */
 function findInView(part: Drawn): Found {
+  const over = [...drawnAncestors(part.at)].filter((outer) =>
+    outer.getRootNode() instanceof ShadowRoot &&
+    !(part.within && holds(part.within, outer))
+  ).flatMap(veils);
   const boxes = fitting(part.boxes);
   let result: Found["result"] = boxes.length ? "seen" : "away";
   for (const box of boxes) {
     const at = reach(part, box);
-    if (at === "covered") return { part, result: at };
+    if (at === "covered") return { part, result: at, over };
     if (at === "away") result = at;
   }
-  return { part: { ...part, boxes }, result };
+  return { part: { ...part, boxes }, result, over };
 }
 
-/** Finds a part that can also be scrolled out of view. */
+/**
+ * Finds a part that can also be scrolled out of view, or into the edge at
+ * which a list fades out.
+ */
 function findAnywhere(part: Drawn): Found {
   const places = part.boxes.map((box) => reach(part, box));
-  if (places.includes("covered")) return { part, result: "covered" };
+  if (places.includes("covered")) return { part, result: "covered", over: [] };
   const boxes = part.boxes.filter((_, index) => places[index] === "seen");
-  return { part: { ...part, boxes }, result: "seen" };
+  return { part: { ...part, boxes }, result: "seen", over: [] };
 }
 
 /**
@@ -622,10 +696,10 @@ export function unseen(confirmed: Confirmed): Unseen | undefined {
   return withEveryElement(() => {
     const cast = shadows(confirmed.control.getRootNode() as Tree);
     const limit = Math.max(8, POINTS / required.length);
-    const isClear = ({ part, result }: Found) => {
+    const isClear = ({ part, result, over }: Found) => {
       if (result !== "seen") return false;
       for (const [x, y] of grid(part.boxes, limit)) {
-        if (!showsAt(part, x, y, cast)) return false;
+        if (!showsAt(part, x, y, cast, over)) return false;
       }
       return true;
     };
