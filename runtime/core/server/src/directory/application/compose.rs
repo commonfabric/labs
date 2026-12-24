@@ -3447,12 +3447,26 @@ enum Check {
     /// The directory delivers the page if its reference is optional.
     Fenced {
         optional: bool,
+        middle: Middle,
     },
     /// A press while the space of the title is in use, or one that makes a rule
     /// of the page run.
     Press {
         rule: bool,
     },
+}
+
+/// What the page of a [`Check::Fenced`] refers to.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+enum Middle {
+    /// The closed space itself.
+    None,
+    /// An instance in a third space, whose title needs the one of the closed
+    /// space.
+    Bare,
+    /// As above, with another text for a title that is not available.
+    Fallback,
 }
 
 // The reader reaches the leaf through a page in a third space. Its last value
@@ -3506,7 +3520,20 @@ async fn a_page_follows_what_a_rule_of_another_space_changes() -> HostResult<()>
 #[tokio::test]
 async fn a_page_follows_a_space_that_was_closed_when_the_page_opened() -> HostResult<()> {
     for optional in [false, true] {
-        foreign_windows(RENAMED, Check::Fenced { optional }).await?;
+        let middle = Middle::Fallback;
+        foreign_windows(RENAMED, Check::Fenced { optional, middle }).await?;
+    }
+    Ok(())
+}
+
+/// The page shows its own text and a gap for the title (VIEW-79), and the title
+/// once the space opens again.
+#[tokio::test]
+async fn a_page_opens_without_the_title_of_a_closed_space() -> HostResult<()> {
+    for middle in [Middle::None, Middle::Bare] {
+        for optional in [false, true] {
+            foreign_windows(RENAMED, Check::Fenced { optional, middle }).await?;
+        }
     }
     Ok(())
 }
@@ -4176,7 +4203,10 @@ export const Page=pattern((s:PatternState<State>)=>{
 });
 "#
                 }
-                Check::Fenced { .. } => {
+                Check::Fenced {
+                    middle: Middle::Fallback,
+                    ..
+                } => {
                     r#"
 import {pattern, isUnavailable, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
 export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
@@ -4197,16 +4227,24 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
         )
         .await?;
         let mut code = r#"
-import {pattern, type PatternState, type InstanceRef, UI} from "@commonfabric/pattern-language";
-export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
-    [UI]: <p>{s.card.title}</p>
+import {pattern, type Default, type PatternState, type InstanceRef, UI} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>; own:Default<string,"Own">}>)=>({
+    [UI]: <section><p>{s.own}</p><p>{s.card.title}</p></section>
 }));
 "#
         .to_string();
-        if matches!(check, Check::Fenced { optional: true }) {
+        if matches!(check, Check::Fenced { optional: true, .. }) {
             code = code.replace("{card:", "{card?:").replace("card.", "card?.");
         }
-        let (page, lock) = install_bound(&mut client, 40, &code, &between).await?;
+        let direct = matches!(
+            check,
+            Check::Fenced {
+                middle: Middle::None,
+                ..
+            }
+        );
+        let card = if direct { &note } else { &between };
+        let (page, lock) = install_bound(&mut client, 40, &code, card).await?;
         let Some(Entity::Row(instance)) = page.entity() else {
             panic!()
         };
@@ -4262,8 +4300,13 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             server.await??;
             return Ok(());
         }
-        if matches!(check, Check::Fenced { .. }) {
-            assert!(has_text(&first.rows, false, "Nothing here"));
+        if let Check::Fenced { middle, .. } = check {
+            assert!(has_text(&first.rows, false, "Own"));
+            if middle == Middle::Fallback {
+                assert!(has_text(&first.rows, false, "Nothing here"));
+            } else {
+                assert_eq!(reasons(&first.rows), [UnavailableReason::Syncing]);
+            }
             // Without a watcher the test would wait for a frame that never comes.
             drop(shared.turn(space(&page)?).await.unwrap());
             assert!(shared.watchers.lock().unwrap().contains_key(&leaf));
@@ -4273,7 +4316,8 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                     panic!("Expected the title")
                 };
                 let mut deltas = update.deltas.iter();
-                if deltas.any(|delta| has_text(&delta.delta, true, "Before here")) {
+                let title = if direct { "Before" } else { "Before here" };
+                if deltas.any(|delta| has_text(&delta.delta, true, title)) {
                     break;
                 }
             }
@@ -4493,6 +4537,18 @@ export const Book = pattern((s:PatternState<State>)=>({
             })
             .flat_map(|fields| fields.values().flatten())
             .any(|field| field.value.as_ref() == Some(&expected))
+    }
+
+    /// Why each value of the page that is not available is missing.
+    fn reasons(rows: &[u8]) -> Vec<UnavailableReason> {
+        use commonfabric_core_protocol::payload::{Edit, decode_projection};
+        let changes = decode_projection(rows, false).unwrap();
+        let updates = changes.values().flatten().filter_map(|edit| match edit {
+            Edit::Update { fields, .. } => Some(fields),
+            _ => None,
+        });
+        let fields = updates.flat_map(|fields| fields.values().flatten());
+        fields.filter_map(|field| field.reason).collect()
     }
 
     fn titles(reply: ServerMessage) -> Vec<String> {
