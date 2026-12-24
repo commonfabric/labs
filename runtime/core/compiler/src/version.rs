@@ -22,6 +22,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A derived value can read the start of a period with `time`.",
     "A function in a pattern body takes only the context values that it uses.",
     "A child cannot take a list whose rows have no fields and no `interface`.",
+    "What an instance shows has the scope of the field that holds the instance.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.
