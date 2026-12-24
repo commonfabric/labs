@@ -294,6 +294,11 @@ pub(crate) fn join(
     labels.join_ids(left, right).map_err(|_| Refusal::Refused)
 }
 
+/// Whether no label within a value restricts a reader. Its authors do not matter.
+pub(crate) fn is_public(value: &Datum, labels: &LabelDictionary) -> bool {
+    labels.is_public(&value.label) && value.children().all(|child| is_public(child, labels))
+}
+
 /// A read observes additional confidentiality without transforming the value.
 pub(crate) fn observe(
     labels: &mut LabelDictionary,
