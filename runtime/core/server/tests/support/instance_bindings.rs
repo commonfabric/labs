@@ -8345,6 +8345,8 @@ export const Page = pattern(({card}:PatternState<{card:InstanceRef<CONTRACT>}>)=
         .replace("CONTENT", content)
     };
     let (dir, server, mut owner, [near, _, far]) = three_spaces().await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, near, 10, grant).await;
     let lock = pattern(&mut owner, far, PASSED, 1).await;
     let distant = instance(&mut owner, far, &lock, 2, &[("title", text("first"))]).await;
     let first = pattern(&mut owner, near, &passing_on(true), 3).await;
@@ -8357,9 +8359,12 @@ export const Page = pattern(({card}:PatternState<{card:InstanceRef<CONTRACT>}>)=
         panic!("{saved:?}")
     };
     let lock = pattern(&mut owner, near, &page("{title:string}", "one"), 6).await;
+    // The owner may read the input, which leads into another space, so they cannot create
+    // this page.
+    let mut other = server.connect(2).await;
     let bound = [("card", Value::Ref(wrapper.1))];
-    instance(&mut owner, near, &lock, 7, &bound).await;
-    drop(owner);
+    instance(&mut other, near, &lock, 7, &bound).await;
+    drop((owner, other));
     server.stop().await;
 
     let refused = PlanHash(plan_hash);
