@@ -1272,8 +1272,7 @@ impl Live {
         {
             let class = match session {
                 Some(peer) => peer.missing_role(&self, required),
-                None if role.is_some_and(Role::can_read) => ReasonClass::Role(required),
-                None => ReasonClass::NotFound,
+                None => ReasonClass::missing_role(role, required),
             };
             return Ok((self, Delivered::refused(class)));
         }

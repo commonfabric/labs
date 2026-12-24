@@ -656,7 +656,8 @@ impl Branch {
                 .into_iter()
                 .map(|((relation, id), row)| log::capture(writer, relation, id, row, None))
                 .collect::<binding::Result<_>>()?;
-            let mut event = event.into_logged(overlay.commit_decision);
+            let decision = overlay.commit_decision;
+            let mut event = event.into_logged(decision.recorded().unwrap_or(decision));
             if let Some(proof) = signed {
                 event.signer_id = Some(crate::signers::intern(writer, &proof.key)?);
                 event.signature = Some(proof.signature);
@@ -800,7 +801,8 @@ impl binding::Writer<'_> {
         outcome: &EventOutcome,
     ) -> binding::Result<()> {
         self.record_space_change(|| {
-            crate::space::replay::Mutation::Merge(id, step, outcome.clone())
+            let recorded = outcome.recorded().unwrap_or_else(|| outcome.clone());
+            crate::space::replay::Mutation::Merge(id, step, recorded)
         });
         self.write_op(|db| {
             if db.execute(

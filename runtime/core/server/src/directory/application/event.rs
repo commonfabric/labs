@@ -750,14 +750,19 @@ impl Live {
         acting: Acting<'_>,
     ) -> Result<(), ReasonClass> {
         use crate::directory::system::REQUESTS;
-        if let Some(release) = self.application.supplied.proposals(hash)
-            && (acting.principal.0 != self.core.space_id()
-                || release.propose.is_none_or(|propose| {
-                    verb != propose
-                        && (!acting.role.is_some_and(Role::is_owner) || acting.delegated)
-                }))
-        {
-            return Err(ReasonClass::Unsupported(Unsupported::Proposal));
+        if let Some(release) = self.application.supplied.proposals(hash) {
+            if acting.principal.0 != self.core.space_id() || release.propose.is_none() {
+                return Err(ReasonClass::Unsupported(Unsupported::Proposal));
+            }
+            if release.propose != Some(verb) {
+                // An agent cannot press for its person.
+                if acting.delegated {
+                    return Err(ReasonClass::Evidence);
+                }
+                if !acting.role.is_some_and(Role::is_owner) {
+                    return Err(ReasonClass::SCOPE);
+                }
+            }
         }
         let admitted = match registry.harness_target(instance) {
             None => hash != REQUESTS.hash(),
@@ -2329,10 +2334,11 @@ fn verb_access(
         })
         .ok_or(ReasonClass::NotFound)?;
     if !crate::directory::follow::permits(core, &peer.verified, plan, verb) {
-        // A sender does not learn which verbs there are (DATA-61).
-        let reads = core
-            .and_then(|core| core.role(peer.session.principal))
-            .is_none_or(Role::can_read);
+        // Only a person who can read learns which verbs there are (DATA-61).
+        let reads = core.is_none_or(|core| {
+            core.role(peer.session.principal)
+                .is_some_and(Role::can_read)
+        });
         return Err(if reads {
             ReasonClass::SCOPE
         } else {
@@ -3109,7 +3115,8 @@ impl Execution<'_> {
                     return Err(ReasonClass::Role(Role::Writer));
                 }
                 if !live.core.admits_verb(actor, Some(required)) {
-                    return Err(ReasonClass::Role(required));
+                    let person = live.core.role(actor);
+                    return Err(ReasonClass::missing_role(person, required));
                 }
                 if plan.interface.trusted_actions.contains_key(&handler)
                     || plan.interface.reviewed_writers.contains(&handler)
@@ -5543,8 +5550,9 @@ impl super::Worker {
             return Err(ReasonClass::ENDED.into());
         }
         let needed = required.max(Role::Writer);
-        if role(store.members(), actor, false).is_none_or(|r| r < needed) {
-            return Err(ReasonClass::Role(needed).into());
+        let person = role(store.members(), actor, false);
+        if person.is_none_or(|role| role < needed) {
+            return Err(ReasonClass::missing_role(person, needed).into());
         }
         let time = self.sequencing.event_time(store)?;
         let key = crate::directory::branch::merge_key(branch, event);

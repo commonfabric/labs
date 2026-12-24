@@ -23,10 +23,7 @@ use commonfabric_core_store::{
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     members::{Role, Subject},
     outbox::{self, Egress, Outbox, OutboxResponse},
-    schema::{
-        BlobRef, Index, RelationKey, Value,
-        outcome::{ReasonClass, Unsupported},
-    },
+    schema::{BlobRef, Index, RelationKey, Value, outcome::ReasonClass},
     search,
     sequencer::{
         BatchLimits, BatchOptions, EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer,
@@ -1323,9 +1320,7 @@ fn a_branch_refuses_a_file_of_another_space() {
     assert!(branch.events()[0].outcome.applied());
     assert_eq!(
         branch.events()[1].outcome,
-        EventOutcome::Refused(RefusalReason::class(ReasonClass::Unsupported(
-            Unsupported::File
-        )))
+        EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
     );
 }
 

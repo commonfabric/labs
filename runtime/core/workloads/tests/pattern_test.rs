@@ -2691,7 +2691,7 @@ export const rules = test("rules", t => {
   return [
     ada.sends(app.makeCard, { title: "One" }),
     ada.sends(app.add, { name: "Two" }),
-    ada.sees(app.sent, [{ error: "policy" }]),
+    ada.sees(app.sent, [{ error: "unsupported" }]),
     ada.sees(app.titles, ["One"]),
   ];
 });"#;

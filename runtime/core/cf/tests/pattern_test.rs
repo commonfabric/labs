@@ -1862,7 +1862,7 @@ export const Card = pattern((s: PatternState<{ text: string }>) => ({
     fs::write(dir.path().join("card.tsx"), card).unwrap();
     let report = run(dir.path(), &["main.test.ts"], 1);
     assert!(report.contains("PASS fine"), "{report}");
-    let refused = "`once(send)` could not run because it was refused";
+    let refused = "`once(send)` could not run because it could not compute a value that it needs";
     assert!(report.contains(refused), "{report}");
 }
 

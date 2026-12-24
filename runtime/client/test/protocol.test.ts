@@ -154,7 +154,6 @@ describe("protocol", () => {
       "hops",
       "call-depth",
       "value-depth",
-      "delegation-lifetime",
     ]);
     for (const limit of limits) {
       const message = {

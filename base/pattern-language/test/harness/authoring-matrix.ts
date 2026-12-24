@@ -37,7 +37,7 @@ export const authoringMatrix: readonly AuthoringCase[] = [
       });
       `,
       `cyd.sends(app.send, { amount: 3 }), ada.sees(app.count, 5),
-      cyd.sends(app.set, { amount: 3 }).refused("policy"), ada.sees(app.count, 5)`,
+      cyd.sends(app.set, { amount: 3 }).refused("not-found"), ada.sees(app.count, 5)`,
       { inputs: "{ count: 2 }" },
     ),
   },

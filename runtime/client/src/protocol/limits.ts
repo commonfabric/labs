@@ -13,7 +13,6 @@ export const limits = [
   "hops",
   "call-depth",
   "value-depth",
-  "delegation-lifetime",
 ] as const;
 
 /** Explains a refused view, with the limit that the server names, if any. */

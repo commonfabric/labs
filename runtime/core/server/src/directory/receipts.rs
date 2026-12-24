@@ -745,12 +745,6 @@ impl Live {
             {
                 return Err(e.into());
             }
-            // The request itself states what passes the limit, so nothing has to
-            // be recorded.
-            Err(AdminError::Limit(limit, value)) => {
-                let reason = call::Reason::detailed(call::Detail::Limit { limit, value });
-                return Ok((Outcome::Rejected { reason }, previous));
-            }
             Err(e) => {
                 let class = match e {
                     // Nothing of the commit remains (STORE-83).
@@ -925,11 +919,13 @@ impl Live {
                 }
                 if m.handler == SpaceVerbId::RecordDelegation as u32 {
                     let link = Delegation::decode(bytes).map_err(|_| invalid)?;
-                    if let Some(limit) = peer.verified.exceeded(&link) {
-                        return Err(AdminError::Limit(call::Limit::DelegationLifetime, limit));
-                    }
                     if link.issuer.digest() != actor.0 || link.verify(time as u64).is_err() {
                         return Err(invalid.into());
+                    }
+                    // The lifetime has no reason of its own yet (change 1.1b in
+                    // docs/plans/runtime-layers/01-reasons.md).
+                    if !peer.verified.accepts(&link) {
+                        return Err(ReasonClass::Policy.into());
                     }
                     if self.core.store().delegation_recorded(actor, link.id)? {
                         return Err(ReasonClass::Guard.into());

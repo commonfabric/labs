@@ -28,7 +28,7 @@ use commonfabric_core_store::{
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     schema::{
         RelationKey, Value,
-        outcome::{Disposition, Limit, ReasonClass, Unsupported},
+        outcome::{Disposition, ReasonClass, Unsupported},
     },
     sequencer::{BatchLimits, DeriveHook, EventOverlay, QueuedEvent, RowId, Sequencer},
     signers::{self, SignedBy},
@@ -59,8 +59,6 @@ const REHEARSAL: &[u8] = b"CF/branch/save/1";
 #[derive(Debug)]
 pub enum AdminError {
     Refused(ReasonClass),
-    /// The request passes this limit, whose value follows.
-    Limit(Limit, u64),
     Save(SaveRefusal),
     Store(Error),
     History(history::Error),
@@ -2394,8 +2392,10 @@ impl SpaceInstance {
     }
 
     fn editable(&self, actor: PrincipalId, id: Id) -> Result<InstanceView> {
-        self.require_role(actor)?;
-        let instance = *self.admin.instances.get(&id).ok_or(ReasonClass::NotFound)?;
+        let role = self.require_role(actor)?;
+        // A sender does not learn which instances there are (DATA-61).
+        let instance = self.admin.instances.get(&id).filter(|_| role.can_read());
+        let instance = *instance.ok_or(ReasonClass::NotFound)?;
         self.require(actor, role_over(instance.created_by == actor))?;
         Ok(instance)
     }

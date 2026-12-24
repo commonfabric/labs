@@ -123,15 +123,13 @@ impl Policy {
                 .is_some_and(|grant| revoked(&grant.issuer, grant.id, &grant.delegate))
     }
 
-    /// The longest lifetime for the kind of `link`, if its own is longer.
-    fn exceeded(&self, link: &Delegation) -> Option<u64> {
+    fn accepts(&self, link: &Delegation) -> bool {
         let cap = match link.kind {
             Kind::Represents => self.represents_ms,
             Kind::ActsFor => self.acts_for_ms,
         };
         link.expires
-            .is_some_and(|end| end.saturating_sub(link.not_before) > cap)
-            .then_some(cap)
+            .is_none_or(|end| end.saturating_sub(link.not_before) <= cap)
     }
 }
 
@@ -410,7 +408,7 @@ pub(crate) fn verify_delegated(
             }
             .map_err(|_| invalid)?;
             policy
-                .filter(|p| p.exceeded(&link).is_none() && server.is_some_and(|s| link.holds_on(s)))
+                .filter(|p| p.accepts(&link) && server.is_some_and(|s| link.holds_on(s)))
                 .map(|_| link)
                 .ok_or(invalid)
         })
@@ -716,11 +714,8 @@ impl Verified {
         })
     }
 
-    /// The longest lifetime in milliseconds that this server accepts for a
-    /// delegation like `link`, if its own is longer. A server that accepts no
-    /// delegation has a limit of 0.
-    pub(crate) fn exceeded(&self, link: &Delegation) -> Option<u64> {
-        self.policy.as_ref().map_or(Some(0), |p| p.exceeded(link))
+    pub(crate) fn accepts(&self, link: &Delegation) -> bool {
+        self.policy.as_ref().is_some_and(|p| p.accepts(link))
     }
 
     pub(crate) fn unrestricted(&self) -> bool {
@@ -874,8 +869,9 @@ impl Verified {
         }
         let access = self.role(space, members).ok_or(ReasonClass::NotFound)?;
         let required = event.requires.max(Role::Writer);
-        if role(self.access_principal(), members).is_none_or(|role| role < required) {
-            return Err(ReasonClass::Role(required));
+        let person = role(self.access_principal(), members);
+        if person.is_none_or(|role| role < required) {
+            return Err(ReasonClass::missing_role(person, required));
         }
         if access < required
             || !self

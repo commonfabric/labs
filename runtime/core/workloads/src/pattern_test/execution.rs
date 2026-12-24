@@ -1493,10 +1493,8 @@ impl Runner<'_> {
                 .then_some(space::Role::Sender)
         };
         if !space::admit_sender_verb(role, declared, true) {
-            return Ok(refused(match role {
-                space::Role::Sender => ReasonClass::NotFound,
-                _ => ReasonClass::Role(declared.unwrap_or(space::Role::Writer)),
-            }));
+            let required = declared.unwrap_or(space::Role::Writer);
+            return Ok(refused(ReasonClass::missing_role(Some(role), required)));
         }
         // An event with an unavailable argument is refused (VIEW-84).
         if arg.reason().is_some() {

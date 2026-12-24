@@ -113,6 +113,25 @@ that declares other readers refuses it.
 
 ## Changes
 
+**1b. The log states the reasons `role`, `session` and `unsupported`.** The
+answer to an event has these classes. The log keeps `policy` in their place
+(`ReasonClass::recorded` in `store/src/schema/outcome.rs`), because a server
+that does not know a class in the log does not open the space. If a new release
+does not start, the release before it runs again on the same data. So this
+change waits until a release that reads the three classes has run on every
+deployment, Watershed too. It changes what these records state: the
+verdict of an event in the table `events` and in the batch log, an event on a
+branch, the verdict of a merged event, a rule's event in `rule_queue`, and the
+receipt of a call into another space that is not settled. Old records keep
+`policy`. A delegation that the Home refuses because it would last too long gets
+the reason `budget` with a limit of its own. That limit is a new word in the log
+as well. *Removed:* `ReasonClass::recorded`, `EventOutcome::recorded`, and the
+guess about lifetimes in `cf/src/space.rs`. *Tests:* `store/tests/sequencer.rs`
+and `history.rs` (the log has the class of the answer),
+`server/tests/space_admin_wire.rs` (an event that is sent again after a restart
+gets the same reason), `server/tests/delegations.rs`. *A person notices:* the
+same reason when a device repeats an event. +90 −110. Depends on the release.
+
 **2. A page says why it did not open, and an action why it failed.** In the
 browser core, `Change::Refused` carries a reason and is used for events only;
 `Change::Ended` is for a refused subscription. The driver passes `not-found` on:
@@ -231,7 +250,8 @@ Plan 2 needs 5 before it stores a private field in a shared row.
 ## Stored data and running clients
 
 - The log, the receipts and `error` of a rule's call store the class by name.
-  Read `policy` in the log as `label` without detail. 131 assertions in 42 files
+  Read `policy` in the log as `label` without detail. From before 1b it can also
+  stand for `role`, `session` or `unsupported`. 131 assertions in 42 files
   of `patterns/` expect `.refused("policy")`. They change in 3.
 - An open page reads an unknown class as `unavailable`. 6 changes the encoding
   of a view, so the server requires a new name in `Features`

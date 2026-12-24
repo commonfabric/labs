@@ -97,8 +97,8 @@ impl SessionReason {
 
 /// An act that no label forbids and that the infrastructure cannot do yet. Each
 /// entry names the change in `docs/plans/runtime-layers/` that builds the act or
-/// removes the restriction. The codes and the names are stable, because receipts
-/// in the log hold them: an entry stays here after its change is built.
+/// removes the restriction. The codes are on the wire and the names in the format
+/// of the log, so an entry stays here after its change is built.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 #[repr(u8)]
@@ -218,6 +218,33 @@ impl ReasonClass {
         }
     }
 
+    /// The class that a durable record states for this one.
+    ///
+    /// A release reads all stored refusals when it opens a space, and a class
+    /// that it does not know keeps the space closed. If a deployed release does
+    /// not start, the release before it runs again on the same data. A class can
+    /// therefore enter a record only after a release that reads it has run. The
+    /// plan `docs/plans/runtime-layers/01-reasons.md` says when these three can.
+    #[cfg(feature = "server")]
+    pub fn recorded(self) -> Self {
+        match self {
+            Self::Role(_) | Self::Session(_) | Self::Unsupported(_) => Self::Policy,
+            known => known,
+        }
+    }
+
+    /// Why a person who has `role` may not do an act that needs `required`.
+    /// Only a person who may read the space learns that it has such an act
+    /// (DATA-61).
+    #[cfg(feature = "server")]
+    pub fn missing_role(role: Option<Role>, required: Role) -> Self {
+        if role.is_some_and(Role::can_read) {
+            Self::Role(required)
+        } else {
+            Self::NotFound
+        }
+    }
+
     /// What the class states beside its name, as a static identifier.
     pub fn case(self) -> Option<&'static str> {
         match self {
@@ -287,12 +314,10 @@ pub enum Limit {
     Hops = 6,
     CallDepth = 7,
     ValueDepth = 8,
-    /// Milliseconds from the start of a delegation to its end (IDENT-8).
-    DelegationLifetime = 9,
 }
 
 impl Limit {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 9] = [
         Self::EventBytes,
         Self::Fuel,
         Self::CommitPages,
@@ -302,7 +327,6 @@ impl Limit {
         Self::Hops,
         Self::CallDepth,
         Self::ValueDepth,
-        Self::DelegationLifetime,
     ];
 
     /// The static identifier used by text presentation surfaces.
@@ -317,7 +341,6 @@ impl Limit {
             Self::Hops => "hops",
             Self::CallDepth => "call-depth",
             Self::ValueDepth => "value-depth",
-            Self::DelegationLifetime => "delegation-lifetime",
         }
     }
 }

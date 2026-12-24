@@ -1202,10 +1202,9 @@ impl BrowserBindings {
         if plan.interface.reviewed_writers.contains(&handler) {
             return decline(ReasonClass::Evidence);
         }
-        if plan.interface.owner_handlers.contains(&handler)
-            && role(actor.principal, &self.roots.roles) != Some(Role::Owner)
-        {
-            return decline(ReasonClass::Role(Role::Owner));
+        let person = role(actor.principal, &self.roots.roles);
+        if plan.interface.owner_handlers.contains(&handler) && person != Some(Role::Owner) {
+            return decline(ReasonClass::missing_role(person, Role::Owner));
         }
         let message = &request.message;
         let mut created = commonfabric_core_abi::NewRows::default();
@@ -1287,7 +1286,7 @@ impl BrowserBindings {
                 return decline(ReasonClass::NotFound);
             };
             if !self.roots.can_read(actor) {
-                return decline(ReasonClass::Role(Role::Reader));
+                return decline(ReasonClass::NotFound);
             }
             if policy
                 .inputs
@@ -3247,7 +3246,8 @@ impl Bindings for BrowserBindings {
                     .contains(&HandlerId(message.handler))
                     && role(actor.principal, &roles) != Some(Role::Owner)
                 {
-                    return Err(ReasonClass::Role(Role::Owner));
+                    let person = role(actor.principal, &roles);
+                    return Err(ReasonClass::missing_role(person, Role::Owner));
                 }
             }
             // Editor operations carry a separate submission, without an

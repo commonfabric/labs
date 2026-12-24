@@ -247,7 +247,10 @@ enum Shown<T> { Value(T), Withheld }
   A detail is an observation and is delivered as CALL-15 says. The details
   of `role`, `session` and `unsupported` follow from the plan, the session
   and the server's build, so they are delivered without a label. A client
-  shows a class it does not know as a refusal with no detail.
+  shows a class it does not know as a refusal with no detail. The log keeps
+  `policy` without a detail in place of these three classes, because the
+  release before does not open a space whose log has a class that it does
+  not know. An event that is sent again gets its answer from the log.
 
   | Entry of `unsupported` | What the runtime cannot do yet |
   | --- | --- |
@@ -282,7 +285,6 @@ enum Shown<T> { Value(T), Withheld }
   | `hops` | The hop count of an event produced by a rule or by another space exceeds the hop bound (SERVER-27) |
   | `call-depth` | A run's calls would nest deeper than a run's calls may ([CORE-73](04-core-execution.md#fuel)) |
   | `value-depth` | A value's records and arrays would nest deeper than a value's may (CORE-72) |
-  | `delegation-lifetime` | A delegation sent to a home space would last longer than the server accepts for its kind (IDENT-8). The value is in milliseconds. The event is `rejected` |
   | `unsealed-chain` | A session's unsealed `micro` chain would exceed `max_unsealed_frames` or `max_unsealed_bytes` ([CLIENT-115](09-client-and-rendering.md)) before a seal arrives |
   | `batch-pair` | An `event` carrying a `sealed_burst` attachment and its burst together exceed what one empty batch of SERVER-22 admits ([CLIENT-115](09-client-and-rendering.md)). The message is `rejected` before admission without consuming either retry key so the caller seals the burst separately first |
 - **CALL-30.** Each bound of CALL-29 is a constant of the deployment, and

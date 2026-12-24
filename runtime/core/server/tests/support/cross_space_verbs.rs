@@ -668,7 +668,12 @@ async fn a_call_needs_the_persons_own_access_to_the_board() {
                 .direct("add", vec![Argument::Number(Number::new(1.0))])
                 .await,
         );
-        assert!(direct.is_some(), "{role:?} may not call the board");
+        let expected = if role.is_some() {
+            ReasonClass::Role(Role::Writer)
+        } else {
+            ReasonClass::NotFound
+        };
+        assert_eq!(direct, Some(expected), "{role:?} may not call the board");
         let called = spaces.verb("addOne", []).await;
         assert_eq!(refused(&called), direct, "{role:?} calls with a handler");
         let press = spaces.press("addOne");
@@ -755,7 +760,8 @@ async fn a_reviewed_press_calls_another_space_once() {
     let press = pressed(&mut spaces).await;
     let event = confirmed(&mut spaces, &press);
     let called = reply(&mut spaces.tab, event).await;
-    assert_eq!(refused(&called), Some(ReasonClass::NotFound), "{called:?}");
+    let writer = Some(ReasonClass::Role(Role::Writer));
+    assert_eq!(refused(&called), writer, "{called:?}");
     spaces.role(Some(Role::Writer)).await;
     let event = confirmed(&mut spaces, &press);
     let called = reply(&mut spaces.tab, event.clone()).await;
@@ -991,6 +997,32 @@ async fn a_call_of_a_sender_starts_the_events_of_the_creator() {
     let called = spaces.verb("addOne", []).await;
     assert_eq!(refused(&called), None, "{called:?}");
     spaces.count(11.0).await;
+    spaces.stop().await;
+}
+
+/// The board refuses the same call for one reason, also when it comes from
+/// another space. A person who may not read the board learns nothing about it.
+#[tokio::test]
+async fn only_a_person_who_can_read_learns_which_role_a_verb_needs() {
+    let mut spaces = sending(serde_json::json!({})).await;
+    for role in [
+        None,
+        Some(Role::Sender),
+        Some(Role::Reader),
+        Some(Role::Writer),
+    ] {
+        spaces.role(role).await;
+        let expected = if role.is_some_and(Role::can_read) {
+            ReasonClass::Role(Role::Owner)
+        } else {
+            ReasonClass::NotFound
+        };
+        let direct = spaces.direct("reset", vec![]).await;
+        assert_eq!(refused(&direct), Some(expected), "{role:?}: {direct:?}");
+        let called = spaces.verb("reset", []).await;
+        assert_eq!(refused(&called), Some(expected), "{role:?}: {called:?}");
+    }
+    spaces.count(0.0).await;
     spaces.stop().await;
 }
 

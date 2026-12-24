@@ -403,7 +403,7 @@ async fn a_signed_confirmation_decides_in_an_earlier_release() {
             ..decision
         };
         let refused = decide(&mut shell, 1, &app, n, decision).await;
-        assert_refused(&refused, ReasonClass::Policy);
+        assert_refused(&refused, ReasonClass::Unsupported(Unsupported::Proposal));
     }
 }
 

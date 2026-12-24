@@ -2485,7 +2485,7 @@ async fn reviewed_commit(case: Reception) {
                 denied = Some(nonce);
                 let outcome = invoke(&mut ws, 3, Some(proof)).await;
                 assert!(
-                    matches!(&outcome,Outcome::Refused{reason} if reason.class()==ReasonClass::Role(Role::Owner)),
+                    matches!(&outcome,Outcome::Refused{reason} if reason.class()==ReasonClass::Policy),
                     "{outcome:?}"
                 );
                 continue;
