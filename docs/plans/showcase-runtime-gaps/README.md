@@ -22,7 +22,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 2 | Keep buttons working after an update that adds a field | SHOW-37 | Showcase builder | `claude/showcase-added-field` | ☐ | | | ☐ | ☐ | being checked on #10901, which replaces #10898; the case with a `PerUser` field on a root made with `--root` also needs item 1 |
 | 3 | Show a stored file on a page that knows its reader's profile | SHOW-38 | Showcase builder | `claude/showcase-stored-file` | ☐ | | | ☐ | ☐ | building; the fix is committed and its tests pass; the wider tests and the browser check are left |
 | 22 | An embedded view stays inside its own area | SHOW-39 | session of #10891 | | ☐ | | | ☐ | ☐ | open again: goes away when `{ref}` in JSX draws an instance in the same tree, which that session builds next. The confirmation of `25cb7e1188` was for a version that does not merge |
-| 4 | Shapes and colors in a drawing follow data |  | Showcase builder | `claude/showcase-drawing` | ✅ | #10995 | `1ce6a62552` | ☐ | ☐ | handed over; a computed path has no length limit of its own, 192,004 characters draw, and a page's work budget stops one of 384,004 |
+| 4 | Shapes and colors in a drawing follow data |  | Showcase builder | `claude/showcase-drawing` | ✅ | #10995 | `1ce6a62552` | ✅ | ☐ | confirmed at `1ce6a62552`; the Two Sleeves chart has 23% of the elements and is not slower. Can be merged |
 | 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ☐ | #11167 | | ☐ | ☐ | building: draft pull request on top of item 4, both in drawings and in `style`; browser checks are left; merges after item 4 |
 | 6 | An event arrow can use what the event sends |  | | | ☐ | | | ☐ | ☐ | not started; after 5 |
 | 7 | Where a press or a drop happened |  | | | ☐ | | | ☐ | ☐ | not started; after 6 |
@@ -327,13 +327,19 @@ The builder also expects to change `compiler/src/lower/view/style.rs`, `compiler
 **Not in this item.** `transform` (item 5) and words in a drawing (item 12).
 
 **Confirm.**
-- [ ] All patterns in `cases/4-drawing` compile, pass `cf test` and draw in Chrome.
-- [ ] A value that changes in another window changes the shape, and the other shapes keep their elements.
-- [ ] A computed `fill` of `url(#x)`, a `d` with a letter that is not a command, and a `cx` that is not a number each leave
+- [x] All patterns in `cases/4-drawing` compile, pass `cf test` and draw in Chrome.
+- [x] A value that changes in another window changes the shape, and the other shapes keep their elements.
+- [x] A computed `fill` of `url(#x)`, a `d` with a letter that is not a command, and a `cx` that is not a number each leave
   out one attribute. The rest of the page stays, and the console names the attribute.
-- [ ] A private value in `fill` or `d` is refused for a person who may not read it, as it is in `style`.
-- [ ] The confirmer rewrites the Two Sleeves chart with one drawing per round, and compares elements and time to first drawing on the same
+- [x] A private value in `fill` or `d` is refused for a person who may not read it, as it is in `style`.
+- [x] The confirmer rewrites the Two Sleeves chart with one drawing per round, and compares elements and time to first drawing on the same
   build: at most a quarter of the elements, and not slower.
+
+**Result, 24 December, `1ce6a62552` in Chrome.** The chart alone, 108 rounds on two sleeves: 1,188 elements in place of 5,076.
+Median time to the first drawing over 12 loads each: 1.04 s in place of 1.27 s, on a busy machine, so the time is only a rough
+comparison. The two pictures differ in 288 of 738,560 pixels. A round that another person changes is drawn in the open page in
+both. My first version built a path of up to 2,800 characters for each round in the browser, and the page named its limit
+("fuel", 1,048,576). Short computed blocks under one fixed outline draw the same picture.
 
 ### 5. Turn, move and scale
 
