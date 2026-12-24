@@ -37,6 +37,20 @@ impl Translation {
             Self::Optional(_) | Self::OptionalColumn(_) | Self::Map(_) | Self::Record(_) => false,
         }
     }
+
+    /// Whether the reader gets a record with fields selected by name, so that the
+    /// value is a new one.
+    pub fn selects_fields(&self) -> bool {
+        match self {
+            Self::Copy => false,
+            Self::Record(_) => true,
+            Self::Array(value)
+            | Self::Map(value)
+            | Self::Optional(value)
+            | Self::OptionalColumn(value) => value.selects_fields(),
+            Self::Union(cases) => cases.values().any(Self::selects_fields),
+        }
+    }
 }
 
 /// A named value is one column. A keyed output can also expose its columns
