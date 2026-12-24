@@ -17,6 +17,9 @@ new. This carries out statements 6 to 9 and checks 1, 2 and 4 of the guide.
 - A press on a declared control that shows a text makes that text a command. A
   command counts only for the run that its press started.
 - An agent without a command may change what its person may change.
+- The result of a tool has a label for each of its parts, also within one tool.
+- A harness that a person runs for themselves may use the mode `observe`, which
+  records what an enforcing mode would refuse.
 
 **Assumes:**
 
@@ -24,6 +27,9 @@ new. This carries out statements 6 to 9 and checks 1, 2 and 4 of the guide.
   `ReleasedByAction`) accepts an agent's statement for that action. An author
   who wants the person's own hand, as for a vote, lists `Press` among the
   required evidence. Otherwise change 9 leaves these fields to the press.
+- In the mode `observe`, an agent can also send out what only somebody else may
+  release, and the harness records it. Otherwise change 7 refuses this one case
+  in that mode too.
 - A run that carries out a standing instruction works for the person who gave
   the instruction. Otherwise it works for whoever's event led to it, and an
   agent of Ana cannot answer visitors who have none.
@@ -74,6 +80,16 @@ atom. A prompt is a command only from a surface that `configuration.json` lists
 states. It refuses each call that is not `Read` if the turn has no command. This
 includes "Archive" and `browser_navigate`. A web fetch is `Read`. The labels are
 tested elsewhere, only if the provider's entry names a `destination`.
+
+**A tool's result.** `ToolOutcome` (`harness/records/src/tool.rs`) has one label
+(TOOL-6). `mediate` in `loop/src/calls.rs` shows the model all of a result or
+nothing, and adds the whole label to the conversation. `projection` in
+`harness/fabric/src/views.rs` knows the label of every row and every field that
+it reads, and joins them into one. The server already leaves out what the
+session may not read. But one row above the limit of the harness itself hides
+the list. The join keeps only the evidence that all rows share, so a list of
+messages does not say who wrote which. A tool that answers several requests at
+once has the same two problems.
 
 ## Target
 
@@ -158,6 +174,40 @@ One function of the kernel, `enough(kind, evidence)`, says which evidence each
 kind of act accepts. Today it accepts a press, a standing instruction and a
 statement for every kind. A later setting of the person changes only this
 function's input.
+
+**A label for each part of a result.** A result has an outer label and labels
+for its parts:
+
+```rust
+struct Part {
+    at: Place,   // a pointer into `fields`, or a position in `text`
+    label: u32,  // into the list of labels of this result
+}
+```
+
+A part also has the limits of the parts around it. The outer label covers what
+has no label of its own, and the fact that each part is there: how many rows a
+list has, and their order. A tool leaves out a part whose existence the agent
+may not know, as the server does with `AllowListingSkip`. If the agent may not
+read the outer label, all of the result is withheld, as today.
+
+The harness decides for each part. In place of a part that the agent may not
+read, the model sees "withheld" and a handle for that part alone, which it can
+pass on. The conversation gets the limits of the parts that the model was shown,
+and no others. Each part keeps the evidence of who made it, so a list of
+messages can hold Ana's command beside a stranger's text. What a call was given
+by handle joins each part of its result, except from a tool that the
+configuration trusts to state this itself (`TrustKind::Mediator`).
+
+| Tool | Its parts |
+| --- | --- |
+| A page, a list or a view of the fabric | Each row and each field, with the label that the server delivered |
+| A search over a person's data | Each hit |
+| A tool that answers several requests | Each answer, and the parts within it |
+| A tool endpoint | What it states. One that states no parts has one label, as today |
+| A web search, a page of a site | Each hit or the page, with its own origin |
+| A process in the sandbox | Its whole output, because nobody can tell which file a byte comes from.  |
+| `delegate`, `agent()` | The whole answer, because a model wrote it after reading everything |
 
 **One gate, by where a call goes.** A call that stays inside passes: the server
 decides from labels, declared writers and roles. For a call that leaves, one
@@ -273,18 +323,25 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    `audit/src/{replay,outcomes}.rs`. A child (`loop/src/child.rs`) needs its
    parent's grant only for a call that leaves and changes. The classes of tools
    stay only to say whether a lost call may be repeated. The description of a
-   verb says whether it, or a verb that it sends to, has an effect outside.
-   _Tests,_ `loop/tests/{turn,child}.rs`: without a command, "Archive" and a new
-   row work, a click on a site and a mail do not. After a stranger's mail and a
+   verb says whether it, or a verb that it sends to, has an effect outside. The
+   mode `observe` stays: a missing command or a label that does not fit is
+   recorded as a gap, and the call goes on. The harness states the labels to the
+   server in this mode too, so the server still checks what the agent writes
+   into a space. A person chooses the mode for a harness that they run for
+   themselves. One that a server runs for several people uses an enforcing mode.
+   The report of the run says that `observe` enforces nothing. _Tests,_
+   `loop/tests/{turn,child}.rs`: without a command, "Archive" and a new row
+   work, a click on a site and a mail do not. After a stranger's mail and a
    private note, a fetch of and a navigation to `https://example.test/?q=<note>`
    are refused with `label`; with public text both work, and with a release for
    a command both work. The agent then adds a row to a shared list: the row
-   exists, and a member who may not read the note sees no text of it. _A person
-   notices:_ an agent that a rule started can sort a list. +350 −750. Depends on
-   labs#11075 and change 5 of plan 6. Until change 5 of plan 2, the write is
-   refused with the reason `label`, and this change tests that. From then on
-   only the agent's person reads the row. Change 6 of plan 6 gives the row the
-   limits of the note in place of `User(person)`.
+   exists, and a member who may not read the note sees no text of it. Under
+   `observe` each of these calls goes on, and the report lists it with its
+   reason. _A person notices:_ an agent that a rule started can sort a list.
+   +350 −750. Depends on labs#11075 and change 5 of plan 6. Until change 5 of
+   plan 2, the write is refused with the reason `label`, and this change tests
+   that. From then on only the agent's person reads the row. Change 6 of plan 6
+   gives the row the limits of the note in place of `User(person)`.
 8. **Standing instructions.** `StandingByAction`, in the places of change 5.
    `agent_bytes` sends a standing instruction only if the row that the atom
    names still holds the text. A run that carries out a standing instruction
@@ -341,17 +398,29 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
     with 50 recorded runs. _A person notices:_ nothing, unless a text tries to
     misuse their agent. +350. Depends on 6, 7, 9 and change 2 of plan 7.
 
+11. **Each part of a result has its own label.** `ToolOutcome` gets `labels` and
+    `parts`, and `label` is the outer one. `assign` gives every part the label
+    that the trust kind of its provider allows, and `mediate` decides for each
+    part, before `cut` shortens the view. A decision names the part, and
+    `audit/src/{replay,outcomes}.rs` replay it. `projection` states the parts
+    instead of joining them. A result without `parts` works as today, so other
+    tools and endpoints follow one by one, first those that answer several
+    requests at once. _Tests,_ `loop/tests/turn.rs` and `fabric/tests/`: of
+    three rows the agent may not read one, so the model sees two and "withheld"
+    with a handle, and the conversation has no limit of the third; the same for
+    one field of a row; the handle passes the row to a verb with that row's
+    label; a row that may not be known about does not appear, nor in a count;
+    the list of a recipe with public and private notes, read in full, has the
+    limits of both; an endpoint without parts gives the same decision as before;
+    a result that is cut in the middle of a part shows nothing of a withheld
+    one; a command and a quote in one result keep their roles. _A person
+    notices:_ Ana's agent may read what the family reads. It plans the week from
+    the family's list, although one entry has a private note of Ana's. In a chat
+    that it reads, it knows who wrote which message. +500 −100. Depends on
+    labs#11075. Change 7 edits `loop/src/calls.rs` after it.
+
 **Later.**
 
-- _Each part of an outcome has its own label._ `ToolOutcome`
-  (`harness/records/src/tool.rs`) has one label. If a tool answers several
-  requests at once, one private answer can withhold the others, or a provider
-  leaves out the answers whose label differs. The agent then reads "withheld" in
-  place of an answer that it may read (statement 3), and has to ask for it again
-  by itself. An outcome could state a label for each part of its view, and the
-  harness would decide for each part. The conversation gets the limits of the
-  parts that the model was shown. First find the tools that answer several
-  requests at once.
 - _Words that the server can check._ The program in which a person types to a
   connected agent signs the text with the person's own key, and change 9 accepts
   only that as a command. This ends the known gap under [Risks](#risks).
@@ -370,7 +439,8 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
 
 ## Cost
 
-One clearance test replaces two. A statement adds its text to the event. Change
+One clearance test replaces two. Change 11 tests each different label of a
+result once, and not each part. A statement adds its text to the event. Change
 10 adds one small model call, about a second, to each act that needs evidence.
 An agent with a page costs what a browser tab costs: measure server memory with
 100 agents on one board.
@@ -388,6 +458,9 @@ An agent with a page costs what a browser tab costs: measure server memory with
 
 ## Specification
 
+- TOOL-6, TOOL-8 and AGENT-27: an outcome states a label for each part of its
+  view, and the harness decides for each part. CFC §18.3 already joins the label
+  of every value that the model observes, so this needs no ruling.
 - §18.3.1.1 (specs#169) lets a stored text keep the claim. State that a
   declaration in the pattern's own plan suffices. §13.13.19.7 has standing
   instructions for browsing: extend them to every act outside.
