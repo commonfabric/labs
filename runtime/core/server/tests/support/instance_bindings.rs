@@ -6327,3 +6327,180 @@ export const Page = pattern((s:PatternState<State>)=>{
     }
     panic!("the marker was never read");
 }
+
+/// A page over a state with a field that only the first person may read, and
+/// with a text editor if `editing`.
+fn owned_page(state: &str, content: &str, editing: bool) -> String {
+    let source = r#"
+import {handler,isUnavailable,pattern,type Confidential,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type Titled = {title:string;note?:string;items:{name:string}[]};
+type State = {STATE;log:Default<string,"empty">;body:Default<Text,"">};
+const copy = handler<void,State>((_,s)=>{s.log=COPIED;});
+export const Page = pattern((s:PatternState<State>)=>({
+    copy:copy(s), [UI]:<div>EDITOR CONTENT</div>
+}));
+"#;
+    let copied = if state.contains("card:") {
+        "s.card.title"
+    } else {
+        "\"none\""
+    };
+    let editor = if editing {
+        "<cf-code-editor $value={s.body}/>"
+    } else {
+        ""
+    };
+    source
+        .replace("OWNER", &did(&id(1)))
+        .replace("STATE", state)
+        .replace("COPIED", copied)
+        .replace("EDITOR", editor)
+        .replace("CONTENT", content)
+}
+
+const TITLED: &str = r#"
+import {pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string;items:Default<{name:string}[],[{name:"listed"}]>}>)=>({
+    title:s.title, items:s.items.map(i=>({name:i.name}))
+}));
+"#;
+
+/// The ways that a page of the first space reaches [`TITLED`]: whether the
+/// instance is in another space, and whether the page has a text editor.
+const REACHES: [(bool, bool); 3] = [(false, false), (true, false), (true, true)];
+
+// LABEL-40. Two fields can name one instance. What the public one shows does
+// not depend on the private one. A person who may not read the private field
+// would otherwise learn from a missing value what that field names.
+#[tokio::test]
+async fn a_public_field_shows_an_instance_that_a_private_field_names_too() {
+    let (_dir, server, mut owner, [near, far, _]) = three_spaces().await;
+    let mut n = 0;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    let mut notes = vec![];
+    for space in [near, far] {
+        let lock = pattern(&mut owner, space, TITLED, next()).await;
+        notes.push(
+            instance(
+                &mut owner,
+                space,
+                &lock,
+                next(),
+                &[("title", text("first"))],
+            )
+            .await,
+        );
+    }
+    let public = "shown?:InstanceRef<Titled>";
+    let private = "Confidential<InstanceRef<Titled>,Owner>";
+    let reads = [
+        ("{s.shown.title}", "first"),
+        ("{isUnavailable(s.shown.title)?\"gone\":\"there\"}", "there"),
+        ("{s.shown.note??\"no note\"}", "no note"),
+    ];
+    let mut wrong = vec![];
+    for (read, expected) in reads {
+        let content = format!("{{s.shown===undefined?null:<p>{read}</p>}}");
+        for editing in [false, true] {
+            for (name, state) in [
+                ("aside", format!("aside?:{private};{public}")),
+                ("zone", format!("{public};zone?:{private}")),
+            ] {
+                let source = owned_page(&state, &content, editing);
+                let page = pattern(&mut owner, near, &source, next()).await;
+                for (elsewhere, _) in REACHES.iter().filter(|r| r.1 == editing) {
+                    let note = if *elsewhere {
+                        address(&server, notes[1])
+                    } else {
+                        Value::Ref(notes[0].1)
+                    };
+                    let bound = [("shown", note.clone()), (name, note)];
+                    let app = instance(&mut owner, near, &page, next(), &bound).await;
+                    for viewer in [1, 2] {
+                        let reply = open(&server, viewer, app, &page).await;
+                        if !matches!(&reply, ServerMessage::First(first)
+                            if contains_value(&first.rows, text(expected)))
+                        {
+                            wrong.push((expected, name, *elsewhere, editing, viewer));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
+
+// LABEL-40. A page gets each field of a bound instance as an input of its own.
+// The field keeps the label of the input that names the instance.
+#[tokio::test]
+async fn a_private_input_keeps_the_fields_of_its_instance_private() {
+    let (_dir, server, mut owner, [near, far, _]) = three_spaces().await;
+    let mut n = 0;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    let mut notes = vec![];
+    for space in [near, far] {
+        let lock = pattern(&mut owner, space, TITLED, next()).await;
+        notes.push(
+            instance(
+                &mut owner,
+                space,
+                &lock,
+                next(),
+                &[("title", text("first"))],
+            )
+            .await,
+        );
+    }
+    let reads = [
+        ("<p>{s.card.title}</p>", "first"),
+        (
+            "<ul>{s.card.items.map(i=><li>{i.name}</li>)}</ul>",
+            "listed",
+        ),
+        (
+            "<p>{isUnavailable(s.card.title)?\"gone\":\"there\"}</p>",
+            "there",
+        ),
+    ];
+    let mut wrong = vec![];
+    for (read, private) in reads {
+        for editing in [false, true] {
+            let state = "card:Confidential<InstanceRef<Titled>,Owner>";
+            let source = owned_page(state, read, editing);
+            let page = pattern(&mut owner, near, &source, next()).await;
+            for (elsewhere, _) in REACHES.iter().filter(|r| r.1 == editing) {
+                let note = if *elsewhere {
+                    address(&server, notes[1])
+                } else {
+                    Value::Ref(notes[0].1)
+                };
+                let app = instance(&mut owner, near, &page, next(), &[("card", note)]).await;
+                shows(open(&server, 1, app, &page).await, private);
+                let case = (private, *elsewhere, editing);
+                if !matches!(
+                    open(&server, 2, app, &page).await,
+                    ServerMessage::Refusal(_)
+                ) {
+                    wrong.push((case, "opens for another person"));
+                }
+                // A handler may not store the field where others can read it.
+                let copy = unit_event(&mut owner, app, "copy", next()).await;
+                let reply = invoke(&mut owner, copy).await;
+                if matches!(reply.outcomes[0].kind, Outcome::Committed { .. }) {
+                    wrong.push((case, "is copied to a public field"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
