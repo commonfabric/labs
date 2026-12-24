@@ -1493,24 +1493,30 @@ async fn a_private_root_publishes_only_to_its_reader() {
 }
 
 /// A main page with a text for everybody and two that only the first person may read,
-/// as their type says. The handler copies the last text for that person before it
-/// writes the next.
+/// as their type says. One handler copies the last private text before it writes the
+/// next.
 const PRIVATE_TEXTS: &str = r#"
-import {handler,pattern,type Confidential,type Default,type PatternState,UI} from "@commonfabric/pattern-language";
+import {handler,pattern,type Confidential,type Default,type JSX,type PatternState,UI,type Verb} from "@commonfabric/pattern-language";
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
 type State = {
     open:Default<string,"">;
     written:Confidential<Default<string,"">,Owner>;
     copied:Confidential<Default<string,"">,Owner>;
 };
-const write = handler<{open:string;secret:string},State>(({open,secret},s)=>{
-    s.open=open;
-    s.copied=s.written;
-    s.written=secret;
-});
-export const Page = pattern((s:PatternState<State>)=>({
+type Shown = {
+    open:string;
+    written:Confidential<string,Owner>;
+    copied:Confidential<string,Owner>;
+    derived:Confidential<string,Owner>;
+    say:Verb<{text:string}>;
+    keep:Verb<{text:string}>;
+    [UI]:JSX.Element;
+};
+const say = handler<{text:string},State>(({text},s)=>{s.open=text;});
+const keep = handler<{text:string},State>(({text},s)=>{s.copied=s.written; s.written=text;});
+export const Page = pattern((s:PatternState<State>):Shown=>({
     open:s.open, written:s.written, copied:s.copied, derived:s.written+"!",
-    write:write(s), [UI]:<p>{s.open}</p>
+    say:say(s), keep:keep(s), [UI]:<p>{s.open}</p>
 }));
 "#;
 
@@ -1598,11 +1604,11 @@ impl PrivateTexts {
 
     async fn write(&self, owner: &mut Socket, n: u8) {
         use commonfabric_core_protocol::argument::Argument;
-        let arguments = [("open", "shared"), ("secret", "secret")].map(|(name, value)| {
-            let value = format!("{value}-{n}");
-            (name, Argument::Text(value.as_str().into()))
-        });
-        super::part_lookups::call(owner, self.root, "write", 20 + n, arguments.into()).await;
+        for (verb, text, event) in [("keep", "secret", 20), ("say", "shared", 21)] {
+            let text = format!("{text}-{n}");
+            let text = vec![("text", Argument::Text(text.as_str().into()))];
+            super::part_lookups::call(owner, self.root, verb, event + 2 * n, text).await;
+        }
     }
 
     fn view(&self) -> Vec<u8> {
