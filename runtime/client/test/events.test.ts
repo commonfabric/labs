@@ -291,6 +291,71 @@ describe("events", () => {
         expect(inner.value).toBe("b");
       });
 
+      it("shows later values after Enter cleared a buffered edit", () => {
+        const { renderer, host, inner, events, submit } = textField(
+          tag,
+          "cf-change",
+        );
+        const edits = renderer.pendingEdits;
+        const show = (value: string, gesture?: RenderEvent) =>
+          expect(renderer.apply([setHole(1, 0, value)], gesture)).toEqual([]);
+        inner.value = "Milk";
+        host.dispatch(new Event("input"));
+        submit(host.value);
+        edits.start(events[0]);
+        edits.sent(events[0], "enter");
+        show("", events[0]);
+        expect(inner.value).toBe("");
+        show("waiting");
+        edits.settle(() => false);
+        expect(inner.value).toBe("waiting");
+        show("elsewhere");
+        expect(inner.value).toBe("elsewhere");
+      });
+
+      it("sends composed text when an earlier answer comes meanwhile", () => {
+        const { renderer, host, inner, events } = textField(tag, "cf-input");
+        const edits = renderer.pendingEdits;
+        const show = (value: string) =>
+          expect(renderer.apply([setHole(1, 0, value)])).toEqual([]);
+        const type = (value: string) => {
+          inner.value = value;
+          host.dispatch(new CustomEvent("cf-input", { detail: { value } }));
+        };
+        const compose = (type: string) =>
+          host.dispatch(new Event(type, { bubbles: true }));
+        type("日本");
+        edits.start(events[0]);
+        edits.sent(events[0], "first");
+        compose("compositionstart");
+        type("日本語");
+        show("日本");
+        edits.settle(() => false);
+        // The binding reports the composed text from its own listener.
+        const report = () => {
+          type(inner.value);
+          edits.start(events[1]);
+        };
+        host.addEventListener("compositionend", report);
+        compose("compositionend");
+        host.removeEventListener("compositionend", report);
+        expect(events.map(({ payload }) => payload?.value))
+          .toEqual(["日本", "日本語"]);
+        expect(inner.value).toBe("日本語");
+        edits.sent(events[1], "second");
+        show("日本語");
+        edits.settle(() => false);
+        expect(inner.value).toBe("日本語");
+
+        // A value that answers no edit replaces the composed text.
+        compose("compositionstart");
+        type("日本語版");
+        show("");
+        compose("compositionend");
+        expect(inner.value).toBe("");
+        expect(events).toHaveLength(2);
+      });
+
       for (const timing of ["immediate", "debounce"]) {
         it(
           "submits and clears a controlled editor with " + timing + " timing",

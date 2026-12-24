@@ -88,7 +88,10 @@ dedicated worker.
   gesture whose immediate result wrote to the field, a value that comes from
   the server waits. When the last of these answers is applied, the field
   shows the latest value. The core's immediate result for the last edit, or
-  for a gesture after it, does not wait (CLIENT-10).
+  for a gesture after it, does not wait (CLIENT-10). What the core received
+  before a gesture is painted before that gesture's result. Text whose
+  composition ends counts as an edit, so a value that waited for an earlier
+  answer does not replace it.
   The binding of a text field is required to do three things,
   and where a kept component does not, the component is changed. It
   neither submits nor replaces text while an input-method composition is in

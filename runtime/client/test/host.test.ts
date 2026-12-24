@@ -435,7 +435,12 @@ function fixture(
       }
       if (commit) return commit(bytes, now, mode, dispatched);
       dispatched?.();
-      const result = gestures.shift()!;
+      // The core paints what it received before this gesture as well.
+      const result = editor
+        ? { ...gestures[0]!, changes: [...changes, ...gestures[0]!.changes] }
+        : gestures[0]!;
+      if (editor) changes = [];
+      gestures.shift();
       if (!prepare && !pendingDisplay) return reply(result);
       return committedReply.promise.then(() =>
         reply(
@@ -660,14 +665,18 @@ describe("host", () => {
       const f = fixture(undefined, { editor: true });
       f.show();
       let seq = 1n;
+      const deliver = (value: string, ...outcomes: EventOutcome[]) => {
+        f.onDeliver(() => {
+          f.stage([setHole(1, 0, value)]);
+          return success();
+        });
+        f.transport.receive(frame(++seq, outcomes));
+      };
       return {
         ...f,
+        deliver,
         answer(value: string, ...outcomes: EventOutcome[]) {
-          f.onDeliver(() => {
-            f.stage([setHole(1, 0, value)]);
-            return success();
-          });
-          f.transport.receive(frame(++seq, outcomes));
+          deliver(value, ...outcomes);
           f.scheduler.paint();
         },
       };
@@ -689,6 +698,27 @@ describe("host", () => {
       expect(f.typed()).toBe("Mil");
       expect(f.errors).toEqual([]);
     });
+
+    for (const next of ["letter", "button"] as const) {
+      it(`keeps the text when an answer is unpainted at the next ${next}`, () => {
+        const f = answers();
+        // Only the server computes the field, so the core predicts nothing.
+        for (const value of ["M", "Mi"]) {
+          f.type(value, { event: event(value), changes: [] });
+        }
+        f.deliver("M", committed("M"));
+        const text = next === "letter" ? "Mil" : "Mi";
+        const result = { event: event("next"), changes: [] };
+        if (next === "letter") f.type(text, result);
+        else f.submit(result);
+        expect(f.typed()).toBe(text);
+        f.scheduler.paint();
+        expect(f.typed()).toBe(text);
+        f.answer(text, committed("Mi"), committed("next"));
+        expect(f.typed()).toBe(text);
+        expect(f.errors).toEqual([]);
+      });
+    }
 
     it("keeps a field empty that a later gesture cleared", () => {
       const f = answers();
@@ -2762,7 +2792,7 @@ describe("host", () => {
         2,
       );
       expect(f.root.childNodes).toHaveLength(0);
-      expect(f.root.listeners.get("compositionstart")?.size).toBe(0);
+      expect(f.root.captures.get("compositionstart")?.size).toBe(0);
       expect(f.transport.listener).toBeUndefined();
       expect(f.transport.closed).toBe(true);
       expect(f.scheduler.frames.size).toBe(0);

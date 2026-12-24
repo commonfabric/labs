@@ -796,7 +796,7 @@ export class RowClientHost {
     const epoch = this.#recoveryEpoch;
     const edits = this.#renderer.pendingEdits;
     edits.start(event);
-    this.#enqueue(() => {
+    const submit = () => {
       const { core, codec } = this.#options;
       if (signal?.aborted) return edits.finish(event);
       let bytes: Bytes;
@@ -890,6 +890,12 @@ export class RowClientHost {
         displays.start(event);
       }
       return reply;
+    };
+    this.#enqueue(() => {
+      // The reply to a gesture also contains what the core has yet to paint.
+      // Paint that first, so that it cannot pass for the gesture's result.
+      const painted = edits.open ? this.#tick() : undefined;
+      return painted ? painted.then(submit) : submit();
     });
   }
 
@@ -2227,14 +2233,21 @@ export class RowClientHost {
       this.#tickQueued = true;
       this.#enqueue(() => {
         this.#tickQueued = false;
-        if (this.#recoveringSubs.size) return;
-        this.#dirty = false;
-        const { core } = this.#options;
-        const now = this.#clock.now();
-        return this.#enter("tick", () => core.tick(now), (payload) => {
-          this.#applyTick(payload);
-        });
+        return this.#tick();
       });
+    });
+  }
+
+  /** Paints what the core received since its last tick. */
+  #tick(): void | Promise<void> {
+    if (!this.#dirty || this.#recoveringSubs.size) return;
+    this.#dirty = false;
+    // A review prepared before this tick can name another event.
+    this.#turn++;
+    const { core } = this.#options;
+    const now = this.#clock.now();
+    return this.#enter("tick", () => core.tick(now), (payload) => {
+      this.#applyTick(payload);
     });
   }
 

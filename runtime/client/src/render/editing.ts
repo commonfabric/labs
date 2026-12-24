@@ -46,6 +46,11 @@ export class PendingEdits {
     this.#release = release;
   }
 
+  /** Whether an answer to an edit is outstanding. */
+  get open(): boolean {
+    return [...this.#controls.values()].some(({ open }) => open.size > 0);
+  }
+
   /** Follows a text control that reports its edits as `eventType`. */
   bind(
     element: DomElement,
@@ -123,9 +128,9 @@ export class PendingEdits {
   }
 
   /**
-   * Returns whether a value for a control has to wait. The core's own result
-   * for `event` is current when the person has not typed since that gesture.
-   * The gesture's answer then belongs to those that can bring an older text.
+   * Returns whether a value for a control can be older than its text. The
+   * core's own result for `event` is current when the person has not typed
+   * since that gesture.
    *
    * @param waiting Whether an earlier value for the control waits already.
    */
@@ -133,10 +138,18 @@ export class PendingEdits {
     const control = this.#controls.get(node);
     if (!control) return false;
     const gesture = event && this.#gestures.get(event);
-    if (gesture && gesture.order >= control.edited) {
-      if (gesture.id !== undefined) control.open.add(gesture);
-      return false;
-    }
+    if (gesture && gesture.order >= control.edited) return false;
     return control.open.size > 0 || (control.buffered && waiting);
+  }
+
+  /** Records that a value replaced the text of a control. */
+  written(node: DomNode, event?: RenderEvent): void {
+    const control = this.#controls.get(node);
+    if (!control) return;
+    // The component drops an edit that it has yet to report.
+    control.buffered = false;
+    // The answer to this gesture can bring a text older than the next edit.
+    const gesture = event && this.#gestures.get(event);
+    if (gesture?.id !== undefined) control.open.add(gesture);
   }
 }

@@ -223,6 +223,12 @@ interface DeferredWrite {
 
   /** Address of the command that supplied the deferred value. */
   readonly issue: SinkIssue;
+
+  /** Gesture whose immediate result supplied the value, if one did. */
+  readonly gesture?: RenderEvent;
+
+  /** Whether the value came while an answer to an edit was outstanding. */
+  readonly older: boolean;
 }
 
 /** A bound instance whose nodes are still staged in a fragment. */
@@ -305,7 +311,7 @@ export interface RendererOptions {
     change: Extract<Change, { kind: "SlotError" }>,
   ) => void;
   readonly onRefused?: (refusal: Extract<Change, { kind: "Refused" }>) => void;
-  /** Receives rejected writes flushed after an IME composition ends. */
+  /** Receives rejected writes that waited for a composition or an answer. */
   readonly onDeferredIssue?: (issue: SinkIssue) => void;
 
   readonly components?: ComponentBindingRegistry;
@@ -349,6 +355,7 @@ export class Renderer {
   readonly #deferredWrites = new Map<HoleWriter, DeferredWrite>();
   readonly #startComposition: EventListener;
   readonly #endComposition: EventListener;
+  readonly #afterComposition: EventListener;
   #composing: DomNode | null = null;
   #applying = false;
   #disposed = false;
@@ -378,10 +385,15 @@ export class Renderer {
       this.#composing = event.target as DomNode | null;
     };
     this.#endComposition = (event) => {
-      if (event.target === this.#composing) this.#finishComposition();
+      if (event.target !== this.#composing) return;
+      this.#composing = null;
+      // The control reports the composed text after this listener.
+      this.#writeDeferred((write) => !write.older);
     };
+    this.#afterComposition = () => this.#writeDeferred();
     root.addEventListener("compositionstart", this.#startComposition, true);
     root.addEventListener("compositionend", this.#endComposition, true);
+    root.addEventListener("compositionend", this.#afterComposition);
   }
 
   /** Presentation of submitted gestures until their outcomes arrive. */
@@ -462,6 +474,7 @@ export class Renderer {
       this.#endComposition,
       true,
     );
+    this.#root.removeEventListener("compositionend", this.#afterComposition);
     this.#templates.clear();
   }
 
@@ -1128,17 +1141,24 @@ export class Renderer {
     let accepted = true;
     let declaration: string | undefined;
     for (const writer of writers) {
-      const { write, refused } = writer;
+      const { node, refused } = writer;
+      const older = this.#isOlder(writer, gesture);
       // Other destinations of this hole still show the value.
-      if (this.#waits(writer, gesture)) {
-        this.#deferredWrites.set(writer, { value, issue: deferredIssue });
+      if (older || this.#isComposing(writer)) {
+        this.#deferredWrites.set(writer, {
+          value,
+          issue: deferredIssue,
+          gesture,
+          older,
+        });
         continue;
       }
       this.#deferredWrites.delete(writer);
-      if (!write(value)) {
+      if (!writer.write(value)) {
         accepted = false;
         declaration ??= refused?.(value, false);
       }
+      this.#pendingEdits.written(node, gesture);
     }
     if (!accepted) report({ ...issue, ...naming(declaration) });
     // A review discloses the name that the component received.
@@ -1153,26 +1173,24 @@ export class Renderer {
     } else mounted.shown.delete(hole);
   }
 
-  /** Returns whether a write could replace text that a person enters. */
-  #waits(writer: HoleWriter, gesture?: RenderEvent): boolean {
-    const { node, editingValue } = writer;
-    if (!editingValue) return false;
-    return this.#pendingEdits.holds(
-      node,
-      this.#deferredWrites.has(writer),
-      gesture,
-    ) || (this.#composing !== null && node.contains(this.#composing));
+  /** Returns whether a value could replace newer text of a control. */
+  #isOlder(writer: HoleWriter, gesture?: RenderEvent): boolean {
+    const waiting = this.#deferredWrites.has(writer);
+    return writer.editingValue &&
+      this.#pendingEdits.holds(writer.node, waiting, gesture);
   }
 
-  #finishComposition(): void {
-    this.#composing = null;
-    this.#writeDeferred();
+  /** Returns whether a write would replace text that a person composes. */
+  #isComposing({ node, editingValue }: HoleWriter): boolean {
+    return editingValue && this.#composing !== null &&
+      node.contains(this.#composing);
   }
 
   /** Applies the latest value of each destination that need not wait. */
-  #writeDeferred(): void {
-    const writes = [...this.#deferredWrites].filter(([writer]) =>
-      !this.#waits(writer)
+  #writeDeferred(ready: (write: DeferredWrite) => boolean = () => true): void {
+    const writes = [...this.#deferredWrites].filter(([writer, write]) =>
+      ready(write) && !this.#isOlder(writer, write.gesture) &&
+      !this.#isComposing(writer)
     );
     if (!writes.length) return;
     for (const [writer] of writes) this.#deferredWrites.delete(writer);
@@ -1180,8 +1198,9 @@ export class Renderer {
     const wasApplying = this.#applying;
     this.#applying = true;
     try {
-      for (const [writer, { value, issue }] of writes) {
+      for (const [writer, { value, issue, gesture }] of writes) {
         if (!writer.write(value)) rejected.add(issue);
+        this.#pendingEdits.written(writer.node, gesture);
       }
     } finally {
       this.#applying = wasApplying;
