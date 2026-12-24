@@ -199,6 +199,11 @@ labs#11154 and labs#11168, and 1 after change 6 of plan 13.
      revoked refuses the event with the reason `session`. If nobody can say
      whether it was revoked, the event waits.
 
+   An act of an agent also keeps the request that its run carries out, so the
+   count of steps (VIEW-70) goes on from there and does not start again. Agents
+   that start each other then stop at the limit. A waiting event keeps the
+   request and the count beside what this change stores.
+
    Before change 1 of plan 1, these reasons read `unavailable`, and `policy` for
    a person without access. The stored `open` is no credential, because its
    signature covers the nonces of one connection. XSPACE-70 and VIEW-90 change
