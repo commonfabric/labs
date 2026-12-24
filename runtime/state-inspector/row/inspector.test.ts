@@ -76,6 +76,24 @@ describe("Compiled space inspection", () => {
       revision: 2,
       execution: { executable: true },
     });
+    using recompiled = backup();
+    const update = new Deno.Command(fixture, {
+      args: [recompiled.file, "--recompiled"],
+    }).outputSync();
+    if (!update.success) {
+      throw new Error(new TextDecoder().decode(update.stderr));
+    }
+    const versions = inspectCompiledRowSpace(
+      recompiled.file,
+      undefined,
+      decoder,
+    ).succession;
+    expect(versions.map((version) => version.admittedBy)).toEqual([
+      "owner",
+      "server",
+    ]);
+    expect(versions[1].bundle).toBe(versions[0].bundle);
+    expect(versions[1].plan).not.toBe(versions[0].plan);
     const result = new Deno.Command(fixture, { args: [data.file, "--follow"] })
       .outputSync();
     if (!result.success) {

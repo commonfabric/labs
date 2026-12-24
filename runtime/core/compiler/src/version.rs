@@ -9,6 +9,9 @@
 /// Lines are only ever added. A revert keeps the line of the change it takes
 /// back and adds one, because stored plans can already name that version.
 ///
+/// A server compiles the source of a refused plan again only if its compiler has
+/// a higher version than the one that made the plan (LIFE-99).
+///
 /// `deno task compare-row-plans` asks for a line where a pattern in this
 /// repository shows the change. That their plans stay the same does not show
 /// that every plan does, so when in doubt, add a line. Where a pattern shows a

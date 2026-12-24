@@ -271,13 +271,15 @@ source with the plan.
   report is a declared release of information about sources that may be
   private, and §9.6.1 gives its rules and what it still discloses.
 
-  LIFE-90, LIFE-91, and LIFE-93 are ruled, and LIFE-92 is proposed. None of
-  the four is built. LIFE-97 is, and nothing uses its result yet. LIFE-90
-  also needs a change in how an upgrade tightens a label. It joins the new
-  clauses into the labels that each row stores, and a later correction
-  cannot tell them there from labels of other data. The upgrade has to keep
-  the two apart, or a correction does not reach the rows that a mistaken
-  compiler tightened.
+  LIFE-90, LIFE-91, and LIFE-93 are ruled, and LIFE-92 is proposed. LIFE-90 is
+  built for refused and outdated plans (LIFE-99), without the points on stored
+  rows and on statements about the old plan, without a looser label or
+  integrity floor, and without the installation under a follow. The other three
+  are not built. LIFE-90 also needs a change in how an upgrade tightens a
+  label. It joins the new clauses into the labels that each row stores, and a
+  later correction cannot tell them there from labels of other data. The
+  upgrade has to keep the two apart, or a correction does not reach the rows
+  that a mistaken compiler tightened.
   [Updating patterns and updating the runtime](../../common/concepts/updating-patterns-and-the-runtime.md)
   states the reasons.
 - **LIFE-98.** A space opens when it holds a plan that the core cannot run,
@@ -303,13 +305,15 @@ source with the plan.
 
   An owner can save a new version of an unavailable instance, or of one that
   is bound to it. The comparison (LIFE-10) needs the replaced plan and its
-  imports to decode and to pass the checks for a stored plan. When they do
-  not, the save is refused as `unavailable`. A new check of the plan verifier
-  that a stored plan can fail therefore leaves stored plans out where the
-  comparison does not rely on it. When the plan at the other end of a binding
-  does not decode or pass, the binding counts as broken (LIFE-12). A follow
-  installs no release over a plan that does not decode or pass, and keeps no
-  refusal of that release.
+  imports to decode and to pass the checks for a stored plan. These are all
+  checks of the plan verifier except those of pages, which count only for a
+  plan that runs. When they fail, the save is refused as `unavailable`. A new
+  check outside the pages therefore leaves stored plans out where the
+  comparison does not rely on it. A check of label flows does not, because the
+  plan can have written rows whose label is too open. When the plan at the
+  other end of a binding does not decode or pass, the binding counts as broken
+  (LIFE-12). A follow installs no release over a plan that does not decode or
+  pass, and keeps no refusal of that release.
 
   An undo, a merge or an event on a branch that would write rows of a lineage
   is refused as `unavailable` when the plan it runs does not decode. A lineage
@@ -332,6 +336,41 @@ source with the plan.
   `unavailable` for a person who may see the instance, and as `not-found` for
   anyone else. A call that still waits when the plan that made it is refused
   ends as `unavailable`.
+- **LIFE-99.** The server replaces two kinds of running plan under LIFE-90,
+  once a space has opened and first uses the plan. A _refused_ plan is one
+  that the core does not run, or that links such a plan (LIFE-98). An
+  _outdated_ plan runs, but has a form that the compiler no longer gives and
+  that a space serves only in part. The core names each such form. There is
+  one: a page that reads the response to a request through an input, and so
+  shows only the input's default. No plan is replaced for its age alone.
+
+  The space is open meanwhile, and an outdated plan runs until it is
+  replaced. The server compiles only a plan whose source record names a lower
+  version than its own compiler has (PLAN-96), because the same compiler
+  gives the same plan. It runs these compiles one at a time, under its own
+  principal's bounds (SERVER-53), and installs the result only if the lineage
+  still runs the old plan. A version that an owner saves in the meantime
+  stays. If an owner goes back to an outdated plan that the server has
+  replaced, that stays too.
+
+  The space records for the lineage which compiler version tried, and why the
+  try gave no plan. If the source does not compile, or the space does not take
+  the result, the same compiler version does not try again. A compile can also
+  end without an answer, because it took too long, or because the compiler or
+  the server stopped. After three of those, a day has to pass before each
+  further one. A full compile queue does not count. The server's log names the
+  plans by their hashes. The reason of a failure can quote the source, so only
+  the space keeps it.
+
+  The comparison with a refused plan works under the conditions that LIFE-98
+  sets for an owner's save. A plan that does not decode is therefore not
+  replaced.
+
+  The points of LIFE-90 on what may loosen and on stored rows are built only
+  in part. A result can change who may write and which gesture a write needs.
+  The comparison (LIFE-10) cannot tell yet that only the compiler changed, so
+  it still refuses a looser label and a looser integrity floor, as it does in
+  an owner's save. It also refuses a result that needs stored rows rewritten.
 - **LIFE-62.** A space records, for each plan that an upgrade installed,
   the plan it replaced and whether the two have one bundle. The
   _succession_ of a lineage in a space is that chain, from the first plan
@@ -342,6 +381,7 @@ source with the plan.
   host for a runtime update (LIFE-90), or a follow with the release it
   installed and the upgrade record of
   [FOLLOW-29](25-releases-and-following.md#which-principal-an-upgrade-under-a-follow-acts-as).
+  The `bundle` message does not carry yet what admitted an upgrade.
   It is a record of what the space did. It is not a statement of trust.
   What carries trust from a plan to its successor is LABEL-126 for a
   recompilation and LABEL-97 for new source.
@@ -1089,6 +1129,20 @@ an outcome, a retry key, and a place in the batch log
   refused. So is an undo that writes rows of a lineage without an installed
   plan, while the space keeps a plan of it that does not decode. A call from
   another space ends as LIFE-98 says, whether it waited or was made later.
+- **T-LIFE-30. An installed plan is compiled again.** A space runs plans of an
+  older compiler. A server whose verifier refuses one of them opens the space
+  and compiles that plan's bundle. The instances then run with the rows they
+  had, without an act of an owner. The bundle and the lock are the same, the
+  source record names the server's compiler, and the version names the host.
+  The same holds for a plan that links the refused one. Where the source does
+  not compile, or the space cannot take the result, the plan stays unavailable,
+  and the next server with that compiler does not compile it. After three
+  compiles that ended without an answer, the server waits for a day. A version
+  that an owner saves during the compile stays. A page that reads a response
+  through an input opens before and after its plan is replaced, and an owner
+  who goes back to the old plan keeps it. A plan of an older compiler that is
+  neither refused nor outdated is not compiled, and the space records nothing
+  for it.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

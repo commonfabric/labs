@@ -45,7 +45,7 @@ use commonfabric_core_verify::{
 
 use super::{
     PrincipalId, ReviewEvidence, Role, Session, SpaceInstance, SpaceVerbId, projection,
-    transaction::Invocation,
+    recompile::RECOMPILES, transaction::Invocation,
 };
 use crate::upgrade::{Succession, can_upgrade_plan};
 use commonfabric_core_store::space::AdminChange;
@@ -1032,18 +1032,21 @@ impl SpaceInstance {
     /// Forgetting a lineage breaks the predecessor link.
     pub fn installations(&self, actor: PrincipalId) -> Result<Vec<(PlanHash, Saved)>> {
         self.owner(actor)?;
-        let mut updates = Vec::new();
-        for versions in self.admin.versions.values() {
-            for pair in versions.windows(2) {
-                if let [(_, Some(prior)), (_, Some(saved))] = pair
-                    && saved.position != 0
-                    && prior.plan_hash != saved.plan_hash
-                {
-                    updates.push((prior.plan_hash, *saved));
-                }
+        Ok(self.replacements().collect())
+    }
+
+    /// Each managed version that replaced another plan, after the hash of that
+    /// plan.
+    pub(super) fn replacements(&self) -> impl Iterator<Item = (PlanHash, Saved)> + '_ {
+        let pairs = self.admin.versions.values().flat_map(|v| v.windows(2));
+        pairs.filter_map(|pair| match pair {
+            [(_, Some(prior)), (_, Some(saved))]
+                if saved.position != 0 && prior.plan_hash != saved.plan_hash =>
+            {
+                Some((prior.plan_hash, *saved))
             }
-        }
-        Ok(updates)
+            _ => None,
+        })
     }
 
     pub fn lineages(&self, actor: PrincipalId) -> Result<Vec<LineageView>> {
@@ -1227,10 +1230,13 @@ impl SpaceInstance {
 
 // The verified session can expire while the host checks a large plan.
 // Recheck it under the writer after comparison, before reserving ingress.
-struct SaveAuthority<F> {
-    merger_provenance: Option<Provenance>,
-    merger: Option<PrincipalId>,
-    current: F,
+pub(super) struct SaveAuthority<F> {
+    /// The bundle that the server itself compiled again. No principal saves
+    /// then, so no role is checked, and a followed lineage stays followed.
+    pub host: Option<Hash>,
+    pub merger_provenance: Option<Provenance>,
+    pub merger: Option<PrincipalId>,
+    pub current: F,
 }
 
 impl SpaceInstance {
@@ -1272,6 +1278,7 @@ impl SpaceInstance {
             None,
             None,
             SaveAuthority {
+                host: None,
                 merger_provenance: None,
                 merger: None,
                 current: || true,
@@ -1312,6 +1319,7 @@ impl SpaceInstance {
             signer.map(Box::new),
             provenance,
             SaveAuthority {
+                host: None,
                 merger_provenance: None,
                 merger: None,
                 current,
@@ -1320,7 +1328,7 @@ impl SpaceInstance {
         )
     }
 
-    fn save_as<'a>(
+    pub(super) fn save_as<'a>(
         &mut self,
         actor: PrincipalId,
         request: SaveRequest<'_>,
@@ -1329,7 +1337,10 @@ impl SpaceInstance {
         authority: SaveAuthority<impl FnOnce() -> bool>,
         compile: impl FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
     ) -> Result<SaveResult> {
-        self.owner(actor)?;
+        let host = authority.host;
+        if host.is_none() {
+            self.owner(actor)?;
+        }
         if !(16..=crate::client::MAX_IDENTIFIER_BYTES).contains(&request.client_event_id.len()) {
             return Err(ReasonClass::Invalid.into());
         }
@@ -1338,7 +1349,7 @@ impl SpaceInstance {
             .branch
             .map(|id| self.open_branch(actor, id))
             .transpose()?;
-        if !request.check {
+        if !request.check && host.is_none() {
             if let Some(branch) = &branch {
                 if let Some((index, event)) =
                     branch_save(branch.events(), actor, request.client_event_id)
@@ -1376,22 +1387,27 @@ impl SpaceInstance {
         let candidate = verify_plan(root.plan).map_err(|_| ReasonClass::Invalid)?;
         candidate.admit_new().map_err(|_| ReasonClass::Invalid)?;
         let lineage = candidate.header.lineage;
-        if !request.check && self.store.is_lineage_followed(lineage.0)? {
+        if !request.check && host.is_none() && self.store.is_lineage_followed(lineage.0)? {
             return Err(ReasonClass::Guard.into());
         }
         let plan_hash = candidate.hash();
         // Replay admits the signed save under the sender's current role
         // (LIFE-22, LIFE-23). The merging owner approves the exact successor.
-        if !can_upgrade_plan(
-            self.store.members(),
-            authority.merger.unwrap_or(actor),
-            self.space_id(),
-            lineage,
-            &candidate,
-        ) {
+        if host.is_none()
+            && !can_upgrade_plan(
+                self.store.members(),
+                authority.merger.unwrap_or(actor),
+                self.space_id(),
+                lineage,
+                &candidate,
+            )
+        {
             return Err(ReasonClass::Policy.into());
         }
         let source = compiled.files.record(compiled.compiler_version)?;
+        if host.is_some_and(|bundle| bundle != source.bundle_hash) {
+            return Err(ReasonClass::Invalid.into());
+        }
         let claim = request
             .expected_plan_hash
             .filter(|h| *h != plan_hash)
@@ -2613,10 +2629,13 @@ impl SpaceInstance {
         if let Some(row) = self.admin.configured_entry(lineage) {
             saves.insert(*row.id.as_bytes(), row);
         }
+        let mut recompiles = projection::load(&self.store, RECOMPILES)?;
+        recompiles.remove(&lineage.0);
         self.write_admin(call, Change::Forget(lineage), |writer| {
             if writer.has_publication(lineage.0)? {
                 return Err(Error::Format("Published lineage"));
             }
+            projection::publish(writer, RECOMPILES, recompiles)?;
             projection::publish(writer, projection::SAVES, saves)
         })
     }
@@ -3217,6 +3236,7 @@ impl ReplaySave<'_> {
             self.signer,
             self.provenance,
             SaveAuthority {
+                host: None,
                 merger: Some(self.merger),
                 merger_provenance: self.merger_provenance,
                 current,

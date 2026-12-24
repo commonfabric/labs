@@ -61,6 +61,7 @@ import {
   describeRunnable,
   empty,
   registrationStatus,
+  whenRunnable,
 } from "../src/row/panels.ts";
 import { previewExport } from "../src/row/pattern-history.ts";
 import { proposalEvent } from "../src/row/proposals.ts";
@@ -631,6 +632,54 @@ describe("empty()", () => {
     expect(await offered([{ name: "lineages" }])).toEqual([
       "Set root " + "07".repeat(32),
     ]);
+  });
+});
+
+describe("whenRunnable()", () => {
+  const stopped = new RowUnavailable("Request refused", "unavailable");
+
+  /** Answers each call with the next of `answers`. */
+  function server(answers: (Error | Described)[]) {
+    const describe = () => {
+      const answer = answers.shift()!;
+      return answer instanceof Error
+        ? Promise.reject(answer)
+        : Promise.resolve(answer);
+    };
+    return { answers, describe };
+  }
+
+  it("reopens the page once the server runs the plan", async () => {
+    using time = new FakeTime();
+    const closed = new RowDisconnected("closed");
+    const asked = server([stopped, closed, {} as Described]);
+    let reopened = 0;
+    const done = whenRunnable(
+      asked,
+      "page",
+      { isConnected: true },
+      () => reopened++,
+    );
+    await time.tickAsync(2_000);
+    await time.tickAsync(4_000);
+    expect([asked.answers.length, reopened]).toEqual([1, 0]);
+    await time.tickAsync(8_000);
+    await done;
+    expect(reopened).toBe(1);
+  });
+
+  it("stops when the message has left the page", async () => {
+    using time = new FakeTime();
+    const asked = server([stopped]);
+    const message = { isConnected: true };
+    const done = whenRunnable(asked, "page", message, () => {
+      throw new Error("reopened");
+    });
+    await time.tickAsync(2_000);
+    message.isConnected = false;
+    await time.tickAsync(4_000);
+    await done;
+    expect(asked.answers).toEqual([]);
   });
 });
 

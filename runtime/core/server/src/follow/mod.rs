@@ -5,6 +5,7 @@ mod carry;
 mod compare;
 mod event;
 mod exchange;
+pub(super) mod recompile;
 mod stage;
 pub(super) use carry::{permits, sink};
 

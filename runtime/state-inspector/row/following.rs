@@ -474,7 +474,7 @@ fn read_plans(db: &Connection, wanted: &BTreeSet<Hash>, plans: &mut Plans) -> Re
 fn succession(db: &Connection, store: &Store, report: &mut Json) -> Result<Plans> {
     let mut plans = Plans::new();
     let links = report["succession"].as_array_mut().unwrap();
-    for link in links.iter_mut() {
+    for link in links.iter_mut().filter(|l| l["admittedBy"].is_null()) {
         link["admittedBy"] = json!("owner");
     }
     if !db

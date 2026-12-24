@@ -8,7 +8,7 @@ use commonfabric_core_ir::plan::{
 use commonfabric_core_oplib::text::Text;
 use commonfabric_core_store::{
     binding::{Row, Store},
-    history::Branch,
+    history::{Branch, HOST},
     instances::{Binding, Link},
     labels::LabelStore,
     log::{EventOutcome, read_batch},
@@ -18,7 +18,10 @@ use commonfabric_core_store::{
 use commonfabric_core_verify::InstalledPlan;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value as Json, json};
-use std::{collections::BTreeMap, error::Error};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+};
 
 mod following;
 mod sections;
@@ -144,6 +147,8 @@ fn main() -> Result<()> {
     let mut versions = Vec::new();
     let writer_updates;
     let mut worker_links = BTreeMap::new();
+    // Who installed each upgrade: the server, or a person.
+    let mut installers = BTreeMap::<_, BTreeSet<bool>>::new();
     let mut creators = BTreeMap::new();
     let mut active = None;
     let store = if store.space_genesis()?.is_some() {
@@ -164,6 +169,14 @@ fn main() -> Result<()> {
         }
         let actor = PrincipalId(owner);
         writer_updates = following::writer_updates(&space, actor)?;
+        for (_, saved) in space
+            .installations(actor)
+            .map_err(|_| "Missing installation history")?
+        {
+            let version = (saved.lineage.0, saved.plan_hash.0, saved.bundle_id);
+            let by_server = saved.actor == HOST;
+            installers.entry(version).or_default().insert(by_server);
+        }
         for item in space
             .lineages(actor)
             .map_err(|_| "Missing lineage history")?
@@ -225,6 +238,13 @@ fn main() -> Result<()> {
                         .and_then(Vec::pop);
                     let mut entry = json!({"lineage":lineage, "position":position,
                         "plan":hex(&plan.0),"bundle":hex(&bundle), "writerChanges":null});
+                    let version = (p.header.lineage.0, plan.0, Some(bundle));
+                    if let Some(by_server) = installers.get(&version)
+                        && by_server.contains(&true)
+                    {
+                        let both = by_server.contains(&false);
+                        entry["admittedBy"] = json!(if both { "unknown" } else { "server" });
+                    }
                     if let Some(record) = record {
                         entry["writerChanges"] = record["writerChanges"].clone();
                         entry["revision"] = record["revision"].clone();

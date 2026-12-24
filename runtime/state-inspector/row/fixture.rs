@@ -45,6 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file = std::env::args().nth(1).unwrap();
     match std::env::args().nth(2).as_deref() {
         Some("--follow") => return follow_fixture::create(&file, None),
+        Some("--recompiled") => return follow_fixture::recompiled(&file),
         Some("--standalone-import") => {
             use commonfabric_core_verify::{InstalledPlan, with_plan_imports};
             let child = fixture::fixture();

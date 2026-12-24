@@ -13,7 +13,8 @@ pub use history::{AdmittedBy, Installation};
 pub use trust::*;
 
 /// LIFE-59 and LIFE-60. The authenticated space supplies the membership.
-/// Direct saves and recompilations require a current owner.
+/// A direct save requires a current owner. The host checks no role when it
+/// installs what it compiled from the stored bundle (LIFE-90).
 /// DATA-72 instantiation is admitted by its creating write.
 pub fn can_upgrade_plan(
     members: &Members,

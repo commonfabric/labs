@@ -389,6 +389,25 @@ export async function describeRunnable(
   }
 }
 
+/**
+ * Calls `reopen` once the server can run the plan of an instance. It stops
+ * asking when `message`, which says that the server cannot, leaves the page.
+ */
+export async function whenRunnable(
+  driver: Pick<RowDriver, "describe">,
+  instance: string,
+  message: Pick<Element, "isConnected">,
+  reopen: () => void,
+) {
+  for (let wait = 2_000;; wait = Math.min(2 * wait, 60_000)) {
+    await new Promise((resolve) => setTimeout(resolve, wait));
+    if (!message.isConnected) return;
+    // A connection that closed gives the page a new message.
+    const description = await driver.describe(instance).catch(() => undefined);
+    if (description && message.isConnected) return reopen();
+  }
+}
+
 /** Mounts a fresh subscription, reusing the same event journal across reconnects. */
 export async function displayPanels(
   state: RowLocation,
@@ -709,7 +728,11 @@ export async function displayPanels(
     result.entity;
   try {
     const description = await describeRunnable(app, driver, instance);
-    if (!description) return;
+    if (!description) {
+      const message = app.lastElementChild!;
+      whenRunnable(driver, instance, message, () => location.reload());
+      return;
+    }
     if (state.panel === "inspector") {
       inspect(app, driver, description);
       return;

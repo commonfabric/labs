@@ -21,6 +21,7 @@ use commonfabric_core_store::{
     sequencer::{
         BatchLimits, BatchOptions, EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer,
     },
+    space::writer_audit::WriterChanges,
 };
 use commonfabric_core_verify::{
     BOOTSTRAP_EXECUTION_PROFILE,
@@ -351,6 +352,8 @@ fn lock_with_fields(
             (3, LockScope::Fields(R), ready),
             (6, LockScope::Fields(R), Some("extra")),
             (7, LockScope::Handler, Some("edit")),
+            (8, LockScope::Handler, Some("other")),
+            (9, LockScope::Policy, Some("writers")),
         ],
         BTreeMap::new(),
     )
@@ -2063,6 +2066,165 @@ fn replay_reopens_the_saved_source_designated_root_and_branch_image() {
     );
     assert!(recovered.instances(OWNER).unwrap()[0].is_root);
     assert_eq!(recovered.branch_image(OWNER, branch).unwrap().0, b"frozen");
+}
+
+/// Installs `p` as the server does after it has compiled the bundle of `text`.
+fn recompiled(
+    space: &mut SpaceInstance,
+    running: Saved,
+    p: &ExecutablePlan,
+    text: &str,
+) -> Result<Saved, String> {
+    let files = SourceFiles {
+        entry: "main.ts".into(),
+        modules: [("main.ts".into(), text.as_bytes().to_vec())].into(),
+        lock: b"fixed".to_vec(),
+    };
+    let plans = [SourcePlan {
+        plan: p,
+        entry: &files.entry,
+        export: "default",
+        debug: None,
+    }];
+    let names = lock_with_fields(p.header.lineage, Some("amount"), Some("ready"));
+    let installed = space.install_recompiled(
+        running,
+        &[77; 32],
+        2,
+        CompiledSave {
+            plans: &plans,
+            files: &files,
+            compiler_version: "v2",
+            lock: &names,
+            previous_lock: Some((running.bundle_id, &names)),
+            consumers: &[],
+            diagnostics: vec![],
+        },
+    );
+    installed.unwrap()
+}
+
+#[test]
+fn the_server_installs_what_it_compiled_from_the_running_bundle() {
+    let f = Fixture::new("recompiled");
+    let mut space = f.create();
+    let first = install(&mut space, 1, &handler(1), "main");
+
+    let other = recompiled(&mut space, first, &handler(2), "other").unwrap_err();
+    assert!(other.contains("Invalid"), "{other}");
+    assert_eq!(space.running(LINEAGE), Some(first));
+    assert!(!space.replaced_by_host(&first));
+
+    let second = recompiled(&mut space, first, &handler(2), "main").unwrap();
+    assert_eq!(second.actor, history::HOST);
+    assert_eq!(second.revision, 2);
+    assert_eq!(second.bundle_id, first.bundle_id);
+    assert_ne!(second.plan_hash, first.plan_hash);
+
+    // An owner saved while the server compiled.
+    let late = recompiled(&mut space, first, &handler(3), "main").unwrap_err();
+    assert!(late.contains("present_revision: Some(2)"), "{late}");
+    drop(space);
+    let space = f.open();
+    assert_eq!(space.running(LINEAGE), Some(second));
+    assert_eq!(
+        space.installations(OWNER).unwrap(),
+        [(first.plan_hash, second)]
+    );
+
+    // An owner goes back to the first plan.
+    let mut space = space;
+    let third = install(&mut space, 3, &handler(1), "main");
+    assert_eq!(third.plan_hash, first.plan_hash);
+    assert!(space.replaced_by_host(&third));
+    assert!(!space.replaced_by_host(&second));
+}
+
+#[test]
+fn a_plan_that_the_server_compiled_can_have_other_writers() {
+    let other = HandlerId(8);
+    let written_by = |writers: &[HandlerId]| {
+        let id = PolicyId(9);
+        let mut p = handler(1);
+        let edit = p.handlers[&HandlerId(7)].clone();
+        p.handlers.insert(other, edit);
+        let alternatives = writers
+            .iter()
+            .map(|writer| PolicyAtom {
+                kind: atom_kind::HANDLER,
+                parameters: vec![AtomParameter::Int {
+                    value: writer.0.into(),
+                }],
+                guards: Default::default(),
+                evidence: Default::default(),
+            })
+            .collect();
+        p.policies.insert(
+            id,
+            PolicyDef {
+                confidentiality: Confidentiality {
+                    clauses: Default::default(),
+                },
+                integrity: IntegrityExpr::None,
+                authorship: None,
+                represented_principal: None,
+                authorized_writers: Some(Confidentiality {
+                    clauses: [PolicyClause { alternatives }].into(),
+                }),
+            },
+        );
+        let field = p.relations.get_mut(&R).unwrap().fields.get_mut(&F).unwrap();
+        field.write_ceiling = Some(id);
+        p
+    };
+    let f = Fixture::new("recompiled-writers");
+    let mut space = f.create();
+    let first = install(&mut space, 1, &written_by(&[HandlerId(7)]), "main");
+    let wider = written_by(&[HandlerId(7), other]);
+    let second = recompiled(&mut space, first, &wider, "main").unwrap();
+    // Owners can read what changed.
+    let record = space.save_approval(OWNER, second).unwrap().unwrap();
+    assert_eq!(record.prior, Some(first.plan_hash.0));
+    let WriterChanges::V1(changes) = record.changes;
+    assert_eq!(changes.len(), 1);
+
+    // An upgrade cannot tell yet that only the compiler changed a floor.
+    let mut open = wider.clone();
+    open.policies
+        .get_mut(&PolicyId(9))
+        .unwrap()
+        .authorized_writers = None;
+    let refused = recompiled(&mut space, second, &open, "main").unwrap_err();
+    assert!(refused.contains("LoosenedIntegrity"), "{refused}");
+    assert_eq!(space.running(LINEAGE), Some(second));
+}
+
+#[test]
+fn a_space_keeps_the_last_try_for_the_plan_that_runs() {
+    let f = Fixture::new("recompile-entry");
+    let mut space = f.create();
+    let first = install(&mut space, 1, &handler(1), "main");
+    assert_eq!(space.recompile(LINEAGE).unwrap(), None);
+    for refused in [None, Some("main.ts does not compile".into())] {
+        let entry = Recompile {
+            plan: first.plan_hash,
+            build: "a build".into(),
+            starts: 3,
+            time_ms: 5,
+            refused,
+        };
+        space.record_recompile(LINEAGE, &entry).unwrap();
+        drop(space);
+        space = f.open();
+        assert_eq!(space.recompile(LINEAGE).unwrap(), Some(entry));
+    }
+
+    // The entry says nothing of the next plan, also after a removal.
+    install(&mut space, 2, &handler(2), "main");
+    assert_eq!(space.recompile(LINEAGE).unwrap(), None);
+    space.forget(session(OWNER), LINEAGE, 3).unwrap();
+    install(&mut space, 4, &handler(1), "main");
+    assert_eq!(space.recompile(LINEAGE).unwrap(), None);
 }
 
 fn add_reference(p: &mut ExecutablePlan, id: InputId, kind: RefKind) {
