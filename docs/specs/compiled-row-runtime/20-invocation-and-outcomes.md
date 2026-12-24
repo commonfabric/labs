@@ -212,7 +212,8 @@ enum Shown<T> { Value(T), Withheld }
 
 - **CALL-11.** A committed outcome carries the handler's result as a value
   of the verb's result type. A verb whose handler returns nothing has the
-  result type `Unit`.
+  result type `Unit`. A result type that includes `undefined` is `Optional`,
+  and the result is then the value itself, or `Unit` if there is none.
 - **CALL-12.** A committed outcome lists the rows the event created, each
   with its allocation site, its ordinal at that site, and the identifier
   the server minted (CLIENT-46). The identifiers enter the set the session
