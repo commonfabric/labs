@@ -206,10 +206,34 @@ tagged! {
 pub struct ReviewedSite<'a> {
     pub event: &'a EventBinding,
     control: &'a PlanTable<Text, Attribute>,
+    children: &'a [TemplateNode],
     surface: Option<&'a PlanTable<Text, Attribute>>,
 }
 
 impl ReviewedSite<'_> {
+    /// The words that the control shows. A control whose words the template
+    /// does not fix has the name of its action instead.
+    pub fn words(&self, constants: &[Constant]) -> Option<String> {
+        let mut words = Vec::new();
+        let mut pending: Vec<_> = self.children.iter().rev().collect();
+        while let Some(node) = pending.pop() {
+            match node {
+                TemplateNode::Text { value } => {
+                    words.extend(String::from_utf16(&value.to_utf16()));
+                }
+                TemplateNode::Element { children, .. }
+                | TemplateNode::Component { children, .. }
+                | TemplateNode::Fragment { children } => pending.extend(children.iter().rev()),
+                _ => return self.contract(constants).map(|contract| contract.action),
+            }
+        }
+        let words = words.concat();
+        match words.trim() {
+            "" => self.contract(constants).map(|contract| contract.action),
+            words => Some(words.to_owned()),
+        }
+    }
+
     /// Resolves the declaration on the control and its surface. The signed
     /// plan fixes the values of the constant IDs.
     pub fn contract(&self, constants: &[Constant]) -> Option<UiContract> {
@@ -261,6 +285,12 @@ impl TemplateDef {
         Some((site.event, site.contract(constants)?))
     }
 
+    /// Returns the words that a reviewed control shows.
+    pub fn reviewed_words(&self, node: u32, constants: &[Constant]) -> Option<String> {
+        self.reviewed_site(&mut |id, _| id == node)?
+            .words(constants)
+    }
+
     /// Lists the reviewed events by node. A valid template numbers each one
     /// differently.
     pub fn reviewed_sites(&self) -> PlanTable<u32, ReviewedSite<'_>> {
@@ -299,6 +329,7 @@ impl TemplateDef {
                         let site = ReviewedSite {
                             event,
                             control,
+                            children,
                             surface,
                         };
                         if let EventBindingTarget::Reviewed { node, .. } = event.target

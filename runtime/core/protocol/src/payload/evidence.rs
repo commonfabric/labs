@@ -57,6 +57,15 @@ impl<T: Binary> Binary for Vec<T> {
     }
 }
 
+impl<const N: usize> Binary for [u8; N] {
+    fn read(input: &mut Reader) -> Result<Self> {
+        input.fixed()
+    }
+    fn write(&self, out: &mut Writer) -> Result<()> {
+        out.bytes(self)
+    }
+}
+
 impl<T: Binary> Binary for Option<T> {
     fn read(input: &mut Reader) -> Result<Self> {
         optional(input, T::read)
@@ -111,6 +120,14 @@ fields!(Label {
     integrity
 });
 fields!(PinnedSource { url, commit_sha });
+fields!(CommandCapture {
+    kernel_name,
+    subject,
+    surface,
+    event_id,
+    value_digest,
+    snapshot_digest
+});
 fields!(PinnedSourcePattern { url, commit_sha });
 variants!(RuntimeEnvironment{
     0=>Local{device_id,platform,app_id,attestation},
@@ -224,6 +241,7 @@ impl Binary for IntegrityAtom {
                 principal: Binary::read(input)?,
                 delegate: Binary::read(input)?,
             },
+            6 => Self::PromptSlotBound(Box::new(Binary::read(input)?)),
             _ => return Err(Error::Encoding),
         })
     }
@@ -265,6 +283,10 @@ impl Binary for IntegrityAtom {
                 out.byte(5)?;
                 principal.write(out)?;
                 delegate.write(out)
+            }
+            Self::PromptSlotBound(capture) => {
+                out.byte(6)?;
+                capture.write(out)
             }
         }
     }

@@ -17,9 +17,10 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use harness_fabric::{Delegated, Settings};
 use harness_loop::{Canceled, Clock};
 use harness_records::{
-    Digest, EventBody, IdempotencyKey, Label, NoticeBody, ProfileChoice, ProfileName, PromptPart,
-    PromptRole, ProtocolError, ProviderSource, RESULT_SCHEMA_HEADING, ResultSchema, RunOutcome,
-    RunStatus, SessionId, SessionOpenParams, SessionStatus, Timestamp, TurnStartParams,
+    CapturedCommand, Digest, EventBody, IdempotencyKey, Label, NoticeBody, ProfileChoice,
+    ProfileName, PromptEvidence, PromptPart, PromptRole, ProtocolError, ProviderSource,
+    RESULT_SCHEMA_HEADING, ResultSchema, RunOutcome, RunStatus, SessionId, SessionOpenParams,
+    SessionStatus, Timestamp, TurnStartParams,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -396,10 +397,35 @@ fn request(field: &TypedField, issuer: &str, signer: &str) -> Option<Request> {
     })
 }
 
-/// The role of a prompt part labeled `label` in a run for `subject`. The
-/// worker takes no stored text as a direct command because of its author: a
-/// label names who wrote a value and not what it was written for. Text of
-/// another person or of an outside source is quoted material.
+/// The command that `subject` gave with the text `prompt` by pressing a
+/// control, as the server's label of the text records it (RUN-15).
+fn command(label: &Label, subject: &str, prompt: &str) -> Option<PromptEvidence> {
+    let digest = Digest::of(prompt.as_bytes()).to_bytes();
+    let capture = label.0.integrity.iter().find_map(|atom| match atom {
+        IntegrityAtom::PromptSlotBound(capture) if capture.commands(subject, digest) => {
+            Some(capture)
+        }
+        _ => None,
+    })?;
+    Some(PromptEvidence::direct_command(
+        CapturedCommand {
+            source: "request".into(),
+            kernel_name: "cf-harness".into(),
+            surface: capture.surface.clone(),
+            subject: subject.into(),
+            capture: capture.event_id.clone(),
+            slot_digest: Digest::of(b"requests.prompt").to_bytes(),
+            label: label.clone(),
+        },
+        prompt,
+    ))
+}
+
+/// The role of a prompt part labeled `label` in a run for `subject` that is
+/// no command of theirs. The worker takes no stored text as a direct command
+/// because of its author: a label names who wrote a value and not what it was
+/// written for. Text of another person or of an outside source is quoted
+/// material.
 fn role(label: &Label, subject: &str) -> PromptRole {
     let another = label.0.integrity.iter().any(|atom| match atom {
         IntegrityAtom::AuthoredBy { sender, .. } => sender != subject,
@@ -411,6 +437,7 @@ fn role(label: &Label, subject: &str) -> PromptRole {
             audience != subject
         }
         IntegrityAtom::ExternalIngest(_) => true,
+        IntegrityAtom::PromptSlotBound(capture) => capture.subject != subject,
         _ => false,
     });
     if another {
@@ -494,8 +521,8 @@ impl Worker {
         format!("{PREFIX}{}:{}", Digest::of(namespace.as_bytes()), row.id).into()
     }
 
-    /// The parts of the request's prompt, each with its own label. None holds
-    /// evidence of a direct command, because the worker captures none.
+    /// The parts of the request's prompt, each with its own label. A part is a
+    /// direct command where the requester gave its text by pressing a control.
     fn parts(&self, row: &Request) -> Vec<PromptPart> {
         let subject = self.engine.issuer.to_string();
         let mut parts = vec![];
@@ -529,11 +556,15 @@ impl Worker {
                     &row.response.0.confidentiality,
                 );
             }
+            let evidence = command(&label, &subject, prompt);
             parts.push(PromptPart {
-                role: role(&label, &subject),
+                role: match evidence {
+                    Some(_) => PromptRole::DirectCommand,
+                    None => role(&label, &subject),
+                },
                 content: prompt.clone().into(),
                 label: (!label.is_public()).then_some(label),
-                evidence: None,
+                evidence,
                 data: None,
             });
         }
@@ -982,9 +1013,18 @@ impl Worker {
                     data: None,
                 });
             }
+            // The request may give exactly the commands that its labels record.
+            let mut grant = self.grant.clone();
+            for evidence in parts.iter().filter_map(|part| part.evidence.as_ref()) {
+                let slot = &evidence.influence.0;
+                let subjects = grant.commands.0.entry(slot.surface.clone()).or_default();
+                if !subjects.contains(&slot.subject) {
+                    subjects.push(slot.subject.clone());
+                }
+            }
             self.service
                 .start_with(
-                    &self.grant,
+                    &grant,
                     TurnStartParams {
                         prompt_confidentiality: prompt,
                         session: session.clone(),

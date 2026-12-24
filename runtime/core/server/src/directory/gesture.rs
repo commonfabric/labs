@@ -2,14 +2,29 @@
 //! Reviews are session-local and die with the signing connection.
 
 use super::{Peer, create::Live};
-use crate::{auth::hex, lifecycle::now, plans::ReviewCrypto, protocol::EventMessage};
+use crate::{
+    auth::{did, hex},
+    lifecycle::now,
+    plans::ReviewCrypto,
+    protocol::EventMessage,
+};
 use commonfabric_core_abi::space::{Nonce, Review, TemplateReview};
-use commonfabric_core_exec::{cfc::ReviewTarget, space_instance::SpaceVerbId};
+use commonfabric_core_exec::{
+    cfc::{GivenCommand, ReviewTarget},
+    space_instance::SpaceVerbId,
+};
 use commonfabric_core_ir::plan::{HandlerId, PlanHash, VerbId, ViewId};
-use commonfabric_core_kernel::trusted::{
-    self, Action, Binding, NonceRecord, Refusal, ReviewState, SignedGesture, Transaction, Values,
+use commonfabric_core_kernel::{
+    CommandCapture,
+    trusted::{
+        self, Action, Binding, NonceRecord, Refusal, ReviewState, SignedGesture, Transaction,
+        Values,
+    },
 };
 use serde::Deserialize;
+
+/// The name of this server as the origin of a command that a press gave.
+const COMMAND_KERNEL: &str = "commonfabric-server";
 
 #[derive(Clone, Copy, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "lowercase")]
@@ -143,6 +158,7 @@ fn commit_requires_the_nonce_to_match_the_endorsement_kind() -> crate::HostResul
             trusted_pattern: "Review".into(),
             required_event_integrity: vec!["Review".into()],
         },
+        words: None,
         disclosed: Default::default(),
         bindings: Default::default(),
         inputs: Default::default(),
@@ -734,10 +750,32 @@ pub(super) fn verify_gesture(
     } else {
         trusted::commit(&crypto, &mut tx, request)?;
     }
-    Ok(Some(ApprovalEvidence {
-        id: crate::auth::decode_hex(&lookup.nonce).ok_or(Refusal::Missing)?,
-        slice,
-    }))
+    let id = crate::auth::decode_hex(&lookup.nonce).ok_or(Refusal::Missing)?;
+    if let (Some(slice), Some((state, action, plan, ..))) = (&slice, template) {
+        let evidence: trusted::Evidence =
+            serde_json::from_str(&signed.payload).map_err(|_| Refusal::Missing)?;
+        // What the person typed, what the control disclosed, and its own words.
+        let texts = evidence
+            .user_inputs
+            .into_values()
+            .chain(state.disclosed.values().cloned())
+            .chain(state.words.clone());
+        let press = CommandCapture {
+            kernel_name: COMMAND_KERNEL.into(),
+            subject: did(&peer.session.principal.0),
+            surface: format!(
+                "{}:{}:{}",
+                hex(&plan.0),
+                hex(&action.template_hash),
+                action.action_node
+            ),
+            event_id: hex(&id),
+            value_digest: [0; 32],
+            snapshot_digest: commonfabric_core_identity::sha256(slice),
+        };
+        session.give_command(GivenCommand::new(&press, texts));
+    }
+    Ok(Some(ApprovalEvidence { id, slice }))
 }
 
 struct Approval<'a> {

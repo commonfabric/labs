@@ -2,9 +2,11 @@
 
 use super::{Session, ir};
 use crate::{Datum, Reference, RowKey, Value};
+use commonfabric_core_identity::sha256;
 use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::trusted::{self, Refusal, Request, SessionCrypto, Transaction};
+use commonfabric_core_kernel::{CommandCapture, IntegrityAtom};
 
 /// Host snapshot for the reviewed action. The template commits to the
 /// handler and the ordered tuple, independently of the plan hash.
@@ -28,6 +30,35 @@ pub struct TemplateTarget {
     pub node: u32,
     pub owner: [u8; 32],
     pub contract: ir::UiContract,
+}
+
+/// The name in `data-ui-event-integrity` by which a surface declares that its
+/// controls give commands.
+pub const DIRECT_COMMAND: &str = "DirectCommand";
+
+/// The texts that a person gave as commands with one press.
+pub struct GivenCommand {
+    /// The capture of each text, by the digest of the text.
+    captures: std::collections::BTreeMap<[u8; 32], CommandCapture>,
+}
+
+impl GivenCommand {
+    /// Binds each of `texts` to a press. `press` has the facts that they share.
+    pub fn new(press: &CommandCapture, texts: impl IntoIterator<Item = String>) -> Self {
+        let captures = texts
+            .into_iter()
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| {
+                let value_digest = sha256(text.as_bytes());
+                let capture = CommandCapture {
+                    value_digest,
+                    ..press.clone()
+                };
+                (value_digest, capture)
+            })
+            .collect();
+        Self { captures }
+    }
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -266,6 +297,7 @@ impl Session {
     ) -> Result<(), Refusal> {
         self.template_review = None;
         self.review = None;
+        self.command = None;
         let evidence = crypto
             .decode(&request.gesture.ok_or(Refusal::Missing)?.payload)
             .ok_or(Refusal::Missing)?;
@@ -293,6 +325,40 @@ impl Session {
             target.contract.into(),
         ));
         Ok(())
+    }
+
+    /// Records the commands of the press that `verify_template` just admitted.
+    /// A surface that does not declare `DirectCommand` gives none.
+    pub fn give_command(&mut self, command: GivenCommand) {
+        let declared = self.template_review.as_ref().is_some_and(|(.., contract)| {
+            let mut names = contract.required_event_integrity.iter();
+            names.any(|name| name == DIRECT_COMMAND)
+        });
+        self.command = declared.then(|| command.into());
+    }
+
+    /// Whether the press of this event gave a command.
+    pub(crate) fn gives_command(&self) -> bool {
+        self.command.is_some()
+    }
+
+    /// The claim that the sender gave exactly this text as a command, with the
+    /// press that `handler` answers in this event.
+    pub(crate) fn command(
+        &self,
+        plan: ir::PlanHash,
+        handler: ir::HandlerId,
+        ingress: u64,
+        text: &ir::Text,
+    ) -> Option<IntegrityAtom> {
+        let command = self.command.as_ref()?;
+        let (p, h, i, _) = self.template_review.as_ref()?;
+        if (*p, *h, *i) != (plan, handler, ingress) {
+            return None;
+        }
+        let text = String::from_utf16(&text.to_utf16()).ok()?;
+        let capture = command.captures.get(&sha256(text.as_bytes()))?;
+        Some(IntegrityAtom::PromptSlotBound(Box::new(capture.clone())))
     }
 
     pub(crate) fn permits_template(

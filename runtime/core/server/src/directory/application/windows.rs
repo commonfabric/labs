@@ -208,6 +208,8 @@ impl mounts::Source for DirectoryWindows<'_> {
 /// Rebuilds only bindings of a currently mounted control under the viewer's display ceiling.
 pub(in crate::directory) struct Action {
     pub contract: commonfabric_core_ir::plan::UiContract,
+    /// What the control itself says.
+    pub words: Option<String>,
     pub disclosed: BTreeMap<String, String>,
     pub bindings: BTreeMap<String, (Vec<u8>, Vec<u8>)>,
     pub inputs: BTreeMap<u32, String>,
@@ -618,6 +620,7 @@ impl Live {
         }
         Some(Action {
             contract,
+            words: template.reviewed_words(action.action_node, &plan.constants),
             disclosed,
             bindings,
             inputs,

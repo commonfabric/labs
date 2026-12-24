@@ -802,7 +802,32 @@ impl Machine<'_, '_, '_> {
             }
         }
         collect_files(&datum.value, &mut evidence);
+        #[cfg(not(target_arch = "wasm32"))]
+        evidence.extend(self.command(datum)?);
         self.add_evidence(datum, evidence)
+    }
+
+    /// The claim that the person who pressed a control gave this text as a
+    /// command. An equal text is enough, because the person approved the text
+    /// itself and not where the handler takes it from.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn command(&mut self, mut value: &Datum) -> Step<Option<IntegrityAtom>> {
+        let Some(handler) = self.handler else {
+            return Ok(None);
+        };
+        if !self.environment.session.gives_command() {
+            return Ok(None);
+        }
+        while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*value.value {
+            value = inner;
+        }
+        let Value::Text(text) = &*value.value else {
+            return Ok(None);
+        };
+        self.charge(text.index_key().len() as u64)?;
+        let plan = self.environment.plan.hash();
+        let session = &self.environment.session;
+        Ok(session.command(plan, handler, self.ingress, text))
     }
 
     /// The authorship that a firing passes on with a value it stores (LABEL-108).
@@ -818,7 +843,7 @@ impl Machine<'_, '_, '_> {
         Ok(Self::resolve(self.labels, &value.label)?
             .integrity()
             .iter()
-            .filter(|atom| atom.is_authorship())
+            .filter(|atom| atom.is_of_one_value())
             .cloned()
             .collect())
     }
