@@ -392,7 +392,7 @@ states what a committed outcome and a refusal carry:
 | Committed | The event's handler ran and its batch is durable | Removes the pending event and applies its confirmed writes, in the one step of CLIENT-16 |
 | Refused | A handler, a label check, or an earlier refusal in its dependencies stopped it | Removes the pending event and its dependents and shows the reason (CLIENT-48) |
 | `fault` | The core faulted on the event, as [Server host](11-server-host.md#faults) describes. The outcome names no cause. | As for a refusal, with a reason that says only that the action failed. It does not send the event again. |
-| `busy` | The space's queue is full, or the principal is over the bound of LABEL-59. The outcome says when to retry. | Keeps the pending event and its prediction, and sends it again as CLIENT-24 describes |
+| `busy` | The space's queue is full, the principal is over the bound of LABEL-59, or the event reads another space, such as the viewer's home, that is in use or cannot be read at the moment (SERVER-21). An event that waits for a copy from another server follows XSPACE-66. The outcome says when to retry. | Keeps the pending event and its prediction, and sends it again as CLIENT-24 describes |
 | `plan-changed` | The space moved to a new plan and the verb no longer accepts the event's arguments or runs through another handler (CALL-8), as [Lifecycle and migration](13-lifecycle-and-migration.md) describes | Removes the pending event and its dependents, and loads the new plan as CLIENT-26 describes |
 
 - **CLIENT-24.** After a `busy` outcome the client waits the stated time and
@@ -413,11 +413,12 @@ states what a committed outcome and a refusal carry:
   its waiting events as fit into these 32 beside the messages that close its
   views. Events beyond that are lost with the page.
 - **CLIENT-25.** A `subscribe` or a `window` can also be answered `busy`
-  when a space is over its memory budget. The client keeps what it shows,
-  marks the view as loading, and asks again after the stated time. A `busy`
-  that names the `subscribe` of an open view ends that view, for example
-  because its space moves to another server. The client then subscribes again
-  in the same way.
+  when a space is over its memory budget, or when a space that the view
+  reads, such as the viewer's home, is in use or cannot be read at the
+  moment. The client keeps what it shows, marks the view as loading, and
+  asks again after the stated time. A `busy` that names the `subscribe` of
+  an open view ends that view, for example because its space moves to
+  another server. The client then subscribes again in the same way.
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
   naming the plans it holds, and the `first` message carries the new plan.
   Views whose template hash changed are mounted again. The client does not

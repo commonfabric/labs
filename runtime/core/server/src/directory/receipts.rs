@@ -756,13 +756,12 @@ impl Live {
                     AdminError::History(history::Error::Undecoded(_)) => ReasonClass::Unavailable,
                     _ => ReasonClass::Guard,
                 };
-                // Nothing is recorded for a busy provider, so the client can
-                // send the same event again.
+                // Nothing is recorded for a provider that cannot be read, so
+                // the client can send the same event again.
                 if class == ReasonClass::Unavailable
                     && !self.application.busy_sources.borrow().is_empty()
                 {
-                    let retry_after_ms = peer.limits.retry_after_ms;
-                    return Ok((Outcome::Busy { retry_after_ms }, previous));
+                    return Ok((self.before_admission(peer, class), previous));
                 }
                 if branch.is_some() || matches!(class, ReasonClass::Invalid | ReasonClass::NotFound)
                 {
