@@ -714,8 +714,10 @@ A _position_ is a point in a space's order of commits.
 
 ### Parking and waking
 
-A space parks when it has no session, no maintained view, and no rule due
-within a grace period.
+A space parks when it has no session, no maintained view, no upgrade under
+a follow in progress
+([FOLLOW-17](25-releases-and-following.md#learning-of-a-release)), and no
+rule due within a grace period.
 
 1. The sequencer finishes its batch, so the durable position equals the
    sequenced position.
