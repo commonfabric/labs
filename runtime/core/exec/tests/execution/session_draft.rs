@@ -746,3 +746,62 @@ fn a_saved_plan_with_an_unused_input_types_locally_only_when_the_input_has_a_pub
         );
     }
 }
+
+/// CLIENT-54: a later event carries the value without its label, so a value
+/// goes to the tab only if every read of its field adds the same clauses again.
+#[test]
+fn a_session_value_is_returned_only_if_its_field_declares_its_label() {
+    use commonfabric_core_exec::runtime::{Change, Run, Staged};
+    let mut plan = fixture();
+    plan.relations.get_mut(&REL).unwrap().scope = Scope::PerSession;
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let mut private = |name: &str| {
+        let confidentiality = vec![vec![Atom::User(name.into())]];
+        let label = Label {
+            confidentiality,
+            ..Default::default()
+        };
+        labels.intern(label).unwrap()
+    };
+    let (ada, ben) = (private("Ada"), private("Ben"));
+    let instance = [9; 32];
+    for (declared, label, returned) in [
+        (&public, &public, true),
+        (&ada, &public, true),
+        (&ada, &ada, true),
+        (&public, &ada, false),
+        (&ben, &ada, false),
+    ] {
+        let mut world = world(&labels);
+        world.field_labels.insert((REL, KEY), declared.clone());
+        let value = Datum::new(Value::Int(3), label.clone());
+        let write = Staged {
+            bound_verbs: Default::default(),
+            text: None,
+            change: Change::Set(session_key(instance, REL, 0), KEY, value),
+            destination: Destination::Field(REL, KEY),
+            site: InstructionSite {
+                function: FunctionId(0),
+                block_path: vec![],
+                instruction: 0,
+            },
+            label: public.clone(),
+        };
+        let run = Run {
+            branch_label: public.clone(),
+            result: Ok(Datum::new(Value::Undefined, public.clone())),
+            changes: vec![write],
+            observations: Default::default(),
+            fuel_used: 0,
+            fuel_label: public.clone(),
+            bound: None,
+        };
+        let values = session_values(&plan, HANDLER, &world, &run, instance, 0, &labels);
+        assert_eq!(
+            values.map(|values| values.len()),
+            returned.then_some(1),
+            "{label:?} in a field that declares {declared:?}"
+        );
+    }
+}

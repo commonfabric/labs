@@ -22,36 +22,10 @@ pub struct SessionResult {
     pub values: Vec<(FieldUse, views::Field)>,
 }
 
-/// Whether the browser runs the handler on values that it holds.
-fn predicts(plan: &ExecutablePlan, id: HandlerId) -> bool {
-    fn bound(node: &TemplateNode, id: HandlerId) -> bool {
-        let (events, children) = match node {
-            TemplateNode::Element {
-                events, children, ..
-            }
-            | TemplateNode::Component {
-                events, children, ..
-            } => (Some(events), children.as_slice()),
-            TemplateNode::Guest { events, .. } => (Some(events), &[][..]),
-            TemplateNode::Fragment { children } => (None, children.as_slice()),
-            _ => return false,
-        };
-        events.is_some_and(|events| {
-            events.values().any(|event| {
-                matches!(event.target, EventBindingTarget::Handler { handler } if handler == id)
-                    && matches!(event.prediction, Prediction::Predict { .. })
-            })
-        }) || children.iter().any(|child| bound(child, id))
-    }
-    let effects = &plan.handlers[&id].effects;
-    // Only a handler that writes through its parameters is predicted.
-    !effects.writes_through_parameters.is_empty()
-        && plan.templates.values().any(|t| bound(&t.root, id))
-}
-
 /// Collects what `run` wrote to the session fields of `instance`. Returns
-/// nothing if the browser predicts the handler, if the handler cannot write a
-/// session field, or if a value cannot leave the server and come back.
+/// nothing if the handler cannot write a session field, or if a value cannot
+/// leave the server and come back. The browser may have predicted the handler,
+/// but the server does not know with which rows.
 pub fn session_values(
     plan: &ExecutablePlan,
     handler: HandlerId,
@@ -62,7 +36,7 @@ pub fn session_values(
     labels: &LabelDictionary,
 ) -> Option<Vec<(FieldUse, views::Field)>> {
     let def = plan.handlers.get(&handler)?;
-    if !writes_session(plan, def, world) || predicts(plan, handler) {
+    if !writes_session(plan, def, world) {
         return None;
     }
     let mut values = PlanTable::new();
