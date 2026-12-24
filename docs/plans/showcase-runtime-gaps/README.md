@@ -23,7 +23,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 3 | Show a stored file on a page that knows its reader's profile | SHOW-38 | Showcase builder | `claude/showcase-stored-file` | ☐ | | | ☐ | ☐ | building; the fix is committed and its tests pass; the wider tests and the browser check are left |
 | 22 | An embedded view stays inside its own area | SHOW-39 | session of #10891 | | ☐ | | | ☐ | ☐ | open again: goes away when `{ref}` in JSX draws an instance in the same tree, which that session builds next. The confirmation of `25cb7e1188` was for a version that does not merge |
 | 4 | Shapes and colors in a drawing follow data |  | Showcase builder | `claude/showcase-drawing` | ✅ | #10995 | `1ce6a62552` | ☐ | ☐ | handed over; a computed path has no length limit of its own, 192,004 characters draw, and a page's work budget stops one of 384,004 |
-| 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ☐ | | | ☐ | ☐ | free to build, both in drawings and in `style`; no check for embedded views any more; merges after item 4 |
+| 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ☐ | #11167 | | ☐ | ☐ | building: draft pull request on top of item 4, both in drawings and in `style`; browser checks are left; merges after item 4 |
 | 6 | An event arrow can use what the event sends |  | | | ☐ | | | ☐ | ☐ | not started; after 5 |
 | 7 | Where a press or a drop happened |  | | | ☐ | | | ☐ | ☐ | not started; after 6 |
 | 21 | A page with a required wish can be the root of a space | SHOW-40 | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 1 |
