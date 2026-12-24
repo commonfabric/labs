@@ -33,14 +33,19 @@ pub(in crate::directory) struct Ui {
 }
 
 impl Ui {
-    pub(super) fn load(store: &Store, plan: &ExecutablePlan, instance: [u8; 32]) -> Option<Self> {
+    pub(super) fn load(
+        store: &Store,
+        plan: &ExecutablePlan,
+        hash: PlanHash,
+        instance: [u8; 32],
+    ) -> Option<Self> {
         let lineage = plan.header.lineage;
         let configured = install::is_configured(store, lineage, instance).ok()?;
         let inputs = if configured {
             Some(if plan.inputs.is_empty() {
                 Vec::new()
             } else {
-                install::local_bindings(store, plan).ok()?.inputs
+                install::local_bindings(store, plan, hash).ok()?.inputs
             })
         } else {
             None
@@ -297,6 +302,15 @@ fn project_windows(
     let Some(assets) = assets else {
         return Some(false);
     };
+    if !assets
+        .entries
+        .get(&installed.hash)?
+        .parts
+        .composed()
+        .is_empty()
+    {
+        return Some(true);
+    }
     let mut plans = vec![];
     for hash in assets.delivery_hashes([installed.hash]).ok()? {
         let child = assets.entries.get(&hash)?.installed.verified();
@@ -450,7 +464,8 @@ pub(super) fn collection<'a>(
             .borrow()
             .snapshot_time()
             .unwrap_or_else(|| now() / 1000);
-        let seed = install::local_bindings(live.core.store(), &installed.plan).ok()?;
+        let seed =
+            install::local_bindings(live.core.store(), &installed.plan, installed.hash).ok()?;
         let render_positions = historical.as_ref().map(|render| render.positions);
         let provider = crate::exec_core::Provider::configured(
             eval,
@@ -541,7 +556,7 @@ pub(super) fn collection<'a>(
                                 return Err(unavailable());
                             }
                             child.ui = Some(
-                                Ui::load(store, &child.plan, row.instance)
+                                Ui::load(store, &child.plan, child.hash, row.instance)
                                     .ok_or_else(unavailable)?,
                             );
                             let mut execution = live.execution();
@@ -602,7 +617,12 @@ pub(super) fn collection<'a>(
             &mut |member, interface, field, labels| {
                 let id = *member.instance.as_bytes();
                 let asset = assets.entries.get(&member.plan)?;
-                let ui = Ui::load(store, asset.installed.verified().executable(), id)?;
+                let ui = Ui::load(
+                    store,
+                    asset.installed.verified().executable(),
+                    member.plan,
+                    id,
+                )?;
                 let mut child = if render_positions.is_some() && ui.configured() {
                     live.historical_member(peer, member, asset)?
                 } else {
@@ -652,6 +672,60 @@ pub(super) fn collection<'a>(
         )
         .ok()?,
     )))
+}
+
+/// Checks the values that a browser sends for session fields of its mount. A
+/// new session has not been sent a row yet, so its values may not name one.
+pub(crate) fn checked_controls(
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    fields: &PlanKeys<FieldUse>,
+    bytes: &[u8],
+    labels: &LabelDictionary,
+    new_session: bool,
+) -> Option<Controls> {
+    let inputs =
+        commonfabric_core_abi::Core::session_inputs(bytes, &labels.public(), &Default::default())?;
+    let checked = inputs.into_iter().map(|((row, field), value)| {
+        let slot = FieldUse {
+            relation: row.relation,
+            field,
+        };
+        let key = client::session_key(policy.instance, row.relation, policy.partition);
+        if !fields.contains(&slot) || row != key {
+            return None;
+        }
+        let ty = &plan.relations[&slot.relation].fields[&field].ty;
+        if !crate::resolve::valid_principals(&value)
+            || !client::valid_input(plan, ty, &value)
+            || new_session && client::refers_to_row(&value)
+        {
+            return None;
+        }
+        Some((slot, views::Field::pack(plan, ty, &value, labels).ok()?))
+    });
+    checked.collect()
+}
+
+/// Returns the values that a tab brings to a new session (CLIENT-7), or none
+/// if one of them is invalid. The views then show the declared defaults. A tab
+/// that does not hold the plan gave its values to the fields of another one.
+pub(crate) fn resumed_controls(
+    plan: &ExecutablePlan,
+    hash: PlanHash,
+    policy: &BrowserPolicy,
+    held: &[[u8; 32]],
+    bytes: &[u8],
+    labels: &LabelDictionary,
+) -> Controls {
+    if bytes.is_empty()
+        || bytes.len() > commonfabric_core_protocol::MAX_SESSION_VALUES
+        || !held.contains(&hash.0)
+    {
+        return Controls::default();
+    }
+    let fields = views::session_fields(plan, policy, plan.views.keys().copied());
+    checked_controls(plan, policy, &fields, bytes, labels, true).unwrap_or_default()
 }
 
 type Defaults = BTreeMap<FieldUse, (views::Field, Option<commonfabric_core_exec::Datum>)>;
@@ -1074,6 +1148,8 @@ pub(super) struct Browser {
     held: Vec<[u8; 32]>,
     providers: BTreeMap<[u8; 32], State>,
     controls: State,
+    // The values of the subscription's message, until the first projection.
+    resumed: Mutex<Vec<u8>>,
     detached: bool,
     rows: BTreeMap<[u8; 32], RelationId>,
     window: Option<commonfabric_core_exec::subs::ViewWindow>,
@@ -1113,6 +1189,7 @@ impl Browser {
             include_changes: request.include_changes,
             held: request.held_plan_hashes.clone(),
             controls: Default::default(),
+            resumed: Mutex::new(request.session_values.clone()),
             detached,
             rows: Default::default(),
             window: None,
@@ -1162,6 +1239,20 @@ impl Subscription {
         let mut windows = windows::Windows::new(installed, projection.policy.time);
         let browser = self.browser.is_some();
         let saved = if let Some(mount) = &self.browser {
+            let resumed = std::mem::take(&mut *mount.resumed.lock().ok()?);
+            let resumed = resumed_controls(
+                plan,
+                installed.hash,
+                &projection.policy,
+                &mount.held,
+                &resumed,
+                &projection.labels,
+            );
+            for (field, value) in resumed {
+                // A sibling subscription can hold a newer value.
+                let mut mounted = mount.controls.lock().ok()?;
+                mounted.controls.entry(field).or_insert(value);
+            }
             apply_controls(
                 &mount.controls,
                 plan,
@@ -1303,6 +1394,7 @@ impl Subscription {
                 })
                 .ok()?;
             windows.origins = projection.origins;
+            windows.position = positions.space;
             if browser && project {
                 // All mounted readers share one snapshot for this delivery. Only
                 // their checked windows travel in the parent browser policy.
@@ -1328,8 +1420,6 @@ impl Subscription {
                     &display,
                     &image,
                     labels,
-                    0,
-                    0,
                     views::LinkAudience::new(live.core.store().members()),
                     &with_members,
                 );
@@ -1416,7 +1506,7 @@ impl Subscription {
                 .values()
                 .any(|t| !client::projected::sites(&t.root).is_empty())
         {
-            policy.mounts = Some(windows.mounts);
+            crate::exec_core::mounts::Places::deliver(Some(windows.places), &mut policy);
         }
         let rows = if !browser {
             // A row export checks direct editor copies against session

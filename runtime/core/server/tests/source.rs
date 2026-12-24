@@ -2781,6 +2781,7 @@ async fn populated_private_view_refuses_a_visitor_without_closing_the_socket() {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: true,
+            session_values: vec![],
         });
         visitor
             .send(Message::Binary(request.encode().unwrap().into()))

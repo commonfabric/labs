@@ -12,6 +12,7 @@ import { DirectoryBusy } from "../src/row/device-identity.ts";
 import {
   describeSettled,
   invokeSettled,
+  lookupSettled,
   resolveSettled,
 } from "../src/row/settle.ts";
 
@@ -93,6 +94,21 @@ describe("settle", () => {
       ]);
       // A hint sets the wait. Without one, the wait doubles.
       expect(requests.map(({ at }) => at)).toEqual([0, 250, 290, 1290]);
+    });
+
+    it("sends the event again after a busy lookup for it", async () => {
+      using time = new FakeTime();
+      const sent: EventMessage[] = [];
+      const invoke = (event: EventMessage) => {
+        sent.push(event);
+        return sent.length === 1
+          ? Promise.reject(new DirectoryBusy())
+          : Promise.resolve(committed);
+      };
+      expect(await elapse(time, invokeSettled({ invoke }, event))).toBe(
+        committed,
+      );
+      expect(sent).toEqual([event, event]);
     });
 
     it("returns the last answer when the budget is spent", async () => {
@@ -197,6 +213,21 @@ describe("settle", () => {
       const { ask, requests } = server<string, typeof missing>(missing);
       expect(await resolveSettled({ resolve: ask }, address)).toBe(missing);
       expect(requests.length).toBe(1);
+    });
+  });
+
+  describe("lookupSettled()", () => {
+    it("counts the budget from the first busy answer", async () => {
+      using time = new FakeTime();
+      let requests = 0;
+      const ask = async () => {
+        if (++requests > 1) return "answer";
+        // The server works on the first request for longer than the budget.
+        await new Promise((resolve) => setTimeout(resolve, 5_000));
+        throw new DirectoryBusy();
+      };
+      expect(await elapse(time, lookupSettled(ask, 1_000))).toBe("answer");
+      expect(requests).toBe(2);
     });
   });
 
