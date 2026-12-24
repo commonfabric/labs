@@ -711,6 +711,121 @@ export const View = pattern((s:PatternState<State>)=>({connect:connect(s),sign:s
     }
 }
 
+/// The plan of the view and the number of its verb `addOne`.
+fn adding(spaces: &Spaces) -> ([u8; 32], u32) {
+    let verb = spaces.view_lock.exports.active["verb:entry#View.addOne"];
+    (spaces.view_shape.plan_hash.0, verb)
+}
+
+/// The evidence that person 2 pressed `addOne`, which needs a review.
+async fn pressed(spaces: &mut Spaces) -> Vec<u8> {
+    let saved = export(&spaces.view_shape, "saved").id;
+    let mut reader = spaces.server.as_ref().unwrap().connect(1).await;
+    let position = subscribe(&mut reader, spaces.view, saved)
+        .await
+        .positions
+        .space;
+    let (view, verb) = (spaces.view, adding(spaces));
+    super::instance_bindings::pressed(&mut spaces.tab, 2, view, verb, position).await
+}
+
+/// A call of `addOne` with the evidence of a press.
+fn confirmed(spaces: &mut Spaces, press: &[u8]) -> EventMessage {
+    let mut event = spaces.exported("addOne", []);
+    event.evidence = Some(press.to_vec());
+    event
+}
+
+// CLIENT-69 and LABEL-77. The verb that a person confirmed calls the board. The
+// call uses up the review if it commits, and leaves it if the board refuses.
+#[tokio::test]
+async fn a_reviewed_press_calls_another_space_once() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let list = |s: &Spaces| {
+        super::instance_bindings::list_reviewed(s.dir.path(), &[adding(s)]);
+    };
+    spaces.restart(list).await;
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), Some(ReasonClass::Evidence), "{called:?}");
+
+    spaces.role(Some(Role::Reader)).await;
+    let press = pressed(&mut spaces).await;
+    let event = confirmed(&mut spaces, &press);
+    let called = reply(&mut spaces.tab, event).await;
+    assert_eq!(refused(&called), Some(ReasonClass::NotFound), "{called:?}");
+    spaces.role(Some(Role::Writer)).await;
+    let event = confirmed(&mut spaces, &press);
+    let called = reply(&mut spaces.tab, event.clone()).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(1.0).await;
+
+    // The same event gets its outcome again. Another one does not run.
+    let called = reply(&mut spaces.tab, event).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    let event = confirmed(&mut spaces, &press);
+    let called = reply(&mut spaces.tab, event).await;
+    assert_eq!(refused(&called), Some(ReasonClass::Evidence), "{called:?}");
+    spaces.count(1.0).await;
+    spaces.stop().await;
+}
+
+// A second event with the same evidence does not run while the first one waits
+// for the board, and the restart does not lose the review of the first.
+#[tokio::test]
+async fn a_call_that_waits_holds_its_review() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let hold = |s: &Spaces| {
+        super::instance_bindings::list_reviewed(s.dir.path(), &[adding(s)]);
+        stuck(s, 2, s.board.0, 1);
+    };
+    // The table exists once a call has been made.
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.restart(hold).await;
+    let press = pressed(&mut spaces).await;
+    let waiting = confirmed(&mut spaces, &press);
+    send(&mut spaces, &waiting).await;
+    assert_eq!(settled(&mut spaces, &waiting).await, SettledState::Admitted);
+    let event = confirmed(&mut spaces, &press);
+    let called = reply(&mut spaces.tab, event).await;
+    assert_eq!(refused(&called), Some(ReasonClass::Evidence), "{called:?}");
+
+    let removed = |s: &Spaces| {
+        let removed = "DELETE FROM outgoing_calls WHERE record=x''";
+        assert_eq!(s.database(s.view).execute(removed, []).unwrap(), 1);
+    };
+    spaces.restart(removed).await;
+    let called = reply(&mut spaces.tab, waiting).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(2.0).await;
+    spaces.stop().await;
+    // The policy plane has the review now, so the call does not hold it.
+    let held = "SELECT count(*) FROM outgoing_reviews";
+    let held: i64 = spaces
+        .database(spaces.view)
+        .query_row(held, [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(held, 0);
+}
+
+// The review of the view's verb is no evidence for the board.
+#[tokio::test]
+async fn a_board_does_not_take_the_review_of_the_view() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let list = |s: &Spaces| {
+        let verb = export(&s.board_shape, "add").id;
+        let board = (s.board_shape.plan_hash.0, verb);
+        super::instance_bindings::list_reviewed(s.dir.path(), &[adding(s), board]);
+    };
+    spaces.restart(list).await;
+    let press = pressed(&mut spaces).await;
+    let event = confirmed(&mut spaces, &press);
+    let called = reply(&mut spaces.tab, event).await;
+    assert_eq!(refused(&called), Some(ReasonClass::Evidence), "{called:?}");
+    spaces.count(0.0).await;
+    spaces.stop().await;
+}
+
 /// Handlers of a view that need more than the right to read its page.
 const NOT_FOR_READERS: &str = r#"
 const save = handler<void,State>((_,s)=>{s.saved=6;});
