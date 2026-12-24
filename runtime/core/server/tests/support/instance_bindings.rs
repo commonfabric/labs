@@ -4801,10 +4801,13 @@ const take = handler<void,State>((_,s)=>{s.note=s.card===undefined ? "none" : s.
 export const Page = pattern((s:PatternState<State>)=>({
     connect:connect(s), take:take(s), seen:s.note, [UI]: <div>
         <p>{s.card===undefined ? "none" : isUnavailable(VALUE) ? "gone" : VALUE}</p><i>{s.note}</i>
+        UNGUARDED
     </div>
 }));
 "#
         .replace("CONTRACT", contract)
+        // The place of a query that is not tested stays empty.
+        .replace("UNGUARDED", ["", r#"<b>{s.card===undefined ? "none" : VALUE.length}</b>"#][usize::from(contract.contains("detail"))])
         .replace("VALUE", value);
         let mut cards = pattern(&mut owner, near, provider, next()).await;
         let card = instance(&mut owner, near, &cards, next(), &[("title", text("Tea"))]).await;

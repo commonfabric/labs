@@ -489,8 +489,6 @@ impl Frame {
                     })
                 } else if is_optional {
                     Ok(Datum::new(Value::Undefined, label.clone()))
-                } else if column.is_none() {
-                    return Err(Unfit.into());
                 } else {
                     return Err(Unfit.into());
                 }
