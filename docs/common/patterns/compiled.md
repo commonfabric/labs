@@ -316,9 +316,12 @@ server. Export a single array value for a reader there.
 Match record fields by name. A provider can export more fields than the reader
 uses in a record, also inside a list, an optional value, a value that can be
 `null` or the values of a map. It can add a field later without a change to its
-readers. A reader stops working when the provider removes or renames a field the
-reader declares, or changes its type. The lock has an entry for the exported
-value and none for the fields inside it, so `--rename` cannot name such a field.
+readers. If the reader declares a field as `tag?: string` or
+`tag: string | undefined`, the provider can also let its value be missing later.
+A reader stops working when the provider removes or renames a field the reader
+declares, or changes its type in another way. The lock has an entry for the
+exported value and none for the fields inside it, so `--rename` cannot name such
+a field.
 `cf check` and `cf save` refuse such an update when a reader in the same space
 was bound with `instantiate` or `cf bind`. They do not see a reader in another
 space, or one whose reference a handler stored. A read there returns `not-found`

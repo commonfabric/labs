@@ -350,7 +350,9 @@ that holds its plan's hash and its owner.
   hold no value, and by whether a row-set read may skip withheld rows. An
   input or an export of a function type, such as a query or a verb, is
   matched by the types of its parameters and of its result. A
-  source may export fields the reader does not ask for. The same holds
+  source may export fields the reader does not ask for. An optional field
+  and one whose type includes `undefined` read alike, and a reader that
+  declares either also reads a field that always holds a value. The same holds
   for the fields of a record inside an exported value, at any depth. The
   reader receives the fields its type names and no others. The selection
   lowers no label. Each value keeps the confidentiality it has in the
