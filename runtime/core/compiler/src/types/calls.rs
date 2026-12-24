@@ -53,7 +53,8 @@ impl<'a> Checker<'a, '_> {
             && owner == "Temporal"
             && let Some(kind) = Temporal::named(&m.property.name)
         {
-            let args = self.args(&n.arguments)?;
+            let args = self.args(&n.arguments);
+            self.no_spread(&args)?;
             return self.temporal(kind, ".new", None, &args, s);
         }
         let Expression::Identifier(id) = &n.callee else {
@@ -1349,7 +1350,7 @@ impl<'a> Checker<'a, '_> {
             self.facts.writes.insert((self.file.clone(), s.start));
         }
         if n == "map"
-            && let [callback] = args.as_slice()
+            && let [callback] = args
             && let Some(first) = self.first_of_each_group(call, callback)
         {
             let place = (self.file.clone(), first);

@@ -642,17 +642,14 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     }
     export function probe() {
       const found = "b".match(/(a)?b/), none = "x".match(/(a)?b/), all = "ab".match(/(a)?b/);
-      const groups = [found, none, all].map((m) => {
-        if (!m?.[1]) return m?.[0] ?? "none";
-        return m[1] + m[0];
-      });
+      const groups = [found, none, all].map((m) => !m?.[1] ? m?.[0] ?? "none" : m[1] + m[0]);
       const rows: R[] = [{ b: 1 }, { p: { t: "k" }, b: 2 }];
       const wanted = rows.find((row) => row.b === 3);
       return {
         groups, wanted: wanted?.p?.t === "k" ? "yes" : "no",
         rows: rows.map((row) => row.p?.t === "k" ? "yes" : "no"),
         tests: [
-          tests(null), tests({ b: 1 }, [], null, [undefined, 1]), tests({ p: null, b: 2 }, [1], { kind: "c", z: "z" }),
+          tests(null, undefined, undefined, undefined), tests({ b: 1 }, [], null, [undefined, 1]), tests({ p: null, b: 2 }, [1], { kind: "c", z: "z" }, undefined),
           tests({ p: { t: "k" }, b: 3 }, [1, 2], { kind: "a", x: "x" }, ["t", 2]),
           tests({ p: { t: "" }, b: 4 }, undefined, { kind: "b", y: "y" }, ["", 5]),
         ],
@@ -679,7 +676,7 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     }
     export function probe() {
       const shapes: Shape[] = [{ kind: "a", x: "x" }, { kind: "b", y: "y" }, { kind: "c", z: "z" }];
-      return [name(), ...shapes.map((shape) => name(shape))].join();
+      return [name(undefined), ...shapes.map((shape) => name(shape))].join();
     }`,
     "none,ab,ab,z",
   ),

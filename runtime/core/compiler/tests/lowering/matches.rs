@@ -34,6 +34,8 @@ function size(note?: Note): number { return note && note.b ? note.b : 0; }"#;
         r#"s.text = text.match(DAY)?.at(3) ?? "";"#,
         r#"s.text = text.match(DAY)?.at(HOUR) ?? DAY.exec(text)?.[HOUR] ?? "";"#,
         "const found = text.match(DAY); if (found) s.text = found[HOUR] ?? found[YEAR];",
+        "const found = text.match(DAY); if (found && found[HOUR]) s.text = found[HOUR];",
+        "const found = text.match(DAY); if (found?.[HOUR]) s.text = found[HOUR] + found[3];",
         "const found = DAY.exec(text); if (found !== null) s.size = found.index + found.length;",
         r#"const found = text.match(/(?<key>a)=(?<value>b)?/);
            s.text = (found?.groups?.key ?? "") + (found?.groups?.value ?? "") + (found?.input ?? "");"#,
@@ -46,7 +48,7 @@ function size(note?: Note): number { return note && note.b ? note.b : 0; }"#;
         r#"const found = text.match(/(a)?b/); s.text = found?.[1] ? found[1] + found[0] : "none";"#,
         "if (r?.a === \"a\") s.text = r.a + String(r.b);",
         "if (r?.a !== undefined) s.size = r.b;",
-        "if (r?.a === null) { const none: null = r.a; s.size = none ?? r.b; }",
+        "if (r?.a === null) { const none: null = r.a; s.size = none === null ? r.b : 0; }",
         "s.text = String(Boolean(undefined)) + String(Boolean(r?.a));",
         "if (q?.b === 1) s.size = q.b;",
         r#"if (u?.kind === "a") s.text = u.x; else if (u?.kind === "b") s.size = u.y;"#,
