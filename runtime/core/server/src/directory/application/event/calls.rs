@@ -78,7 +78,7 @@ pub(super) struct Edits {
     values: Controls,
     /// Whether the engine holds them. It has no state for a nested pattern.
     held: bool,
-    /// What the run leaves in the tab, if the browser cannot compute it.
+    /// What the run leaves in the tab (CLIENT-54).
     returned: Option<client::SessionResult>,
     plan: PlanHash,
 }

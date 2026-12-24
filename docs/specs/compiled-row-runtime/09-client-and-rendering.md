@@ -785,13 +785,14 @@ server's durable store (DATA-24).
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
   event is refused, so a refused send returns the draft. If the person has
-  changed the same field since, the later change stays. A client that does
-  not predict the handler can lack stored rows that it reads, and its own
-  run could then write another value or none. For such a handler the
-  committed outcome comes with the values that the server's run wrote to
-  session-scope fields, and the client makes those final in place of its
-  own. They come with the outcome also when the rows of the page follow
-  later because another space is in use. A value carries the
+  changed the same field since, the later change stays. A client can lack
+  stored rows that the handler reads, and its own run could then write
+  another value or none. The committed outcome therefore comes with the
+  values that the server's run wrote to session-scope fields, and the client
+  makes those final in place of its own. This also holds for a handler that
+  the client may predict, since the server does not know which rows the
+  client had. The values come with the outcome also when the rows of the page
+  follow later because another space is in use. A value carries the
   confidentiality that it has on the server and no integrity, since the
   client cannot vouch for it in a later event. The client's own run stays
   in force for changes to a session-scope list, and for the fields too where
