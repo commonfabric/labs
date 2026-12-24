@@ -48,8 +48,8 @@ Paths are in `runtime/`. "Everyone" means the label for everyone.
 On the server, `release_links` (`core/exec/src/client/views.rs`) applies the
 kernel's answer. Its callers are `exec_core/links.rs` and, in
 `directory/application/`, `bindings.rs`, `windows.rs` and `subscription.rs`. A
-private space has empty labels, so `Follower` says whether everybody may read the
-space.
+private space has empty labels, so `Follower` says whether everybody may read
+the space.
 
 ## Target
 
@@ -180,6 +180,6 @@ A pattern can encode a private text, and the page shows
 - LABEL-109: the table under [Target](#target) replaces the part on composed
   addresses. CLIENT-110: the client gets an address that its viewer may read.
   CLIENT-92, CLIENT-133: the page's own server and the map site are the sources.
-- CFC: [specs#172](https://github.com/commonfabric/specs/pull/172) adds §8.10.8,
-  following a link in a person's own browser. It has the rule of the
-  [target](#target).
+- CFC §8.10.8 in specs#172 states the rule: following a link in a person's own
+  browser is that person's act, and which addresses it releases. An alternative
+  that names nobody, such as an expiry or a caveat, is not lifted by the click.
