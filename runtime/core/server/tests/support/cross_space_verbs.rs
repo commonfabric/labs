@@ -166,6 +166,7 @@ struct Spaces {
     home: Space,
     board: Space,
     view: Space,
+    view_home: Space,
     board_shape: Described,
     view_shape: Described,
     view_lock: PlanLock,
@@ -193,7 +194,7 @@ impl Spaces {
         fs::write(dir.path().join("creation.json"), settings.to_string()).unwrap();
         let server = Server::start(dir.path(), 99).await;
         let (home, board, _) = installed(&server, 10, board, &[]).await;
-        let (_, view, view_lock) = installed(&server, 11, source, inputs).await;
+        let (view_home, view, view_lock) = installed(&server, 11, source, inputs).await;
         let mut owner = server.connect(1).await;
         let mut tab = server.connect(2).await;
         let address = format!(
@@ -218,6 +219,7 @@ impl Spaces {
             home,
             board,
             view,
+            view_home,
             board_shape,
             view_shape,
             view_lock,
@@ -349,14 +351,20 @@ impl Spaces {
             .0
     }
 
+    /// Changes the role of person 2 in the board's space.
     async fn role(&mut self, role: Option<Role>) {
+        self.role_in(self.home, role).await;
+    }
+
+    /// Changes the role of person 2 in the space that `home` administers.
+    async fn role_in(&mut self, home: Space, role: Option<Role>) {
         let nonce = self.next();
         let revoke = SpaceVerb::Revoke(person(2));
-        commit(&mut self.owner, self.home, nonce, revoke).await;
+        commit(&mut self.owner, home, nonce, revoke).await;
         if let Some(role) = role {
             let nonce = self.next();
             let grant = SpaceVerb::Grant(person(2), role);
-            commit(&mut self.owner, self.home, nonce, grant).await;
+            commit(&mut self.owner, home, nonce, grant).await;
         }
     }
 
@@ -679,6 +687,113 @@ async fn a_call_needs_the_persons_own_access_to_the_board() {
     assert_eq!(refused(&spaces.verb("reset", []).await), None);
     spaces.count(100.0).await;
     spaces.stop().await;
+}
+
+// A verb that is the writer of a reviewed field needs the evidence of a press,
+// also when it would not write that field. A call from another space gets the
+// answer of a direct call.
+#[tokio::test]
+async fn a_call_gets_the_answer_of_a_direct_call_from_a_verb_that_needs_a_review() {
+    let view = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb}
+    from "@commonfabric/pattern-language";
+type Board = InstanceRef<{last:string;sign:Verb<void>}>;
+type State = {board?:Board};
+const connect = handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const sign = handler<void,State>((_,{board})=>{
+    if (board===undefined) throw new Error("Not connected.");
+    board.sign();
+});
+export const View = pattern((s:PatternState<State>)=>({connect:connect(s),sign:sign(s)}));
+"#;
+    let writing = super::instance_bindings::CONFIRMED;
+    let quiet = writing.replace("Default<boolean,false>", "Default<boolean,true>");
+    for board in [writing, &quiet] {
+        let mut spaces = Spaces::with(board, view).await;
+        let direct = spaces.direct("sign", vec![]).await;
+        assert_eq!(refused(&direct), Some(ReasonClass::Evidence), "{direct:?}");
+        let called = spaces.verb("sign", []).await;
+        assert_eq!(refused(&called), Some(ReasonClass::Evidence), "{called:?}");
+        spaces.board_shows("last", Value::Text("none".into())).await;
+        spaces.stop().await;
+    }
+}
+
+/// Handlers of a view that need more than the right to read its page.
+const NOT_FOR_READERS: &str = r#"
+const save = handler<void,State>((_,s)=>{s.saved=6;});
+const addAndLog = handler<void,State>((_,s)=>{
+    if (s.board===undefined) throw new Error("Not connected.");
+    s.board.add({by:1});
+    s.log.push({by:1});
+});
+const addAsOwner = handler<RequiresOwner<void>,State>((_,{board})=>{
+    if (board===undefined) throw new Error("Not connected.");
+    board.add({by:1});
+});
+"#;
+
+/// The view's space gives a person the right to read the page. Whether the
+/// person may write is a question for the board, since a press writes nothing
+/// beside the view.
+#[tokio::test]
+async fn a_reader_of_a_view_calls_a_board_where_they_may_write() {
+    let button = "<button onClick={addOne(s)}>Handler</button>";
+    let saving = "const reset =";
+    for source in both_pages(drafting()) {
+        let source = source
+            .replace(
+                "<button onClick={send(s)}>Send</button>",
+                &format!(
+                    "<button onClick={{send(s)}}>Send</button>{button}
+                     <button onClick={{save(s)}}>Save</button>
+                     <button onClick={{addAndSave(s)}}>Both</button>
+                     <button onClick={{addAndLog(s)}}>Log</button>
+                     <button onClick={{addAsOwner(s)}}>Owner</button>
+                     <button onClick={{reset(s)}}>Reset</button>"
+                ),
+            )
+            .replacen(saving, &format!("{NOT_FOR_READERS}{saving}"), 1)
+            .replace("type Default,", "type Default,type RequiresOwner,")
+            .replace(
+                "type State = {",
+                "type State = {log:Default<{by:number}[],[]>;",
+            );
+        let mut spaces = Spaces::new(&source).await;
+        spaces.role_in(spaces.view_home, Some(Role::Reader)).await;
+        let mut page = spaces.page(2).await;
+
+        let press = spaces.press("addOne");
+        let called = reply(&mut page, press).await;
+        assert_eq!(refused(&called), None, "{called:?}");
+        let press = spaces.button(2.0);
+        let called = reply(&mut page, press).await;
+        assert_eq!(refused(&called), None, "{called:?}");
+        let press = spaces.submit(&page, "send", 4.0);
+        let (frame, called) = answer(&mut page, press).await;
+        assert_eq!(refused(&called), None, "{called:?}");
+        assert!(shows(&frame, "Sent"), "{frame:?}");
+        spaces.count(7.0).await;
+
+        // These can change what is saved beside the view, or are for its owner.
+        for name in ["save", "addAndSave", "addAndLog", "addAsOwner"] {
+            let press = spaces.press(name);
+            let called = reply(&mut page, press).await;
+            assert_eq!(refused(&called), Some(ReasonClass::NotFound), "{name}");
+        }
+        // The board admits only its owner to this verb.
+        let press = spaces.press("reset");
+        let called = reply(&mut page, press).await;
+        assert_eq!(refused(&called), Some(ReasonClass::Policy), "{called:?}");
+
+        spaces.role(Some(Role::Reader)).await;
+        for press in [spaces.press("addOne"), spaces.button(1.0)] {
+            let called = reply(&mut page, press).await;
+            assert_eq!(refused(&called), Some(ReasonClass::NotFound), "{called:?}");
+        }
+        spaces.count(7.0).await;
+        spaces.stop().await;
+    }
 }
 
 /// A board whose `add` a sender may call and creates a row, on a server with

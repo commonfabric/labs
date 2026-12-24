@@ -289,6 +289,7 @@ impl MountedAction {
             held_plan_hashes: vec![],
             positions: Some(self.binding.positions),
             include_changes: true,
+            session_values: vec![],
         });
         let bytes = exchange(&mut reconnect, request.encode().unwrap()).await;
         (reconnect, ServerMessage::decode(&bytes).unwrap())

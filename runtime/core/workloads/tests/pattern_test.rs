@@ -715,6 +715,45 @@ export const letters = test("letters", t => {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+// A function in a handler creates the instance of the call that runs.
+#[test]
+fn a_function_in_a_handler_creates_an_instance() {
+    let create = r#"const bakery:Ref=Bakery({name:"Rye",reviews:[{text}]});
+    s.bakeries.push({bakery});"#;
+    let push = r#"const add=(name:string)=>{const bakery:Ref=Bakery({name,reviews:[{text}]});s.bakeries.push({bakery});};"#;
+    let give = r#"const make=(name:string):Ref=>{const bakery:Ref=Bakery({name,reviews:[{text}]});return bakery;};"#;
+    let run = |body: String, steps: &str| {
+        let edit = |main: String| {
+            assert!(main.contains(create));
+            main.replace(create, &body)
+        };
+        let report = bakery_test(edit, r#"name:"Rye",reviews:[{text}]"#, steps);
+        assert!(report.contains("PASS"), "{body}: {report}");
+    };
+    let one = r#"ada.sends(main.open,{text:"Good"}),ada.sees(main.lines,["Rye 1: Good 3 -"])"#;
+    run(format!(r#"{push}add("Rye");"#), one);
+    run(
+        format!(r#"{give}s.bakeries.push({{bakery:make("Rye")}});"#),
+        one,
+    );
+    run(
+        format!(
+            r#"{push}for(const name of ["Oat","Rye"]){{if(name==="Rye"){{add(name);break;}}}}"#
+        ),
+        one,
+    );
+    run(
+        format!(r#"{push}if(text==="Good")add("Rye");else add("Oat");"#),
+        r#"ada.sends(main.open,{text:"Good"}),ada.sends(main.open,{text:"Fair"}),
+ada.sees(main.lines,["Rye 1: Good 3 -","Oat 1: Fair 3 -"])"#,
+    );
+    // One event can create only one instance.
+    run(
+        format!(r#"{push}add("Rye");add("Oat");"#),
+        r#"ada.sends(main.open,{text:"Good"}).refused("policy"),ada.sees(main.lines,[])"#,
+    );
+}
+
 // A `null` stays apart from a value and from a missing one.
 #[test]
 fn the_first_rows_and_inputs_of_a_new_instance_can_hold_null() {
