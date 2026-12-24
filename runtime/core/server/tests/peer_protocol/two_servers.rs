@@ -727,10 +727,20 @@ impl Page {
     }
 }
 
-/// The evidence of who computed a text does not keep the other values of its
-/// instance from another server.
+/// The evidence of who computed a text keeps neither this text nor the other
+/// values of its instance from a page on the same server.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_value_with_evidence_of_its_function_crosses_with_the_others() {
+async fn a_page_shows_a_text_with_evidence_of_its_function() {
+    greets_from("consumer").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_with_evidence_of_its_function_crosses_with_the_others() {
+    greets_from("source").await;
+}
+
+/// Shows both texts of a profile that this server holds.
+async fn greets_from(holder: &str) {
     let home = HOME
         .replace(
             "InstanceRef<{name: string}>",
@@ -741,7 +751,7 @@ async fn a_value_with_evidence_of_its_function_crosses_with_the_others() {
             r#"    greetings: s.profiles.map(row=>isUnavailable(row.profile.greeting) ? "none" : row.profile.greeting),
     names:"#,
         );
-    let pair = Pair::start_with("source", &home, WITNESSED).await;
+    let pair = Pair::start_with(holder, &home, WITNESSED).await;
     let mut session = pair.session(OWNER).await;
     pair.add(&mut session, 1).await;
     pair.follow(&mut session).await;
