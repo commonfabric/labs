@@ -1967,7 +1967,7 @@ export const Note=pattern((_s:PatternState<{}>)=>{
             panic!("the response is stored")
         }
 
-        fn unsettled(&self, _: commonfabric_core_exec::requests::Asked) {}
+        fn unsettled(&self, _: commonfabric_core_exec::requests::Asked, _: bool) {}
     }
 
     #[test]
