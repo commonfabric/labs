@@ -263,10 +263,11 @@ export async function buildConversation(dir: string, bind = false) {
     ? work + "/target/debug/commonfabric-compiler"
     : await linkTool(base + "/members.rs", members, "commonfabric-compiler", [
       "--offline",
-      "-p",
-      "commonfabric-core-server",
-      "-p",
-      "commonfabric-core-compiler",
+      "--workspace",
+      "--bin",
+      "commonfabric-row-server",
+      "--bin",
+      "commonfabric-compiler",
     ]);
   // Keep collection ordinals stable when adding a standalone input.
   const overrides = bind
