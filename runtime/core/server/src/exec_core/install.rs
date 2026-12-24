@@ -371,6 +371,14 @@ pub(crate) fn bindings(store: &Store, plan: &ExecutablePlan) -> HostResult<Boots
 
 /// A queue installs one schema per lineage. Additional declarations
 /// keep their own bindings in live directory windows.
+/// The plans on both sides of an instance's input edges.
+fn instance_plans(state: &State) -> impl Iterator<Item = PlanHash> + '_ {
+    let directory = state.selection.directory.iter();
+    directory
+        .flat_map(|d| d.instances())
+        .flat_map(|e| [PlanHash(e.consumer), PlanHash(e.provider)])
+}
+
 pub(crate) fn primary(
     space: &commonfabric_core_exec::space_instance::SpaceInstance,
     lineage: LineageId,
@@ -386,113 +394,142 @@ impl BrowserBindings {
         &mut self,
         space: &commonfabric_core_exec::space_instance::SpaceInstance,
     ) -> HostResult<()> {
-        let store = space.store();
-        let mut labels = None;
         self.installations
             .retain(|_, state| state.selection.directory.is_none());
         self.reference_consumers.clear();
         self.programs.clear();
-        let mut locks = BTreeMap::new();
-        for view in space.rule_instances().filter(|v| v.owning_row.is_none()) {
-            let Some(instance) = store.read(|s| s.instance(view.instance_id))? else {
-                continue;
-            };
-            let lineage = instance.lineage;
-            if !primary(space, lineage, instance.plan)
-                || configured(store, lineage)?.is_some_and(|row| row.id == instance.id)
-            {
-                continue;
-            }
-            let plan = self
-                .assets
-                .root(instance.plan)
-                .ok_or("Missing directory asset")?
-                .installed
-                .verified();
-            if plan.header.lineage != lineage {
-                return Err("Directory plan lineage mismatch".into());
-            }
-            let owner = *instance.id.as_bytes();
-            let resolved = store.read(|snapshot| {
-                let mut bindings = snapshot.authenticated_bindings(instance)?;
-                let mut borrowed = BTreeMap::new();
-                for &relation in plan.relations.keys() {
-                    if let Some(id) =
-                        inputs::collection_owner(snapshot, &plan, relation, &mut bindings, |id| {
-                            space.live_instance(id)
-                        })?
-                    {
-                        borrowed.insert(relation, id);
-                    }
-                }
-                Ok((bindings, borrowed))
-            });
-            // Keep the owner registered even if a provider disappeared. Dropping
-            // its state could make preflight treat the lineage as configured.
-            let (bindings, borrowed) = match resolved {
-                Ok((bindings, borrowed)) => (Some(bindings), borrowed),
-                Err(binding::Error::Format(_)) => (None, BTreeMap::new()),
-                Err(e) => return Err(e.into()),
-            };
-            let lock = match locks.entry(lineage) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(space.lineage_lock(lineage)?.map(Arc::<[u8]>::from))
-                }
-            };
-            let mut directory = DirectoryInputs {
-                roles: Default::default(),
-                instance: owner,
-                creator: view.created_by,
-                bindings,
-                borrowed,
-                lock: lock.clone(),
-                plan: instance.plan,
-                references: Some(Default::default()),
-            };
-            if directory.external().next().is_some() {
-                let labels = match &mut labels {
-                    Some(labels) => labels,
-                    None => labels.insert(LabelStore::open(store)?),
-                };
-                directory.references =
-                    store.read(|s| directory.resolve(s, labels, |id| space.live_instance(id)))?;
-                for (_, binding) in directory.external() {
-                    if let Source::Reference(edge) = &binding.source {
-                        self.reference_consumers
-                            .entry(edge.row)
-                            .or_default()
-                            .insert(owner);
-                    }
-                }
-            }
-            let inputs = directory.configure(&plan);
-            self.installations.insert(
-                owner,
-                State {
-                    lineage,
-                    owner,
-                    inputs,
-                    selection: Arc::new(Selection {
-                        directory: Some(directory),
-                        ..Default::default()
-                    }),
-                    members: Default::default(),
-                    descriptor: vec![],
-                    rows: vec![],
-                    bound: vec![],
-                },
-            );
+        let mut shared = (None, BTreeMap::new());
+        for view in space.rule_instances() {
+            self.directory_state(space, view, &mut shared)?;
         }
-        let plans = self
-            .installations
-            .values()
-            .filter_map(|s| s.selection.directory.as_ref())
-            .flat_map(|d| {
-                d.instances()
-                    .flat_map(|e| [PlanHash(e.consumer), PlanHash(e.provider)])
-            })
-            .collect::<BTreeSet<_>>();
+        let states = self.installations.values();
+        let plans = states.flat_map(instance_plans).collect();
+        self.directory_programs(space, plans)
+    }
+
+    /// Adds the input edges of one instance that has none yet.
+    pub(super) fn directory_instance(
+        &mut self,
+        space: &commonfabric_core_exec::space_instance::SpaceInstance,
+        view: commonfabric_core_exec::space_instance::InstanceView,
+    ) -> HostResult<()> {
+        self.directory_state(space, view, &mut (None, BTreeMap::new()))?;
+        let state = self.installations.get(view.instance_id.as_bytes());
+        let mut plans = state.into_iter().flat_map(instance_plans).collect();
+        BTreeSet::retain(&mut plans, |hash| !self.programs.contains_key(hash));
+        self.directory_programs(space, plans)
+    }
+
+    /// The label store and the locks of lineages are `shared` by the instances
+    /// that one call adds.
+    fn directory_state(
+        &mut self,
+        space: &commonfabric_core_exec::space_instance::SpaceInstance,
+        view: commonfabric_core_exec::space_instance::InstanceView,
+        shared: &mut (Option<LabelStore>, BTreeMap<LineageId, Option<Arc<[u8]>>>),
+    ) -> HostResult<()> {
+        if view.owning_row.is_some() {
+            return Ok(());
+        }
+        let store = space.store();
+        let (labels, locks) = shared;
+        let Some(instance) = store.read(|s| s.instance(view.instance_id))? else {
+            return Ok(());
+        };
+        let lineage = instance.lineage;
+        if !primary(space, lineage, instance.plan)
+            || configured(store, lineage)?.is_some_and(|row| row.id == instance.id)
+        {
+            return Ok(());
+        }
+        let plan = self
+            .assets
+            .root(instance.plan)
+            .ok_or("Missing directory asset")?
+            .installed
+            .verified();
+        if plan.header.lineage != lineage {
+            return Err("Directory plan lineage mismatch".into());
+        }
+        let owner = *instance.id.as_bytes();
+        let resolved = store.read(|snapshot| {
+            let mut bindings = snapshot.authenticated_bindings(instance)?;
+            let mut borrowed = BTreeMap::new();
+            for &relation in plan.relations.keys() {
+                if let Some(id) =
+                    inputs::collection_owner(snapshot, &plan, relation, &mut bindings, |id| {
+                        space.live_instance(id)
+                    })?
+                {
+                    borrowed.insert(relation, id);
+                }
+            }
+            Ok((bindings, borrowed))
+        });
+        // Keep the owner registered even if a provider disappeared. Dropping
+        // its state could make preflight treat the lineage as configured.
+        let (bindings, borrowed) = match resolved {
+            Ok((bindings, borrowed)) => (Some(bindings), borrowed),
+            Err(binding::Error::Format(_)) => (None, BTreeMap::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let lock = match locks.entry(lineage) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(space.lineage_lock(lineage)?.map(Arc::<[u8]>::from))
+            }
+        };
+        let mut directory = DirectoryInputs {
+            roles: Default::default(),
+            instance: owner,
+            creator: view.created_by,
+            bindings,
+            borrowed,
+            lock: lock.clone(),
+            plan: instance.plan,
+            references: Some(Default::default()),
+        };
+        if directory.external().next().is_some() {
+            let labels = match &mut labels {
+                Some(labels) => labels,
+                None => labels.insert(LabelStore::open(store)?),
+            };
+            directory.references =
+                store.read(|s| directory.resolve(s, labels, |id| space.live_instance(id)))?;
+            for (_, binding) in directory.external() {
+                if let Source::Reference(edge) = &binding.source {
+                    self.reference_consumers
+                        .entry(edge.row)
+                        .or_default()
+                        .insert(owner);
+                }
+            }
+        }
+        let inputs = directory.configure(&plan);
+        self.installations.insert(
+            owner,
+            State {
+                lineage,
+                owner,
+                inputs,
+                selection: Arc::new(Selection {
+                    directory: Some(directory),
+                    ..Default::default()
+                }),
+                members: Default::default(),
+                descriptor: vec![],
+                rows: vec![],
+                bound: vec![],
+            },
+        );
+        Ok(())
+    }
+
+    fn directory_programs(
+        &mut self,
+        space: &commonfabric_core_exec::space_instance::SpaceInstance,
+        plans: BTreeSet<PlanHash>,
+    ) -> HostResult<()> {
         for hash in plans {
             if let Some(asset) = self.assets.root(hash)
                 && let Some(lock) = space.lineage_lock(asset.installed.verified().header.lineage)?

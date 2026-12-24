@@ -402,7 +402,7 @@ impl Read<'_> {
                 &|id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
                 Some(demand),
                 0,
-                None,
+                Some(self),
             )?;
         }
         if mode != ProjectionMode::Historical && !demand.deferred.is_empty() {

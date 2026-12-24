@@ -537,6 +537,23 @@ impl ExecSpaceCore {
         state.instances.insert(id, loaded);
     }
 
+    /// Adds an instance that a commit made before the image has that commit.
+    pub(crate) fn instance_created(
+        &mut self,
+        space: &commonfabric_core_exec::space_instance::SpaceInstance,
+        instance: instances::Instance,
+        root: Option<instances::Instance>,
+        plans: &SpacePlans,
+    ) -> HostResult<()> {
+        // The page that made it can have the pattern only as a part of itself.
+        if self.assets.root(instance.plan).is_none() {
+            let assets = PlanAssets::directory(space, root, plans)?;
+            self.bindings.replace_assets(assets.clone());
+            self.assets = assets;
+        }
+        self.bind_directory_instance(space, instance.id)
+    }
+
     /// Stage a directory root with its owning image before exposing it to
     /// wish readers. A dynamic instance has no configured installation.
     pub(crate) fn directory_home(
@@ -1092,6 +1109,12 @@ impl ExecSpaceCore {
         if prepare {
             self.bindings
                 .prepare_exports(resources.sequencer.store(), image)?;
+        }
+        if std::mem::take(&mut self.bindings.instances_changed) {
+            let store = resources.sequencer.store();
+            let peers = self.bindings.peers.values();
+            let demands = peers.flat_map(|p| p.demand.values());
+            self.bindings.promote_neighbors(image, store, demands)?;
         }
         if !exports.is_empty() {
             let state = &mut self.bindings.publication;

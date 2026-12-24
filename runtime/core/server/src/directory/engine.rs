@@ -299,6 +299,25 @@ impl Engine {
         self.core.get_mut()
     }
 
+    /// Adds an instance that the last commit made, so that the pages which
+    /// receive that commit can read it. A refused event made none.
+    pub(super) fn instance_created(
+        &mut self,
+        store: Store,
+        id: Id,
+        settings: &CreationPolicy,
+        plans: &SpacePlans,
+    ) -> HostResult<Store> {
+        let Some(instance) = store.read(|s| s.instance(id))? else {
+            return Ok(store);
+        };
+        let space = SpaceInstance::open(store, settings.sender_role)?;
+        let landing = self.landing;
+        self.writer()
+            .instance_created(&space, instance, landing, plans)?;
+        Ok(space.into_store()?)
+    }
+
     /// The directory owns the writer between engine turns.
     pub(super) fn paused(&mut self) -> &mut Paused {
         self.paused.as_mut().expect("paused engine")

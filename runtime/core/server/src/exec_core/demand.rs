@@ -581,12 +581,20 @@ impl Demand {
                     sites.any(|node| matches!(node, TemplateNode::MemberView { .. }))
                 })
             });
-        let reads_in_parts = !draws_members
-            && (children_plans.iter().map(part))
-                .any(|part| part.shows_member_exports(part.views.keys().copied()));
         let keeps_field = page.is_some_and(|page| page.keep_field) || parts().any(keeps_field);
+        let reads_in_parts = !draws_members
+            && !keeps_field
+            && children_plans.iter().map(part).any(|part| {
+                let views = crate::http::root_view(part)
+                    .and_then(|root| cursor::mounted(part, root, false))
+                    .map(|(views, _)| views);
+                part.shows_member_exports(
+                    views.unwrap_or_else(|| part.views.keys().copied().collect()),
+                )
+            });
         let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
-            || (looks_up_in_parts || reads_in_parts) && !keeps_field
+            || looks_up_in_parts && !keeps_field
+            || reads_in_parts
             || parts().any(|hash| {
                 let child = assets.entries[hash].installed.verified();
                 needs_mounted_window(&child) || !child.interface.opened_handlers.is_empty()

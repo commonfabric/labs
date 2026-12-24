@@ -232,6 +232,8 @@ pub struct BrowserBindings {
     directory_image: Option<MemoryImage>,
     opening_actor: Option<PrincipalId>,
     directory_instances: Option<BTreeSet<Id>>,
+    /// Whether open pages can read instances whose rows the image lacks.
+    instances_changed: bool,
     removed_instances: BTreeSet<Id>,
     programs: BTreeMap<PlanHash, crate::directory::application::Program>,
     reference_consumers: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
@@ -552,6 +554,7 @@ impl BrowserBindings {
             directory_image: None,
             opening_actor: None,
             directory_instances: None,
+            instances_changed: false,
             removed_instances: Default::default(),
             programs: Default::default(),
             reference_consumers: Default::default(),
@@ -2888,6 +2891,7 @@ impl Bindings for BrowserBindings {
                 .is_some(),
         )?;
         self.promote_instances(image, store, policy.instance)?;
+        self.promote_neighbors(image, store, [&demand])?;
         let queries = demand.mounted.iter().map(|v| plan.views[v].query).collect();
         text::install(store, &self.assets, &mut self.sites, Some((hash, &queries)))?;
         if !plan.interface.text_contracts.is_empty()
@@ -4227,12 +4231,28 @@ impl ExecSpaceCore {
             Some(space.rule_instances().map(|i| i.instance_id).collect());
         self.bindings.removed_instances = space.removed_instances().collect();
         self.bindings.directory_states(space)?;
+        self.bindings.instances_changed = true;
         for peer in self.bindings.peers.values_mut() {
             for demand in peer.demand.values_mut() {
                 demand.cache.park();
             }
         }
         Ok(())
+    }
+
+    /// Adds the input edges of an instance that a commit made.
+    pub(crate) fn bind_directory_instance(
+        &mut self,
+        space: &commonfabric_core_exec::space_instance::SpaceInstance,
+        id: Id,
+    ) -> HostResult<()> {
+        let mut views = space.rule_instances();
+        let view = views.find(|v| v.instance_id == id);
+        let view = view.ok_or("Missing created instance")?;
+        let live = self.bindings.directory_instances.get_or_insert_default();
+        live.insert(id);
+        self.bindings.instances_changed = true;
+        self.bindings.directory_instance(space, view)
     }
 
     pub(crate) fn refresh_binding_labels(&self, store: &mut Store) -> HostResult<LabelStore> {

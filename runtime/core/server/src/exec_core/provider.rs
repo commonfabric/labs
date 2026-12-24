@@ -785,6 +785,76 @@ impl BrowserBindings {
         Ok(())
     }
 
+    /// Loads the state of this space's instances that references of these
+    /// pages can lead to. A projection reads an ordinary list from the store,
+    /// but only the image completes inputs and personal or collaborative
+    /// fields. An instance of any accepted pattern can be the next target.
+    pub(super) fn promote_neighbors<'a>(
+        &self,
+        image: &mut MemoryImage,
+        store: &Store,
+        demands: impl IntoIterator<Item = &'a Demand>,
+    ) -> HostResult<()> {
+        let mut pending = BTreeSet::new();
+        for demand in demands {
+            let page = &demand.subscription;
+            if demand.reads_members {
+                pending.extend(&demand.children);
+            } else if !self.has_instances(page.instance) {
+                continue;
+            }
+            pending.insert(page.plan);
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut inputs = BTreeMap::<_, BTreeSet<_>>::new();
+        for state in self.installations.values() {
+            if let Some(directory) = &state.selection.directory {
+                let relations = inputs.entry(directory.plan).or_default();
+                relations.extend(state.inputs.values().map(|f| f.relation));
+            }
+        }
+        let mut visited = BTreeSet::new();
+        while let Some(hash) = pending.pop_first() {
+            if !visited.insert(hash) {
+                continue;
+            }
+            let reader = self.assets.entries[&hash].installed.verified();
+            let mut slots = reader.interface.requires.keys();
+            if slots.len() == 0 {
+                continue;
+            }
+            for (&provider, inputs) in &inputs {
+                let Some(asset) = self.assets.root(provider) else {
+                    continue;
+                };
+                let plan = asset.installed.verified();
+                if visited.contains(&provider)
+                    || plan.interface.delegate.is_none()
+                        && !slots.clone().any(|&slot| reader.accepts_slot(slot, &plan))
+                {
+                    continue;
+                }
+                let exports = plan.interface.outputs.keys();
+                let mut relations = exports
+                    .flat_map(|&id| self.export_reads(&plan, id))
+                    .collect::<BTreeSet<_>>();
+                relations.extend(inputs);
+                relations.retain(|&r| !loads_alone(&plan, r, inputs.contains(&r)));
+                world::promote(
+                    &self.publication.dependencies,
+                    image,
+                    store,
+                    &plan,
+                    relations,
+                )?;
+                pending.insert(provider);
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve a declared field against the authenticated input edges of
     /// this image. A lookup never changes the principal or the reader handle.
     fn field_provider<'a>(
@@ -946,6 +1016,11 @@ impl BrowserBindings {
             demand::include_targets(plan, &mut missing);
             missing.retain(|r| !guard.loaded.contains(r) && !guard.activated.contains(r));
             if !missing.is_empty() {
+                let inputs = &self.installations[&instance].inputs;
+                let input = |r| inputs.values().any(|f| f.relation == r);
+                if missing.iter().any(|&r| !loads_alone(plan, r, input(r))) {
+                    return Err("Missing provider state".into());
+                }
                 guard.activate(read, missing)?;
             }
         }
@@ -1312,7 +1387,21 @@ pub(crate) fn wished_handles(
     Ok(())
 }
 
+/// Whether a projection can read the rows of a relation from the store
+/// without the image.
+fn loads_alone(plan: &ExecutablePlan, relation: RelationId, input: bool) -> bool {
+    !input
+        && plan.relations[&relation].scope == Scope::PerSpace
+        && plan.interface.field_scopes.is_empty()
+        && !collaborative::enabled(plan)
+}
+
 impl projection::Read<'_> {
+    /// Whether the existence of an instance has a label of its own.
+    fn protected(&self, id: Id) -> HostResult<bool> {
+        Ok(self.store.read(|s| s.instance_label(id))?.is_some())
+    }
+
     /// Projects the exports of the instances whose handles the world holds.
     /// Returns the ones in other spaces.
     #[allow(clippy::too_many_arguments)]
@@ -1375,7 +1464,7 @@ impl<'a, 'r> Neighbors<'a, 'r> {
         }
     }
 
-    /// Projects an instance of this space for each contract that names it.
+    /// Projects an instance of this space once for each contract that names it.
     /// Returns false if the space has no such instance or the page shows no
     /// value of another instance.
     fn project(
@@ -1388,7 +1477,7 @@ impl<'a, 'r> Neighbors<'a, 'r> {
         edges: &[(InterfaceId, TimedLabel)],
     ) -> HostResult<bool> {
         let host = self.read.host;
-        if !self.demand.reads_members
+        if self.depth == 0 && !self.demand.reads_members
             || !host
                 .directory_instances
                 .as_ref()
@@ -1397,10 +1486,14 @@ impl<'a, 'r> Neighbors<'a, 'r> {
         {
             return Ok(false);
         }
+        // Many rows can hold the same handle. A read joins the label of the
+        // handle that it uses.
+        let mut projected = BTreeSet::new();
         for (interface, mark) in edges {
-            if world
-                .member_unavailable
-                .contains_key(&(id, *interface, None))
+            if !projected.insert(*interface)
+                || world
+                    .member_unavailable
+                    .contains_key(&(id, *interface, None))
             {
                 continue;
             }
@@ -1448,6 +1541,10 @@ impl<'a, 'r> Neighbors<'a, 'r> {
         if *depth >= 12 || !visible(id) {
             return Ok(false);
         }
+        let contract = &reader.interface.requires[&interface];
+        if contract.outputs.is_empty() && !contract.has_member_queries() {
+            return Ok(true);
+        }
         if *depth > 0 {
             demand.nested += 1;
             if demand.nested > Self::NESTED {
@@ -1467,7 +1564,6 @@ impl<'a, 'r> Neighbors<'a, 'r> {
             programs.insert(hash, program);
         }
         let program = |hash: &PlanHash| host.programs.get(hash).or_else(|| programs.get(hash));
-        let contract = &reader.interface.requires[&interface];
         let edge = commonfabric_core_store::instances::InstanceSource {
             instance,
             provider: hash.0,
@@ -1493,6 +1589,9 @@ impl<'a, 'r> Neighbors<'a, 'r> {
         };
         world.member_queries.remove(&(id, interface));
         for (owner, members) in owners {
+            if owner.instance != instance && read.protected(Id::from_bytes(owner.instance))? {
+                return Ok(false);
+            }
             let provider = program(&PlanHash(owner.provider)).ok_or("Missing provider")?;
             let declaration = provider.declaration();
             let projected = host.provider_frame(
@@ -1510,7 +1609,7 @@ impl<'a, 'r> Neighbors<'a, 'r> {
                 *depth,
                 Some(read),
             )?;
-            let Some((frame, guard, role)) = projected else {
+            let Some((frame, mut guard, role)) = projected else {
                 missing.extend(members.fields);
                 continue;
             };
@@ -1522,8 +1621,15 @@ impl<'a, 'r> Neighbors<'a, 'r> {
                 audience: labels.public(),
                 role,
             };
-            // A member query can run after this projection returns.
-            let (_, mut dictionary) = guard.into_parts();
+            // A member query can run after this projection returns and needs
+            // the labels then. Otherwise the next read can use the projection.
+            let mut owned;
+            let dictionary = if site.asks(reader) {
+                owned = guard.into_parts().1;
+                &mut owned
+            } else {
+                &mut guard.split().0.dictionary
+            };
             frame.project_reference(
                 reader,
                 site,
@@ -1531,7 +1637,7 @@ impl<'a, 'r> Neighbors<'a, 'r> {
                 || provider.query_plan(None),
                 read.identity,
                 labels,
-                Some((&mut dictionary, mark.clone())),
+                Some((dictionary, mark.clone())),
                 world,
                 session,
             )?;
@@ -1600,13 +1706,30 @@ pub(super) fn resolve_external_handles(
     let authority = BTreeMap::new();
     let eval = Evaluator::new(verified, world, session, identity, &bindings, &authority);
     let unbound = |id: &InputId| !world.inputs.contains_key(id);
+    let mut wished = Handles::new();
     checked(wished_handles(
         &eval,
         supplied,
         labels,
         unbound,
-        &mut handles,
+        &mut wished,
     ))?;
+    for (id, edges) in wished {
+        // A public handle must never reveal a protected existence label.
+        if !handles.contains_key(&id)
+            && let Some(neighbors) = &neighbors
+            && neighbors.read.protected(id)?
+        {
+            for (interface, mark) in edges {
+                let reason = UnavailableReason::Refused;
+                crate::directory::application::unavailable_instance(
+                    world, verified, id, interface, mark, reason,
+                );
+            }
+            continue;
+        }
+        handles.entry(id).or_default().extend(edges);
+    }
     project_handles(
         verified, world, session, labels, handles, homes, resolver, external, neighbors,
     )
