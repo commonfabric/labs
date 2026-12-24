@@ -454,8 +454,10 @@ unreadable text gives a `reason` that does not repeat it. `from`, for example
 `Temporal.PlainDate.from("2026-12-23")`, refuses the event instead, so use it for
 texts that you wrote yourself.
 
-- A pattern cannot ask for the present time. A handler gets the time of its event
-  in seconds: `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)`.
+- There is no `Temporal.Now`. A handler gets the time of its event in seconds:
+  `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)`. A view gets the
+  start of the current period: [Show what depends on the time of
+  day](#show-what-depends-on-the-time-of-day).
 - `pattern((s, { utcDay }) => ...)` gives a view the present day in UTC, in days
   since 1970. `new Temporal.PlainDate(1970, 1, 1).add({ days: utcDay })` is its
   date.
@@ -907,6 +909,49 @@ argument with `(state: PatternState<State>, { viewer })`. Import `myRole` from
 with `const role = myRole()`. Show ordinary editing controls when
 `role === "owner" || role === "writer"`. Use `role === "owner"` only for
 controls bound to `RequiresOwner` handlers.
+
+## Show what depends on the time of day
+
+A page gets the time from the second argument of the pattern body. This page
+lists the slots that start after the current quarter of an hour began:
+
+```tsx
+// Shown as a compiled pattern.
+import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+
+type Slot = { label: string; start: number };
+
+export default pattern((s: PatternState<{ slots: Slot[] }>, { time }) => {
+  const now = time({ minutes: 15 });
+  return {
+    [UI]: (
+      <ul>
+        {s.slots.filter((slot) => slot.start > now).map((slot) => (
+          <li>{slot.label}</li>
+        ))}
+      </ul>
+    ),
+  };
+});
+```
+
+`time` returns the start of the current period in seconds since 1970. That is
+the unit of `time` in a handler, so a handler can store a time that the page
+compares. State the period as `{ minutes: n }` or `{ hours: n }`, with a literal
+that divides a day evenly. One minute is the shortest. For the date alone, use
+`utcDay`. For the hour that a clock shows in a time zone, use
+`Temporal.Instant.fromEpochMilliseconds(now * 1000).toZonedDateTimeISO(zone).hour`.
+
+The result can be almost one period old. The page above shows a slot at 10:05
+until 10:15, and a time that a handler has just stored can be later than `now`.
+Periods are counted from midnight UTC.
+
+At the end of each period, every open page that reads it is evaluated again,
+even if nobody writes. A request to a model whose prompt contains the time is
+then sent again. Choose the longest period that is good enough. The end of a
+period does not send an event of `once`: an event that depends on the time goes
+out with the next change in the space. In `cf test`, `wait(900000)` moves the
+clock on by 15 minutes.
 
 ## Show each reader the rows they may read
 
