@@ -8,12 +8,13 @@ use commonfabric_core_ir::plan::{
 use std::collections::BTreeSet;
 
 /// Each is a query, so that it can use an index and update by row.
-const LISTS: [&str; 51] = [
+const LISTS: [&str; 52] = [
     "s.items.map(i=>i.text)",
     "s.items.map(i=>({text:i.text,at:i.at}))",
     "s.items.map(({text,at})=>({text,at}))",
     "s.items.map(({pair:[first]})=>first)",
     "s.linked.map(({link:{title}})=>title)",
+    "s.items.map(({text,note=\"none\"})=>text+note)",
     "s.items.map(i=>`${i.text} (${i.at})`)",
     "s.items.map(i=>i.done?\"done\":i.text)",
     "s.items.map(i=>i.note??\"none\")",
@@ -382,18 +383,6 @@ fn a_comparator_needs_two_parameters() {
             diagnostics[0].message,
             "use a comparator with two parameters"
         );
-        assert_ne!(diagnostics[0].line, 1);
-    }
-}
-
-#[test]
-fn a_refused_row_pattern_names_its_place() {
-    for statement in ["", "const other=s.current.trim();"] {
-        let list = "s.items.map(({text,note=\"none\"})=>text+note)";
-        let CompileResponse::Rejected(diagnostics) = build(statement, list) else {
-            panic!("{statement}")
-        };
-        assert_eq!(diagnostics[0].message, "use a fixed binding");
         assert_ne!(diagnostics[0].line, 1);
     }
 }

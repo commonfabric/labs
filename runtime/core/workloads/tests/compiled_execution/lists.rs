@@ -76,7 +76,7 @@ impl Survey {
         let label = self.labels.resolve(&datum.label).unwrap().clone();
         match &*datum.value {
             Value::Record(fields) => {
-                let fields = fields.iter().flat_map(|(_, field)| self.resolved(field));
+                let fields = fields.values().flat_map(|field| self.resolved(field));
                 [(None, label)].into_iter().chain(fields).collect()
             }
             Value::Array(items) => {
@@ -100,10 +100,17 @@ const COUNTS: [&str; 4] = [
 
 #[test]
 fn a_query_has_the_same_rows_and_labels_beside_a_value_that_it_does_not_use() {
+    // Whether a text that the list shows is still the one that its author wrote.
     let lists = [
-        "s.items.filter(i=>i.group===s.current).map(i=>i.text)",
-        "s.items.map((i,n)=>`${n} ${i.text}`)",
-        "s.items.filter(i=>{const at=i.at;return at>1;}).map(i=>i.text)",
+        (
+            "s.items.filter(i=>i.group===s.current).map(i=>({text:i.text}))",
+            true,
+        ),
+        ("s.items.map((i,n)=>`${n} ${i.text}`)", false),
+        (
+            "s.items.filter(i=>{const at=i.at;return at>1;}).map(i=>({text:i.text}))",
+            true,
+        ),
     ];
     let private = Label {
         confidentiality: vec![vec![Atom::User("alice".into())]],
@@ -117,7 +124,8 @@ fn a_query_has_the_same_rows_and_labels_beside_a_value_that_it_does_not_use() {
         }],
     };
     // An ordered count is a function beside such a value.
-    for list in lists.into_iter().chain(COUNTS[..3].iter().copied()) {
+    let counts = COUNTS[..3].iter().map(|&count| (count, false));
+    for (list, passes) in lists.into_iter().chain(counts) {
         // One item of three carries the label.
         let read = |statement: &str, label: &Label| {
             let mut app = board(statement, list);
@@ -141,9 +149,9 @@ fn a_query_has_the_same_rows_and_labels_beside_a_value_that_it_does_not_use() {
                     "{list}"
                 );
             } else {
-                // A count reads every item, so the witness of one is not enough.
+                // A computed value, such as a count, has no author.
                 let kept = labels.iter().any(|l| !l.integrity().is_empty());
-                assert_eq!(kept, !COUNTS.contains(&list), "{list}");
+                assert_eq!(kept, passes, "{list}");
             }
             assert_eq!(read("const other=s.tags.length;", label), alone, "{list}");
         }
