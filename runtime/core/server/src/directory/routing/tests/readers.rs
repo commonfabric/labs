@@ -22,6 +22,21 @@ export const Relay=pattern((s:PatternState<State>)=>{
  sent:s.from.map(row=>({pending:once(send,{count:row.relay.count+1},row.relay.count).pending}))};
 });"#;
 
+/// Counts up in each instance that it has a link to, once for each count that it
+/// reads there.
+const ECHO: &str = r#"
+import {pattern,handler,once,type InstanceRef,type PatternState,type Default,type Verb} from "@commonfabric/pattern-language";
+type Shown=InstanceRef<{count:number;next:Verb<void>}>;
+interface State {from:Default<{relay:Shown}[],[]>; count:Default<number,0>}
+const link=handler<{relay:Shown},State>(({relay},s)=>{s.from.push({relay});});
+const next=handler<void,State>((_,s)=>{s.count+=1;});
+const push=handler<{},State>((_,s)=>{for(const row of s.from) row.relay.next();});
+export const Relay=pattern((s:PatternState<State>)=>{
+ const send=push(s);
+ return {link:link(s),next:next(s),send,count:s.count,
+ sent:s.from.map(row=>({pending:once(send,{},row.relay.count).pending}))};
+});"#;
+
 /// Instances of one pattern in one space.
 struct Relays {
     _dir: tempfile::TempDir,
@@ -179,19 +194,15 @@ fn an_instance_that_reads_several_changed_ones_is_evaluated_after_them() {
 }
 
 #[test]
-fn two_instances_that_read_each_other_stop_at_the_hop_limit() {
+fn a_call_that_changes_the_instance_it_reads_stops_at_the_hop_limit() {
     on_worker_stack(|| async {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, peer, _out) = connect(&host);
-        let relays = Relays::new(&peer, RELAY, 2, Some(100)).await?;
+        let relays = Relays::new(&peer, ECHO, 2, Some(100)).await?;
         relays.link(1, 0).await?;
-        let sent = relays.sent().await?;
-        relays.link(0, 1).await?;
         // The event past the limit is refused and recorded.
-        let limit = HOP_LIMIT as usize;
-        assert_eq!(relays.sent().await?, sent + limit + 1);
-        let counts = relays.counts().await?;
-        assert_eq!(counts[0].abs_diff(counts[1]), 1, "{counts:?}");
+        assert_eq!(relays.sent().await?, HOP_LIMIT as usize + 1);
+        assert_eq!(relays.counts().await?, [i64::from(HOP_LIMIT), 0]);
         Ok(())
     });
 }

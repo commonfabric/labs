@@ -493,7 +493,7 @@ fn a_call_reads_an_instance_in_a_field() {
             r#"import {{pattern,handler,once,type InstanceRef,type PatternState,type PerUser}} from "@commonfabric/pattern-language";
 interface Shelf {{items:{{text:string}}[]}}
 interface State {{shelf:{field};saved:string[]}}
-const save=handler<{{text:string}},State,boolean>(({{text}},s)=>{{s.saved.push(text);return true;}});
+const save=handler<{{text:string}},State>(({{text}},s)=>{{s.saved.push(text);return true;}});
 export const Reader=pattern((s:PatternState<State>)=>{{
  const send=save(s);
  return {{send,rows:s.shelf.items.map(item=>({{pending:{call}(send,{{text:item.text}}).pending}}))}};

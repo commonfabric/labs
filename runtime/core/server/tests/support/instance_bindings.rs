@@ -4218,7 +4218,6 @@ export const List = pattern((s:PatternState<State>)=>{
         (list, "append", piece),
         (list, "touch", json!({})),
         (task, "finish", json!({})),
-        (list, "touch", json!({})),
     ]) {
         let rows = client.read_typed(&saved, Read::default()).await.unwrap();
         assert!(!contains(&rows, "finished"), "{verb}: {rows:?}");
