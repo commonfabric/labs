@@ -490,7 +490,6 @@ A template holds:
   - A computed value passes the clearance check of CLIENT-62 like any other
     attribute. If the renderer then refuses the value, it leaves out that one
     attribute and names it. The rest of the drawing stays.
-  - A computed `d` or `points` has at most 16,384 characters.
 - **CLIENT-31.** The host builds one HTML template element per template hash,
   clones it to mount an instance, and finds each hole once, by its path in
   the tree.

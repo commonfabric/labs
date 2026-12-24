@@ -18,9 +18,6 @@ export const svgTags: ReadonlySet<string> = new Set([
   "ellipse",
 ]);
 
-/** The most characters of a computed `d` or `points`. */
-const LONGEST_PATH = 16_384;
-
 /** A CSS number that is finite. A browser ignores a number that ends in a dot. */
 function coordinate(value: string) {
   return /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value) &&
@@ -116,19 +113,7 @@ export function updateGeometry(
   const text = typeof value === "number" || typeof value === "bigint"
     ? String(value)
     : value;
-  if (!tooLong(name, text) && writeGeometry(element, name, text)) return true;
+  if (writeGeometry(element, name, text)) return true;
   element.removeAttribute(name);
   return value === undefined;
-}
-
-/** Names the attribute that refuses a computed value, without that value. */
-export function refusedGeometry(name: string, value: unknown): string {
-  return tooLong(name, value)
-    ? `${name} (more than ${LONGEST_PATH} characters)`
-    : name;
-}
-
-function tooLong(name: string, value: unknown): boolean {
-  return (name === "d" || name === "points") && typeof value === "string" &&
-    value.length > LONGEST_PATH;
 }

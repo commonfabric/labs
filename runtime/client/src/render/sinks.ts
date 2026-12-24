@@ -3,7 +3,7 @@ import { isPlainObject } from "@commonfabric/js-values/types";
 import { refusedDeclaration, writeStyle } from "./css.ts";
 import type { DomElement, DomNode } from "./dom.ts";
 import type { SinkClass } from "./ir.ts";
-import { refusedGeometry, svgTags, updateGeometry } from "./svg.ts";
+import { svgTags, updateGeometry } from "./svg.ts";
 
 /**
  * A policy-tagged string minted exclusively by the core ABI or boundary
@@ -328,7 +328,7 @@ export function makeWriter(
   ) {
     return {
       write: (value) => updateGeometry(node as DomElement, name, value),
-      refused: (value) => refusedGeometry(name, value),
+      refused: () => name,
     };
   }
   const writer = name !== undefined && sink.kind === "ComponentProperty"

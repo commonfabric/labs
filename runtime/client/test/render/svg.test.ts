@@ -6,11 +6,7 @@ import vectors from "../../../core/verify/vectors/svg.json" with {
   type: "json",
 };
 import type { DomElement } from "../../src/render/dom.ts";
-import {
-  refusedGeometry,
-  updateGeometry,
-  writeGeometry,
-} from "../../src/render/svg.ts";
+import { updateGeometry, writeGeometry } from "../../src/render/svg.ts";
 
 /** An element that only stores `attributes`. */
 function stub(attributes: Map<string, string>) {
@@ -89,24 +85,9 @@ describe("svg", () => {
       expect(updated("fill", "red", undefined)).toEqual([true, undefined]);
     });
 
-    it("limits the length of a path and of a list of points", () => {
-      const path = (length: number) => "M".padEnd(length, "0");
-      expect(updated("d", "M", path(16_384))[0]).toBe(true);
-      expect(updated("d", "M", path(16_385))).toEqual([false, undefined]);
-      expect(updated("points", "0 0", "0 0".padEnd(16_385))[0]).toBe(false);
-      expect(updated("aria-label", "", path(16_385))[0]).toBe(true);
-    });
-  });
-
-  describe("refusedGeometry()", () => {
-    it("returns the attribute without its value", () => {
-      expect(refusedGeometry("fill", "url(#x)")).toBe("fill");
-      expect(refusedGeometry("d", "M0 0x")).toBe("d");
-    });
-
-    it("returns the limit for a path that is too long", () => {
-      expect(refusedGeometry("d", "M".padEnd(16_385, "0")))
-        .toBe("d (more than 16384 characters)");
+    it("writes a path with many points", () => {
+      const path = `M0 0${" L1 1".repeat(20_000)}`;
+      expect(updated("d", "M0 0", path)).toEqual([true, path]);
     });
   });
 });

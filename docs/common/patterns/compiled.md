@@ -1901,8 +1901,7 @@ export default pattern((s: PatternState<State>) => ({
 - `fill` and `stroke` take a color name or a color such as `#27476b`.
 - The compiler refuses a literal that the attribute does not accept. If a
   computed value is not accepted, the browser leaves out that one attribute and
-  names it in the console. A computed `d` or `points` has at most 16,384
-  characters.
+  names it in the console.
 - A drawing holds only shapes. Put text, controls and child patterns beside the
   `svg`, and handlers on an element around it. Put a clickable icon inside a
   native button with an accessible name.
