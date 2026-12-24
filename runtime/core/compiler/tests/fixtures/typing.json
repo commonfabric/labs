@@ -554,7 +554,7 @@
     ],
     [
       "ok",
-      "function first<T>(values:T[]):T{return values[0]} const count=first([1,2]); const name=first(['cake'])"
+      "function first<T>(values:T[]):T|undefined{return values[0]} const count=first([1,2]); const name=first(['cake'])"
     ],
     [
       "ok",

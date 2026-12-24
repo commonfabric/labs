@@ -1,8 +1,10 @@
-//! Checks that a request, and a child applied through a reference, keep their
-//! identifiers when other sites are added, removed or moved (PLAN-12).
+//! Checks that a request, a search, required integrity, and a child or an
+//! instance made through a reference keep their identifiers when other sites
+//! are added, removed or moved (PLAN-12).
 #![cfg(not(target_arch = "wasm32"))]
 
 use commonfabric_core_compiler::*;
+use commonfabric_core_ir::plan::{Operator, decode_hashed_executable};
 use lock::Edits;
 use std::collections::BTreeMap;
 
@@ -271,7 +273,7 @@ fn a_stored_source_keeps_a_lock_that_numbers_its_sites() {
     assert_eq!(&names.updated_lock, named);
     assert_eq!(names.plan_hash, plan.plan_hash);
     let mut taken = old.clone();
-    taken.take_site_names(named, &BTreeMap::new());
+    taken.take_site_names(&old, named, &BTreeMap::new());
     assert_eq!(&taken, named);
 
     // An author can decide about a site by the number that the lock shows.
@@ -280,7 +282,7 @@ fn a_stored_source_keeps_a_lock_that_numbers_its_sites() {
         ..Default::default()
     };
     let mut taken = old.clone();
-    taken.take_site_names(named, &[("relations".to_owned(), decision)].into());
+    taken.take_site_names(&old, named, &[("relations".to_owned(), decision)].into());
     assert_eq!(numbers(&taken, "/request/0"), numbers(&old, "/request/0"));
     assert_eq!(numbers(&taken, SECOND_SITE), numbers(named, SECOND_SITE));
 
@@ -316,7 +318,7 @@ fn a_stored_source_names_no_requests_that_it_does_not_tell_apart() {
 
     let names = compiled(compile(&stored, Some(&old), LockMode::NameSites)).updated_lock;
     let mut taken = old.clone();
-    taken.take_site_names(&names, &BTreeMap::new());
+    taken.take_site_names(&old, &names, &BTreeMap::new());
     assert_eq!(numbers(&taken, FIRST_SITE), numbers(&named, FIRST_SITE));
     for site in ["/request/1", "/request/2"] {
         assert_eq!(numbers(&taken, site), numbers(&old, site));
@@ -342,8 +344,8 @@ fn a_stored_source_names_the_input_of_a_response() {
     );
     assert!(!named.numbers_sites());
 
-    let mut taken = old;
-    taken.take_site_names(&named, &BTreeMap::new());
+    let mut taken = old.clone();
+    taken.take_site_names(&old, &named, &BTreeMap::new());
     assert_eq!(taken, named);
     assert_eq!(update(source, &named), named);
 }
@@ -579,6 +581,519 @@ export default pattern((s: PatternState<{left: Editor; right: Editor; log: strin
     assert!(!named.numbers_sites());
     let mut old = numbered(&named, &[(FIRST_SITE, "/request/0")]);
     assert!(old.numbers_sites());
-    old.take_site_names(&named, &BTreeMap::new());
+    let stored = old.clone();
+    old.take_site_names(&stored, &named, &BTreeMap::new());
     assert_eq!(old, named);
+}
+
+const CALLS: &str = r#"import {handler, nearest, once, pattern, requireIntegrity, searchText, UI, type CurrentPrincipal, type Default, type InstanceRef, type PatternRef, type PatternState, type Vector} from "@commonfabric/pattern-language";
+interface Card {title: string}
+interface Made {card: InstanceRef<Card>}
+interface Copied {card: InstanceRef<Card>}
+interface Item {title: string; note: string; x: Vector<"numbers">}
+type Maker = PatternRef<{title: string}, Card>;
+type Evidence = readonly [{kind: "authored-by"; subject: CurrentPrincipal}];
+type State = {
+  make: Maker; other: Maker; one?: InstanceRef<Card>; two?: InstanceRef<Card>;
+  cards: Made[]; more: Copied[]; items: Item[]; target: Vector<"numbers">;
+  text: Default<string, "">; log: Default<string, "">;
+};
+const say = handler<{text: string}, State>(({text}, s) => { s.log = text; });
+const add = handler<{title: string}, State>(({title}, s) => { MAKE });
+export default pattern((s: PatternState<State>) => {
+  const speak = say(s);
+  BODY
+  return {speak, add: add(s), cards: s.cards, more: s.more, [UI]: <div>SHOWN</div>};
+});"#;
+
+/// The source of a pattern with these statements, whose handler `add` runs
+/// `make`. The page shows every list that a statement declares.
+fn calls(make: &str, statements: &[&str]) -> String {
+    let mut shown = String::new();
+    for statement in statements {
+        let name = statement.split(' ').nth(1).unwrap();
+        shown += &match name {
+            "first" => "{first.pending}".to_owned(),
+            "child" => "{child.title}".to_owned(),
+            _ => format!("{{{name}.map((text) => <p>{{text}}</p>)}}"),
+        };
+    }
+    CALLS
+        .replace("MAKE", make)
+        .replace("BODY", &statements.join("\n  "))
+        .replace("SHOWN", &shown)
+}
+
+const CHILD: &str = "const child = s.other({title: s.text});";
+const TITLES: &str = "const titles = searchText(s.items, s.text, {fields: (row) => [row.title]}).slice(0, 3).map((hit) => hit.row.title);";
+const NOTES_FOUND: &str = "const notes = searchText(s.items, s.text, {fields: (row) => [row.note]}).slice(0, 3).map((hit) => hit.row.title);";
+const NEAR: &str = "const near = nearest(s.items, (row) => row.x, s.target).slice(0, 3).map((hit) => hit.row.title);";
+const NEAREST: &str = "const closest = nearest(s.items, (row) => row.x, s.target).slice(0, 1).map((hit) => hit.row.title);";
+const SIGNED: &str = "const signed = s.items.map((row) => requireIntegrity<Evidence>(row.title));";
+const SIGNED_NOTES: &str =
+    "const signedNotes = s.items.map((row) => requireIntegrity<Evidence>(row.note));";
+const LATEST: &str = "const latest = s.items.slice(-3).map((row) => row.title);";
+const MAKE: &str = "s.cards.push({card: s.make({title})});";
+const MAKE_MORE: &str = "s.more.push({card: s.make({title})});";
+
+const TITLES_SITE: &str = "entry#default/const:titles/searchText:items";
+const NEAR_SITE: &str = "entry#default/const:near/nearest:items";
+const SIGNED_SITE: &str = "entry#default/const:signed/map:items/requireIntegrity:row.title";
+const MAKE_SITE: &str = "entry#add/push:cards/key:card/call:make";
+
+#[test]
+fn a_call_keeps_its_number_when_a_request_or_a_child_is_added() {
+    for (statement, site) in [
+        (TITLES, TITLES_SITE),
+        (NEAR, NEAR_SITE),
+        (SIGNED, SIGNED_SITE),
+        (LATEST, MAKE_SITE),
+    ] {
+        let base = first(&calls(MAKE, &[statement])).updated_lock;
+        assert_eq!(numbers(&base, site).len(), 1, "{site} is not in {base:?}");
+        assert!(!base.numbers_sites());
+        for others in [
+            &[FIRST, statement][..],
+            &[CHILD, statement],
+            &[LATEST, statement],
+            &[FIRST, CHILD, statement],
+        ] {
+            if others[..others.len() - 1].contains(&statement) {
+                continue;
+            }
+            let next = update(&calls(MAKE, others), &base);
+            assert_eq!(numbers(&next, site), numbers(&base, site));
+        }
+    }
+}
+
+#[test]
+fn calls_that_change_places_keep_their_numbers() {
+    let both = |one, two| [[one, two].concat(), [two, one].concat()];
+    let [made, turned] = both(MAKE, MAKE_MORE);
+    for (one, two) in [
+        (TITLES, NOTES_FOUND),
+        (NEAR, NEAREST),
+        (SIGNED, SIGNED_NOTES),
+    ] {
+        let source = calls(&made, &[one, two]);
+        let base = first(&source).updated_lock;
+        // The name of the state does not matter, in the pattern or the handler.
+        let mut renamed = source;
+        for (from, to) in [
+            (" s.", " board."),
+            (";s.", ";board."),
+            ("(s.", "(board."),
+            ("{s.", "{board."),
+            ("(s)", "(board)"),
+            (", s)", ", board)"),
+            ("(s:", "(board:"),
+        ] {
+            renamed = renamed.replace(from, to);
+        }
+        let renamed = compiled(compile(&renamed, Some(&base), LockMode::Check));
+        assert_eq!(renamed.updated_lock, base);
+        let swapped = calls(&turned, &[two, one]);
+        let swapped = compiled(compile(&swapped, Some(&base), LockMode::Check));
+        assert_eq!(swapped.updated_lock, base);
+        // A call that goes leaves its number to no other.
+        let next = update(&calls(MAKE_MORE, &[two]), &base);
+        let site = "entry#add/push:more/key:card/call:make";
+        assert_eq!(numbers(&next, site), numbers(&base, site));
+        assert!(numbers(&next, MAKE_SITE).is_empty());
+        for id in numbers(&base, MAKE_SITE).values() {
+            assert!(next.derived_sites.retired.contains(id));
+        }
+    }
+}
+
+#[test]
+fn calls_that_share_a_name_need_constants() {
+    let search = |fields: &str| {
+        format!(
+            "{{searchText(s.items, s.text, {{fields: (row) => [row.{fields}]}}).slice(0, 3).map((hit) => <p>{{hit.row.title}}</p>)}}"
+        )
+    };
+    let shown = format!("<div>{}\n{}</div>", search("title"), search("note"));
+    let source = calls("", &[]).replace("<div></div>", &shown);
+    let message = refused(compile(&source, None, LockMode::Init), "PLAN-12");
+    let line = source.lines().position(|l| l.starts_with("{searchText"));
+    let line = line.unwrap() + 1;
+    let place = format!("`searchText` here from the one at line {line}, column 2.");
+    assert!(message.contains(&place), "{message}");
+    assert!(
+        message.contains("`const first = searchText(...)`"),
+        "{message}"
+    );
+    first(&calls("", &[TITLES, NOTES_FOUND]));
+
+    let branches = |one: &str, two: &str| {
+        calls(
+            &format!("if (title === \"\") {{ {one} }} else {{ {two} }}"),
+            &[],
+        )
+    };
+    let set = "s.one = s.make({title});";
+    let response = compile(&branches(set, set), None, LockMode::Init);
+    let message = refused(response, "PLAN-12");
+    assert!(message.contains("tell `make` here"), "{message}");
+    assert!(
+        message.contains("the constant inside each branch"),
+        "{message}"
+    );
+    first(&branches(
+        "const blank = s.make({title}); s.one = blank;",
+        "const card = s.make({title}); s.one = card;",
+    ));
+
+    // Each field that a handler sets has a name of its own.
+    let two = calls("s.one = s.make({title}); s.two = s.make({title});", &[]);
+    let lock = first(&two).updated_lock;
+    for site in ["entry#add/set:one/call:make", "entry#add/set:two/call:make"] {
+        assert_eq!(numbers(&lock, site).len(), 1, "{lock:?}");
+    }
+    let either = "s.one = (title === \"\" ? s.make : s.other)({title});";
+    let lock = first(&calls(either, &[])).updated_lock;
+    assert_eq!(numbers(&lock, "/set:one/call:make,other").len(), 1);
+}
+
+/// The handler makes an instance in two cases of a `switch`. The helper `find`,
+/// which the pattern calls twice, searches in a case and after a `return`.
+#[test]
+fn calls_in_a_switch_and_after_a_return_have_their_own_names() {
+    let source = |more: [&str; 2], [card, copy]: [&str; 2], [all, some]: [&str; 2]| {
+        let search = |text: &str| {
+            format!("searchText(s.items, {text}, {{fields: (row) => [row.title]}}).length")
+        };
+        let make = format!(
+            "switch (title) {{ {} case \"card\": {{ {card} break; }} case \"copy\": {{ {copy} break; }} default: s.log = title; }}",
+            more[0],
+        );
+        let find = format!(
+            "const speak = say(s);
+  const find = (text: string): number => {{
+    switch (text) {{ {} case \"all\": {{ {} }} }}
+    if (text === \"\") return 0;
+    {}
+  }};
+  const one = find(s.text);
+  const two = find(s.log);",
+            more[1],
+            all.replace("SEARCH", &search("s.log")),
+            some.replace("SEARCH", &search("text")),
+        );
+        calls(&make, &[])
+            .replace("const speak = say(s);", &find)
+            .replace("<div></div>", "<div>{one}{two}</div>")
+    };
+    let made = [
+        "const card = s.make({title}); s.one = card;",
+        "const copy = s.make({title}); s.one = copy;",
+    ];
+    let found = [
+        "const all = SEARCH; return all;",
+        "const some = SEARCH; return some;",
+    ];
+
+    let base = first(&source(["", ""], made, found)).updated_lock;
+    for site in [
+        "entry#add/const:card/call:make",
+        "entry#add/const:copy/call:make",
+        "entry#default/const:find/const:all/searchText:items",
+        "entry#default/const:find/const:some/searchText:items",
+    ] {
+        assert_eq!(numbers(&base, site).len(), 1, "{site} is not in {base:?}");
+    }
+    let more = [
+        "case \"none\": s.log = \"\"; break;",
+        "case \"none\": return 0;",
+    ];
+    let next = compile(&source(more, made, found), Some(&base), LockMode::Check);
+    assert_eq!(compiled(next).updated_lock, base);
+
+    // Without constants the calls of one field or one helper share a name.
+    let alike = ["s.one = s.make({title});"; 2];
+    let response = compile(&source(["", ""], alike, found), None, LockMode::Init);
+    let message = refused(response, "PLAN-12");
+    assert!(message.contains("tell `make` here"), "{message}");
+    let alike = ["return SEARCH;"; 2];
+    let response = compile(&source(["", ""], made, alike), None, LockMode::Init);
+    let message = refused(response, "PLAN-12");
+    assert!(message.contains("tell `searchText` here"), "{message}");
+}
+
+/// The numbers are the ones that version 15 of the compiler gave this source.
+#[test]
+fn a_stored_source_names_the_calls_that_its_lock_numbers() {
+    let last = TITLES.replace("slice(0, 3)", "slice(-3)");
+    let statements = [CHILD, LATEST, FIRST, &last, NEAR, SIGNED];
+    let source = calls(&[MAKE, MAKE_MORE].concat(), &statements);
+    let plan = first(&source);
+    let named = &plan.updated_lock;
+    let mut old = numbered(
+        named,
+        &[
+            ("/const:child/call:other", "/call:0"),
+            (FIRST_SITE, "/request/0"),
+            (TITLES_SITE, "entry#default/searchText/3"),
+            (NEAR_SITE, "entry#default/nearest/4"),
+            (SIGNED_SITE, "entry#default/integrity/5"),
+            (MAKE_SITE, "entry#add/dynamic:7"),
+            (
+                "entry#add/push:more/key:card/call:make",
+                "entry#add/dynamic:9",
+            ),
+        ],
+    );
+    // A slice that counts from the end of a list also had a number.
+    let slices = [("entry#default/slice/1", 1), ("entry#default/slice/4", 4)];
+    for (name, id) in slices {
+        old.derived_sites.active.insert(name.into(), id);
+    }
+    assert!(old.numbers_sites());
+
+    let stored = compiled(compile(&source, Some(&old), LockMode::Stored));
+    assert_eq!(stored.updated_lock, old);
+    assert_eq!(stored.plan_hash, plan.plan_hash);
+    let names = compiled(compile(&source, Some(&old), LockMode::NameSites)).updated_lock;
+    let mut taken = old.clone();
+    taken.take_site_names(&old, &names, &BTreeMap::new());
+    assert!(!taken.numbers_sites());
+    for (name, id) in slices {
+        assert_eq!(taken.derived_sites.active.remove(name), Some(id));
+    }
+    assert_eq!(&taken, named);
+
+    // Without that source the author decides, but not about a slice.
+    let mut old = numbered(named, &[(TITLES_SITE, "entry#default/searchText/3")]);
+    old.derived_sites.active.insert(slices[0].0.into(), 1);
+    let message = refused(compile(&source, Some(&old), LockMode::Update), "PLAN-11");
+    assert!(message.contains("searchText/3"), "{message}");
+    assert!(!message.contains("slice"), "{message}");
+    let old = numbered(named, &[(SIGNED_SITE, "entry#default/integrity/5")]);
+    assert!(old.numbers_sites());
+    let message = refused(compile(&source, Some(&old), LockMode::Check), "PLAN-11");
+    assert!(message.contains("other calls by their order"), "{message}");
+}
+
+/// A stored pattern can have two calls of one name, and nobody is there to give
+/// them constants when a server compiles it again. The numbers are the ones
+/// that version 15 of the compiler gave this source.
+#[test]
+fn a_stored_source_keeps_the_numbers_of_calls_that_share_a_name() {
+    let again = SIGNED.replace("signed", "again");
+    let pairs = [TITLES, NOTES_FOUND, NEAR, NEAREST, SIGNED, &again];
+    let statements = [&[CHILD, FIRST], &pairs[..]].concat();
+    let make = |none: &str, some: &str| {
+        let make = format!("if (title === \"\") {{ {none} }} else {{ {some} }}");
+        calls(&make, &statements)
+    };
+    let constants = make(
+        "const blank = s.make({title: \"none\"}); s.one = blank;",
+        "const card = s.make({title}); s.one = card;",
+    );
+    let mut source = make(
+        "s.one = s.make({title: \"none\"});",
+        "s.one = s.make({title});",
+    );
+    // The view makes each call in place instead of using a constant.
+    for statement in pairs {
+        let (name, value) = statement["const ".len()..].split_once(" = ").unwrap();
+        let value = value.trim_end_matches(';');
+        source = source
+            .replace(statement, "")
+            .replace(&format!("{{{name}.map("), &format!("{{{value}.map("));
+    }
+    refused(compile(&source, None, LockMode::Init), "PLAN-12");
+
+    let named = &first(&constants).updated_lock;
+    let old = numbered(
+        named,
+        &[
+            ("/const:child/call:other", "/call:0"),
+            (FIRST_SITE, "/request/0"),
+            (TITLES_SITE, "entry#default/searchText/2"),
+            ("/const:notes/searchText:items", "/searchText/3"),
+            (NEAR_SITE, "entry#default/nearest/4"),
+            ("/const:closest/nearest:items", "/nearest/5"),
+            (SIGNED_SITE, "entry#default/integrity/6"),
+            (
+                "/const:again/map:items/requireIntegrity:row.title",
+                "/integrity/7",
+            ),
+            ("/const:blank/call:make", "/dynamic:8"),
+            ("/const:card/call:make", "/dynamic:9"),
+        ],
+    );
+    let stored = compiled(compile(&source, Some(&old), LockMode::Stored));
+    assert_eq!(stored.updated_lock, old);
+
+    // The next save gives the child and the request their names. The author
+    // then says which number each of the other calls has.
+    let names = compiled(compile(&source, Some(&old), LockMode::NameSites));
+    assert_eq!(names.plan_hash, stored.plan_hash);
+    let mut taken = old.clone();
+    taken.take_site_names(&old, &names.updated_lock, &BTreeMap::new());
+    assert_eq!(numbers(&taken, FIRST_SITE), numbers(named, FIRST_SITE));
+    let message = refused(compile(&source, Some(&taken), LockMode::Update), "PLAN-12");
+    assert!(message.contains("a constant with its own"), "{message}");
+    let message = refused(
+        compile(&constants, Some(&taken), LockMode::Update),
+        "PLAN-11",
+    );
+    assert!(message.contains("searchText/2"), "{message}");
+}
+
+/// A search over a filtered list reads an index that has the identifier of the
+/// search.
+#[test]
+fn searches_over_filtered_lists_keep_their_indexes() {
+    let search = |test: &str| {
+        format!(
+            "searchText(s.items.filter((row) => {test}), s.text, {{fields: (row) => [row.title]}}).map((hit) => hit.row.title)"
+        )
+    };
+    let [blank, same] = ["row.note === \"\"", "row.note === s.text"].map(search);
+    let names = [("blank", &blank), ("same", &same)];
+    let [one, two] = names.map(|(name, search)| format!("const {name} = {search};"));
+    // The number of values that each search compares, with its index.
+    let indexes = |plan: &CompiledPlan| {
+        let (plan, _) = decode_hashed_executable(&plan.plan_bytes).unwrap();
+        let nodes = plan.queries.values().flat_map(|query| &query.nodes);
+        let sources = nodes.filter_map(|node| match &node.operator {
+            Operator::IndexedSearch { sources, .. } => Some(&sources[0]),
+            _ => None,
+        });
+        let indexes = sources.map(|source| (source.parts.len(), source.index.0));
+        indexes.collect::<BTreeMap<_, _>>()
+    };
+
+    let base = first(&calls("", &[&one, &two]));
+    let lock = &base.updated_lock;
+    let sites = ["blank", "same"].map(|name| {
+        let site = format!("entry#default/const:{name}/searchText:items");
+        (lock.derived_sites.active[&site], site)
+    });
+    let [(blank_id, blank_site), (same_id, same_site)] = &sites;
+    let expected = BTreeMap::from([(0, *blank_id), (1, *same_id)]);
+    assert_eq!(indexes(&base), expected);
+
+    let turned = calls("", &[FIRST, &two, &one]);
+    let turned = compiled(compile(&turned, Some(lock), LockMode::Update));
+    assert_eq!(indexes(&turned), expected);
+
+    // A stored source can have both without constants. It keeps the numbers,
+    // and with them the indexes.
+    let old = numbered(
+        lock,
+        &[
+            (blank_site, "entry#default/searchText/0"),
+            (same_site, "entry#default/searchText/1"),
+        ],
+    );
+    let mut alike = calls("", &[&one, &two]);
+    for ((name, search), statement) in names.into_iter().zip([&one, &two]) {
+        alike = alike
+            .replace(statement, "")
+            .replace(&format!("{{{name}.map("), &format!("{{{search}.map("));
+    }
+    refused(compile(&alike, None, LockMode::Init), "PLAN-12");
+    let stored = compiled(compile(&alike, Some(&old), LockMode::Stored));
+    assert_eq!(stored.updated_lock, old);
+    assert_eq!(indexes(&stored), expected);
+}
+
+#[test]
+fn a_list_that_is_cut_from_its_end_has_no_entry() {
+    let twice =
+        "const latest = [...s.items.slice(-3), ...s.items.slice(-5)].map((row) => row.title);";
+    let lock = first(&calls("", &[twice])).updated_lock;
+    assert!(numbers(&lock, "slice").is_empty());
+
+    let mut old = lock.clone();
+    old.derived_sites
+        .active
+        .insert("entry#default/slice/0".into(), 7);
+    assert!(!old.numbers_sites());
+    for lock_mode in [LockMode::Check, LockMode::Stored] {
+        let same = compiled(compile(&calls("", &[twice]), Some(&old), lock_mode));
+        assert_eq!(same.updated_lock, old);
+    }
+    // The author has no decision to make about it.
+    let next = update(&calls("", &[FIRST, twice]), &old);
+    assert!(numbers(&next, "slice").is_empty());
+    assert_eq!(next.derived_sites.retired, [7]);
+}
+
+/// Both patterns run the one handler, whose calls have one name each.
+#[test]
+fn a_handler_of_two_patterns_has_one_name_for_a_call() {
+    let source = calls(MAKE, &[FIRST]).replace(
+        "export default",
+        "const Quick = pattern((s: PatternState<State>) => ({add: add(s), [UI]: <p>{s.log}</p>}));\nexport default",
+    );
+    let shown = "<Quick make={s.make} other={s.other} one={s.one} two={s.two} cards={s.cards} \
+                 more={s.more} items={s.items} target={s.target} text={s.text} \
+                 log={s.log}/>";
+    let source = source.replace("<div>{first", &format!("<div>{shown}{{first"));
+    let alone = source.replace(FIRST, "").replace("{first.pending}", "");
+    first(&alone);
+    let named = "export const Tag = pattern((s: PatternState<Card>) => ({title: s.title, [UI]: <p>{s.title}</p>}));\nconst add = ";
+    let direct = source.replace("const add = ", named).replace(
+        MAKE,
+        "const tag: InstanceRef<Card> = Tag({title}); s.cards.push({card: tag});",
+    );
+    first(&direct);
+    let plan = first(&source);
+    let named = &plan.updated_lock;
+    let id = numbers(named, MAKE_SITE);
+    assert_eq!(id.len(), 1);
+    let id = *id.values().next().unwrap();
+
+    // The number of a call depended on the other sites of each pattern.
+    let mut old = numbered(named, &[(MAKE_SITE, "entry#add/dynamic:1")]);
+    old.derived_sites
+        .active
+        .insert("entry#add/dynamic:2".into(), 7);
+    let stored = compiled(compile(&source, Some(&old), LockMode::Stored));
+    assert_eq!(stored.updated_lock, old);
+    let names = compiled(compile(&source, Some(&old), LockMode::NameSites)).updated_lock;
+    let mut taken = old.clone();
+    taken.take_site_names(&old, &names, &BTreeMap::new());
+    assert!(!taken.numbers_sites());
+    let mut found = vec![taken.derived_sites.active[MAKE_SITE]];
+    found.extend(&taken.derived_sites.retired);
+    found.sort_unstable();
+    assert_eq!(found, [7, id]);
+    assert_eq!(update(&source, &taken), taken);
+}
+
+/// The path of a module can look like a number, before the `#` of a name and
+/// after what applies one of its patterns.
+#[test]
+fn a_directory_of_a_child_does_not_look_like_a_number() {
+    let path = "lib/slice/1/nearest/2/cards.tsx";
+    let cards = r#"import {pattern, UI, type PatternState} from "@commonfabric/pattern-language";
+type State = {title: string};
+export const Card = pattern((s: PatternState<State>) => ({[UI]: <b>{s.title}</b>}));
+export const Tile = pattern((s: PatternState<State>) => ({[UI]: <i>{s.title}</i>}));"#;
+    let compile = |child: &str, lock: Option<&PlanLock>, lock_mode| {
+        let entry = format!(
+            r#"import {{pattern, UI, type PatternState}} from "@commonfabric/pattern-language";
+import {{{child}}} from "./{path}";
+export default pattern((s: PatternState<{{title: string}}>) => ({{[UI]: <{child} title={{s.title}}/>}}));"#
+        );
+        compile_in_process(&CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), entry), (path.into(), cards.into())].into(),
+            lock: lock.cloned(),
+            edits: Default::default(),
+            lock_mode,
+            limits: Limits::default(),
+        })
+    };
+    let base = compiled(compile("Card", None, LockMode::Init)).updated_lock;
+    assert!(!base.numbers_sites());
+    let message = refused(compile("Tile", Some(&base), LockMode::Update), "PLAN-11");
+    assert!(message.contains("cards.tsx#Card"), "{message}");
 }
