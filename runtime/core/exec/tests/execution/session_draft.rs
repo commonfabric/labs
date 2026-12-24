@@ -544,6 +544,13 @@ fn submit_with_kept_counter(ty: &str) -> Result<Submission, Refusal> {
                 column.ty.requires_integrity = None;
             }
         }
+        for ty in &mut plan.types {
+            if let TypeDef::Row { fields } | TypeDef::Record { fields } = ty {
+                for field in fields.values_mut() {
+                    field.requires_integrity = None;
+                }
+            }
+        }
         for template in plan.templates.values_mut() {
             if let TemplateNode::Component { events, .. } | TemplateNode::Element { events, .. } =
                 &mut template.root
