@@ -339,12 +339,17 @@ mod tests {
             .transact(|db, _| {
                 for person in people {
                     let row = params![[7u8; 32], person.0];
-                    db.execute("INSERT INTO request_causes VALUES(?,?)", row)?;
+                    db.execute(
+                        "INSERT INTO request_causes(request,person) VALUES(?,?)",
+                        row,
+                    )?;
                 }
                 Ok(())
             })
             .unwrap();
-        assert_eq!(store.request_causes(&[7; 32]).unwrap(), people);
+        let causes = store.request_causes(&[7; 32]).unwrap();
+        assert_eq!(Vec::from_iter(causes.iter().map(|c| c.person)), people);
+        assert!(causes.iter().all(|cause| !cause.by_time));
         assert_eq!(store.request_causes(&[8; 32]).unwrap(), []);
     }
 
