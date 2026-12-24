@@ -1416,61 +1416,93 @@ async fn a_new_session_takes_no_draft_from_a_tab_without_the_plan() {
     app.shutdown().await;
 }
 
-const NAMES: &str = r#"
-import { handler, pattern, UI, type Default, type PatternState } from "@commonfabric/pattern-language";
-interface Person { name: string }
-interface State { people: Default<Person[], []> }
-const add = handler<void, State>((_, s) => { s.people.push({ name: "Ada" }); });
-export const Names = pattern((s: PatternState<State>) => ({
+/// A list of people. `person` declares one, `added` is the person that a press
+/// adds, and `row` draws one.
+fn people(person: &str, added: &str, row: &str) -> String {
+    format!(
+        r#"import {{ handler, pattern, UI, type Default, type PatternState }} from "@commonfabric/pattern-language";
+interface Person {{ {person} }}
+interface State {{ people: Default<Person[], []> }}
+const add = handler<void, State>((_, s) => {{ s.people.push({{ {added} }}); }});
+export const People = pattern((s: PatternState<State>) => ({{
   [UI]: <div>
-    <button type="button" onClick={add(s)}>Add</button>
-    {s.people.map((person) => <p>{person.name}</p>)}
+    <button type="button" onClick={{add(s)}}>Add</button>
+    {{s.people.map((person) => {row})}}
   </div>
-}));
-"#;
+}}));
+"#
+    )
+}
 
+/// Saves `second` over `first` while one page is open and another one has no
+/// connection. Both must show `[after the save, after one more press]`.
+///
 /// CLIENT-26: a page keeps its rows and their positions while it has no
-/// connection. The changes since then belong to the version that is saved now,
-/// so a page of an earlier version gets the whole view.
-#[tokio::test]
-async fn a_page_shows_the_version_that_was_saved_while_it_had_no_connection() {
-    let compiled = compile(NAMES);
+/// connection. The changes since then belong to the version that runs now, so
+/// a page of an earlier version gets the whole view.
+async fn pages_show_a_save(first: &str, second: &str, before: &str, after: [&str; 2]) {
+    let compiled = compile(first);
     let lock = compiled.updated_lock.clone();
     let app = Harness::install(compiled, &[1]).await;
     // The next save extends this one. The server starts again so that the
     // views open after it.
-    let (revision, lock) = socket::save_pattern(app.addr, installed::id(7), &lock, 1, NAMES).await;
-    let mut app = app.restart(compile(NAMES), &[1, 2]).await;
-    let texts = |app: &Harness, index: usize, tag: &str| {
-        let elements = app.view(index).all(tag);
-        elements.map(|e| e.text.clone()).collect::<Vec<_>>()
-    };
+    let (revision, lock) = socket::save_pattern(app.addr, installed::id(7), &lock, 1, first).await;
+    let mut app = app.restart(compile(first), &[1, 2]).await;
     let added = app.fire(0, click("Add")).await;
     assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
-    assert_eq!(texts(&app, 1, "p"), ["Ada"]);
+    assert_eq!(app.view(1).one("div").text, before);
 
     let offline = app.go_offline().await;
-    let edited = NAMES
-        .replace("{ name: string }", "{ name: string; nick?: string }")
-        .replace("name: \"Ada\"", "name: \"Grace\", nick: \"Amazing\"")
-        .replace(
-            "<p>{person.name}</p>",
-            "<b>{person.nick ?? person.name}</b>",
-        );
-    socket::save_pattern(app.addr, installed::id(7), &lock, revision, &edited).await;
-
+    socket::save_pattern(app.addr, installed::id(7), &lock, revision, second).await;
     // The save ends the connection of an open page, which connects again.
     app.ended(0).await;
     app.reconnect(0).await;
-    assert_eq!(texts(&app, 0, "b"), ["Ada"]);
+    assert_eq!(app.view(0).one("div").text, after[0]);
     let added = app.fire(0, click("Add")).await;
     assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
     app.come_back(offline).await;
     for index in 0..2 {
-        assert_eq!(texts(&app, index, "b"), ["Ada", "Amazing"]);
-        assert!(texts(&app, index, "p").is_empty());
+        assert_eq!(app.view(index).one("div").text, after[1]);
     }
     app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_page_shows_a_new_field_that_was_saved_while_it_had_no_connection() {
+    pages_show_a_save(
+        &people("name: string", "name: \"Ada\"", "<p>{person.name}</p>"),
+        &people(
+            "name: string; nick?: string",
+            "name: \"Grace\", nick: \"Amazing\"",
+            "<b>{person.nick ?? person.name}!</b>",
+        ),
+        "AddAda",
+        ["AddAda!", "AddAda!Amazing!"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_page_shows_an_exchange_that_was_saved_while_it_had_no_connection() {
+    let person = "name: string; town: string";
+    pages_show_a_save(
+        &people(
+            person,
+            "name: \"Ada\", town: \"London\"",
+            "<p>Name {person.name} town {person.town}.</p>",
+        ),
+        &people(
+            person,
+            "name: \"Grace\", town: \"New York\"",
+            "<p>Town {person.town} name {person.name}.</p>",
+        ),
+        "AddName Ada town London.",
+        [
+            "AddTown London name Ada.",
+            "AddTown London name Ada.Town New York name Grace.",
+        ],
+    )
+    .await;
 }
 
 /// The page sends session values without their labels. It therefore keeps a
