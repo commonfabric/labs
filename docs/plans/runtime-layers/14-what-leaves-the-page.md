@@ -108,15 +108,14 @@ if each clause of its label names the viewer; plan 2 adds `Space(S)` to that
 test. The labels of the row, the view and the query no longer count. Constants
 pass as today, composed addresses only in a space that everybody may read, and
 `mailto` and `tel` always. Spaces around a stored address do not close its link:
-`outside_url` ignores them, as every browser does. Topics then stores what the
-person entered, and not `url.trim()`, which counts as changed by code.
-`bindLink` (`client/src/render/links.ts`) gives the anchor a real `href` with
-`rel` and `target`; a click still goes through the host. The page sends
-`Referrer-Policy: no-referrer` and `X-DNS-Prefetch-Control: off`; `map-layer.ts`
-sets `referrerPolicy: "origin"`, because the map site asks for one. Links in
-Markdown get `rel` and `target`, and lose `title`, which could name another
-site. Until change 3 a private value in one still leaves unseen, as today.
-_Tests:_ `t_label_42_link_release` in `bindings.rs`; `editors.rs` in
+`release_links` drops them before it checks the address and sends it. `bindLink`
+(`client/src/render/links.ts`) gives the anchor a real `href` with `rel` and
+`target`; a click still goes through the host. The page sends `Referrer-Policy:
+no-referrer` and `X-DNS-Prefetch-Control: off`; `map-layer.ts` sets
+`referrerPolicy: "origin"`, because the map site asks for one. Links in Markdown
+get `rel` and `target`, and lose `title`, which could name another site. Until
+change 3 a private value in one still leaves unseen, as today. _Tests:_
+`t_label_42_link_release` in `bindings.rs`; `editors.rs` in
 `exec/tests/execution/`; "T-CLIENT-31" in `shell/test/row-host-browser.test.ts`:
 in a private space a typed link opens for both people; Ana's private bookmark
 opens for Ana, and Ben's bytes hold no address. _A person notices:_ bookmarks

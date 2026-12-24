@@ -180,11 +180,13 @@ four functions for nested values.
    template are Bea's in such a field and have no mark, so a link made of them
    stays closed; a text that the pattern put into the input has no mark; an
    agent's copy names Ada and not the agent; Ada's private text pinned by Ada
-   stays unreadable for Bea. *A person notices:* a pinned message says who wrote
-   it. About +350, −420. Depends on 1; on change 5 of plan 3, because a click
-   would otherwise store Ada's text as Bea's in every field; and on the change
-   of plan 2 that gives each write its own label, which itself needs only change
-   1 of this plan.
+   stays unreadable for Bea. Topics then stores the address of a link as
+   entered, in place of `url.trim()`, and draws it as a link. *A person
+   notices:* a pinned message says who wrote it, and a link that somebody typed
+   into a topic opens in a private space. About +350, −420. Depends on 1; on
+   change 5 of plan 3, because a click would otherwise store Ada's text as Bea's
+   in every field; and on the change of plan 2 that gives each write its own
+   label, which itself needs only change 1 of this plan.
 4. **One read.** This and change 5 can wait until everything else has landed: no
    refusal and no leak depends on them. Replace the rows "read" of the table by
    `cfc::read`, one file for each commit. `first_rows` uses `cfc::write`; its
