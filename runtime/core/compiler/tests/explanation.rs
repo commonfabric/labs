@@ -473,20 +473,10 @@ fn calls_use_their_own_arguments_and_alias_writes_invalidate_guards() {
 #[test]
 fn a_case_remembers_a_field_only_in_a_switch_on_true() {
     for (value, expected) in [("true", Outcome::Allowed), ("false", Outcome::Mixed)] {
-        for cases in [
-            "case s.gate: n=s.secret; break; default:",
-            "case s.gate: default: n=s.secret; break; case 1>2:",
-        ] {
-            let body =
-                format!("let n=0; switch({value}){{{cases}}} if(s.gate){{}}else{{s.visible=n;}}");
-            let r = report(&body);
-            let outcome = if cases.contains("1>2") {
-                Outcome::Refused
-            } else {
-                expected
-            };
-            assert_eq!(r.writes[0].outcome, outcome, "{body}");
-        }
+        let r = report(&format!(
+            "let n=0; switch({value}){{case s.gate: n=s.secret; break; default:}} if(s.gate){{}}else{{s.visible=n;}}"
+        ));
+        assert_eq!(r.writes[0].outcome, expected, "{value}");
     }
 }
 

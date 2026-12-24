@@ -173,7 +173,10 @@ fn a_case_can_depend_on_what_a_test_before_it_assigned() {
         let body = format!("let n = 0; switch (s.gate) {{ {cases} }}");
         let request = handler_with("", &body);
         let decision = match compile_in_process(&request) {
-            CompileResponse::Accepted(compiled) => compiled.flows[0].decision,
+            CompileResponse::Analyzed {
+                executable: Some(compiled),
+                ..
+            } => compiled.flows[0].decision,
             CompileResponse::Rejected(errors) => {
                 assert_eq!(errors[0].rule, "D18", "{body}: {errors:?}");
                 continue;
