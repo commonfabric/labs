@@ -12,7 +12,7 @@ use commonfabric_core_ir::plan::{
 };
 use commonfabric_core_store::schema::outcome::ReasonClass;
 use commonfabric_core_store::{
-    binding::{Error, ReferenceLabels, Result, Row, RowLabels, Store},
+    binding::{Error, ReferenceLabels, Result, Row, RowLabels, Store, WAL_BATCH_FRAMES},
     events::PrincipalId,
     instances::Labeled,
     log::{
@@ -3779,6 +3779,27 @@ fn t_store_25_text_history_and_positions_share_the_commit_and_replay() {
             Ok(())
         })
         .unwrap();
+}
+
+/// The index holds no event that has an outcome, so its creation writes a few
+/// pages, however large the table is.
+#[test]
+fn a_store_with_many_events_gets_the_index_of_waiting_events_when_it_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    drop(Store::open(&path).unwrap());
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch(
+        "DROP INDEX waiting_batch;
+         WITH RECURSIVE number(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM number WHERE n < 5000)
+         INSERT INTO events SELECT n, zeroblob(32), zeroblob(1000), NULL, 1, x'00' FROM number;",
+    )
+    .unwrap();
+    let count = |sql: &str| old.query_row(sql, [], |row| row.get::<_, i32>(0)).unwrap();
+    assert!(count("SELECT page_count FROM pragma_page_count") > 2 * WAL_BATCH_FRAMES);
+    drop(Store::open(&path).unwrap());
+    let index = "SELECT count(*) FROM sqlite_schema WHERE name = 'waiting_batch'";
+    assert_eq!(count(index), 1);
 }
 
 #[path = "sequencer/bulk.rs"]

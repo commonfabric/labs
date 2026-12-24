@@ -445,14 +445,22 @@ async fn answer(socket: &mut Socket, event: EventMessage) -> (FrameMessage, Outc
 /// Reads a view once. A call or a rule can hold the space for a moment, and the
 /// server then says when to ask again.
 async fn read_rows(socket: &mut Socket, instance: Space, view: u32) -> Vec<u8> {
+    match answered(socket, instance, view).await {
+        ServerMessage::First(first) => first.rows,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Reads a view again while the server says that a space is busy.
+async fn answered(socket: &mut Socket, instance: Space, view: u32) -> ServerMessage {
     loop {
-        let reason = match read(socket, instance, view, vec![], None).await {
-            ServerMessage::First(first) => return first.rows,
-            ServerMessage::Refusal(refusal) => refusal.reason,
-            other => panic!("{other:?}"),
-        };
-        let Refusal::Busy { retry_after_ms } = reason else {
-            panic!("{reason:?}")
+        let reply = read(socket, instance, view, vec![], None).await;
+        let ServerMessage::Refusal(RefusalMessage {
+            reason: Refusal::Busy { retry_after_ms },
+            ..
+        }) = reply
+        else {
+            return reply;
         };
         tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
     }
@@ -1385,6 +1393,56 @@ async fn a_called_verb_can_create_an_instance() {
     spaces.stop().await;
 }
 
+/// The person who calls has not acted in the called space before, so that space
+/// has not stored a label that names them.
+#[tokio::test]
+async fn a_called_verb_can_create_an_instance_that_only_the_caller_reads() {
+    let board = BOARD
+        .replace(
+            "{pattern,",
+            "{pattern,type InstanceRef,type Confidential,type UserRole,",
+        )
+        .replace(
+            "type State = {",
+            r#"interface Shown {title:string}
+            type LetterState = {
+                reader:Principal; title:Default<string,"Letter">;
+                text:Confidential<string,readonly [UserRole<"reader">]>;
+            };
+            export const Letter = pattern((s:PatternState<LetterState>)=>({
+                title:s.title,text:s.text,[UI]:<p>{s.text}</p>
+            }));
+            type State = {letters:Default<{letter:InstanceRef<Shown>}[],[]>;"#,
+        )
+        .replace(
+            "s.last=issuer;",
+            r#"const letter: InstanceRef<Shown> = Letter({reader:issuer,text:"Hello"});
+            s.letters.push({letter});"#,
+        );
+    assert!(board.contains("Letter({reader:issuer"));
+    let mut spaces = Spaces::with(&board, VIEW).await;
+    let called = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    let mut letter = None;
+    let find = |s: &Spaces| {
+        let query = "SELECT id FROM instances WHERE id<>?";
+        let made = s
+            .database(s.board)
+            .query_row(query, [s.board.1], |row| row.get(0));
+        letter = Some((s.board.0, made.unwrap()));
+    };
+    // A server that starts reads from its store who the reader is.
+    spaces.restart(find).await;
+    let letter = letter.unwrap();
+    let shape = described(&mut spaces.tab, letter).await;
+    let text = export(&shape, "text").id;
+    let shown = read_rows(&mut spaces.tab, letter, text).await;
+    assert_value(&shown, Value::text(&"Hello".into()));
+    let owner = answered(&mut spaces.owner, letter, text).await;
+    assert!(matches!(owner, ServerMessage::Refusal(_)), "{owner:?}");
+    spaces.stop().await;
+}
+
 #[tokio::test]
 async fn a_called_verb_can_belong_to_a_pattern_with_effects() {
     let board = BOARD
@@ -1770,9 +1828,9 @@ async fn a_call_waits_while_the_other_space_fails_and_then_runs_once() {
     spaces.stop().await;
 }
 
-/// LIFE-98. The caller learns as much of a board whose plan does not run as of a
-/// removed one. A call from a view whose plan does not run ends as after an
-/// upgrade that takes the plan's source away.
+/// LIFE-98. A call ends as unavailable, whether the plan that does not run is
+/// that of the board or that of the view that made the call. Somebody who may
+/// not see the board learns as much as of a removed one.
 #[tokio::test]
 async fn a_call_ends_where_the_plan_of_the_view_or_the_board_does_not_run() {
     use commonfabric_core_ir::plan::UNREADABLE;
@@ -1831,24 +1889,23 @@ export const Board"
         let waited = reply(&mut spaces.tab, event).await;
         let later = spaces.verb("addOne", []).await;
         if of_board {
-            for called in [&waited, &later] {
-                assert_eq!(
-                    refused(called),
-                    Some(ReasonClass::NotFound),
-                    "{case:?} {called:?}"
-                );
-            }
-        } else {
-            assert!(
-                matches!(&waited, Outcome::Receipt(r) if r.disposition == Disposition::PlanChanged),
-                "{case:?} {waited:?}"
-            );
+            spaces.role(None).await;
+            let hidden = spaces.verb("addOne", []).await;
             assert_eq!(
-                refused(&later),
-                Some(ReasonClass::Unavailable),
-                "{case:?} {later:?}"
+                refused(&hidden),
+                Some(ReasonClass::NotFound),
+                "{case:?} {hidden:?}"
             );
+            spaces.role(Some(Role::Writer)).await;
+        } else {
             spaces.count(0.0).await;
+        }
+        for called in [&waited, &later] {
+            assert_eq!(
+                refused(called),
+                Some(ReasonClass::Unavailable),
+                "{case:?} {called:?}"
+            );
         }
 
         list.lock().unwrap().remove(&plan);

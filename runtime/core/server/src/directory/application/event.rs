@@ -30,6 +30,7 @@ use commonfabric_core_exec::{
     space_instance::{AdminError, PrincipalId, Role, SpaceInstance},
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
+use commonfabric_core_store::outbox::Outbox;
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::{Admission, EventTarget, pending_internal},
@@ -1057,6 +1058,7 @@ impl Live {
         let mut origin = DeliveryOrigin::Other;
         let mut session_changed = false;
         let mut returned = None;
+        let mut left = None;
         let mut frames = BTreeMap::new();
         let mut destination = None;
         let mut journal_guard = None;
@@ -1598,7 +1600,8 @@ impl Live {
                     session_changed |= !edits.is_empty() || returned.is_some();
                     let mut mount = controls.lock().expect("live controls");
                     mount.write(edits, None);
-                    mount.returned.extend(returned);
+                    drop(mount);
+                    left = returned.map(|result| (controls, result));
                 }
                 outcome
             }
@@ -1610,6 +1613,12 @@ impl Live {
             if issued {
                 origin = DeliveryOrigin::Other;
             }
+        }
+        // The events of rules publish before this outcome, and the browser uses
+        // the values only in the frame with the outcome.
+        if let Some((controls, result)) = left {
+            let mut mount = controls.lock().expect("live controls");
+            mount.returned.push(result);
         }
         self.application
             .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
@@ -2800,6 +2809,8 @@ impl Execution<'_> {
                             (id, interface, &mut mark),
                             target,
                             (&mut labels, &mut Default::default()),
+                            // An event can name the instance that it is sent to.
+                            &Trail::outside(),
                         )
                         .ok_or(ReasonClass::NotFound)
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
@@ -3595,9 +3606,12 @@ impl Execution<'_> {
                     {
                         return Err(ReasonClass::Policy);
                     }
+                    // The instance can keep a label that the space has not
+                    // stored yet, as a row can.
+                    let class = |label: &_| class_for(label, None).ok();
                     let child = if entry.bound_verbs.is_empty() {
                         super::compose::child(
-                            live, installed, instance, entry, &world, &labels, &classes,
+                            live, installed, instance, entry, &world, &labels, class,
                         )
                     } else {
                         let mut staged = world.clone();
@@ -3617,8 +3631,7 @@ impl Execution<'_> {
                             entry,
                             &frame,
                             &origins,
-                            &labels,
-                            &classes,
+                            class,
                         )
                     };
                     let child = child.map_err(|_| ReasonClass::Policy)?;
@@ -4179,22 +4192,29 @@ struct Response {
 }
 
 impl Response {
-    // Only the durable internal event can reach a private receiver. Resolve
-    // the plan through its causing batch, independent of any live socket.
-    // One transaction writes an answer with its event, and one writes a
-    // request with its batch, so every error here means a damaged store.
-    fn pending(dispatcher: &OutboxDispatcher) -> HostResult<Vec<Self>> {
-        let outbox = dispatcher.outbox();
-        let mut reader = outbox.store().reader()?;
+    /// The first responses that are not stored yet, and whether there are more.
+    /// A response to a plan that this build refuses stays pending and is passed
+    /// over.
+    fn pending(live: &Live, registry: &Registry) -> HostResult<(Vec<Self>, bool)> {
+        // Only the durable internal event can reach a private receiver. Resolve
+        // the plan through its causing batch, independent of any live socket.
+        // One transaction writes an answer with its event, and one writes a
+        // request with its batch, so every error here means a damaged store.
+        // The next turn reads the rest again, so one turn reads only a few.
+        const LIMIT: usize = 16;
+        let store = live.core.store();
+        let mut reader = store.reader()?;
         let mut replies = Vec::new();
         for pending in reader.read(pending_internal)? {
             let event = pending.event;
-            let Some(result) = outbox.response_for_ingress(event.ingress())? else {
+            let Some(result) = Outbox::lookup_response(store, event.ingress())? else {
                 continue;
             };
-            let request = outbox
-                .request(result.request_id)?
-                .ok_or("Missing effect request")?;
+            if replies.len() == LIMIT {
+                return Ok((replies, true));
+            }
+            let request =
+                Outbox::lookup(store, result.request_id)?.ok_or("Missing effect request")?;
             let target = event.target();
             if pending.causing_batch != Some(request.batch)
                 || request.principal != event.principal()
@@ -4224,7 +4244,7 @@ impl Response {
                     {
                         return Err("Invalid effect origin".into());
                     }
-                    causes = outbox.store().request_causes(&source.random_seed)?;
+                    causes = store.request_causes(&source.random_seed)?;
                     source.plan_hash
                 }
                 // Without its origin the answer has no plan to run in. No plan
@@ -4247,17 +4267,20 @@ impl Response {
                 random_seed,
             };
             if let Some(row) = &target.owning_row {
-                causes.extend(outbox.store().request_causes(row)?);
+                causes.extend(store.request_causes(row)?);
             }
-            replies.push(Self {
+            let mut reply = Self {
                 queued,
                 causes,
                 target,
                 result,
                 request,
-            });
+            };
+            if !reply.waits(live, registry)? {
+                replies.push(reply);
+            }
         }
-        Ok(replies)
+        Ok((replies, false))
     }
 
     /// Finds the plan that settles the row of an answer whose own plan is
@@ -4576,7 +4599,8 @@ impl Live {
     }
 
     /// Apply admitted responses in this turn, including when another
-    /// connector still has an open channel.
+    /// connector still has an open channel. Responses that are left for a
+    /// later turn keep the application pending.
     pub(in crate::directory) fn drive_connectors(
         mut self,
         settings: &CreationPolicy,
@@ -4597,13 +4621,16 @@ impl Live {
         } else {
             OutboxDispatcher::reopen(store, registry.specs().clone())?
         };
-        *deadline = dispatcher.drive(&registry, now() as i64, waker)?;
+        let unsent;
+        (*deadline, unsent) =
+            dispatcher.drive(&registry, now() as i64, waker, settings.response_share())?;
         self.application.sweep_journal(&dispatcher, settings);
         let publications = dispatcher.take_publications();
-        let replies = Response::pending(&dispatcher)?;
+        let only_sends = self.application.response_turns.only_sends(unsent);
         // A failed final attempt can leave a retry ready with no active
         // channel. Start it on the next tick through the same handoff.
         self.application.pending = !self.application.refresh_demand.is_empty()
+            || only_sends
             || deadline.is_none() && !dispatcher.waiting_for_workers(&registry, worker_deadline)?;
         let store = if deadline.is_some() {
             // The dispatcher's channels and cancellation tokens stay
@@ -4622,28 +4649,26 @@ impl Live {
         self.core = SpaceInstance::open(store, settings.sender_role)?;
         settings.configure(&mut self.core);
 
+        let (mut replies, mut more) = match only_sends {
+            true => (vec![], true),
+            false => Response::pending(&self, &registry)?,
+        };
         // Publish one response at a time when a downstream writer rule
         // depends on this space. Pending responses remain in ingress order.
-        let single = replies.len() > 1
+        if replies.len() > 1
             && self
                 .application
                 .directory
                 .upgrade()
                 .map(|d| d.catalog.rule_wakes(space, true))
                 .transpose()?
-                .is_some_and(|ids| !ids.is_empty());
-        let mut ready = Vec::with_capacity(replies.len());
-        for mut reply in replies {
-            if single && !ready.is_empty() {
-                self.application.pending = true;
-                break;
-            }
-            // A response to a plan that this build refuses stays pending.
-            if !reply.waits(&self, &registry)? {
-                ready.push(reply);
-            }
+                .is_some_and(|ids| !ids.is_empty())
+        {
+            replies.truncate(1);
+            more = true;
         }
-        self.apply_responses(settings, &registry, publications, ready)
+        self.application.pending |= more;
+        self.apply_responses(settings, &registry, publications, replies)
     }
 
     /// Brings the attached queue and directory image to the same durable cut.
@@ -4710,7 +4735,12 @@ impl Live {
             self.publish_response(instance)?;
         }
         self.application.response_writer = None;
-        for mut reply in replies {
+        let start = std::time::Instant::now();
+        for (index, mut reply) in replies.into_iter().enumerate() {
+            if index > 0 && start.elapsed() >= settings.response_share() {
+                self.application.pending = true;
+                break;
+            }
             // A fetched value is read by the clock that decides its freshness.
             reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
             // The answer starts what is due as a change of one person does: the
@@ -5085,7 +5115,10 @@ fn commit_batch(
         // Record the event's own classes first, so that they keep the numbers
         // that its rows hold. A claim needs the registry as it is afterward.
         record_classes(store, &effects.staged_labels)?;
-        overlay.upserts.extend(child.prepare(store, actor)?);
+        match child.prepare(store, actor)? {
+            Ok(rows) => overlay.upserts.extend(rows),
+            Err(class) => overlay.commit_decision.refuse(RefusalReason::class(class)),
+        }
     }
     let claims = match overlay.plane_records.as_slice() {
         [] => None,

@@ -231,8 +231,9 @@ pub(in crate::directory) struct Delivery {
     /// Identifies the call in the called space, however often it is delivered.
     key: [u8; 32],
     call: Call,
-    /// The plan that made the call, whose contract the argument follows.
-    program: Option<super::super::compose::Program>,
+    /// The plan that made the call, whose contract the argument follows, or how
+    /// the call ends without it.
+    program: Result<super::super::compose::Program, Disposition>,
     maker: Option<Weak<Peer>>,
 }
 
@@ -1093,10 +1094,18 @@ impl Live {
             ]
             .concat(),
         );
+        let plan = PlanHash(call.plan);
+        let program = self.program(plan)?.ok_or_else(|| {
+            if self.application.plans.refusal(plan).is_none() {
+                return Disposition::PlanChanged;
+            }
+            let reason = call::Reason::new(ReasonClass::Unavailable);
+            Disposition::Refused { reason }
+        });
         Ok(Some(Delivery {
             sequence: pending.sequence,
             key,
-            program: self.program(PlanHash(call.plan))?,
+            program,
             maker: self
                 .application
                 .calls
@@ -1132,6 +1141,16 @@ impl Live {
             hash,
             &files.lock,
         ))
+    }
+
+    /// Whether the person who made a call may see the called instance.
+    fn shows(&self, delivery: &Delivery, id: Id) -> HostResult<bool> {
+        if delivery.call.limited {
+            let maker = delivery.maker();
+            return Ok(maker.is_some_and(|peer| self.readable_instance(&peer, id, None).is_some()));
+        }
+        let actor = delivery.principal();
+        Ok(self.core.role(actor).is_some_and(Role::can_read) && self.reads_instance(id, actor)?)
     }
 
     /// The outcome of a call that an earlier delivery settled here, whatever
@@ -1170,12 +1189,15 @@ impl Live {
         let call = &delivery.call;
         let actor = delivery.principal();
         let id = Id::from_bytes(call.instance);
-        let Some(source) = &delivery.program else {
-            let answer = Answer {
-                refusal: Some(Disposition::PlanChanged),
-                observation: None,
-            };
-            return Ok((self, Delivered::Answered(answer)));
+        let source = match &delivery.program {
+            Ok(program) => program,
+            Err(refusal) => {
+                let answer = Answer {
+                    refusal: Some(refusal.clone()),
+                    observation: None,
+                };
+                return Ok((self, Delivered::Answered(answer)));
+            }
         };
         let row = self.reader.borrow_mut().read(|s| s.instance(id))?;
         let row = row.filter(|_| self.core.live_instance(id));
@@ -1183,8 +1205,17 @@ impl Live {
             Some(row) => self.program(row.plan)?,
             None => None,
         };
-        let (Some(row), Some(program)) = (row, program) else {
-            return Ok((self, Delivered::refused(ReasonClass::NotFound)));
+        let (Some(row), Some(program)) = (&row, program) else {
+            // Someone who may see the instance learns that it does not run.
+            let refused = row
+                .as_ref()
+                .is_some_and(|r| self.application.plans.refusal(r.plan).is_some());
+            let class = if refused && self.shows(delivery, id)? {
+                ReasonClass::Unavailable
+            } else {
+                ReasonClass::NotFound
+            };
+            return Ok((self, Delivered::refused(class)));
         };
         let provider = program.declaration();
         let source = source.declaration();

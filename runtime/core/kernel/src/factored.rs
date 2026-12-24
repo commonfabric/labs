@@ -160,6 +160,11 @@ impl FactoredLabel {
         &self.plain.integrity
     }
 
+    /// Whether the label restricts no reader. Its integrity does not matter.
+    pub fn is_public(&self) -> bool {
+        self.confidentiality().is_empty() && self.exchange_units().is_empty()
+    }
+
     /// Returns the label with the same readers and no integrity witnesses.
     pub(crate) fn without_integrity(&self) -> Self {
         Self {
