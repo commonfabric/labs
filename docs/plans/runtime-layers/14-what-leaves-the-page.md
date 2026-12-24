@@ -107,13 +107,16 @@ plan 3 keeps for two properties.
 if each clause of its label names the viewer; plan 2 adds `Space(S)` to that
 test. The labels of the row, the view and the query no longer count. Constants
 pass as today, composed addresses only in a space that everybody may read, and
-`mailto` and `tel` always. `bindLink` (`client/src/render/links.ts`) gives the
-anchor a real `href` with `rel` and `target`; a click still goes through the
-host. The page sends `Referrer-Policy: no-referrer` and `X-DNS-Prefetch-Control:
-off`; `map-layer.ts` sets `referrerPolicy: "origin"`, because the map site asks
-for one. Links in Markdown get `rel` and `target`, and lose `title`, which could
-name another site. Until change 3 a private value in one still leaves unseen, as
-today. _Tests:_ `t_label_42_link_release` in `bindings.rs`; `editors.rs` in
+`mailto` and `tel` always. Spaces around a stored address do not close its link:
+`outside_url` ignores them, as every browser does. Topics then stores what the
+person entered, and not `url.trim()`, which counts as changed by code.
+`bindLink` (`client/src/render/links.ts`) gives the anchor a real `href` with
+`rel` and `target`; a click still goes through the host. The page sends
+`Referrer-Policy: no-referrer` and `X-DNS-Prefetch-Control: off`; `map-layer.ts`
+sets `referrerPolicy: "origin"`, because the map site asks for one. Links in
+Markdown get `rel` and `target`, and lose `title`, which could name another
+site. Until change 3 a private value in one still leaves unseen, as today.
+_Tests:_ `t_label_42_link_release` in `bindings.rs`; `editors.rs` in
 `exec/tests/execution/`; "T-CLIENT-31" in `shell/test/row-host-browser.test.ts`:
 in a private space a typed link opens for both people; Ana's private bookmark
 opens for Ana, and Ben's bytes hold no address. _A person notices:_ bookmarks
@@ -197,12 +200,6 @@ A pattern can encode a private text, and the page shows
 - LABEL-109: the table under [Target](#target) replaces the part on composed
   addresses. CLIENT-110: the client gets an address that its viewer may read.
   CLIENT-92, CLIENT-133: the page's own server and the map site are the sources.
-- CFC needs a ruling: §13.13 has rules for an agent's sessions and none for a
-  person's own browser. Proposed text: "Following a link in a person's own
-  browser is that person's act. It sends the address to its site and releases
-  that the link was there. The address is released if everyone may read it, if a
-  person entered it and it is unchanged, or if the whole address was displayed
-  with the link when the person followed it. The release lifts only the limits
-  that this person may lift. A link to a program on the person's own device,
-  such as a mail draft or a telephone number, releases nothing, because that
-  program shows it and waits for the person."
+- CFC §8.10.8 in specs#172 states the rule: following a link in a person's own
+  browser is that person's act, and which addresses it releases. An alternative
+  that names nobody, such as an expiry or a caveat, is not lifted by the click.

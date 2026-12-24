@@ -72,10 +72,10 @@ These give people the most:
 
 Changes of one step can run at the same time, except where a line under the
 table says otherwise. The column "Specification" names the pull request in
-`commonfabric/specs` that states the rule. L and A to F are not written yet.
-[Plan 15](15-specification-and-cleanup.md) says what each has to state. Code may
-land before it merges, with a marker. "(in part)" means that only a part of the
-change needs it.
+`commonfabric/specs` that states the rule. L is specs#172. A to F are not
+written yet. [Plan 15](15-specification-and-cleanup.md) says what each has to
+state. Code may land before it merges, with a marker. "(in part)" means that
+only a part of the change needs it.
 
 ### Step 0: nobody notices these, and they make the rest easier
 
@@ -89,7 +89,7 @@ change needs it.
 | 15.1 + 11.1 | Text and markers out of date |  |  |  |
 | 15.7 | Review rules |  |  |  |
 | 5.11 trial | Can `Live` open the store of a test? One day, no merge |  |  | Until 5.11, every change to a write or a role is also made in `workloads/src/pattern_test/execution.rs` |
-| 15.2 | The first specs pull requests: L, specs#161, #157, #158, A, #166, B, F |  |  |  |
+| 15.2 | The first specs pull requests: L (specs#172), specs#161, #157, #158, A, #166, B, F |  |  |  |
 
 ### Step 1: these need nothing that is missing
 
@@ -98,7 +98,7 @@ change needs it.
 | 6.1 | Services by name, no grant |  | specs#166 (in part) | All viewers of a call share `maxRequests` until 6.2a. Keep `sinks` readable |
 | 1.5 | A withheld field withholds itself |  | specs#161 (in part) | An argument of a click loses its limits until 3.5, as today |
 | 1.1 | Reasons role, session, unsupported |  |  |  |
-| 14.1 | Typed links open |  | L (in part) | Must be deployed before 2.2. A private value in a Markdown link leaves unseen until 14.3, as today |
+| 14.1 | Typed links open |  | specs#172 (in part) | Must be deployed before 2.2. A private value in a Markdown link leaves unseen until 14.3, as today |
 | 14.2 | A page loads from its own server | [labs#11033](https://github.com/commonfabric/labs/pull/11033) for faces |  | A face from an outside address is an initial until [labs#11033](https://github.com/commonfabric/labs/pull/11033) |
 | 3.1 | Carry provenance |  |  | Pages loaded before it reload |
 | 3.3 | A press counts only if visible |  |  | A covered control stops working, and says why |
@@ -169,7 +169,7 @@ One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 | 8.3 | Evidence decides, not the session | 1.1, 10.2 | B | `cf space delete` asks "Type yes" for an empty space too |
 | 10.5 | `sender` ends | 2.1, 2.2, 5.1, 13.1, 11.5a | B | A space that admits senders stops receiving from strangers until its pattern is updated, and then receives from everybody |
 | 8.9 | An agent states what it releases or whom it invites | 3.1, 3.2, 8.2, 8.6, 10.2 | F | A text that a connected agent read can talk it into a release. Each one is recorded with its reason. In a run of `agent()`, one command covers every act of the run until 8.10. A released argument can go wherever the handler sends it, as typed text can |
-| 14.3 | The address is shown | 14.1, 2.1, 2.2, 3.2, 3.3, 1.3a | L | Open pages reload |
+| 14.3 | The address is shown | 14.1, 2.1, 2.2, 3.2, 3.3, 1.3a | specs#172 | Open pages reload |
 
 One after the other, because they edit the same file: `event.rs`: 5.3, 5.4a,
 3.4, then 8.9. `views.rs`: 1.6, then 14.3.
@@ -192,7 +192,7 @@ One after the other, because they edit the same file: `event.rs`: 5.3, 5.4a,
 | 7.2 | The harness asks | 7.1, 3.4, 2.2, 13.1 | specs#158 | Delegations that name `propose` need `ask` and `withdraw` |
 | 8.7 | One gate in the harness | [labs#11075](https://github.com/commonfabric/labs/pull/11075), 6.5 | specs#166 | Its last test changes with 2.5, and again with 6.6 |
 | 11.8 | Revisions have a label | 11.7, 2.1, 3.1, 8.1, 8.2 | D | A shared space refuses a narrower save with `label` until 11.9 |
-| 14.4 | A private map draws no background | 14.3 | L | No pattern in the repository uses `cf-map` |
+| 14.4 | A private map draws no background | 14.3 | specs#172 | No pattern in the repository uses `cf-map` |
 
 One after the other, because they edit the same file: `event.rs`: 5.6, 10.3,
 3.5. `calls.rs`: 9.2, 10.3, 2.4, 3.5. `state.rs`: 1.4 before 2.5.
