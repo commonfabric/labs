@@ -674,6 +674,7 @@ struct Destinations {
     // The socket can disappear during recovery. Accepted occurrence values
     // remain available to every retry of the admitted batch.
     columns: Arc<std::sync::Mutex<super::application::SessionValues>>,
+    session: [u8; 32],
     reads: Arc<std::sync::Mutex<LinkReads>>,
     space: SpaceId,
     directory: Weak<Shared>,
@@ -681,6 +682,9 @@ struct Destinations {
 }
 
 impl crate::exec_core::DirectoryLinks for Destinations {
+    fn session(&self) -> Option<[u8; 32]> {
+        Some(self.session)
+    }
     fn columns(&self) -> Option<Arc<std::sync::Mutex<super::application::SessionValues>>> {
         Some(self.columns.clone())
     }
@@ -1400,6 +1404,7 @@ impl Live {
                 session.acting.id,
                 Arc::new(Destinations {
                     columns: peer.columns.clone(),
+                    session: peer.id,
                     reads: engine.link_reads.clone(),
                     peer: Arc::downgrade(peer),
                     space: id,
@@ -3782,6 +3787,7 @@ mod recovery {
             let project = |peer: &Arc<Peer>, store: Store| {
                 let links = Destinations {
                     columns: peer.columns.clone(),
+                    session: peer.id,
                     reads: reads.clone(),
                     space: [8; 32],
                     directory: Arc::downgrade(shared),

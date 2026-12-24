@@ -5043,7 +5043,7 @@ type State={free:Default<string,"in use">;note:Default<string,"">;held:PerSessio
 const finish=handler<void,State>((_,s)=>{s.free="free";s.held="called";});
 const mark=handler<void,Pick<State,"held">>((_,s)=>{s.held="marked";});
 const copy=handler<void,State>((_,s)=>{s.note=s.held;});
-const refuse=handler<void,State>((_,s)=>{s.held="refused";s.free="refused";throw new Error("no");});
+const refuse=handler<void,State>((_,s)=>{s.held="refused";s.free="refused";if(s.note!=="never")throw new Error("no");});
 export const Page=pattern((s:PatternState<State>)=>({
     free:s.free, note:s.note, finish:finish(s), copy:copy(s), refuse:refuse(s),
     [UI]:<section><strong>{s.free}/{s.note}</strong><em>{s.held}</em><button onClick={finish(s)}>Own</button><button onClick={copy(s)}>Own copy</button><button onClick={mark(s)}>Mark</button></section>

@@ -3784,7 +3784,7 @@ const local = handler<void, Pin>((_, s) => { s.mark = "local"; });"#,
         )
         .replace(
             r#"<strong>{s.pinned ? "Pinned" : "Note"}</strong>"#,
-            r#"<div><strong>{s.pinned ? "Pinned" : "Free"}</strong><em>{s.mark}</em><p>{s.copied}</p>
+            r#"<div><strong>{s.pinned ? "Pinned" : "Free"}</strong><em>{s.mark}</em><code>{s.copied}</code>
               <button type="button" onClick={local(s)}>Local</button>
               <button type="button" onClick={toggle(s)}>Own</button></div>"#,
         );
@@ -3793,7 +3793,7 @@ const local = handler<void, Pin>((_, s) => { s.mark = "local"; });"#,
     let show = |app: &Harness, tab: usize| {
         let view = app.view(tab);
         let get = |tag| view.all(tag).next().unwrap().text.clone();
-        [get("strong"), get("em"), get("p")]
+        [get("strong"), get("em"), get("code")]
     };
     assert_eq!(show(&app, 0), ["Free", "none", ""]);
 
