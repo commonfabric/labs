@@ -100,6 +100,54 @@ async fn a_counter_predicts_clicks_alongside_a_sorted_list() {
     check_counter(&source, true).await;
 }
 
+/// Bob adds a note while Alice closes the list, so his page still shows it as
+/// open. A page does not predict a row of a shared list. It gets the rows of the
+/// branch that the server runs.
+#[tokio::test]
+async fn a_page_shows_only_the_rows_of_the_branch_that_the_server_ran() {
+    let source = r#"
+import { handler, pattern, UI, type PatternState, type PerSpace, type Default } from "@commonfabric/pattern-language";
+interface State {
+  open: PerSpace<Default<boolean, true>>;
+  notes: PerSpace<Default<{ text: string }[], []>>;
+}
+const close = handler<void, State>((_, s) => { s.open = false; });
+const add = handler<void, State>((_, s) => {
+  if (s.open) {
+    s.notes.push({ text: "first" });
+    s.notes.push({ text: "second" });
+  } else {
+    s.notes.push({ text: "late" });
+  }
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <em>{s.open ? "open" : "closed"}</em>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={close(s)}>Close</button>
+    {s.notes.map((note) => <p>{note.text}</p>)}
+  </main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let added = app.submit(1, click("Add"));
+    assert_eq!(added.predicted.one("em").text, "open");
+    assert!(texts(&added.predicted, "p").is_empty());
+    app.fire(0, click("Close")).await;
+    assert_eq!(app.view(1).one("em").text, "closed");
+    let added = app.settle(added).await;
+    assert!(
+        matches!(added.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        added.outcome
+    );
+    for viewer in 0..2 {
+        assert_eq!(texts(app.view(viewer), "p"), ["late"]);
+        app.reload(viewer).await;
+        assert_eq!(texts(app.view(viewer), "p"), ["late"]);
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_session_condition_hides_a_child_that_the_server_composes() {
     let source = r#"

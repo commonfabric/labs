@@ -43,6 +43,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A function in a handler can create an instance.",
     "The lock names the `fetch` calls of a handler.",
     "A request that only a function with a parameter reads has a query of its own. [refused]",
+    "A handler can add to one list in several places.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.
