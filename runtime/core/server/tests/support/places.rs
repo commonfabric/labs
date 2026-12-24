@@ -546,7 +546,7 @@ impl Stage {
                     let refused = Refused(match refusal.reason {
                         Refusal::Refused => ReasonClass::Policy,
                         Refusal::NotFound => ReasonClass::NotFound,
-                        Refusal::Busy { .. } => ReasonClass::Unavailable,
+                        Refusal::Busy { .. } | Refusal::Unavailable => ReasonClass::Unavailable,
                         Refusal::Limit { .. } => ReasonClass::Budget,
                     });
                     if refused == *expected {
