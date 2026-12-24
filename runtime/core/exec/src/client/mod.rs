@@ -873,12 +873,9 @@ impl BrowserCore {
         let mut plans = self.plans.clone();
         self.install_plans(&mut plans, frame.plans)?;
         let mut replacement = PlanMap::new();
-        let mut returned = PlanMap::<_, Vec<_>>::new();
+        let mut returned = vec![];
         for mut delta in frame.deltas {
-            for result in std::mem::take(&mut delta.session) {
-                let results = returned.entry(result.event.clone()).or_default();
-                results.push(result);
-            }
+            returned.append(&mut delta.session);
             let Some(snapshot) = self.snapshots.get(&delta.subscription) else {
                 return Err(Refusal::Missing);
             };
@@ -961,7 +958,6 @@ impl BrowserCore {
         let mut completed = PlanSet::new();
         let mut undisclosed = PlanSet::new();
         let mut recovered = PlanMap::new();
-        let mut returned_own = PlanSet::new();
         let mut rekeys = PlanMap::new();
         let mut finalized = Vec::new();
         let mut seen = PlanSet::new();
@@ -1012,23 +1008,23 @@ impl BrowserCore {
                     }
                     let replay = replay.map(|run| run.changes);
                     let event = &self.pending[index];
-                    let results = returned.remove(&settlement.id).unwrap_or_default();
-                    let owner = self.session_owner(event);
-                    let (own, called) = results.into_iter().partition::<Vec<_>, _>(|result| {
-                        result.plan == event.plan && Some(result.instance) == owner
-                    });
-                    // The handler called verbs of these instances.
-                    for result in called {
-                        finalized.extend(self.called_session(index, &plans, result));
+                    let (plan, owner) = (event.plan, self.session_owner(event));
+                    let mut own = None;
+                    for result in returned.iter().filter(|r| r.event == settlement.id) {
+                        if result.plan == plan && Some(result.instance) == owner {
+                            own = Some(result);
+                        } else {
+                            // The handler called a verb of this instance.
+                            finalized.extend(self.called_session(index, &plans, result.clone()));
+                        }
                     }
-                    if let Some(result) = own.first() {
+                    if let Some(result) = own {
                         let event = &self.pending[index];
                         let mut edits = replay.unwrap_or_else(|| event.edits.clone());
                         self.replace_session(index, result, &mut edits);
-                        recovered.insert(settlement.id.clone(), edits);
-                        returned_own.insert(settlement.id.clone());
+                        recovered.insert(settlement.id.clone(), (edits, true));
                     } else if let Some(edits) = replay {
-                        recovered.insert(settlement.id.clone(), edits);
+                        recovered.insert(settlement.id.clone(), (edits, false));
                     }
                     // A gesture can still name an earlier replay's provisional row.
                     for dependent in &self.pending {
@@ -1086,8 +1082,9 @@ impl BrowserCore {
                     }
                     self.session_local.retain(|state| !state.edits.is_empty());
                 }
-                if let Some(edits) = recovered.remove(&entry.id) {
-                    entry.edits = edits;
+                let mut returned = false;
+                if let Some((edits, own)) = recovered.remove(&entry.id) {
+                    (entry.edits, returned) = (edits, own);
                 } else {
                     for overlay in &mut self.session_local {
                         overlay.doubt(&entry);
@@ -1140,7 +1137,7 @@ impl BrowserCore {
                         instance: entry.instance,
                         plan: entry.plan,
                         edits,
-                        returned: returned_own.contains(&entry.id),
+                        returned,
                         uncertain: Default::default(),
                     });
                 }
@@ -1767,9 +1764,7 @@ impl BrowserCore {
                 let (plan, world) = match route {
                     None => (plan, &world),
                     Some(plan) => {
-                        let request = self.snapshots[&id].request.clone();
-                        let policy = self.delivery_policy(id)?;
-                        page = self.world(&request, &policy)?;
+                        page = self.page_world(id)?;
                         (plan, &page)
                     }
                 };
@@ -2065,6 +2060,13 @@ impl BrowserCore {
             .advance_positions(policy.position)
             .map_err(|_| Refusal::Refused)?;
         Ok(policy)
+    }
+
+    /// The world of the page that a subscription shows.
+    fn page_world(&mut self, id: u32) -> Result<World, Refusal> {
+        let policy = self.delivery_policy(id)?;
+        let request = self.snapshots[&id].request.clone();
+        self.world(&request, &policy)
     }
 
     fn world(

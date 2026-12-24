@@ -1019,52 +1019,56 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
 /// Encodes the session fields of an event, with as many of those that it can
 /// leave out as fit.
 fn event_values(event: &Event) -> Result<Vec<u8>> {
-    let encode = |values: &SessionFields| session_values(values, &event.causes);
-    if event.spare_values.is_empty() {
-        return encode(&event.session_values);
-    }
-    let one = |spare: &SpareValue, value: Datum| {
-        let fields = SessionFields::from([((spare.row.clone(), spare.field), value)]);
-        Ok::<_, Error>((encode(&fields)?.len(), fields))
-    };
     let mut kept = event.session_values.clone();
-    let mut size = encode(&kept)?.len();
+    let mut room = MAX_SESSION_VALUES;
+    room = room.saturating_sub(session_values(&kept, &event.causes)?.len());
+    let mut add = |spare: &SpareValue, value, always| {
+        let slot = (spare.row.clone(), spare.field);
+        fit(&mut kept, &mut room, slot, value, &event.causes, always)
+    };
     // The server can hold an older value for an instance that the page does not
     // draw. The event says so if it lacks the value.
     for spare in event.spare_values.iter().filter(|spare| !spare.drawn) {
         let reason = Value::Reason(UnavailableReason::Refused);
-        let (bytes, field) = one(spare, Datum::new(reason, spare.value.label.clone()))?;
-        size += bytes;
-        kept.extend(field);
+        add(spare, Datum::new(reason, spare.value.label.clone()), true)?;
     }
     for spare in &event.spare_values {
-        // Counts the length of the list once for each value.
-        let (bytes, field) = one(spare, spare.value.clone())?;
-        if size + bytes <= MAX_SESSION_VALUES {
-            size += bytes;
-            kept.extend(field);
-        }
+        add(spare, spare.value.clone(), false)?;
     }
-    encode(&kept)
+    session_values(&kept, &event.causes)
+}
+
+/// Adds a session field to those that a message carries. Unless it has to be
+/// there `always`, one that is larger than what is left of `room` stays out.
+fn fit(
+    kept: &mut SessionFields,
+    room: &mut usize,
+    slot: (commonfabric_core_exec::RowKey, FieldId),
+    value: Datum,
+    causes: &Causes,
+    always: bool,
+) -> Result<()> {
+    let one = SessionFields::from([(slot.clone(), value.clone())]);
+    // Counts the length of the list once for each value.
+    let bytes = session_values(&one, causes)?.len();
+    if always || bytes <= *room {
+        *room = room.saturating_sub(bytes);
+        kept.insert(slot, value);
+    }
+    Ok(())
 }
 
 /// Encodes the values that a new session gets. One that the message cannot hold
 /// stays in this tab alone.
 fn resumed_values(values: SessionFields) -> Result<Vec<u8>> {
-    let encode = |values: &SessionFields| session_values(values, &Default::default());
+    let causes = Causes::new();
     let mut room = MAX_SESSION_VALUES;
     let mut kept = SessionFields::new();
     for (slot, value) in values {
-        let one = SessionFields::from([(slot.clone(), value.clone())]);
-        if let Ok(bytes) = encode(&one)
-            && bytes.len() <= room
-        {
-            // Counts the length of the list once for each value.
-            room -= bytes.len();
-            kept.insert(slot, value);
-        }
+        // One that has no form in a message stays out too.
+        fit(&mut kept, &mut room, slot, value, &causes, false).ok();
     }
-    encode(&kept)
+    session_values(&kept, &causes)
 }
 
 fn session_values(values: &SessionFields, causes: &Causes) -> Result<Vec<u8>> {

@@ -7199,6 +7199,91 @@ export const Page=pattern((s:PatternState<State>)=>({
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+// LABEL-32. The values that a called verb leaves in the caller's tab are read of its
+// instance too. They tell that it is there.
+#[tokio::test]
+async fn what_a_call_leaves_in_the_tab_tells_of_a_protected_instance() {
+    let card = r#"
+import {handler,pattern,type PatternState,type PerSession} from "@commonfabric/pattern-language";
+type State={draft?:PerSession<string>};
+const write=handler<void,State>((_,s)=>{s.draft="left";});
+export const Page=pattern((s:PatternState<State>)=>({draft:s.draft,write:write(s)}));
+"#;
+    let source = r#"
+import {handler,pattern,type Default,type InstanceRef,type PatternState,type Text,type Verb,UI} from "@commonfabric/pattern-language";
+type Card={draft?:string;write:Verb<void>};
+type State={card:InstanceRef<Card>;log:Default<string,"empty">;body:Default<Text,"">};
+const call=handler<void,State>((_,s)=>{s.card.write();});
+const copy=handler<void,State>((_,s)=>{s.log=s.card.draft??"none";});
+export const Page=pattern((s:PatternState<State>)=>({
+    call:call(s),copy:copy(s),[UI]:<div>EDITOR<p>{s.log}</p></div>
+}));
+"#;
+    let holds = |frame: &FrameMessage, bytes: &[u8]| {
+        let mut deltas = frame.deltas.iter();
+        deltas.any(|d| d.delta.windows(bytes.len()).any(|w| w == bytes))
+    };
+    let [clause] = &alice().confidentiality[..] else {
+        panic!()
+    };
+    let [Atom::User(reader)] = &clause[..] else {
+        panic!()
+    };
+    let mut wrong = vec![];
+    for editing in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        let place = space_for_root(&mut owner).await;
+        let lock = pattern(&mut owner, place, card, 11).await;
+        let note = instance(&mut owner, place, &lock, 12, &[]).await;
+        let editor = if editing {
+            "<cf-code-editor $value={s.body}/>"
+        } else {
+            ""
+        };
+        let page = pattern(&mut owner, place, &source.replace("EDITOR", editor), 13).await;
+        let bound = [("card", Value::Ref(note.1))];
+        let app = instance(&mut owner, place, &page, 14, &bound).await;
+        drop(owner);
+        server.stop().await;
+
+        for protected in [false, true] {
+            if protected {
+                protect(dir.path(), note);
+            }
+            let server = Server::start(dir.path(), 99).await;
+            let mut owner = server.connect(1).await;
+            let n = 20 + 2 * u8::from(protected);
+            let call = unit_event(&mut owner, app, "call", n).await;
+            let copy = unit_event(&mut owner, app, "copy", n + 1).await;
+            let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+            let view = page.views.active["entry#Page.[UI]"];
+            open_view(&mut tab, subscription(app.0, app.1, view)).await;
+
+            let frame = invoke(&mut tab, call).await;
+            let committed = matches!(frame.outcomes[0].kind, Outcome::Committed { .. });
+            let left: Vec<u8> = "left".encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let labeled = holds(&frame, reader.as_bytes());
+            if !committed || !holds(&frame, &left) || labeled != protected {
+                wrong.push((editing, protected, format!("{frame:?}")));
+            }
+            let frame = invoke(&mut tab, copy).await;
+            let expected = match &frame.outcomes[0].kind {
+                Outcome::Committed { .. } => !protected,
+                Outcome::Refused { reason } => protected && reason.class() == ReasonClass::Policy,
+                _ => false,
+            };
+            if !expected {
+                wrong.push((editing, protected, format!("{frame:?}")));
+            }
+            drop((tab, owner));
+            server.stop().await;
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 // A handler could store the instance that an event names where others can read it,
 // so an event cannot name one that only some people may know of.
 #[tokio::test]

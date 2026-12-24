@@ -289,19 +289,18 @@ impl BrowserCore {
         // An instance whose plan is not here can export the verb of another one.
         let direct = named.as_ref().is_some_and(|named| {
             named.iter().all(|named| {
-                let plans = holders.iter().filter(|held| held.0 == *named);
-                let mut plans = plans.map(|held| &held.1).peekable();
-                plans.peek().is_some()
-                    && plans.all(|hash| self.plans.contains_key(hash) && !onward.contains(hash))
+                let mut known = false;
+                for (instance, hash, _) in &holders {
+                    if instance == named {
+                        known = self.plans.contains_key(hash) && !onward.contains(hash);
+                        if !known {
+                            break;
+                        }
+                    }
+                }
+                known
             })
         });
-        let is_named = |instance: &[u8; 32]| {
-            let named = named.as_ref();
-            named.is_some_and(|named| named.contains(instance))
-        };
-        let pages = self.snapshots.iter();
-        let pages = pages.filter(|(_, shown)| shown.request.space == space);
-        let pages: PlanSet<u32> = pages.map(|(&id, _)| id).collect();
         // Names a field whose value this browser may not send.
         let lacking = Datum::new(
             Value::Reason(UnavailableReason::Refused),
@@ -310,54 +309,19 @@ impl BrowserCore {
         let mut carried = PlanTable::new();
         let (mut edits, mut defaults) = (vec![], vec![]);
         for (instance, hash, page) in holders {
-            let needed = is_named(&instance);
-            if direct && !needed && page.is_some() {
+            let needed = named.as_ref().is_some_and(|n| n.contains(&instance));
+            let read = called.iter().any(|(of, _)| *of == hash);
+            if !read || direct && !needed && page.is_some() {
                 continue;
             }
-            let Some(reads) = called.get(&hash).filter(|reads| !reads.is_empty()) else {
-                continue;
+            let page = page.map(|id| self.page_world(id)).transpose()?;
+            let here = |id| {
+                let shown = self.snapshots.get(&id);
+                shown.is_some_and(|shown| shown.request.space == space)
             };
-            let page = match page {
-                Some(id) => {
-                    let request = self.snapshots[&id].request.clone();
-                    let policy = self.delivery_policy(id)?;
-                    Some(self.world(&request, &policy)?)
-                }
-                None => None,
-            };
-            let painted = || self.trees.drawn(hash, &instance, |id| pages.contains(&id));
+            let painted = || self.trees.drawn(hash, &instance, here);
             let world = page.as_ref().or_else(painted);
-            // The edits of its session fields, the latest last.
-            let settled = self.session_local.iter();
-            let settled = settled.map(|s| {
-                (
-                    &s.space,
-                    &s.instance,
-                    s.plan,
-                    s.edits.as_slice(),
-                    s.returned,
-                )
-            });
-            let sent = self.pending.iter();
-            let sent = sent.map(|e| (&e.space, &e.instance, e.plan, e.edits.as_slice(), false));
-            let edited: Vec<_> = settled
-                .chain(sent)
-                .filter(|(from, owner, plan, ..)| {
-                    *from == space && **owner == instance && *plan == hash
-                })
-                .flat_map(|(.., edits, returned)| edits.iter().map(move |edit| (edit, returned)))
-                .collect();
-            let last = |at: &(RowKey, FieldId)| {
-                edited
-                    .iter()
-                    .rev()
-                    .find_map(|(edit, returned)| match &edit.change {
-                        RowChange::Set(key, field, value) if (key, field) == (&at.0, &at.1) => {
-                            Some((value, *returned))
-                        }
-                        _ => None,
-                    })
-            };
+            let edited = edited(&self.session_local, &self.pending, (space, &instance, hash));
             // Somebody can have changed the reference since the page showed it.
             // The server then refuses the event if the instance is drawn here. For
             // any other instance, the event names the values that this browser
@@ -365,64 +329,59 @@ impl BrowserCore {
             if direct && !needed && (world.is_some() || edited.is_empty()) {
                 continue;
             }
-            let drawn = world.is_some();
             let plan = self.plans[&hash].clone();
             let plan = plan.verified();
-            let mut fields = Fields::new();
-            for slot in reads {
+            for (of, slot) in &called {
+                if *of != hash {
+                    continue;
+                }
                 let key = session_key(instance, slot.relation, policy.partition);
                 let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
-                let at = (key.clone(), slot.field);
-                // A painted page can lack it.
-                let edit = last(&at);
+                // A painted page can lack the latest edit.
+                let mut latest = edited.iter().rev();
+                let edit = latest.find_map(|(edit, returned)| match &edit.change {
+                    RowChange::Set(row, field, value) if *row == key && *field == slot.field => {
+                        Some((value, *returned))
+                    }
+                    _ => None,
+                });
                 let held = edit.map(|(value, _)| value).or_else(|| {
                     let row = world?.rows.get(&key)?;
                     row.fields.get(&slot.field)
                 });
+                let at = (slot.relation, slot.field);
                 let value = match world {
-                    Some(world) => {
-                        let field = (slot.relation, slot.field);
-                        cfc::project_field(world, field, ty, held, &mut self.labels).ok()
-                    }
+                    Some(world) => cfc::project_field(world, at, ty, held, &mut self.labels).ok(),
                     None => held.cloned(),
                 };
-                let declared = world.and_then(|w| w.field_labels.get(&(slot.relation, slot.field)));
+                let declared = world.and_then(|w| w.field_labels.get(&at));
                 let returned = edit.is_some_and(|(_, returned)| returned);
-                if let Some(value) = value
-                    && (returned || redeclared(&value, declared, &self.labels))
-                {
-                    fields.insert(at, value);
-                } else if edit.is_some() {
-                    carried.insert(at, lacking.clone());
-                }
-            }
-            let fields = session_payload(&plan, fields, &mut self.labels)?;
-            if needed {
-                carried.extend(fields);
-                continue;
-            }
-            if direct {
-                carried.extend(fields.into_keys().map(|at| (at, lacking.clone())));
-                continue;
-            }
-            for (at, value) in fields {
-                let spare = if last(&at).is_some() {
-                    &mut edits
-                } else {
-                    &mut defaults
+                let value =
+                    value.filter(|value| returned || redeclared(value, declared, &self.labels));
+                let Some(mut value) = value else {
+                    if edit.is_some() {
+                        carried.insert((key, slot.field), lacking.clone());
+                    }
+                    continue;
                 };
-                let (row, field) = at;
+                field_payload(&plan, ty, &mut value, &mut self.labels)?;
+                if needed || direct {
+                    let value = if needed { value } else { lacking.clone() };
+                    carried.insert((key, slot.field), value);
+                    continue;
+                }
+                let spare = match edit {
+                    Some(_) => &mut edits,
+                    None => &mut defaults,
+                };
                 spare.push(SpareValue {
-                    row,
-                    field,
+                    row: key,
+                    field: slot.field,
                     value,
-                    drawn,
+                    drawn: world.is_some(),
                 });
             }
         }
-        edits.append(&mut defaults);
-        // Which of these fields the verbs read is not known without the plan.
-        // The server refuses the event if they read one.
         for unshown in self.unshown.iter().filter(|left| left.space == space) {
             for slot in &unshown.lost {
                 let key = session_key(unshown.left.instance, slot.relation, unshown.partition);
@@ -441,14 +400,14 @@ impl BrowserCore {
         &self,
         plan: PlanHash,
         handler: HandlerId,
-        held: PlanSet<PlanHash>,
-    ) -> (PlanTable<PlanHash, PlanKeys<FieldUse>>, PlanSet<PlanHash>) {
-        let mut called = PlanTable::<PlanHash, PlanKeys<FieldUse>>::new();
+        held: Vec<PlanHash>,
+    ) -> (Vec<(PlanHash, FieldUse)>, Vec<PlanHash>) {
+        let mut called = vec![];
         let delegates = |hash: &&PlanHash| {
             let plan = self.plans.get(*hash);
             plan.is_some_and(|plan| plan.verified().interface.delegate.is_some())
         };
-        let mut onward: PlanSet<_> = held.iter().filter(delegates).copied().collect();
+        let mut onward: Vec<_> = held.iter().filter(delegates).copied().collect();
         let mut seen = vec![];
         let mut pending = vec![(plan, handler, false)];
         while let Some((hash, id, sent)) = pending.pop() {
@@ -463,19 +422,22 @@ impl BrowserCore {
             let def = &reader.handlers[&id];
             if sent {
                 let reads = &def.effects.reads;
-                let slots = reader.relations.iter().flat_map(|(&relation, def)| {
-                    let own = def.scope == Scope::PerSession && !def.presence();
-                    let fields = own.then_some(def.fields.keys());
-                    let fields = fields.into_iter().flatten();
-                    fields.map(move |&field| FieldUse { relation, field })
-                });
-                let slots = slots.filter(|slot| {
-                    let mut columns = reads.through_parameters.values();
-                    reads.fields.contains(slot) || columns.any(|c| c.contains(&slot.field))
-                });
-                called.entry(hash).or_default().extend(slots);
+                for (&relation, def) in &reader.relations {
+                    if def.scope != Scope::PerSession || def.presence() {
+                        continue;
+                    }
+                    for &field in def.fields.keys() {
+                        let slot = FieldUse { relation, field };
+                        let mut columns = reads.through_parameters.values();
+                        let read =
+                            reads.fields.contains(&slot) || columns.any(|c| c.contains(&field));
+                        if read && !called.contains(&(hash, slot.clone())) {
+                            called.push((hash, slot));
+                        }
+                    }
+                }
                 if calls_member(&reader, id) {
-                    onward.insert(hash);
+                    onward.push(hash);
                 }
             }
             for target in &def.effects.sends {
@@ -494,6 +456,28 @@ impl BrowserCore {
         }
         (called, onward)
     }
+}
+
+/// The edits of the session fields of one instance, given with its space and
+/// plan, that this browser has settled and sent. The latest is last. Each says
+/// whether the server's run wrote it.
+fn edited<'a>(
+    settled: &'a [SessionOverlay],
+    sent: &'a [Pending],
+    (space, instance, plan): (&[u8], &[u8; 32], PlanHash),
+) -> Vec<(&'a Staged, bool)> {
+    let mut found = vec![];
+    for state in settled {
+        if state.space == space && state.instance == instance && state.plan == plan {
+            found.extend(state.edits.iter().map(|edit| (edit, state.returned)));
+        }
+    }
+    for event in sent {
+        if event.space == space && event.instance == instance && event.plan == plan {
+            found.extend(event.edits.iter().map(|edit| (edit, false)));
+        }
+    }
+    found
 }
 
 /// Whether the handler can call the verb of an instance that a reference names.

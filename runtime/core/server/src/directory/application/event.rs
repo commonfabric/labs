@@ -3546,8 +3546,9 @@ impl Execution<'_> {
                     event.ingress,
                 )
                 .map_err(|_| ReasonClass::Policy)?;
-            // A verb that another instance calls cannot make a call itself. The
-            // rule of `Analysis::stores` in exec/src/across/page.rs depends on
+            // A verb that another instance calls cannot make a call itself: only
+            // the first send of an event is delivered, and no other can be stored
+            // with its changes below. The rule of `Analysis::stores` in exec/src/across/page.rs depends on
             // this: a handler may clear a draft together with its call, and the
             // argument of the calling instance is then no stored data. Whoever
             // lets such a verb make a call has to change that rule too.
@@ -3573,9 +3574,20 @@ impl Execution<'_> {
                 let partition = recipient.policy.partition;
                 let written =
                     client::called_writes(plan, &run, id, partition, &labels, Default::default())?;
-                let returned = matches!(disposition, Disposition::Committed { .. })
+                let mut returned = matches!(disposition, Disposition::Committed { .. })
                     .then(|| client::returned_fields(&frame.world, written.clone(), &labels))
                     .flatten();
+                // The caller has these values from another instance, so they tell
+                // that it exists. Each read by another instance adds this label
+                // again.
+                let existence = &forwarded.existence.confidentiality;
+                let fields = returned.iter_mut().flatten();
+                for label in fields.flat_map(|(_, field)| &mut field.labels) {
+                    let known = &mut label.confidentiality;
+                    let added = existence.iter().filter(|clause| !known.contains(clause));
+                    let added: Vec<_> = added.cloned().collect();
+                    known.extend(added);
+                }
                 effects.called = Some(super::compose::Called {
                     instance: id,
                     plan: forwarded.hash,

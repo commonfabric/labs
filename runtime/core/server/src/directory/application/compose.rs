@@ -855,7 +855,7 @@ impl Live {
     /// interface look like an absent instance.
     pub(super) fn argument_image(
         &self,
-        directory: &crate::directory::Shared,
+        directory: &std::sync::Arc<crate::directory::Shared>,
         peer: &Peer,
         reader: &commonfabric_core_exec::VerifiedPlan,
         interface: InterfaceId,
@@ -893,7 +893,7 @@ impl Live {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn project_argument(
         &self,
-        directory: &crate::directory::Shared,
+        directory: &std::sync::Arc<crate::directory::Shared>,
         peer: &Peer,
         host: &mut Frame,
         reader: &commonfabric_core_exec::VerifiedPlan,
@@ -937,7 +937,7 @@ impl Live {
     #[allow(clippy::too_many_arguments)]
     fn project_remote(
         &self,
-        directory: &crate::directory::Shared,
+        directory: &std::sync::Arc<crate::directory::Shared>,
         peer: &Peer,
         host: &mut Frame,
         reader: &commonfabric_core_exec::VerifiedPlan,
@@ -3415,7 +3415,7 @@ fn advance_source(
 /// Commits and publishes a write in a space whose turn the caller holds.
 fn advance(
     writer: &mut crate::directory::create::Turn,
-    directory: &crate::directory::Shared,
+    directory: &std::sync::Arc<crate::directory::Shared>,
     peer: &Peer,
     write: crate::protocol::EventMessage,
 ) -> HostResult<()> {

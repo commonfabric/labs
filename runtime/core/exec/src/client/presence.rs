@@ -279,8 +279,7 @@ impl BrowserCore {
                         == StorageClass::Presence
             })
             .ok_or(Refusal::Missing)?;
-        let policy = self.delivery_policy(sub)?;
-        let world = self.world(&request, &policy)?;
+        let world = self.page_world(sub)?;
         let declared = declared(&world, &field)?;
         let ty = &plan.relations[&field.relation].fields[&field.field].ty;
         let refs = world
