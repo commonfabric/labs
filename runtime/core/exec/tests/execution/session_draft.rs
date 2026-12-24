@@ -503,7 +503,8 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
         policy: None,
         edits: vec![],
     };
-    let text = |text: &str| Datum::from(Value::Text(text.into()));
+    let public = LabelDictionary::new().public();
+    let text = |text: &str| Datum::new(Value::Text(text.into()), public.clone());
 
     for typed_before_the_outcome in [true, false] {
         let (mut core, instance) = mount_draft(source, |_| {});

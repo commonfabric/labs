@@ -3767,11 +3767,17 @@ export const Page=pattern((s:PatternState<State>)=>({
                 panic!("Expected the outcome")
             };
             assert_eq!(settled.replies.len(), 1);
-            let committed = matches!(
-                settled.replies[0].kind,
-                crate::protocol::Outcome::Committed { .. }
+            let crate::protocol::Outcome::Receipt(receipt) = &settled.replies[0].kind else {
+                panic!("Expected a receipt: {settled:?}")
+            };
+            let disposition = &receipt.disposition;
+            assert!(
+                matches!(
+                    disposition,
+                    crate::protocol::call::Disposition::Committed { .. }
+                ),
+                "{disposition:?}"
             );
-            assert!(committed, "{settled:?}");
 
             drop(held);
             let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
