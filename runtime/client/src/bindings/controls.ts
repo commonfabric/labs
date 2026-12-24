@@ -25,7 +25,7 @@ import {
 /** The most of a pattern's hint a finder shows. */
 const HINT_LIMIT = 80;
 
-/** The most references a group asks its host about. */
+/** The most references a group asks its host to resolve, and so draws. */
 const GROUP_LIMIT = 200;
 
 /** Reads plain field values without invoking an accessor or coercing an object. */
@@ -878,10 +878,11 @@ export function registerRowControls() {
    *
    * A reference whose answer could not be read is a person of their own,
    * drawn blank. A list none of whose answers could be read is one quiet
-   * line, with no face and no count. Past the first 200 references the
-   * host is not asked, and each further one is counted as one more person.
-   * A click, or Enter or Space on the row, asks the host to open the list;
-   * the pattern hears nothing.
+   * line, with no face and no count. The host is asked who the first 200
+   * references are, and only those are drawn; each further one is counted
+   * as one more person. A click, or Enter or Space on the row, asks the
+   * host to open the list, and that list is the whole group, those past
+   * the first 200 too; the pattern hears nothing.
    */
   class PeopleGroup extends Control {
     readonly #faces = document.createElement("span");
