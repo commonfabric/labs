@@ -682,8 +682,9 @@ impl render::Snapshot for Library<'_> {
             {
                 for (&id, field) in &row.fields {
                     let ty = &relation.fields.get(&id).ok_or(Refusal::InvalidInput)?.ty;
-                    if !valid_input(plan, ty, field) {
-                        return Err(Refusal::InvalidInput);
+                    // A field can be withheld from this reader (VIEW-83).
+                    if !(ty.optional && *field.value == Value::Undefined) {
+                        crate::eval::types::check_bound(plan, ty.ty, field, None, true)?;
                     }
                 }
                 for value in row.fields.values() {
