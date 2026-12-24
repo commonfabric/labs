@@ -1142,10 +1142,12 @@ page. Give the instance a page of its own, and link to it, so that people can
 edit the text there. Other fields, such as a `cf-input`, can be changed in place.
 
 **Browser limitation for tab fields in a shown instance.**
-The `PerSession` fields of an instance do not work where a page shows it from a
-stored reference. If a person types a draft there, the text does not appear, and
-the instance's handlers do not save it. Keep the draft in a `PerUser` field if
-other pages show the instance.
+Where a page shows an instance from a stored reference, a handler of the
+instance that only writes `PerSession` fields does nothing. If a person types a
+draft there, the text does not appear, and the instance's other handlers do not
+save it. Keep the draft in a `PerUser` field if other pages show the instance.
+A handler that also writes a stored field works, and the page shows what it
+leaves in a `PerSession` field.
 
 **Browser limitation for wishes in a part.**
 A part that a page applies can declare a

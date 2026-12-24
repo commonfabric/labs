@@ -5725,31 +5725,33 @@ export const Page=pattern((s:PatternState<{{board:Board}}>)=>({{
     server.stop().await;
 }
 
-/// CLIENT-41 and CLIENT-53: the page draws a board, and the board reads a card.
-/// The tab keeps its values of the board when the card is removed, and only a
+/// CLIENT-41 and CLIENT-53: the page draws a board, and the board draws a card.
+/// The tab keeps its values of the board when the card is removed. Then only a
 /// verb that reads the card is refused.
 #[tokio::test]
-async fn a_board_keeps_the_values_of_the_tab_without_its_card() {
-    use super::gesture::{Harness, click, on};
+async fn a_shown_board_keeps_the_values_of_the_tab_without_its_card() {
+    use super::gesture::{Harness, click};
     let card = r#"
-import {pattern,type PatternState} from "@commonfabric/pattern-language";
-export const Page=pattern((s:PatternState<{title:string}>)=>({title:s.title}));
+import {pattern,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{title:string}>)=>({title:s.title,[UI]:<i>{s.title}</i>}));
 "#;
     let board = r#"
 import {handler,pattern,type Default,type InstanceRef,type PatternState,type PerSession,UI} from "@commonfabric/pattern-language";
-type State={card:InstanceRef<{title:string}>;note:Default<string,"">;draft:PerSession<Default<string,"">>};
-const save=handler<void,State>((_,s)=>{s.note=s.draft;});
-const quote=handler<void,State>((_,s)=>{s.note=s.card.title+" "+s.draft;s.draft="quoted";});
+type Card=InstanceRef<{title:string}>;
+type State={card:Card;cards:Default<{card:Card}[],[]>;note:Default<string,"">;held:PerSession<Default<string,"none">>};
+const list=handler<void,State>((_,s)=>{s.cards.push({card:s.card});});
+const take=handler<void,State>((_,s)=>{s.note="after "+s.held;s.held="taken";});
+const quote=handler<void,State>((_,s)=>{for(const {card} of s.cards)s.note=card.title+" "+s.held;s.held="quoted";});
 export const Page=pattern((s:PatternState<State>)=>({
-    note:s.note, save:save(s), quote:quote(s),
-    [UI]:<section><strong>{s.note}</strong><em>{s.draft}</em><cf-input $value={s.draft}/></section>
+    note:s.note, list:list(s), take:take(s), quote:quote(s),
+    [UI]:<section><strong>{s.note}</strong><em>{s.held}</em>{s.cards.map(row=><p>{row.card}</p>)}</section>
 }));
 "#;
     let page = r#"
 import {type InstanceRef,pattern,type PatternState,UI,type Verb} from "@commonfabric/pattern-language";
-type Board=InstanceRef<{note:string;save:Verb<void>;quote:Verb<void>}>;
+type Board=InstanceRef<{note:string;take:Verb<void>;quote:Verb<void>}>;
 export const Page=pattern((s:PatternState<{board:Board}>)=>({
-    [UI]:<div>{s.board}<button onClick={()=>s.board.save()}>Save</button>
+    [UI]:<div>{s.board}<button onClick={()=>s.board.take()}>Take</button>
     <button onClick={()=>s.board.quote()}>Quote</button></div>
 }));
 "#;
@@ -5757,51 +5759,47 @@ export const Page=pattern((s:PatternState<{board:Board}>)=>({
     let lock = pattern(&mut owner, space, card, 1).await;
     let card = instance(&mut owner, space, &lock, 2, &[("title", text("Card"))]).await;
     let lock = pattern(&mut owner, space, board, 3).await;
-    let bound = [("card", Value::Ref(card.1))];
-    let board = instance(&mut owner, space, &lock, 4, &bound).await;
-    let lock = pattern(&mut owner, space, page, 5).await;
-    let bound = [("board", Value::Ref(board.1))];
-    let page = instance(&mut owner, space, &lock, 6, &bound).await;
+    let named = [("card", Value::Ref(card.1))];
+    let board = instance(&mut owner, space, &lock, 4, &named).await;
+    invoke_unit(&mut owner, board, "list", 5).await;
+    let lock = pattern(&mut owner, space, page, 6).await;
+    let named = [("board", Value::Ref(board.1))];
+    let page = instance(&mut owner, space, &lock, 7, &named).await;
     let view = lock.views.active["entry#Page.[UI]"];
     let mut app = Harness::visit(server.addr, &[(page, view, 1), (page, view, 1)]).await;
     let show = |app: &Harness, tab: usize| {
         let view = app.view(tab);
         ["strong", "em"].map(|tag| view.one(tag).text.clone())
     };
-    let draft = |value: &str| {
-        on(
-            "cf-input",
-            "cf-input",
-            serde_json::json!({ "value": value }),
-        )
-    };
 
-    app.fire(0, draft("tea")).await;
-    assert_eq!(show(&app, 0), ["", "tea"]);
-    app.fire(0, click("Quote")).await;
-    assert_eq!(show(&app, 0), ["Card tea", "quoted"]);
-    assert_eq!(show(&app, 1), ["Card tea", ""]);
-
-    app.fire(0, draft("milk")).await;
-    let args = one(card.1);
-    let remove = event(space, 7, SpaceVerbId::Remove, args, None);
-    assert_eq!(result(&invoke(&mut owner, remove).await), &Value::Unit);
+    app.fire(0, click("Take")).await;
+    assert_eq!(show(&app, 0), ["after none", "taken"]);
     let quoted = app.fire(0, click("Quote")).await.outcome;
+    assert_eq!(show(&app, 0), ["Card taken", "quoted"], "{quoted:?}");
+    assert_eq!(show(&app, 1), ["Card taken", "none"]);
+
+    let remove = event(space, 8, SpaceVerbId::Remove, one(card.1), None);
+    assert_eq!(result(&invoke(&mut owner, remove).await), &Value::Unit);
+    for tab in 0..2 {
+        app.wait(tab, |view| view.all("i").next().is_none()).await;
+    }
+    assert_eq!(show(&app, 0), ["Card taken", "quoted"]);
+    let refused = app.fire(0, click("Quote")).await.outcome;
     assert!(
         matches!(
-            &quoted,
+            &refused,
             Some(Outcome::Refused { .. } | Outcome::Rejected { .. })
         ),
-        "{quoted:?}"
+        "{refused:?}"
     );
-    assert_eq!(show(&app, 0), ["Card tea", "milk"]);
-    let saved = app.fire(0, click("Save")).await.outcome;
+    assert_eq!(show(&app, 0), ["Card taken", "quoted"]);
+    let taken = app.fire(0, click("Take")).await.outcome;
     assert!(
-        matches!(saved, Some(Outcome::Committed { .. })),
-        "{saved:?}"
+        matches!(taken, Some(Outcome::Committed { .. })),
+        "{taken:?}"
     );
-    assert_eq!(show(&app, 0), ["milk", "milk"]);
-    assert_eq!(show(&app, 1), ["milk", ""]);
+    assert_eq!(show(&app, 0), ["after quoted", "taken"]);
+    assert_eq!(show(&app, 1), ["after quoted", "none"]);
     server.stop().await;
 }
 

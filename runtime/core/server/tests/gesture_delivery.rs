@@ -4295,59 +4295,100 @@ const local = handler<void, Pin>((_, s) => { s.mark = "local"; });"#,
     app.shutdown().await;
 }
 
-/// An event has a limited size. A press sends only what the called member can
-/// read, however many drafts the page holds.
-#[tokio::test]
-async fn a_press_sends_the_draft_of_the_member_that_it_calls() {
-    let source = MEMBERS
+/// Members with a draft of `length` characters that their verb copies and clears.
+fn drafts(length: usize) -> String {
+    MEMBERS
         .replace("type PerUser,", "type PerUser, type PerSession,")
         .replace(
             "interface Pin { pinned: Default<boolean, false> }",
             r#"interface Pin { pinned: Default<boolean, false>; copied: Default<string, "">; draft: PerSession<Default<string, "">> }
 const write = handler<void, Pin>((_, s) => { s.draft = "DRAFT"; });"#,
         )
-        .replace("DRAFT", &"d".repeat(1024))
+        .replace("DRAFT", &"d".repeat(length))
         .replace("s.pinned = !s.pinned;", r#"s.copied = s.draft; s.draft = "";"#)
         .replace(
             r#"<strong>{s.pinned ? "Pinned" : "Note"}</strong>"#,
             r#"<div><code>{s.copied}</code><em>{s.draft}</em>
               <button type="button" onClick={write(s)}>Write</button></div>"#,
-        );
-    let members: u32 = std::env::var("MEMBERS").map_or(100, |n| n.parse().unwrap());
-    let mut app = Harness::crowd(compile(&source), &[1, 2], members - 1).await;
-    let count = |app: &Harness, tag| {
-        let shown = app.view(0).all(tag).filter(|e| e.text.len() == 1024);
-        shown.count()
-    };
-    let drawn = app.view(0).all("em").count();
-    eprintln!("drawn {drawn}");
-    let filled = std::time::Instant::now();
-    for index in 0..drawn {
+        )
+}
+
+/// Returns how many copies and how many drafts of [`drafts`] a tab shows.
+fn copies_and_drafts(app: &Harness) -> (usize, usize) {
+    let view = app.view(0);
+    let count = |tag| view.all(tag).filter(|e| !e.text.is_empty()).count();
+    (count("code"), count("em"))
+}
+
+/// An event has a limited size. A press sends only what the called member can
+/// read, however many drafts the page holds.
+#[tokio::test]
+async fn a_press_sends_the_draft_of_the_member_that_it_calls() {
+    let mut app = Harness::crowd(compile(&drafts(1024)), &[1, 2], 99).await;
+    // The note comes after the 99 copies. The message has two bytes for each
+    // character, so not all of these drafts would fit.
+    for index in 60..100 {
         app.fire(0, click("Write").nth(index)).await;
     }
-    eprintln!("filled {:?}", filled.elapsed());
-    assert_eq!(count(&app, "em"), drawn);
-    let title = if members > 1 { "Copy" } else { "Note" };
-    let gesture = if members > 1 {
-        click(title).nth(0)
-    } else {
-        click(title)
-    };
-    let start = std::time::Instant::now();
-    let pressed = app.submit(0, gesture);
-    let submitted = start.elapsed();
-    let sent = pressed.event.as_ref().unwrap().session_values.len();
-    let pressed = app.settle(pressed).await;
-    eprintln!(
-        "members {members} bytes {sent} press {submitted:?} settled {:?}",
-        start.elapsed()
-    );
+    assert_eq!(copies_and_drafts(&app), (0, 40));
+    let pressed = app.fire(0, click("Note")).await;
+    let sent = pressed.submission.event.unwrap().session_values.len();
+    assert!((1024..4096).contains(&sent), "{sent}");
     assert!(
         matches!(pressed.outcome, Some(Outcome::Committed { .. })),
         "{:?}",
         pressed.outcome
     );
-    assert_eq!((count(&app, "code"), count(&app, "em")), (1, drawn - 1));
+    assert_eq!(copies_and_drafts(&app), (1, 39));
+    app.shutdown().await;
+}
+
+/// A handler can call the members of a stored list, which the browser does not
+/// know before the handler runs. It then sends the drafts that fit. A verb that
+/// reads another one is refused, and does not take the draft for empty.
+#[tokio::test]
+async fn a_verb_never_reads_a_draft_that_did_not_fit() {
+    let source = drafts(8192)
+        .replace(
+            "interface Reader {",
+            "interface Reader { kept: Default<{item: InstanceRef<Card>}[], []>;",
+        )
+        .replace(
+            "export default pattern((s: PatternState<Reader>) => {",
+            r#"const keep = handler<{item: InstanceRef<Card>}, Pick<Reader, "kept">>(({item}, s) => { s.kept.push({item}); });
+const all = handler<void, Pick<Reader, "kept">>((_, s) => { for (const {item} of s.kept) item.toggle(); });
+export default pattern((s: PatternState<Reader>) => {
+  const kept = keep(s);"#,
+        )
+        .replace(
+            "<div>{item}<button",
+            r#"<div>{item}<button type="button" onClick={() => kept({item})}>Keep</button><button"#,
+        )
+        .replace("<nav>", r#"<button type="button" onClick={all(s)}>All</button><nav>"#);
+    let mut app = Harness::crowd(compile(&source), &[1, 2], 9).await;
+    // The list is in the order of the titles, so the note comes after nine copies.
+    app.fire(0, click("Write").nth(9)).await;
+    app.fire(0, click("Keep").nth(9)).await;
+    let pressed = app.fire(0, click("All")).await.outcome;
+    assert!(
+        matches!(pressed, Some(Outcome::Committed { .. })),
+        "{pressed:?}"
+    );
+    assert_eq!(copies_and_drafts(&app), (1, 0));
+
+    for index in 0..10 {
+        app.fire(0, click("Write").nth(index)).await;
+        if index < 9 {
+            app.fire(0, click("Keep").nth(index)).await;
+        }
+    }
+    let refused = app.fire(0, click("All")).await.outcome;
+    assert!(
+        matches!(&refused, Some(Outcome::Refused { reason } | Outcome::Rejected { reason })
+            if reason.class() == ReasonClass::Invalid),
+        "{refused:?}"
+    );
+    assert_eq!(copies_and_drafts(&app), (1, 10));
     app.shutdown().await;
 }
 
