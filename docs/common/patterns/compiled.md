@@ -289,6 +289,9 @@ A new instance starts with public data only:
   one of its columns has a policy, a scope, a reference, a file or collaborative
   text. Leave the collection out, and add the rows through a verb of the new
   instance in a later event.
+- An input that names the readers of the new instance, as `UserRole<"owner">`
+  uses it, must name at least one person. Otherwise the event is refused with
+  `invalid`.
 - A web address that a person typed opens as an outside link only from a row that
   their event added with `push`. An address in an argument or a first row does
   not open.
@@ -1009,6 +1012,13 @@ send `null` yet.
 | `PerSession<T>` | A draft or selection local to one tab. It lasts until the page closes or reloads, also when the connection is lost. After a lost connection, a confidential value or a selected row can start with its default again, and so can what the server computes from a value in an embedded pattern. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
 
+`PerUser` and `PerSession` do not make a value private. A value keeps the
+readers that it has. If a handler copies text that every member of the space may
+read into a `PerUser` draft, another handler can write the draft back for the
+members without a release. Text that only some members may read keeps that limit
+in the draft too. To keep a value from others, declare its readers with
+`Confidential`.
+
 A `PerUser` field that a person has not written yet reads as its default, and
 reading it stores nothing. So people can open a page that they have not used
 before, also after others have stored values. An optional wish for something in
@@ -1117,15 +1127,18 @@ export default pattern((s: PatternState<State>) => {
 - A failed request is sent again only when the text changes, when the time in
   `freshness_interval_ms` has passed if you set it, or after the server has
   removed the stored answer. Store `answer.error` in the same way to show it.
+  The error is `Timeout` if the service did not answer in time. It is `Expired`
+  if the server did not send the request in time, for example because many others
+  waited in front of it, or if an update of the pattern replaced the request
+  before its answer was stored.
 - Each call site sends at most 64 requests per second for rows with the same
   readers, or `maxRequests` if you set it. The rest follow in the next
   seconds. Nothing limits the number of requests per day, so importing 5,000
   reviews sends 5,000 requests.
 - Keep such a list to about 100 rows for now. The server goes through the whole
   list again for each answer that it stores. Storing 100 answers took 3 seconds
-  of processor time, 250 took 12, and 1,000 took 105. The other events of the
-  space wait while it stores the answers that have arrived. One more review in
-  a list of 1,000 took 0.4 seconds.
+  of processor time, 250 took 12, and 1,000 took 105. Other events of the space
+  run in between. One more review in a list of 1,000 took 0.4 seconds.
 - Write the instruction in `system` and pass the stored text as `prompt`. The
   rows of a long list share the work of one evaluation ("Send an event for each
   row" below). With 1,000 reviews, a review of up to about 7,800 characters is
@@ -1233,9 +1246,10 @@ A label on a field alone can leave the count visible.
 
 For an audience supplied as a principal or roster input named `participants`,
 use `Confidential<string, readonly [UserRole<"participants">]>`.
-Each listed principal can satisfy that clause. Use `AnyOf` for alternatives
-across several inputs. In a composed instance a committed change to the
-bound `participants: Principal[]` field changes the audience on the next
+Each listed principal can satisfy that clause. Everyone must be able to read who
+is listed, but it does not matter who chose the names. Use `AnyOf` for
+alternatives across several inputs. In a composed instance a committed change to
+the bound `participants: Principal[]` field changes the audience on the next
 snapshot. Restrict who can edit that field. A list inside an unrelated row
 cannot supply this binding. To manage access to a whole room, use a separate
 space and change its membership.
@@ -1571,11 +1585,16 @@ export default pattern((s: PatternState<State>) => {
 
 The pattern has to return the verb that `once` calls, as `send` above.
 
-The call runs as the creator of the instance, whoever changed the row. Where the
-person who changed it may only send events to the space, the call waits, at the
-latest until the next change of somebody who may write. It reads what the
-creator may read, and its result has the readers of what it read. It is not a
-gesture of the creator, so it cannot call a verb that needs one.
+Anybody who may change the row can make the call due, also a person who may only
+send events to the space. The call always runs as the creator of the instance.
+It reads what the creator may read, and its result has the readers of what it
+read. It is not a gesture of the creator, so it cannot call a verb that needs
+one.
+
+An `agent` call works for the person whose change made it due, with that
+person's access, and storing its result needs somebody who may write. If the
+person may only send events, the call therefore waits. The next change by
+somebody who may write starts it, and it works for whoever made that change.
 
 Write `once<PerUser<Result>>(send, event)` for a call that each person makes for
 themselves, such as filling in a page that they open for the first time. It is
@@ -1588,8 +1607,9 @@ that instance's own page or changes something in it.
 
 A creator who can no longer write to the space, or read the instance, stops, for
 everyone, the calls that run as the creator. An event that becomes due then is
-not sent. Its call has the `error` `creator-lost-access` and keeps it, because
-an event that was refused is not tried again. Other events are sent once the
+not sent. If it is still due at the next change by somebody who may write, its
+call gets the `error` `creator-lost-access`. It keeps the error, because an
+event that was refused is not tried again. Other events are sent once the
 creator has access. A creator who can no longer write to the space also stops
 the `agent` calls of the instance and the calls in the scope of a person, with
 the error `policy`. To go on without the creator, another person makes a new
