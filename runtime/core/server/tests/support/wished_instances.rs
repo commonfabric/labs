@@ -8,16 +8,24 @@ use super::{
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_protocol::argument::Argument;
 
-/// A root that offers the first two instances added to it.
-const HOME: &str = r#"
+/// The most cards that one page reads, one inside the other: its own, and sixteen
+/// below it.
+const MOST: usize = 17;
+/// What the place of an instance or a part shows that is not drawn.
+const NOT_DRAWN: &str = "This item is not available.";
+
+/// A root that offers the instances added to it as `c0`, `c1`, and so on.
+fn home() -> String {
+    let offers = (0..MOST + 4).map(|n| format!("c{n}:s.cards.at({n})?.card,"));
+    r#"
 import {pattern,handler,type PatternState,type InstanceRef,type Default} from "@commonfabric/pattern-language";
 type Card = {title:string;finds:string};
 type State = {cards:Default<{card:InstanceRef<Card>}[],[]>};
 const add = handler<{card:InstanceRef<Card>},State>(({card},s)=>{s.cards.push({card});});
-export const Home = pattern((s:PatternState<State>)=>({
-    add:add(s), c0:s.cards.at(0)?.card, c1:s.cards.at(1)?.card
-}));
-"#;
+export const Home = pattern((s:PatternState<State>)=>({OFFERS add:add(s)}));
+"#
+    .replace("OFFERS", &offers.collect::<String>())
+}
 
 /// A card that finds another through a lookup, or that stores a reference to it
 /// if `finds` is empty. It shows its own title, the title of the card it finds,
@@ -73,6 +81,7 @@ struct Cards {
     dir: tempfile::TempDir,
     server: Server,
     owner: Socket,
+    home: Space,
     cards: Vec<(Space, PlanLock)>,
 }
 
@@ -82,11 +91,16 @@ impl Cards {
     /// home offers the cards in this order. A card of the home's space without a
     /// lookup refers to the card before it.
     async fn new(cards: &[(u8, &str, &str)]) -> Self {
+        Self::of(cards, card).await
+    }
+
+    async fn of(cards: &[(u8, &str, &str)], card: impl Fn(&str) -> String) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
+        fs::write(dir.path().join("creation.json"), r#"{"default":8}"#).unwrap();
         let server = Server::start(dir.path(), 99).await;
         let mut owner = server.connect(1).await;
-        let modules = [("main.tsx", HOME)];
+        let source = home();
+        let modules = [("main.tsx", source.as_str())];
         let (frame, _, space) =
             install_instance_of(&server, 1, 1, "main.tsx", &modules, |_| [].into(), true).await;
         let Value::Bytes(root) = result(&frame) else {
@@ -120,31 +134,39 @@ impl Cards {
                 made.push(((space.0, app.as_slice().try_into().unwrap()), lock));
             }
         }
-        for (n, (app, _)) in made.iter().enumerate() {
-            let address = format!(
-                "cf://{}/{}/cfrow1:{}",
-                server.addr,
-                did(&app.0),
-                hex::encode(app.1)
-            );
-            let found = lookup_address(&mut owner, address).await;
-            assert!(matches!(found, Resolved::Found { .. }), "{found:?}");
-            let card = if app.0 == home.0 {
-                Argument::Handle(app.1)
-            } else {
-                Argument::ExternalInstance {
-                    space: app.0,
-                    instance: app.1,
-                }
-            };
-            call(&mut owner, home, "add", 90 + n as u8, vec![("card", card)]).await;
-        }
-        Self {
+        let mut cards = Self {
             dir,
             server,
             owner,
+            home,
             cards: made,
+        };
+        for n in 0..cards.cards.len() {
+            cards.offer(cards.cards[n].0, n as u8).await;
         }
+        cards
+    }
+
+    /// Adds a card to the home, which offers it as `c` and `n`.
+    async fn offer(&mut self, app: Space, n: u8) {
+        let address = format!(
+            "cf://{}/{}/cfrow1:{}",
+            self.server.addr,
+            did(&app.0),
+            hex::encode(app.1)
+        );
+        let found = lookup_address(&mut self.owner, address).await;
+        assert!(matches!(found, Resolved::Found { .. }), "{found:?}");
+        let card = if app.0 == self.home.0 {
+            Argument::Handle(app.1)
+        } else {
+            Argument::ExternalInstance {
+                space: app.0,
+                instance: app.1,
+            }
+        };
+        let card = vec![("card", card)];
+        call(&mut self.owner, self.home, "add", 90 + n, card).await;
     }
 
     /// Opens the page of a card and returns the texts that it paints first.
@@ -185,7 +207,7 @@ async fn a_card_that_finds_one_that_refers_to_it_opens() {
     assert_eq!(cards.open(1).await, expected);
 }
 
-/// The same, where one or both of the cards are outside the home's space.
+/// The same, where both cards are outside the home's space.
 #[tokio::test]
 async fn cards_of_two_spaces_that_find_each_other_open() {
     let cards = Cards::new(&[(11, "Ada", "c1"), (12, "Grace", "c0")]).await;
@@ -194,6 +216,7 @@ async fn cards_of_two_spaces_that_find_each_other_open() {
     assert_eq!(cards.open(1).await, expected);
 }
 
+/// The same, where only the other card is outside the home's space.
 #[tokio::test]
 async fn a_card_in_the_home_and_one_outside_that_find_each_other_open() {
     let cards = Cards::new(&[(1, "Ada", "c1"), (12, "Grace", "c0")]).await;
@@ -220,4 +243,296 @@ async fn a_handler_of_a_card_that_finds_another_runs() {
     call(&mut cards.owner, app, "copy", 81, vec![]).await;
     let expected = ["Ada", "Ada", "Grace", "unavailable", "note: "];
     assert_eq!(cards.open(0).await, expected);
+}
+
+/// A part of a page can find the page that it is on.
+#[tokio::test]
+async fn a_part_shows_the_page_that_it_is_on() {
+    let page = |_: &str| {
+        String::from(
+            r#"
+import {pattern,UI,isUnavailable,type PatternState,type InstanceRef,type Wish} from "@commonfabric/pattern-language";
+type Card = {title:string;finds:string};
+const Own = pattern((s:PatternState<{card?:Wish<InstanceRef<Card>,"home","c0">}>)=>({
+    [UI]: <li>{s.card===undefined ? "nothing" : isUnavailable(s.card.title) ? "unavailable" : s.card.title}</li>
+}));
+export const Page = pattern((s:PatternState<{title:string}>)=>({
+    title:s.title, finds:"itself", [UI]: <ol><li>{s.title}</li><Own/></ol>
+}));
+"#,
+        )
+    };
+    let cards = Cards::of(&[(1, "Ada", "c0")], page).await;
+    assert_eq!(cards.open(0).await, ["Ada", "Ada"]);
+}
+
+/// A session that reads for a person finds what that person's home offers.
+#[tokio::test]
+async fn a_reader_for_a_person_opens_a_card_that_finds_itself() {
+    let cards = Cards::new(&[(1, "Ada", "c0")]).await;
+    let (app, lock) = &cards.cards[0];
+    let url = format!("ws://{}/ws", cards.server.addr);
+    let grant = observations::read_grant(1, false);
+    let (viewer, _) = socket::open_with_reader(url, 2, socket::browser(), Some(&grant)).await;
+    let (_, first) = Tab::show(viewer, "for a person", *app, lock).await;
+    let expected = ["Ada", "unavailable", "unavailable", "no note"];
+    assert_eq!(shown(&first), expected);
+}
+
+/// A card with many fields that reads the titles of all cards behind it. It
+/// stores a reference to the next one if `finds` is empty.
+fn wide(finds: &str) -> String {
+    let each = |text: fn(usize) -> String| (0..56).map(text).collect::<String>();
+    let (card, none) = if finds.is_empty() {
+        ("card:InstanceRef<Card>".into(), "")
+    } else {
+        let card = format!(r#"card?:Wish<InstanceRef<Card>,"home","{finds}">"#);
+        (card, "s.card===undefined || ")
+    };
+    r#"
+import {pattern,handler,UI,isUnavailable,type PatternState,type InstanceRef,type Default,type Wish} from "@commonfabric/pattern-language";
+type Card = {title:string;finds:string};
+type State = {FIELDS title:string;note:Default<string,"">;CARD};
+const copy = handler<{},State>((_,s)=>{s.note="note: "+(NONE isUnavailable(s.card.finds) ? "." : s.card.finds);});
+export const Page = pattern((s:PatternState<State>)=>({
+    EXPORTS copy:copy(s), title:s.title,
+    finds:s.title+(NONE isUnavailable(s.card.finds) ? "." : s.card.finds),
+    [UI]: <ol>VIEWS
+        <li>{s.title+(NONE isUnavailable(s.card.finds) ? "." : s.card.finds)}</li>
+        <li>{s.note}</li>
+    </ol>
+}));
+"#
+    .replace("FIELDS", &each(|n| format!("f{n}:Default<string,\"field {n}\">;")))
+    .replace("VIEWS", &each(|n| format!("<li>{{s.f{n}}}</li>")))
+    .replace("EXPORTS", &each(|n| format!("f{n}:s.f{n},")))
+    .replace("CARD", &card)
+    .replace("NONE", none)
+}
+
+/// Counts the levels that a page reads in each space.
+fn read(parts: &[(&str, usize)]) -> String {
+    let names = parts.iter().map(|(name, times)| name.repeat(*times));
+    names.collect::<String>() + "."
+}
+
+impl Cards {
+    /// Makes a card named `name` from `source` in a space of its own. Returns the
+    /// address of the space and the card.
+    async fn apart(&self, number: u8, name: &str, source: &str) -> (Space, Space) {
+        let modules = [("main.tsx", source)];
+        let bindings = |lock: &PlanLock| {
+            let title = lock.exports.active["input:entry#Page.title"];
+            [(title, Value::text(&name.into()))].into()
+        };
+        let made = install_instance_of(
+            &self.server,
+            1,
+            number,
+            "main.tsx",
+            &modules,
+            bindings,
+            false,
+        );
+        let (frame, _, space) = made.await;
+        let Value::Bytes(app) = result(&frame) else {
+            panic!("{frame:?}")
+        };
+        (space, (space.0, app.as_slice().try_into().unwrap()))
+    }
+
+    /// Adds cards named `name` to a space of their own, from the last to the
+    /// first. Each stores a reference to the one before it in the list. The home
+    /// offers the first card of chain `n` as `c{n}`. The last card of a chain finds
+    /// the first one of the chain that was added before, and nothing in chain 0.
+    /// Returns the address of the space, the cards and the lock of all but the last.
+    async fn chain(
+        &mut self,
+        n: u8,
+        name: &str,
+        length: usize,
+        card: fn(&str) -> String,
+    ) -> (Space, Vec<Space>, PlanLock) {
+        let finds = format!("c{}", n.checked_sub(1).unwrap_or(MOST as u8 + 3));
+        let (space, last) = self.apart(11 + n, name, &card(&finds)).await;
+        let mut apps = vec![last];
+        let lock = pattern(&mut self.owner, space, &card(""), 20).await;
+        for level in 1..length {
+            let title = Value::text(&name.into());
+            let bindings = [("title", title), ("card", Value::Ref(apps[level - 1].1))];
+            let number = 20 + level as u8;
+            apps.push(instance(&mut self.owner, space, &lock, number, &bindings).await);
+        }
+        self.offer(apps[length - 1], n).await;
+        (space, apps, lock)
+    }
+}
+
+/// A page and a handler have the stack for the most levels of a read, each through
+/// a lookup by a card with many fields.
+#[tokio::test]
+async fn the_most_levels_through_lookups_are_read() {
+    let finds: Vec<_> = (1..=MOST + 2).map(|n| format!("c{n}")).collect();
+    let list: Vec<_> = finds.iter().map(|next| (1, "a", next.as_str())).collect();
+    let mut cards = Cards::of(&list, wide).await;
+    let (app, lock) = cards.cards[0].clone();
+    let expected = read(&[("a", MOST)]);
+    let (_, page) = Tab::open(&cards.server, "lookups", app, &lock).await;
+    assert_eq!(times(&page, &expected), 1);
+    call(&mut cards.owner, app, "copy", 120, vec![]).await;
+    let (_, page) = Tab::open(&cards.server, "lookups", app, &lock).await;
+    assert_eq!(times(&page, &format!("note: {expected}")), 1);
+}
+
+/// A read through several spaces has as many levels as one inside a space. The
+/// rest of the page and of the values is there.
+#[tokio::test]
+async fn a_chain_through_four_spaces_has_as_many_levels_as_one_in_a_space() {
+    let mut cards = Cards::of(&[], wide).await;
+    cards.chain(0, "d", 12, wide).await;
+    let (space, c, _) = cards.chain(1, "c", 12, wide).await;
+    cards.chain(2, "b", 12, wide).await;
+    let (_, a, lock) = cards.chain(3, "a", 12, wide).await;
+    let (_, page) = Tab::open(&cards.server, "a chain", a[11], &lock).await;
+    assert_eq!(times(&page, &read(&[("a", 12), ("b", MOST - 12)])), 1);
+
+    // A page reads the last space completely through one card, which leaves the
+    // values here. The longer way through another card reads as much of the space
+    // as it would without them.
+    let near = c[..4].iter().min_by_key(|card| card.1).unwrap();
+    let far = c[4..].iter().max_by_key(|card| card.1).unwrap();
+    assert!(
+        near.1 < far.1,
+        "The page reads its cards in the order of their identifiers"
+    );
+    let both = pattern(&mut cards.owner, space, BOTH, 60).await;
+    let bindings = [("far", Value::Ref(far.1)), ("near", Value::Ref(near.1))];
+    let app = instance(&mut cards.owner, space, &both, 61, &bindings).await;
+    let (_, page) = Tab::open(&cards.server, "two ways", app, &both).await;
+    let level = |card: &Space| 1 + c.iter().position(|other| other == card).unwrap();
+    let expected = read(&[("c", level(near)), ("d", 12)]);
+    assert_eq!(times(&page, &format!("near {expected}")), 1);
+    let expected = read(&[("c", level(far)), ("d", MOST - 1 - level(far))]);
+    assert_eq!(times(&page, &format!("far {expected}")), 1);
+}
+
+/// A page that reads two cards.
+const BOTH: &str = r#"
+import {pattern,UI,isUnavailable,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type Card = {title:string;finds:string};
+export const Page = pattern((s:PatternState<{near:InstanceRef<Card>;far:InstanceRef<Card>}>)=>({
+    [UI]: <ol>
+        <li>{"near "+(isUnavailable(s.near.finds) ? "." : s.near.finds)}</li>
+        <li>{"far "+(isUnavailable(s.far.finds) ? "." : s.far.finds)}</li>
+    </ol>
+}));
+"#;
+
+/// A card that also shows the next one.
+fn drawn(finds: &str) -> String {
+    let next = if finds.is_empty() {
+        "{s.card}</ol>"
+    } else {
+        "</ol>"
+    };
+    wide(finds).replace("</ol>", next)
+}
+
+/// The levels of a window count from the page. The place of a card that is too
+/// deep says so, and the cards around it are drawn.
+#[tokio::test]
+async fn cards_inside_each_other_are_drawn_to_the_same_level() {
+    let mut cards = Cards::of(&[], wide).await;
+    let (_, a, lock) = cards.chain(0, "a", MOST + 2, drawn).await;
+    let (_, page) = Tab::open(&cards.server, "windows", a[MOST + 1], &lock).await;
+    for level in 1..=MOST {
+        assert_eq!(
+            times(&page, &read(&[("a", level)])),
+            MOST + 1 - level,
+            "{level}"
+        );
+    }
+    assert_eq!(times(&page, NOT_DRAWN), 1);
+}
+
+/// What a window reads in another space ends at the same level of the page.
+#[tokio::test]
+async fn a_window_reads_another_space_to_the_same_level() {
+    let mut cards = Cards::of(&[], wide).await;
+    cards.chain(0, "b", 12, wide).await;
+    let (_, a, lock) = cards.chain(1, "a", 10, drawn).await;
+    let (_, page) = Tab::open(&cards.server, "windows", a[9], &lock).await;
+    // The deeper a window is, the fewer cards it reads here, so that all of them
+    // end at the same card there.
+    assert_eq!(times(&page, &read(&[("a", 10), ("b", MOST - 10)])), 1);
+    assert_eq!(times(&page, &read(&[("a", 1), ("b", MOST - 10)])), 10);
+    assert_eq!(times(&page, &"b".repeat(MOST - 9)), 0);
+    assert_eq!(times(&page, NOT_DRAWN), 0);
+}
+
+/// The parts of a pattern count as instances do. The server draws the parts of
+/// a page if one of them looks something up.
+#[tokio::test]
+async fn parts_inside_each_other_are_drawn_to_the_same_level() {
+    let page = |_: &str| {
+        let part = |n: usize| {
+            let inner = if n == MOST {
+                String::new()
+            } else {
+                format!("<P{} text={{s.text}}/>", n + 1)
+            };
+            format!(
+                "const P{n} = pattern((s:PatternState<{{text:string}}>)=>({{[UI]: <li>{{\"part {n}\"+s.text}}{inner}</li>}}));\n"
+            )
+        };
+        let parts: String = (1..=MOST).rev().map(part).collect();
+        format!(
+            r#"
+import {{pattern,UI,type PatternState,type InstanceRef,type Wish}} from "@commonfabric/pattern-language";
+type Card = {{title:string;finds:string}};
+const Own = pattern((s:PatternState<{{card?:Wish<InstanceRef<Card>,"home","c0">}}>)=>({{
+    [UI]: <li>{{s.card===undefined ? "nothing" : s.card.title}}</li>
+}}));
+{parts}
+export const Page = pattern((s:PatternState<{{title:string}}>)=>({{
+    title:s.title, finds:"", [UI]: <ol><li>{{s.title}}</li><Own/><P1 text=";"/></ol>
+}}));
+"#
+        )
+    };
+    let cards = Cards::of(&[(1, "Ada", "c0")], page).await;
+    let (app, lock) = &cards.cards[0];
+    let (_, page) = Tab::open(&cards.server, "parts", *app, lock).await;
+    assert_eq!(times(&page, "Ada"), 2);
+    assert_eq!(times(&page, &format!("part {};", MOST - 1)), 1);
+    assert_eq!(times(&page, &format!("part {MOST};")), 0);
+    assert_eq!(times(&page, NOT_DRAWN), 1);
+}
+
+/// A page that does not ask whether a card is available keeps all but the texts
+/// that need it.
+#[tokio::test]
+async fn a_card_that_is_not_read_leaves_only_its_own_places_empty() {
+    let page = |_: &str| {
+        String::from(
+            r#"
+import {pattern,UI,type PatternState,type InstanceRef,type Wish} from "@commonfabric/pattern-language";
+type Card = {title:string;finds:string};
+export const Page = pattern((s:PatternState<{title:string;card?:Wish<InstanceRef<Card>,"home","c0">}>)=>({
+    title:s.title, finds:"itself",
+    [UI]: <ol>
+        <li>{s.title}</li>
+        <li>{s.card===undefined ? "nothing" : "found "+s.card.title}</li>
+        <li>{s.card===undefined ? "nothing" : "found "+s.card.finds}</li>
+        <li>end</li>
+    </ol>
+}));
+"#,
+        )
+    };
+    let cards = Cards::of(&[(1, "Ada", "c0")], page).await;
+    let (app, lock) = &cards.cards[0];
+    let (_, page) = Tab::open(&cards.server, "unguarded", *app, lock).await;
+    let texts = ["Ada", "end", "found", "nothing"].map(|text| times(&page, text));
+    assert_eq!(texts, [1, 1, 0, 0]);
 }

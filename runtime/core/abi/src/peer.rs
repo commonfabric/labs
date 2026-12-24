@@ -206,7 +206,7 @@ pub struct Image {
     pub pending: BTreeMap<String, Pending>,
     /// The deeper sources read, by space.
     pub sources: BTreeMap<[u8; 32], SourceCut>,
-    /// How many edges the longest derivation follows below the source.
+    /// The most instances that the derivation has open below the watched one.
     pub height: u8,
 }
 

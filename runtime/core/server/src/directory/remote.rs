@@ -117,8 +117,8 @@ pub struct ExportImage {
     pub members: Option<Vec<SpaceMember>>,
     /// The cuts of other spaces that the exports were computed from.
     pub sources: Vec<RemoteBasisEntry>,
-    /// The number of edges on the longest path the provider followed.
-    pub hops: usize,
+    /// The most levels that the provider had open below the instance.
+    pub levels: usize,
 }
 
 impl ExportImage {

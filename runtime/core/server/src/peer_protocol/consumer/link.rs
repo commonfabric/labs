@@ -704,7 +704,7 @@ fn received(image: Image, plan: Arc<InstalledPlan>, wanted: &BTreeSet<String>) -
                 position: cut.position,
             })
             .collect(),
-        hops: image.height.into(),
+        levels: image.height.into(),
         plan,
     }
 }

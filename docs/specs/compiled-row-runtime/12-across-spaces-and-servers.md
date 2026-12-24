@@ -121,8 +121,15 @@ cross-space queries (D51).
   `MAX_DERIVATION_HOPS`, fixed at `16`. Adding or retargeting a derived
   dependency edge that creates a cycle or exceeds `16` hops marks that
   foreign input `Unavailable` with reason `Error` (VIEW-79, VIEW-80) at
-  once, without recursion or waiting. A reference or a wish that closes a
-  cycle inside one space is unavailable to its reader in the same way.
+  once, without recursion or waiting. The same number limits how many
+  instances and sub-patterns one read has open inside each other, below its
+  page or its event. Each of them counts as one, whether the read draws it or
+  takes a value from it, and whether it is in the same space, in another space
+  or on another server. A sub-pattern that the browser draws from the rows of
+  its page opens no read. The limit protects the stack of the thread that
+  evaluates, because every level uses part of it. A reference, a wish or a part
+  that closes a cycle or goes past the limit is unavailable to its reader in the
+  same way, and what surrounds it stays.
 - **XSPACE-60.** Parked spaces with only non-rule-backed `DerivedExport`
   edges stay parked when an upstream space commits (SERVER-62). When a
   parked consumer $A$ wakes at the head of a cold chain $C \to B \to A$,

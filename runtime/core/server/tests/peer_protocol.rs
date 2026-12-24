@@ -1207,24 +1207,31 @@ async fn t_xspace_59_a_deeper_source_is_followed_and_waited_for() {
     let position = |image: &Image| image.sources[&profile.space()].position;
     assert!(position(&second) > position(&first));
 
-    // A consumer that came through the profile's space may not go back.
-    let mut cyclic = host.peer().await;
-    cyclic
-        .send(Request::Open(Open {
+    let after = async |visited_path| {
+        let mut peer = host.peer().await;
+        let evidence = Box::new(host.evidence(OWNER));
+        peer.send(Request::Open(Open {
             space: card.space(),
             expected_epoch: 1,
-            viewer_evidence: ViewerEvidence::ForwardedSession(Box::new(host.evidence(OWNER))),
-            visited_path: vec![profile.space()],
+            viewer_evidence: ViewerEvidence::ForwardedSession(evidence),
+            visited_path,
         }))
         .await;
-    cyclic.watch(1, &card, ["title"]).await;
-    let cut = cyclic.image().await;
-    assert!(
-        !cut.fields
-            .values()
-            .any(|field| { field.value == Some(Value::text(&"Grace".into())) })
-    );
-    assert!(cut.sources.is_empty());
+        peer.watch(1, &card, ["title"]).await;
+        peer
+    };
+    // A consumer that came through the profile's space may not go back, and one
+    // that has no level left may not go on.
+    let far = |spaces| (0..spaces).map(|n| id(200 + n)).collect::<Vec<_>>();
+    let last = after(far(15)).await.settled("title").await;
+    assert_eq!((text(&last, "title"), last.height), ("Grace".into(), 1));
+    for path in [vec![profile.space()], far(16)] {
+        let cut = after(path).await.image().await;
+        let shown = Some(Value::text(&"Grace".into()));
+        assert!(cut.fields.values().all(|field| field.value != shown));
+        assert!(cut.sources.is_empty());
+        assert_eq!(cut.height, 0);
+    }
 
     host.gate.seal(profile.name());
     let mut late = host.open(OWNER, card.space()).await;

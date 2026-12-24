@@ -413,7 +413,7 @@ async fn an_image_is_shown_once_a_renewal_confirms_it_and_its_plan_is_here() {
         generation: 0,
         position: 6,
     };
-    assert_eq!((shown.cut, shown.hops), (confirmed, 1));
+    assert_eq!((shown.cut, shown.levels), (confirmed, 1));
     assert_eq!(Vec::from_iter(shown.fields.keys()), ["name"]);
     let (deeper, at) = (shown.sources[0].space_id, shown.sources[0].position);
     assert_eq!((deeper, at), ([9; 32], 3));

@@ -235,7 +235,7 @@ fn image(
         pending: Default::default(),
         members: None,
         sources: vec![],
-        hops: 0,
+        levels: 0,
         plan: Arc::new(plan),
     }
 }
@@ -1480,14 +1480,14 @@ async fn a_view_does_not_follow_a_path_back_to_its_own_space_or_past_the_limit()
         position: 1,
     };
     let limit = crate::directory::wave::MAX_DERIVATION_HOPS;
-    for (sources, hops, expected) in [
+    for (sources, levels, expected) in [
         (vec![home], 1, "unavailable"),
         (vec![], limit, "unavailable"),
         (vec![], limit - 1, "Ada"),
     ] {
         host.peers.answer(ready(ExportImage {
             sources,
-            hops,
+            levels,
             ..profile("Ada", 1)
         }));
         let mut viewer = host.connect();

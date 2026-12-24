@@ -3,7 +3,8 @@
 
 mod compose;
 pub use compose::Child;
-pub(crate) use compose::{Program, Trail, unavailable_instance};
+pub(in crate::directory) use compose::Ended;
+pub(crate) use compose::{Program, Trail, unavailable_instance, unavailable_member};
 pub use inputs::attach;
 mod context;
 mod demand;
@@ -128,8 +129,6 @@ pub(super) struct Worker {
     /// The edges the current read did not complete, because of `held` or
     /// because the provider failed. Its result cannot answer another read.
     pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
-    /// The number of edges on the longest path the current read followed.
-    pub height: std::cell::Cell<usize>,
     pub homes: crate::exec_core::roots::Homes,
     identity: Arc<SpaceIdentity>,
     admission: Option<ReadAdmission>,
@@ -427,7 +426,6 @@ impl Worker {
             held: Default::default(),
             remote: Default::default(),
             cuts: Default::default(),
-            height: Default::default(),
             homes: Default::default(),
             identity: Arc::new(store.space_identity()?),
             receipts,

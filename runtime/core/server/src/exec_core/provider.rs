@@ -833,8 +833,9 @@ impl BrowserBindings {
         }
     }
 
-    /// Follows authenticated input edges in the reader's image. The provider
-    /// gets its own policies and dictionary, including the accepted event prefix.
+    /// Follows the authenticated input edges of the last instance of `trail` in
+    /// the reader's image. The provider gets its own policies and dictionary,
+    /// including the accepted event prefix.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compose_inputs(
         &self,
@@ -846,14 +847,11 @@ impl BrowserBindings {
         source: columns::Source,
         visible: &dyn Fn(Id) -> bool,
         mut demand: Option<&mut Demand>,
-        depth: usize,
+        trail: &Trail,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
         let mut arguments = BTreeMap::new();
         if !self.has_instances(policy.instance) {
             return Ok(arguments);
-        }
-        if depth >= 12 {
-            return Err("Instance reference depth exceeded".into());
         }
         let (parent, worlds) = projection.split();
         let root = self.root.as_ref().ok_or("Missing image")?;
@@ -919,6 +917,7 @@ impl BrowserBindings {
                         interface,
                         &mut audience,
                         demand.is_some(),
+                        trail,
                     )?
                 } else {
                     Err(UnavailableReason::Refused)
@@ -995,12 +994,14 @@ impl BrowserBindings {
                 .get(&PlanHash(edge.provider))
                 .is_some_and(|p| p.declaration().plan.interface.delegate.is_some());
             let mut sources = BTreeMap::new();
-            let unavailable_field = |parent: &mut world::Projection, field| {
+            let unavailable_field = |parent: &mut world::Projection, field, reason| {
                 let slot = (id, interface, Some(field));
-                parent.world.member_values.remove(&slot);
-                parent.world.member_unavailable.insert(
+                let world = &mut parent.world;
+                crate::directory::application::unavailable_member(
+                    world,
                     slot,
-                    Datum::new(commonfabric_core_exec::Value::Bool(true), audience.clone()),
+                    audience.clone(),
+                    reason,
                 );
             };
             if delegated {
@@ -1013,7 +1014,7 @@ impl BrowserBindings {
                 for (&field, required) in &contract.outputs {
                     let name = String::from_utf16(&required.name.current.to_utf16())?;
                     let Some(owner) = self.field_provider(edge, &name, visible)? else {
-                        unavailable_field(parent, field);
+                        unavailable_field(parent, field, UnavailableReason::Refused);
                         continue;
                     };
                     let (_, fields) = sources.entry(owner.instance).or_insert((owner, None));
@@ -1042,10 +1043,10 @@ impl BrowserBindings {
                 sources.insert(edge.instance, (edge, None));
             }
             for (edge, selected) in sources.into_values() {
-                let unavailable = |parent: &mut world::Projection| {
+                let unavailable = |parent: &mut world::Projection, reason| {
                     if let Some(members) = &selected {
                         for &field in &members.fields {
-                            unavailable_field(parent, field);
+                            unavailable_field(parent, field, reason);
                         }
                     } else {
                         crate::directory::application::unavailable_instance(
@@ -1054,7 +1055,7 @@ impl BrowserBindings {
                             id,
                             interface,
                             audience.clone(),
-                            UnavailableReason::Refused,
+                            reason,
                         );
                     }
                 };
@@ -1066,7 +1067,11 @@ impl BrowserBindings {
                         && self.installations.contains_key(&edge.instance)
                         && visible(provider_id)
                 }) else {
-                    unavailable(parent);
+                    unavailable(parent, UnavailableReason::Refused);
+                    continue;
+                };
+                let Some(trail) = trail.enter(edge.instance) else {
+                    unavailable(parent, UnavailableReason::Error);
                     continue;
                 };
                 let plan = provider.declaration().plan;
@@ -1078,7 +1083,7 @@ impl BrowserBindings {
                     policy.time.saturating_mul(1000).try_into()?,
                 )?
                 else {
-                    unavailable(parent);
+                    unavailable(parent, UnavailableReason::Refused);
                     continue;
                 };
                 let mut guard = worlds.project(
@@ -1098,7 +1103,7 @@ impl BrowserBindings {
                     source,
                     visible,
                     demand.as_deref_mut(),
-                    depth + 1,
+                    &trail,
                 )?;
                 let source = &mut *guard;
                 self.roots
@@ -1123,7 +1128,7 @@ impl BrowserBindings {
                     // A refused wish withdraws this provider. Continue tracking
                     // siblings so the consumer can recover in any order.
                     if demand.is_some() && error.is::<roots::WishRefused>() {
-                        unavailable(parent);
+                        unavailable(parent, UnavailableReason::Refused);
                         continue;
                     }
                     return Err(error);
@@ -1257,6 +1262,7 @@ pub(super) fn resolve_external_handles(
         -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>>,
     is_read: &dyn Fn(InputId) -> bool,
     read: Option<(&mut BTreeSet<Target>, &mut ProviderExpiry)>,
+    trail: &Trail,
 ) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
     let plan = verified.executable();
     if plan.interface.requires.is_empty() {
@@ -1290,11 +1296,12 @@ pub(super) fn resolve_external_handles(
         &mut handles,
     ))?;
     project_handles(
-        verified, world, session, labels, handles, homes, resolver, external, read,
+        verified, world, session, labels, handles, homes, resolver, external, read, trail,
     )
 }
 
-/// Projects each instance that has no projection yet into the world of its reader.
+/// Projects each instance that has no projection yet into the world of its reader,
+/// which is on the last level of `trail`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn project_handles(
     verified: &VerifiedPlan,
@@ -1309,6 +1316,7 @@ pub(super) fn project_handles(
     )
         -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>>,
     mut read: Option<(&mut BTreeSet<Target>, &mut ProviderExpiry)>,
+    trail: &Trail,
 ) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
     let plan = verified.executable();
     let mut resolved = Vec::new();
@@ -1341,6 +1349,7 @@ pub(super) fn project_handles(
                     interface,
                     &mut audience,
                     read.is_some(),
+                    trail,
                 )?,
                 None => Err(UnavailableReason::Refused),
             };

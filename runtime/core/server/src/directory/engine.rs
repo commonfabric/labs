@@ -795,6 +795,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         interface: commonfabric_core_ir::plan::InterfaceId,
         audience: &mut commonfabric_core_kernel::TimedLabel,
         display: bool,
+        trail: &super::application::Trail,
     ) -> HostResult<Result<(ExternalInstance, super::application::ProviderExpiry), UnavailableReason>>
     {
         let refused = Ok(Err(UnavailableReason::Refused));
@@ -829,6 +830,9 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             .or_default()
             .insert(target.space);
         reads.remote.begin(&peer, display);
+        let Some(trail) = trail.leave(*target.instance.as_bytes()) else {
+            return Ok(Err(UnavailableReason::Error));
+        };
         if directory.elsewhere(target.space) {
             if !display {
                 world.withheld.instance(handle, target.space);
@@ -844,12 +848,12 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             else {
                 return Ok(Err(reads.absence(&directory, &target)));
             };
-            // XSPACE-59. The provider followed these edges without knowing
-            // the edge that leads to it from here.
-            if image.hops >= super::wave::MAX_DERIVATION_HOPS
-                || image.sources.iter().any(|s| s.space_id == self.space)
+            // XSPACE-59. The provider followed these edges without knowing the
+            // levels that lead to it from here.
+            trail.reach(image.levels);
+            if !trail.holds(image.levels) || image.sources.iter().any(|s| s.space_id == self.space)
             {
-                return refused;
+                return Ok(Err(UnavailableReason::Error));
             }
             let LinkReads {
                 observed, remote, ..
@@ -896,6 +900,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             (handle, interface, audience),
             target,
             labels,
+            &trail,
         );
         reads.reserved.extend(worker.sources.replace(reserved));
         worker.held.replace(path);
@@ -943,6 +948,9 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         }
         match result {
             Some(Ok(expiry)) if ready => Ok(Ok((target, expiry))),
+            Some(Err(error)) if error.is::<super::application::Ended>() => {
+                Ok(Err(UnavailableReason::Error))
+            }
             Some(Err(error)) => {
                 crate::exec_core::diagnostics::provider(&*error);
                 refused

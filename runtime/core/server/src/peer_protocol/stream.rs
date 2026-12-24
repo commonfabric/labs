@@ -207,7 +207,7 @@ impl Watched {
                     )
                 })
                 .collect(),
-            height: exports.height.try_into().map_err(|_| ())?,
+            height: exports.levels.try_into().map_err(|_| ())?,
         };
         self.basis = Some(exports.basis);
         let encode = |image: &Image| {
