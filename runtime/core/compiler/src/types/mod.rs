@@ -812,7 +812,8 @@ pub(crate) struct Facts<'a> {
     pub opened_handlers: Set<(String, u32)>,
     /// The bodies of functions that can end in more than one place.
     pub several_ends: Set<(String, u32)>,
-    /// The result of each handler that can end in more than one place.
+    /// The result of each handler that returns a value before its end, or that
+    /// can end in more than one place.
     pub handler_results: Map<(String, u32), Ty>,
     pub owner_handlers: Set<(String, u32)>,
     pub writes: Set<(String, u32)>,

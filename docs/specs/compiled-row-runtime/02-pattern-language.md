@@ -549,7 +549,8 @@ ends.
   after a `break`, a `continue`, a `return`, the test of a loop, or a
   `switch` depends on the values that decided it (LANG-80). This covers the
   rest of the pass, the passes after it, and the statements after the loop.
-  A handler returns a value only in its last statement.
+  A handler returns a value in the same places. Its result has the joined type
+  of all its ends, and an end without a value adds `undefined` to it.
 - **LANG-36.** A handler that holds a row writes a field by assignment
   through the row: `mine.mark = mark`, or `state.count += 1` for a pattern's
   own count. Assigning to a binding that was destructured from a row would
@@ -863,9 +864,10 @@ ends.
   is the reference and nothing more. `open` is written only as the operand of
   a handler's `return`. Anywhere else it is a compile error, so a derived
   value, a rule, and a handler that does not return it open nothing. A handler
-  can return `open` in several places and end without a value in others. If
-  one of its `return` statements has `open`, every other one with a value has
-  it too.
+  can return `open` in several places and end without a value in others. The
+  result type is then `Opened<T | undefined>`. If one of its `return`
+  statements has `open`, every other one with a value has it too, with a
+  target of the same type.
 - **LANG-140.** A pattern supplies a title as the `[TITLE]` property of the
   record it returns, beside `[UI]`: a derived `string`, or `undefined` for
   none. Like `[UI]`, it is a key of an object literal and of no written type.

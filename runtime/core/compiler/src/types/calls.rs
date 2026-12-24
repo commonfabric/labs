@@ -844,6 +844,8 @@ impl<'a> Checker<'a, '_> {
                         (self.file.clone(), span.start, span.end)
                     })
                     .collect();
+                let nested =
+                    !returned.is_empty() && body.is_some_and(|body| body.last_returned().is_none());
                 for key in &returned {
                     self.facts.handler_returns.insert(key.clone(), false);
                 }
@@ -862,29 +864,35 @@ impl<'a> Checker<'a, '_> {
                 for key in returned {
                     if self.facts.handler_returns.remove(&key) == Some(true) {
                         opened = true;
-                    } else {
+                    } else if self.facts.expressions.get(&key) != Some(&T::Undefined) {
                         plain = Some(Span::new(key.1, key.2));
                     }
                 }
-                if opened && let Some(span) = plain {
-                    return Err(self.error(
-                        span,
-                        "This handler returns `open(...)` at another place. Every value that it \
-                         returns has to be a call of `open`.",
-                    ));
+                if opened {
+                    let target = match &result {
+                        T::Optional(target) => &**target,
+                        target => target,
+                    };
+                    if matches!(target, T::Union(_)) {
+                        plain = plain.or(Some(s));
+                    }
+                    if let Some(span) = plain {
+                        return Err(self.error(span, OPENS_ONE_TYPE));
+                    }
                 }
                 if opened {
                     self.facts
                         .opened_handlers
                         .insert((self.file.clone(), s.start));
-                } else if !matches!(result, T::Void | T::Undefined) && !decodable(&result) {
+                } else if !matches!(result, T::Void | T::Undefined) && !handler_result(&result) {
                     return Err(self.error(s, "handler results must be plain data"));
                 }
                 if let Some(body) = body
-                    && self
-                        .facts
-                        .several_ends
-                        .contains(&(self.file.clone(), body.body.span.start))
+                    && (nested
+                        || self
+                            .facts
+                            .several_ends
+                            .contains(&(self.file.clone(), body.body.span.start)))
                     && !matches!(result, T::Void | T::Undefined)
                 {
                     self.facts
@@ -1981,6 +1989,8 @@ impl<'a> Checker<'a, '_> {
 }
 
 /// The end of a message about a type that JSON text cannot hold.
+pub(super) const OPENS_ONE_TYPE: &str = "This handler returns `open(...)`. Every value that it returns \
+     has to be a call of `open`, with rows or instances of one type.";
 const JSON_TYPES: &str = "reads booleans, numbers, strings, and arrays and records of them. Declare a type of these for the result";
 
 /// The result of `decode` for a value of a type.
@@ -2046,6 +2056,19 @@ fn json_input(t: &Ty) -> bool {
             json_input(t)
         }
         _ => decodable(t) && !matches!(t, T::Array(..)),
+    }
+}
+
+/// Accepts plain data. Unlike a model's answer, it can be one of several
+/// records with a literal tag.
+fn handler_result(t: &Ty) -> bool {
+    match t {
+        T::Union(items) => items.iter().all(handler_result),
+        T::Record(fields) | T::Row(_, fields) => fields
+            .values()
+            .all(|f| f.attributes.is_empty() && handler_result(&f.ty)),
+        T::Optional(t) | T::Nullable(t) | T::Array(t, _) => handler_result(t),
+        _ => decodable(t),
     }
 }
 

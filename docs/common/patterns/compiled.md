@@ -431,7 +431,8 @@ number needs no `default`.
 A function that declares a result needs a `return` only where its end can be
 reached. It needs none after `while (true)` without a `break`, or after a
 `switch` whose cases all return, if the `switch` has a `default` or names every
-value.
+value. A handler can also return a value from a branch or a loop, or end without
+one. What it wrote before the `return` is saved.
 
 What a case reads decides what runs after it. If a case returns early because of
 a private value, a later write to a field with more readers is refused.
@@ -1905,8 +1906,8 @@ confirmed result separate.
 - To request navigation to a new row's address, end the handler with
   `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
   the originating mounted view requests navigation. Other callers receive
-  the reference. A handler can also return `open` from a branch or a loop, or
-  end without it. Then nothing is opened.
+  the reference. A handler can also return `open` from a branch or a loop. If
+  it ends without `open`, nothing is opened.
 - The shell displays an owned row through its instance's `[UI]`. It does
   not assign the row to a selection field. To show details in the current
   view, store the reference in a `PerSession` field with `s.selected = row`

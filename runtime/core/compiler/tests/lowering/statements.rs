@@ -397,8 +397,21 @@ fn the_type_of_a_result_covers_each_end_of_a_handler() {
             "for (const x of ['a']) if (x === s.out) return x;",
             (TypeDef::String, true),
         ),
+        // One value that is returned before the end.
         (
             "while (true) { if (s.gate) return s.out; s.visible += 1; }",
+            (TypeDef::String, false),
+        ),
+        (
+            "for (const x of ['a']) if (x === s.out) return x; throw new Error('no');",
+            (TypeDef::String, false),
+        ),
+        (
+            "if (s.gate) return s.out; else throw new Error('no');",
+            (TypeDef::String, false),
+        ),
+        (
+            "switch (s.out) { case 'a': return s.out; default: throw new Error('no'); }",
             (TypeDef::String, false),
         ),
         // No value at all.
@@ -435,6 +448,8 @@ fn a_handler_can_open_a_row_from_several_places() {
         "const first = s.rooms.at(0); if (first !== undefined && s.title === '') return open(first); return open(room);",
         "for (const other of s.rooms) { if (other.title === s.title) return open(other); } return open(room);",
         "switch (s.title) { case '': return; default: return open(room); }",
+        "if (s.title === '') return undefined; return open(room);",
+        "for (const other of s.rooms) if (other.title === s.title) return open(other); throw new Error('none');",
     ] {
         let (_, plan) = accepted(&opens(body));
         let verb = plan.interface.verbs.values().next().unwrap();
@@ -444,16 +459,23 @@ fn a_handler_can_open_a_row_from_several_places() {
         );
         verify_plan(&plan).unwrap();
     }
-    let found = refused(
-        &opens("if (s.title === '')\nreturn room;\nreturn open(room);"),
-        "Type error",
-    );
-    assert!(
-        found
-            .message
-            .contains("returns `open(...)` at another place"),
-        "{found:?}"
-    );
+    // The message has the line of a value that does not fit.
     let line = LINKS[..LINKS.find(LAST).unwrap()].lines().count();
-    assert_eq!(found.line as usize, line + 1, "{found:?}");
+    for (body, place) in [
+        (
+            "if (s.title === '')\nreturn room;\nreturn open(room);",
+            line + 1,
+        ),
+        (
+            "if (s.title === '')\nreturn 'none';\nreturn open(room);",
+            line + 2,
+        ),
+    ] {
+        let found = refused(&opens(body), "Type error");
+        assert!(
+            found.message.contains("has to be a call of `open`"),
+            "{found:?}"
+        );
+        assert_eq!(found.line, place, "{found:?}");
+    }
 }
