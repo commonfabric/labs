@@ -2831,6 +2831,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
             let source = LinkSource {
                 exported,
                 from_view,
+                reader: None,
             };
             check_link_copy("s.bookmark=e.value;", link, source, outcome);
         }
@@ -2855,6 +2856,27 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
             r#"s.bookmark=either(s.flag,s.composed,e.value.replace("a","b"));"#,
         ] {
             check_link_copy(write, link, LinkSource::CONTROL, LinkOutcome::Withheld);
+        }
+    }
+
+    /// What decided a choice adds its limits to the address, so the address
+    /// tells it to nobody else (LABEL-109, LABEL-116).
+    #[test]
+    fn t_label_42_a_choice_between_typed_addresses_has_the_limits_of_what_chose() {
+        for (reader, outcome) in [
+            ("viewer", LinkOutcome::Direct),
+            ("another person", LinkOutcome::Withheld),
+        ] {
+            let source = LinkSource {
+                reader: Some(reader),
+                ..LinkSource::CONTROL
+            };
+            check_link_copy(
+                r#"s.bookmark=s.secret==="secret"?e.value:s.composed;"#,
+                "<a href={s.bookmark}>Bookmark</a>",
+                source,
+                outcome,
+            );
         }
     }
 
@@ -2886,12 +2908,15 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
     struct LinkSource {
         exported: bool,
         from_view: bool,
+        /// The one person who may read `s.secret`. Without one, everyone may.
+        reader: Option<&'static str>,
     }
 
     impl LinkSource {
         const CONTROL: Self = Self {
             exported: false,
             from_view: true,
+            reader: None,
         };
     }
 
@@ -2979,6 +3004,29 @@ export const Links=pattern((s:PatternState<State>)=>({
                 &Default::default(),
             )
             .unwrap();
+            if let Some(reader) = by.reader {
+                let reader = match reader {
+                    "viewer" => member.principal.clone(),
+                    _ => link_member(2).principal,
+                };
+                let label = labels
+                    .intern(Label {
+                        confidentiality: vec![vec![Atom::User(reader)]],
+                        ..Label::default()
+                    })
+                    .unwrap();
+                let (key, mut row, field) = world
+                    .rows
+                    .iter()
+                    .find_map(|(key, row)| {
+                        let id = lock.fields.get(&key.relation.0)?.active.get("secret")?;
+                        Some((key.clone(), row.clone(), FieldId(*id)))
+                    })
+                    .unwrap();
+                row.fields
+                    .insert(field, Datum::new(V::Text("secret".into()), label));
+                world.rows.insert(key, row);
+            }
             let mut eval = Evaluator::new(
                 &verified, &world, &session, &identity, &bindings, &authority,
             );
