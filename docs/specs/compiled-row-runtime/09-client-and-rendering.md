@@ -761,10 +761,12 @@ server's durable store (DATA-24).
   run could then write another value or none. For such a handler the
   committed outcome comes with the values that the server's run wrote to
   session-scope fields, and the client makes those final in place of its
-  own. A value carries the confidentiality that it has on the server and no
-  integrity, since the client cannot vouch for it in a later event. The
-  client's own run stays in force for changes to a session-scope list, and
-  for the fields too where nothing is returned:
+  own. They come with the outcome also when the rows of the page follow
+  later because another space is in use. A value carries the
+  confidentiality that it has on the server and no integrity, since the
+  client cannot vouch for it in a later event. The client's own run stays
+  in force for changes to a session-scope list, and for the fields too where
+  nothing is returned:
   - The person may not read one of the values on this page, or a later event
     could not restore its confidentiality from the declaration of the field.
   - An outcome policy or the label of the instance can hide the outcome

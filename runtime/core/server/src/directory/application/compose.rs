@@ -3185,6 +3185,7 @@ enum Check {
     Diamond,
     Triangle,
     Between,
+    Press,
 }
 
 // The reader reaches the leaf through a page in a third space. Its last value
@@ -3198,6 +3199,19 @@ const rename=handler<void,State>((_,s)=>{s.name="After";});
 export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.name}));
 "#;
     foreign_windows(leaf, Check::Between).await
+}
+
+// The browser uses the values that a press left in the tab only in the frame
+// with the outcome, so they do not wait with the title.
+#[tokio::test]
+async fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() -> HostResult<()> {
+    let leaf = r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State={name:Default<string,"Before">};
+const rename=handler<void,State>((_,s)=>{s.name="After";});
+export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.name}));
+"#;
+    foreign_windows(leaf, Check::Press).await
 }
 
 #[tokio::test]
@@ -3612,7 +3626,7 @@ export const Rooms = pattern((s:PatternState<State>)=>{
         server.await??;
         return Ok(());
     }
-    if matches!(check, Check::Between) {
+    if matches!(check, Check::Between | Check::Press) {
         async fn install_bound(
             client: &mut Client,
             n: u8,
@@ -3631,6 +3645,74 @@ export const Rooms = pattern((s:PatternState<State>)=>{
             assert_eq!(reply["status"], "committed", "{reply}");
             let instance = parse_lenient(reply["instance"].as_str().unwrap(), None)?;
             Ok((instance, lock))
+        }
+
+        if matches!(check, Check::Press) {
+            let (page, lock) = install_bound(
+                &mut client,
+                20,
+                r#"
+import {pattern, handler, type PatternState, type InstanceRef, type Default, type PerSession, UI} from "@commonfabric/pattern-language";
+interface State {card:InstanceRef<{title:string}>; rows:Default<{name:string}[],[]>; count?:PerSession<string>}
+const tally=handler<void,Pick<State,"rows"|"count">>((_,s)=>{s.count=`${s.rows.length} rows`;});
+export const Page=pattern((s:PatternState<State>)=>({
+    [UI]: <div><p>{s.card.title}</p><p>{s.count}</p><button onClick={tally(s)}>Tally</button></div>
+}));
+"#,
+                &note,
+            )
+            .await?;
+            let Some(Entity::Row(instance)) = page.entity() else {
+                panic!()
+            };
+            let id = space(&page)?;
+            let reader = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+            let (mut reader, first) = socket::subscription(
+                reader,
+                id.to_vec(),
+                instance.to_vec(),
+                false,
+                lock.views.active["entry#Page.[UI]"],
+            )
+            .await;
+            assert!(has_text(&first.rows, false, "Before"));
+            let hash = client.describe_labeled(&page).await?.plan_hash;
+            let press = event(id, *instance, lock.handlers.active["entry#tally"], hash, 70);
+
+            let consumer = shared.turn(id).await.unwrap();
+            let rename = parse_lenient(&format!("{note}/rename"), None)?;
+            let reply = client
+                .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(reply["status"], "committed", "{reply}");
+            let held = shared.turn(space(&note)?).await.unwrap();
+            let bytes = crate::protocol::ClientMessage::Event(press.clone()).encode()?;
+            reader.send(Message::Binary(bytes.into())).await?;
+            drop(consumer);
+            let ServerMessage::Frame(settled) = socket::receive(&mut reader).await else {
+                panic!("Expected the outcome")
+            };
+            assert_eq!(settled.replies.len(), 1);
+            let [delta] = &settled.deltas[..] else {
+                panic!("Expected what the press left: {settled:?}")
+            };
+            let holds = |bytes: &[u8]| delta.delta.windows(bytes.len()).any(|w| w == bytes);
+            let text = |text: &str| -> Vec<u8> {
+                text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+            };
+            assert!(holds(&press.client_event_id) && holds(&text("0 rows")));
+            assert!(!holds(&text("After")));
+
+            drop(held);
+            let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
+                panic!("Expected the renamed title")
+            };
+            assert_eq!(update.deltas.len(), 1);
+            assert!(has_text(&update.deltas[0].delta, true, "After"));
+            assert!(has_text(&update.deltas[0].delta, true, "0 rows"));
+            stop.cancel();
+            server.await??;
+            return Ok(());
         }
 
         let (between, _) = install_bound(

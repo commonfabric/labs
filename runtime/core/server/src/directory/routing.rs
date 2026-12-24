@@ -5715,7 +5715,9 @@ impl Live {
                 let Some(demand) = subscriber.demands.get_mut(&delta.sub_id) else {
                     continue;
                 };
-                let Some(mut p) = demand.application.as_mut().and_then(|r| r.overlay.take()) else {
+                // The rows that replace a preview can still wait for a space.
+                let read = demand.application.as_mut().filter(|read| !read.deferred);
+                let Some(mut p) = read.and_then(|read| read.overlay.take()) else {
                     continue;
                 };
                 let matched = p.edits.len() == 1 && release.seals.contains(&p.edits[0].key);
