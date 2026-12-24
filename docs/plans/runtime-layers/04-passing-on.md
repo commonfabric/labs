@@ -10,9 +10,9 @@ statements 1, 2, 7 and 12 of the guide.
 
 - Passing on keeps all evidence about the value and adds only the limits of what
   chose it (CFC §3.1.6.2, §8.2, §8.4.3, §8.9.2 `taintPc`, §8.17.6).
-- A field that asks for the words of the person who acts refuses somebody else's
-  unchanged text ([Specification](#specification)). Otherwise change 3 stores
-  the text there with its real author.
+- Decided by the owner: a field that asks for the words of the person who acts
+  refuses somebody else's text that code moved there unchanged
+  ([Specification](#specification)). Text that a person pasted is their own.
 
 ## Today
 

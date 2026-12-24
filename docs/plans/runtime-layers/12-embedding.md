@@ -10,9 +10,7 @@ out statements 3, 4 and 12 of the guide.
 - Opening an instance is a send: its address goes to the server that stores it
   (check 5 of the guide). The recipients are the operators of that server and
   whoever may see who opened the instance. `admits_server` (plan 9) decides
-  about the whole server, and says yes unless the operator blocked it. With the
-  alternative in plan 9, a part on a server that nobody named shows "Open" if
-  its address is private.
+  about the whole server, and says yes unless the operator blocked it.
 - An outer pattern may cover or shrink an inner one. Only a press is protected
   (change 3 of plan 3). Otherwise the part needs a rule about drawing.
 
@@ -24,8 +22,8 @@ engine in the browser's worker.
 | Way | Example | Evaluated by | Delivered in | Drawn by | Limits and failures |
 | --- | --- | --- | --- | --- | --- |
 | 1. A sub-pattern applied in the template | `<Row item={x} />`, `TemplateNode::Application` | The server of the page, `collect` in `server/src/exec_core/mounts.rs`, with the outer instance's rows | The page's subscription, as a list of `Mount` | The page's core and renderer, in a slot | Depth 12 |
-| 2. A pattern passed as a value | An application whose target is `SubPlanTarget::Reference` | as 1 | as 1 | as 1 | A failure leaves an empty place |
-| 3. A reference to an instance | `{member}`, `TemplateNode::MemberView` (LANG-84), a wish for an instance, a spread of an instance (`delegate_mount`) | The server of the page, for each part, at each change of the page or of any part | as 1 | as 1 | Works in one space only. Any failure refuses the **whole page**: `collect` returns `None` if the target is in another space, removed, private, deeper than 12, in a cycle, or has no `[UI]` |
+| 2. A pattern passed as a value | An application whose target is `SubPlanTarget::Reference` | as 1 | as 1 | as 1 | A failure of way 1 or 2 refuses the whole page |
+| 3. A reference to an instance | `{member}`, `TemplateNode::MemberView` (LANG-84), a wish for an instance, a spread of an instance (`delegate_mount`) | The server of the page, for each part, at each change of the page or of any part | as 1 | as 1 | Works in one space only. If the target is in another space, removed, private, deeper than 12, in a cycle, or has no `[UI]`, its place says "This item is not available." and the rest of the page works (`undrawn`) |
 | 4. `className="cf-inline-space"` with an address in `aria-label` | Home's default profile | The server of the part | A subscription of its own | A second worker, core and renderer: `watchInlineSpaces` in `shell/src/row/panels.ts`, `mountPattern` in `lib-shell/src/row/mount.ts` | Shows nothing for the same space. `localSpace` refuses another server. "Inline space unavailable." and "Retry" |
 
 Paths under `server/`, `exec/`, `kernel/`, `abi/` and `verify/` are in
@@ -113,10 +111,11 @@ evaluation of other instances inside a page's delivery.
 | --- | --- | --- | --- | --- |
 | 1 | Change 3 of plan 3, because the refusal of today also stops a covered control. Check first whether an event for a handler that a sub-pattern owns passes the comparison of plans (`application/event.rs`, line 2318). | +750, −90 | `client/test/renderer.test.ts`; `client/integration/trusted.browser.test.ts`: a press commits in the second subscription, in a sub-pattern in the third row, and in a pattern passed as a value. Its evidence is refused for another row, subscription or instance. | A trusted button in a sub-pattern works |
 | 2 | Nothing | +550, −40 | `server/tests/ui_windows.rs`: the page gets its own rows if the part is in the same or another space, not readable, or deleted. A person who may not read the reference gets no address. If a private value chose an instance that shows who is present, it stays closed, and its members see nobody. | Nothing |
-| 3 | 1, 2, change 1 of plan 1 | +950, −120 | A new `parts.browser.test.ts` in `client/integration/`: the same instance, space, server and another server as a parameter; one part refused while others work; a cycle; Tab opens a part below the screen; a part arrives while the person types; of 200 cards only those near the screen open. | Parts from other spaces appear, and one that they may not open no longer blanks the page |
+| 3 | 1, 2, change 1 of plan 1 | +950, −120 | A new `parts.browser.test.ts` in `client/integration/`: the same instance, space, server and another server as a parameter; one part refused while others work; a cycle; Tab opens a part below the screen; a part arrives while the person types; of 200 cards only those near the screen open. | Parts from other spaces appear, and one that they may not open says why |
 | 4 | 3 | +70, −330 | The converted one | The profile appears sooner, and one kept in Home itself appears at all |
 | 5 | 4, and measurements for 1 and 20 parts in one space: the time to a full first screen and the bytes for one change are not worse than before. Not at the same time as change 9 of plan 5. | +150, −1,500 | Rewrite `nested_member_mounts_reuse_verified_providers_on_main_and_branch` in `t_tgt_15.rs`, both `directory_delivered_member_view_…` in `routing.rs` and `exec/tests/execution/slots.rs` for two subscriptions. `cf read` prints the address of a part. | A page with many parts reacts faster |
 | 6 | 3, change 6 of plan 9 | +500, −30 | Those of change 3 with another server, which stops and returns; no session without a valid statement; a guest frame still cannot connect. | A page from a friend's server appears in theirs |
+| 7 | Nothing. A trusted control inside such a part needs 1 | +900 | The four cases above | A list row can remember that it is unfolded |
 
 1. **A press names the place where the control was drawn.** _Which
    subscription:_ the mount of a root carries it (`Change::Mount` in
@@ -157,7 +156,10 @@ evaluation of other instances inside a page's delivery.
 5. **Remove the evaluation of parts in a page.** The arm for `MemberView` in
    `collect`; `Member`, `Source::member` and its two implementations (`Windows`
    in `mounts.rs`, `DirectoryWindows` in `application/windows.rs`); `applied`;
-   `ChildKey::Member` in `exec/src/render/composition.rs`, `client/slots.rs` and
+   the list of places without a view (`Undrawn` in `exec/src/client/views.rs`
+   and `abi/src/browser`, `Places::undrawn`, `shows_members` in
+   `exec_core/demand.rs`); `ChildKey::Member` in
+   `exec/src/render/composition.rs`, `client/slots.rs` and
    `client/projected.rs`. Then `exec/src/client/member.rs` and
    `server/src/directory/application/member.rs`: events of the outer page no
    longer need rows of parts (`with_source`). Older sessions get
@@ -173,6 +175,23 @@ evaluation of other instances inside a page's delivery.
    and `connect-src 'self'` in `server/src/page_policy.rs` opens. Check that no
    route relies on a cookie.
 
+7. **A sub-pattern keeps state of its own** (ways 1 and 2). Today a sub-pattern
+   with a `PerUser` or `PerSpace` field of its own fails the whole page
+   (`invalid_arguments`), also if it only shows the field. A field that the
+   outer pattern passes in and a handler of the sub-pattern writes fails it too
+   (`unknown_handle`). Another session measured both on a server with the core
+   of the browser. The specification has the state: LANG-54, and DATA-36 to
+   DATA-42. The state is one relation. Each row names the row that it belongs to
+   and the place that applies the sub-pattern, in the scope that the field
+   declares. A row that is missing reads as the defaults and is written by the
+   first write. The runtime gives a handler of the sub-pattern its owning row,
+   and removing that row removes the state. The label of a state row joins the
+   existence label of its owning row, so nobody learns of a row that they may
+   not know. `collect` delivers the state of the rows that are drawn. _Tests:_
+   the four cases of that session (own `PerUser`, own `PerSpace`, a passed field
+   that is written, and the same with `PerSession`), each for two people, after
+   a reorder, and after the row is removed.
+
 **Later, after measuring:** the server could send the first parts with the page,
 as `server/src/session/first_view.rs` does for the opening page.
 
@@ -184,7 +203,7 @@ Open pages of an older build work until change 5, and then reload.
 
 ## Cost
 
-Counted from the code, not measured. V parts are near the screen.
+Counted from the code. V parts are near the screen.
 
 | | 1 part | 20 parts |
 | --- | --- | --- |
@@ -192,6 +211,19 @@ Counted from the code, not measured. V parts are near the screen.
 | Afterwards, opening | 2 subscriptions | 1 + V, at most 21 |
 | Afterwards, a change in a part | 1 view, and the page's if it reads an export of the part | the same |
 | Round trips until the part is there | 2, today 1 | 2, today 1. Opening other spaces runs in parallel |
+
+Today's costs, measured once each by another session at a6f2a32092, in a debug
+build on a busy computer, with all parts in one space. Only the first part
+changes. "Root" is the page at the root of the space.
+
+| Parts | Page | Opening | One change | Processor time of the server for one change |
+| --- | --- | --- | --- | --- |
+| 1 | root | 10.8 KB | 0.6 KB | 23 ms |
+| 1 | other | 10.7 KB | 0.5 KB | 25 ms |
+| 10 | root | 15.6 KB | 1.3 KB | 32 ms |
+| 10 | other | 14.9 KB | 0.6 KB | 62 ms |
+| 100 | root | 63.7 KB | 7.8 KB | 121 ms |
+| 100 | other | 57.2 KB | 1.3 KB | 323 ms |
 
 With 200 cards, V is the same, for example 12, until the person scrolls. Each
 open part keeps its space open on the server. Measure 1, 20 and 200 cards, in

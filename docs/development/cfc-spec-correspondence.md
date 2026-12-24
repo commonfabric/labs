@@ -135,19 +135,24 @@ The vocabulary:
 
 4. **Land code behind the ruling, or behind a marker.** The labs change lands
    when the specs pull request has merged, and re-derives the kernel from the
-   new pin in the same change. Where waiting would block unrelated work, code
-   may land first with the deciding site marked:
+   new pin in the same change. Code may land first with the deciding site
+   marked:
 
    ```text
    // SPEC-PENDING https://github.com/commonfabric/specs/pull/NN
    ```
 
-   The tree holds at most forty such markers at once. While a question is open,
-   what people can do stays as the labels already decide it. Marked code may run
-   at the `enforce-strict` default only when it refuses nothing that worked
-   before, admits nothing that was refused before, and stores nothing new.
-   Anything else waits for the ruling. The change that re-derives the kernel at
-   the merged pin removes the marker. Refusing more is not the safe choice
+   - _The owner has ruled:_ a message of the owner names the outcome, and the
+     specs pull request states it. Marked code may then run at the default, also
+     if it admits what was refused before or stores something new.
+   - _There is no ruling:_ what people can do stays as the labels already decide
+     it. Marked code may run at the `enforce-strict` default only when it
+     refuses nothing that worked before, admits nothing that was refused before,
+     and stores nothing new. Anything else waits for the ruling.
+
+   The tree holds at most sixty such markers at once. The change that re-derives
+   the kernel at the merged pin removes the marker. Refusing more is not the
+   safe choice
    ([Runtime layers](runtime-layers.md#reasons-for-a-restriction-that-do-not-hold)).
    Repairing a leak that the specification already forbids is a conforming
    implementation. It needs no ruling and no marker.
@@ -279,7 +284,7 @@ it. The procedure still applies; what changes is who completes which step.
   The check resolves numbers, not meaning: a citation that lands on another
   existing section after a renumbering passes, and the second number of a
   range written without its own `§` is not read.
-- More than forty `SPEC-PENDING` markers across the files the CFC rule
+- More than sixty `SPEC-PENDING` markers across the files the CFC rule
   governs, which `GOVERNED_SOURCE` in the task lists, or one on a line
   naming no `https://github.com/commonfabric/specs/pull/<n>`. A marker
   outside those files is not counted, and the rule does not reach there.

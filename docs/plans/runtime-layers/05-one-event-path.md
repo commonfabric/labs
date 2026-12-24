@@ -112,8 +112,7 @@ present choice until 7, so each change leaves `main` working. 1 needs the change
 of plan 1 that adds the reasons, 2 to 4a are in order, 5 needs 2, 6 needs 4a and
 5, 7 to 9 are in order, and 10 and 11 come later: 10 at the end, because no
 person notices it, and 11 after a trial. Open pull requests that come first:
-labs#11002, #10959 and #11019 before 2, #10985 and #11089 before 4a, #11053 and
-#11056 before 8, #10901 before 10.
+labs#10959 before 2, labs#10985 before 4a, labs#11056 before 8.
 
 **1. A role belongs to a write.** (+650/-250) `describe::verb_role` returns
 `Option<Role>`, the declared role. `authorize_mount` and `verb_access` ask for

@@ -4,23 +4,16 @@ The CFC specification says what a label means, and the runtime's specification
 cites it. One check decides which rows reach a browser. This plan collects what
 plans 1 to 14 ask of both. "3.4" means change 4 of plan 3.
 
-**Assumes** (likelihood medium; the owner is asked): marked code that carries
-out a ruling of the owner may land while the pull request in
-`commonfabric/specs` that states the ruling is open. "Ruled" means a message of
-the owner that names the outcome. Step 4 of [the
-procedure](../../development/cfc-spec-correspondence.md) does not allow this
-today: code that admits more waits for the merge. Until the owner has answered,
-change 1 leaves step 4 as it is, and no change in the column "Carried out by"
-merges. _Otherwise:_ see [If code waits for the
-merge](#if-code-waits-for-the-merge). While a question about labels has no
-answer, code adds no new refusal, and people keep doing what they can do; the
-procedure on this branch says so already. Otherwise that sentence of the
-procedure changes back, and a change that adds a refusal waits for the owner's
-yes or lands at once, as the owner decides.
+**Decided by the owner:** marked code that carries out a ruling of the owner may
+land while the pull request in `commonfabric/specs` that states the ruling is
+open. "Ruled" means a message of the owner that names the outcome. While a
+question about labels has no answer, code adds no new refusal, and people keep
+doing what they can do. Step 4 of [the
+procedure](../../development/cfc-spec-correspondence.md) says both.
 
 ## Today
 
-**Markers.** 36 of the 40 permitted `SPEC-PENDING` markers are in use, 25 for
+**Markers.** 36 of the 60 permitted `SPEC-PENDING` markers are in use, 25 for
 specs#126. Three name merged pull requests: `loop/src/calls.rs:743`,
 `loop/src/session.rs:1992` and `cf-harness/src/service.rs:1292` in `harness/`.
 Paths are in `runtime/core/`.
@@ -54,59 +47,33 @@ and the declared label and required integrity of each field (`project_field`).
 
 ### Changes to the CFC specification, in order
 
-L and A to E are new. "Wait too" names changes that need one of the changes to
-their left. The first six serve the changes that give people the most. The
-others are written when their plan starts.
+L and A to F are new. The first six serve the changes that give people the most.
+The others are written when their plan starts.
 
-| | Pull request | What it has to say | Carried out by | Wait too |
-| --- | --- | --- | --- | --- |
-| 1 | L, small | Following a link is the person's act (text in plan 14) | 14.1 for private bookmarks, 14.3 | 14.4 |
-| 2 | specs#161, one option to choose | Only the person concerned may read the answer that they may not read a value | 1.5 for `isRefused` | |
-| 3 | specs#157, as it is | A release removes a clause only if it covers every alternative | 3.2 | |
-| 4 | specs#158, amended | A press on a declared control publishes what the control showed, without an endorsement. The audience of a field without readers is the members of its space, and one of them may lift `Space(X)` (texts in plan 3) | 3.2, 3.4 | 3.5, 3.6, 3.7, 7.2, 7.3, 7.4, 7.6, 8.4, 9.5 |
-| 5 | A | A field without readers has the label of its space, which no write changes. A value keeps its label. What decided a write has to fit (text in plan 2). A declaration that names the acting person is bound at the write | 2.5, 13.1 | 13.1b, 13.3, and 3.5 to 3.7 and 8.4 again |
-| 6 | specs#166, amended | One statement for every service, not only models. Typed text has the readers of its field | 6.2a, 6.5, 6.6 | 6.2b, 8.7 |
-| 7 | E | A refused list withholds its place and not the page (§8.17.2) | 1.6 | 13.3, 13.5 |
-| 8 | specs#50, one sentence | The runtime names no second author for an unchanged value | 4.2 for `attest`, 4.3 | 4.4, 4.5 |
-| 9 | B | Members change by a press that showed person, role and space. An event may come from a person without a role if the code declares it | 10.2, 10.5 | 8.3, 9.11, 10.3, 10.4, 11.10 |
-| 10 | specs#169, amended | A declared control gives a command, also for acts outside the space | 8.5, 8.6, 8.8 | |
-| 11 | D | The label of a saved revision, and the evidence that a restored value keeps | 11.8, 11.11 | 11.9, 11.10 |
-| 12 | C | A signed statement that a server carries is evidence of the acting person. How long a membership answer holds. Opening an embedded address tells its server | 9.6 | 2.3b, 9.7, 9.8, 9.9, 12.6 |
+| | Pull request | What it has to say | Carried out by |
+| --- | --- | --- | --- |
+| 1 | L, small | Following a link is the person's act (text in plan 14) | 14.1 for private bookmarks, 14.3 |
+| 2 | specs#161, one option to choose | Only the person concerned may read the answer that they may not read a value | 1.5 for `isRefused` |
+| 3 | specs#157, as it is | A release removes a clause only if it covers every alternative | 3.2 |
+| 4 | specs#158, amended | A press on a declared control publishes what the control showed, without an endorsement. The audience of a field without readers is the members of its space, and one of them may lift `Space(X)` (texts in plan 3) | 3.2, 3.4 |
+| 5 | A | A field without readers has the label of its space, which no write changes. A value keeps its label. What decided a write has to fit (text in plan 2). A declaration that names the acting person is bound at the write | 2.5, 13.1 |
+| 6 | specs#166, amended | One statement for every service, not only models. Typed text has the readers of its field | 6.2a, 6.5, 6.6 |
+| 7 | E | A refused list withholds its place and not the page (§8.17.2) | 1.6 |
+| 8 | specs#50, one sentence | The runtime names no second author for an unchanged value | 4.2 for `attest`, 4.3 |
+| 9 | B | Members change by a press that showed person, role and space, or by what F accepts. An event may come from a person without a role if the code declares it | 10.2, 10.5 |
+| 10 | F | An agent's statement is evidence that its person asked for an act. It can release what the agent read, for now, with a reason, although §3.8.4 asks for more. It is weaker than a command, and the person's policy says for which acts it is enough (text in plan 8; §3.8.4, §4.9.6, §18.3.6) | 8.9 |
+| 11 | specs#169, amended | A declared control gives a command, also for acts outside the space | 8.5, 8.6, 8.8 |
+| 12 | D | The label of a saved revision, and the evidence that a restored value keeps | 11.8, 11.11 |
+| 13 | C | A signed statement that a server carries is evidence of the acting person. How long a membership answer holds. Opening an embedded address tells its server | 9.6 |
 
-specs#158 blocks the most, so it gets only the additions that 3.4 needs.
+Most changes follow specs#158, so it gets only the additions that 3.4 needs.
 specs#157 is based on `codex/cfc-chain-proofs`, not on `main`; its author says
 whether it can move. The code conforms to specs#165 already. specs#168 uses the
 gate of A and follows it. L comes first because 14.1 has to land before 2.2.
 
-With the assumption, each pull request has one marker, at the function of the
-kernel that decides. After change 1 there is room for seven, and for 25 more
-when specs#126 has merged.
-
-### If code waits for the merge
-
-Plans 1 to 14 have 99 changes, without those marked "later". Then 48 wait: 18 in
-the column "Carried out by", 28 that need one of them, and 2.4 and 13.7. Parts
-of 1.5, 4.2, 6.1, 11.6 and 14.1 wait too. 2.4 waits for A because somebody who
-joins Family later would read a copy that was made before. Today the copy lists
-the readers of that day.
-
-These 51 go ahead in either case: 1.1 to 1.5; 2.1, 2.2, 2.3a, 2.5a; 3.1, 3.3;
-4.1, 4.2; 5.1 to 5.9; 6.1, 6.7; 7.1, 7.5; 8.1, 8.2; 9.1 to 9.4, 9.10; 10.1; 11.1
-to 11.7; 12.1 to 12.5; 13.2, 13.6; 14.1, 14.2. Five conditions:
-
-- 2.2 may not close what works today. The part of 14.1 that keeps typed links
-  open lands first; it admits nothing new. An agent still adds to a shared list,
-  by the rule of labs#11075.
-- 6.1 sends a request only from a space that everybody may read, until specs#166
-  has merged. Otherwise text of a private space reaches the operator's model
-  before the specification says so.
-- 11.6 goes ahead without its second part, which needs 7.3.
-- 9.2 to 9.4 go ahead without signed acts, which need 10.2.
-- 11.4 lets `skip` leave out a row that lacks a certificate. §8.17.2 speaks only
-  of readers. If it does not cover this, E says it, and 11.4 waits as a 49th.
-
-Of the changes that give people the most, 1.5, 5.1 and 6.1 go ahead. 3.4 waits
-for specs#157 and specs#158, and 2.5 with 3.5 also for A.
+Each pull request has one marker, at the function of the kernel that decides.
+Change 1 frees three, and the merge of specs#126 frees 25. A change that carries
+out no ruling still waits for one.
 
 ### Checks
 
@@ -123,16 +90,16 @@ for specs#157 and specs#158, and 2.5 with 3.5 also for A.
 1. **Text that is out of date.** Remove the three markers, and in rule 7 and
    `decisions.md:73` the settings and the condition on a deployment. Each row of
    the table of settings goes with its code (plans 3, 10, 11). Move the answered
-   rows out of "Rulings needed"; 16 stay. Step 4 of the procedure changes only
-   after the owner has agreed. +60 −150. With 11.1. Depends on nothing.
+   rows out of "Rulings needed"; 16 stay.  +60 −150. With 11.1. Depends on
+   nothing.
 2. **Specs pull requests** as ordered above, each with prose, pseudocode, Lean
    and paper. Depends on nothing.
 3. **Requirements that contradict the guide.** This change edits text only:
    EFFECT-17 and LABEL-55 (no fixed delay; none is built), XSPACE-6 ("the label
-   of the row", not "the grant check"), and, once the owner has answered,
-   DATA-57 (the owner of a space removes a statement if the pattern declares
-   it). Remove the repeats LANG-24, EFFECT-2, XSPACE-42 and VIEW-28. The other
-   texts change in the pull request that changes the code:
+   of the row", not "the grant check"), and DATA-57 (the owner of a space
+   removes a statement if the pattern declares it). Remove the repeats LANG-24,
+   EFFECT-2, XSPACE-42 and VIEW-28. The other texts change in the pull request
+   that changes the code:
 
    | With | Requirement | New text |
    | --- | --- | --- |

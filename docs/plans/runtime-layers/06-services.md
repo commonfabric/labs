@@ -6,16 +6,16 @@ entry for the model and nothing for a space, a pattern or a person. `agent()`
 works without an installed queue. This carries out statements 2, 5 and 10 and
 check 2 of the guide.
 
-**Assumes:**
+**Decided by the owner:**
 
 - A service that the operator configured may receive what the person who asks
-  may read (specs#166, §18.3.7). If a space had to admit it, 2a would need a
-  list per space.
-- An operator may declare a web API a service of the deployment. If not, a
-  pattern cannot fetch with a path stored in a private space.
-- A request that a page causes needs no press, because it adds no reader. The
-  operator's account pays, and the request counts for the person who asked. If
-  it should count for the creator (labs#10970), 2a names them as `payer`.
+  may read, unless the label forbids it (specs#166, §18.3.7).
+- An operator may declare a web API, such as a map or the weather, a service of
+  the deployment.
+- A request that a page causes counts for the person who asked, and not for the
+  creator of the pattern (labs#10970).
+
+**Assumes:** such a request needs no press, because it adds no reader.
 
 ## Today
 

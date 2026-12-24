@@ -6,14 +6,18 @@ control that shows the draft, the draft reaches the readers of the list, once,
 with no second question. This carries out statements 2, 5, 6 and 7 and check 4
 of the guide, for events.
 
-**Assumes:**
+**Decided by the owner:**
 
 - A declared control in a pattern's own template releases with one press, also
-  in a pattern that nobody reviewed (specs#158). Otherwise change 4 keeps the
-  test of `require_plan_endorsement`.
+  in a pattern that nobody reviewed (specs#158).
 - Any person whom a clause names can lift it, and any member of X the clause
-  "members of space X". Otherwise `may_lift` in change 2 loses its space case,
-  and a press cannot post a photo from Family elsewhere.
+  "members of space X".
+- Typed text has no limit of its own. Pasted text counts as typed, because
+  nobody can tell the difference. Text that code moves keeps its label.
+- A guest frame gets private data in every browser.
+
+**Assumes:**
+
 - A press also releases that the control was shown, when the limits of that
   condition are limits of a disclosed value. If a press should release any
   condition that the presser holds, drop the restriction. If none, a button that
@@ -21,11 +25,6 @@ of the guide, for events.
 - The audience is part of the signed record. No control has to show it, and `cf`
   tells the author when no part of the control names it. Otherwise that notice
   becomes an error.
-- A guest frame gets private data only where the browser cannot look up a host
-  name that the frame chose. If everywhere, the second commit of change 7 needs
-  no test of lookups.
-- Typed text has no limit of its own. Otherwise `typed` adds the labels of what
-  the person was looking at.
 
 ## Today
 
@@ -81,9 +80,9 @@ struct Provenance {
 
 - `typed`: the limits, written by the sender, and the mark `cf:direct-event` of
   plan 4. A session that acts for somebody never sends `typed`. Its harness
-  states the limits of the whole conversation for every value, and the server
-  adds `AuthoredFor`. The server ignores `typed` from such a session, because a
-  model chose the value.
+  states the limits of the whole conversation for every value that it does not
+  release (plan 8, change 9), and the server adds `AuthoredFor`. The server
+  ignores `typed` from such a session, because a model chose the value.
 - `from`: the browser names a column that has another author. The server checks
   from the plan that the event binding lists it (`EventArgument::Column`) or
   that it fills the text field, reads it with `review_action`, and takes its
@@ -116,11 +115,11 @@ server sets `Evaluator::trigger`.
 **One release in the kernel**, in the new file `kernel/src/release.rs`:
 
 ```text
-fn release_by_press(label: &Label, presser: &Presser, audience: &[Clause])
+fn release(label: &Label, person: &Presser, audience: &[Clause])
     -> Label
 ```
 
-Each clause for which `may_lift(presser, clause)` is true becomes "that clause,
+Each clause for which `may_lift(person, clause)` is true becomes "that clause,
 or the audience". It is true if an alternative names the presser, or a space of
 which they are a member. All other clauses stay, for example an expiry or
 somebody else's limit. The value is then stored, a reader who may not read it
@@ -156,7 +155,7 @@ it in between. Otherwise composers store posts that nobody else can read.
 | 4. Declare and use the release | 2 and 3. The tests in another space follow change 2 of plan 2, the embedded ones change 1 of plan 12 | +1,300, −250 | The setting `release_by_gesture`: `server/src/directory/create.rs`, `server/src/launch.rs`, `workloads/chat-extensions/tests.rs`, `client/test/chat-extensions/` | `server/tests/gesture_delivery.rs`, `compiler/tests/lowering.rs`: each row under [Risks](#risks), with `push`, with evidence, and with the control and its list in the same space, in another space and on another server. In the last two, the page embeds the control of the other pattern | "Post" publishes a private draft with one press |
 | 5. Use provenance, and remove rules 1 and 2 | 1, 4, change 2 of plan 14, and in this order changes 1 and 2 of plan 4 and change 5 of plan 2. Change 3 of plan 4 follows | +670, −900 | What applies rules 1 and 2 (see [Today](#today)), and `drawn_properties`. `TextEditor` stays only to restore the cursor and the edit | With two people, in `server/tests/engine_verb_routing.rs`, `exec/tests/execution/row_events.rs` and `session_draft.rs`: private text in `cf-select`, `cf-textarea` and a chart; the same text passed by a click into an open field, which the other person cannot read; Ben's text in a field, whose argument names Ben if Ana sends it unedited, and nobody if Ana edits it; a button that exists only if a private value is true; an agent that sends `typed` | Private text is no longer blank in a menu, a form or a chart |
 | 6. Remove the page analysis | 5 | +60, −4,000 | `across/page.rs` with `Inputs`, `exec/tests/call_pages.rs`, `Given` and `Reads` in `event/calls.rs`. Change 4 of plan 2 has removed `returned` and `holds` there | The existing calls into another space give the same readers | nothing |
-| 7. Guest frames | 5 | +400, −450 | `Guest::can_write` and the `RULING-PENDING(LABEL-92)` of `GuestRow` in `prediction.rs`, `client/src/trusted/guest.ts`, `guest_can_write`, `Public` | `guest.test.ts`. `t-client-16.browser.test.ts` with a private input that comes back in an event, and with a host name that is not looked up | Games and charts show their own data |
+| 7. Guest frames | 5 | +400, −450 | `Guest::can_write` and the `RULING-PENDING(LABEL-92)` of `GuestRow` in `prediction.rs`, `client/src/trusted/guest.ts`, `guest_can_write`, `Public` | `guest.test.ts`. `t-client-16.browser.test.ts` with a private input that comes back in an event, and in Chrome with a host name that is not looked up | Games and charts show their own data |
 | 8. A release through a call | Later. 4, 6, change 4a of plan 5 | +300, −20 | The refusal of a reviewed call into another space (`plain` in `outgoing`) | As 4, with a verb of another instance | "Post" works from a separate composer |
 
 Change 5 comes late in the whole sequence. Before change 5 of plan 2, which
@@ -177,7 +176,7 @@ plan 5 lands first, `exec_core.rs` drops out.
    event that names a delivery and an atom from before a restart gets the reason
    "The page changed while you pressed". The server decodes and logs provenance,
    with a class for each value, and does not use it yet.
-2. **The kernel's release.** `release_by_press` and `may_lift`, with the rule of
+2. **The kernel's release.** `release` and `may_lift`, with the rule of
    specs#157 for several alternatives. No caller.
 3. **A press counts only if the person could see it.**
    `client/src/render/review-press.ts` tests every trusted control at pointer
@@ -224,10 +223,10 @@ plan 5 lands first, `exec_core.rs` drops out.
    displayed value or typed input, which the verifier checks too. _Evidence:_
    the audience joins the bindings of `discloses_digest`, and `signed_slice`
    compares it. _Server:_ in `prepare`, after `captures` replace the arguments,
-   apply `release_by_press` to each disclosed argument, and to `trigger` if each
-   of its clauses is a clause of a disclosed value. All other reads keep their
-   labels, and the ordinary write check follows. The browser predicts with the
-   same function. In `cf test`, `.presses()` releases and `.sends()` does not.
+   apply `release` to each disclosed argument, and to `trigger` if each of its
+   clauses is a clause of a disclosed value. All other reads keep their labels,
+   and the ordinary write check follows. The browser predicts with the same
+   function. In `cf test`, `.presses()` releases and `.sends()` does not.
    _Converted:_ the composers under `patterns/`,
    `patterns/examples/cfc-staged-publish` and
    `docs/common/patterns/compiled.md`.
@@ -258,19 +257,29 @@ plan 5 lands first, `exec_core.rs` drops out.
    that the values have. `receivers` stays: it finds the target of a call.
 7. **Guest frames.** The host keeps one label per frame (CLIENT-75, LABEL-107),
    and the core uses it for everything from the frame. _Then_, in a separate
-   commit, give frames labeled data. Rule 3 also prevents a leak that labels do
-   not repair: a guest can make the browser look up a host name that it chose
-   (module 09, "Open questions"). For Chrome, that section names the header
-   `Connection-Allowlist`. Nothing sends it yet, and this plan has not verified
-   it. The commit adds it to `/.guest`, and waits if the test finds a lookup.
-   WebKit has nothing equivalent. The page tells the core whether lookups are
-   blocked. If not, `Target::default()` keeps rule 3 for the holes of a frame.
+   commit, give frames labeled data in every browser, and send the response
+   header `Connection-Allowlist: ()` with `/.guest`. The header closes the one
+   way out that is left in Chrome: a guest can make the browser look up a host
+   name that it chose (module 09, "Open questions"). Chrome has it since version
+   152, according to its announcement. The test in Chrome shows whether it works
+   for a `srcdoc` frame inside the holder. WebKit has nothing equivalent, so
+   there this way stays open until change 9.
 8. **Later: a release through a call.** When a pattern has a separate composer
    that needs it. If `post` passes the text to a verb of another instance, the
    parameter of the verb carries `ReleasedByAction`, and the audience is the
    members of that instance's space. The release happens before `outgoing` packs
    the argument, so no evidence travels, and the called pattern checks its own
    fields.
+9. **Later: no lookup in WebKit.** Two ways are known there: an element `<link
+   rel="preconnect">`, and a press on a link with `target="_blank"`. The host
+   already begins the guest's script with a statement of its own, which removes
+   WebRTC. The same statement could refuse to create `link`, and links and
+   frames that lead outside, also through text that is parsed as HTML
+   (`require-trusted-types-for 'script'`, if the WebKit in use enforces it). A
+   guest draws on a canvas and needs none of them. Nobody has tested this. Try
+   to get around it from a guest before it lands. If that works, the alternative
+   is a guest that runs in a worker with an `OffscreenCanvas` and has no
+   document.
 
 ## Stored data and running clients
 
@@ -293,6 +302,7 @@ plan 5 lands first, `exec_core.rs` drops out.
 | Attack or failure | What happens |
 | --- | --- |
 | A control says "Next" and releases a note | The person sees the note in the control, and the press releases it. The words on a control are the pattern's (open problem in specs#158, §14.3.13) |
+| A hostile guest looks up `<private number>.example.com` | Chrome refuses it after change 7. In Safari it works, and tells small amounts to whoever serves the name, until change 9 |
 | The control releases something else than it shows | Not possible: the argument is the displayed column, read by the server. An argument from an enclosing row that is not displayed keeps its label |
 | A "Like" button exists only if a private value is true, and does not show the value | `trigger` keeps its limits, and so does what the press writes |
 | A hidden value chooses which text or which of two controls is shown | A press can reveal it if a disclosed value has the same limits: one bit for a choice of control, more if the text holds invisible characters. Open in the specification |

@@ -11,8 +11,8 @@ shown to them. This carries out statements 1 to 4 of the guide.
   its limits (statement 3). If not, leave out change 5.
 - What decides _whether_ or _where_ something is written must be readable by the
   readers of the field (statement 2). If not, its label has to change.
-- Only for 3b: an answer about membership from another server holds for one day.
-  If not, data of a space there is unavailable within seconds of an outage.
+- Decided by the owner, for 3b: an answer about membership from another server
+  holds for one day.
 
 ## Today
 

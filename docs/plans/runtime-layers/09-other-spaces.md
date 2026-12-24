@@ -6,18 +6,27 @@ commits by itself, and a server can be away; nothing else differs. This carries
 out statements 4, 8, 11 and 12 of the guide for every connected server. The last
 section says what is missing to connect servers that do not know each other.
 
+**Decided by the owner:**
+
+- **Every server is a peer. A server that a person opens may speak for them, in
+  their own role, at any other server.** Labels hold only on a server that
+  respects them. So its operator, or somebody who broke into it, can read what
+  the person can read in the spaces that a statement names.
+- An answer from a server that is down counts for one day.
+
 **Assumes:**
 
-- **A server that a person opens may speak for them, in their own role, at any
-  other server.** Labels hold only on a server that respects them. So its
-  operator, or somebody who broke into it, can read what the person can read
-  elsewhere. "The decision about servers" shows the alternative.
-- One rule for time: an answer from a server counts for one day, and what a
-  person signed counts as long as their sign-in (30 days,
-  `session/chain.rs:44`). With shorter times, rules stop sooner.
+- What a person signed counts as long as their sign-in, 30 days
+  (`session/chain.rs:44`), and opening a page starts them again. So a rule that
+  reads another server stops when its creator opens no page for 30 days, and
+  then waits for a sign-in. The owner said that automated work should not have
+  to wait for that. The alternative is no end date at the server that holds the
+  person's Home, and a list there on which the person ends it. Then change 9
+  stores a statement without `until_ms` for that server only.
 - The calling space commits first, and a refusal by the other space does not
-  take back the rest. Otherwise change 2 stores the caller's writes with the
-  calls, and a server that is away also blocks the person's own list.
+  take back the rest. The pattern gets the outcome as a value and decides what
+  its list shows. Otherwise change 2 stores the caller's writes with the calls,
+  and a server that is away also blocks the person's own list.
 
 ## Today
 
@@ -124,21 +133,10 @@ fn admits_server(server: &MlDsa65Did) -> bool;
 This is the decision about a whole server (statement 4 of the guide). It is
 asked before a value is sent to any server and before a call from one is run,
 also for servers of the same operator. Nodes of one deployment have one key and
-are one server. No other code compares servers. **The default answer is yes,**
-unless the operator blocked the server.
+are one server. No other code compares servers. The answer is yes, unless the
+operator blocked the server.
 
-**The alternative: values that not everybody may read go only to servers that
-the deployment, or the person, named.** The function then also needs the label
-and the person. It asks the kernel whether everybody may read the label
-(`is_public`, `kernel/src/dictionary.rs:321`), and looks in the configuration
-and in a list of the person. Change 6 grows by that list and a page (+250). On a
-friend's page, the bakery's private list reads "The bakery does not send this to
-friend.example", with a link to the bakery's own page. Ana allows it there once,
-with a press that the friend's page cannot make. Rules and agents wait for the
-same press. This stops a server that nobody named, but not a named one that
-somebody broke into. People have to judge a server by its name.
-
-**What limits the damage in both cases:**
+**What limits the damage:**
 
 - The statement names both servers and one space. So a server that kept Ana's
   statements reaches only the spaces that Ana used through it. The client signs

@@ -15,7 +15,7 @@ address next to the link. Two rules cover every channel:
 **Assumes** (what changes otherwise is under [Other answers](#other-answers)):
 
 - A link with an address that is not for everyone opens with one click if the
-  page shows the address.
+  page shows the address (decided by the owner).
 - Following a link also releases that this link was there. A pattern can choose
   from private data which of many prepared links it draws, and a click tells the
   site which one: at most log2 of the number of links that it could have drawn,

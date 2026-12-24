@@ -7,12 +7,11 @@ the [guide](../../development/runtime-layers.md) and "What a refusal may say".
 
 **Assumes:**
 
-- A list with a row whose existence the person may not know, and without `skip`,
-  shows one line "Not shown to you" in the place of the list. If the row is to
-  be left out silently, change 6 changes the scan and not the page. A pattern
-  that keeps such rows in a shared list has to declare `skip`. Otherwise one
-  member's private row blanks the list for the others, and `cf test` says so
-  (plan 13).
+- Decided by the owner, as the easiest form that says what happened: a list with
+  a row whose existence the person may not know, and without `skip`, shows one
+  line "Not shown to you" in the place of the list. A pattern that keeps such
+  rows in a shared list has to declare `skip`. Otherwise one member's private
+  row blanks the list for the others, and `cf test` says so (plan 13).
 - A missing role is a reason of its own. If not, `Role` becomes a case of
   `Label`, and only the names change.
 

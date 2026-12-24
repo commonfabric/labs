@@ -6,16 +6,17 @@ names the change that helps. A row that is declared private stays private, also
 if the author forgets to label the text on its way there. This carries out
 statements 2, 3 and 11 of the guide and its row "Engine and compiler".
 
-**Assumes:**
+**Decided by the owner:**
 
-- The compiler refuses a write only if every path is refused for every person,
-  and otherwise gives a notice. _If not:_ the notices of changes 2 and 3 become
-  errors where the declaration alone decides.
-- `cf test` reports a gap and does not fail. _If not:_ change 5 fails the test.
+- A pattern that might show somebody a value which they may not read compiles.
+  The compiler refuses a write only if every path is refused for every person.
+  It reports what it can see without a refusal, and `cf test` finds the rest.
+  Neither fails.
 - Without a declaration, the place of a list says "Not shown to you" (plan 1).
-  One word on the collection leaves rows out. _If rows are left out without it:_
-  the compiler sets `allow_skip` where readers depend on the row, and the notice
-  of change 3 goes. _If the place hints at such a row:_ CFC must allow it.
+  One word on the collection leaves rows out, and every message asks the author
+  to add it.
+- Home is private by convention, so rows that a Home stored before change 1 need
+  no new label.
 
 ## Today
 
@@ -52,7 +53,10 @@ Only the owner can read a Home today, also through their devices and agents.
 `SpaceInstance::check` (`exec/src/space_instance/verbs.rs:269`) lets nobody else
 read or write, a Home has no invitations (`invitations.rs:77`), and a sender
 reads only the answers to their own events. So Home leaks nothing now. Plan 10
-removes this test, and changes 1 and 1b have to land before it does.
+removes this test, and change 1 has to land before it does. By convention a Home
+gets no second reader. An owner who invites one all the same is told that this
+person can read everything already there, and that includes older rows of these
+lists.
 
 **`cf test`** can act as several people, but 56 of 140 test files use one. At
 the end `check_styles` (`workloads/src/pattern_test/controls.rs:628`) renders
@@ -112,12 +116,6 @@ An ordinary pattern needs only these declarations:
    `home/home.test.tsx`: a visitor gets no `agentRuns`. _Person:_ a private
    review is private. +190 −40. Depends on nothing.
 
-   **1b. Rows that are already stored.** If only one person could ever write in
-   a space, as in every Home, the step that installs the changed plan joins the
-   declaration, resolved for this person, into the rows of these collections
-   (`Classes::restrict`, `exec/src/upgrade/labels.rs:144`). _Tests_ in
-   `exec/tests/`: a second member cannot read an old journal entry; with two
-   writers, rows stay as they are. +150. After 1.
 2. **One text for each refusal.** A new `compiler/src/advice.rs` takes the
    place, the source of the value and the kernel's answer, and returns the
    sentence and the fix. `flow.rs`, `explanation/diagnostics.rs` and change 5
@@ -179,11 +177,27 @@ An ordinary pattern needs only these declarations:
    says "does not get the data out", not "does not compile". +90 −120. After 1
    and 3: until 1 is deployed, a pattern without those labels shows every member
    every row.
+8. **The compiler says what it can see.** `cf check` gives the first kind of
+   note of change 5 without a test, where the declarations alone decide. The
+   explanation of the compiler (`explanation.rs`) follows writes today. It also
+   follows what each place of a view reads: a field or a collection whose
+   declared readers are fewer than the readers of the instance, in a place
+   without a branch for `isRefused` and, for a list, without `AllowListingSkip`.
+   It says who may see less, and names the word to add: "Whoever did not write
+   `price` sees 'Not shown to you' at main.tsx:96." For a control whose handler
+   writes shared rows it says that a reader sees it without effect, unless the
+   place depends on `myRole()`. `cf test` leaves out what `cf check` has said.
+   _Tests:_ `compiler/tests/advice.rs`: one note for each cause, none for a
+   pattern without declared readers, none where a value comes from another
+   instance, because the compiler does not know its label. _Person:_ the author
+   sees most gaps while writing. +350. After 2.
 
 ## Stored data and running clients
 
-Change 1b covers Home. In a space with several writers old rows keep their
-labels, since nothing tells who typed them. The plan format and the wire stay.
+Rows stored before change 1 keep their labels, since nothing tells who typed
+them. An update writes no declaration into stored rows. Declarations that do not
+name the acting person are joined at each read. The plan format and the wire
+stay.
 
 ## Cost
 

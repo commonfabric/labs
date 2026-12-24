@@ -1,20 +1,21 @@
 # A person approves an act on the control of the pattern that the act belongs to
 
-An agent prepares an act where it belongs, for example an order in the bakery's
-pattern. Home says "Your agent asks", gives the reason, and leads to the
-bakery's own card "2 rye loaves" with its own button "Order". One press places
-the order. No JSON and no second question. Until plan 12 opens parts of other
-spaces in a page, Home shows a link in place of the card. This carries out
+If Ana told her agent to order two loaves, the agent orders them (plan 8, change
+9). This plan is about acts that nobody asked for, or whose author wants a
+press. The agent prepares such an act where it belongs, for example an order in
+the bakery's pattern. Home says "Your agent asks", gives the reason, and leads
+to the bakery's own card "2 rye loaves" with its own button "Order". One press
+places the order. No JSON and no second question. Until plan 12 opens parts of
+other spaces in a page, Home shows a link in place of the card. This carries out
 statements 6, 8, 9 and 12 of the guide.
 
-**Assumes:**
+**Decided by the owner:** Ana approves an act on the act's own control. The
+proposals pattern goes away.
 
-- An act that needs a press is prepared by an ordinary verb of its pattern. If
-  an agent must be able to propose any verb with any values, the compiler needs
-  a new kind of export: a view of a verb with given arguments. Changes 3 to 6
-  stay as they are.
-- A declared control in a pattern's own template is a trusted surface without an
-  endorsement (plan 3 has the same assumption).
+**Assumes:** such an act is prepared by an ordinary verb of its pattern. If an
+agent must be able to propose any verb with any values, the compiler needs a new
+kind of export: a view of a verb with given arguments. Changes 3 to 6 stay as
+they are.
 
 ## Today
 
@@ -69,16 +70,17 @@ Order: shows kind and count
 **Preparing shows nothing to anybody new and needs no press,** because each
 prepared value keeps the limits of what the agent read. Members of the bakery
 see that a card exists and when it was made, not its values. The field that
-receives the order is declared with `ReleasedByAction` (plan 3), so only the
-press gives them the values. Before events carry labels, the server puts the
-read bound of the harness's session on every argument (`write_bound` in
-`server/src/session/chain.rs`, IDENT-26). That is not enough here: an agent that
-read only the bakery's space adds no limit (plan 2, change 2). So the prepared
-fields of `Order` declare `Confidential<T, User>`. Plan 13, change 1 binds them
-to the person for whom the agent stored them, whatever the agent read. Without
-that declaration the members of the bakery read a prepared value before the
-press. A pattern whose control discloses stored values, such as a mail pattern
-with drafts, already has what an agent needs to prepare.
+receives the order is declared with `ReleasedByAction` (plan 3), so they get the
+values only by the press, or by a statement of the agent for a command. Before
+events carry labels, the server puts the read bound of the harness's session on
+every argument (`write_bound` in `server/src/session/chain.rs`, IDENT-26). That
+is not enough here: an agent that read only the bakery's space adds no limit
+(plan 2, change 2). So the prepared fields of `Order` declare `Confidential<T,
+User>`. Plan 13, change 1 binds them to the person for whom the agent stored
+them, whatever the agent read. Without that declaration the members of the
+bakery read a prepared value before the press. A pattern whose control discloses
+stored values, such as a mail pattern with drafts, already has what an agent
+needs to prepare.
 
 **A question is a reference with a reason.** The contract, in
 `patterns/system/home/asks.tsx`:
@@ -167,11 +169,12 @@ it cannot be reached. The other questions work.
    from this asker". Give `patterns/examples/` one pattern that prepares and
    confirms.
 2. **The harness asks.** A tool `fabric_ask` takes an instance and a reason. A
-   call to a verb with `needs_person` returns the class `evidence` and says:
-   prepare the act with another verb of the pattern, then ask. `asks.rs`
-   replaces `proposals.rs`. `done` gives the instance as the result, and a
-   question that is gone before gives `declined`. The branch for `propose` in
-   the recovery in `events.rs` goes.
+   call to a verb whose fields ask for evidence returns the class `evidence` if
+   it has none, and says: state the person's words if they asked for this.
+   Otherwise, or if the author wants a press, prepare the act with another verb
+   of the pattern, then ask. `asks.rs` replaces `proposals.rs`. `done` gives the
+   instance as the result, and a question that is gone before gives `declined`.
+   The branch for `propose` in the recovery in `events.rs` goes.
 3. **Remove the proposals pattern.** Delete `patterns/system/proposals/`,
    `proposals.ts` and the rows (3) of the table under [Today](#today), except
    `Supplied::contains` for the queue. `EndorsedSurface` loses its view.
@@ -207,14 +210,14 @@ it cannot be reached. The other questions work.
 | An outer pattern covers or restyles the card | Plan 3's change that a press counts only if the person could see the control. It lands before plan 12, change 1 |
 | An agent or a pattern fills Home with questions, or with references to a server of its choice | The newest 20 and a count; "Dismiss all from this asker". That server learns when Home is open, as with every reference |
 | An agent drives a browser in which the person is signed in | The press looks like the person's. A browser that an agent drives must open the fabric with a session that acts for the person. Test it in `runtime/agent-browsing/` |
-| A pattern offers no way to prepare | An act whose field declares no press needs no question: the agent does it under its delegation (most deletions and settings). Where the control takes typed input, or the act is a verb of the space instance (invite a person, change a role, delete a space), the agent gives a link and the person fills in the values. Sharing with a new person is the common case. It is decided with the first assumption |
+| A pattern offers no way to prepare | An act that needs no evidence needs no question: the agent does it under its delegation (most deletions and settings). Where the control takes typed input, or the act is a verb of the space instance (invite a person, change a role, delete a space), the agent gives a link and the person fills in the values |
 
 ## Specification
 
-- Remove EFFECT-54, T-EFFECT-18 and the text on tag 9 in READ-4. READ-19:
-  `needs_person` says that the verb needs a press. TOOL-19 and T-TOOL-14: the
-  harness asks and follows the instance. CLIENT gets a requirement for
-  `cf-author`: it draws only what the label says.
-- EFFECT-45 becomes: "Where a field asks for a press, an agent prepares the act
-  in the pattern and asks its person with a reference to it. The person's press
-  on that pattern's control commits it."
+- Remove EFFECT-54, T-EFFECT-18 and the text on tag 9 in READ-4. READ-19: the
+  description says which evidence a verb accepts (plan 8, change 9). TOOL-19 and
+  T-TOOL-14: the harness asks and follows the instance. CLIENT gets a
+  requirement for `cf-author`: it draws only what the label says.
+- EFFECT-45 becomes: "Where an act needs evidence and the person has not asked
+  for it, an agent prepares the act in the pattern and asks its person with a
+  reference to it. The person's press on that pattern's control commits it."

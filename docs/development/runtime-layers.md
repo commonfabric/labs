@@ -9,9 +9,9 @@ server, an agent or one particular pattern.
 The Contextual Flow Control (CFC) specification defines what labels mean. This
 document says where in the runtime each question is decided. The code does not
 follow it everywhere yet. [Bring the runtime in line with its
-layers](../plans/runtime-layers/README.md) lists the known differences and the order in
-which to repair them. Do not implement one statement of this document alone if
-the plan lists a step before it. Where a runtime specification under
+layers](../plans/runtime-layers/README.md) lists the known differences and the
+order in which to repair them. Do not implement one statement of this document
+alone if the plan lists a step before it. Where a runtime specification under
 `docs/specs/` disagrees with this document, the specification needs the fix.
 
 ## What protects people
@@ -24,7 +24,8 @@ the results. Two mechanisms make that safe:
 - **Trusted UI.** A pattern declares what a control does, which values it
   releases and to whom. When a person presses the control, the runtime records
   what they saw and what they did. The record is evidence that they meant it.
-  Trusted UI is about acts. It does not limit what a component may draw.
+  Words with which the person asked for the act are evidence too. Trusted UI is
+  about acts. It does not limit what a component may draw.
 
 Nothing else protects people from programs. Where a check uses neither a label
 nor such evidence, it is one of the supporting checks listed under [The
@@ -89,15 +90,17 @@ These checks protect people. The list is complete.
    was shown a page may run its handlers, unless the author declares a role for
    the handler. Writing a `PerSession` value needs no role, and writing one's
    own `PerUser` value needs only the role `reader`.
-4. **Did a person do this.** The record of a press names the instance and the
-   version of the plan, and matches what the control displayed. A press on a
-   control that was covered or invisible gives no record. The record authorizes
-   one act, once.
+4. **Did a person ask for this.** The record of a press names the instance and
+   the version of the plan, and matches what the control displayed. A press on a
+   control that was covered or invisible gives no record. For an agent, the
+   record names the act and the words that asked for it (statement 9). A record
+   authorizes one act, once.
 5. **Is there another way out.** Untrusted code runs where it can send nothing
    except through checks 2 and 3. The plan verifier, the sandbox of a guest
    frame or a tool, and the rule that images come from stored files belong here.
    An address that a page loads or that a person follows is a send to that
-   address.
+   address. Where a browser cannot close a way out, that is an open problem with
+   a repair of its own, and no reason to withhold data from a component.
 
 These are not in the list: whether an operation crosses a space or a server, who
 drew a control, a list of allowed plans, a pattern's name, and whether the
@@ -144,9 +147,10 @@ servers. If a format has no place for the label, add the place.
   of an event argument, as they were delivered to it. The server decides who
   wrote the argument and whether a person pressed. A session that states fewer
   limits gains only what its person could do by typing the value again. The
-  session of an agent states the limits of the whole conversation. What a guest
-  frame or a tool returns has the limits of everything that it was given, no
-  author and no press.
+  session of an agent states the limits of the whole conversation, except for a
+  value that the agent releases (statement 9). What a guest frame or a tool
+  returns has the limits of everything that it was given, no author and no
+  press.
 - *Text that a person types* is written by that person and has no limit of its
   own. It takes the limit of the field that stores it. If that limit names "the
   person who stores it", the person is fixed at that moment, and does not become
@@ -174,7 +178,9 @@ may not read, unless a declared release covers it.
   they read. An answer from another server holds for a stated time. Without a
   valid answer the value is unavailable, never readable. A space has no other
   meaning for privacy. `owner` is a role like the others: a declaration can ask
-  for it, and it gives no right over data that no declaration states.
+  for it, and it gives no right over data that no declaration states. Patterns
+  manage who belongs to a space, usually the pattern at its root. The runtime
+  stores the entries and has no rule of its own about them.
 - *Servers* are peers. The same program, people and labels give the same result
   within one instance, between two spaces and between two servers. Distance can
   add waiting and "unavailable". Whether to connect to a server is decided for
@@ -182,6 +188,9 @@ may not read, unless a declared release covers it.
   Nothing else distinguishes servers.
 - *`PerUser` and `PerSession`* give each person or each tab a value of their
   own. They make nothing private. Private data is private because of its label.
+- *Home*, the space of a person's identity, has one reader by convention. Its
+  pattern offers no way to add another, and what a person shares goes into a
+  space of its own. The runtime has no case for it.
 
 ### People and evidence
 
@@ -237,9 +246,9 @@ No code upstream removes evidence because somebody could misread it.
 which person is acting. An agent acts for a person, with that person's access as
 the delegation narrows it. There is one difference: its events carry no press,
 and what they write is marked as written for the person. Two things refuse such
-an event: a field that declares that it needs a press, and an act named in
-statement 9 without the evidence that it accepts. Every other control, for
-example "Archive", works for the agent as in the person's own session.
+an event: a field whose declaration asks for a press by name, and an act of
+statement 9 that nobody asked for. Every other control, for example "Archive",
+works for the agent as in the person's own session.
 
 An event that nobody sent, such as one from a rule or a clock, carries no press
 either and names no author. It runs with the access of the person who created
@@ -247,18 +256,37 @@ the instance, and for a value that each person has of their own, of that person.
 A run of an agent has the access of the person whose event led to it.
 
 **9. Ask a person only what they can judge, once, and only where it matters.**
-Work inside the fabric that shows nothing to anybody new needs no permission. An
-act needs evidence that names it if it changes something outside, releases a
-value, gives a person access or takes it from them, deletes a space, or leaves a
-standing instruction. The evidence is a press on a control that shows the act,
-or a standing instruction that they gave and can take back. It can name a later
-time, as "Send tomorrow at nine" does. A command that the person typed is enough
-for a change outside. If the act releases a value, or gives or takes access, the
-agent prepares it and the person presses once, because typed words do not show
-which person, space or text is meant. Leaving a space takes access away, so it
-is such an act. Installing a pattern, following its updates, joining, and
-withdrawing an invitation are not such acts. A question that shows an identifier
-or JSON is not evidence of anything.
+Work inside the fabric that shows nothing to anybody new needs no permission.
+Some acts need evidence that the person means them: an act that changes
+something outside, releases a value, gives somebody else access or takes it from
+them, deletes a space, or leaves a standing instruction. For each of them, one
+of these is enough:
+
+- *A press* on a control that shows the act. It can name a later time, as "Send
+  tomorrow at nine" does.
+- *A command*: the person's own words that ask for the act, typed or confirmed
+  with a press. "Mail Bob my note about Dana" is enough to send the note. The
+  agent decides which act the words ask for. It states the act and the words,
+  and the runtime records both, so that the person can see why it happened.
+- *A standing instruction* that the person gave and can take back.
+
+If none of them asks for the act, the agent prepares it and the person presses
+once. Evidence for one act covers no other act. A question that shows an
+identifier or JSON is not evidence of anything.
+
+The runtime believes what an agent's session states about the words, because the
+person chose the program when they signed its delegation. This is weaker than a
+press: a text that the agent read can mislead it. For now an agent may also
+release a value that it read if it states the reason. An agent that `agent()`
+starts states only a command that its harness verified.
+
+How strong the evidence has to be belongs to the kind of act. It stands in one
+place, and is the same for every pattern, component and agent. Later the person
+decides it for each kind of act. Do not add a rule for one act anywhere else.
+
+Every other act needs none, because whoever may call it may do it. This includes
+joining and leaving a space, withdrawing an invitation, installing a pattern and
+following its updates.
 
 ### The system
 
@@ -323,7 +351,8 @@ These thoughts usually come before a restriction that has to be removed later.
   if its readers may not read what decided about it. A private value elsewhere
   in the same event does not matter.
 - **"An agent is asking, not the person."** The agent has the access that the
-  person gave it, and what it writes says so. Only a press is missing.
+  person gave it, and what it writes says so. For most acts nothing is missing.
+  For the rest, the person's words are enough.
 - **"The text could be an instruction to an agent."** The harness gives text its
   role from the label. Text without the evidence for a command is data.
 - **"Nobody reviewed this pattern, and it declares its own trusted control."**
@@ -364,7 +393,7 @@ choice between mechanisms.
      space? If not, leave it out.
    - *Own session.* Would you refuse the same act if the person did it in their
      own session? If not, do not refuse it for their agent, tab or device. The
-     exception is an act that asks for a press.
+     exception is an act that needs evidence.
    - *Any other.* Does the rule still make sense with another pattern,
      component, consumer or service? If it names one, it is in the wrong layer.
    - *Remove it.* Without this check, who reads a value that its label forbids?
@@ -400,7 +429,7 @@ choice between mechanisms.
     instances in one space, between two spaces, and between two servers. Write
     it once, with the place as a parameter. The result is the same, except that
     a part that cannot be reached reads "unavailable". Add a run in which an
-    agent acts for the person, where the act asks for no press.
+    agent acts for the person.
 11. **Say in the description** which layer owns the question, which refusals the
     change adds and removes, and what a person notices.
 
@@ -430,7 +459,9 @@ choice between mechanisms.
 | Limit cost or load | A stated limit in infrastructure | Anything that says "policy" |
 | Make something work on another server | Infrastructure that passes it along | A rule about what may cross |
 | Show another pattern inside yours | A reference in the template | A separate mount with rules of its own |
-| Ask a person to approve something | The pattern that the act belongs to, with a trusted control that shows the finished act. An agent prepares the act there and gives its person a reference | The shell, a permission prompt, a list of proposals |
+| Ask a person to approve something that they did not ask for | The pattern that the act belongs to, with a trusted control that shows the finished act. An agent prepares the act there and gives its person a reference | The shell, a permission prompt, a list of proposals |
+| Say who belongs to a space, and in which role | The pattern at the root of the space, with the verbs of the space | A dialog in the shell, a rule in the runtime |
+| Ask for more evidence before some kind of act | The one place that states what each kind of act needs | A handler, a component, the harness |
 | Decide who reads a pattern's source | The label on the source, as for any value | The kind of session, a review step |
 | Tell an author about a mistake early | The compiler, with the kernel's own decision and the source line | A rule that only the compiler has |
 | Hide that something exists | The label on its existence, and the reason "not found" | A different error for each case |

@@ -3,17 +3,22 @@
 Whether an invitation link works, whether a page says "Ada's agent wrote this",
 and whether one bad entry hides a whole list no longer depend on a file of the
 server's operator. The source of a pattern has a label, as other data has: an
-agent can repair a pattern after it read private data, and the person decides
-once who gets the result. A restored space keeps its authors. This carries out
-statements 2 to 6, 8, 10 and 12 of the guide.
+agent can repair a pattern after it read private data, and either states why the
+others may have the result, or leaves it for its person to decide. A restored
+space keeps its authors. This carries out statements 2 to 6, 8, 10 and 12 of the
+guide.
+
+**Decided by the owner:** the eight rulings on pattern source of 2026-12-22.
+Changes 7 to 10 carry them out. They ask for one press for source stored before
+labels. After an agent had read something private they ask for one press too,
+and the ruling of 2026-12-24 lets the agent state a release instead (plan 8,
+change 9).
 
 **Assumes:**
 
 - Anyone with a link may join once, until the link expires (SHARE-4). If not,
   change 5 leaves `invitation_by_secret` out, and the shell stops offering it.
-- The eight rulings on pattern source of 2026-12-22 hold. Changes 7 to 10 carry
-  them out. They ask for one press for source stored before labels, and one if
-  an agent had read something private.
+
 
 ## Today
 
@@ -86,13 +91,16 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    open invitation could add, satisfies the label. Rows then need no label from
    the plan. The plan's label is joined to what the pattern sends to a service,
    to another space, and to a person who may send but not read.
-4. **Otherwise it is a draft** that only its author sees and can run. A trusted
-   control says "Update for Family? Your agent read your calendar." One press by
-   the person whose data it was releases that revision and installs it. The
-   changes to the source can be opened there. A release for everyone shows them.
+4. **Otherwise the agent states a release, or it is a draft.** With a release
+   and its reason (plan 8, change 9) the revision loses the limits that the
+   agent's person may lift, and is installed at once. Without one only its
+   author sees and can run it. A trusted control says "Update for Family? Your
+   agent read your calendar." One press by the person whose data it was releases
+   that revision and installs it. The changes to the source can be opened there.
+   A release for everyone shows them.
 5. **Adding a person:** in a space with one reader, a narrower revision is
    installed at once. The control that invites somebody names it, and the same
-   press releases it. Otherwise the invitation is refused.
+   press or statement releases it. Otherwise the invitation is refused.
 6. **A release for members of a space** has that space's label. A space with
    other readers does not install it, and the page says why. A fork keeps the
    label of its original, so the same rules apply to it.
@@ -189,10 +197,13 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    (`directory/branch.rs`) and the control, a declared release (plan 3, change
    4). The press binds the digest of the source, the revision it replaces and
    the readers. What the agent read comes from the harness's record of the run.
-   The person's clause for an agent without a limit starts here. _Tests:_
-   `branch.rs`, `runtime/shell`: the press installs for all; after a change of
-   source or readers it asks again; another owner, an agent and Ben neither see
-   nor release the draft. _A person notices:_ the question. +700 −100.
+   A release that the agent states takes the place of the press. The person's
+   clause for an agent without a limit starts here. _Tests:_ `branch.rs`,
+   `runtime/shell`: the press installs for all; after a change of source or
+   readers it asks again; another owner, their agent and Ben neither see nor
+   release the draft; an agent that states its reason installs without a
+   question, and the reason stands beside the revision in the history. _A person
+   notices:_ the question. +700 −100.
 10. **Adding people, publishing, following.** Items 5 and 6. The signed act of
     plan 10 carries the revisions that it releases. `follow/exchange.rs` asks
     `readable_revision`. _Tests:_ `space_admin_wire.rs`, `exec/tests/follow/`:
@@ -214,7 +225,8 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
 **Order.** 1 to 5, 7, 11 and the first part of 6 need nothing and can run at the
 same time; 7 follows labs#11075. The second part of 6 needs plan 7, change 3. 8
 needs 7, `Space(S)` of plan 2, change 1 of plan 3, changes 1 and 2 of plan 8,
-and the CFC text. 9 needs 8. 10 needs 9 and plan 10, change 2.
+and the CFC text. 9 needs 8 and plan 8, change 9. 10 needs 9 and plan 10, change
+2.
 
 ## Stored data and running clients
 
@@ -234,8 +246,9 @@ load a room with 200 lineages, and to save in a space with 1,000 members.
   its test with two worlds.
 - **Equal text with two labels.** A cache by hash must not answer for a revision
   that the viewer may not read. The server calls `readable_revision` first.
-- **An agent that states no limit** needs a press in a shared space from change
-  9 on. The harness and `cf` state the space as the limit for work in it.
+- **An agent that states no limit** needs a press or a statement in a shared
+  space from change 9 on. The harness and `cf` state the space as the limit for
+  work in it.
 
 ## Specification
 
