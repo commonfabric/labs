@@ -550,9 +550,9 @@ impl Demand {
                     .then_some(hash)
             }))?
         };
-        // Only the server can resolve a wish that the page leaves to a part, and
-        // in a directory only it has the plan of an instance that a reference
-        // names. Only the browser has the fields that a part keeps.
+        // Only the server can resolve a wish that the page leaves to a part, or
+        // has the plan of an instance that a reference names. Only the browser
+        // has the fields that a part keeps.
         let parts = || children_plans.iter().chain(&providers);
         let keeps_field = |hash: &PlanHash| {
             let asset = &assets.entries[hash];
@@ -572,7 +572,9 @@ impl Demand {
         let looks_up_in_parts =
             page.is_some_and(|page| !page.lookups.is_empty()) || parts().any(looks_up);
         let keeps_field = page.is_some_and(|page| page.keep_field) || parts().any(keeps_field);
-        let shows_members = directory
+        // `DeliveryKind::select` keeps a page that shows instances here only
+        // if it has a text editor.
+        let shows_members = !plan.interface.text_editors.is_empty()
             && (shows_members(plan)
                 || parts().any(|hash| shows_members(&assets.entries[hash].installed.verified())));
         let project_children = !member_interfaces.is_empty() && checked_destinations(plan)

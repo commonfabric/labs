@@ -437,24 +437,31 @@ impl Pair {
         call(&mut self.owner, &add, args, 50).await;
     }
 
-    /// Creates the home of `client` on the consumer, whose root is a profile.
-    /// Its events use the identifiers from `n` to `n + 3`.
-    async fn install_own(&self, client: &mut Client, n: u8) -> Installed {
+    /// Creates a space on the consumer whose root runs `source`. `home` makes
+    /// it the home of `client`. Its events use the identifiers from `n` to
+    /// `n + 3`.
+    async fn install_root(
+        &self,
+        client: &mut Client,
+        n: u8,
+        source: &str,
+        home: bool,
+    ) -> Installed {
         // A home names the lineage of its root when it is created.
-        let draft = self.consumer.save(client, &self.home.base, n, PROFILE);
+        let draft = self.consumer.save(client, &self.home.base, n, source);
         let draft = draft.await;
         let lineage: [u8; 32] = hex::decode(draft["lineage"].as_str().unwrap())
             .unwrap()
             .try_into()
             .unwrap();
-        let created = client.create(true, Some(lineage), [n + 1; 32]).await;
+        let created = client.create(home, Some(lineage), [n + 1; 32]).await;
         let created = created.unwrap();
         let base = parse_lenient(created["space_instance"].as_str().unwrap(), None).unwrap();
         let owner = did(&id(OWNER));
         let save = Save {
             bundle: SourceBundle {
                 entry: "main.tsx".into(),
-                modules: [("main.tsx".into(), PROFILE.replace("OWNER", &owner))].into(),
+                modules: [("main.tsx".into(), source.replace("OWNER", &owner))].into(),
                 lock: Some(draft["lock"].as_str().unwrap().into()),
             },
             condition: Condition::First,
@@ -465,9 +472,10 @@ impl Pair {
         };
         let saved = client.send_save(&base, save).await.unwrap();
         assert_eq!(saved["status"], "committed", "{saved}");
-        let args = json!({
-            "lineage": draft["lineage"], "bindings": {}, "root": true, "initial": hex::encode(b"[]"),
-        });
+        let mut args = json!({"lineage": draft["lineage"], "bindings": {}, "root": true});
+        if home {
+            args["initial"] = json!(hex::encode(b"[]"));
+        }
         let reply = call(client, &format!("{base}/instantiate"), args, n + 3).await;
         Installed {
             instance: parse_lenient(reply["instance"].as_str().unwrap(), None).unwrap(),
@@ -942,7 +950,7 @@ async fn a_view_opened_during_a_move_shows_its_source_once_it_reopens() {
 async fn a_view_keeps_what_it_wished_from_a_home_that_is_away() {
     let pair = Pair::start().await;
     let mut owner = pair.consumer.client(OWNER).await;
-    let own = pair.install_own(&mut owner, 60).await;
+    let own = pair.install_root(&mut owner, 60, PROFILE, true).await;
     let mut session = pair.session(OWNER).await;
     pair.follow_view(&mut session, "own").await;
     session.shows("Ada").await;
@@ -1158,6 +1166,21 @@ async fn a_board_with_editors_draws_the_instances_that_it_lists() {
     let same = pair.neighbor(&mut owner, 46, WRITING).await;
     show(&mut owner, home, &same, 53).await;
     pair.draws(&[&other, &same]).await;
+    drop(owner);
+    pair.stop().await;
+}
+
+/// CLIENT-41. The root of a space draws the same instances as any other page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_with_editors_draws_the_instances_that_it_lists() {
+    let mut pair = Pair::start_with("consumer", WRITING, PROFILE).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    pair.home = pair.install_root(&mut owner, 44, WRITING, false).await;
+    let home = &pair.home.instance;
+    let card = pair.neighbor(&mut owner, 50, DRAWN).await;
+    show(&mut owner, home, &pair.profile.instance, 60).await;
+    show(&mut owner, home, &card, 61).await;
+    pair.draws(&[&card]).await;
     drop(owner);
     pair.stop().await;
 }
