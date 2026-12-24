@@ -2228,14 +2228,18 @@ impl BrowserBindings {
                     };
                     let states =
                         self.call_states(release, peer.actor, labels, &demand.relations)?;
-                    let held = |row| match &states {
-                        Some(states) => states.held(row),
-                        None => Some(row),
-                    };
                     // A changed right to read also changes what the page may hold
                     // of the states that stay as they are.
                     let prior = peer.recipient.policy(sub);
-                    let mut stale = prior.is_none_or(|prior| !calls::same_access(prior, &policy));
+                    let state_deleted = |&(k, id): &commonfabric_core_store::sequencer::RowKey| {
+                        k.lineage == plan.header.lineage
+                            && demand.relations.contains(&k.relation)
+                            && calls::caller(plan, k.relation).is_some()
+                            && root.relation(k).is_some_and(|r| r.slot(&id).is_none())
+                    };
+                    // Nothing names the page's row for a state that is deleted.
+                    let stale = prior.is_none_or(|prior| !calls::same_access(prior, &policy))
+                        || states.is_some() && changed.iter().any(state_deleted);
                     for &(k, id) in changed {
                         if k.lineage != plan.header.lineage
                             || !demand.relations.contains(&k.relation)
@@ -2246,8 +2250,13 @@ impl BrowserBindings {
                         let current = source.slot(&id).and_then(|slot| source.row(slot));
                         if calls::caller(plan, k.relation).is_some() {
                             // The page holds a state under another identifier.
-                            stale |= (current.as_ref())
-                                .is_none_or(|row| viewer.visible(plan, k.relation, row));
+                            if let Some(states) = states.as_ref().filter(|_| !stale)
+                                && let Some(row) = current
+                                && viewer.visible(plan, k.relation, &row)
+                            {
+                                let row = confirmed_row(k.relation, row);
+                                states.change(&row, &peer.recipient, sub, &mut edits);
+                            }
                             continue;
                         }
                         let current = current
@@ -2284,13 +2293,10 @@ impl BrowserBindings {
                                     || demand.targets.contains(&k.relation))
                         })
                     {
-                        let rows = world::rows(
-                            root,
-                            plan,
-                            viewer.clone(),
-                            demand.relations.iter().copied(),
-                        )?;
-                        let rows: Vec<_> = rows.into_iter().filter_map(held).collect();
+                        // The state of a call that a page holds has no reference.
+                        let relations = demand.relations.iter().copied();
+                        let relations = relations.filter(|&r| calls::caller(plan, r).is_none());
+                        let rows = world::rows(root, plan, viewer.clone(), relations)?;
                         let support = demand.support(root, plan, viewer, &rows)?;
                         let ids = support.iter().map(|r| r.row.id).collect::<BTreeSet<_>>();
                         for old in peer

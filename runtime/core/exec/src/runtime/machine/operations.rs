@@ -1329,9 +1329,13 @@ impl Machine<'_, '_, '_> {
                 }
                 if let Some(existence) = state {
                     self.use_read_label(existence)?;
-                    let out = out.ok_or_else(Failure::unavailable)?;
-                    self.use_read_label(&out.label)?;
-                    return Ok(Some(Slot::immutable(self.with_branch(out)?)));
+                    if let Some(out) = out {
+                        self.use_read_label(&out.label)?;
+                        return Ok(Some(Slot::immutable(self.with_branch(out)?)));
+                    }
+                    if !self.unread_as_pending {
+                        return Err(Failure::unavailable());
+                    }
                 } else if let Some(pending) = &world.issues
                     && pending.rule == *rule
                     && !matches!(&*event.value, Value::Undefined)

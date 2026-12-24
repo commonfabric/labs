@@ -1352,19 +1352,16 @@ impl ExecSpaceCore {
             session: &peer.session,
         };
         if let Some(states) = host.call_states(release, actor, read.labels, &calls)? {
+            // The positions do not say which limits an earlier session had. What
+            // this session may not know of must not decide the answer.
+            if !same_session && host.roots.limits_reads(actor) {
+                return Err("The page can hold states of calls outside a limit".into());
+            }
             let reader = host.reader(actor.principal, policy.instance);
-            let stored = world::rows(old.sequenced(), plan, reader, calls)?;
-            // The positions do not say which limits an earlier session had.
-            let limited = !same_session && host.roots.limits_reads(actor);
-            let public = |row| {
-                let calls::Classes { existence, output } = calls::classes(row);
-                existence == 0 && output == 0
-            };
-            if !(stored.iter()).all(|state| match limited {
-                true => public(&state.row),
-                false => states.admits(&state.row),
-            }) {
-                return Err("A state of a call is withheld".into());
+            for state in world::rows(old.sequenced(), plan, reader, calls)? {
+                if !states.returns(&state.row, same_session)? {
+                    return Err("The page can hold another state of a call".into());
+                }
             }
         }
         let (views, applied, mounts) = read_old.project_at(

@@ -191,10 +191,15 @@ impl States<'_> {
     /// none for the state of an earlier form of the call, or for one that the
     /// reader may not know of. A result that they may not read is left out.
     pub fn held(&self, stored: ConfirmedRow) -> Option<ConfirmedRow> {
-        let ConfirmedRow { relation, row } = &stored;
-        let Some((site, scope)) = caller(self.release.plan.executable(), *relation) else {
+        if caller(self.release.plan.executable(), stored.relation).is_none() {
             return Some(stored);
-        };
+        }
+        self.released(self.place(&stored)?, &stored)
+    }
+
+    /// The identifier under which the page looks for a stored state.
+    fn place(&self, ConfirmedRow { relation, row }: &ConfirmedRow) -> Option<Id> {
+        let (site, scope) = caller(self.release.plan.executable(), *relation)?;
         let instance = Id::from_bytes(self.release.policy.instance);
         let calling = Id::from_bytes(row.owner);
         let user = (scope == Scope::PerUser).then(|| self.session.principal_key());
@@ -203,13 +208,19 @@ impl States<'_> {
             issues::marker(self.identity, instance, site, owner, user, &key)
                 .is_ok_and(|id| *id.as_bytes() == row.id)
         };
-        let owner = if made_by(None) {
-            instance
-        } else if made_by(Some(calling)) {
+        // A plan makes few calls outside a list.
+        let owner = if made_by(Some(calling)) {
             calling
+        } else if made_by(None) {
+            instance
         } else {
             return None;
         };
+        Some(issues::held(RuleId(relation.0), owner))
+    }
+
+    fn released(&self, id: Id, stored: &ConfirmedRow) -> Option<ConfirmedRow> {
+        let ConfirmedRow { relation, row } = stored;
         let Classes {
             existence,
             output: class,
@@ -223,7 +234,7 @@ impl States<'_> {
         Some(ConfirmedRow {
             relation: *relation,
             row: Row {
-                id: *issues::held(RuleId(relation.0), owner).as_bytes(),
+                id: *id.as_bytes(),
                 partition: row.partition,
                 owner: row.owner,
                 labels: RowLabels {
@@ -237,7 +248,32 @@ impl States<'_> {
         })
     }
 
-    /// Adds the edits that bring the states of the page `sub` up to date.
+    /// Adds the edit for a stored state that has changed, where the page has a
+    /// place for it.
+    pub fn change(
+        &self,
+        stored: &ConfirmedRow,
+        page: &Recipient,
+        sub: u32,
+        edits: &mut Vec<client::RowEdit>,
+    ) {
+        let Some(id) = self.place(stored) else {
+            return;
+        };
+        let old = page.confirmed(sub, id.as_bytes());
+        match self.released(id, stored) {
+            Some(new) if old.is_none_or(|old| old.row != new.row) => {
+                edits.push(client::RowEdit::Put(Box::new(new)));
+            }
+            None if old.is_some() => edits.push(client::RowEdit::Remove {
+                relation: stored.relation,
+                id: *id.as_bytes(),
+            }),
+            _ => {}
+        }
+    }
+
+    /// Adds the edits that bring all states of the page `sub` up to date.
     pub fn update(
         &self,
         root: &image::Root,
@@ -272,10 +308,24 @@ impl States<'_> {
         Ok(())
     }
 
-    /// Whether the reader may read all of the state `row`.
-    pub fn admits(&self, row: &Row) -> bool {
+    /// Whether a page that returns holds what its reader now gets of the state
+    /// `row`. A state that they may not know of does not count. An earlier
+    /// session can have had a limit that left out what is not public.
+    pub fn returns(&self, row: &Row, same_session: bool) -> HostResult<bool> {
         let Classes { existence, output } = classes(row);
-        self.readable(existence) && self.readable(output)
+        if !self.readable(existence) {
+            return Ok(true);
+        }
+        if !self.readable(output) {
+            return Ok(false);
+        }
+        for class in [existence, output].into_iter().filter(|&id| id != 0) {
+            let label = portable_class(self.labels, class)?;
+            if !same_session && !label.confidentiality.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn readable(&self, class: u32) -> bool {

@@ -303,7 +303,7 @@ impl Viewer {
     async fn frame(&mut self) -> FrameMessage {
         let message = timeout(LIMIT, receive(&mut self.socket))
             .await
-            .expect("Missing server frame");
+            .unwrap_or_else(|_| panic!("Missing server frame. The page: {:?}", self.view));
         self.deliver(&message, 0);
         let ServerMessage::Frame(frame) = message else {
             panic!("Expected a frame, got {message:?}")
@@ -391,35 +391,45 @@ impl Harness {
         Self::start(dir, plan, signers).await
     }
 
-    /// Stops the server, stores `answer` as the result of the only call that
-    /// failed, and serves the data again.
+    /// Stops the server, lets `change` edit each stored state of a call, and
+    /// serves the data again. `change` gets a label class that only the first of
+    /// `signers` may read.
     #[allow(dead_code)]
-    pub async fn answer(self, plan: CompiledPlan, signers: &[u8], answer: &str) -> Self {
+    pub async fn change_states(
+        self,
+        plan: CompiledPlan,
+        signers: &[u8],
+        change: impl Fn(&mut commonfabric_core_store::binding::Row, u32),
+    ) -> Self {
         use commonfabric_core_ir::plan::{RelationId, decode_executable};
-        use commonfabric_core_store::schema::{RelationKey, Value as Stored};
+        use commonfabric_core_kernel::{Atom, Label};
+        use commonfabric_core_store::{labels::LabelStore, schema::RelationKey};
         let dir = self.stop().await;
         let executable = decode_executable(&plan.plan_bytes).unwrap();
         let mut store = Store::open(installed::path(dir.path(), SPACE)).unwrap();
-        let mut failed = Vec::new();
+        let private = Label {
+            confidentiality: vec![vec![Atom::User(key(signers[0]).did().to_string())]],
+            ..Default::default()
+        };
+        let private = LabelStore::open(&store)
+            .unwrap()
+            .write(&mut store, |tx| tx.intern_class(private))
+            .unwrap();
         for rule in executable.rules.keys() {
             let relation = RelationKey {
                 lineage: executable.header.lineage,
                 relation: RelationId(rule.0),
             };
-            let rows = store.read(|s| s.scan_relation(relation)).unwrap();
-            failed.extend(rows.into_iter().filter_map(|mut row| {
-                let Some(Stored::Record(state)) = row.fields.get_mut(&11) else {
-                    return None;
-                };
-                state.remove(&0)?;
-                state.insert(2, Stored::text(&answer.into()));
-                Some((relation, row))
-            }));
+            for mut row in store.read(|s| s.scan_relation(relation)).unwrap() {
+                let existence = row.labels.existence;
+                change(&mut row, private);
+                if row.labels.existence != existence {
+                    let private = row.labels.existence;
+                    row.visibility.values_mut().for_each(|v| *v = private);
+                }
+                store.write(|w| w.upsert(relation, &row)).unwrap();
+            }
         }
-        let [(relation, row)] = &failed[..] else {
-            panic!("Expected one call, got {}", failed.len())
-        };
-        store.write(|w| w.upsert(*relation, row)).unwrap();
         drop(store);
         Self::start(dir, plan, signers).await
     }
@@ -921,7 +931,8 @@ impl Harness {
             _ => panic!("Expected a page, got {message:?}"),
         };
         viewer.positions = positions;
-        viewer.deliver(&message, 1);
+        // Only a whole page replaces the one that the core holds.
+        viewer.deliver(&message, u8::from(!continued));
         continued
     }
 

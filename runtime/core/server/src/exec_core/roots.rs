@@ -708,35 +708,77 @@ impl Snapshot {
         {
             return None;
         }
-        let outside = self.classes.iter().filter(|(_, label)| !allows(label));
-        let outside: BTreeSet<_> = outside.map(|(&id, _)| id).collect();
+        let outside = self.outside(&allows);
         if outside.is_empty() {
             return Some(self);
         }
+        let rows = self.rows(&self.policy).ok()?;
         let plan = wish::Root::plan(&*self);
         let mut others: BTreeSet<_> = self.policy.bindings.values().copied().collect();
-        let mut states = BTreeMap::new();
-        for ConfirmedRow { relation, row } in self.rows().ok()? {
-            if calls::caller(&plan, relation).is_some() {
-                let id = Id::from_bytes(row.id);
-                states.insert(RowKey { relation, id }, calls::classes(&row));
+        let mut of_states = BTreeSet::new();
+        for ConfirmedRow { relation, row } in &rows {
+            if calls::caller(&plan, *relation).is_some() {
+                let class = calls::classes(row);
+                of_states.extend([class.existence, class.output]);
             } else {
-                others.extend(row_classes(&row));
+                others.extend(row_classes(row));
             }
         }
-        let of_states: BTreeSet<_> = (states.values())
-            .flat_map(|class| [class.existence, class.output])
-            .collect();
-        if !(outside.iter()).all(|id| of_states.contains(id) && !others.contains(id)) {
-            return None;
-        }
-        let mut root = Self::clone(&self);
-        root.unread = calls::unread(states.iter(), &outside);
-        Some(Arc::new(root))
+        let of_states_only = |id| of_states.contains(id) && !others.contains(id);
+        (outside.iter().all(of_states_only)).then(|| self.without_states(rows, &outside))
     }
 
-    /// The rows of the root, with the defaults of singletons that have none.
-    fn rows(&self) -> HostResult<Vec<ConfirmedRow>> {
+    /// The root without the states of calls that `allows` does not admit. Its
+    /// other rows stay as they are.
+    fn without_calls(self: Arc<Self>, allows: impl Fn(&Label) -> bool) -> HostResult<Arc<Self>> {
+        let plan = wish::Root::plan(&*self);
+        let outside = match calls::any(&plan) {
+            true => self.outside(&allows),
+            false => Default::default(),
+        };
+        if outside.is_empty() {
+            return Ok(self);
+        }
+        let states = |relation: &RelationId| calls::caller(&plan, *relation).is_some();
+        let rows = match &self.rows {
+            SnapshotRows::Dynamic { rows, .. } => rows.clone(),
+            SnapshotRows::Resident {
+                root,
+                reader,
+                relations,
+                ..
+            } => {
+                let relations = relations.iter().copied().filter(states);
+                world::rows(root, &plan, reader.clone(), relations)?
+            }
+        };
+        Ok(self.without_states(rows, &outside))
+    }
+
+    /// The label classes that `allows` does not admit.
+    fn outside(&self, allows: &impl Fn(&Label) -> bool) -> BTreeSet<u32> {
+        let outside = self.classes.iter().filter(|(_, label)| !allows(label));
+        outside.map(|(&id, _)| id).collect()
+    }
+
+    /// Leaves out the states of calls among `rows` that need a class of `outside`.
+    fn without_states(&self, rows: Vec<ConfirmedRow>, outside: &BTreeSet<u32>) -> Arc<Self> {
+        let plan = wish::Root::plan(self);
+        let states = (rows.into_iter())
+            .filter(|row| calls::caller(&plan, row.relation).is_some())
+            .map(|ConfirmedRow { relation, row }| {
+                let id = Id::from_bytes(row.id);
+                (RowKey { relation, id }, calls::classes(&row))
+            });
+        let states = BTreeMap::from_iter(states);
+        let mut root = self.clone();
+        root.unread = calls::unread(states.iter(), outside);
+        Arc::new(root)
+    }
+
+    /// The rows of the root, with the defaults of singletons that have none and
+    /// the values that its inputs are bound to.
+    fn rows(&self, policy: &BrowserPolicy) -> HostResult<Vec<ConfirmedRow>> {
         match &self.rows {
             SnapshotRows::Dynamic { rows, .. } => Ok(rows.clone()),
             SnapshotRows::Resident {
@@ -750,6 +792,9 @@ impl Snapshot {
                 let relations = relations.iter().copied();
                 let mut rows = world::rows(root, &plan, reader.clone(), relations)?;
                 rows.extend(defaults.iter().cloned());
+                if let Some(directory) = &reader.selection.directory {
+                    directory.bind(&plan, policy, &mut rows)?;
+                }
                 Ok(rows)
             }
         }
@@ -1010,14 +1055,7 @@ impl wish::Root for Snapshot {
         }
         let mut policy = self.policy.clone();
         policy.time = time;
-        let mut rows = self.rows().map_err(|_| Refusal::Refused)?;
-        if let SnapshotRows::Resident { reader, .. } = &self.rows
-            && let Some(directory) = &reader.selection.directory
-        {
-            directory
-                .bind(&self.plan(), &policy, &mut rows)
-                .map_err(|_| Refusal::Refused)?;
-        }
+        let rows = self.rows(&policy).map_err(|_| Refusal::Refused)?;
         let mut world = client::materialize(&policy, &self.plan(), rows, labels, &classes)?;
         if let SnapshotRows::Resident { reader, .. } = &self.rows
             && let Some(directory) = &reader.selection.directory
@@ -1210,7 +1248,8 @@ impl Roots {
         world: &mut World,
     ) -> WishInputs {
         world.wishes.reset(self.space);
-        if let Some(root) = self.local.get(&actor.principal.0) {
+        let local = self.local(actor);
+        if let Some(root) = &local {
             world.wishes.designate(self.space, root.clone());
         } else {
             world.wishes.no_root(self.space);
@@ -1222,8 +1261,23 @@ impl Roots {
             &[],
             world,
         );
-        inputs.local = self.local.get(&actor.principal.0).cloned();
+        inputs.local = local;
         inputs
+    }
+
+    /// The root of the space as the session reads it. A session that may read
+    /// less than its person does not get the states of calls outside its limit.
+    fn local(&self, actor: ActingSession) -> Option<Arc<Snapshot>> {
+        let root = self.local.get(&actor.principal.0)?.clone();
+        let Some(auth) = (self.sessions.get(&actor.id)).filter(|v| v.has_read_grant()) else {
+            return Some(root);
+        };
+        let direct = auth.covers(&self.space)
+            && auth.cap().can_read()
+            && role(actor.principal, &self.roles).is_some_and(Role::can_read);
+        let allows =
+            |label: &Label| direct && auth.admits_label(label) || auth.admits_read_label(label);
+        root.without_calls(allows).ok()
     }
 
     /// Supplies the wishes `open` of a part, which its page does not bind, and
@@ -1717,6 +1771,9 @@ export default pattern((s: PatternState<State>) => {
     assert!(limited(&root, &[2, 3]).is_none());
     // A policy of the Home needs the label too.
     assert!(limited(&home([(PolicyId(0), 2)].into()), &[2]).is_none());
+    // The root of the space keeps its other rows.
+    let narrowed = (root.clone()).without_calls(|label| ![private(2), private(3)].contains(label));
+    assert_eq!(narrowed.unwrap().unread, [(key, true)].into());
 }
 
 #[test]
