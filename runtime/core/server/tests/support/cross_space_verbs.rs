@@ -1371,8 +1371,6 @@ fn storing() -> String {
         ("addSecret", "s.board.add({by:s.board.n+s.secret});"),
         ("keepShown", "s.secret=s.board.n;"),
         ("approveShown", "s.approved=s.board.n;"),
-        ("checkApproved", "s.checked=s.approved;"),
-        ("signApproved", "s.signed=s.approved;"),
         (
             "addOther",
             r#"if (s.other===undefined) throw new Error("Not connected.");
@@ -1384,22 +1382,20 @@ fn storing() -> String {
             s.other.keep({by:2});"#,
         ),
     ];
-    let handlers: String = bodies
-        .iter()
-        .map(|(name, body)| {
-            format!(
-                r#"const {name} = handler<void,State>((_,s)=>{{
-                    if (s.board===undefined) throw new Error("Not connected.");
-                    {body}
-                }});
-                "#
-            )
-        })
-        .collect();
-    let exports: String = bodies
-        .iter()
-        .map(|(name, _)| format!("{name}:{name}(s),"))
-        .collect();
+    // A copy keeps a certificate only where the handler does nothing else.
+    let copies = [
+        ("checkApproved", "s.checked=s.approved;"),
+        ("signApproved", "s.signed=s.approved;"),
+    ];
+    let connected = r#"if (s.board===undefined) throw new Error("Not connected.");"#;
+    let guarded = bodies.map(|(name, body)| (name, format!("{connected} {body}")));
+    let plain = copies.map(|(name, body)| (name, body.to_owned()));
+    let mut handlers = String::new();
+    let mut exports = String::new();
+    for (name, body) in guarded.iter().chain(&plain) {
+        handlers += &format!("const {name} = handler<void,State>((_,s)=>{{ {body} }});\n");
+        exports += &format!("{name}:{name}(s),");
+    }
     VIEW.replace(
         "reset:Verb<{}>}>",
         "reset:Verb<{}>;kept:number;keep:Verb<{by:number}>;touch:Verb<{by:number}>}>",
