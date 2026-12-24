@@ -108,7 +108,9 @@ fn asked_by(queue: &Json, person: u8) -> &serde_json::Map<String, Json> {
     let edits = queue["edits"].as_array().unwrap();
     let rows = edits.iter().filter_map(|edit| edit["fields"].as_object());
     let mut records = rows.filter_map(|slots| slots.values().next()?.as_object());
-    let person = json!(hex::encode(installed::id(person)));
+    // A principal's stored form is its DID as an index key.
+    let person = Text::from(key(person).did().as_str());
+    let person = json!(hex::encode(person.index_key()));
     let asked = records.find(|record| record.values().any(|value| *value == person));
     asked.expect("a request of this person")
 }
