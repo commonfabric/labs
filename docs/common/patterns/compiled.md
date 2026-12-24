@@ -356,9 +356,10 @@ can grow past that.
 
 Test a member with `isUnavailable` before you read it, to show something else
 when the reader has no access to it or the provider fails. For example,
-`isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the
-rest of the page. Without the test, the whole page is unavailable to a reader
-who has no access. If the provider failed, only what shows the title is empty.
+`isUnavailable(state.board.title) ? "No access" : state.board.title` shows other
+words in its place. Without the test, text says "Not shown to you" to a reader
+who has no access, and is empty if the provider failed. The rest of the page
+stays in both cases.
 
 The provider can be in a space on another server, whose value takes a moment to
 arrive. `isSyncing(state.board.title)` is true while the value is loading and
