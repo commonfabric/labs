@@ -2555,16 +2555,25 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
     let reader = Subject::Principal(PrincipalId(installed::id(3)));
     store.set_member(reader, Some(Role::Reader)).unwrap();
     store.park().unwrap();
-    let (addr, stop, task) = installed::serve(dir.path()).await;
     let view = lock.views.active["entry#Topics.[UI]"];
     let relation = lock.relations.active["entry#Topics/PerSession"];
     let field = FieldId(lock.fields[&relation].active["draft"]);
     let mut outcomes = vec![];
-    // The page of a writer behaves as before.
-    for (member, id) in [(3, 1), (2, 11)] {
+    // The writer goes first, so that the reader's page has rows. A button in a
+    // row of the list names that row in its event.
+    let mut listed = None;
+    for (member, id) in [(2, 1), (3, 11)] {
+        let (addr, stop, task) = installed::serve(dir.path()).await;
         let (mut page, _) = socket::connect_view(addr, 7, hash, member, false, view).await;
-        for (id, name) in (id..).zip(["vote", "hidden", "add", "close"]) {
+        let buttons = ["vote", "hidden", "add", "close"].map(|name| (name, None));
+        let mut buttons = buttons.to_vec();
+        if let Some(row) = listed {
+            buttons.extend([("vote", Some(row)), ("hidden", Some(row))]);
+            buttons.push(("vote", Some([9; 32])));
+        }
+        for (id, (name, row)) in (id..).zip(buttons) {
             let mut event = socket::browser_event(&page, 7, hash, &[id; 32]);
+            event.owning_row = row;
             event.handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
             event.arguments.clear();
             if name == "vote" {
@@ -2584,20 +2593,25 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
             };
             outcomes.push((member, name, class));
         }
+        drop(page);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        listed = Some(stored_rows(dir.path(), &lock, "why").1[0].id);
     }
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
     assert_eq!(
         outcomes,
         [
-            (3, "vote", None),
-            (3, "hidden", Some(ReasonClass::NotFound)),
-            (3, "add", Some(ReasonClass::NotFound)),
-            (3, "close", Some(ReasonClass::NotFound)),
             (2, "vote", None),
             (2, "hidden", None),
             (2, "add", None),
             (2, "close", Some(ReasonClass::Policy)),
+            (3, "vote", None),
+            (3, "hidden", Some(ReasonClass::NotFound)),
+            (3, "add", Some(ReasonClass::NotFound)),
+            (3, "close", Some(ReasonClass::NotFound)),
+            (3, "vote", None),
+            (3, "hidden", Some(ReasonClass::NotFound)),
+            (3, "vote", Some(ReasonClass::NotFound)),
         ]
     );
     let (columns, votes) = stored_rows(dir.path(), &lock, "why");
@@ -2616,6 +2630,7 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
         .collect::<Vec<_>>();
     votes.sort_by_key(|vote| format!("{vote:?}"));
     let mut expected = vec![
+        (person(3), text("my reason")),
         (person(3), text("my reason")),
         (person(2), text("my reason")),
         (person(2), text("hidden")),
