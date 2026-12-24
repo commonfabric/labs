@@ -139,6 +139,33 @@ describe("compare-row-plans", () => {
       });
     });
 
+    it("compares the entries of the language survey", async () => {
+      const compiler = await compilerPath();
+      await withTree(async (root) => {
+        const survey = "base/pattern-language/survey";
+        const write = async (file: string, source: string) => {
+          const path = join(root, survey, file);
+          await Deno.mkdir(dirname(path), { recursive: true });
+          await Deno.writeTextFile(path, source);
+        };
+        await write("chat-extensions/note.tsx", SHELF);
+        await write("chat-extensions/interfaces.ts", "export type A = 1;");
+        await write("chat-extensions/NEEDS.md", "");
+        await write("mixed-board/main.tsx", "refused");
+        const after = await editing(root, "s/s.boxes/s.crates/", compiler);
+        const compared = await compareRowPlans(root, {
+          before: compiler,
+          after,
+          comparer: compiler,
+        });
+        expect(compared.map(({ file }) => file)).toEqual([
+          `${survey}/chat-extensions/note.tsx`,
+          "patterns/dev/shelf/main.ts",
+        ]);
+        for (const { failure } of compared) expect(failure).toContain("crates");
+      });
+    });
+
     it("lists what a compiler that makes another plan changed", async () => {
       const compiler = await compilerPath();
       await withTree(async (root) => {

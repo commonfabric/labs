@@ -5874,3 +5874,25 @@ async fn a_merge_refuses_a_step_that_needs_too_many_pages() {
     assert_eq!(saved.revision, Some(2));
     server.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "opening a page does not store the labels of the instances that it draws yet"]
+async fn a_page_draws_a_private_field_of_a_board_that_nobody_has_opened() {
+    let board = r#"
+import {pattern,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerUser,UI} from "@commonfabric/pattern-language";
+type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type State={free:Default<string,"in use">;own:PerUser<Confidential<Default<string,"private">,Own>>};
+export const Page=pattern((s:PatternState<State>)=>({free:s.free,[UI]:<p>{s.free}<i>{s.own}</i></p>}));
+"#;
+    let page = r#"
+import {type InstanceRef,pattern,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{board:InstanceRef<{free:string}>}>)=>({[UI]:<div><b>{s.board.free}</b>{s.board}</div>}));
+"#;
+    let (_dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, board, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let lock = pattern(&mut owner, space, page, 3).await;
+    let bound = [("board", Value::Ref(board.1))];
+    let page = instance(&mut owner, space, &lock, 4, &bound).await;
+    shows(open(&server, 1, page, &lock).await, "in use");
+}

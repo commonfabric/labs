@@ -68,21 +68,16 @@ fn draft(
 
 fn submit_draft(source: &str) -> Result<Submission, Refusal> {
     let (mut core, instance) = mount_draft(source, |_| {});
-    core.submit_with(
-        Gesture {
-            event_type: "cf-input".into(),
-            payload: [(
-                "detail".into(),
-                GesturePayload::Literal(Literal::String {
-                    value: "Milk".into(),
-                }),
-            )]
-            .into(),
-            ..click(instance)
-        },
-        2.,
-        Ok,
-    )
+    core.submit_with(typed(instance, "Milk"), 2., Ok)
+}
+
+fn typed(instance: u32, text: &str) -> Gesture {
+    let value = Literal::String { value: text.into() };
+    Gesture {
+        event_type: "cf-input".into(),
+        payload: [("detail".into(), GesturePayload::Literal(value))].into(),
+        ..click(instance)
+    }
 }
 
 fn assert_local_typing(submission: Submission) {
@@ -462,15 +457,7 @@ fn a_save_that_only_the_server_can_run_carries_the_typed_draft() {
         sent.collect::<Vec<_>>()
     };
     assert_eq!(sent(&mut core, 2.), [Value::Undefined.into()]);
-    let value = Literal::String {
-        value: "Milk".into(),
-    };
-    let typed = Gesture {
-        event_type: "cf-input".into(),
-        payload: [("detail".into(), GesturePayload::Literal(value))].into(),
-        ..click(instance)
-    };
-    core.submit(typed, 3.).unwrap();
+    core.submit(typed(instance, "Milk"), 3.).unwrap();
     assert_eq!(sent(&mut core, 4.), [Value::Text("Milk".into()).into()]);
 }
 
@@ -565,4 +552,107 @@ fn a_session_value_is_sent_after_the_tab_connects_again() {
     let event = core.submit_with(keep, 4., Ok).unwrap().event.unwrap();
     let mut values = event.session_values.values();
     assert!(values.any(|value| *value.value == Value::Text("Milk".into())));
+}
+
+/// A page sends its drafts with an event. The space holds the other fields of
+/// the session as the instance was created with them.
+#[test]
+fn a_run_tells_what_the_session_sent_from_what_the_space_stores() {
+    let mut app = json::App::new(
+        r#"
+    import {handler, pattern, type Default, type PatternState, type PerSession}
+        from "@commonfabric/pattern-language";
+    type State = {
+        draft: PerSession<Default<string, "">>;
+        note: PerSession<Default<string, "">>;
+    };
+    const copy = handler<void, State>((_, s) => { s.note = s.draft; });
+    const clear = handler<void, State>((_, s) => { s.note = ""; });
+    export default pattern((s: PatternState<State>) => ({
+        draft: s.draft, note: s.note, copy: copy(s), clear: clear(s),
+    }));
+    "#,
+    );
+    let sent = |name| [(name, Value::Text("Milk".into()))];
+    assert!(!app.reads_stored("copy", &sent("draft")));
+    assert!(app.reads_stored("copy", &sent("note")));
+    assert!(app.reads_stored("copy", &[]));
+    assert!(!app.reads_stored("clear", &[]));
+}
+
+/// Types into a page whose saved plan passes an unused counter to the handler,
+/// as plans of earlier compilers do. The compiler keeps the counter only for an
+/// integrity requirement, which this takes out of the plan again.
+fn submit_with_kept_counter(ty: &str) -> Result<Submission, Refusal> {
+    let source = r#"
+    import {
+      type Confidential, type CurrentPrincipal, type Default, handler, pattern, type PatternState,
+      type PerSession, type PerUser, type RequiresIntegrity, UI,
+    } from "@commonfabric/pattern-language";
+    type List = {
+        draft: PerSession<Default<string, "">>;
+        minted: TYPE;
+    };
+    const edit = handler<{ detail: { value: string } }, List>(({ detail }, s) => {
+        s.draft = detail.value;
+    });
+    export const ListView = pattern((s: PatternState<List>) => ({
+        [UI]: <cf-input value={s.draft} oncf-input={edit(s)} />
+    }));
+    "#
+    .replace("TYPE", ty);
+    let (mut core, instance) = mount_draft(&source, |plan| {
+        let handler = plan.handlers.values().next().unwrap();
+        assert_eq!(handler.state.len(), 2);
+        for input in plan.inputs.values_mut() {
+            input.requires_integrity = None;
+        }
+        for relation in plan.relations.values_mut() {
+            for column in relation.fields.values_mut() {
+                column.ty.requires_integrity = None;
+            }
+        }
+        for ty in &mut plan.types {
+            if let TypeDef::Row { fields } = ty {
+                for field in fields.values_mut() {
+                    field.requires_integrity = None;
+                }
+            }
+        }
+        for policy in plan.policies.values_mut() {
+            policy.integrity = IntegrityExpr::None;
+        }
+        for template in plan.templates.values_mut() {
+            if let TemplateNode::Component { events, .. } | TemplateNode::Element { events, .. } =
+                &mut template.root
+            {
+                for event in events.values_mut() {
+                    event.prediction = Prediction::SessionLocal;
+                }
+            }
+        }
+        if let Err(rejection) = commonfabric_core_verify::verify_plan(plan) {
+            panic!("The edited plan is refused: {rejection:?}");
+        }
+    });
+    core.submit_with(typed(instance, "Milk"), 2., Ok)
+}
+
+#[test]
+fn a_saved_plan_with_an_unused_input_types_locally_only_when_the_input_has_a_public_default() {
+    assert_local_typing(
+        submit_with_kept_counter(r#"PerUser<RequiresIntegrity<Default<number, 0>, ["Reviewed"]>>"#)
+            .unwrap(),
+    );
+    for ty in [
+        r#"PerUser<RequiresIntegrity<number, ["Reviewed"]>>"#,
+        r#"PerUser<Confidential<RequiresIntegrity<Default<number, 0>, ["Reviewed"]>, readonly [{
+          type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+        }]>>"#,
+    ] {
+        assert!(
+            matches!(submit_with_kept_counter(ty), Err(Refusal::Refused)),
+            "{ty}"
+        );
+    }
 }

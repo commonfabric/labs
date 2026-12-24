@@ -220,7 +220,31 @@ pub(super) fn local_rows(
 
 type Key = ([u8; 32], u64, [u8; 32], PlanHash);
 pub(crate) type Controls = BTreeMap<FieldUse, views::Field>;
-type State = Arc<Mutex<Mounted>>;
+pub(super) type State = Arc<Mutex<Mounted>>;
+
+/// What calls into other spaces change in a page when they commit, by the
+/// sequence of the call.
+#[derive(Clone, Default)]
+pub(crate) struct Waiting(BTreeMap<u64, Controls>);
+
+impl Waiting {
+    pub(crate) fn add(&mut self, call: u64, values: Controls) {
+        self.0.insert(call, values);
+    }
+
+    pub(crate) fn take(&mut self, call: u64) -> Option<Controls> {
+        self.0.remove(&call)
+    }
+
+    /// Keeps the values just `written` from the calls made before. `call` is
+    /// the one that wrote them. Without it, an event or a refresh did, which
+    /// comes after every call that waits.
+    pub(crate) fn overwrite(&mut self, written: &Controls, call: Option<u64>) {
+        for (_, values) in self.0.range_mut(..call.unwrap_or(u64::MAX)) {
+            values.retain(|field, _| !written.contains_key(field));
+        }
+    }
+}
 
 /// The session values that a mount shows, and those that its next delivery
 /// returns to the browser.
@@ -228,13 +252,22 @@ type State = Arc<Mutex<Mounted>>;
 pub(super) struct Mounted {
     pub(super) controls: Controls,
     pub(super) returned: Vec<client::SessionResult>,
+    pub(super) waiting: Waiting,
+}
+
+impl Mounted {
+    /// Writes the values of `call`, or of an event or a refresh.
+    pub(super) fn write(&mut self, values: Controls, call: Option<u64>) {
+        self.waiting.overwrite(&values, call);
+        self.controls.extend(values);
+    }
 }
 
 impl From<Controls> for Mounted {
     fn from(controls: Controls) -> Self {
         Self {
             controls,
-            returned: vec![],
+            ..Self::default()
         }
     }
 }
@@ -3404,6 +3437,42 @@ export const Links=pattern((s:PatternState<State>)=>({
         let mut conflict = plans(&[2]);
         *conflict.plans.last_mut().unwrap() = 4;
         assert!(append_delta(&mut frame, conflict).is_none());
+    }
+
+    #[test]
+    fn a_call_that_commits_late_keeps_what_was_written_after_it() {
+        use commonfabric_core_ir::plan::{FieldId, RelationId};
+        let written = |fields: &[u32], n: u64| -> Controls {
+            let value = views::Field {
+                wrapped: false,
+                reason: None,
+                value: Some(commonfabric_core_store::schema::Value::Number(n)),
+                labels: vec![],
+                references: Default::default(),
+            };
+            let fields = fields.iter().map(|&field| FieldUse {
+                relation: RelationId(1),
+                field: FieldId(field),
+            });
+            fields.map(|field| (field, value.clone())).collect()
+        };
+        let mut page = Mounted::default();
+        page.waiting.add(1, written(&[0, 1, 2], 1));
+        page.waiting.add(2, written(&[1, 2], 2));
+        page.waiting.add(3, written(&[2], 3));
+        page.write(written(&[0], 9), None);
+
+        // The answers to the calls can arrive in another order.
+        for (call, left) in [(2, &[1, 2][..]), (1, &[]), (3, &[2])] {
+            let values = page.waiting.take(call).unwrap();
+            assert_eq!(values, written(left, call), "{call}");
+            page.write(values, Some(call));
+        }
+        let mut last = written(&[0], 9);
+        last.extend(written(&[1], 2));
+        last.extend(written(&[2], 3));
+        assert_eq!(page.controls, last);
+        assert!(page.waiting.take(3).is_none());
     }
 
     #[test]
