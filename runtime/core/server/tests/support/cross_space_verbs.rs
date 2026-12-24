@@ -1913,14 +1913,36 @@ export const Board = pattern((s:PatternState<State>)=>({
     spaces.count(4.0).await;
 
     let server = spaces.server.as_ref().unwrap();
-    let (_, other, _) = installed(server, 12, BOARD, &[]).await;
+    let (home, other, _) = installed(server, 12, BOARD, &[]).await;
     find(server, &mut spaces.tab, other).await;
     let (space, instance) = other;
-    let other = Argument::ExternalInstance { space, instance };
-    let followed = spaces.direct("follow", vec![other]).await;
+    let argument = Argument::ExternalInstance { space, instance };
+    let followed = spaces.direct("follow", vec![argument]).await;
     assert_eq!(refused(&followed), None, "{followed:?}");
     let called = spaces.verb("addOne", []).await;
     assert_eq!(refused(&called), Some(ReasonClass::Handler), "{called:?}");
+
+    // Without the right to read the third space, a direct call and a called one get
+    // the same refusal, whether the handler would refuse the number or store it.
+    spaces.role_in(home, None).await;
+    let shape = described(&mut spaces.owner, other).await;
+    let add = export(&shape, "add");
+    let Some(Type::Record(fields)) = &add.event else {
+        panic!("{add:?}")
+    };
+    for changed in [false, true] {
+        if changed {
+            let by = BTreeMap::from([(fields[0].id, Argument::Number(Number::new(5.0)))]);
+            let event = spaces.event(other, shape.plan_hash, add.id, by);
+            let added = reply(&mut spaces.owner, event).await;
+            assert_eq!(refused(&added), None, "{added:?}");
+        }
+        let by = Argument::Number(Number::new(1.0));
+        let direct = spaces.direct("add", vec![by]).await;
+        assert_eq!(refused(&direct), Some(ReasonClass::NotFound), "{direct:?}");
+        let called = spaces.verb("addOne", []).await;
+        assert_eq!(refused(&called), Some(ReasonClass::NotFound), "{called:?}");
+    }
     spaces.count(4.0).await;
     spaces.stop().await;
 }
