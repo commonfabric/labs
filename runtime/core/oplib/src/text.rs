@@ -461,11 +461,18 @@ impl Text {
         Self::join(&[self, suffix], fuel)
     }
 
-    /// Joins strings in order, pairing surrogates that meet at a boundary.
+    /// Joins strings in order, pairing surrogates that meet at a boundary. A
+    /// result that is too long for a value is refused before anything is copied.
     pub fn join(parts: &[&Self], fuel: &mut Fuel) -> Result<Self, Fault> {
-        let len = parts.iter().map(|part| part.bytes.len()).sum();
-        fuel.charge(1 + (len / COPIED) as u64)?;
-        let mut bytes = Vec::with_capacity(len);
+        // A sum in `usize` could wrap in the browser.
+        let sum =
+            |size: fn(&Self) -> usize| -> u64 { parts.iter().map(|part| size(part) as u64).sum() };
+        let len = sum(|part| part.bytes.len());
+        fuel.charge(1 + len / COPIED as u64)?;
+        if sum(|part| part.units) > MAX_STRING_UNITS as u64 {
+            return Err(Fault::Range);
+        }
+        let mut bytes = Vec::with_capacity(len as usize);
         for part in parts {
             let mut rest = part.bytes.as_slice();
             if let (

@@ -4823,6 +4823,8 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
         (StringSlice, LibraryOp::String("slice")),
+        (StringSubstring, LibraryOp::String("substring")),
+        (StringCharAt, LibraryOp::String("charAt")),
         (StringIndex, LibraryOp::String("index")),
         (StringAt, LibraryOp::String("at")),
         (StringCharCodeAt, LibraryOp::String("charCodeAt")),

@@ -753,8 +753,51 @@ fn a_text_operation_charges_for_the_part_that_it_reads() {
                 cost(&|fuel| _ = text.concat(&needle, fuel).unwrap()),
                 1 + (bytes + 6) / 64
             );
+            // A copy and a comparison pay for their own length.
+            let body = bytes - 6;
+            assert_eq!(
+                cost(&|fuel| _ = text.slice(0.0, Some(end), fuel).unwrap()),
+                position + body / 64
+            );
+            let whole = Text::from(letter.repeat(size).as_str());
+            assert_eq!(
+                cost(&|fuel| assert_eq!(text.starts_with(&whole, 0.0, fuel), Ok(true))),
+                position + body / 64
+            );
+            assert_eq!(
+                cost(&|fuel| assert_eq!(whole.index_of(&text, 0.0, fuel), Ok(None))),
+                position + bytes / 8 + body / 8
+            );
+            // Backward, the distance counts from the end.
+            let first = Text::from(format!("needle{}", letter.repeat(size)).as_str());
+            let backward = |fuel: &mut Fuel| first.last_index_of(&needle, None, fuel);
+            let distance = position + bytes / 8;
+            assert_eq!(
+                cost(&|fuel| assert_eq!(backward(fuel), Ok(Some(0)))),
+                distance
+            );
+            assert_eq!(backward(&mut Fuel::new(distance - 1)), Err(Fault::Fuel));
+            // Half of a pair can be anywhere, so the search reads the text.
+            let half = Text::from_utf16(&[0xde01]);
+            assert_eq!(
+                cost(&|fuel| assert_eq!(text.index_of(&half, 0.0, fuel), Ok(None))),
+                position + bytes
+            );
         }
     }
+    // A joined text has the limit of any value, and a longer one costs nothing
+    // but its charge.
+    let half = Text::from("é".repeat(crate::text::MAX_STRING_UNITS / 2).as_str());
+    let fuel = &mut Fuel::new(1 << 20);
+    assert!(
+        Text::join(&[&half, &half], fuel)
+            .unwrap()
+            .fits_value_limit()
+    );
+    assert_eq!(
+        Text::join(&[&half, &half, &needle], fuel),
+        Err(Fault::Range)
+    );
 }
 
 #[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]

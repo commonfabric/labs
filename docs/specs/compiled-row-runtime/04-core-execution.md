@@ -573,12 +573,14 @@ run's inputs and of nothing else.
 - **CORE-69.** Each operation of the representation has a fixed charge in
   the cost table. An operation whose work depends on the size of a value
   (a string or byte operation, a regular-expression match, an array
-  operation, a scan) is charged per byte or per element it examines. The
-  length of a string and the place of a position in it are known without
-  reading the string, so an operation on a part of a string is charged for
-  that part (LANG-156).
+  operation, a scan) is charged per byte or per element it examines. An
+  executor knows the length of a string without reading it, and finds a
+  position in it by reading at most 128 bytes. An operation on a part of a
+  string is therefore charged for that part (LANG-156).
 - **CORE-70.** A charge is made before the work it pays for. A run that
-  cannot pay faults without doing the work.
+  cannot pay faults without doing the work. The distance to a match is not
+  known before the search, so a search in a string reads only as many bytes as
+  the remaining fuel pays for, and is then charged for the bytes that it read.
 - **CORE-71.** A regular expression is matched by simulating all of its
   states together, with no backtracking, so a match takes time proportional
   to the text's length times the expression's size. Finding every match of

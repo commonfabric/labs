@@ -11,9 +11,10 @@ fn app(body: &str) -> App {
     ))
 }
 
-/// Loops that read a text by position, with the result of each for a text of
-/// `n` copies of `añ\u{1f600}\n`.
-const LOOPS: [(&str, fn(usize) -> usize); 9] = [
+/// A loop, and what it adds up to in a text of `n` copies of `añ\u{1f600}\n`.
+type Loop = (&'static str, fn(usize) -> usize);
+
+const LOOPS: [Loop; 11] = [
     (
         r#"for (let i = 0; i < text.length; i++) if (text[i] === "\n") sum += i;"#,
         ends,
@@ -25,6 +26,14 @@ const LOOPS: [(&str, fn(usize) -> usize); 9] = [
     (
         "for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 0xde00) sum += 1;",
         |n| n,
+    ),
+    (
+        r#"for (let i = 0; i < text.length; i++) if (text.charAt(i) === "\n") sum += i;"#,
+        ends,
+    ),
+    (
+        r#"for (let i = 0; i < text.length; i++) if (text.substring(i + 2, i) === "añ") sum += i;"#,
+        starts,
     ),
     (
         "for (let i = 0; i < text.length; i++) if (text.codePointAt(i) === 0x1f600) sum += 1;",
@@ -77,6 +86,29 @@ fn a_loop_over_a_text_costs_its_length() {
         };
         let (short, long) = (fuel(200), fuel(2_000));
         assert!(long < 10.5 * short, "{body}: {short} {long}");
+    }
+}
+
+/// A text can have 1,048,576 code units. Both executors refuse a longer one, and
+/// copy nothing for it.
+#[test]
+fn a_text_that_grows_beyond_the_limit_ends_the_event() {
+    for (doublings, grow, fits) in [
+        (20, "t += t;", true),
+        (21, "t += t;", false),
+        (19, "t = `${t}${t}`;", true),
+        (10, "t = `${t}${t}${t}${t}`;", true),
+        (11, "t = `${t}${t}${t}${t}`;", false),
+    ] {
+        let mut app = app(&format!(
+            "let t = \"x\"; for (let i = 0; i < {doublings}; i++) {{ {grow} }}
+             s.written = `${{t.length}}`;"
+        ));
+        let run = app.load_as_reference("", 1_000_000);
+        match fits {
+            true => assert!(run.fault.is_none(), "{grow} {doublings}: {:?}", run.fault),
+            false => assert_eq!(run.fault, Some(RunFault::Range), "{grow} {doublings}"),
+        }
     }
 }
 

@@ -1794,11 +1794,12 @@ declarations. Compiling a pattern requires no TypeScript type check.
   - `length`, a read by index, `at`, `charAt`, `charCodeAt` and `codePointAt`
     cost the same at every position of a text of any length. In a text with
     characters outside ASCII they cost a little more.
-  - `slice`, `substring`, `startsWith` and `endsWith` cost as much as the part
-    that they copy or compare is long. `indexOf`, `lastIndexOf` and `includes`
-    cost the distance from the position where they start to the match, or to
-    the end of the text. A loop that finds each line of a text with
-    `text.indexOf("\n", start)` therefore reads the text once.
+  - `slice`, `substring`, `startsWith` and `endsWith` cost in proportion to the
+    length of the part that they copy or compare. `indexOf`, `lastIndexOf` and
+    `includes` cost in proportion to the distance from the position where they
+    start to the match, or to the end of the text. A loop that finds each line
+    of a text with `text.indexOf("\n", start)` therefore reads the text once. A
+    search for half of a surrogate pair reads the whole text.
   - `+`, `concat` and a template literal copy all their parts. A loop that
     appends to a text copies the text in each pass. An array with one `join`
     after the loop copies it once.

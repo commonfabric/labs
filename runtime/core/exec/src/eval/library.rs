@@ -63,7 +63,6 @@ pub(crate) fn run(
 
 fn operand(datum: &Datum) -> Result<Operand<'_>, RunFault> {
     Ok(match &*datum.value {
-        Value::Some(value) => return operand(value),
         Value::Number(value) => Operand::Number(f64::from_bits(value.bits())),
         Value::Text(value) => Operand::Text(Cow::Borrowed(value)),
         _ => return Err(RunFault::InvalidValue),
