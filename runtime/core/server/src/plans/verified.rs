@@ -5,11 +5,15 @@
 //! own copies. One limit for the whole server applies to the copies that
 //! nothing uses at the moment.
 
-use crate::{HostResult, exec_core::cursor, http::PlanAssets};
+use crate::{
+    HostResult,
+    exec_core::{cursor, lookups::Parts},
+    http::PlanAssets,
+};
 use axum::body::Bytes;
-use commonfabric_core_exec::eval::indexed::SortedWindow;
+use commonfabric_core_exec::{eval::indexed::SortedWindow, space_instance::PrivatePlan};
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, PlanHash, QueryId, decode_executable, executable_hash,
+    ExecutablePlan, PlanHash, QueryId, WishSource, WishSpec, decode_executable, executable_hash,
 };
 use commonfabric_core_store::{binding::Store, instances::Instance};
 use commonfabric_core_verify::{InstalledPlan, PlanRejection, VerifiedPlan};
@@ -18,7 +22,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Deref,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -37,22 +41,40 @@ const fn estimate(stored: usize) -> usize {
 pub(crate) struct PlanAsset {
     pub(crate) bytes: Bytes,
     pub(crate) installed: Arc<InstalledPlan>,
+    /// What the parts of the plan need from the host that composes them.
+    pub(crate) parts: Parts,
     windows: BTreeMap<QueryId, SortedWindow>,
     used: AtomicU64,
+    /// The imports of a plan that a branch installed. The store may lack the
+    /// plan and them.
+    private: OnceLock<BTreeMap<PlanHash, Arc<Self>>>,
 }
 
 impl PlanAsset {
-    pub(crate) fn new(bytes: Bytes, installed: InstalledPlan) -> Self {
+    pub(crate) fn new(bytes: Bytes, installed: InstalledPlan, parts: Parts) -> Self {
         Self {
             bytes,
+            parts,
             windows: cursor::projected_windows(installed.verified().executable()),
             installed: Arc::new(installed),
             used: Default::default(),
+            private: Default::default(),
         }
     }
 
     pub(crate) fn verified(&self) -> VerifiedPlan<'_> {
         self.installed.verified()
+    }
+
+    /// The wishes of the plan and of its parts.
+    pub(crate) fn wishes(&self) -> impl Iterator<Item = &WishSpec> {
+        let own = self.inputs.values().filter_map(|input| input.wish.as_ref());
+        own.chain(self.parts.lookups.iter().map(|lookup| &lookup.wish))
+    }
+
+    /// Whether the plan or a part of it looks up something in the viewer's home.
+    pub(crate) fn reads_home(&self) -> bool {
+        self.wishes().any(|wish| wish.source == WishSource::Home)
     }
 
     /// The windows that the engine can read through an index.
@@ -61,7 +83,9 @@ impl PlanAsset {
     }
 
     fn cost(&self) -> usize {
-        estimate(self.bytes.len())
+        let private = self.private.get().into_iter().flatten();
+        let private: usize = private.map(|(_, plan)| estimate(plan.bytes.len())).sum();
+        estimate(self.bytes.len()) + private
     }
 }
 
@@ -206,9 +230,9 @@ pub(crate) struct SpacePlans {
     server: Arc<VerifiedPlans>,
     space: u64,
     used: RefCell<BTreeMap<PlanHash, Weak<PlanAsset>>>,
-    /// Plans that did not pass the checks. The hash of a plan fixes that,
+    /// Plans that this build cannot run. The hash of a plan fixes that,
     /// because it covers the hashes of the imports.
-    refused: RefCell<BTreeSet<PlanHash>>,
+    refused: RefCell<BTreeMap<PlanHash, PlanRejection>>,
     roots: RefCell<Roots>,
 }
 
@@ -250,12 +274,27 @@ impl SpacePlans {
         plan
     }
 
-    fn refuse(&self, hash: PlanHash, reason: &PlanRejection) {
-        crate::auth::log_error(
-            &format!("Plan {} refused", crate::auth::hex(&hash.0)),
-            reason,
-        );
-        self.refused.borrow_mut().insert(hash);
+    /// Returns why this build cannot run a plan that the space has tried.
+    pub(crate) fn refusal(&self, hash: PlanHash) -> Option<PlanRejection> {
+        self.refused.borrow().get(&hash).copied()
+    }
+
+    pub(crate) fn refuse(&self, hash: PlanHash, reason: PlanRejection) {
+        self.refuse_for(hash, reason, reason);
+    }
+
+    /// Refuses a plan because it links `import`, which is refused.
+    pub(crate) fn refuse_importer(&self, hash: PlanHash, import: PlanHash, reason: PlanRejection) {
+        let cause = format!("links plan {}: {reason}", crate::auth::hex(&import.0));
+        self.refuse_for(hash, reason, cause);
+    }
+
+    /// Names the plan and the check in the server's log, once for each space.
+    fn refuse_for(&self, hash: PlanHash, reason: PlanRejection, cause: impl std::fmt::Display) {
+        if self.refused.borrow_mut().insert(hash, reason).is_none() {
+            let plan = format!("Plan {} refused", crate::auth::hex(&hash.0));
+            crate::auth::log_error(&plan, cause);
+        }
     }
 
     /// Verifies the plan in `bytes` if it links no other one. A plan that does
@@ -264,21 +303,29 @@ impl SpacePlans {
         if let Some(plan) = self.verified(hash, bytes) {
             return Some(Declared::Verified(plan));
         }
-        if self.refused.borrow().contains(&hash) {
+        if self.refusal(hash).is_some() {
             return None;
         }
-        let plan = decode_executable(bytes).ok()?;
+        let plan = match decode_executable(bytes) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                if intact(hash, bytes) {
+                    self.refuse(hash, reason.into());
+                }
+                return None;
+            }
+        };
         if !plan.sub_plans.is_empty() {
             return Some(Declared::Decoded(plan.into()));
         }
         match InstalledPlan::from_executable(plan, hash) {
             Ok(installed) => {
-                let plan = PlanAsset::new(bytes.to_vec().into(), installed);
+                let plan = PlanAsset::new(bytes.to_vec().into(), installed, Parts::default());
                 Some(Declared::Verified(self.keep(hash, plan)))
             }
             Err(PlanRejection::HashMismatch) => None,
             Err(reason) => {
-                self.refuse(hash, &reason);
+                self.refuse(hash, reason);
                 None
             }
         }
@@ -294,25 +341,61 @@ impl SpacePlans {
         hash: PlanHash,
         bytes: &[u8],
     ) -> HostResult<Option<Arc<PlanAsset>>> {
+        self.checked(store, hash, bytes, None)
+    }
+
+    /// Does the same for a plan that a branch installed. The store may lack it
+    /// and its imports.
+    pub(crate) fn private(
+        &self,
+        store: &Store,
+        hash: PlanHash,
+        plan: PrivatePlan<'_>,
+    ) -> HostResult<Option<Arc<PlanAsset>>> {
+        self.checked(store, hash, plan.root, Some(plan))
+    }
+
+    fn checked(
+        &self,
+        store: &Store,
+        hash: PlanHash,
+        bytes: &[u8],
+        private: Option<PrivatePlan<'_>>,
+    ) -> HostResult<Option<Arc<PlanAsset>>> {
         match self.single(hash, bytes) {
             Some(Declared::Verified(plan)) => return Ok(Some(plan)),
             Some(Declared::Decoded(_)) => {}
             None => return Ok(None),
         }
+        let retained = private.map_or_else(Vec::new, |plan| {
+            let imports = plan.imports.iter().map(|import| import.value.clone());
+            imports.chain([plan.root.to_vec()]).collect()
+        });
         let providers = BTreeSet::new();
-        match PlanAssets::linked(store, hash, providers, self, &mut BTreeSet::new()) {
-            Ok(assets) => {
-                let plan = assets.entries.get(&hash);
-                Ok(plan.filter(|plan| plan.bytes == bytes).cloned())
-            }
-            Err(error) => match error.downcast_ref::<PlanRejection>() {
-                None | Some(PlanRejection::HashMismatch) => Err(error),
-                Some(reason) => {
-                    self.refuse(hash, reason);
-                    Ok(None)
+        match PlanAssets::linked(store, hash, providers, self, &mut BTreeSet::new(), retained) {
+            Ok(mut assets) => {
+                let plan = assets.entries.remove(&hash);
+                let plan = plan.filter(|plan| plan.bytes == bytes);
+                if let (Some(plan), Some(_)) = (&plan, private) {
+                    let _ = plan.private.set(assets.entries);
                 }
-            },
+                Ok(plan)
+            }
+            Err(_) if self.refusal(hash).is_some() => Ok(None),
+            Err(error) => Err(error),
         }
+    }
+
+    /// Returns a plan that a branch installed, with its imports.
+    pub(crate) fn on_branch(&self, hash: PlanHash) -> BTreeMap<PlanHash, Arc<PlanAsset>> {
+        let mut plans = BTreeMap::new();
+        if let Some(plan) = self.held(hash)
+            && let Some(imports) = plan.private.get()
+        {
+            plans.clone_from(imports);
+            plans.insert(hash, plan);
+        }
+        plans
     }
 
     /// Reads a plan for its declarations. A plan that does not pass the checks
@@ -361,7 +444,8 @@ impl SpacePlans {
         }
         let mut registered = roots.providers.clone().unwrap_or_default();
         registered.remove(&root);
-        let assets = PlanAssets::linked(store, root, registered, self, &mut roots.current)?;
+        let current = &mut roots.current;
+        let assets = PlanAssets::linked(store, root, registered, self, current, vec![])?;
         roots.imports.insert(
             root,
             Imports {
@@ -389,6 +473,7 @@ impl SpacePlans {
             order: imports.order.clone(),
             libraries: imports.libraries.clone(),
             registered: imports.registered.clone(),
+            ..Default::default()
         })
     }
 
@@ -424,6 +509,12 @@ pub(crate) fn configured(store: &Store) -> HostResult<Vec<Instance>> {
         .filter(|lineage| retained.contains(lineage))
         .filter_map(|lineage| crate::exec_core::install::configured(store, lineage).transpose())
         .collect()
+}
+
+/// Whether `bytes` are the ones that a plan's hash was made from. This build
+/// can still fail to decode them.
+pub(crate) fn intact(hash: PlanHash, bytes: &[u8]) -> bool {
+    commonfabric_core_ir::bundle::content_hash(bytes) == hash.0
 }
 
 /// Decodes a plan for its declarations, and checks its hash.

@@ -203,14 +203,15 @@ supply the policy as JSON.
 
 `CF_COMPILE` accepts the entire compiler configuration. Each field also has an
 individual override such as `CF_COMPILE_WORKERS`, `CF_COMPILE_TIMEOUT_MS` or
-`CF_COMPILE_LIMITS_WORK_BUDGET`. Isolated mode starts the same executable as a
-confined `compile-worker` with an empty environment. A save whose child fails or
-passes a limit is answered `fault`, and the server logs the reason and how long
-the child ran. An explicit `compile.executable` selects a standalone framed
-compiler, which receives its memory and processor time limits as arguments and
-sets them itself, so build it from the server's revision. The compatibility
-binary `commonfabric-row-server` uses its sibling `commonfabric-compiler` and
-resolves paths from the working directory.
+`CF_COMPILE_LIMITS_WORK_BUDGET`. Isolated mode starts the running program again
+as a confined `compile-worker` with an empty environment. On Linux this works
+even after the program's file has been replaced or removed. A save whose child
+fails or passes a limit is answered `fault`, and the server logs the reason and
+how long the child ran. An explicit `compile.executable` selects a standalone
+framed compiler, which receives its memory and processor time limits as
+arguments and sets them itself, so build it from the server's revision. The
+compatibility binary `commonfabric-row-server` uses its sibling
+`commonfabric-compiler` and resolves paths from the working directory.
 
 | Field          | Meaning                                                                                                                                              |
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -492,8 +493,11 @@ A server without an interconnect has no gate.
 Each admission is a `WritePermit`, which the server holds until the request has
 committed, failed or been abandoned. To move a space, seal its gate, await
 `drained`, and then take the final cut: the cut holds every write the gate
-admitted, and nothing commits after it. `GateTable` is a gate the operator sets
-directly. Its epochs only grow, including after it forgets a space.
+admitted, and nothing commits after it. Before the gate forgets the space, its
+`space_location` must return where the space is now. Otherwise readers on other
+servers hide the space's values for at least a lease. `GateTable` is a gate the
+operator sets directly. Its epochs only grow, including after it forgets a
+space.
 
 `Interconnect::spaces` returns a `SpaceControl` for the server that accepts the
 interconnect. Its `evict_space` closes every file the server holds open for a
