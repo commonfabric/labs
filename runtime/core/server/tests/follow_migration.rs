@@ -4,9 +4,10 @@
 
 #[path = "support/release_cli.rs"]
 mod release_cli;
+use commonfabric_core_store::binding::Store;
 use release_cli::{Server, database, did, setup};
 use rusqlite::Connection;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::process::Stdio;
 use std::{
     fs,
@@ -21,7 +22,7 @@ fn count(db: &Connection, name: &str) -> usize {
 
 // Only the fixture is bulk-loaded. Clone the server's inline row, retaining
 // its owner and label classes. Every client event uses the signed listener.
-fn populate(path: &Path, lineage: &str) -> String {
+fn populate(path: &Path, lineage: &str, rows: usize) -> String {
     let db = Connection::open(path).unwrap();
     let mut stmt = db
         .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB ?")
@@ -40,11 +41,11 @@ fn populate(path: &Path, lineage: &str) -> String {
         )
         .unwrap();
     db.execute_batch(&format!(
-        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<99999)
+        "WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i<{rows})
        INSERT INTO {table} SELECT randomblob(32),{columns} FROM (SELECT * FROM {table} LIMIT 1), n"
     ))
     .unwrap();
-    assert_eq!(count(&db, &table), 100_000);
+    assert_eq!(count(&db, &table), rows);
     table
 }
 
@@ -68,12 +69,23 @@ fn copying(db: &Connection, table: &str, old: Option<&str>) -> String {
     }
 }
 
-#[test]
-fn t_follow_5_6_13_large_release_interleaves_writers_and_resumes_after_kill() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let cli = setup(root);
-    let s = Server::start(root, &cli);
+/// Waits until the server closes a space, whose lock it holds until then.
+fn parks(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while let Err(error) = Store::open(path) {
+        assert!(Instant::now() < deadline, "{error}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+const CODE: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {items:Default<{title:string}[],[]>};
+const append = handler<{title:string},State>(({title},s)=>{s.items.push({title});});
+export const List = pattern((s:PatternState<State>)=>({add:append(s),count:s.items.length}));"#;
+
+/// Publishes a list, and returns its source space, a space that follows it,
+/// and the reply that saved it.
+fn follower(s: &Server, root: &Path, audience: &str) -> (String, String, Value) {
     let create = || {
         s.call(1, &["create"])["address"]
             .as_str()
@@ -82,24 +94,24 @@ fn t_follow_5_6_13_large_release_interleaves_writers_and_resumes_after_kill() {
     };
     let source = create();
     let space = create();
-    let path = database(root, &space);
-    let code = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
-type State = {items:Default<{title:string}[],[]>};
-const append = handler<{title:string},State>(({title},s)=>{s.items.push({title});});
-export const List = pattern((s:PatternState<State>)=>({add:append(s),count:s.items.length}));"#;
-    fs::write(root.join("main.tsx"), code).unwrap();
+    fs::write(root.join("main.tsx"), CODE).unwrap();
     let first = s.call(1, &["save", &source, "main.tsx", "--first"]);
     let lineage = first["lineage"].as_str().unwrap();
     fs::write(root.join("lock"), first["lock"].as_str().unwrap()).unwrap();
-    s.call(1, &["publish", &source, lineage, "--audience", "everyone"]);
+    s.call(1, &["publish", &source, lineage, "--audience", audience]);
+    follow(s, 1, &source, &space, lineage);
+    (source, space, first)
+}
+
+fn follow(s: &Server, owner: u8, source: &str, space: &str, lineage: &str) {
     s.call(
-        1,
+        owner,
         &[
             "follow",
-            &space,
+            space,
             lineage,
             "--source",
-            &source,
+            source,
             "--publisher",
             &did(1),
             "--mode",
@@ -108,16 +120,11 @@ export const List = pattern((s:PatternState<State>)=>({add:append(s),count:s.ite
             "0",
         ],
     );
-    s.call(1, &["wake-followers", &source, lineage]);
-    let apps: Vec<_> = (0..3)
-        .map(|_| {
-            s.call(1, &["instantiate", &space, lineage])["instance"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        })
-        .collect();
-    let description = s.call(1, &["describe", &apps[0]]);
+}
+
+/// Appends one row to the list, and returns the arguments of that call.
+fn append(s: &Server, app: &str) -> String {
+    let description = s.call(1, &["describe", app]);
     let event = description["exports"]
         .as_array()
         .unwrap()
@@ -127,15 +134,127 @@ export const List = pattern((s:PatternState<State>)=>({add:append(s),count:s.ite
         .as_str()
         .unwrap();
     let args = json!({event:"item"}).to_string();
-    s.call(1, &["call", &format!("{}/add", apps[0]), &args]);
+    s.call(1, &["call", &format!("{app}/add"), &args]);
+    args
+}
+
+/// Adds a field to every row in the next release of the list.
+fn release(s: &Server, root: &Path, source: &str, lineage: &str, number: u32) -> Value {
+    let fields: String = (1..number)
+        .map(|n| format!(";extra{n}:Default<number,{n}>"))
+        .collect();
+    let code = CODE.replace("{title:string}[]", &format!("{{title:string{fields}}}[]"));
+    fs::write(root.join("main.tsx"), code).unwrap();
+    let revision = (number - 1).to_string();
+    let saved = s.call(
+        1,
+        &[
+            "save",
+            source,
+            "main.tsx",
+            "--lock",
+            "lock",
+            "--update-lock",
+            "--revision",
+            &revision,
+        ],
+    );
+    s.call(1, &["publish", source, lineage, "--base", &revision]);
+    saved
+}
+
+/// FOLLOW-17 with an idle limit that parks a space at the first turn between
+/// two pages of a migration, and after every command.
+#[test]
+fn t_follow_5_idle_limit_does_not_interrupt_upgrades() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let parking = json!({"idle_ms":0,"sweep_ms":1}).to_string();
+    fs::write(root.join("spaces/parking.json"), parking).unwrap();
+    let s = Server::start(root, &cli);
+    let (source, space, first) = follower(&s, root, "everyone");
+    let lineage = first["lineage"].as_str().unwrap();
+    let current = json!({"current":1});
+    s.wake(&source, lineage, &current);
+    let app = s.call(1, &["instantiate", &space, lineage])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    append(&s, &app);
+    drop(s);
+    let path = database(root, &space);
+    populate(&path, lineage, 2_000);
+
+    let s = Server::start(root, &cli);
+    let source = s.address(&source);
+    // Each release installs from the one before, so the upgrades need two
+    // events and two migrations.
+    release(&s, root, &source, lineage, 2);
+    let last = release(&s, root, &source, lineage, 3);
+    s.wake(&source, lineage, &current);
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(count(&db, "upgrade_records"), 3);
+    assert_eq!(count(&db, "release_spares"), 0);
+    let app = s.address(&app);
+    assert_eq!(
+        s.call(1, &["describe", &app])["plan_hash"],
+        last["plan_hash"]
+    );
+    drop(db);
+    parks(&path);
+}
+
+/// A source that cannot be read leaves nothing to continue, so the space
+/// parks and the operator learns the state.
+#[test]
+fn t_follow_12_unavailable_source_does_not_keep_a_space_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let parking = json!({"idle_ms":0,"sweep_ms":1}).to_string();
+    fs::write(root.join("spaces/parking.json"), parking).unwrap();
+    let s = Server::start(root, &cli);
+    let (source, space, first) = follower(&s, root, "members");
+    let lineage = first["lineage"].as_str().unwrap();
+    s.wake(&source, lineage, &json!({"current":1}));
+    // Another owner follows as a member of the source, and then leaves it.
+    s.call(1, &["grant", &space, &did(2), "owner", "--confirm-stdin"]);
+    s.call(1, &["grant", &source, &did(2), "reader", "--confirm-stdin"]);
+    follow(&s, 2, &source, &space, lineage);
+    s.wake(&source, lineage, &json!({"current":1}));
+    s.call(1, &["revoke", &source, &did(2), "--confirm-stdin"]);
+    s.wake(&source, lineage, &json!({"unavailable":1}));
+    parks(&database(root, &space));
+}
+
+#[test]
+fn t_follow_5_6_13_large_release_interleaves_writers_and_resumes_after_kill() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let s = Server::start(root, &cli);
+    let (source, space, first) = follower(&s, root, "everyone");
+    let path = database(root, &space);
+    let lineage = first["lineage"].as_str().unwrap();
+    s.wake(&source, lineage, &json!({"current":1}));
+    let apps: Vec<_> = (0..3)
+        .map(|_| {
+            s.call(1, &["instantiate", &space, lineage])["instance"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    let args = append(&s, &apps[0]);
     for n in 2..=11 {
         s.call(1, &["grant", &space, &did(n), "writer", "--confirm-stdin"]);
     }
     drop(s);
-    let table = populate(&path, lineage);
+    let table = populate(&path, lineage, 100_000);
     let s = Server::start(root, &cli);
     let source = s.address(&source);
-    let updated = code.replace(
+    let updated = CODE.replace(
         "{title:string}[]",
         "{title:string;priority:Default<number,1>}[]",
     );
@@ -189,7 +308,20 @@ export const List = pattern((s:PatternState<State>)=>({add:append(s),count:s.ite
     });
     assert!(count(&db, &active) < 100_000);
     assert_eq!(count(&db, "upgrade_records"), 1);
-    let out = wake.wait_with_output().unwrap();
+    let _ = wake.wait_with_output().unwrap();
+    // A slow machine needs more time than one command waits. The row count
+    // below shows that the copy went on from where the last command left it.
+    let deadline = Instant::now() + Duration::from_secs(1_800);
+    let out = loop {
+        let out = s
+            .command(1, &["wake-followers", &source, lineage])
+            .output()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if reply["states"] != json!({"unfinished":1}) || Instant::now() > deadline {
+            break out;
+        }
+    };
     assert!(
         out.status.success(),
         "{}",

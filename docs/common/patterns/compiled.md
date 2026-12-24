@@ -154,8 +154,9 @@ the query of that view with `Limit`.
 
 Labels are not supported. To leave two loops at once, move the inner loops to a
 function and leave them with `return`. In place of `for ... in`, write
-`for (const key of Object.keys(record))`. Declare variables with `const` or
-`let`, not `var`.
+`for (const key of Object.keys(record))`. The keys come in the order of their
+names, as in `JSON.stringify`, and not in the order in which the record was
+written. Declare variables with `const` or `let`, not `var`.
 
 End a function that returns a value with `return`, also after a loop that only
 `return` leaves. Inside a `switch`, set a variable and return it afterwards.
@@ -237,6 +238,13 @@ collection can change them. The server refuses a change from the new instance
 with `policy`. Neither pattern may give that collection a default, and both
 declare it as a list of the same `interface`. The creating pattern can have only
 one list of that `interface`.
+
+A view can also pass a collection to a child, as in
+`<Reviews reviews={s.reviews} />`. Both then declare a list of the same
+`interface`, and the child gives it no default. To share the rows, neither list
+may be optional or allow `null`, and the list of the parent may not be a `Wish`.
+If the patterns are in two files, export the `interface` from one and import it
+in the other.
 
 A new instance starts with public data only:
 

@@ -3855,7 +3855,13 @@ impl<'a> Lower<'a, '_> {
                     (id, column.ty.clone(), column.default)
                 })
             }
-            Columns::First(ty) => self.first_rows[&ty].columns.get(name).cloned(),
+            Columns::First(ty) => {
+                let column = self.first_rows[&ty].columns.get(name).cloned();
+                column.map(|(id, column, default)| {
+                    let default = default.map(|default| self.constant(column.ty, default));
+                    (id, column, default)
+                })
+            }
         };
         let (field, ty, default) = column
             .ok_or_else(|| self.plan_error(&f.file, span, format!("unknown row field `{name}`")))?;
