@@ -1015,6 +1015,7 @@ pub(crate) fn analyze_with(
                 facts.calls.extend(checked.calls);
                 facts.expressions.extend(checked.expressions);
                 facts.bindings.extend(checked.bindings);
+                facts.generic.extend(checked.generic);
                 sources.extend(helpers);
             }
         }

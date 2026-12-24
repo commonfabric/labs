@@ -37,6 +37,7 @@ const PLAN_CHANGES: &[&str] = &[
     "An editor can be bound to a private text.",
     "A request or an event on a page can read a whole list and a wished input.",
     "A `switch` takes a plain string or number, and any statement can return.",
+    "Each call of a generic function has the types of its own type arguments.",
     "A request that only a function with a parameter reads has a query of its own. [refused]",
 ];
 
