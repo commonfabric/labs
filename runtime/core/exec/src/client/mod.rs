@@ -33,8 +33,8 @@ pub mod release;
 mod session;
 pub use image::{
     ConfirmedRow, Gone, MissingTarget, Replaced, RowEdit, SessionValue, Targets, decode_field,
-    decode_rows, encode_field, materialize, materialize_with, session_key, settle_rows,
-    settle_session_inputs, storage_columns, update_rows, valid_input,
+    decode_rows, encode_field, encode_result, materialize, materialize_with, session_key,
+    settle_rows, settle_session_inputs, storage_columns, update_rows, valid_input,
 };
 pub use session::{SessionResult, session_values};
 
