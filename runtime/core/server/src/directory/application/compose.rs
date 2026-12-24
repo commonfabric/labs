@@ -3160,16 +3160,29 @@ pub(super) fn capture(
     let Value::Reference(Reference::Pattern { use_id, bindings }) = &*target.value else {
         return Err("Missing configuration".into());
     };
-    let origin = origins.get(*use_id).ok_or("Unknown configuration")?;
+    let commonfabric_core_exec::runtime::Destination::Instance(site) = entry.destination else {
+        return Err("Missing creation site".into());
+    };
+    let site = installed.plan.sub_plans.get(&site).ok_or("Missing site")?;
+    let SubPlanTarget::Reference { interface } = site.target else {
+        return Err("Static target".into());
+    };
+    // The creator supplies the inputs of its contract. The reference has the others.
+    let supplied = &installed.plan.interface.requires[&interface].inputs;
+    let bound = bindings.iter().map(|(&input, v)| (input, v.clone()));
+    let bound = bound.filter(|(input, _)| !supplied.contains_key(&ExportFieldId(input.0)));
+    let own = (&**installed.plan, frame.instance);
+    let origin = origins.find(*use_id, &bound.collect(), own);
+    let origin = origin.ok_or("Unknown configuration")?;
     let host = Program::load(live, installed).ok_or("Missing host")?;
     let mut patterns = pattern::Patterns::default();
-    let child = patterns.find(live, peer, origin);
+    let child = patterns.find(live, peer, &origin);
     let child = child.ok_or("Unavailable configuration")?;
     let child = child.declaration();
     let mut endpoints = BTreeMap::new();
     for (&input, v) in bindings {
         let Value::Reference(Reference::Handle(id)) = *v.value else {
-            return Err("Missing handle".into());
+            continue;
         };
         if entry.bound_verbs.contains_key(&id) {
             continue;

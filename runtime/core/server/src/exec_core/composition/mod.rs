@@ -604,7 +604,7 @@ pub struct Frame {
     revision: u64,
     hidden: Vec<RowKey>,
     actor: BrowserSession,
-    instance: Id,
+    pub instance: Id,
     hash: PlanHash,
 }
 
@@ -946,10 +946,9 @@ impl Frame {
         labels: &mut LabelDictionary,
         mut number: impl FnMut(
             SubPlanUseId,
-            PlanHash,
             &BTreeMap<InputId, Datum>,
             &LabelDictionary,
-        ) -> SubPlanUseId,
+        ) -> Option<SubPlanUseId>,
     ) -> HostResult<(HandlerId, Datum)> {
         let Change::SendMember(target, interface, verb, event) = &entry.change else {
             return Err("Expected member send".into());
@@ -993,11 +992,7 @@ impl Frame {
                 else {
                     return Err("Expected pattern".into());
                 };
-                let target = source.plan.sub_plans.get(use_id).map(|s| &s.target);
-                let Some(SubPlanTarget::Plan { hash }) = target else {
-                    return Err("Unknown pattern import".into());
-                };
-                let use_id = number(*use_id, *hash, bindings, labels);
+                let use_id = number(*use_id, bindings, labels).ok_or("Unknown pattern")?;
                 let bindings = bindings.clone();
                 let reference = Value::Reference(Reference::Pattern { use_id, bindings });
                 let value = Datum::new(reference, value.label.clone());

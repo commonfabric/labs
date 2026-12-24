@@ -325,16 +325,25 @@ A new instance starts with public data only:
 - A `PatternRef` takes no rows, because its caller does not know the columns of
   the pattern behind it.
 
-An instance can store a `PatternRef` that another instance gave it. Two such
-references are equal if they name the same pattern in the same version of the
-same source, bind the same instances, and the same person bound them. A stored
-reference does not need the instance that supplied it. After an update of the
-source that has the pattern, it gives the version that the space runs. If the
-updated source no longer has the pattern, if a bound instance is removed, or if
-a bound instance no longer gives what the pattern needs, a view paints nothing
-for the reference, and the server refuses an event that creates an instance from
-it with `policy`. The same refusal applies if the pattern now requires an input
-that nothing binds. The rest of the view and the other rows stay as they are.
+An instance can store a `PatternRef` that another instance gave it, or one that
+it binds itself, as in `state.offers.push({ kind: Card.bind({ team }) })`. It
+can also pass a stored reference on through a verb. Two such references are
+equal if they name the same pattern in the same version of the same source, bind
+the same instances, and the same person bound them. A stored reference does not
+need the instance that supplied it.
+
+A handler creates an instance from a stored reference by calling it with the
+inputs that its type names, as in `entry.kind({ note })`. They can be values,
+instances, and verbs that are bound to one row. An instance with such a verb is
+removed together with that row.
+
+After an update of the source that has the pattern, a stored reference gives the
+version that the space runs. If the updated source no longer has the pattern, if
+a bound instance is removed, or if a bound instance no longer gives what the
+pattern needs, a view paints nothing for the reference, and the server refuses
+an event that creates an instance from it with `policy`. The same refusal
+applies if the pattern now requires an input that nothing binds. The rest of the
+view and the other rows stay as they are.
 
 `cf test` shows the values of an instance that a handler created. It does not run
 the events of that instance, so a test cannot call its verbs, and its `once` and

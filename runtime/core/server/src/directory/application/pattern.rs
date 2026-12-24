@@ -5,6 +5,7 @@ use super::*;
 use crate::{exec_core::composition::Declaration, http::PlanAssets, protocol::ReasonClass};
 use commonfabric_core_exec::{Datum, Reference, RowKey, Value};
 use commonfabric_core_ir::identity::SiteId;
+use commonfabric_core_kernel::TimedLabel;
 use commonfabric_core_store::{
     binding::{self, Writer},
     instances::{InstanceSource, Labeled, PatternReference, StateKey},
@@ -31,29 +32,30 @@ fn key(lineage: LineageId) -> StateKey<'static> {
 }
 
 impl Configuration {
-    /// Describes the reference that `origin` bound at `site` of its plan `source`.
+    /// Describes a reference for the store. `source` is the plan that bound it.
     pub(super) fn new(
         live: &Live,
         peer: &Peer,
         source: &InstancePlan,
-        (origin, site): ([u8; 32], SubPlanUseId),
-        value: &Datum,
+        origin: &Origin,
+        class: impl Fn(&TimedLabel) -> Option<u32>,
         labels: &LabelDictionary,
-        classes: &LabelStore,
     ) -> Option<Self> {
-        let Value::Reference(Reference::Pattern { bindings, .. }) = &*value.value else {
-            return None;
+        let described = |reference| Self {
+            origin: origin.supplier,
+            site: origin.site,
+            reference,
         };
-        let SubPlanTarget::Plan { hash } = source.plan.sub_plans.get(&site)?.target else {
-            return None;
-        };
+        if let Some(record) = &origin.record {
+            return Some(described(record.clone()));
+        }
         let mut inputs = BTreeMap::new();
-        for (input, datum) in bindings {
+        for (input, datum) in &origin.bindings {
             let Value::Reference(Reference::Handle(id)) = *datum.value else {
                 return None;
             };
             let provider = live.instance_plan(peer, *id.as_bytes(), None)?;
-            let label = classes.find_class(labels.resolve(&datum.label).ok()?)?;
+            let label = class(&datum.label)?;
             let interface = source.plan.interface.requires.values().find_map(|c| {
                 let field = c.inputs.get(&ExportFieldId(input.0))?;
                 let TypeDef::Reference {
@@ -80,16 +82,12 @@ impl Configuration {
                 },
             );
         }
-        Some(Self {
-            origin: Id::from_bytes(origin),
-            site,
-            reference: PatternReference {
-                home: live.core.space_id(),
-                hash: hash.0,
-                lineage: source.plan.header.lineage.0,
-                inputs,
-            },
-        })
+        Some(described(PatternReference {
+            home: live.core.space_id(),
+            hash: origin.hash.0,
+            lineage: origin.lineage.0,
+            inputs,
+        }))
     }
 
     pub(super) fn value(&self) -> Result<Stored, ReasonClass> {
@@ -120,9 +118,10 @@ impl Configuration {
     }
 }
 
-/// A pattern reference that another instance has bound. It names a pattern of its
+/// A pattern reference that an instance has bound. It names a pattern of its
 /// author's source, and needs nothing from the instance that supplied it
 /// (DATA-72).
+#[derive(Clone)]
 pub(super) struct Origin {
     pub lineage: LineageId,
     /// The pattern that the reference was made from.
@@ -131,11 +130,36 @@ pub(super) struct Origin {
     /// The place in the supplier's plan that names the pattern.
     pub site: SubPlanUseId,
     pub supplier: Id,
-    /// The stored form. Absent if an event has just brought the reference.
+    /// The stored form. Absent until an instance stores the reference.
+    pub record: Option<PatternReference>,
+    /// The key of the record in the world's own source. Absent if an event has just
+    /// brought the reference.
     pub digest: Option<[u8; 32]>,
 }
 
 impl Origin {
+    /// Describes a reference that an instance of `plan` binds to one of the
+    /// patterns of its own source.
+    fn own(
+        plan: &ExecutablePlan,
+        instance: Id,
+        site: SubPlanUseId,
+        bindings: &BTreeMap<InputId, Datum>,
+    ) -> Option<Self> {
+        let SubPlanTarget::Plan { hash } = plan.sub_plans.get(&site)?.target else {
+            return None;
+        };
+        Some(Self {
+            lineage: plan.header.lineage,
+            hash,
+            bindings: bindings.clone(),
+            site,
+            supplier: instance,
+            record: None,
+            digest: None,
+        })
+    }
+
     /// References with the same content are equal. Who bound an input is part of
     /// the content, and the place is not (DATA-72).
     fn same(&self, other: &Self) -> bool {
@@ -212,7 +236,22 @@ impl Origins {
         }
     }
 
-    /// Finds a reference. The patterns of the world's own plan have none.
+    /// Finds a reference that a value of the world holds. `own` is the world's plan
+    /// and its instance.
+    pub(super) fn find(
+        &self,
+        number: SubPlanUseId,
+        bindings: &BTreeMap<InputId, Datum>,
+        (plan, instance): (&ExecutablePlan, Id),
+    ) -> Option<Origin> {
+        match self.known.get(&number) {
+            Some(known) if known.bindings == *bindings => Some(known.clone()),
+            Some(_) => None,
+            None => Origin::own(plan, instance, number, bindings),
+        }
+    }
+
+    /// Finds a reference that the world has from the store or from an event.
     pub(super) fn get(&self, number: SubPlanUseId) -> Option<&Origin> {
         self.known.get(&number)
     }
@@ -428,6 +467,7 @@ impl Loaded {
                     bindings,
                     site: self.site,
                     supplier: self.supplier,
+                    record: Some(self.reference),
                     digest: Some(self.digest),
                 };
                 origins.add(&plan.sub_plans, origin, labels)
@@ -449,7 +489,7 @@ impl Loaded {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonfabric_core_kernel::{IntegrityAtom, Label, TimedLabel};
+    use commonfabric_core_kernel::{IntegrityAtom, Label};
 
     #[test]
     fn a_reference_has_a_number_for_its_content() {
@@ -477,6 +517,7 @@ mod tests {
                 hash: PlanHash([7; 32]),
                 bindings: [(InputId(0), Datum::new(handle, label.clone()))].into(),
                 supplier: Id::from_bytes([1; 32]),
+                record: None,
                 digest: None,
             }
         };

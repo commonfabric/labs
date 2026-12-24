@@ -214,6 +214,13 @@ impl Room {
         send(&mut self.owner, self.chat.0, "open", n, arguments).await
     }
 
+    /// Sends a name to a verb.
+    async fn name(&mut self, app: Space, verb: &str, name: &str) {
+        let n = self.next();
+        let arguments = vec![("name", Argument::Text(name.into()))];
+        call(&mut self.owner, app, verb, n, arguments).await;
+    }
+
     /// Renames an entry of the chat through a verb of the chat or an installer.
     async fn rename(&mut self, app: Space, from: &str, to: &str) {
         let n = self.next();
@@ -560,6 +567,143 @@ async fn an_offer_shows_the_name_of_a_team_in_another_space() {
     assert_eq!(room.page(&texts).await, [1; 4]);
 }
 
+/// A chat whose offers want other inputs from the chat than a single verb.
+/// `inputs` are the types that `open` supplies with `values`.
+fn asking(inputs: &str, values: &str) -> String {
+    let chat = changed(
+        CHAT,
+        &[
+            ("row.use = entry.form({done:done({entry})});\n    }", "}"),
+            (
+                "row.use = entry.form({done:done({entry})});",
+                &format!("row.use = entry.form({{{values}}});"),
+            ),
+            (
+                "const open =",
+                "const undo = handler<void,{entry:Entry}>((_,{entry})=>{entry.used = 0;});\nconst open =",
+            ),
+        ],
+    );
+    let types = changed(TYPES, &[("PatternRef<{done:Verb<void>},", inputs)]);
+    format!("{types}{chat}")
+}
+
+/// An instance that is created from an offer gets whatever inputs its contract
+/// names, and needs no verb among them.
+#[tokio::test]
+async fn an_offer_opens_with_the_inputs_that_its_chat_supplies() {
+    for (inputs, values, title, shown) in [
+        ("", "", "s.team.name", "Reds"),
+        (
+            "note:string",
+            "note:\"Go \"+name",
+            "s.note+\" \"+s.team.name",
+            "Go one Reds",
+        ),
+        ("note?:string", "", "s.note ?? \"No note\"", "No note"),
+        (
+            "at:{x:number;y:number};tags:string[]",
+            "at:{x:1,y:2},tags:[\"a\",name]",
+            "`${s.at.x}/${s.at.y} ${s.tags.join(\"+\")}`",
+            "1/2 a+one",
+        ),
+        (
+            "undo:Verb<void>;done:Verb<void>;note:string",
+            "undo:undo({entry}),done:done({entry}),note:\"Both\"",
+            "s.note",
+            "Both",
+        ),
+    ] {
+        let mut room = Room::new().await;
+        let contract = format!("PatternRef<{{{inputs}}},");
+        let n = room.next();
+        let lock = pattern(&mut room.owner, room.space, &asking(&contract, values), n).await;
+        let n = room.next();
+        room.chat = (
+            instance(&mut room.owner, room.space, &lock, n, &[]).await,
+            lock,
+        );
+        let types = changed(TYPES, &[("PatternRef<{done:Verb<void>},", &contract)]);
+        let reply = [
+            (
+                "team:InstanceRef<Team>;done:Verb<void>",
+                "team:InstanceRef<Team>;REPLY",
+            ),
+            ("title:s.team.name,[UI]:<i>", "title:TITLE,[UI]:<i>"),
+        ];
+        let installer = changed(INSTALLER, &reply)
+            .replace("REPLY", inputs)
+            .replace("TITLE", title);
+        room.installers(&format!("{types}{installer}")).await;
+        let installer = room.installer(room.teams).await;
+        room.offer(installer, "one", false).await;
+        room.open("one").await;
+        assert_eq!(room.export("titles", &[shown]).await, [1], "{inputs}");
+        let room = room.restart().await;
+        assert_eq!(room.page(&["one"]).await, [1], "{inputs}");
+    }
+}
+
+/// A pattern that keeps offers for itself, and hands them to another chat.
+const KEEPER: &str = r#"
+interface Entry {name:string;kind:Kind;form:Form}
+type State = {team:InstanceRef<Team>;to?:InstanceRef<{install:Verb<Offered>}>;entries:Default<Entry[],[]>;opened:Default<{name:string;use?:InstanceRef<Shown>}[],[]>};
+const Banner = pattern((s:PatternState<{team:InstanceRef<Team>}>)=>({title:s.team.name,[UI]:<b>{s.team}</b>}));
+const Reply = pattern((s:PatternState<{team:InstanceRef<Team>;done:Verb<void>}>)=>({title:s.team.name,[UI]:<i>{s.team}</i>}));
+const done = handler<void,{entry:Entry}>((_,{entry})=>{entry.name = "done";});
+const add = handler<{name:string},State>(({name},s)=>{
+    s.entries.push({name,kind:Banner.bind({team:s.team}),form:Reply.bind({team:s.team})});
+});
+const open = handler<{name:string},State>(({name},s)=>{
+    const entry = s.entries.find(e=>e.name===name);
+    if (entry===undefined) throw new Error("Missing offer.");
+    s.opened.push({name});
+    const row = s.opened.at(-1);
+    if (row===undefined) throw new Error("Missing row.");
+    row.use = entry.form({done:done({entry})});
+});
+const send = handler<{name:string},State>(({name},{to,entries})=>{
+    const entry = entries.find(e=>e.name===name);
+    if (to===undefined || entry===undefined) throw new Error("Missing chat or offer.");
+    to.install({name,kind:entry.kind,form:entry.form});
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), open:open(s), send:send(s),
+    titles:s.opened.map(o=>({title:o.use?.title ?? "none"})),
+    [UI]:<ul>{s.entries.map(e=><li>{e.name}<e.kind/></li>)}</ul>
+}));
+"#;
+
+/// An instance stores references to patterns of its own source, and hands a stored
+/// reference on to another instance.
+#[tokio::test]
+async fn an_instance_keeps_offers_of_its_own_and_hands_them_on() {
+    let mut room = Room::new().await;
+    let source = format!("{TYPES}{KEEPER}");
+    let n = room.next();
+    let lock = pattern(&mut room.owner, room.space, &source, n).await;
+    let n = room.next();
+    let given = [
+        ("team", Value::Ref(room.teams[0].1)),
+        ("to", Value::Ref(room.chat.0.1)),
+    ];
+    let keeper = instance(&mut room.owner, room.space, &lock, n, &given).await;
+    room.name(keeper, "add", "one").await;
+    room.name(keeper, "send", "one").await;
+    let texts = ["one", "Reds"];
+    let chat = std::mem::replace(&mut room.chat, (keeper, lock));
+    assert_eq!(room.page(&texts).await, [1, 1]);
+    room.open("one").await;
+    assert_eq!(room.export("titles", &["Reds"]).await, [1]);
+    // The chat needs nothing from the instance that handed the offer on.
+    room.remove(keeper).await;
+    room.chat = chat;
+    let mut room = room.restart().await;
+    assert_eq!(room.page(&texts).await, [1, 1]);
+    room.open("one").await;
+    assert_eq!(room.export("titles", &["Reds"]).await, [1]);
+}
+
 /// A branch has the offers that the chat had when the branch was made.
 #[tokio::test]
 async fn a_branch_shows_the_offers_of_its_chat() {
@@ -609,7 +753,7 @@ async fn an_event_on_a_branch_keeps_the_offer() {
     let app = room.chat.0;
     let sent = send_on(&mut room.owner, app, "rename", n, names, Some(branch)).await;
     assert_eq!(sent, None);
-    let texts = ["one", "first", "Reds"];
+    let texts = ["one", "Reds"];
     assert_eq!(room.page_on(Some(branch), 1, &texts).await, [0, 1, 1]);
     assert_eq!(room.page(&texts).await, [1, 0, 1]);
     let n = room.next();
