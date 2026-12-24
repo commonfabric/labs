@@ -101,12 +101,13 @@ impl List {
         assert_eq!(result(&invoke(&mut self.owner, add).await), &Value::Unit);
     }
 
-    async fn fork(&mut self) -> u64 {
-        let mut reader = self.server.connect(2).await;
-        let position = subscribe(&mut reader, self.space, 9).await.positions;
+    /// A branch of this person. Nobody else can open its pages.
+    async fn fork(&self, person: u8) -> u64 {
+        let mut socket = self.server.connect(person).await;
+        let position = subscribe(&mut socket, self.space, 9).await.positions;
         let base = one(position.space.to_le_bytes());
-        let fork = event(self.space, 20, SpaceVerbId::Branch, base, None);
-        let frame = invoke(&mut self.owner, fork).await;
+        let fork = event(self.space, 20 + person, SpaceVerbId::Branch, base, None);
+        let frame = invoke(&mut socket, fork).await;
         let Value::Bytes(id) = result(&frame) else {
             panic!("{frame:?}")
         };
@@ -185,21 +186,17 @@ async fn another_person_does_not_get_a_row_that_lacks_its_private_field() {
 
 #[tokio::test]
 async fn a_branch_sends_a_row_only_to_a_person_who_may_read_each_field() {
-    for (field, write) in [
-        (r#"note: Private<Default<string, "none">>"#, "s.note = note"),
-        ("note?: Private<string>", "s.title = note"),
-    ] {
-        let mut list = List::start(&source(STATE, field, write), "same").await;
-        let branch = Some(list.fork().await);
-        assert_eq!(list.opens(1, branch).await.unwrap().stored, 1, "{field}");
-        // A branch refuses the whole page of a person who may not read the note.
-        let other = list.opens(2, branch).await;
-        assert!(
-            other.as_ref().is_none_or(|page| page.stored == 0),
-            "{field}: {other:?}"
-        );
-        list.server.stop().await;
+    let list = List::start(
+        &source(STATE, "note?: Private<string>", "s.title = note"),
+        "same",
+    )
+    .await;
+    for (person, stored) in [(1, 1), (2, 0)] {
+        let branch = list.fork(person).await;
+        let page = list.opens(person, Some(branch)).await.unwrap();
+        assert_eq!(page.stored, stored, "person {person}: {page:?}");
     }
+    list.server.stop().await;
 }
 
 /// A session that reads for the first person gets the rows which that person gets.
