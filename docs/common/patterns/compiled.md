@@ -73,6 +73,12 @@ Binding `add(state)` supplies the state. Returning that binding as `add` also
 exposes a verb to clients. Omit the named export for a control that should
 be reachable only through the UI.
 
+A handler refuses an action with a `throw` inside an `if`, as in
+`if (loaves > s.left) throw new Error("Not enough loaves are left.")`. Nothing
+that it wrote is kept. The page shows the message to the person who acted, if
+that person may read the values that led to the `throw` and the page may show
+them.
+
 To look up a row in a handler, compare its fields with `===` to values that you
 have before the call, as in `state.rows.find((row) => row.flavor === flavor)`.
 An index then answers the call, so the call reads only the rows it returns.
@@ -94,6 +100,77 @@ object literal with `rows.push({ flavor: "pear" })` or remove a row with
 remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
+
+## Write a loop
+
+A handler or a function at module scope can use `for (const item of items)`,
+`for (let i = 0; i < items.length; i++)`, `while` and `do ... while`. `break`
+leaves the innermost loop, and `continue` starts its next pass. In a `switch`,
+`break` leaves the `switch` and `continue` goes on with the loop around it.
+
+In the body of a pattern, the only loop is `for (const x of list)`, which may
+fill a `Map` or `Set` made in the body with `set`, `add` and `delete`. Its list
+and conditions count as read by every export. Put a loop over private data in a
+function at module scope if other exports must stay public. The body cannot
+assign a variable, so a view that needs another loop, such as a counted `for`,
+calls a function that has it.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+type State = { words: Default<number, 0> };
+
+function countWords(text: string): number {
+  let words = 0;
+  let inWord = false;
+  for (let i = 0; i < text.length; i++) {
+    if (text.slice(i, i + 1) === " ") {
+      inWord = false;
+      continue;
+    }
+    if (!inWord) words++;
+    inWord = true;
+  }
+  return words;
+}
+
+const read = handler<{ lines: string[] }, State>(({ lines }, state) => {
+  for (const line of lines) {
+    if (line === "END") break;
+    state.words += countWords(line);
+  }
+});
+
+export default pattern((state: PatternState<State>) => ({
+  words: state.words,
+  read: read(state),
+}));
+```
+
+A loop that does not end uses up the budget of its event. The event is refused
+and changes nothing. In a function whose result a view uses, such a loop refuses
+the query of that view with `Limit`.
+
+Labels are not supported. To leave two loops at once, move the inner loops to a
+function and leave them with `return`. In place of `for ... in`, write
+`for (const key of Object.keys(record))`. The keys come in the order of their
+names, as in `JSON.stringify`, and not in the order in which the record was
+written. Declare variables with `const` or `let`, not `var`.
+
+End a function that returns a value with `return`, also after a loop that only
+`return` leaves. Inside a `switch`, set a variable and return it afterwards.
+
+A `break`, `continue` or `return` that depends on a private value makes the
+rest of the loop, its later passes and the statements after the loop depend on
+that value too. A write there to a field with more readers is refused. A write
+before the jump is refused as well, because all writes of an event are checked
+together after its last statement.
 
 ## Create an instance in a handler
 
@@ -577,6 +654,64 @@ server has run the handler. Such a handler cannot change `PerSession` state,
 which only the browser has: clear a draft in another handler. One handler run
 can store about 450,000 bytes of Markdown, which is far more than an ordinary
 page has. LANG-144 lists what is kept.
+
+## Take a text apart
+
+`match` gives the first match of a regular expression without the flag `g`, or
+`null`. Read its groups by number or by name:
+
+```tsx
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  year: Default<string, "">;
+  zone: Default<string, "">;
+  tags: Default<string[], []>;
+}
+
+const read = handler<{ text: string }, State>(({ text }, state) => {
+  const date = text.match(/^(\d{4})-\d\d-\d\d(?<zone>Z|[+-]\d+)?/);
+  if (date) {
+    state.year = date[1];
+    state.zone = date.groups?.zone ?? "unknown";
+  }
+  state.tags = [...text.matchAll(/#(\w+)/g)].map((tag) => tag[1]);
+});
+
+export default pattern((state: PatternState<State>) => ({
+  year: state.year,
+  zone: state.zone,
+  tags: state.tags,
+  read: read(state),
+}));
+```
+
+`date[1]` is a `string`, because every match has that group. A match can leave
+out the group `zone`, so its type is `string | undefined`. Write the number of
+a group as a constant.
+
+A regular expression reads a text of at most 4,096 UTF-16 code units, and a
+longer one ends the event. Split it first, for example by lines with
+`text.split("\n")`.
+
+`??` keeps `null`. For the array of all matched texts write
+`text.match(/a/g) || []`. After `?.` use `??`, as in
+`text.match(/a(b)/)?.[1] ?? ""`.
+
+`text[i]` is `undefined` if the text ends before, so its type is
+`string | undefined`. `text.charAt(i)` gives `""` there.
+
+`Math.exp`, `Math.log`, `Math.pow` and `Math.hypot` give the same digits on every
+device. The last digit can differ from the one that a browser gives.
+
+The [standard library table](../../specs/compiled-row-runtime/02-pattern-language.md#the-standard-library)
+lists the methods of texts, numbers, arrays and records, and which of them the
+compiler still refuses.
 
 ## Read a response and its headers
 
@@ -1099,22 +1234,31 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
+The pattern has to return the verb that `once` calls, as `send` above.
+
 The call runs as the creator of the instance, whoever changed the row. Where the
 person who changed it may only send events to the space, the call waits, at the
 latest until the next change of somebody who may write. It reads what the
 creator may read, and its result has the readers of what it read. It is not a
-gesture of the creator, so it cannot call a verb that needs one. To run a call
-as each person instead, write `once<PerUser<Result>>(send, event)`. A person's
-own change or first look then sends that person's event, and the event may read
-fields in `PerUser`.
+gesture of the creator, so it cannot call a verb that needs one.
 
-A creator who can no longer write to the space, or read the instance, stops
-these calls for everyone. An event that becomes due then is not sent. Its call
-has the `error` `creator-lost-access` and keeps it, because an event that was
-refused is not tried again. Other events are sent once the creator has access. A
-creator who can no longer write to the space also stops the `agent` calls of the
-instance and the calls in the scope of a person, with the error `policy`. To go
-on without the creator, another person makes a new instance.
+Write `once<PerUser<Result>>(send, event)` for a call that each person makes for
+themselves, such as filling in a page that they open for the first time. It is
+sent the first time that the person opens a page that reads the call, or changes
+something themselves, while `event` has a value. It runs as that person, and the
+event may read fields in `PerUser`. Nothing is sent for a person who may only
+read the space. Opening a page sends the calls of the page's own pattern. The
+calls of an instance that is embedded in the page are sent when the person opens
+that instance's own page or changes something in it.
+
+A creator who can no longer write to the space, or read the instance, stops, for
+everyone, the calls that run as the creator. An event that becomes due then is
+not sent. Its call has the `error` `creator-lost-access` and keeps it, because
+an event that was refused is not tried again. Other events are sent once the
+creator has access. A creator who can no longer write to the space also stops
+the `agent` calls of the instance and the calls in the scope of a person, with
+the error `policy`. To go on without the creator, another person makes a new
+instance.
 
 An order can be private to some members, so that the creator may not read it.
 Write the callback so that this does not stop the other rows:

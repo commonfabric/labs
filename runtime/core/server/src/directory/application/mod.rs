@@ -99,6 +99,7 @@ pub(super) struct Worker {
     /// Who caused the changes of a commit that no connected session makes, for
     /// the spaces that read this one.
     pub(super) response_writer: Option<super::routing::RuleWriter>,
+    pub(super) supplied: Arc<super::system::Supplied>,
     // Only a contiguous row batch can carry a destination check forward.
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
     assets: RefCell<Option<crate::http::RetainedPlans>>,
@@ -456,6 +457,7 @@ impl Worker {
             pages: RefCell::new(core.pages()),
             space: RefCell::new(Some(core)),
             response_writer: None,
+            supplied: policy.supplied.clone(),
             writer: Default::default(),
             issue_deadlines: Default::default(),
             creators: Default::default(),
@@ -2010,10 +2012,11 @@ impl Execution<'_> {
             };
             // Only the authenticated root declaration can establish that an
             // optional local wish has no export. A denied read stays unavailable.
-            if !configured
-                && let (Some(live), Some(peer)) = (self.live, peer)
+            if let (Some(live), Some(peer)) = (self.live, peer)
                 && peer.verified.unrestricted()
                 && !peer.session.acts_for
+                && let readable = peer.read_access(live).is_some_and(|role| role.can_read())
+                && (!configured || readable)
             {
                 for (&input, slot) in &plan.inputs {
                     let Some(wish) = &slot.wish else { continue };
@@ -2062,6 +2065,9 @@ impl Execution<'_> {
                             .any(|o| o.name.current == wish.name)
                     {
                         continue;
+                    }
+                    if readable {
+                        world.wishes.no_export(installed.hash, input);
                     }
                     for (&q, query) in &plan.queries {
                         for param in &query.parameters {

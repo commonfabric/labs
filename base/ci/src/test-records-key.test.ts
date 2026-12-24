@@ -233,7 +233,10 @@ describe("test-records-key", () => {
             const status = options.tokenStatus ??
               (signed && world.keys.has(kid) ? 200 : 400);
             return json(
-              status === 200 ? {} : { error_description: "No such oven." },
+              status === 200 ? {} : {
+                error: "invalid_grant",
+                error_description: "No such oven.",
+              },
               status,
               options.googleAhead ?? 0,
             );
