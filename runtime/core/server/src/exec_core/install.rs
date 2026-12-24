@@ -277,6 +277,16 @@ pub(crate) fn is_configured(
     Ok(configured(store, lineage)?.is_some_and(|root| root.id.as_bytes() == &instance))
 }
 
+/// Reads the configured application of a lineage unless it was removed from
+/// the space. The store keeps the record and the descriptor of a removed root.
+pub(crate) fn installed(
+    space: &commonfabric_core_exec::space_instance::SpaceInstance,
+    lineage: LineageId,
+) -> HostResult<Option<commonfabric_core_store::instances::Instance>> {
+    let row = configured(space.store(), lineage)?;
+    Ok(row.filter(|row| !space.removed_instance(row.id)))
+}
+
 // A directory root keeps its owner and seed across releases. The column
 // bindings and relation IDs come from the lock of the installed generation.
 fn installation(
@@ -557,20 +567,52 @@ impl BrowserBindings {
         Ok(())
     }
 
-    pub(super) fn preflight(&mut self, store: &Store) -> HostResult<()> {
-        let existing = store.read(|s| Ok(s.relations()))?;
-        // A saved plan can have a schema before it has an instance.
-        // Only a prior installation or stored rows require instance bindings.
-        let has_rows = |lineage| {
-            store.read(|s| {
-                for key in existing.iter().filter(|r| r.lineage == lineage) {
-                    if !s.live_classes(*key, Index::Owner, i64::MIN)?.is_empty() {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            })
+    /// Reads the descriptor of a configured installation, unless the directory
+    /// removed that installation. The store keeps the descriptor of a removed
+    /// root, and a later version of its pattern can have other state bindings.
+    fn descriptor(&self, store: &Store, lineage: LineageId) -> HostResult<Option<Vec<u8>>> {
+        let Some(bytes) = store.installation(lineage)? else {
+            return Ok(None);
         };
+        let state: Installation = crate::persistence::decode(&bytes)?;
+        let removed = self
+            .removed_instances
+            .contains(&Id::from_bytes(state.owner));
+        Ok((!removed).then_some(bytes))
+    }
+
+    /// Prepares every installation and checks that none is missing.
+    pub(super) fn preflight(&mut self, store: &Store) -> HostResult<()> {
+        let installations = self.prepare(store)?;
+        let omitted = store
+            .read(|s| Ok(s.relations()))?
+            .into_iter()
+            .map(|r| r.lineage)
+            .filter(|lineage| !installations.values().any(|s| s.lineage == *lineage))
+            .collect::<BTreeSet<_>>();
+        for lineage in omitted {
+            // A configured installation always needs its own descriptor in the
+            // root graph. All other rows in a directory belong to an instance.
+            // Rows of a lineage without an instance do not keep the space from
+            // opening (LIFE-72).
+            if self.descriptor(store, lineage)?.is_some()
+                || self.directory_instances.is_none()
+                    && has_rows(store, lineage)?
+                    && !store
+                        .active_plan(lineage)?
+                        .is_some_and(crate::directory::system::standalone)
+            {
+                return Err("Missing installed lineage".into());
+            }
+        }
+        self.installations = installations;
+        Ok(())
+    }
+
+    /// Resolves the state of each installed plan. It does not look at lineages
+    /// without a plan among the assets, which [`Self::preflight`] checks.
+    fn prepare(&mut self, store: &Store) -> HostResult<BTreeMap<[u8; 32], State>> {
+        let existing = store.read(|s| Ok(s.relations()))?;
         let mut pending = std::mem::take(&mut self.installations);
         pending.retain(|_, state| state.selection.directory.is_some());
         for row in &self.seed.rows {
@@ -592,7 +634,7 @@ impl BrowserBindings {
             if !schemas.insert(lineage) {
                 return Err("Conflicting instance lineages".into());
             }
-            let descriptor = store.installation(lineage)?;
+            let descriptor = self.descriptor(store, lineage)?;
             if descriptor.is_none()
                 && pending
                     .values()
@@ -622,7 +664,7 @@ impl BrowserBindings {
                     .chain(imported)
                     .collect::<Vec<_>>();
                 store.check_layout_with_retired(plan, &other)?;
-                if previous.is_none() && has_rows(lineage)? {
+                if previous.is_none() && has_rows(store, lineage)? {
                     let mut old = store
                         .retained_plans()?
                         .into_iter()
@@ -823,27 +865,21 @@ impl BrowserBindings {
                 return Err("Duplicate instance owner".into());
             }
         }
-        let omitted = existing
-            .iter()
-            .map(|r| r.lineage)
-            .filter(|lineage| !pending.values().any(|s| s.lineage == *lineage))
-            .collect::<BTreeSet<_>>();
-        for lineage in omitted {
-            // Independent directory instances own their rows. A configured
-            // installation always needs its own descriptor in the root graph.
-            if store.installation(lineage)?.is_some()
-                || !self.directory_lineages.contains(&lineage)
-                    && has_rows(lineage)?
-                    && !store
-                        .active_plan(lineage)?
-                        .is_some_and(crate::directory::system::standalone)
-            {
-                return Err("Missing installed lineage".into());
+        Ok(pending)
+    }
+}
+
+/// Tells whether a lineage has stored rows. A saved plan can have a schema
+/// before it has an instance, so a schema alone requires no bindings.
+fn has_rows(store: &Store, lineage: LineageId) -> HostResult<bool> {
+    Ok(store.read(|s| {
+        for key in s.relations().iter().filter(|r| r.lineage == lineage) {
+            if !s.live_classes(*key, Index::Owner, i64::MIN)?.is_empty() {
+                return Ok(true);
             }
         }
-        self.installations = pending;
-        Ok(())
-    }
+        Ok(false)
+    })?)
 }
 
 fn shape(plan: &ExecutablePlan) -> BTreeMap<u32, (u8, Option<u32>, Option<u32>)> {
@@ -1193,7 +1229,7 @@ pub(crate) fn initial_state(
         });
     }
     let mut host = BrowserBindings::new(assets.clone(), vec![actor], seed);
-    host.preflight(store)?;
+    host.installations = host.prepare(store)?;
     host.identity = Some(identity);
     let labels = host.prepare_labels(store)?;
     let mut state = std::mem::take(&mut host.installations)

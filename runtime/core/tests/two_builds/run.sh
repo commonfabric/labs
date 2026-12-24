@@ -47,7 +47,9 @@ source.write_text(text.replace(codepoint, "Ok(self.to_utf16().cmp(&other.to_utf1
 PY
 (
   cd "$mutant/runtime/core"
-  cargo build --locked --target-dir "$mutant/target" -p commonfabric-core-wasm \
+  # Isolate the copy's build from the caller's environment and Cargo configuration.
+  CARGO_BUILD_BUILD_DIR="$mutant/target" cargo build --locked \
+    --target-dir "$mutant/target" -p commonfabric-core-wasm \
     --target wasm32-unknown-unknown --profile wasm-release
 )
 
