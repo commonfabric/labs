@@ -272,7 +272,7 @@ async fn space_for_root(owner: &mut Socket) -> Space {
 }
 
 /// The store of a space. A server with a `creation.json` has its own folder.
-fn database(dir: &Path, space: [u8; 32]) -> std::path::PathBuf {
+pub(super) fn database(dir: &Path, space: [u8; 32]) -> std::path::PathBuf {
     let folder = if dir.join("creation.json").exists() {
         "spaces/data"
     } else {
@@ -3422,7 +3422,7 @@ async fn three_spaces() -> (tempfile::TempDir, Server, Socket, [Space; 3]) {
     (dir, server, owner, spaces)
 }
 
-fn address(server: &Server, instance: Space) -> Value {
+pub(super) fn address(server: &Server, instance: Space) -> Value {
     text(&format!(
         "cf://{}/{}/cfrow1:{}",
         server.addr,

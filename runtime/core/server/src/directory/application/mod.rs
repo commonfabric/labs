@@ -102,6 +102,9 @@ pub(super) struct Worker {
     /// The fields for which the operator was told that an instance on an
     /// earlier plan cannot write a row, or that its value was dropped.
     unmatched: RefCell<std::collections::BTreeSet<(RelationKey, FieldId)>>,
+    /// The instances for which the operator was told that others cannot read
+    /// them, with their plans.
+    unreadable: RefCell<std::collections::BTreeSet<(Id, PlanHash)>>,
     /// The rules that have no event left to send, and what can change that.
     pub(super) settled_rules: BTreeMap<event::RuleKey, event::Settled>,
     /// Who caused the changes of a commit that no connected session makes, for
@@ -400,6 +403,7 @@ impl Worker {
             creators: Default::default(),
             failed_triggers: Default::default(),
             unmatched: Default::default(),
+            unreadable: Default::default(),
             settled_rules: Default::default(),
             #[cfg(test)]
             issue_time: None,

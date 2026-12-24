@@ -416,8 +416,19 @@ impl Tab {
         render
     }
 
+    /// Waits until the server ends the connection.
+    pub(super) async fn closes(&mut self) {
+        loop {
+            let update = timeout(std::time::Duration::from_secs(20), self.socket.next());
+            match update.await.expect("The page stayed open") {
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
     /// Waits until the open page has painted each text.
-    async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
+    pub(super) async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
         while !texts.is_empty() {
             let update = self.socket.next();
             let Ok(message) = timeout(std::time::Duration::from_secs(20), update).await else {
