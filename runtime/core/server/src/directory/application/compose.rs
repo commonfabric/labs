@@ -981,7 +981,7 @@ impl Live {
             reader,
             &mut host.world,
             &host.session,
-            (handle, interface, label),
+            (handle, interface, known),
             labels,
         )?;
         Some(ProviderExpiry(None))
