@@ -391,13 +391,24 @@ pub(super) async fn subscription(
         include_changes: paint,
         session_values: vec![],
     });
-    socket
-        .send(Message::Binary(request.encode().unwrap().into()))
-        .await
-        .unwrap();
-    let reply = receive(&mut socket).await;
-    let ServerMessage::First(first) = reply else {
-        panic!("Expected first, got {reply:?}")
+    let mut attempts = 0..100;
+    let first = loop {
+        socket
+            .send(Message::Binary(request.encode().unwrap().into()))
+            .await
+            .unwrap();
+        match receive(&mut socket).await {
+            ServerMessage::First(first) => break first,
+            // A space that the view reads is in use. The server asks for the
+            // same request after this time.
+            ServerMessage::Refusal(RefusalMessage {
+                reason: Refusal::Busy { retry_after_ms },
+                ..
+            }) if attempts.next().is_some() => {
+                tokio::time::sleep(Duration::from_millis(retry_after_ms.into())).await;
+            }
+            reply => panic!("Expected first, got {reply:?}"),
+        }
     };
     assert_eq!(first.request_id, 42);
     assert!(!first.dictionaries.plans.is_empty());
