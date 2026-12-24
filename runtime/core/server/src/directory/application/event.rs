@@ -1898,7 +1898,9 @@ impl Live {
     /// pattern exports admits whoever its verb admits, if that person can read
     /// the page. An exported handler captures nothing from a list row, so the
     /// row that the event names does not matter here. Any other handler needs a
-    /// writer, whatever its type declares, because no verb offers it.
+    /// writer, whatever its type declares, because no verb offers it. A handler
+    /// that only calls other instances needs no writer here, because each of
+    /// them checks the person who presses.
     pub(in crate::directory) fn page_role(
         &self,
         peer: &Peer,
@@ -1911,10 +1913,14 @@ impl Live {
             .get(&handler)
             .and_then(|def| verb_access(peer, def.exported_verb?.0, plan, Some(&self.core)))
             .filter(|&(target, _)| target == handler);
-        match exported {
-            Some((_, role)) => role.max(Role::Reader),
+        let declared = match exported {
+            Some((_, role)) => role,
             None => verb_role(plan, handler).max(Role::Writer),
+        };
+        if declared == Role::Writer && only_calls(plan, handler) {
+            return Role::Reader;
         }
+        declared.max(Role::Reader)
     }
 
     /// Checks a bound action without interpreting a colliding verb number.
@@ -2187,6 +2193,33 @@ struct Acting<'a> {
     delegated: bool,
     /// The identifier of the session's key.
     signer: &'a str,
+}
+
+/// Whether a handler calls other instances and changes nothing in its own space
+/// except the person's session state.
+fn only_calls(plan: &ExecutablePlan, handler: HandlerId) -> bool {
+    let Some(definition) = plan.handlers.get(&handler) else {
+        return false;
+    };
+    let effects = &definition.effects;
+    let in_session = |id: &RelationId| {
+        let relation = plan.relations.get(id);
+        relation.is_some_and(|relation| relation.scope == Scope::PerSession)
+    };
+    let member = |target: &_| {
+        matches!(
+            target,
+            commonfabric_core_ir::plan::EventTarget::Member { .. }
+        )
+    };
+    !effects.sends.is_empty()
+        && effects.sends.iter().all(member)
+        && effects.writes.iter().all(|used| in_session(&used.relation))
+        && effects.creates.iter().all(in_session)
+        && effects.removes.iter().all(in_session)
+        && effects.writes_through_parameters.is_empty()
+        && effects.creates_instances.is_empty()
+        && effects.effects.is_empty()
 }
 
 fn verb_access(

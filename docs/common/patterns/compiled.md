@@ -1031,7 +1031,7 @@ a `reader` to filter, search, or select an item to inspect, wrap the event in
 `PerSpace` writes for `writer` or `owner`, unless everyone who can read the page
 may make that change, as in a guest book or a poll.
 
-A reader can press a button in the browser in two cases:
+A reader can press a button in the browser in three cases:
 
 - The handler writes only `PerSession` state and stays local to the tab. For
   example, pass the recipe name from a dinner button and store it in a
@@ -1042,11 +1042,17 @@ A reader can press a button in the browser in two cases:
   For example, a reader can sign a guest book or vote in a poll. Bind the same
   application to the button and to the export: `const vote = add(s)`, then
   `add: vote` and `onClick={vote}`. The button can also be in a row of a list.
+- The handler only calls verbs of other instances, and writes at most
+  `PerSession` state. The called instance checks whether the person may send its
+  verb, in its own space. For example, a reader of your page can add to a
+  [board in another space](#call-an-instance-in-another-space) where they are a
+  writer.
 
 Reading a shared collection inside the handler can send the bound action
 to the server, even if the handler writes only a selection. The server
-requires at least `writer` for a handler that the pattern does not return,
-also if its event type is wrapped in `AdmitsSender<Event>`. If an exported verb
+requires at least `writer` for any other handler that the pattern does not
+return, also if its event type is wrapped in `AdmitsSender<Event>`. If an
+exported verb
 must reject unknown recipes, keep its validation and use a separate handler for
 the button. Test the button in a browser as a reader and check that a second
 tab keeps its own selection.
@@ -1495,8 +1501,9 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
-The person who presses needs their own access to the board. The board's space
-checks it as for a call made there. If it refuses, the person sees the kind of
+The person who presses needs their own access to the board, and needs only to
+read your view's space if the handler writes nothing there. The board's space
+checks the access as for a call made there. If it refuses, the person sees the kind of
 refusal. The text of an error thrown by the board stays in its space, so check
 what you can in your own view.
 

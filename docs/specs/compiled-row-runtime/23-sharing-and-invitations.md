@@ -361,7 +361,10 @@ mail.
   from the page if the page binds the handler application that the pattern
   exports. A handler that is bound in a page and not exported needs a `writer`
   when its event reaches the server, whatever its event type declares, and a
-  `sender` still sees no page.
+  `sender` still sees no page. A person who can read a page can also press a
+  control whose handler only calls verbs of other instances and changes at most
+  session state, unless the handler requires the owner. Each called instance
+  checks the role of that person in its own space (XSPACE-67).
 
   ```text
   const leaveNote = handler<
