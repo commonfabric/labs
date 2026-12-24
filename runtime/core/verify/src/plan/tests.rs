@@ -4776,6 +4776,51 @@ fn named_imports_resolve_against_verified_hashes_and_compare_type_shapes() {
     );
 }
 
+// Only the host reads stored plans.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_stored_plan_may_name_the_fields_of_a_linked_type_otherwise() {
+    let input = InputId(3);
+    let record = |plan: &mut ExecutablePlan, name: &str| {
+        let ty = TypeId(plan.types.len() as u32);
+        let fields = PlanTable::from([(0, field(NUMBER))]);
+        plan.types.push(TypeDef::Record { fields });
+        let names = vec![name.into()];
+        plan.interface.record_names.insert(ty, names);
+        ty
+    };
+    let reads = |ty| InputDef {
+        wish: None,
+        scope: None,
+        ty,
+        kind: InputKind::Value,
+        default: None,
+        requires_integrity: None,
+    };
+    let mut remote = fixture();
+    let ty = record(&mut remote, "count");
+    remote.inputs.insert(input, reads(ty));
+    let hash = executable_hash(&remote).unwrap();
+    let remote = InstalledPlan::from_executable(remote, hash).unwrap();
+    for (name, runs) in [("count", true), ("total", false)] {
+        let mut plan = fixture();
+        let ty = record(&mut plan, name);
+        plan.inputs.insert(input, reads(ty));
+        plan.sub_plans.insert(
+            SubPlanUseId(0),
+            SubPlanUse {
+                site: SITE,
+                target: SubPlanTarget::Plan { hash },
+                mode: SubPlanMode::Once,
+                bindings: PlanTable::from([(input, Binding::Input { input })]),
+            },
+        );
+        assert_eq!(verify_plan_with_imports(&plan, &[&remote]).is_ok(), runs);
+        let expected = executable_hash(&plan).unwrap();
+        PlanSchema::stored_with_imports(&plan, expected, &[&remote]).unwrap();
+    }
+}
+
 /// A plan whose handler creates an instance of the second plan and writes one
 /// row into its collection.
 fn creation_with_a_first_row() -> (ExecutablePlan, ExecutablePlan) {

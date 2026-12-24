@@ -27,7 +27,7 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({
 }));
 "#;
 
-fn text(s: &str) -> Value {
+pub(super) fn text(s: &str) -> Value {
     Value::text(&s.into())
 }
 
@@ -1519,21 +1519,18 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
     let mut sender = server.connect(2).await;
     let call = unit_event(&mut sender, app, "note", 8).await;
     let reply = invoke(&mut sender, call).await;
-    assert!(
-        matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
-            if reason.class() == ReasonClass::Policy),
-        "{reply:?}"
-    );
+    assert_wish_refused(&reply, "subtitle");
     server.stop().await;
 }
 
-/// Answers whether an optional wish for the root's `title` shows as absent.
+/// What the page shows for an optional wish for the root's `title`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Wished {
     Absent,
     Shared,
-    /// The page does not open, because a branch does not read the root.
-    Refused,
+    /// The page shows neither the title nor that there is none, because a
+    /// branch does not read the root.
+    Unavailable,
 }
 
 /// Opens the page of `SPACE_WISH` on the main line or on a branch.
@@ -1546,11 +1543,10 @@ async fn wished(server: &Server, app: Space, page: &PlanLock, branch: Option<u64
         ServerMessage::First(first) if contains_value(&first.rows, text("shared")) => {
             Wished::Shared
         }
-        reply @ ServerMessage::First(_) => {
-            shows(reply, "missing");
+        ServerMessage::First(first) if contains_value(&first.rows, text("missing")) => {
             Wished::Absent
         }
-        ServerMessage::Refusal(_) => Wished::Refused,
+        ServerMessage::First(_) => Wished::Unavailable,
         reply => panic!("{reply:?}"),
     }
 }
@@ -1581,7 +1577,7 @@ async fn wishing(server: &Server, source: &str) -> (Socket, Wishing) {
     let page = pattern(&mut owner, space, SPACE_WISH, 12).await;
     let app = instance(&mut owner, space, &page, 13, &[]).await;
     let branch = fork_now(&mut owner, space, 14).await;
-    // The branch has the instance, so only its wish can refuse the page.
+    // The branch has the instance, so its page opens.
     let instances = ids(&rows(&mut owner, space, 9, Some(branch)).await);
     assert!(instances.contains(&app.1));
     let wishing = Wishing {
@@ -1658,7 +1654,7 @@ async fn an_optional_wish_that_the_root_lacks_is_absent_on_a_branch() {
         let (_, saved) = save_message(&mut owner, update, edit).await;
         assert_eq!(saved.revision, Some(2));
         let (main, forked) = if upgrade_branch {
-            (Absent, Refused)
+            (Absent, Unavailable)
         } else {
             (Shared, Absent)
         };
@@ -1677,7 +1673,7 @@ async fn a_removed_root_leaves_an_optional_wish_absent_only_where_it_is_gone() {
         let server = Server::start(dir.path(), 99).await;
         let (mut owner, mut w) = wishing(&server, CARD).await;
         assert_eq!(w.on_main(&server).await, Shared);
-        assert_eq!(w.on_branch(&server).await, Refused);
+        assert_eq!(w.on_branch(&server).await, Unavailable);
 
         let remove = event(w.space, 15, SpaceVerbId::Remove, one(w.root), None);
         let scope = remove_on_branch.then_some(w.branch);
@@ -1688,13 +1684,17 @@ async fn a_removed_root_leaves_an_optional_wish_absent_only_where_it_is_gone() {
         let (main, forked) = if remove_on_branch {
             (Shared, Absent)
         } else {
-            (Absent, Refused)
+            (Absent, Unavailable)
         };
         assert_eq!(w.on_main(&server).await, main);
         assert_eq!(w.on_branch(&server).await, forked);
         // A new branch has what the main line has, also after a restart.
         w.branch = fork_now(&mut owner, w.space, 16).await;
-        let latest = if remove_on_branch { Refused } else { Absent };
+        let latest = if remove_on_branch {
+            Unavailable
+        } else {
+            Absent
+        };
         assert_eq!(w.on_branch(&server).await, latest);
         server.stop().await;
         let server = Server::start(dir.path(), 99).await;
@@ -1855,14 +1855,16 @@ export const Page = pattern((s:PatternState<{title:string}>):{title:Confidential
         };
         bytes = lock;
         let delta = direct_delta(&mut reader).await;
-        if rev == 1 && required {
-            assert_removed(&delta);
-            assert!(matches!(
-                open(&server, 1, app, &page).await,
-                ServerMessage::Refusal(_)
-            ));
-        } else if rev == 1 {
-            assert_value(&delta, text("missing"));
+        if rev == 1 {
+            // The page stays and its text is gone. An offer that the reader
+            // may not read is not the same as none (LANG-114).
+            assert!(!contains_value(&delta, text("missing")));
+            let ServerMessage::First(first) = open(&server, 1, app, &page).await else {
+                panic!("Expected the page without its wish")
+            };
+            for old in ["initial", "renamed", "missing"] {
+                assert!(!contains_value(&first.rows, text(old)), "{old}");
+            }
         } else {
             assert_value(&delta, text("renamed"));
         }
@@ -4205,6 +4207,70 @@ async fn sign(owner: &mut Socket, board: Space, n: u8) -> Outcome {
     invoke(owner, call).await.outcomes[0].kind.clone()
 }
 
+/// Lists verbs of plans that need a reviewed press, in the configuration of a
+/// stopped server.
+pub(super) fn list_reviewed(dir: &Path, verbs: &[([u8; 32], u32)]) {
+    let actions = verbs.iter().map(|(plan, verb)| {
+        serde_json::json!({
+            "plan": hex::encode(plan),
+            "verb": verb,
+            "template": hex::encode([9; 32]),
+            "action": "confirm",
+            "purpose": "test",
+            "inputs": {}
+        })
+    });
+    let settings = dir.join("creation.json");
+    let mut policy: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    policy["reviewed_actions"] = actions.collect();
+    fs::write(&settings, policy.to_string()).unwrap();
+}
+
+/// The evidence that a person pressed a listed verb without an argument. It is
+/// valid in the session of `socket`.
+pub(super) async fn pressed(
+    dir: &Path,
+    socket: &mut Socket,
+    signer: u8,
+    (space, instance): Space,
+    (plan, verb): ([u8; 32], u32),
+) -> Vec<u8> {
+    use commonfabric_core_kernel::trusted::SignedGesture;
+    let request = Review {
+        request_id: 5,
+        space_id: space,
+        verb_id: verb,
+    };
+    let request = request.encode_pattern(instance).unwrap();
+    let challenge = Nonce::decode(&exchange(socket, request).await).unwrap();
+    // The evidence names the position at which the server issued the nonce.
+    let data = sharded_path(&dir.join("spaces/data"), space);
+    let stored = commonfabric_core_store::binding::ParkedRead::open(data.join("space.sqlite"));
+    let position = stored.unwrap().head().space_position;
+    let instance = hex::encode(instance);
+    let payload = serde_json::json!({
+        "plan_hash": hex::encode(plan),
+        "template_hash": hex::encode([9; 32]),
+        "action_node": "confirm",
+        "instance": instance,
+        "owning_row": instance,
+        "positions": {"space": position},
+        "disclosed_digest": hex::encode(content_hash(b"[]")),
+        "user_inputs": {},
+        "nonce": hex::encode(challenge.nonce),
+        "gesture_time": now()
+    })
+    .to_string();
+    let signature = key(signer).try_sign(&SignedGesture::to_be_signed(&payload));
+    SignedGesture {
+        payload,
+        key: key(signer).public_key().to_vec(),
+        signature: signature.unwrap().to_vec(),
+    }
+    .encode_evidence()
+}
+
 // CLIENT-70. A deployment can list a verb that needs a reviewed press. A call
 // from a page in the same space gets the answer of a direct call.
 #[tokio::test]
@@ -4217,20 +4283,10 @@ async fn a_button_does_not_skip_the_review_that_a_verb_needs() {
     let other = pattern(&mut owner, space, &other, 3).await;
     let unlisted = instance(&mut owner, space, &other, 4, &[]).await;
     let signer = Signer::new(&mut owner, space, listed).await;
-    let action = serde_json::json!({
-        "plan": hex::encode(describe_app(&mut owner, listed).await.plan_hash.0),
-        "verb": lock.exports.active["verb:entry#Page.sign"],
-        "template": hex::encode([9; 32]),
-        "action": "confirm",
-        "purpose": "sign",
-        "inputs": {}
-    });
+    let plan = describe_app(&mut owner, listed).await.plan_hash.0;
     server.stop().await;
-    let settings = dir.path().join("creation.json");
-    let mut policy: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
-    policy["reviewed_actions"] = serde_json::json!([action]);
-    std::fs::write(&settings, policy.to_string()).unwrap();
+    let verb = lock.exports.active["verb:entry#Page.sign"];
+    list_reviewed(dir.path(), &[(plan, verb)]);
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
 
@@ -4252,6 +4308,86 @@ async fn a_button_does_not_skip_the_review_that_a_verb_needs() {
     let signed = signer.press(&mut page, unlisted, 33).await;
     assert!(matches!(signed, Outcome::Committed { .. }), "{signed:?}");
     server.stop().await;
+}
+
+/// A view with a verb that calls a board.
+const SENDER: &str = r#"
+import {handler,type Default,type InstanceRef,pattern,type PatternState,type Verb}
+    from "@commonfabric/pattern-language";
+type Board=InstanceRef<{sign:Verb<{from:string}>}>;
+type State={board:Board;name:Default<string,"view">};
+const send=handler<void,State>((_,s)=>{s.board.sign({from:"view"});});
+export const Page=pattern((s:PatternState<State>)=>({name:s.name,send:send(s)}));
+"#;
+
+// CLIENT-69 and CLIENT-70. A verb that used a review calls another instance.
+// The review covers only the verb that the person confirmed, so the board still
+// refuses a verb that needs one of its own. That does not use up the review.
+#[tokio::test]
+async fn a_reviewed_press_calls_a_verb_of_another_instance() {
+    let evidence = |outcome: &Outcome| matches!(outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence);
+    let reviewed = SENDER
+        .replace("Verb<{from:string}>", "Verb<void>")
+        .replace(r#"{from:"view"}"#, "");
+    // The deployment lists the verb of the first board, the second board has a
+    // field that only a reviewed press may write, and the third has neither.
+    let cases = [
+        (SENDER, SIGNED, true, Some(ReasonClass::Evidence)),
+        (&reviewed, CONFIRMED, false, Some(ReasonClass::Policy)),
+        (SENDER, SIGNED, false, None),
+    ];
+    for (sender, board, listed, expected) in cases {
+        let (dir, server, mut owner, [space, ..]) = three_spaces().await;
+        let lock = pattern(&mut owner, space, board, 1).await;
+        let last = lock.views.active["entry#Page.last"];
+        let board = instance(&mut owner, space, &lock, 2, &[]).await;
+        let sign = (
+            describe_app(&mut owner, board).await.plan_hash.0,
+            lock.exports.active["verb:entry#Page.sign"],
+        );
+        let lock = pattern(&mut owner, space, sender, 3).await;
+        let given = [("board", Value::Ref(board.1))];
+        let app = instance(&mut owner, space, &lock, 4, &given).await;
+        let send = (
+            describe_app(&mut owner, app).await.plan_hash.0,
+            lock.exports.active["verb:entry#Page.send"],
+        );
+        server.stop().await;
+        let verbs = if listed { vec![send, sign] } else { vec![send] };
+        list_reviewed(dir.path(), &verbs);
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        let call = |n: u8, evidence: Option<Vec<u8>>| {
+            let mut call = event(app, n, SpaceVerbId::Leave, vec![0; 4], evidence);
+            call.plan = Some(send.0);
+            call.handler = send.1;
+            call
+        };
+
+        let without = invoke(&mut owner, call(30, None)).await;
+        assert!(evidence(&without.outcomes[0].kind), "{without:?}");
+        let press = pressed(dir.path(), &mut owner, 1, app, send).await;
+        let first = invoke(&mut owner, call(31, Some(press.clone()))).await;
+        let first = &first.outcomes[0].kind;
+        let again = invoke(&mut owner, call(32, Some(press))).await;
+        let again = &again.outcomes[0].kind;
+        let signed = if let Some(class) = expected {
+            for refused in [first, again] {
+                assert!(
+                    matches!(refused, Outcome::Refused { reason } if reason.class() == class),
+                    "{refused:?}"
+                );
+            }
+            "none"
+        } else {
+            assert!(matches!(first, Outcome::Committed { .. }), "{first:?}");
+            assert!(evidence(again), "{again:?}");
+            "view"
+        };
+        let stored = rows(&mut owner, board, last, None).await;
+        assert_value(&stored, text(signed));
+        server.stop().await;
+    }
 }
 
 // CLIENT-70 and T-LABEL-38. The handler of a rule can also be a verb that needs
@@ -6824,21 +6960,21 @@ export const Page = pattern((s:PatternState<State>)=>({
     let mut sender = server.connect(2).await;
 
     let mut apps = Vec::new();
-    for (n, source, first, second) in [
+    for ((n, export), source, first, second) in [
         (
-            10,
+            (10, "title"),
             noting("name", "title", "s.name", "PerUser"),
             "first",
             "second",
         ),
         (
-            20,
+            (20, "title"),
             noting("name?", "title", MAYBE, "PerSpace"),
             "first",
             "second",
         ),
         (
-            30,
+            (30, "loud"),
             noting("name", "loud", "s.name", "PerUser"),
             "first!",
             "second!",
@@ -6852,11 +6988,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         // Someone who may only send to the space cannot read its root this way.
         let call = unit_event(&mut owner, app, "note", n + 3).await;
         let reply = invoke(&mut sender, call).await;
-        assert!(
-            matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
-                if reason.class() == ReasonClass::Policy),
-            "{n} {reply:?}"
-        );
+        assert_wish_refused(&reply, export);
         apps.push((n, app, page, second));
     }
 

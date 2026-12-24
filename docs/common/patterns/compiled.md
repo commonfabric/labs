@@ -1039,6 +1039,49 @@ cannot add such a row to a public list. Assign the value in another handler, in
 a later event. A field whose type is `Confidential` hides its own value, but not
 that the row exists.
 
+An optional wish reads as `undefined` only if the home or the space offers
+nothing under that name. A required wish refuses the whole page then. If there
+is an offer of another type, or one that this person may not read, either wish
+is unavailable. An expression that uses it then shows nothing, and the rest of
+the page stays. That also holds for a comparison with `undefined`. To show
+something else, ask `isUnavailable` first, and offer to make a profile only
+where the wish reads as `undefined`. If the page shows a list whose `filter`
+uses the wish, the whole page is refused. Show such a list only where
+`isUnavailable` is false:
+
+```tsx
+// Shown at module scope.
+import {
+  isUnavailable,
+  pattern,
+  type PatternState,
+  UI,
+  type Wish,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  profile?: Wish<{ name: string }, "home", "profile">;
+}
+export const Greeting = pattern((s: PatternState<State>) => ({
+  [UI]: (
+    <p>
+      {isUnavailable(s.profile)
+        ? "Your profile cannot be shown here."
+        : s.profile === undefined
+        ? "You have no profile yet."
+        : `Hello ${s.profile.name}`}
+    </p>
+  ),
+}));
+```
+
+In a handler, an optional wish also reads as `undefined` if the caller may not
+read the offer. For example, an agent that may use only this space cannot read
+the person's home. So `undefined` in a handler does not prove that the person has
+no profile. A handler is refused with a message that names the wish if it uses a
+required wish without a value, or if the offer has another type. A handler that
+does not use the wish runs, even if its state type lists it.
+
 **Submit a guarded draft.** A baker edits a public notice in
 `draft: PerSession<string | undefined>`. If the edit handler checks the
 issuer against shared state, the server can confirm an edit while a later
@@ -1808,6 +1851,18 @@ yet.
 [XSPACE-67 to XSPACE-70](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md#writes-across-spaces)
 say how labels cross and which calls the runtime does not support yet, such as
 several calls in one handler and calls to a space on another server.
+
+## Act on a row that was just created
+
+A handler can create a row and select it, as in
+`s.lines.push({ text }); s.selected = s.lines.at(-1);`. A person can then press
+a second button that changes the selected row before the server has answered the
+first press. The server applies the second press to the row that the same `push`
+created on the same way through the handler. If the first press took another way,
+for example because another person changed what the handler checks, the second
+press changes nothing, and the person is asked to check the page and to try
+again. The same happens for a row that the handler created in a loop. Such a row
+can be used as soon as the server has answered.
 
 ## Show a pending action
 
