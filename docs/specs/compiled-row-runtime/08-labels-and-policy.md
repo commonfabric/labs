@@ -394,12 +394,14 @@ Checks run in four places:
   every press that did not begin the chain of this request. The run then has the
   text as background. The store names the events that began a chain in the space
   (VIEW-90), also after a restart. The answer to a request begins a chain of its
-  own, and so does a call that another instance makes. The search for a press
-  ends after 1,000 commits of a chain. A rule that a change of another space
-  starts gets the presses with the queued change. If the server stops before it
-  has queued the change, if the changed space changes again before the rule has
-  its turn, or if a pattern was installed or changed in the same commit, the
-  rule gets none. A run that a read of a page starts has no press.
+  own. An event that the pressed handler sends to another instance does not
+  carry the texts of the press, so what its handler stores has no such evidence.
+  The search for a press ends after 1,000 commits of a chain. A rule that a
+  change of another space starts gets the presses with the queued change. If the
+  server stops before it has queued the change, if the changed space changes
+  again before the rule has its turn, or if a pattern was installed or changed
+  in the same commit, the rule gets none. A run that a read of a page starts has
+  no press.
   A harness decides what it accepts, and tells the model which control gave the
   command (RUN-15). The rule is proposed in
   [specs#169](https://github.com/commonfabric/specs/pull/169).
