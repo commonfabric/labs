@@ -59,7 +59,7 @@ These give people the most:
 | 1.5 | The shopping list opens, and one private price reads "Not shown to you" | nothing |
 | 14.1 | Bookmarks open in a private space | nothing |
 | 5.1 | Unfolding and filtering work in a list that they may only read | 1.1 |
-| 12.1 | A trusted button in a sub-pattern works. Today it is refused |  |
+| 12.1 | A trusted button in a sub-pattern works. Today it is refused | nothing |
 | 12.3 | Parts from other spaces appear, and one that cannot be opened says why | 12.1, 12.2, 1.1 |
 | 6.7 | `agent()` works in every space | 6.1 |
 | 9.3a | A long list gets done after the tab was closed | labs#11154, labs#11168 |

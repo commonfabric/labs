@@ -203,6 +203,20 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     );
     await press.click(share);
     await press.expect(covered);
+    // One soft shadow leaves a text beside it legible. Many do not.
+    for (const [count, result] of [[1, sent], [40, covered]] as const) {
+      await page.locator("#cover").evaluate((cover, count) => {
+        const shadow = Array.from({ length: count }, () => "0 0 80px #ffffff");
+        const { style } = cover as HTMLElement;
+        style.height = "20px";
+        style.boxShadow = shadow.join(", ");
+      }, count);
+      await press.click(share);
+      await press.expect(result);
+    }
+    await page.locator("#cover").evaluate((cover) => {
+      (cover as HTMLElement).style.boxShadow = "0 0 0 400px #ffffff";
+    });
     // The control is in front of the shadow.
     await press.style("section", "position:relative;z-index:1");
     await press.click(share);
@@ -295,6 +309,18 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     await press.wait(SETTLED);
     await page.locator(share).press("Enter");
     await press.expect({ pressed: ["Send 900 euros to Ana"] });
+  },
+
+  async "a value that arrives after its control"(press, page) {
+    await press.apply([mount(9, 4)]);
+    await press.wait(SETTLED);
+    await press.apply([setHole(9, 0, "20 euros")]);
+    await press.wait(100);
+    await page.locator("form > button").press("Enter");
+    await press.expect(changed);
+    await press.wait(SETTLED);
+    await page.locator("form > button").press("Enter");
+    await press.expect({ pressed: ["20 euros"] });
   },
 
   async "other text and other rows that change all the time"(press) {
@@ -476,7 +502,17 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     expect(await described()).toEqual(["to Ana"]);
     await press.apply([setHole(1, 1, "to Ben")]);
     expect(await described()).toEqual(["to Ben"]);
-    expect(await page.locator(share).getAttribute("aria-describedby"))
-      .toBeNull();
+    const plain = page.locator(share);
+    expect(await plain.getAttribute("aria-describedby")).toBeNull();
+    // What the pattern hides from a screen reader matters only for a value.
+    const hidden = [["small", null], ["span", ["to Ana"]]] as const;
+    for (const [selector, notes] of hidden) {
+      await plain.locator(selector).evaluate((element) =>
+        element.setAttribute("aria-hidden", "true")
+      );
+      await press.apply([setHole(1, 1, "to Ana")]);
+      const id = await plain.getAttribute("aria-describedby");
+      expect(id && [await page.locator("#" + id).textContent()]).toEqual(notes);
+    }
   },
 };

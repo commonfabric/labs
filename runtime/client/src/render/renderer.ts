@@ -1000,13 +1000,11 @@ export class Renderer {
           describe.push(
             describeControl(element, () =>
               review.discloses.flatMap((id) => {
-                const value = mounted.shown.get(id);
-                const inside = mounted.holes.get(id)!.some(({ node }) =>
-                  element.contains(node as unknown as Node)
-                );
-                return inside && value !== undefined && String(value).trim()
-                  ? [String(value).trim()]
-                  : [];
+                const text = String(mounted.shown.get(id) ?? "").trim();
+                const nodes = mounted.holes.get(id)!
+                  .map(({ node }) => node as unknown as Node)
+                  .filter((node) => element.contains(node));
+                return text && nodes.length ? [{ text, nodes }] : [];
               })),
           );
         }
@@ -1265,7 +1263,7 @@ export class Renderer {
       if (this.#presses && mounted.describe.length) {
         const old = mounted.shown.get(hole);
         if (String(shown).trim() && !this.#presses.isTyped(String(shown))) {
-          if (old !== undefined && old !== shown) {
+          if (old !== shown) {
             mounted.changedAt.set(hole, performance.now());
           }
         } else mounted.changedAt.delete(hole);

@@ -1,13 +1,24 @@
 /** Tells a screen reader what a reviewed control confirms. */
 
-let notes = 0;
+/** A value that a control discloses, with the nodes in it that show it. */
+interface Value {
+  readonly text: string;
+  readonly nodes: readonly Node[];
+}
 
-/** Whether the name of the control contains what is drawn inside it. */
-function isNamedByContent(element: Element, values: readonly string[]) {
-  const hidden = element.querySelector("[aria-hidden=true]");
-  if (hidden || element.hasAttribute("aria-labelledby")) return false;
+/** Whether a person who listens to the page hears the content of the node. */
+function isSpoken(node: Node) {
+  const element = node instanceof Element ? node : node.parentElement;
+  return !element?.closest("[aria-hidden=true]");
+}
+
+/** Whether the name of the control contains the values drawn inside it. */
+function isNamedByContent(element: Element, values: readonly Value[]) {
+  if (element.hasAttribute("aria-labelledby")) return false;
   const label = element.getAttribute("aria-label");
-  return label === null || values.every((value) => label.includes(value));
+  return values.every(({ text, nodes }) =>
+    label === null ? nodes.some(isSpoken) : label.includes(text)
+  );
 }
 
 /**
@@ -18,7 +29,7 @@ function isNamedByContent(element: Element, values: readonly string[]) {
  */
 export function describeControl(
   element: Element,
-  read: () => readonly string[],
+  read: () => readonly Value[],
 ) {
   let note: HTMLElement | undefined;
   return () => {
@@ -36,12 +47,15 @@ export function describeControl(
     }
     if (!note) {
       note = document.createElement("span");
-      note.id = `cf-confirms-${++notes}`;
+      // A pattern can choose the identifiers of its own elements.
+      note.id = `cf-confirms-${crypto.randomUUID()}`;
       note.hidden = true;
       element.append(note);
     }
-    note.textContent = [element.getAttribute("aria-description"), ...values]
-      .filter(Boolean).join(", ");
+    note.textContent = [
+      element.getAttribute("aria-description"),
+      ...values.map(({ text }) => text),
+    ].filter(Boolean).join(", ");
     element.setAttribute("aria-describedby", [...others, note.id].join(" "));
   };
 }

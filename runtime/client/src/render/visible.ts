@@ -291,9 +291,29 @@ function partsInFront(
 interface Shadow {
   readonly element: Element;
   readonly box: Box;
+  readonly blur: number;
   readonly opacity: number;
 }
 
+/** How much of a shadow has faded in at a distance inside of its edge. */
+function fadedIn(distance: number, blur: number) {
+  if (!blur) return distance >= 0 ? 1 : 0;
+  // The blur is a normal distribution with half of the radius as its
+  // deviation. This curve differs from it by less than 1%.
+  return 1 / (1 + Math.exp(-1.702 * distance / (blur / 2)));
+}
+
+/** The opacity of a shadow at a point. */
+function shadowAt({ box, blur, opacity }: Shadow, x: number, y: number) {
+  return opacity *
+    (fadedIn(x - box.left, blur) - fadedIn(x - box.right, blur)) *
+    (fadedIn(y - box.top, blur) - fadedIn(y - box.bottom, blur));
+}
+
+/**
+ * The shadows that a pattern sets, which can only do so in a style attribute.
+ * Those of the library's components are too narrow or too faint to hide a text.
+ */
 function shadows(tree: Tree): Shadow[] {
   return [...tree.querySelectorAll('[style*="box-shadow"]')].flatMap(
     (element) => {
@@ -304,9 +324,10 @@ function shadows(tree: Tree): Shadow[] {
         if (shadow === "none" || shadow.includes("inset")) return [];
         const color = /^\s*([a-z]+\([^)]*\))/.exec(shadow)?.[1] ?? "";
         const lengths = shadow.slice(color.length).match(/-?[\d.]+px/g) ?? [];
-        const [x = 0, y = 0, , spread = 0] = lengths.map(parseFloat);
+        const [x = 0, y = 0, blur = 0, spread = 0] = lengths.map(parseFloat);
         return [{
           element,
+          blur,
           opacity: opacity(element) * colorOpacity(color),
           box: {
             left: left + x - spread,
@@ -390,13 +411,12 @@ function isPaintedAfter(element: Element, { at, text }: Drawn) {
 
 /** Whether a shadow of another element is drawn over the target at a point. */
 function castOver(
-  { element, box }: Shadow,
+  { element }: Shadow,
   drawn: Drawn,
   x: number,
   y: number,
 ) {
-  return contains(box, x, y) &&
-    !contains(element.getBoundingClientRect(), x, y) &&
+  return !contains(element.getBoundingClientRect(), x, y) &&
     !holds(element, drawn.at) && isPaintedAfter(element, drawn);
 }
 
@@ -434,7 +454,8 @@ function showsAt(
   }
   for (const shadow of cast) {
     if (within && holds(within, shadow.element)) continue;
-    if (castOver(shadow, drawn, x, y)) clear *= 1 - shadow.opacity;
+    const strength = shadowAt(shadow, x, y);
+    if (strength > 0.01 && castOver(shadow, drawn, x, y)) clear *= 1 - strength;
   }
   return clear >= LEGIBLE;
 }
