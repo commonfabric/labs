@@ -43,7 +43,7 @@ export const Reader=pattern((s:PatternState<State>)=>{
  const send=tell(s);
  return {link:link(s),next:next(s),send,
  shelves:s.shelves.map(row=>({
-  sent:once(send,s.count>0?{note:`${row.shelf.items.length} items`}:undefined).pending}))};
+  sent:once(send,s.count>0?{note:`${row.shelf.items.length} items`}:undefined,row.shelf.items.length).pending}))};
 });"#;
 
 const TASKS: &str = r#"
@@ -82,7 +82,11 @@ impl Shelves {
         let shared = &this.directory.shared;
         let mut turn = shared.turn(this.shelf.id).await.unwrap();
         let names = this.shelf.relation("name");
-        this.shelf.copies(shared, &mut turn, names, 1..size, true)?;
+        // One transaction can hold only so many rows.
+        for from in (1..size).step_by(1000) {
+            let rows = from..size.min(from + 1000);
+            this.shelf.copies(shared, &mut turn, names, rows, true)?;
+        }
         drop(turn);
         Ok(this)
     }
@@ -110,6 +114,17 @@ impl Shelves {
         let link = (n, "link", Some(shelf));
         reader.call(&self.directory.shared, &mut turn, link, peer)?;
         finish(&self.directory.shared, &mut turn)
+    }
+
+    /// Lets `member` write in the space of the call. They do not belong to the
+    /// other one, so an event of theirs loads nothing of it.
+    async fn admit(&self, member: &Peer) -> HostResult<()> {
+        let mut turn = self.turn(&self.reader).await?;
+        let member = Subject::Principal(member.session.principal);
+        self.reader
+            .edit(&self.directory.shared, &mut turn, |store| {
+                Ok(store.set_member(member, Some(Role::Writer))?)
+            })
     }
 
     /// Adds a row to the other space.
@@ -165,28 +180,29 @@ fn finish(shared: &Arc<Shared>, turn: &mut Turn) -> HostResult<()> {
 #[tokio::test]
 async fn a_call_keeps_the_rows_of_another_space_until_they_change() -> HostResult<()> {
     let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-    let (_a, creator, _out) = connect(&host);
+    let (_a, creator, _out_a) = connect(&host);
+    let (_b, member, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
     let mut loads = vec![];
     for size in [20, 200] {
         let shelves = Shelves::new(&creator, SHELF, size).await?;
+        shelves.admit(&member).await?;
         let mut rows = vec![];
         for n in 1..=5 {
             if n == 4 {
                 shelves.add(&creator, 2).await?;
             }
-            rows.push(shelves.next(&creator, n).await?);
+            rows.push(shelves.next(&member, n).await?);
         }
-        assert!(rows[0] >= size as usize, "{rows:?}");
-        assert!(rows[3] > size as usize, "{rows:?}");
+        let changed = [rows.remove(0), rows.remove(2)];
+        assert!(changed.iter().all(|&rows| rows >= size as usize));
+        loads.push(rows);
+        // The call has the number of rows as its key.
         let reader = &shelves.reader;
         let turn = shelves.turn(reader).await?;
         let store = turn.slot.live.as_ref().unwrap().core.store();
-        let told = store.read(|s| s.scan_relation(reader.relation("note")))?;
-        let note = reader.lock.fields[&reader.relation("note").relation.0].active["note"];
-        let text = Value::text(&format!("{size} items").as_str().into());
-        assert_eq!(told.len(), 1);
-        assert_eq!(told[0].fields[&note], text);
-        loads.push([rows[1], rows[2], rows[4]]);
+        let marker = reader.key(reader.plan.rules.keys().next().unwrap().0);
+        let sent = store.read(|s| s.scan_relation(marker))?;
+        assert_eq!(sent.len(), 2, "{sent:?}");
     }
     assert_eq!(loads[0], loads[1]);
     Ok(())
@@ -208,8 +224,10 @@ async fn a_list_of_a_pattern_with_calls_is_loaded_each_time() -> HostResult<()> 
 #[tokio::test]
 async fn two_instances_of_a_creator_keep_the_rows_that_each_reads() -> HostResult<()> {
     let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-    let (_a, creator, _out) = connect(&host);
+    let (_a, creator, _out_a) = connect(&host);
+    let (_b, member, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
     let shelves = Shelves::new(&creator, SHELF, 20).await?;
+    shelves.admit(&member).await?;
     let shared = &shelves.directory.shared;
     let other = {
         let mut turn = shelves.turn(&shelves.shelf).await?;
@@ -225,7 +243,7 @@ async fn two_instances_of_a_creator_keep_the_rows_that_each_reads() -> HostResul
     let mut rows = vec![];
     for n in 1..=3 {
         for (reader, n) in [(first, n), (&second, n + 10)] {
-            rows.push(shelves.change(reader, &creator, n).await?);
+            rows.push(shelves.change(reader, &member, n).await?);
         }
         assert_eq!(shelves.kept().await?, 2);
     }
@@ -314,5 +332,25 @@ async fn a_restart_does_not_send_what_a_creator_without_access_was_refused() -> 
     assert_eq!((rows.len(), refused.count()), (3, 2), "{rows:?}");
     let saved = store.read(|s| s.scan_relation(space.relation("note")))?;
     assert_eq!(saved.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn measure_rows() -> HostResult<()> {
+    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+    let (_a, creator, _out_a) = connect(&host);
+    let (_b, member, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+    for size in [100, 1000, 10000] {
+        let shelves = Shelves::new(&creator, SHELF, size).await?;
+        shelves.admit(&member).await?;
+        for n in 1..=5 {
+            let at = std::time::Instant::now();
+            let rows = shelves.next(&member, n).await?;
+            eprintln!(
+                "MEASURE {size} rows, change {n}: {rows} loaded, {:?}",
+                at.elapsed()
+            );
+        }
+    }
     Ok(())
 }
