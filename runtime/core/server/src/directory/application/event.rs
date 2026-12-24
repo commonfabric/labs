@@ -3310,11 +3310,7 @@ impl Execution<'_> {
             let (Some(live), Some(peer)) = (self.live, peer) else {
                 return Err(ReasonClass::Policy);
             };
-            if installed.branch.is_some()
-                || peer.session.acts_for
-                || !peer.verified.unrestricted()
-                || claim.is_some()
-            {
+            if installed.branch.is_some() || claim.is_some() {
                 return Err(ReasonClass::Policy);
             }
             let Value::Reference(commonfabric_core_exec::Reference::Handle(id)) = *target.value
