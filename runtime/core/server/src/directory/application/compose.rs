@@ -2822,9 +2822,13 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>,{time})
     return {title:answer.result??answer.error??s.name};
 });
 "#;
-    // An attempt that starts late in a minute can miss its end.
+    // An attempt that starts late in a minute can miss its end. The next one
+    // needs more time, so it waits for the next minute.
+    let mut end = 0u64;
     for margin in [1000, 4000, 16_000] {
-        let end = (now() / 60_000 + 1) * 60_000;
+        let left = std::time::Duration::from_millis(end.saturating_sub(now()));
+        tokio::time::sleep(left).await;
+        end = (now() / 60_000 + 1) * 60_000;
         match foreign_windows(provider, Check::Freshness { end, margin }).await {
             Err(error) if error.to_string() == LATE => {}
             result => return result,
