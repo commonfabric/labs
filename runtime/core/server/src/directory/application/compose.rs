@@ -2398,7 +2398,7 @@ impl Child {
         for (&input, v) in &bindings {
             if matches!(*v.value, Value::Undefined) {
                 // An absent value has no stored form that could keep a label.
-                if v.label != labels.public() {
+                if !labels.is_public(&v.label) {
                     return Err("Protected creation requires a labeled instance".into());
                 }
                 continue;

@@ -292,7 +292,7 @@ impl Live {
                 .values()
                 .any(|r| (!configured && r.scope != Scope::PerSpace) || r.allow_skip)
             || self.application.effects.harness_target(instance).is_some()
-            || crate::directory::system::standalone(installed.hash)
+            || self.application.supplied.contains(installed.hash)
         {
             return Err(ReasonClass::Invalid);
         }
@@ -482,9 +482,7 @@ impl Live {
                 .field_scopes
                 .values()
                 .any(|scope| *scope != Scope::PerSpace)
-            || crate::directory::system::standalone(installed.hash)
-            || installed.hash == crate::directory::system::REQUESTS.hash()
-            || installed.hash == crate::directory::system::PROPOSALS.hash()
+            || self.application.supplied.contains(installed.hash)
             || self.application.effects.harness_target(instance).is_some()
             || self.application.needs_ingress(self.core.store())?
         {
@@ -738,11 +736,13 @@ impl Live {
         verb: u32,
         acting: Acting<'_>,
     ) -> bool {
-        use crate::directory::system::{PROPOSALS, REQUESTS};
-        if hash == PROPOSALS.hash()
+        use crate::directory::system::REQUESTS;
+        if let Some(release) = self.application.supplied.proposals(hash)
             && (acting.principal.0 != self.core.space_id()
-                || verb != PROPOSALS.verb("propose")
-                    && (!acting.role.is_some_and(Role::is_owner) || acting.delegated))
+                || release.propose.is_none_or(|propose| {
+                    verb != propose
+                        && (!acting.role.is_some_and(Role::is_owner) || acting.delegated)
+                }))
         {
             return false;
         }
@@ -781,8 +781,8 @@ impl Live {
         }
         let mut staged_issues = false;
         let opened = peer.engine && installed.plan.interface.opened_handlers.contains(&handler);
-        use crate::directory::system::PROPOSALS;
-        let proposals = installed.hash == PROPOSALS.hash();
+        let proposals = settings.supplied.proposals(installed.hash);
+        let proposes = proposals.is_some_and(|r| r.propose == Some(message.handler));
         let queue = registry.harness_target(instance);
         let acting = Acting {
             principal: actor,
@@ -790,7 +790,7 @@ impl Live {
             delegated: peer.session.acts_for,
             signer: &did(&peer.session.session_signing_key),
         };
-        if branch.is_some() && (proposals || queue.is_some())
+        if branch.is_some() && (proposals.is_some() || queue.is_some())
             || !self.system_admits(registry, installed.hash, instance, message.handler, acting)
         {
             return Ok((self, Some(rejected(ReasonClass::Policy)), None));
@@ -1127,10 +1127,9 @@ impl Live {
                         return Ok((self, Some(outcome), None));
                     }
                 };
-                if proposals
-                    && message.handler == PROPOSALS.verb("propose")
+                if proposes
                     && commonfabric_core_abi::space::read_arguments(&message.arguments)
-                        .and_then(|mut fields| fields.remove(&1))
+                        .and_then(|mut fields| fields.remove(&proposals?.delegate?))
                         != Some(call::Value::text(
                             &did(&peer.session.session_signing_key).as_str().into(),
                         ))
@@ -3247,8 +3246,7 @@ impl Execution<'_> {
                 ))),
                 target.label.clone(),
             );
-            if forwarded.hash == crate::directory::system::PROPOSALS.hash()
-                || forwarded.hash == crate::directory::system::REQUESTS.hash()
+            if self.application.supplied.contains(forwarded.hash)
                 || registry.harness_target(id).is_some()
             {
                 return Err(ReasonClass::Policy);
@@ -3392,22 +3390,27 @@ impl Execution<'_> {
                 return Ok(id);
             }
             // A reviewed field can combine its new certificate with copied
-            // evidence or a role's confidentiality. Stage the executor's
-            // exact label with the row and the consumed gesture. A call from
-            // another space brings the evidence of its argument.
+            // evidence or a role's confidentiality. A firing can store another
+            // person's text, an agent can be sent one, and a call from another
+            // space brings the evidence of its argument, each under what led to
+            // it. Stage the executor's exact label with the row and the consumed
+            // gesture. A certificate needs the review also where the label has
+            // an author.
             let reviewed = claim.is_some()
                 && ceiling
                     .and_then(|id| plan.policies.get(&id))
                     .and_then(|policy| policy.condition(atom_kind::UI_ACTION))
                     .is_some();
-            if installed.branch.is_some()
-                || !matches!(input, Input::Demand(..) | Input::Call(_))
-                    && !shape.integrity().iter().any(|atom| match atom {
-                        IntegrityAtom::ExternalIngest(_) => true,
-                        IntegrityAtom::PolicyCertified { enforcer: None, .. } => reviewed,
-                        _ => false,
-                    })
-            {
+            let has = |evidence: fn(&IntegrityAtom) -> bool| shape.integrity().iter().any(evidence);
+            let admitted = matches!(input, Input::Demand(..) | Input::Call(_))
+                || has(|atom| matches!(atom, IntegrityAtom::ExternalIngest(_)))
+                || match has(|atom| {
+                    matches!(atom, IntegrityAtom::PolicyCertified { enforcer: None, .. })
+                }) {
+                    true => reviewed,
+                    false => has(IntegrityAtom::is_authorship),
+                };
+            if installed.branch.is_some() || !admitted {
                 return Err(ReasonClass::Policy);
             }
             let mut staged = staged_labels.borrow_mut();

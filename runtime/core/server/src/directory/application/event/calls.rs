@@ -10,7 +10,6 @@ use crate::{
         create::Shared,
         follow,
         routing::{RuleCause, RuleWriter},
-        system,
         views::members_label,
     },
     exec_core::Retry,
@@ -1199,12 +1198,14 @@ impl Live {
         let Value::Record(fields) = &*argument.value else {
             return Ok((self, Delivered::refused(ReasonClass::Invalid)));
         };
-        let proposals = &*system::PROPOSALS;
-        if row.plan == proposals.hash()
-            && verb.0 == proposals.verb("propose")
-            && !fields.get(&1).is_some_and(|key| {
-                matches!(&*key.value, Value::Text(key) if *key == call.session_key.as_str().into())
-            })
+        if let Some(release) = settings.supplied.proposals(row.plan)
+            && release.propose == Some(verb.0)
+            && !release
+                .delegate
+                .and_then(|field| fields.get(&field))
+                .is_some_and(|key| {
+                    matches!(&*key.value, Value::Text(key) if *key == call.session_key.as_str().into())
+                })
         {
             return Ok((self, Delivered::refused(ReasonClass::Policy)));
         }
