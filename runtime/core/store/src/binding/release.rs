@@ -610,9 +610,28 @@ fn remove(db: &Database, catalog: &Catalog, name: &str, schema: &Schema, id: Id)
     Ok(())
 }
 
+/// What differs between the table that a space holds and the one a plan needs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LayoutChange {
+    /// A field was added or removed, or got another type or place in its value.
+    Fields,
+    /// Only the indexes changed, or the columns that serve them.
+    Indexes,
+}
+
 impl Store {
     /// Detects changes such as promoting a packed column for a new query.
     pub fn changed_release_layouts(&self, candidate: &ExecutablePlan) -> Result<Vec<RelationId>> {
+        let changes = self.layout_changes(candidate)?;
+        Ok(changes.into_iter().map(|(relation, _)| relation).collect())
+    }
+
+    /// The relations of a plan whose stored tables have another layout. A
+    /// relation without a table does not count.
+    pub fn layout_changes(
+        &self,
+        candidate: &ExecutablePlan,
+    ) -> Result<Vec<(RelationId, LayoutChange)>> {
         let mut changed = Vec::new();
         for (relation, mut schema) in Schema::derive(candidate).map_err(Error::Format)? {
             let key = RelationKey {
@@ -623,7 +642,19 @@ impl Store {
                 schema.generation = prior.generation;
                 schema.layout = prior.layout;
                 if &schema != prior {
-                    changed.push(relation);
+                    let same = schema.fields.len() == prior.fields.len()
+                        && prior.fields.iter().all(|(id, field)| {
+                            let next = schema.fields.get(id);
+                            next.is_some_and(|next| {
+                                next.same_type(field) && next.path == field.path
+                            })
+                        });
+                    let change = if same {
+                        LayoutChange::Indexes
+                    } else {
+                        LayoutChange::Fields
+                    };
+                    changed.push((relation, change));
                 }
             }
         }
