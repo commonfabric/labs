@@ -4299,10 +4299,25 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({
         r#"s.card.detail({prefix:""})"#,
     );
     let mut wrong = vec![];
-    for ((contract, value), old, new) in [
-        (named, "name:s.title,", ""),
-        (named, "name:s.title,", "name:7,"),
-        (queried, "detail:(q:{prefix:string})=>q.prefix+s.title,", ""),
+    let query = "detail:(q:{prefix:string})=>q.prefix+s.title,";
+    for ((contract, value), old, new, spread) in [
+        (named, "name:s.title,", "", false),
+        (named, "name:s.title,", "name:7,", false),
+        (queried, query, "", false),
+        (
+            ("{heading:string;name:string}", "s.card.name"),
+            "name:s.title,",
+            "name:7,",
+            true,
+        ),
+        (
+            ("{heading:string;name:string}", "s.card.name"),
+            "name:s.title,",
+            "",
+            true,
+        ),
+        (queried, query, "", true),
+        (queried, query, "detail:(q:{prefix:string})=>7,", true),
     ] {
         let reader = r#"
 import {handler,isUnavailable,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
@@ -4320,12 +4335,24 @@ export const Page = pattern((s:PatternState<State>)=>({
         .replace("VALUE", value);
         let mut cards = pattern(&mut owner, near, provider, next()).await;
         let card = instance(&mut owner, near, &cards, next(), &[("title", text("Tea"))]).await;
+        // Another instance can pass on what the provider exports.
+        let shown = if spread {
+            let wrapper = r#"
+import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern(({page}:PatternState<{page:InstanceRef<{heading:string}>}>)=>({...page}));
+"#;
+            let wrapper = pattern(&mut owner, near, wrapper, next()).await;
+            let inputs = [("page", Value::Ref(card.1))];
+            instance(&mut owner, near, &wrapper, next(), &inputs).await
+        } else {
+            card
+        };
         let mut pages = vec![];
         for space in [near, far] {
             let page = pattern(&mut owner, space, &reader, next()).await;
             let inputs = [("note", text("here"))];
             let app = instance(&mut owner, space, &page, next(), &inputs).await;
-            call_connect(&server, dir.path(), space, app, card).await;
+            call_connect(&server, dir.path(), space, app, shown).await;
             pages.push((app, page));
         }
         // In the other space, a new page can be refused for a moment after a
@@ -4344,7 +4371,7 @@ export const Page = pattern((s:PatternState<State>)=>({
             bind_title(&mut owner, near, card.1, &cards, next(), text(title)).await;
             updates(&mut live, present).await;
             for (app, page) in &pages {
-                let place = (new, app.0 == near.0, present);
+                let place = (new, spread, app.0 == near.0, present);
                 let reply = open(&server, 1, *app, page).await;
                 let ServerMessage::First(first) = reply else {
                     wrong.push((place, format!("{reply:?}")));
