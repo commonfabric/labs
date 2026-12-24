@@ -11,7 +11,7 @@ frames.
 From `runtime/core`, run the compiler on a trusted local entry.
 
 ```sh
-cargo run --offline -p commonfabric-core-compiler --bin commonfabric-compiler -- \
+cargo run --offline --bin commonfabric-compiler -- \
   --compile compiler/tests/fixtures/tasting.tsx \
   --out-dir /tmp/tasting
 ```
@@ -22,10 +22,16 @@ The compiler follows static relative imports and re-exports within that
 directory, including extensionless paths and directory indexes. It writes
 `root.plan`, `root.debug`, `root.lock` and a plan and debug frame for each link.
 `manifest.json` lists the files, plan hashes, flow counts and links in
-installation order. When the checker reports a flow notice it also includes the
-bundle's `flowNotices` count. The command prints notices to standard error and
-the manifest path to standard output. Append a plan's debug frame to its
-executable to decode it with `decode_plan`.
+installation order, and names the compiler's version as `compilerVersion`. When
+the checker reports a flow notice it also includes the bundle's `flowNotices`
+count. The command prints notices to standard error and the manifest path to
+standard output. A notice with the rule LANG-126 marks a lookup in a handler
+that reads every row, and is not part of the count. Append a plan's debug frame
+to its executable to decode it with `decode_plan`.
+
+A change after which the compiler can give another plan for the same source adds
+a line to the list in `src/version.rs`. The length of that list is the
+compiler's version, which each plan's source record names.
 
 Before parsing, the compiler checks each source module for excessive nesting,
 long operator chains and a total of more than 2,048 syntax markers such as
@@ -63,6 +69,14 @@ total number of cases on success. It writes no plans and runs no steps. Use
 `deno task check-row-patterns` uses both `--compile` and `--check-tests`. The
 library's `check_types` alone cannot detect errors in lowering or plan
 verification.
+
+`commonfabric-compiler --compare BEFORE_DIR AFTER_DIR` lists the differences
+between two output directories of one entry as JSON, each with a kind from the
+fixed list in [`compare.rs`](../verify/src/upgrade/compare.rs). `urgent` marks
+the kinds that a reviewer looks at first. The later compile has to start from
+the lock that the earlier one wrote. `refused` lists the earlier plans that this
+build's verifier no longer accepts. `deno task compare-row-plans` runs it over
+every pattern of the base commit.
 
 ## Module exchange declarations
 
@@ -105,8 +119,40 @@ callback on filtered rows can look up the first match in the full sorted list.
 For a strict list of scalar records built from stored rows with `map`, `filter`
 and `toSorted`, the compiler can pass the earlier rows to the callback as an
 array. The query builds that stage once and preserves its order and labels. The
-callback still pays for its own lookup on each row. Replaying a list across a
-mutation of its source or captures fails the compiler's replay check.
+callback still pays on each row for a lookup that depends on the row. Replaying
+a list across a mutation of its source or captures fails the compiler's replay
+check.
+
+## Values shared by the rows of a list
+
+A list callback often reads a value that is the same for every row, such as a
+total or a lookup table made above the list. When that work contains a loop, a
+read of a collection or a search, the compiler moves everything that does not
+depend on the row into one function. The query calls it when it reaches the
+first row and passes its results to each row, so an empty list calculates
+nothing. Work written directly in the callback counts too.
+
+Each value reaches the row as if the row had calculated it. It keeps its label,
+and an array of references can hold more rows than an array value may. Every row
+joins the labels of everything the shared function read. A fault in the function
+fails the list even when no row uses the value. If a row would also have failed,
+the shared fault is the one reported.
+
+A step that can fail, such as a check that throws, removes authorship from the
+values after it, because they depend on its success. When the rows share such a
+step, the row's function keeps a marker in its place, which has the same effect.
+
+These stay with the row:
+
+- Scalar steps that need no shared value. Repeating them is cheap, and it keeps
+  direct uses of an input visible to editors, links and index reads.
+- Work written inside a condition, a loop or a nested callback that depends on
+  the row.
+- A new array that the callback passes to a function that changes it.
+- All work, when the pattern's body asks for an embedding or files an issue.
+
+Each `filter`, `map` and rendered list shares its own values. A value that two
+of them use is calculated once for each.
 
 ## Handler state bindings
 
@@ -294,11 +340,10 @@ applications.
 
 ## Survey coverage
 
-Run `cargo test --offline -p commonfabric-core-compiler --test survey` from
-`runtime/core`. The tests read the survey files from
-`base/pattern-language/survey`. Topics has two entry points. Each run collects
-and checks the selected entry's reachable modules. The compiler rejects a bundle
-with surplus modules under PLAN-91.
+Run `cargo test --offline --workspace --test survey` from `runtime/core`. The
+tests read the survey files from `base/pattern-language/survey`. Topics has two
+entry points. Each run collects and checks the selected entry's reachable
+modules. The compiler rejects a bundle with surplus modules under PLAN-91.
 
 Lunch Poll (`main.tsx`), Topics (`main.ts`), and Topics UI (`ui.tsx`) require a
 single declaration of each field and its policies. Put `WriteAuthorizedBy`
@@ -313,11 +358,11 @@ mode. The checked-in Lunch Poll, Topics, Home and FabriChat fixture locks have
 different declarations. Check mode rejects them with PLAN-11. Migrating those
 declarations requires explicit decisions about identity and retirement.
 
-Run `cargo test -p commonfabric-core-workloads --test compiled_execution` from
-`runtime/core` to execute the plans in the native evaluator. The compiler does
-not depend on the evaluator, so the tests are in the `workloads` crate, which
-links both. The tests supply an authenticated in-memory snapshot, apply admitted
-changes, and read back projections. Lunch Poll exercises profile integrity, host
+Run `cargo test --workspace --test compiled_execution` from `runtime/core` to
+execute the plans in the native evaluator. The compiler does not depend on the
+evaluator, so the tests are in the `workloads` crate, which links both. The
+tests supply an authenticated in-memory snapshot, apply admitted changes, and
+read back projections. Lunch Poll exercises profile integrity, host
 authorization, public write ceilings, vote authorship, tallies, and vote
 removal. Topics exercises tagged actions, comment counts, and text search.
 Topics UI files a batch, selects a topic, posts a reply, and filters the
@@ -381,8 +426,11 @@ determines the diagnostic (PLAN-80).
 - If some paths are refused and others allowed or live, a D18 notice names one
   refused path. A later observation that causes a refusal at commit also
   produces a notice at the staged write. Successful checks return notices in
-  `CompileResponse::Analyzed.diagnostics`. Each compiled plan also carries
-  notices for its bound handlers in its debug frame.
+  `CompileResponse::Analyzed.diagnostics`. A build adds the notices from
+  lowering there: `VIEW-11` for a read that scans or searches a collection,
+  `CLIENT-50` for an event that the browser cannot predict and `PLAN-104` for
+  what a guest receives. Each compiled plan also carries its own notices in its
+  debug frame.
 - A live path alone supplies no refusal to report. Lowering still checks the
   emitted policies, including any influences from linked inputs.
 
@@ -501,7 +549,7 @@ For the single-plan example under “Compiling local files”, run this command 
 `runtime/core`.
 
 ```sh
-cargo run --offline -p commonfabric-core-compiler --example flow_demand -- /tmp/tasting/root.plan
+cargo run --offline --example flow_demand -- /tmp/tasting/root.plan
 ```
 
 Each row gives the parameters the verifier sees used by a multi-argument pure

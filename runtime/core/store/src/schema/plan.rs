@@ -44,6 +44,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS events_retry ON events (principal, target, ret
     WHERE retry_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS events_dependency ON events (principal, retry_key) WHERE retry_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS completed_batch ON events (batch) WHERE outcome IS NOT NULL;
+CREATE INDEX IF NOT EXISTS waiting_batch ON events (batch) WHERE outcome IS NULL;
 CREATE TABLE IF NOT EXISTS retry_limits (batch INTEGER PRIMARY KEY, through_ms INTEGER,
     retired_ms INTEGER);
 CREATE TABLE IF NOT EXISTS batch_log (batch INTEGER PRIMARY KEY, record BLOB NOT NULL);
@@ -607,7 +608,7 @@ impl Schema {
             Column::Owner => ("owner".into(), Kind::Ref),
         };
         let key = match column {
-            Column::Field(_) if kind == Kind::Number => format!("substr({name}, 1, 8)"),
+            Column::Field(_) => kind.order_expression(&name),
             _ => name.clone(),
         };
         (name, key, kind)

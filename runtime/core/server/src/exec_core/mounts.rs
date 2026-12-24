@@ -2,7 +2,9 @@
 //! subscription. Each child's captures, sinks and links use its own plan.
 
 use super::*;
-use crate::{directory::application::Program, http::web_view};
+use crate::{
+    directory::application::Program, exec_core::composition::projected_member, http::web_view,
+};
 use commonfabric_core_exec::{
     Datum, Reference, VerifiedPlan, World, client::projected, eval::OutputRow,
 };
@@ -135,6 +137,9 @@ pub(crate) trait Source {
     fn program(&mut self, id: [u8; 32], site: SubPlanUseId) -> Option<([u8; 32], Program)>;
     fn observe(&mut self, id: [u8; 32]);
     fn membership(&mut self) {}
+    /// Takes the end of the current period that `view` of a child plan reads. A
+    /// member reports its own periods.
+    fn expires(&mut self, plan: &ExecutablePlan, view: ViewId);
     fn release(
         &mut self,
         plan: &ExecutablePlan,
@@ -198,7 +203,7 @@ pub(crate) fn collect<'a>(
                     view,
                 } => {
                     let value = row.field(def.holes[member].field).ok()?;
-                    if *value.value == Value::Undefined {
+                    if *value.value == Value::Undefined || value.reason().is_some() {
                         continue;
                     }
                     let id = projected::member(value)?;
@@ -303,9 +308,20 @@ pub(crate) fn collect<'a>(
                             hash
                         })?;
                     let child = assets.entries.get(&hash)?.installed.verified();
-                    let Some(world) =
-                        application(eval, &child, &row, &captures, &configured, labels)
+                    let Some((values, relations)) =
+                        captured(eval, &child, &row, &captures, configured, labels)
                     else {
+                        if matches!(site.target, SubPlanTarget::Reference { .. }) {
+                            continue;
+                        }
+                        return None;
+                    };
+                    // A position whose child has a failed input shows nothing (LANG-92).
+                    if values.values().any(|value| value.reason().is_some()) {
+                        continue;
+                    }
+                    let world = application(eval, &child, row.id, (values, relations), labels);
+                    let Some(world) = world else {
                         if matches!(site.target, SubPlanTarget::Reference { .. }) {
                             continue;
                         }
@@ -365,6 +381,9 @@ pub(crate) fn collect<'a>(
                 window: Default::default(),
             };
             let member = matches!(node, TemplateNode::MemberView { .. });
+            if !member {
+                source.expires(&verified, view);
+            }
             let dynamic = matches!(node,TemplateNode::Application{sub_plan,..} if host.interface.ref_sites.contains_key(sub_plan));
             let arrays;
             if member {
@@ -507,17 +526,22 @@ fn window(
     Ok(image)
 }
 
-fn application(
+type Captured = (
+    BTreeMap<InputId, Datum>,
+    std::collections::BTreeSet<RelationId>,
+);
+
+/// Reads the values and the relations that a row gives to its mounted child.
+fn captured(
     eval: &Evaluator,
     child: &VerifiedPlan,
     row: &OutputRow,
     captures: &BTreeMap<InputId, commonfabric_core_ir::plan::Binding>,
-    configured: &BTreeMap<InputId, Datum>,
+    mut values: BTreeMap<InputId, Datum>,
     labels: &mut LabelDictionary,
-) -> Option<World> {
+) -> Option<Captured> {
     use commonfabric_core_ir::plan::Binding as Capture;
     let mut relations = std::collections::BTreeSet::new();
-    let mut values = configured.clone();
     for (&id, binding) in captures {
         let value = match *binding {
             Capture::Column { field } => row.field(field).ok()?.clone(),
@@ -561,10 +585,63 @@ fn application(
             return None;
         }
     }
+    Some((values, relations))
+}
+
+fn application(
+    eval: &Evaluator,
+    child: &VerifiedPlan,
+    row: Id,
+    (mut values, mut relations): Captured,
+    labels: &mut LabelDictionary,
+) -> Option<World> {
+    use commonfabric_core_exec::{runtime::ArraySource, space_instance::instance_interface};
+    let array_input = |id| Some(child.is_list(child.inputs.get(&id)?.ty));
+    let mut arrays = BTreeMap::new();
+    let mut withheld = BTreeMap::new();
+    // The child reads an instance through its parent's projection. Both plans
+    // have one ID for the contract, because an ID comes from the program's
+    // lineage and the contract's shape. A contract of another program matches
+    // no projection. The choice of the instance adds its confidentiality to
+    // each member, as it does for a member the child reads in a function.
+    for (&id, member) in &child.interface.member_inputs {
+        let Some(instance) = values.get(&member.instance) else {
+            continue;
+        };
+        let (Value::Reference(Reference::Handle(handle)), Some(interface)) = (
+            &*instance.value,
+            instance_interface(child, child.inputs.get(&member.instance)?),
+        ) else {
+            return None;
+        };
+        let export = member.export;
+        let slot = (*handle, interface, Some(export));
+        if let Some(source) = eval.world.withheld.source(&slot) {
+            withheld.insert(id, source);
+            continue;
+        }
+        let Some(mut value) = projected_member(eval.world, *handle, interface, export) else {
+            continue;
+        };
+        value.label = labels.observe(&value.label, &instance.label).ok()?;
+        if array_input(id)? && !matches!(*value.value, Value::Reason(_)) {
+            arrays.insert(id, ArraySource::Passed(*handle, value.clone()));
+        }
+        values.entry(id).or_insert(value);
+    }
     let mut parameters = BTreeMap::new();
     for (id, value) in values {
-        if let Value::Reference(Reference::Row(key)) = &*value.value {
-            relations.insert(key.relation);
+        let mut pending = vec![&value];
+        while let Some(value) = pending.pop() {
+            if let Value::Reference(Reference::Row(key)) = &*value.value {
+                relations.insert(key.relation);
+            }
+            pending.extend(value.children());
+        }
+        if array_input(id)? && !matches!(*value.value, Value::Reason(_)) {
+            arrays
+                .entry(id)
+                .or_insert_with(|| ArraySource::Capture(row, value.clone()));
         }
         for (&q, query) in &child.queries {
             for param in &query.parameters {
@@ -575,13 +652,26 @@ fn application(
         }
     }
     relations.retain(|id| child.relations.contains_key(id));
+    crate::exec_core::demand::include_targets(child, &mut relations);
     let mut world = captured_world(eval.world, &relations);
     world.query_parameters = parameters;
+    world.member_arrays = arrays;
+    for (input, source) in withheld {
+        world.withheld.input(input, source);
+        for (&q, query) in &child.queries {
+            for param in &query.parameters {
+                if param.source == (ParameterSource::Input { input }) {
+                    world.withheld.parameter((q, param.id), source);
+                }
+            }
+        }
+    }
     Some(world)
 }
 
 /// A mounted child inherits the authenticated context. Copy row values and
-/// occurrence labels only for relations selected by its bindings.
+/// occurrence labels, and name the omitted rows, only for relations selected by
+/// its bindings.
 pub(crate) fn captured_world(
     parent: &World,
     relations: &std::collections::BTreeSet<RelationId>,
@@ -589,9 +679,11 @@ pub(crate) fn captured_world(
     let mut world = World {
         issue_instance: parent.issue_instance,
         issues: None,
+        requests: Some(std::rc::Rc::new(commonfabric_core_exec::requests::Unsent)),
         presence: Default::default(),
         instance_members: parent.instance_members.clone(),
         instance_roles: parent.instance_roles.clone(),
+        withheld: parent.withheld.mounted(),
         references: parent.references.clone(),
         deferred: parent.deferred.clone(),
         configured: parent.configured.clone(),
@@ -601,6 +693,7 @@ pub(crate) fn captured_world(
         reviewed_events: parent.reviewed_events.clone(),
         member_unavailable: parent.member_unavailable.clone(),
         member_queries: parent.member_queries.clone(),
+        member_arrays: Default::default(),
         member_values: parent.member_values.clone(),
         member_text: parent.member_text.clone(),
         borrowed_text: parent.borrowed_text.clone(),
@@ -615,6 +708,7 @@ pub(crate) fn captured_world(
         tombstones: parent.tombstones.clone(),
         existence: parent.existence.clone(),
         existence_ceilings: parent.existence_ceilings.clone(),
+        omitted: Default::default(),
         row_order: Default::default(),
         append_positions: Default::default(),
         cursors: parent.cursors.clone(),
@@ -630,6 +724,13 @@ pub(crate) fn captured_world(
             relation,
             id: Id::from_bytes([0; 32]),
         };
+        for (key, _) in parent
+            .omitted
+            .range(start.clone()..)
+            .take_while(|(k, _)| k.relation == relation)
+        {
+            world.omitted.insert(key.clone(), ());
+        }
         for (key, row) in parent
             .rows
             .range(start.clone()..)
@@ -671,6 +772,11 @@ impl Source for Windows<'_, '_> {
 
     fn assets(&mut self, _hash: PlanHash) -> Option<Arc<PlanAssets>> {
         Some(self.read.host.assets.clone())
+    }
+
+    fn expires(&mut self, plan: &ExecutablePlan, view: ViewId) {
+        let expiry = ProviderExpiry::shown(plan, view, self.read.policy.time);
+        self.demand.expiry.include(expiry);
     }
 
     fn member(&mut self, id: Id, _: &mut LabelDictionary, depth: usize) -> Option<Member> {
@@ -720,6 +826,10 @@ impl Source for Windows<'_, '_> {
         read.roots
             .check_local(read.actor, read.labels, guard.classes.keys().copied())
             .ok()?;
+        self.demand
+            .expiry
+            .include(ProviderExpiry::plan(&verified, policy.time));
+        self.demand.expiry.include(guard.next_expiry(policy.time));
         let (mut world, mut labels) = guard.into_parts();
         let (session, display) = policy.session(read.session, 0, &labels).ok()?;
         let homes = read.roots.attach(read.actor, &verified, &mut world);
@@ -816,6 +926,7 @@ mod tests {
         let view = ViewId(3);
         let input = views::Field {
             wrapped: false,
+            reason: None,
             value: Some(Stored::Record([(0, Stored::Bool(true))].into())),
             references: Default::default(),
             labels: vec![

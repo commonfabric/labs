@@ -57,6 +57,7 @@ use crate::{
     HostResult,
     auth::{Auth, PROTOCOL, hex},
     compile::{CompileConfig, CompileError, CompilePool},
+    page_policy,
     protocol::{ClientMessage, DecodeError, MAX_FRAME_BYTES},
 };
 
@@ -362,7 +363,7 @@ impl PlanAssets {
             }
             Ok(())
         })?;
-        Self::load_plans(store, root.map(|r| r.plan), &mut None, Some(plans))
+        Self::load_plans(store, root.map(|r| r.plan), &mut None, Some((space, plans)))
     }
 
     pub(crate) fn from_store(store: &Store, root: PlanHash) -> HostResult<Arc<Self>> {
@@ -381,11 +382,14 @@ impl PlanAssets {
         store: &Store,
         root: Option<PlanHash>,
         cache: &mut Option<RetainedPlans>,
-        mut directory: Option<BTreeMap<PlanHash, BTreeSet<Id>>>,
+        mut directory: Option<(
+            &commonfabric_core_exec::space_instance::SpaceInstance,
+            BTreeMap<PlanHash, BTreeSet<Id>>,
+        )>,
     ) -> HostResult<Arc<Self>> {
         let mut next = Self::default();
         let mut stack: Vec<_> = match &directory {
-            Some(plans) => plans.keys().copied().collect(),
+            Some((_, plans)) => plans.keys().copied().collect(),
             None => root.into_iter().collect(),
         };
         if stack.is_empty() {
@@ -402,14 +406,21 @@ impl PlanAssets {
             } else {
                 decode_executable(&bytes)?.header.lineage
             };
-            if let Some(row) = crate::exec_core::install::configured(store, lineage)?
+            let configured = match &directory {
+                Some((space, _)) => crate::exec_core::install::installed(space, lineage)?,
+                None => crate::exec_core::install::configured(store, lineage)?,
+            };
+            if let Some(row) = configured
                 && Some(row.plan) != root
             {
                 stack.push(row.plan);
                 next.registered.insert(row.plan);
                 // A configured library receives its arguments from its parent.
                 // Only an independent instance of that plan also needs a root.
-                if let Some(ids) = directory.as_mut().and_then(|d| d.get_mut(&row.plan)) {
+                if let Some(ids) = directory
+                    .as_mut()
+                    .and_then(|(_, plans)| plans.get_mut(&row.plan))
+                {
                     ids.remove(&row.id);
                 }
             }
@@ -425,7 +436,7 @@ impl PlanAssets {
         }
         let providers = next.registered.clone();
         let mut assets = Self::default().hydrate(store, next, stack, BTreeMap::new())?;
-        if let Some(plans) = directory {
+        if let Some((_, plans)) = directory {
             // A live instance can also supply an import to another root.
             Arc::get_mut(&mut assets)
                 .expect("fresh assets")
@@ -648,12 +659,18 @@ struct Asset {
     media: &'static str,
     bytes: Bytes,
     gzip: Bytes,
+    /// Content security policy of an HTML file.
+    policy: Option<HeaderValue>,
 }
 
 impl Asset {
     // Compress the verified snapshot once during registration. No request
     // opens a file or asks a compressor to read a mutable asset path.
     fn new(media: &'static str, bytes: Bytes) -> HostResult<Self> {
+        let policy = media
+            .starts_with("text/html")
+            .then(|| page_policy::shell(&bytes))
+            .transpose()?;
         let mut child = Command::new("gzip")
             .env_clear()
             .args(["-n", "-9", "-c"])
@@ -675,6 +692,7 @@ impl Asset {
             media,
             bytes,
             gzip: output.stdout.into(),
+            policy,
         })
     }
 }
@@ -895,6 +913,16 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
 }
 
 impl HttpState {
+    /// The authority at which clients open the deployment's sessions.
+    pub(crate) fn authority(&self) -> String {
+        self.auth
+            .deployment
+            .config
+            .authority
+            .clone()
+            .unwrap_or_else(|| self.address.to_string())
+    }
+
     /// Serializes development publications. A failed validation keeps the
     /// previous signed inventory and its files available as a unit.
     async fn inventory(self: &Arc<Self>) -> Arc<Builds> {
@@ -991,13 +1019,10 @@ async fn build_asset(State(state): State<Arc<HttpState>>, request: Request) -> R
         },
     )
         .into_response();
-    // The embedding document controls where a guest can navigate its own
-    // frame. Inline srcdoc guests need no URL on the frame source list.
-    if asset.media.starts_with("text/html") {
-        response.headers_mut().insert(
-            header::CONTENT_SECURITY_POLICY,
-            "frame-src 'none'".parse().unwrap(),
-        );
+    if let Some(policy) = &asset.policy {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, policy.clone());
     }
     if gzip {
         response
@@ -1087,7 +1112,14 @@ fn navigation(path: &str, headers: &HeaderMap) -> bool {
     match segments.next().unwrap_or_default() {
         "" | "join" => true,
         ".embed" => segments.next().is_some_and(|part| !part.is_empty()),
-        target if target.starts_with("cf%3A%2F%2F") => true,
+        // The two forms of a space link (ADDR-21). A carrier can escape the
+        // colons of the second, in either case of the hexadecimal digit.
+        link if ["cf%3A%2F%2F", "did:", "did%3A", "did%3a"]
+            .iter()
+            .any(|start| link.starts_with(start)) =>
+        {
+            true
+        }
         "spaces" => !segments.any(|part| matches!(part, "api" | "ws" | "health")),
         "ws"
         | "health"
@@ -1113,15 +1145,15 @@ pub(crate) struct HttpState {
     builds: Mutex<Arc<Builds>>,
     peers: Mutex<BTreeMap<[u8; 32], std::sync::Weak<crate::directory::Peer>>>,
     pub(crate) routed_sessions: crate::resolve::RoutedSessions,
-    lookups: LookupPool,
+    lookups: Arc<LookupPool>,
     pub(crate) directory: crate::directory::Directory,
     compiler: Arc<CompilePool>,
     compile_slots: Arc<Semaphore>,
     compile_frame: usize,
     address: SocketAddr,
     static_dir: PathBuf,
-    auth: Auth,
-    connections: TaskTracker,
+    pub(crate) auth: Auth,
+    pub(crate) connections: TaskTracker,
     pub(crate) stopping: CancellationToken,
 }
 
@@ -1129,7 +1161,7 @@ pub(crate) struct HttpState {
 pub async fn serve_directory(
     listener: TcpListener,
     static_dir: PathBuf,
-    auth: Auth,
+    mut auth: Auth,
     data: PathBuf,
     policy: crate::directory::CreationPolicy,
     compile: CompileConfig,
@@ -1142,8 +1174,14 @@ pub async fn serve_directory(
         return Err("Space files must be private".into());
     }
     let gate = auth.interconnect.as_ref().map(|i| i.gate.clone());
+    let remote = auth.remote_view.take();
     let directory = tokio::task::spawn_blocking(move || {
-        crate::directory::Directory::gated(&data, policy, gate)
+        use crate::directory::Directory;
+        match (gate, remote) {
+            (Some(gate), Some(remote)) => Directory::with_remote_view(&data, policy, gate, remote),
+            (None, Some(_)) => Err("A remote view needs a directory with a gate".into()),
+            (gate, None) => Directory::gated(&data, policy, gate),
+        }
     })
     .await??;
     serve(listener, public, auth, directory, compile, shutdown).await
@@ -1162,8 +1200,9 @@ pub async fn serve(
     if !static_dir.is_dir() {
         return Err("Expected a public directory".into());
     }
-    if let Some(policy) = &mut auth.deployment.config.delegations {
-        directory.install_revocations(policy)?;
+    let deployment = &mut auth.deployment;
+    if let Some(policy) = &mut deployment.config.delegations {
+        directory.install_revocations(policy, &deployment.sessions)?;
     }
     if auth.dev_reload && !listener.local_addr()?.ip().is_loopback() {
         return Err("Development reload requires a loopback listener".into());
@@ -1178,6 +1217,10 @@ pub async fn serve(
             return Err("The directory must answer to the interconnect's gate".into());
         }
         interconnect.spaces.attach(&directory.shared);
+    }
+    let peer_source = auth.peer_source.take();
+    if peer_source.is_some() && directory.shared.gate().is_none() {
+        return Err("Peer streams need a directory with a gate".into());
     }
     let compile_frame = compile.max_frame_bytes;
     let slots = compile
@@ -1195,18 +1238,18 @@ pub async fn serve(
         compiler,
         compile_frame,
         compile_slots: Arc::new(Semaphore::new(slots)),
-        lookups: lookup_pool()?,
+        lookups: Arc::new(lookup_pool()?),
         address: listener.local_addr()?,
         static_dir,
         auth,
         connections: connections.clone(),
         stopping: stopping.clone(),
     });
-    state
-        .directory
-        .shared
-        .following
-        .start(&state.directory.shared, state.auth.deployment.key.clone())?;
+    state.directory.shared.following.start(
+        &state.directory.shared,
+        state.auth.deployment.key.clone(),
+        Arc::downgrade(&state.compiler),
+    )?;
     let router = Router::new()
         .route(
             "/operator/wake-followers",
@@ -1234,6 +1277,7 @@ pub async fn serve(
             }),
         )
         .route("/api/compile", get(compile_socket))
+        .route(page_policy::GUEST_FRAME, get(page_policy::guest_frame))
         .route("/build-manifest.json", get(build_asset))
         .route("/assets/{*path}", get(build_asset))
         .fallback(build_asset)
@@ -1246,6 +1290,9 @@ pub async fn serve(
             interconnect.endpoint.local_addr()?
         );
         connections.spawn(accept_routers(state.clone(), interconnect));
+    }
+    if let Some(source) = peer_source {
+        connections.spawn(crate::peer_protocol::serve(state.clone(), source));
     }
     let mut shutdown = pin!(shutdown);
     let mut http = JoinSet::new();
@@ -1414,8 +1461,8 @@ async fn linger_close(mut stream: TcpStream, stopping: &CancellationToken) {
 }
 
 /// Bound on reading a routed stream's opening header so an authenticated
-/// router cannot park tasks indefinitely on silent streams.
-const ROUTED_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// router or peer server cannot park tasks indefinitely on silent streams.
+pub(crate) const ROUTED_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Accepts routers on the interconnect until shutdown, which closes every
 /// connection and so ends their streams.
@@ -1643,7 +1690,7 @@ pub(crate) fn lookup_pool() -> HostResult<LookupPool> {
         pool.workers.push(
             std::thread::Builder::new()
                 .name("row-directory".into())
-                .stack_size(8 * 1024 * 1024)
+                .stack_size(crate::launch::EVALUATION_STACK_BYTES)
                 .spawn(move || {
                     use tokio::sync::mpsc::error::TryRecvError;
                     let _guard = runtime.enter();
@@ -2179,10 +2226,21 @@ async fn bootstrap(
 }
 
 /// An operator can occasion checks only on the deployment it signed for.
+/// The reply is `committed` only if every follower runs the newest release
+/// that its follow installs, and it counts the followers in each state.
 async fn wake_followers(State(state): State<Arc<HttpState>>, body: Bytes) -> Response {
     match state.directory.shared.wake_publication(&body).await {
-        Ok(count) => Json(serde_json::json!({"status":"committed","woken":count})).into_response(),
-        Err(_) => StatusCode::FORBIDDEN.into_response(),
+        Ok(Some(woken)) => Json(serde_json::json!({
+            "status": if woken.complete() { "committed" } else { "incomplete" },
+            "woken": woken.spaces,
+            "states": woken.states,
+        }))
+        .into_response(),
+        Ok(None) => StatusCode::FORBIDDEN.into_response(),
+        Err(error) => {
+            crate::auth::log_error("Follower wake failed", error);
+            unavailable()
+        }
     }
 }
 

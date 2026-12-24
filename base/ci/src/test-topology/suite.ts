@@ -198,11 +198,12 @@ export interface Suite {
   sources?: readonly string[];
 
   /**
-   * Which units a change makes mandatory. Absent where a unit is a path,
-   * because the diff naming that path is the whole of the question. A
+   * Which units a change makes mandatory. Absent where a unit is a path
+   * and the diff naming that path is the whole of the question. A
    * suite whose units are not paths — a type-check group, a repository
    * gate, a binary — answers it here, from a {@link ReachedBy} for each
-   * of them, and a suite that answers it wrongly runs too much or too
+   * of them. So does a suite with a test that reads files it does not
+   * import, such as the sources of a program it starts. A suite that answers it wrongly runs too much or too
    * little rather than reporting anything, so the answer errs toward
    * running.
    *
@@ -225,6 +226,25 @@ export interface Suite {
    * named for where it is named for one, and stands for no file otherwise.
    */
   sourcesOf?(unit: Unit): readonly string[];
+
+  /**
+   * The repository files `test`, one of the tests of `unit`, is written in,
+   * for a suite whose units hold tests written in different files, as a
+   * Rust target's tests are written in its modules' files. A change
+   * touching such a unit makes mandatory only its tests written in a file
+   * the change names. Absent, a change touching a unit makes all its tests
+   * mandatory.
+   */
+  filesOfTest?(unit: Unit, test: TestIdentity): readonly string[];
+
+  /**
+   * The repository files of `unit` that hold a test, for a suite that says
+   * `filesOfTest`. A change to one of them in which no recorded test of the
+   * unit is written may bring tests nothing has recorded, which run only
+   * where the unit does, so it makes the unit's cheapest recorded test
+   * mandatory too.
+   */
+  filesHoldingTests?(unit: Unit): readonly string[];
 
   /**
    * What this suite's coverage is gated on: one entry per workspace

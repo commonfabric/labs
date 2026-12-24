@@ -155,37 +155,43 @@ throws, naming the field, which is a reason to extend `src/cargo/manifest.ts`.
 The check `src/cargo/metadata.ts <workspace>`, run where there is one, fails
 where the reading differs from what `cargo metadata` says, and a repository with
 a Rust workspace runs it over that workspace as a check of its own; the tests in
-`test/cargo/` run it over their fixture. Every Rust file under the directory
-holding a target's root, other than another target's root, reaches it, since a
-library's tests live beside its code and an integration test's shared modules
-sit beside it. A target's names are qualified by its file. A target whose
-manifest says `harness = false` runs whole, as one test named for the target,
-and one whose binary lists no tests, as most binaries do, is one test named for
-the target and skipped. `cargoSuite()` throws for a target needing a feature the
-suite does not turn on. `featuresOff()` throws where a feature the target needs
-and the suite leaves off is one another member can turn on through its
-dependency on the target's package: Cargo unifies features across the packages
-one build selects, so whether it builds the target would depend on which
-packages a build selects with it. A library's doctests are not among its tests:
-a repository whose libraries hold doctests runs `cargo test --doc` as a check.
+`test/cargo/` run it over their fixture. A target is reached by the files of its
+modules, which `src/cargo/modules.ts` reads from its root by the rules rustc
+follows, for the forms the runtime's crates use, and throws for any other form,
+naming the file and the form. A test of a target is written in the files of the
+nearest module around it that has files of its own, and a change makes it
+mandatory only where it changes one of those. A target's names are qualified by
+its file. A target whose manifest says `harness = false` runs whole, as one test
+named for the target, and one whose binary lists no tests, as most binaries do,
+is one test named for the target and skipped. `cargoSuite()` throws for a target
+needing a feature the suite does not turn on. `featuresOff()` throws where a
+feature the target needs and the suite leaves off is one another member can turn
+on through its dependency on the target's package: Cargo unifies features across
+the packages one build selects, so whether it builds the target would depend on
+which packages a build selects with it. A library's doctests are not among its
+tests: a repository whose libraries hold doctests runs `cargo test --doc` as a
+check.
 
 A batch of such a suite is one run of the driver `src/cargo/run.ts`. It builds
-the batch's targets with one `cargo test --no-run --no-fail-fast` that selects
-every package of the suite and turns on its features, so that every batch
-resolves its tests' features alike and reuses one set of dependency builds. A
-`cargo build` step takes only the suite's `cargoArgs`, and its own arguments
-choose what it builds. Cargo chooses targets by kind and name across the
-packages it selects, so a batch also builds, without running them, the other
-packages' targets of the kinds it chose, such as every library's tests where it
-runs one. A target Cargo built no binary for fails with the compiler's errors in
-it, or with every error of the build where none was in the target itself. It
-asks each test binary for its tests with `--list`, records each test the skip
-list names as skipped, and runs every other test in a process of its own, from
-its package's directory, with the variables and library search path `cargo test`
-would give it, in the order the run's seed shuffles them into and one for each
-processor at a time (`jobs` sets another number). Each result is in the spool as
-soon as its test ends. Where the batch measures a member, the driver builds the
-workspace's own crates with `-C instrument-coverage` through a
+the batch's targets with one `cargo test --no-run --no-fail-fast --workspace`
+that turns on the suite's features. A `cargo build` step selects the whole
+workspace too, takes the suite's `cargoArgs`, and builds the binaries it names.
+Cargo resolves features over the packages a command selects, so selecting the
+whole workspace makes a batch's test build resolve features as
+`cargo test --workspace` does, plus the suite's own features, and makes its
+build steps resolve them as a plain `cargo build --workspace` does. A batch then
+reuses what those commands and every other batch built. Cargo chooses targets by
+kind and name across the packages it selects, so a batch also builds, without
+running them, the other packages' targets of the kinds it chose, such as every
+library's tests where it runs one. A target Cargo built no binary for fails with
+the compiler's errors in it, or with every error of the build where none was in
+the target itself. It asks each test binary for its tests with `--list`, records
+each test the skip list names as skipped, and runs every other test in a process
+of its own, from its package's directory, with the variables and library search
+path `cargo test` would give it, in the order the run's seed shuffles them into
+and one for each processor at a time (`jobs` sets another number). Each result
+is in the spool as soon as its test ends. Where the batch measures a member, the
+driver builds the workspace's own crates with `-C instrument-coverage` through a
 `RUSTC_WORKSPACE_WRAPPER` kept in the workspace's target directory, so the
 dependencies are the ones an uninstrumented build uses and both builds stay
 cached side by side. It then writes an LCOV report of the member's measured

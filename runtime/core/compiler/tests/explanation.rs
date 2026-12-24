@@ -157,10 +157,15 @@ export const App=pattern((s:PatternState<State>)=>({[UI]:<Button gate={s.gate} v
     else {
         panic!("the child can write when the public guard is false");
     };
-    assert_eq!(diagnostics.len(), 1);
-    assert_eq!(diagnostics[0].severity, Severity::Notice);
+    // The write can be refused, and the browser cannot predict the event.
+    let mut rules = diagnostics.iter().map(|d| &d.rule[..]).collect::<Vec<_>>();
+    rules.sort();
+    assert_eq!(rules, ["CLIENT-50", "D18"]);
     assert!(plan.diagnostics.is_empty());
-    assert!(plan.links[0].diagnostics.contains(&diagnostics[0]));
+    for notice in &diagnostics {
+        assert_eq!(notice.severity, Severity::Notice);
+        assert!(plan.links[0].diagnostics.contains(notice));
+    }
     assert_eq!(plan.links[0].flows[0].decision, Decision::DecidedAtRunTime);
 
     let private = source.replace("export const App=pattern((s:PatternState<State>",
@@ -237,6 +242,28 @@ fn an_expression_with_two_known_outcomes_gets_a_notice() {
             "{response:?}"
         );
     }
+}
+
+#[test]
+fn handlers_that_share_a_callback_get_one_notice() {
+    let mut req = request("s.visible=s.gate ? s.secret : 1;");
+    let source = req.modules.get_mut("main.tsx").unwrap();
+    *source = source
+        .replace(
+            "const copy=handler<{flag:boolean},State>((event,s)=>{",
+            "function run(event:{flag:boolean},s:State){",
+        )
+        .replace(
+            "});\nexport",
+            "}\nconst copy=handler<{flag:boolean},State>(run);\nconst again=handler<{flag:boolean},State>(run);\nexport",
+        )
+        .replace("({copy:copy(s)})", "({copy:copy(s),again:again(s)})");
+    // A build refuses a callback that is not written in place.
+    let CompileResponse::Analyzed { diagnostics, .. } = check_types(&req) else {
+        panic!("expected a successful check");
+    };
+    let rules = diagnostics.iter().map(|d| &d.rule[..]).collect::<Vec<_>>();
+    assert_eq!(rules, ["D18"]);
 }
 
 #[test]
@@ -586,8 +613,153 @@ fn bounded_loops_route_continue_and_break_and_discard_incomplete_paths() {
     let r =
         report("for(const n of [1,2]){if(s.gate){break;}const x=s.secret;continue;} s.visible=1;");
     assert_eq!(r.writes[0].outcome, Outcome::Mixed);
-    let r = explain_flows(&request("while(s.gate){s.visible=1;}")).unwrap();
-    assert_eq!(r[0].body.as_ref().unwrap_err().reason, "iteration limit");
+}
+
+#[test]
+fn a_loop_of_unknown_length_may_run_no_pass() {
+    for (body, outcome) in [
+        ("while(s.gate){if(s.secret>0){break;}}", Outcome::Mixed),
+        ("while(s.gate){if(s.secret>0){continue;}}", Outcome::Mixed),
+        (
+            "for(let i=0;i<s.variable;i++){const x=s.secret;}",
+            Outcome::Runtime,
+        ),
+        (
+            "for(const n of s.items){if(s.secret>n){break;}}",
+            Outcome::Runtime,
+        ),
+        // The first pass or the first test always runs.
+        ("do{if(s.secret>0){break;}}while(s.gate);", Outcome::Refused),
+        ("do{}while(s.secret>0);", Outcome::Refused),
+        ("while(s.secret>0){}", Outcome::Refused),
+        ("for(;;){if(s.secret>0){break;}}", Outcome::Refused),
+        ("while(true){if(s.secret>0){break;}}", Outcome::Refused),
+        (
+            "for(const n of [1,2]){if(s.secret>n){break;}}",
+            Outcome::Refused,
+        ),
+        // The number of passes is known, but too large to follow each one.
+        (
+            "for(let i=0;i<99;i++){if(s.secret>i){break;}}",
+            Outcome::Refused,
+        ),
+        (
+            "for(const n of [1,2,3,4,5,6,7,8,9,10]){if(s.secret>n){break;}}",
+            Outcome::Refused,
+        ),
+    ] {
+        let mut req = request(&format!("{body} s.visible=1;"));
+        let source = req.modules.get_mut("main.tsx").unwrap();
+        *source = source.replace("type State={", "type State={items:number[];");
+        let r = explain_flows(&req).unwrap().remove(0).body.unwrap();
+        assert_eq!(r.writes[0].outcome, outcome, "{body}");
+        // A site is an error only if every path to it is refused.
+        let refused = matches!(compile_in_process(&req), CompileResponse::Rejected(_));
+        assert_eq!(refused, outcome == Outcome::Refused, "{body}");
+    }
+}
+
+/// The result of a function that returns from a loop has the reads of its path.
+#[test]
+fn a_function_returns_from_a_loop() {
+    for (body, outcome) in [
+        (
+            "for(const n of [1,2]){return n;} return 1;",
+            Outcome::Allowed,
+        ),
+        (
+            "for(const n of [1,2]){if(s.gate){return s.secret;}} return 1;",
+            Outcome::Mixed,
+        ),
+        (
+            "for(const n of [1,2]){for(const m of [n]){if(s.gate){return s.secret;}}} return 1;",
+            Outcome::Mixed,
+        ),
+        (
+            "for(const n of s.items){if(n>1){return s.secret;}} return 1;",
+            Outcome::Runtime,
+        ),
+        (
+            "for(const n of [1,2]){return s.secret;} return 1;",
+            Outcome::Refused,
+        ),
+        (
+            "for(const n of [1,2]){if(s.secret>n){return n;}} return 1;",
+            Outcome::Refused,
+        ),
+        (
+            "while(true){if(s.gate){return s.secret;} return 1;} return 1;",
+            Outcome::Mixed,
+        ),
+        ("for(;;){if(s.gate){return 1;}} return 1;", Outcome::Runtime),
+    ] {
+        let mut req = request("s.visible=pick(s);");
+        let source = req.modules.get_mut("main.tsx").unwrap();
+        *source = source.replace("type State={", "type State={items:number[];");
+        *source = source.replace(
+            "const copy=",
+            &format!("function pick(s:State):number{{{body}}} const copy="),
+        );
+        let r = explain_flows(&req).unwrap().remove(0).body.unwrap();
+        assert_eq!(r.writes[0].outcome, outcome, "{body}");
+        let refused = matches!(compile_in_process(&req), CompileResponse::Rejected(_));
+        assert_eq!(refused, outcome == Outcome::Refused, "{body}");
+    }
+}
+
+/// One pass stands for all the later ones, so it can prove a refusal but not
+/// that a write is allowed.
+#[test]
+fn a_later_pass_can_have_the_reads_of_every_pass_before_it() {
+    for (body, compiles) in [
+        ("let n=0; while(s.gate){s.visible=n; n=s.secret;}", true),
+        (
+            "let n=0; let i=0; while(s.gate){i++; if(i===12){n=s.secret;} s.visible=n;}",
+            true,
+        ),
+        (
+            "let n=0; for(let i=0;i<99;i++){if(i===50){n=s.secret;} s.visible=n;}",
+            true,
+        ),
+        (
+            "let first=true; while(s.gate){if(first){first=false;}else{s.visible=1;} const x=s.secret;}",
+            true,
+        ),
+    ] {
+        let r = report(body);
+        let writes = &r.writes;
+        assert!(
+            writes
+                .iter()
+                .flat_map(|w| &w.paths)
+                .any(|path| path.decision != Decision::Allowed),
+            "{body} {writes:?}"
+        );
+        let CompileResponse::Analyzed { executable, .. } = compile_in_process(&request(body))
+        else {
+            assert!(!compiles, "{body}");
+            continue;
+        };
+        assert!(compiles, "{body}");
+        let flows = executable.unwrap().flows;
+        let write = flows.iter().find(|f| f.sink == "write to visible");
+        let decision = &write.unwrap().decision;
+        assert_eq!(*decision, Decision::DecidedAtRunTime, "{body}");
+    }
+}
+
+/// The diagnostic names a read once, whatever the number of its passes.
+#[test]
+fn a_read_in_a_loop_appears_once_in_a_diagnostic() {
+    let req = request("for(const n of [1,2,3]){const x=s.secret;} s.visible=1;");
+    let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+        panic!("expected a refusal")
+    };
+    assert_eq!(
+        errors[0].message.matches("secret at").count(),
+        1,
+        "{errors:?}"
+    );
 }
 
 #[test]

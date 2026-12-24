@@ -1,6 +1,6 @@
 //! Materializes a checked window for one authenticated recipient.
 
-use super::{Live, Peer, Projection};
+use super::{Live, Peer, Projection, ProviderExpiry};
 use crate::exec_core::cursor::check_loads;
 use crate::{
     auth::did,
@@ -18,7 +18,7 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{PlanHash, PlanTable, RuleId, ViewId},
+    plan::{PlanHash, PlanTable, ViewId},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,7 +42,7 @@ impl Pending {
 }
 
 pub(crate) struct Subscription {
-    pub(in crate::directory) missing_requests: Vec<RuleId>,
+    pub(in crate::directory) missing_requests: Vec<super::Missing>,
     pub(in crate::directory) provisional_rev: u64,
     pub(in crate::directory) overlay: Option<super::super::routing::Provisional>,
     pub(in crate::directory) window: Window,
@@ -57,6 +57,8 @@ pub(crate) struct Subscription {
     pub(in crate::directory) deferred: bool,
     pub(in crate::directory) upstream: BTreeSet<[u8; 32]>,
     pub(in crate::directory) mounted_membership: bool,
+    /// The end of the period that the last release's inputs hold for.
+    pub(in crate::directory) expiry: ProviderExpiry,
     pub(in crate::directory) dependencies: std::collections::BTreeSet<[u8; 32]>,
     /// The bound the last refused release reached, where this session may
     /// be told it.
@@ -299,6 +301,7 @@ impl Subscription {
             deferred: false,
             upstream: Default::default(),
             mounted_membership: false,
+            expiry: Default::default(),
             dependencies: Default::default(),
             limit: None,
         })
@@ -443,6 +446,7 @@ impl Subscription {
         mut fanout: Option<&mut Fanout>,
         background: Option<&std::sync::Arc<Peer>>,
     ) -> Option<Released> {
+        let _display = live.application.display(peer);
         self.limit = None;
         self.missing_requests.clear();
         self.deferred = false;
@@ -680,6 +684,7 @@ impl Subscription {
             let mut recipient =
                 std::mem::replace(&mut self.window.recipient, Recipient::new(session.clone()));
             self.positions = rendered.positions;
+            self.expiry = rendered.expiry;
             self.dependencies = dependencies;
             let peer = peer.clone();
             let request_id = demand.request;
@@ -728,6 +733,7 @@ impl Subscription {
                 delta,
             )?;
             self.positions = rendered.positions;
+            self.expiry = rendered.expiry;
             self.dependencies = dependencies;
             self.unchanged = browser.unchanged;
             if let Some(rooms) = &mut self.presence {
@@ -754,6 +760,7 @@ impl Subscription {
             }
             return Some(Released::Ready(bytes));
         }
+        let expiry = rendered.expiry;
         let (bytes, positions, unchanged) = live
             .with_space_engine(|engine| {
                 Ok(self.window.release_rows(
@@ -772,6 +779,7 @@ impl Subscription {
             .ok()??;
         self.dependencies = dependencies;
         self.positions = positions;
+        self.expiry = expiry;
         self.unchanged = unchanged;
         #[cfg(feature = "measure")]
         if let Ok(Some(meter)) =

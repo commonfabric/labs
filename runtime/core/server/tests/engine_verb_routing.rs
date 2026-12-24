@@ -330,6 +330,37 @@ async fn review_of_file_does_not_block_the_close_export_with_a_colliding_handler
 }
 
 #[tokio::test]
+async fn an_endless_loop_is_refused_and_the_next_event_runs() {
+    let source = BOARD
+        .replace("file: file(s),", "file: file(s), close: close(s),")
+        .replace(
+            r#"s.title = "Filed";"#,
+            r#"s.title = "Filed"; for (;;) { if (s.title === "Closed") break; }"#,
+        );
+    let (dir, hash, lock, _) = seed_source(&source, false);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let mut caller = board_caller(addr).await;
+    for (id, name) in [(1, "file"), (2, "close"), (3, "file")] {
+        let mut event = socket::browser_event(&caller, 7, hash, &[id; 32]);
+        event.handler = HandlerId(lock.exports.active[&format!("verb:entry#Topics.{name}")]);
+        event.arguments.clear();
+        send(&mut caller, &event).await;
+        let outcome = receipt(&mut caller, &event).await;
+        if name == "file" {
+            assert!(
+                matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Budget),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        }
+    }
+    drop(caller);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn a_template_endorsement_does_not_review_a_colliding_export() {
     let source = BOARD
         .replace("type BlobRef", "type TrustedActionWrite, type BlobRef")
@@ -1381,34 +1412,7 @@ fn stored(
 /// Saves the source of the installed pattern and returns its new revision.
 /// Creating an instance needs the saved source of the pattern it links.
 async fn save(addr: std::net::SocketAddr, lock: &PlanLock, revision: u64, source: &str) -> u64 {
-    use commonfabric_core_abi::{
-        administration::{Condition, Options},
-        session::ClientKind,
-        source::{LockMode, SourceBundle, SourceMessage},
-    };
-    use futures_util::StreamExt;
-    let (mut owner, _) = socket::open_kind(format!("ws://{addr}/ws"), 1, ClientKind::Row).await;
-    let save = SourceMessage::SavePattern {
-        request_id: 1,
-        space: installed::id(7).to_vec(),
-        expected_plan_hash: None,
-        lock_mode: LockMode::Update,
-        bundle: SourceBundle {
-            entry: "main.tsx".into(),
-            modules: [("main.tsx".into(), source.into())].into(),
-            lock: Some(lock.to_json().unwrap().into_bytes()),
-        },
-    }
-    .encode_with(&Options {
-        condition: Some(Condition::ExpectedRevision(revision)),
-        client_event_id: Some(vec![revision as u8; 32]),
-        ..Default::default()
-    })
-    .unwrap();
-    owner.send(Message::Binary(save.into())).await.unwrap();
-    let reply = owner.next().await.unwrap().unwrap().into_data();
-    let (message, options) = SourceMessage::decode_with(&reply).unwrap();
-    options.revision.unwrap_or_else(|| panic!("{message:?}"))
+    socket::save_pattern(addr, installed::id(7), lock, revision, source).await
 }
 
 /// What the older page's clicks get once the pattern was saved again.
@@ -1584,6 +1588,561 @@ async fn a_button_creates_an_instance_beside_a_per_session_column() {
     create_from_a_button(&source).await;
 }
 
+/// The list that `Note` keeps, and a `make` that fills it.
+fn notes_with_lines(make: &str) -> String {
+    let source = NOTES
+        .replace(
+            r#"type NoteInput = { title: Default<string, "Note"> };"#,
+            r#"type Line = { text: string; done: Default<boolean, false>; by?: string };
+type NoteInput = { title: Default<string, "Note">; lines: Default<Line[], []> };"#,
+        )
+        .replace(
+            "<p>{s.title}</p>\n",
+            "<p>{s.title}{s.lines.map(line => <i>{line.text}</i>)}</p>\n",
+        )
+        .replace(
+            "marks: Default<{ name: string }[], []>",
+            "marks: Default<{ mark: string }[], []>",
+        )
+        .replace("{mark.name}", "{mark.mark}")
+        .replace(
+            r#"const make = handler<void, Pick<Board, "topics">>"#,
+            r#"const make = handler<void, Pick<Board, "topics" | "marks">>"#,
+        )
+        .replace(
+            r#"  const piece: InstanceRef<Shown> = Note({ title: "New" });
+  s.topics.push({ name: "New", piece });
+"#,
+            make,
+        );
+    assert!(source.contains(make));
+    source
+}
+
+/// Every stored row of the relation that declares the column `name`.
+fn stored_rows(
+    dir: &std::path::Path,
+    lock: &PlanLock,
+    name: &str,
+) -> (
+    std::collections::BTreeMap<String, u32>,
+    Vec<commonfabric_core_store::binding::Row>,
+) {
+    use commonfabric_core_store::schema::RelationKey;
+    let store = Store::open(installed::path(dir, 7)).unwrap();
+    let (&relation, fields) = lock
+        .fields
+        .iter()
+        .find(|(_, fields)| fields.active.contains_key(name))
+        .unwrap();
+    let rows = store
+        .read(|s| {
+            let lineage = s.root_instance()?.unwrap().lineage;
+            let relation = RelationId(relation);
+            if !s.relations().contains(&RelationKey { lineage, relation }) {
+                return Ok(vec![]);
+            }
+            s.scan_relation(RelationKey { lineage, relation })
+        })
+        .unwrap();
+    (fields.active.clone().into_iter().collect(), rows)
+}
+
+// DATA-32. The rows that a creation writes out are ordinary rows of the new
+// instance, in the commit of the creating event.
+#[tokio::test]
+async fn a_created_instance_owns_the_rows_its_creation_writes_out() {
+    use commonfabric_core_store::schema::Value;
+    let source = notes_with_lines(
+        r#"  const piece: InstanceRef<Shown> = Note({
+    title: "New", lines: [{ text: "one" }, { text: "two", done: true, by: "me" }],
+    tags: [{ tag: "first" }],
+  });
+  s.topics.push({ name: "New", piece });
+  s.marks.push({ mark: "one" });
+"#,
+    )
+    .replace(
+        "lines: Default<Line[], []> }",
+        "lines: Default<Line[], []>; tags: { tag: string }[] }",
+    );
+    let (dir, hash, lock) = seed_pattern(&source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let make = click(&author, hash, &lock, "make", 1);
+    let made = settle(&mut author, &make).await;
+    assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
+    // The receipt answers a resent click, so no row appears twice.
+    assert_eq!(settle(&mut author, &make).await, made);
+    let again = click(&author, hash, &lock, "make", 2);
+    let second = settle(&mut author, &again).await;
+    assert!(matches!(second, Outcome::Committed { .. }), "{second:?}");
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let (_, topics) = stored_rows(dir.path(), &lock, "piece");
+    let (columns, lines) = stored_rows(dir.path(), &lock, "text");
+    let (_, marks) = stored_rows(dir.path(), &lock, "mark");
+    assert_eq!((topics.len(), lines.len(), marks.len()), (2, 4, 2));
+    // A list without a default takes its first rows in the same way.
+    let first = Value::Text("first".into());
+    assert_eq!(
+        stored(dir.path(), &lock, "tag"),
+        [first.clone(), first.clone()]
+    );
+    for topic in &topics {
+        let mark = marks
+            .iter()
+            .find(|mark| mark.version == topic.version)
+            .unwrap();
+        let piece = topic
+            .fields
+            .values()
+            .find_map(|value| match value {
+                Value::Ref(id) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let mut own: Vec<_> = lines.iter().filter(|line| line.owner == piece).collect();
+        own.sort_by(|a, b| a.occurrence.cmp(&b.occurrence));
+        let [first, second] = own.as_slice() else {
+            panic!("{own:?}")
+        };
+        let text = |row: &commonfabric_core_store::binding::Row, name: &str| {
+            row.fields.get(&columns[name]).cloned()
+        };
+        let string = |value: &str| Some(Value::Text(value.into()));
+        assert_eq!(text(first, "text"), string("one"));
+        assert_eq!(text(first, "done"), Some(Value::Bool(false)));
+        assert_eq!(text(first, "by"), None);
+        assert_eq!(text(second, "text"), string("two"));
+        assert_eq!(text(second, "done"), Some(Value::Bool(true)));
+        assert_eq!(text(second, "by"), string("me"));
+        // A row that the same handler pushes has the same labels, version and issuer.
+        for line in own {
+            assert_eq!(line.labels, mark.labels);
+            assert_eq!(line.version, mark.version);
+            assert_eq!(line.issuer, mark.issuer);
+            for row in [line, mark] {
+                let mut labels = row
+                    .fields
+                    .keys()
+                    .map(|id| row.field_labels.get(id).unwrap_or(&row.labels.derived));
+                assert!(labels.all(|&label| label == 0), "{row:?}");
+            }
+        }
+    }
+}
+
+// An input that may be absent takes a value at a creation, and stays absent
+// when the creation leaves it out or writes `undefined`.
+#[tokio::test]
+async fn a_creation_gives_optional_inputs_a_value() {
+    use commonfabric_core_store::schema::Value;
+    let source = notes_with(
+        r#"type About = { text: string };
+type Inputs = {
+  title: Default<string, "Note">; by?: string; about?: About; tags?: string[];
+  rest?: string; open: About | undefined; none: string | null; maybe?: string | null;
+};
+export const Note = pattern<Inputs, Shown>((s: PatternState<Inputs>) => ({
+  [UI]: <div>
+    <p>{s.by ?? "no author"}</p>
+    <p>{s.about ? s.about.text : "no subject"}</p>
+    <p>{s.tags ? `${s.tags.length} tags` : "no tags"}</p>
+    <p>{s.rest ?? "no rest"}</p>
+    <p>{s.open ? s.open.text : "not open"}</p>
+    <p>{s.none === null ? "null" : "a text"}</p>
+    <p>{s.maybe === undefined ? "missing" : s.maybe === null ? "also null" : s.maybe}</p>
+  </div>
+}));"#,
+        r#"  const piece: InstanceRef<Shown> = Note({
+    title: "New", by: "me", about: { text: "a subject" }, tags: ["a", "b"], open: undefined,
+    none: null, maybe: null,
+  });
+  s.topics.push({ name: "New", piece });
+"#,
+    );
+    let (dir, hash, lock) = seed_pattern(&source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let make = click(&author, hash, &lock, "make", 1);
+    let made = settle(&mut author, &make).await;
+    assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let [Value::Ref(instance)] = stored(dir.path(), &lock, "piece")[..] else {
+        panic!("The creation stored no reference");
+    };
+
+    // The page reads the stored inputs, not the state of the creating event.
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let (page, _) = socket::open_engine(format!("ws://{addr}/ws"), 1).await;
+    let view = lock.views.active["entry#Note.[UI]"];
+    let space = installed::id(7).to_vec();
+    let (page, first) = socket::subscription(page, space, instance.to_vec(), false, view).await;
+    for text in [
+        "me",
+        "a subject",
+        "2 tags",
+        "no rest",
+        "not open",
+        "null",
+        "also null",
+    ] {
+        assert!(contains(&first.rows, text), "{text}: {first:?}");
+    }
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_creation_leaves_no_rows_behind() {
+    // An event creates at most one instance, so the second creation refuses
+    // the first one with its rows.
+    let source = notes_with_lines(
+        r#"  s.marks.push({ mark: "early" });
+  for (const text of ["one", "two"]) {
+    const piece: InstanceRef<Shown> = Note({ title: "New", lines: [{ text }] });
+    s.topics.push({ name: "New", piece });
+  }
+"#,
+    );
+    let (dir, hash, lock) = seed_pattern(&source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let make = click(&author, hash, &lock, "make", 1);
+    let made = settle(&mut author, &make).await;
+    assert!(!matches!(made, Outcome::Committed { .. }), "{made:?}");
+    let add = click(&author, hash, &lock, "add", 2);
+    let added = settle(&mut author, &add).await;
+    assert!(matches!(added, Outcome::Committed { .. }), "{added:?}");
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    for column in ["piece", "text", "mark"] {
+        assert_eq!(stored_rows(dir.path(), &lock, column).1, [], "{column}");
+    }
+}
+
+// LANG-35. A handler often looks for a match and creates an instance for it.
+#[tokio::test]
+async fn a_loop_creates_an_instance_with_rows_for_the_first_match() {
+    use commonfabric_core_store::schema::Value;
+    for head in [
+        r#"for (const text of ["one", "two", "two"]) {"#,
+        "for (const { mark: text } of s.marks) {",
+        r#"for (let i = 1; ; i++) { const text = i === 2 ? "two" : "one";"#,
+    ] {
+        let source = notes_with_lines(&format!(
+            r#"  for (const mark of ["one", "two"]) s.marks.push({{ mark }});
+  {head}
+    if (text === "two") {{
+      const piece: InstanceRef<Shown> = Note({{ title: "New", lines: [{{ text }}] }});
+      s.topics.push({{ name: "New", piece }});
+      break;
+    }}
+  }}
+"#
+        ));
+        let (dir, hash, lock) = seed_pattern(&source);
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        save(addr, &lock, 1, &source).await;
+        let view = lock.views.active["entry#Topics.[UI]"];
+        let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+        let make = click(&author, hash, &lock, "make", 1);
+        let made = settle(&mut author, &make).await;
+        assert!(
+            matches!(made, Outcome::Committed { .. }),
+            "{head}: {made:?}"
+        );
+        drop(author);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        let [Value::Ref(piece)] = stored(dir.path(), &lock, "piece")[..] else {
+            panic!("{head}: expected one instance");
+        };
+        let (columns, lines) = stored_rows(dir.path(), &lock, "text");
+        let [line] = lines.as_slice() else {
+            panic!("{head}: {lines:?}");
+        };
+        assert_eq!(line.owner, piece, "{head}");
+        let column = |name: &str| line.fields.get(&columns[name]).cloned();
+        assert_eq!(column("text"), Some(Value::Text("two".into())), "{head}");
+        assert_eq!(column("done"), Some(Value::Bool(false)), "{head}");
+    }
+}
+
+// A new instance has no label of its own, so a private value has no place in
+// it. The refusal leaves neither the instance nor a row behind.
+#[tokio::test]
+async fn a_private_value_refuses_a_creation_and_its_rows() {
+    for arguments in [
+        "lines: [{ text: s.secret }]",
+        r#"lines: [{ text: "one", by: s.secret === "" ? "me" : "you" }]"#,
+        r#"lines: s.secret === "" ? [] : [{ text: "one" }]"#,
+        "title: s.secret",
+        "about: { text: s.secret }",
+        "by: s.secret",
+        r#"by: s.secret === "" ? "me" : undefined"#,
+        "maybe: { text: s.secret }",
+    ] {
+        let source = notes_with_lines(&format!(
+            r#"  s.marks.push({{ mark: "early" }});
+  const piece: InstanceRef<Shown> = Note({{ {arguments} }});
+  s.topics.push({{ name: "New", piece }});
+"#
+        ))
+        .replace(
+            "lines: Default<Line[], []> };",
+            if arguments.starts_with("about") {
+                "lines: Default<Line[], []>; about: { text: string } };"
+            } else {
+                "lines: Default<Line[], []>; by?: string; maybe?: { text: string } };"
+            },
+        )
+        .replace(
+            "  handler, once,",
+            "  handler, once, type Confidential, type CurrentPrincipal, type PerUser,",
+        )
+        .replace(
+            "type Board = {",
+            r#"type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+type Board = {
+  secret: PerUser<Confidential<Default<string, "hush">, Own>>;"#,
+        )
+        .replace(r#""topics" | "marks""#, r#""topics" | "marks" | "secret""#);
+        let (dir, hash, lock) = seed_pattern(&source);
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        save(addr, &lock, 1, &source).await;
+        let view = lock.views.active["entry#Topics.[UI]"];
+        let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+        let make = click(&author, hash, &lock, "make", 1);
+        let refused = settle(&mut author, &make).await;
+        assert!(
+            matches!(&refused, Outcome::Refused { reason } if reason.class() == ReasonClass::Policy),
+            "{arguments}: {refused:?}"
+        );
+        drop(author);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        for column in ["piece", "text", "mark"] {
+            assert!(
+                stored_rows(dir.path(), &lock, column).1.is_empty(),
+                "{arguments}: {column}"
+            );
+        }
+    }
+}
+
+/// Replaces the pattern whose instances `make` creates.
+fn notes_with(note: &str, make: &str) -> String {
+    let source = notes_with_lines(make);
+    let (before, rest) = source.split_once("export const Note = ").unwrap();
+    let (_, after) = rest.split_once("}));\n").unwrap();
+    format!("{before}{note}\n{after}")
+}
+
+// LANG-136. The commit that creates an instance can be the first one that
+// gives its `once` an event, from an argument or for each first row.
+#[tokio::test]
+async fn a_created_instance_sends_the_events_that_its_creation_gives_a_value() {
+    for body in [
+        r#"  const sent = once(send, s.title === "New" ? { by: 7 } : undefined);
+  return { send, pending: sent.pending, [UI]: <p>{s.lines.map(line => <i>{line.text}</i>)}</p> };"#,
+        r#"  return { send, [UI]: <p>{s.lines.map(line => {
+    const sent = once(send, { by: 7 });
+    return <i>{line.text}{sent.pending ? "..." : ""}</i>;
+  })}</p> };"#,
+    ] {
+        let note = format!(
+            r#"type Seen = NoteInput & {{ seen: Default<number, 0> }};
+const look = handler<{{ by: number }}, Pick<Seen, "seen">>(({{ by }}, s) => {{ s.seen += by; }});
+export const Note = pattern((s: PatternState<Seen>) => {{
+  const send = look(s);
+{body}
+}});"#
+        );
+        let source = notes_with(
+            &note,
+            r#"  const piece: InstanceRef<Shown> = Note({ title: "New", lines: [{ text: "one" }] });
+  s.topics.push({ name: "New", piece });
+"#,
+        );
+        let (dir, hash, lock) = seed_pattern(&source);
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        save(addr, &lock, 1, &source).await;
+        let view = lock.views.active["entry#Topics.[UI]"];
+        let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+        let make = click(&author, hash, &lock, "make", 1);
+        let made = settle(&mut author, &make).await;
+        assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
+        // Neither a resent click nor a later one sends the event again.
+        assert_eq!(settle(&mut author, &make).await, made);
+        let add = click(&author, hash, &lock, "add", 2);
+        settle(&mut author, &add).await;
+        drop(author);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(stored(dir.path(), &lock, "seen"), [number(7)], "{body}");
+    }
+}
+
+/// A handler that `once` runs cannot create an instance. The refusal also
+/// drops the other changes of that event.
+#[tokio::test]
+async fn an_event_of_once_creates_no_instance() {
+    let create = r#"const piece: InstanceRef<Shown> = Note({ title: "New" });
+  s.topics.push({ name, piece });"#;
+    for (create, count) in [("", 101), (create, 1)] {
+        let grow = format!(
+            r#"const close = handler<void, Pick<Board, "marks">>((_, s) => {{ s.marks.push({{ name: "Rule" }}); }});
+const grow = handler<{{ name: string }}, Pick<Board, "count" | "topics">>(({{ name }}, s) => {{
+  {create}
+  s.count = s.count + 100;
+}});"#
+        );
+        let source = NOTES
+            .replace(
+                r#"const close = handler<void, Pick<Board, "title">>((_, s) => { s.title = "Closed"; });"#,
+                &grow,
+            )
+            .replace(
+                "pattern((s: PatternState<Board>) => ({",
+                "pattern((s: PatternState<Board>) => {\n  const rule = grow(s);\n  return {\n  rule,\n  sent: s.marks.map(mark => ({ error: once(rule, { name: mark.name }).error })),",
+            )
+            .replace("  </div>\n}));", "  </div>\n};\n});");
+        let (dir, hash, lock) = seed_pattern(&source);
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        save(addr, &lock, 1, &source).await;
+        let view = lock.views.active["entry#Topics.[UI]"];
+        let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+        for (n, name) in [(1, "close"), (2, "add")] {
+            let sent = click(&author, hash, &lock, name, n);
+            let settled = settle(&mut author, &sent).await;
+            assert!(matches!(settled, Outcome::Committed { .. }), "{settled:?}");
+        }
+        drop(author);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(stored(dir.path(), &lock, "piece"), []);
+        assert_eq!(
+            stored(dir.path(), &lock, "count"),
+            [number(count)],
+            "{create}"
+        );
+    }
+}
+
+// LANG-59. A collection passed by name stays the creator's: its rows are not
+// copied, and the new instance reads the ones added later as well.
+// LANG-59 also lets the new instance write them, which the server refuses.
+// Another instance of the same pattern keeps the rows that its creation writes
+// out. Both kinds are rows of one relation and stay apart.
+#[tokio::test]
+async fn a_created_instance_reads_the_collection_that_its_creator_shares() {
+    use commonfabric_core_store::schema::Value;
+    let source = notes_with(
+        r#"interface Shown { total: number }
+interface Entry { text: string }
+type Shared = { title: Default<string, "Note">; entries: Entry[] };
+const append = handler<void, Pick<Shared, "entries">>((_, s) => { s.entries.push({ text: "child" }); });
+export const Note = pattern((s: PatternState<Shared>) => ({
+  append: append(s),
+  total: s.entries.length,
+  texts: s.entries.map(entry => entry.text),
+  [UI]: <p>{s.title}</p>
+}));"#,
+        r#"  const piece: InstanceRef<Shown> = Note({ title: "New", entries: s.shared });
+  s.topics.push({ name: "shares", piece });
+"#,
+    )
+    .replace("interface Shown {}\n", "")
+    .replace("  draft: PerSession", "  shared: Entry[];\n  draft: PerSession")
+    .replace(r#""topics" | "marks""#, r#""topics" | "shared""#)
+    .replace(
+        r#""title">>((_, s) => { s.title = "Closed"; });"#,
+        r#""topics">>((_, s) => {
+  const piece: InstanceRef<Shown> = Note({ title: "New", entries: [{ text: "own" }] });
+  s.topics.push({ name: "keeps", piece });
+});"#,
+    )
+    .replace(
+        r#""count" | "topics">>((_, s) => {"#,
+        r#""count" | "shared">>((_, s) => {
+  s.shared.push({ text: `entry ${s.count}` });"#,
+    );
+    let (dir, hash, lock) = seed_pattern(&source);
+    let child = PlanHash(compile_board(&source).links[0].plan_hash);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    for (id, handler) in [(1, "add"), (2, "make"), (3, "add"), (4, "close")] {
+        let event = click(&author, hash, &lock, handler, id);
+        let outcome = settle(&mut author, &event).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    }
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let (columns, topics) = stored_rows(dir.path(), &lock, "piece");
+    let (name, piece) = (columns["name"], columns["piece"]);
+
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let list = lock.views.active["entry#Note.texts"];
+    let space = installed::id(7).to_vec();
+    let mut call = 5;
+    for (kind, shown, hidden) in [
+        ("shares", ["entry 0", "entry 1"], ["own", "child"]),
+        ("keeps", ["own", "own"], ["entry 0", "entry 1"]),
+    ] {
+        let topic = topics
+            .iter()
+            .find(|topic| topic.fields[&name] == Value::Text(kind.into()))
+            .unwrap();
+        let Value::Ref(instance) = topic.fields[&piece] else {
+            panic!("{topic:?}")
+        };
+        let (page, _) = socket::open_engine(format!("ws://{addr}/ws"), 1).await;
+        let (mut page, first) =
+            socket::subscription(page, space.clone(), instance.to_vec(), false, list).await;
+        for text in shown {
+            assert!(contains(&first.rows, text), "{kind} {text}: {first:?}");
+        }
+        for text in hidden {
+            assert!(!contains(&first.rows, text), "{kind} {text}: {first:?}");
+        }
+        let mut append = click(&page, child, &lock, "append", call);
+        append.handler = HandlerId(lock.exports.active["verb:entry#Note.append"]);
+        call += 1;
+        let outcome = settle(&mut page, &append).await;
+        let expected = match &outcome {
+            Outcome::Committed { .. } => kind == "keeps",
+            Outcome::Refused { reason } => {
+                kind == "shares" && reason.class() == ReasonClass::Policy
+            }
+            _ => false,
+        };
+        assert!(expected, "{kind}: {outcome:?}");
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let stored = stored(dir.path(), &lock, "text");
+    let texts = ["entry 0", "entry 1", "own", "child"].map(|text| Value::Text(text.into()));
+    assert_eq!(stored.len(), texts.len(), "{stored:?}");
+    assert!(texts.iter().all(|text| stored.contains(text)), "{stored:?}");
+}
+
 #[tokio::test]
 async fn a_button_starts_an_event_that_a_pattern_sends_once() {
     let source = NOTES
@@ -1613,6 +2172,71 @@ export const Topics = pattern((s: PatternState<Board>) => {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     assert_eq!(stored(dir.path(), &lock, "count"), [number(100)]);
+}
+
+// T-SERVER-9. The last commit is an hour ahead, as if the clock had since been
+// set back.
+#[tokio::test]
+async fn an_event_is_never_earlier_than_the_last_commit() {
+    use commonfabric_core_store::{
+        log::EventOutcome,
+        sequencer::{BatchLimits, BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
+    };
+
+    // An event that creates an instance runs in the directory.
+    let source = NOTES.replace(
+        r#"make = handler<void, Pick<Board, "topics">>((_, s) => {"#,
+        r#"make = handler<void, Pick<Board, "count" | "topics">>((_, s, { time }) => {
+  s.count = time;"#,
+    );
+    assert_ne!(source, NOTES);
+    let (dir, hash, lock) = seed_pattern(&source);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let ahead = now as i64 + 3600;
+    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let event = QueuedEvent {
+        ingress: 1 << 40,
+        principal: [1; 32],
+        target: vec![],
+        retry_key: None,
+        plan_hash: hash.0,
+        arguments: vec![],
+        evidence: None,
+        admitted_at_ms: ahead * 1000,
+        random_seed: [0; 32],
+    };
+    Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![event],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                Ok(EventOverlay::new(EventOutcome::Accepted(vec![])))
+            },
+            BatchOptions {
+                coarse_time_ms: ahead * 1000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    for id in 2..4 {
+        let event = click(&page, hash, &lock, "make", id);
+        let outcome = settle(&mut page, &event).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    }
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let time = commonfabric_core_store::schema::Value::Number((ahead as f64).to_bits());
+    assert_eq!(stored(dir.path(), &lock, "count"), [time]);
 }
 
 #[tokio::test]

@@ -1,0 +1,499 @@
+//! Reads an instance's exports for a consumer on another server.
+
+use super::{
+    super::{
+        create::{Live, Shared, Turn},
+        views,
+    },
+    compose::{Observation, Program},
+    *,
+};
+use crate::{
+    directory::remote::{Pass, SourceCut},
+    exec_core::{PublishedSpaceHead, roots::Snapshot},
+    interconnect::GateRefusal,
+};
+use commonfabric_core_exec::client::views::Field;
+use commonfabric_core_kernel::Label;
+use std::{collections::BTreeSet, sync::Weak};
+
+type SpaceId = [u8; 32];
+
+/// One turn of a source space, read as `peer`.
+pub(crate) struct SourceRead<'a> {
+    live: &'a Live,
+    peer: &'a Peer,
+    /// The spaces the derivation crossed to get here, outermost first.
+    path: &'a [SpaceId],
+    head: Arc<PublishedSpaceHead>,
+}
+
+/// The exports `peer` may read of one instance, or why each is missing.
+pub(crate) struct Exports {
+    /// The plan that declares the exports in `fields`.
+    pub plan: PlanHash,
+    /// Who may read the space the exports come from.
+    pub audience: Label,
+    pub fields: BTreeMap<String, Field>,
+    pub missing: BTreeMap<String, Missing>,
+    /// The generation and position read of each deeper source.
+    pub sources: BTreeMap<SpaceId, (u64, u64)>,
+    pub height: usize,
+    pub basis: Basis,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Missing {
+    /// A source it reads was busy or elsewhere.
+    Waiting,
+    /// Another plan of the instance's delegation chain declares it.
+    Separate,
+    /// It does not exist, the peer may not read it, or it cannot leave.
+    Unavailable,
+}
+
+/// What a read depended on.
+pub(crate) struct Basis {
+    heads: BTreeMap<SpaceId, SourceCut>,
+    homes: BTreeMap<SpaceId, Option<Weak<Snapshot>>>,
+    /// When the result stops holding, in milliseconds since the epoch.
+    expires: Option<u64>,
+    /// When the read began, on the same clock.
+    read_at: u64,
+    /// Every other space that can change the result, including busy ones.
+    dependencies: BTreeSet<SpaceId>,
+    /// The sources that were busy or elsewhere.
+    pub busy: BTreeSet<SpaceId>,
+}
+
+impl Basis {
+    /// The spaces whose commits can change the result.
+    pub(crate) fn spaces(&self) -> impl Iterator<Item = SpaceId> {
+        self.heads
+            .keys()
+            .chain(self.homes.keys())
+            .chain(&self.dependencies)
+            .copied()
+    }
+
+    /// Whether reading again would give the same result.
+    pub(crate) fn current(&self, directory: &Shared) -> bool {
+        self.busy.is_empty()
+            && self.expires.is_none_or(|end| crate::lifecycle::now() < end)
+            && self.unchanged(directory)
+            // A space that was absent when it was read can appear later.
+            && self
+                .dependencies
+                .iter()
+                .all(|id| self.heads.contains_key(id) || directory.heads.get(*id).is_none())
+    }
+
+    /// How long the result still holds, if time alone ends it. A result that
+    /// had expired when it was read has nothing to wait for.
+    pub(crate) fn remaining(&self) -> Option<std::time::Duration> {
+        let end = self.expires.filter(|&end| end > self.read_at)?;
+        Some(std::time::Duration::from_millis(
+            end.saturating_sub(crate::lifecycle::now()),
+        ))
+    }
+
+    /// Whether every space that was read is still at the state it was read
+    /// at. It says nothing about the sources that could not be read.
+    pub(crate) fn unchanged(&self, directory: &Shared) -> bool {
+        let same = |old: &SourceCut, id| {
+            directory
+                .heads
+                .get(id)
+                .is_some_and(|head| old.is_head(&head))
+        };
+        self.heads.iter().all(|(&id, old)| same(old, id))
+            && self.homes.iter().all(|(&id, old)| {
+                match (old, directory.homes.get(id).as_ref().map(Arc::downgrade)) {
+                    (Some(old), Some(new)) => old.ptr_eq(&new),
+                    (None, None) => true,
+                    _ => false,
+                }
+            })
+    }
+}
+
+/// Gives a worker the reading state of one outside read, and restores the
+/// worker's own afterwards.
+struct Isolated<'a> {
+    worker: &'a Worker,
+    state: ReadingState,
+}
+
+#[derive(Default)]
+struct ReadingState {
+    held: Vec<SpaceId>,
+    observed: BTreeMap<SpaceId, Observation>,
+    busy: BTreeSet<SpaceId>,
+    cuts: BTreeSet<SpaceId>,
+    dependencies: BTreeSet<SpaceId>,
+    sources: BTreeMap<SpaceId, Turn>,
+    remote: Pass,
+    height: usize,
+}
+
+impl ReadingState {
+    fn swap(&mut self, worker: &Worker) {
+        std::mem::swap(&mut self.held, &mut worker.held.borrow_mut());
+        std::mem::swap(&mut self.observed, &mut worker.observed.borrow_mut());
+        std::mem::swap(&mut self.busy, &mut worker.busy_sources.borrow_mut());
+        std::mem::swap(&mut self.cuts, &mut worker.cuts.borrow_mut());
+        std::mem::swap(
+            &mut self.dependencies,
+            &mut worker.remote_dependencies.borrow_mut(),
+        );
+        std::mem::swap(&mut self.sources, &mut worker.sources.borrow_mut());
+        std::mem::swap(&mut self.remote, &mut worker.remote.borrow_mut());
+        self.height = worker.height.replace(self.height);
+    }
+}
+
+impl<'a> Isolated<'a> {
+    fn new(worker: &'a Worker, path: &[SpaceId]) -> Self {
+        let mut state = ReadingState {
+            held: path.to_vec(),
+            ..Default::default()
+        };
+        state.swap(worker);
+        Self { worker, state }
+    }
+
+    /// Takes what the read recorded so far, and releases its source turns.
+    fn finish(self) -> ReadingState {
+        let mut read = ReadingState::default();
+        read.swap(self.worker);
+        read.sources.clear();
+        // This server does not read through a third one for a peer.
+        read.busy.append(&mut read.remote.touched);
+        read
+    }
+}
+
+impl Drop for Isolated<'_> {
+    fn drop(&mut self) {
+        self.state.swap(self.worker);
+    }
+}
+
+impl Shared {
+    /// Waits for `id`'s writer and the gate's admission. The admission keeps
+    /// a move or eviction of the space waiting until the turn ends.
+    pub(crate) async fn source_turn(&self, id: SpaceId) -> Result<Turn, GateRefusal> {
+        let mut turn = self.projection_turn(id).await;
+        turn.permit = self.admit_local(id)?;
+        Ok(turn)
+    }
+
+    /// Resolves once `id` can be read here, if it ever can.
+    pub(crate) async fn source_ready(&self, id: SpaceId) {
+        if self.turn_once_admitted(id).await.is_none() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Reads `turn`'s space as `peer`. Returns `None` alike for a space that
+    /// is unknown, deleted, or closed to `peer` (ADDR-15).
+    pub(crate) fn read_source<T>(
+        &self,
+        turn: &mut Turn,
+        peer: &Peer,
+        path: &[SpaceId],
+        read: impl FnOnce(&SourceRead<'_>) -> T,
+    ) -> HostResult<Option<T>> {
+        let id = turn.id;
+        turn.slot.wake(self, id)?;
+        let Some(live) = turn.slot.live.as_deref() else {
+            return Ok(None);
+        };
+        if !peer.access(live).is_some_and(|role| role.can_read()) {
+            return Ok(None);
+        }
+        let head = self.heads.get(id).ok_or("Unpublished space")?;
+        let result = read(&SourceRead {
+            live,
+            peer,
+            path,
+            head,
+        });
+        // A reader on another server keeps the space open as a local one does.
+        turn.slot.last_activity = std::time::Instant::now();
+        Ok(Some(result))
+    }
+}
+
+impl SourceRead<'_> {
+    /// The generation and position this turn reads.
+    pub(crate) fn position(&self) -> (u64, u64) {
+        let positions = self.head.root.positions();
+        (positions.generation, positions.batch)
+    }
+
+    /// The canonical bytes of an installed plan.
+    pub(crate) fn plan(&self, hash: PlanHash) -> Option<Vec<u8>> {
+        self.live.core.executable_bytes(hash).ok().flatten()
+    }
+
+    /// Reads the exports called `names`, or returns `None` alike for an
+    /// instance that is absent or withheld.
+    pub(crate) fn exports(&self, instance: [u8; 32], names: &BTreeSet<String>) -> Option<Exports> {
+        let read_at = crate::lifecycle::now();
+        let isolated = Isolated::new(&self.live.application, self.path);
+        let audience = views::members_label(self.live);
+        // An empty clause admits no one.
+        if audience.confidentiality.iter().any(Vec::is_empty) {
+            return None;
+        }
+        let mut missing = BTreeMap::new();
+        let (owner, installed) = self.declaring(instance, names, &mut missing)?;
+        let projected = self.project(owner, &installed, &audience, names, &mut missing);
+        self.live
+            .application
+            .foreign
+            .borrow_mut()
+            .retain(|(peer, ..), _| *peer != self.peer.id);
+        let read = isolated.finish();
+        let (mut fields, expiry) = match projected {
+            Some(projected) => projected,
+            None if read.busy.is_empty() => return None,
+            None => Default::default(),
+        };
+        if !read.busy.is_empty() {
+            // An export can hide a busy source behind a default, so none of
+            // them is known to be complete.
+            fields.clear();
+            missing = names
+                .iter()
+                .map(|name| {
+                    let reason = match missing.get(name) {
+                        Some(Missing::Separate) => Missing::Separate,
+                        _ => Missing::Waiting,
+                    };
+                    (name.clone(), reason)
+                })
+                .collect();
+        }
+        let space = self.live.core.space_id();
+        // Loading a cold relation can republish the same position, so the
+        // basis names the head that the read left.
+        let head = self
+            .live
+            .application
+            .directory
+            .upgrade()
+            .and_then(|directory| directory.heads.get(space))?;
+        let mut heads: BTreeMap<_, _> = read
+            .observed
+            .iter()
+            .map(|(&id, observed)| (id, observed.cut.clone()))
+            .collect();
+        heads.insert(space, SourceCut::Local(Arc::downgrade(&head)));
+        Some(Exports {
+            plan: installed.hash,
+            audience,
+            fields,
+            missing,
+            sources: read
+                .observed
+                .into_iter()
+                .filter(|(id, _)| *id != space)
+                .map(|(id, observed)| (id, (observed.basis.generation, observed.basis.position)))
+                .collect(),
+            height: read.height,
+            basis: Basis {
+                heads,
+                homes: self.homes(&installed),
+                // The expiry names the last whole second that is current.
+                expires: expiry.0.map(|second| {
+                    u64::try_from(second.saturating_add(1))
+                        .unwrap_or(0)
+                        .saturating_mul(1000)
+                }),
+                read_at,
+                dependencies: read.dependencies,
+                busy: read.busy,
+            },
+        })
+    }
+
+    /// Finds the instance and plan that declare the first of `names` that any
+    /// plan does. A delegating instance inherits exports from others, and one
+    /// read covers one plan.
+    fn declaring(
+        &self,
+        instance: [u8; 32],
+        names: &BTreeSet<String>,
+        missing: &mut BTreeMap<String, Missing>,
+    ) -> Option<([u8; 32], InstancePlan)> {
+        let visible = |plan: &InstancePlan| plan.existence == Default::default();
+        let installed = self
+            .live
+            .instance_plan(self.peer, instance, None)
+            .filter(visible)?;
+        if installed.plan.interface.delegate.is_none() {
+            return Some((instance, installed));
+        }
+        let mut declaring: Option<([u8; 32], InstancePlan)> = None;
+        for name in names {
+            let owner = self
+                .live
+                .member_owner(self.peer, instance, &export_name(name))
+                .ok()
+                .flatten()
+                .filter(|(_, plan)| visible(plan));
+            match (&declaring, owner) {
+                (_, None) => {
+                    missing.insert(name.clone(), Missing::Unavailable);
+                }
+                (None, Some(owner)) => declaring = Some(owner),
+                (Some((first, _)), Some((owner, _))) if *first == owner => (),
+                (Some(_), Some(_)) => {
+                    missing.insert(name.clone(), Missing::Separate);
+                }
+            }
+        }
+        Some(declaring.unwrap_or((instance, installed)))
+    }
+
+    /// Evaluates the exports with the peer's session, as a consumer in this
+    /// directory would.
+    fn project(
+        &self,
+        instance: [u8; 32],
+        installed: &InstancePlan,
+        audience: &Label,
+        names: &BTreeSet<String>,
+        missing: &mut BTreeMap<String, Missing>,
+    ) -> Option<(BTreeMap<String, Field>, ProviderExpiry)> {
+        let live = self.live;
+        let program = Program::load(live, installed)?;
+        let declaration = program.declaration();
+        let mut execution = live.execution();
+        execution.capture = Some(Capture::Provider);
+        let current = execution.project_with(
+            self.peer.session.principal,
+            Some(self.peer),
+            instance,
+            installed,
+            true,
+            LabelDictionary::new(),
+            None,
+        )?;
+        let mut nested = live.compose_projection(self.peer, installed, true, current, 0)?;
+        let frame = nested.frame(installed.hash)?;
+        let mut labels = LabelDictionary::new();
+        let audience = labels.intern(audience.clone()).ok()?;
+        let mut counters = Default::default();
+        let mut fields = BTreeMap::new();
+        for name in names {
+            if missing.contains_key(name) {
+                continue;
+            }
+            let field = (|| {
+                let requested = export_name(name);
+                let output = declaration
+                    .plan
+                    .interface
+                    .outputs
+                    .values()
+                    .find(|output| output.name.accepts(&requested))?;
+                let column = output
+                    .fields
+                    .values()
+                    .find(|field| field.name.current == output.name.current)?;
+                let current = String::from_utf16(&output.name.current.to_utf16()).ok()?;
+                let export = frame
+                    .export(
+                        &declaration,
+                        &live.application.identity,
+                        &mut nested.labels,
+                        &current,
+                        &mut counters,
+                    )
+                    .ok()?;
+                let value = commonfabric_core_exec::across::transfer_observing(
+                    &export.datum,
+                    &nested.labels,
+                    &mut labels,
+                    &audience,
+                )
+                .ok()?;
+                let field = Field::pack(&declaration.plan, &column.ty, &value, &labels).ok()?;
+                // A delegation can bound what its holder reads by label.
+                field
+                    .labels
+                    .iter()
+                    .all(|label| self.peer.verified.admits_label(label))
+                    .then_some(field)
+            })();
+            match field {
+                Some(field) => {
+                    fields.insert(name.clone(), field);
+                }
+                None => {
+                    missing.insert(name.clone(), Missing::Unavailable);
+                }
+            }
+        }
+        Some((fields, nested.provider_expiry))
+    }
+
+    /// The homes a wish in the instance or its children can read.
+    fn homes(&self, installed: &InstancePlan) -> BTreeMap<SpaceId, Option<Weak<Snapshot>>> {
+        let reads_home = !installed.plan.interface.requires.is_empty()
+            || installed.plan.inputs.values().any(|slot| {
+                slot.wish
+                    .as_ref()
+                    .is_some_and(|wish| wish.source == WishSource::Home)
+            });
+        [
+            Some(self.peer.session.principal),
+            self.peer.verified.read_home(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|_| reads_home)
+        .map(|person| {
+            let home = self.live.application.homes.get(person.0);
+            (person.0, home.as_ref().map(Arc::downgrade))
+        })
+        .collect()
+    }
+}
+
+/// A name as a reader requires it.
+pub(crate) fn export_name(name: &str) -> ExportName {
+    ExportName {
+        current: name.into(),
+        former: Default::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_later_expiry_is_waited_for() {
+        let read_at = crate::lifecycle::now();
+        let remaining = |expires| {
+            let basis = Basis {
+                heads: Default::default(),
+                homes: Default::default(),
+                expires,
+                read_at,
+                dependencies: Default::default(),
+                busy: Default::default(),
+            };
+            basis.remaining()
+        };
+        assert_eq!(remaining(None), None);
+        // Reading an expired result again returns the same one.
+        assert_eq!(remaining(Some(read_at)), None);
+        let wait = remaining(Some(read_at + 60_000)).unwrap();
+        assert!(!wait.is_zero() && wait.as_millis() <= 60_000);
+    }
+}

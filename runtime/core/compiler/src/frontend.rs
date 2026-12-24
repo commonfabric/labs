@@ -356,8 +356,29 @@ pub(crate) fn parse<'a>(
             )
         })
     };
+    let refused = |start: u32, message: &str| {
+        Err(Diagnostic::at(
+            file,
+            text,
+            start as usize,
+            "LANG-35",
+            message,
+        ))
+    };
     for node in nodes.iter() {
         match node.kind() {
+            AstKind::LabeledStatement(st) => {
+                return refused(
+                    st.span.start,
+                    "a label is not supported, move the inner loop to a function and leave it with `return`",
+                );
+            }
+            AstKind::ForInStatement(st) => {
+                return refused(
+                    st.span.start,
+                    "`for … in` is not supported, write `for (const key of Object.keys(record))`",
+                );
+            }
             AstKind::VariableDeclarator(var) => {
                 if let Some(binding) = var.id.get_binding_identifier()
                     && let Some(Expression::CallExpression(call)) =
@@ -818,7 +839,7 @@ pub(crate) fn analyze(
 }
 
 // A colon excludes this compiler module from all source bundle paths.
-pub(crate) const UTC: &str = "compiler:utc.ts";
+pub(crate) const DATES: &str = "compiler:dates.ts";
 
 struct Linked<'a> {
     sources: BTreeMap<&'a str, crate::types::Source<'a>>,
@@ -957,11 +978,11 @@ pub(crate) fn analyze_with(
         if stage == crate::Stage::Emit {
             // Link the pure helpers after bundle resolution so they cannot
             // change source identity or participate in authored imports.
-            if !facts.utc.is_empty() {
-                let text = include_str!("utc.ts");
-                let (module, mut source) = parse(UTC, text, budget, &arena)?;
+            if !facts.dates.is_empty() {
+                let text = include_str!("dates.ts");
+                let (module, mut source) = parse(DATES, text, budget, &arena)?;
                 let mut linker = Linker {
-                    file: UTC,
+                    file: DATES,
                     text,
                     paths: BTreeMap::new(),
                     linked: &linked,
@@ -969,12 +990,12 @@ pub(crate) fn analyze_with(
                 };
                 let (exports, info) = linker.link(module, budget)?;
                 source.origins = linker.locals;
-                linked.insert(UTC.into(), exports);
-                let helpers = BTreeMap::from([(UTC, source)]);
+                linked.insert(DATES.into(), exports);
+                let helpers = BTreeMap::from([(DATES, source)]);
                 let checked = crate::types::check(
                     &helpers,
                     &linked,
-                    &mut BTreeMap::from([(UTC.into(), info)]),
+                    &mut BTreeMap::from([(DATES.into(), info)]),
                     budget,
                 )?;
                 facts.calls.extend(checked.calls);
@@ -997,6 +1018,9 @@ pub(crate) fn analyze_with(
         for handler in &handlers {
             diagnostics.extend(handler.diagnostics.iter().cloned());
         }
+        // Handlers that share a callback repeat its diagnostics.
+        let mut seen = BTreeSet::new();
+        diagnostics.retain(|d| seen.insert(d.clone()));
         diagnostics.sort_by_key(|d| d.severity == crate::Severity::Notice);
         if stage == crate::Stage::Emit {
             match crate::lower::compile(graph, types, owners, &handlers) {
@@ -1023,6 +1047,13 @@ pub(crate) fn analyze_with(
                 .any(|d| d.severity == crate::Severity::Error)
             {
                 return Err(diagnostics);
+            }
+            // A plan repeats the flow notices of its bound handlers.
+            if let Some(plan) = &executable {
+                diagnostics.extend(plan.links.iter().flat_map(|link| link.diagnostics.clone()));
+                diagnostics.extend(plan.diagnostics.iter().cloned());
+                diagnostics.sort();
+                diagnostics.dedup();
             }
         }
     }

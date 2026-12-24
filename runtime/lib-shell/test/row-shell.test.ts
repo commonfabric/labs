@@ -1,7 +1,7 @@
 import { boundWelcome, savedDevice } from "./device.fixture.ts";
 import type { PendingEvents } from "../../client/src/host/pending-events.ts";
 import { changedReview } from "@commonfabric/client";
-import { refusalMessage } from "../src/row/mount.ts";
+import { holderLocation, refusalMessage } from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
 import { FakeTime } from "@std/testing/time";
@@ -131,7 +131,7 @@ function deployment(tamper = false) {
 }
 
 /** Controls each side of a device handshake while routing is in progress. */
-async function handshake(root = new SigningKey()) {
+async function handshake(root = new SigningKey(), lifetimeMs = 30_000n) {
   const key = new SigningKey();
   const device = await DeviceIdentity.link(
     disk(),
@@ -170,7 +170,7 @@ async function handshake(root = new SigningKey()) {
         {
           kind: "welcome",
           principal: device.principal,
-          expires: now + 30_000n,
+          expires: now + lifetimeMs,
           renewalNonce: nonce,
           retryWindowMs: 1n,
           limits: { message: 65536, window: 1, eventsPerSecond: 1 },
@@ -640,6 +640,67 @@ describe("Compiled-row shell", () => {
     await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
   });
 
+  it("rejects a device welcome that arrives before the challenge", async () => {
+    const { server, device, socket, listening, deliver } = await handshake();
+    const pending = connectDevice(
+      server,
+      device,
+      device.principal,
+      () => Promise.resolve(),
+    );
+    await listening;
+    const other = new SigningKey();
+    deliver({
+      kind: "welcome",
+      principal: device.principal,
+      expires: BigInt(Date.now() + 30_000),
+      renewalNonce: new Uint8Array(16),
+      retryWindowMs: 1n,
+      limits: { message: 65536, window: 1, eventsPerSecond: 1 },
+      token: new Uint8Array(32),
+      serverKey: other.publicKey,
+      serverSignature: other.signCoseSign1(
+        welcomeStatement(new Uint8Array(16), device.principal),
+      ),
+    });
+    await expect(pending).rejects.toThrow("Unexpected session message");
+    expect(socket.readyState).toBe(WebSocket.CLOSED);
+  });
+
+  it("rejects a device session that has expired when it opens", async () => {
+    const { server, device, socket, listening, welcome } = await handshake(
+      undefined,
+      0n,
+    );
+    const pending = connectDevice(
+      server,
+      device,
+      device.principal,
+      () => Promise.resolve(),
+    );
+    await listening;
+    welcome();
+    await expect(pending).rejects.toThrow("Session expired");
+    expect(socket.readyState).toBe(WebSocket.CLOSED);
+  });
+
+  it("locates a guest holder on the page's origin only where one is named", () => {
+    const assets = { worker: "/worker.js", wasm: "/core.wasm" };
+    const original = Object.getOwnPropertyDescriptor(globalThis, "location");
+    Object.defineProperty(globalThis, "location", {
+      configurable: true,
+      value: { origin: "https://page.invalid" },
+    });
+    try {
+      expect(holderLocation(assets)).toBeUndefined();
+      expect(holderLocation({ ...assets, guestHolder: "/.guest" })?.href)
+        .toBe("https://page.invalid/.guest");
+    } finally {
+      if (original) Object.defineProperty(globalThis, "location", original);
+      else Reflect.deleteProperty(globalThis, "location");
+    }
+  });
+
   it("negotiates one device engine and reports its terminal message once", async () => {
     const { server, device, socket, listening, deliver, welcome } =
       await handshake();
@@ -747,6 +808,88 @@ describe("Compiled-row shell", () => {
     );
     expect(original.pending).toEqual([]);
     original.close();
+  });
+
+  it("T-CLIENT-38: works off a long burst in order across a reconnection", async () => {
+    const { original, peer, events } = run(disk());
+    const burst = Array.from({ length: 45 }, (_, i) => ({
+      ...events[0],
+      clientEventId: i.toString(16).padStart(2, "0"),
+    }));
+    const ids = burst.map((event) => event.clientEventId);
+    let mailbox: string[] = [];
+    const ran: string[] = [];
+    peer.queryOutcome = (event) =>
+      Promise.resolve({
+        kind: "not-recorded",
+        generation: 1n,
+        trimmedBeforeMs: BigInt(event.createdAtMs) - 1n,
+      });
+    peer.send = (bytes) => {
+      const event = decodeClientMessage(bytes);
+      if (event.kind !== "event") throw new Error("Expected event");
+      mailbox.push(event.clientEventId);
+      expect(mailbox.length).toBeLessThanOrEqual(16);
+      return true;
+    };
+    const answer = async () => {
+      const clientEventId = mailbox.shift()!;
+      ran.push(clientEventId);
+      await original.settle({
+        kind: "committed",
+        clientEventId,
+        generation: 1n,
+        positions: { space: BigInt(ran.length) },
+        result: { kind: "withheld" },
+        minted: [],
+      });
+    };
+    try {
+      await original.boot();
+      for (const event of burst) original.submit(event, "Step");
+      expect(original.pending).toHaveLength(45);
+      for (let i = 0; i < 5; i++) await answer();
+      mailbox = [];
+      await original.reconnected();
+      while (mailbox.length) await answer();
+      expect(ran).toEqual(ids);
+      expect(original.pending).toEqual([]);
+    } finally {
+      original.close();
+    }
+  });
+
+  it("sends waiting events before the tab closes its connection", async () => {
+    const { original, events, sent } = run(disk());
+    await original.boot();
+    const burst = Array.from({ length: 20 }, (_, i) => ({
+      ...events[0],
+      clientEventId: i.toString(16).padStart(2, "0"),
+    }));
+    for (const event of burst) original.submit(event, "Step");
+    expect(sent).toHaveLength(16);
+    original.close();
+    expect(sent).toEqual(burst.map(encodeMessage));
+  });
+
+  it("reports a failure to send the waiting events of a closing tab", async () => {
+    const { original, peer, events } = run(disk());
+    const reported: unknown[] = [];
+    peer.report = (error) => reported.push(error);
+    const closed = new Error("The socket is closed");
+    let sent = 0;
+    peer.send = () => {
+      if (++sent > 16) throw closed;
+      return true;
+    };
+    await original.boot();
+    for (let i = 0; i < 20; i++) {
+      const clientEventId = i.toString(16).padStart(2, "0");
+      original.submit({ ...events[0], clientEventId }, "Step");
+    }
+    expect(reported).toEqual([]);
+    original.close();
+    expect(reported).toEqual([closed]);
   });
 
   it("requires a fresh gesture for a review queued behind a busy write", async () => {

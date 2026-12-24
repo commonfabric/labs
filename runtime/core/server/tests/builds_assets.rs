@@ -261,6 +261,10 @@ async fn check_asset(addr: SocketAddr, file: &Value) {
         "content-type: {}",
         file["contentType"].as_str().unwrap()
     )));
+    assert_eq!(
+        headers.contains("content-security-policy: default-src 'none'; script-src 'self' "),
+        file["name"] == "index.html"
+    );
     assert_eq!(file["length"], response.len() - end);
     assert_eq!(
         file["sha256"],
@@ -318,6 +322,35 @@ async fn t_conn_9_a_tab_finishes_its_build_after_replacement_and_restart() {
     let server = Server::start(dir.path()).await;
     let err = server.task.await.unwrap().unwrap_err();
     assert!(err.to_string().contains("digest mismatch"));
+}
+
+#[tokio::test]
+async fn t_addr_11_serves_the_shell_for_both_forms_of_a_space_link() {
+    let dir = tempfile::tempdir().unwrap();
+    deploy(&dir.path().join("public"), "shell");
+    let server = Server::start(dir.path()).await;
+    // None of these requests has an `Accept` header.
+    for path in [
+        "/did:peer:3zQm",
+        "/did:peer:3zQm/~root",
+        "/did:peer:3zQm/orders/release.plan",
+        "/did%3Apeer%3A3zQm/~root?panel=history",
+        "/did%3apeer%3a3zQm",
+        "/cf%3A%2F%2Fhost%2Fdid%3Apeer%3A3zQm%2F~root",
+        "/.embed/did:peer:3zQm/~root",
+        "/.embed/cf%3A%2F%2Fhost%2Fdid%3Apeer%3A3zQm",
+    ] {
+        let (status, body) = get(server.addr, path).await;
+        assert_eq!(
+            (status, &body[..]),
+            (200, &b"index.html shell"[..]),
+            "{path}"
+        );
+    }
+    for path in ["/did", "/didnt", "/peer:3zQm", "/orders", "/.embed/"] {
+        assert_eq!(get(server.addr, path).await.0, 404, "{path}");
+    }
+    server.shutdown().await;
 }
 
 #[tokio::test]

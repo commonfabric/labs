@@ -1,5 +1,5 @@
-//! Lowers `JSON.parse` and `JSON.stringify` with the shape of the declared
-//! type. Plan types omit the field names and literal values that JSON needs.
+//! Lowers `JSON.parse`, `decode` and `JSON.stringify` with the shape of the
+//! declared type. Plan types omit the field names and literal values that JSON needs.
 
 use super::*;
 
@@ -31,6 +31,35 @@ impl<'a> Lower<'a, '_> {
             value.trace,
         );
         Ok(self.fresh_array(f, result))
+    }
+
+    /// Lowers a call of `decode`, whose result the checker gives as a union of
+    /// the records `{ status, value }` and `{ reason, status }`.
+    pub(super) fn decode(
+        &mut self,
+        f: &mut Frame,
+        call: &'a CallExpression<'a>,
+        argument: &'a Expression<'a>,
+    ) -> Result<Value> {
+        let declared = self.graph.checked(&f.file, call.span)?.clone();
+        let value = match &declared {
+            Ty::Union(cases) => cases[0].fields().and_then(|fields| fields.get("value")),
+            _ => None,
+        };
+        let value = value.ok_or_else(|| f.fail("expected the result of decode"))?;
+        let (shape, _) = self.json_shape(f, &value.ty)?;
+        let ty = self.scalar(&declared)?;
+        let unknown = self.ty(TypeDef::Opaque);
+        let item = self.expected(f, argument, unknown)?;
+        Ok(f.push(
+            ty,
+            Operation::Library {
+                op: LibraryOpId::JSON_DECODE,
+                arguments: vec![item.id],
+                regex: Some(shape),
+            },
+            item.trace,
+        ))
     }
 
     fn json_shape(&mut self, f: &Frame, t: &Ty) -> Result<(ConstantId, TypeId)> {
@@ -71,6 +100,11 @@ impl<'a> Lower<'a, '_> {
                 let (element, ty) = self.json_shape(f, t)?;
                 let ty = self.ty(TypeDef::Array { element: ty });
                 (ty, JsonShape::Array { element })
+            }
+            Ty::Null => (self.null_type(), JsonShape::Scalar),
+            Ty::Nullable(t) => {
+                let (value, ty) = self.json_shape(f, t)?;
+                (self.nullable(ty), JsonShape::Nullable { value })
             }
             Ty::Optional(t) => {
                 let (value, ty) = self.json_shape(f, t)?;

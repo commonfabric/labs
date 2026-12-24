@@ -1,34 +1,50 @@
-//! Runs the trigger query of a rule that fires as its writer.
-use super::Candidates;
+//! Runs the trigger query of a `once` or `agent` call.
+use super::{Candidates, RowSteps};
 use crate::{
     Datum, Refusal, World,
     availability::Reason,
     cfc::Session,
-    eval::{EvalCounters, Evaluator},
+    eval::{EvalCounters, Evaluator, types},
 };
 use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
     plan::{RuleId, UnavailableReason},
 };
-use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::schema::outcome::Limit;
 use commonfabric_core_verify::VerifiedPlan;
+
+/// The rows of a list have the fuel of this many rows together. A rule whose
+/// events are held evaluates its list again every second, so one evaluation has
+/// to take less than that.
+const LONG_LIST: u64 = 8;
 
 /// An event that a trigger query sends under a key that has no marker.
 pub struct Event {
     pub marker: Id,
     /// The row that the call site belongs to, where it is inside a `map`.
     pub owner: Option<Id>,
-    /// The argument. Its label covers everything the query observed (VIEW-68).
+    /// The argument. Its label covers everything that decided the event
+    /// (VIEW-68).
     pub value: Datum,
 }
 
-/// Why a trigger query gave no events.
+/// What a trigger query gave.
+pub struct Sent {
+    /// The events in marker order.
+    pub events: Vec<Event>,
+    /// The rows of the list that gave no events, each with the reason, in the
+    /// order of their identifiers. The other rows do not depend on them
+    /// (VIEW-110).
+    pub failed: Vec<(Id, Failure)>,
+}
+
+/// Why a trigger query, or one row of its list, gave no events.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure {
     /// The query passed this bound.
     Bound(Limit, u64),
-    /// The query read something that the writer may not read.
+    /// The query read something that the principal it runs as may not read.
     Clearance,
     /// An input is pending or syncing, or it is a wish without a match. The
     /// rule waits for it.
@@ -46,7 +62,7 @@ impl std::fmt::Display for Failure {
             Self::Bound(limit, value) => {
                 write!(f, "it passed the {} bound of {value}", limit.name())
             }
-            Self::Clearance => f.write_str("it read something that the writer may not read"),
+            Self::Clearance => f.write_str("it read something that its principal may not read"),
             Self::Waiting => f.write_str("it waits for an input"),
             Self::Offer => f.write_str("the offer that a wish matched has no value of its type"),
             // The message of a failed computation can be private.
@@ -81,8 +97,9 @@ impl Failure {
     }
 }
 
-/// Runs the trigger query of `rule` over `world` and returns its events in
-/// marker order. The caller decides which of them may fire.
+/// Runs the trigger query of `rule` over `world` and returns its events. The
+/// caller decides which of them may fire. An error is a failure of the whole
+/// query.
 pub fn trigger(
     plan: &VerifiedPlan<'_>,
     world: &mut World,
@@ -90,22 +107,15 @@ pub fn trigger(
     identity: &SpaceIdentity,
     rule: RuleId,
     labels: &mut LabelDictionary,
-) -> Result<Vec<Event>, Failure> {
+) -> Result<Sent, Failure> {
     let definition = &plan.rules[&rule];
     let candidates = Candidates::new(rule);
     world.issues = Some(candidates.clone());
     let mut counts = EvalCounters::default();
     let (random, instances) = Default::default();
     let evaluator = Evaluator::new(plan, world, session, identity, &random, &instances);
-    let result = evaluator.query(
-        definition.query,
-        &[],
-        labels,
-        definition.budget.fuel,
-        &mut counts,
-    );
-    let result = result.map_err(|refusal| {
-        let failure = Failure::new(refusal, &counts);
+    let failure = |refusal, counts: &EvalCounters, labels: &mut LabelDictionary| {
+        let failure = Failure::new(refusal, counts);
         // The evaluator gives every wish without a value the same reason.
         match (failure, counts.refused_wish) {
             (Failure::Input(_), Some(wish))
@@ -115,19 +125,55 @@ pub fn trigger(
             }
             _ => failure,
         }
-    });
+    };
+    let (query, fuel) = (definition.query, definition.budget.fuel);
+    let argument = plan.handlers[&definition.handler].argument_row_type;
+    let mut sent = Sent {
+        events: Vec::new(),
+        failed: Vec::new(),
+    };
+    // Moves the events found so far to `sent`, under the label of what was read
+    // to find them.
+    let take = |sent: &mut Sent, read: &TimedLabel, labels: &mut LabelDictionary| {
+        let events = candidates.events.take().into_iter();
+        let events = events.map(|(marker, (owner, mut value))| {
+            types::event(plan, argument, &mut value, labels).map_err(Failure::Refused)?;
+            value.label = crate::outbox::native::disclosure(&value, labels)
+                .and_then(|label| labels.join_ids(read, &label).ok())
+                .ok_or(Failure::Refused(Refusal::Refused))?;
+            Ok(Event {
+                marker,
+                owner,
+                value,
+            })
+        });
+        let events = events.collect::<Result<Vec<_>, _>>()?;
+        sent.events.extend(events);
+        Ok(())
+    };
+    let result = if let Some(steps) = RowSteps::new(plan, rule) {
+        let done = |row, read: Result<_, (_, &_)>, labels: &mut _| {
+            let result = match read {
+                Ok(label) => take(&mut sent, &label, labels),
+                Err((refusal, counts)) => Err(failure(refusal, counts, labels)),
+            };
+            if let Err(failure) = result {
+                candidates.events.take();
+                sent.failed.push((row, failure));
+            }
+        };
+        evaluator
+            .each_row(query, &steps, labels, (fuel, LONG_LIST), &mut counts, done)
+            .map_err(|refusal| failure(refusal, &counts, labels))
+    } else {
+        evaluator
+            .query(query, &[], labels, fuel, &mut counts)
+            .map_err(|refusal| failure(refusal, &counts, labels))
+            .and_then(|output| take(&mut sent, &output.existence, labels))
+    };
     world.issues = None;
-    let existence = result?.existence;
-    let events = candidates.events.take();
-    let events = events.into_iter().map(|(marker, (owner, mut value))| {
-        value.label = crate::outbox::native::disclosure(&value, labels)
-            .and_then(|label| labels.join_ids(&existence, &label).ok())
-            .ok_or(Failure::Refused(Refusal::Refused))?;
-        Ok(Event {
-            marker,
-            owner,
-            value,
-        })
-    });
-    events.collect()
+    result?;
+    sent.events.sort_by_key(|event| event.marker);
+    sent.failed.sort_by_key(|(row, _)| *row);
+    Ok(sent)
 }

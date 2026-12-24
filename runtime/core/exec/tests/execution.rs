@@ -16,7 +16,9 @@ use commonfabric_core_ir::{
 use commonfabric_core_kernel::{
     Atom, Clearance, Label, LabelDictionary, MemoPosition, make_principal,
 };
-use commonfabric_core_reference::plan_exec::{self as oracle, Environment, interpret};
+use commonfabric_core_reference::plan_exec::{
+    self as oracle, Environment, LibraryOp, interpret, interpret_query,
+};
 
 fn oracle_world(world: &World) -> oracle::World {
     let mut result = oracle::World {
@@ -142,6 +144,7 @@ fn recomputation_matches_reference_for_generated_groups_and_exact_read_counts() 
             FunctionId(2),
             Vec::new(),
             &Environment {
+                delegate: None,
                 origin: Default::default(),
                 world: &oracle_world(&world),
                 clearance: viewer.clearance(),
@@ -1018,6 +1021,7 @@ fn ordered_windows_match_reference_with_ties_and_offset() {
             FunctionId(2),
             Vec::new(),
             &Environment {
+                delegate: None,
                 origin: Default::default(),
                 world: &oracle_world(&world),
                 clearance: viewer.clearance(),
@@ -1840,6 +1844,7 @@ fn only_value_producing_instructions_extend_the_block_slots() {
     .unwrap();
     assert_eq!(*run.result.unwrap().value, Value::Int(7));
     let env = Environment {
+        delegate: None,
         origin: Default::default(),
         world: &oracle_world(&world),
         clearance: viewer.clearance(),
@@ -1929,6 +1934,7 @@ fn generated_integer_functions_and_staged_identity_match_the_oracle() {
     let writers = Default::default();
     let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
     let mut env = Environment {
+        delegate: None,
         origin: Default::default(),
         world: &reference,
         clearance: viewer.clearance(),
@@ -2634,6 +2640,40 @@ fn ordinary_lookup_retains_the_source_on_a_miss_and_skip_audits_withheld_rows() 
         .unwrap();
     assert_eq!(*result.rows[0].field(COUNT).unwrap().value, Value::Int(1));
     assert_eq!(skipped.into_inner(), vec![key(&identity, 3)]);
+
+    // The host left out a row. A listing and a lookup of another row still work.
+    // A total and a lookup of the row itself are refused.
+    world.rows.remove(&key(&identity, 3));
+    let mut strict = plan.clone();
+    strict.queries.get_mut(&QUERY).unwrap().row_set_mode = RowSetMode::Strict;
+    let strict = verify_plan(&strict).unwrap();
+    let elsewhere = RowKey {
+        relation: source,
+        ..key(&identity, 3)
+    };
+    for (withheld, plan, query, admitted) in [
+        (key(&identity, 3), &verified, QUERY, true),
+        (key(&identity, 3), &verified, lookup, true),
+        (key(&identity, 3), &strict, QUERY, false),
+        (elsewhere, &strict, QUERY, true),
+        (key(&identity, 1), &verified, lookup, false),
+    ] {
+        world.omitted = [(withheld.clone(), ())].into();
+        let result = Evaluator::new(plan, &world, &viewer, &identity, &bindings, &writers).query(
+            query,
+            &[],
+            &mut labels,
+            65536,
+            &mut Default::default(),
+        );
+        let result = result.map(|read| read.rows.len());
+        let expected = if admitted {
+            Ok(1)
+        } else {
+            Err(commonfabric_core_exec::Refusal::Refused)
+        };
+        assert_eq!(result, expected, "{withheld:?}, {query:?}");
+    }
 }
 
 #[test]
@@ -3347,6 +3387,7 @@ fn tick_composed_removes_only_the_expired_child() {
                 KEY.0,
                 views::Field {
                     wrapped: false,
+                    reason: None,
                     value: Some(Stored::Int(7)),
                     labels: vec![Label::default()],
                     references: Default::default(),
@@ -3377,6 +3418,9 @@ fn tick_composed_removes_only_the_expired_child() {
     ]);
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
+    // A renderer without slots refuses the frame and leaves all of it for
+    // the composed one.
+    assert!(matches!(core.tick(1999.), Err(Refusal::Missing)));
     let before = core.tick_composed(1999.).unwrap();
     assert!(
         before
@@ -3438,6 +3482,7 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
                 0,
                 Some(views::Field {
                     wrapped: false,
+                    reason: None,
                     value: None,
                     labels: vec![Label::default(), expires(4)],
                     references: Default::default(),
@@ -3482,6 +3527,32 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
     })
     .unwrap();
     assert_eq!(core.next_deadline(1000.), None);
+}
+
+#[test]
+fn a_page_is_due_when_a_row_expires_or_a_period_ends_that_its_view_reads() {
+    let due = |inputs: &[ViewInput], now_ms| {
+        let mut plan = fixture();
+        let view = plan.views.get_mut(&VIEW).unwrap();
+        view.inputs.extend(inputs.iter().cloned());
+        let mut first = baseline(&plan);
+        first.policy.time = 1;
+        first.rows[0].row.expiry = Some(2);
+        let mut core = BrowserCore::default();
+        core.first(first).unwrap();
+        core.next_deadline(now_ms)
+    };
+    let date = ViewInput::CurrentDate;
+    let bucket = ViewInput::TimeBucket { seconds: 90 };
+    let both = [date.clone(), bucket.clone()];
+    // The row is current through second 2.
+    assert_eq!(due(&both, 1000.), Some(3));
+    assert_eq!(due(&both, 3000.), Some(90));
+    // A new period starts at the second that ends the one before.
+    assert_eq!(due(&[bucket], 90_000.), Some(180));
+    assert_eq!(due(&both, 86_399_000.), Some(86_400));
+    assert_eq!(due(&[date], 86_400_000.), Some(2 * 86_400));
+    assert_eq!(due(&[], 3000.), None);
 }
 
 fn mounted_siblings() -> (BrowserCore, First, First) {
@@ -4670,6 +4741,13 @@ fn query_reader(plan: &mut ExecutablePlan, query: QueryId) -> FunctionId {
     function
 }
 
+fn oracle_key(key: &RowKey) -> oracle::RowKey {
+    oracle::RowKey {
+        relation: key.relation,
+        id: key.id,
+    }
+}
+
 fn oracle_value(datum: &Datum) -> oracle::Datum {
     let value = match &*datum.value {
         Value::Undefined => oracle::Value::Undefined,
@@ -4695,8 +4773,27 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
                     .collect(),
             })
         }
+        Value::Reference(commonfabric_core_exec::Reference::Row(row)) => {
+            oracle::Value::Reference(oracle::Reference::Row(oracle_key(row)))
+        }
+        Value::Reference(commonfabric_core_exec::Reference::Field {
+            row,
+            field,
+            writable,
+        }) => oracle::Value::Reference(oracle::Reference::Field {
+            row: oracle_key(row),
+            field: *field,
+            writable: *writable,
+        }),
+        Value::Principal(value) => oracle::Value::Principal(value.clone()),
+        Value::Enum(value) => oracle::Value::Enum(*value),
         Value::Some(value) => oracle::Value::Some(oracle_value(value)),
         Value::Reason(reason) => oracle::Value::Reason(*reason),
+        Value::Null => oracle::Value::Null,
+        Value::Union { tag, payload } => oracle::Value::Union {
+            tag: *tag,
+            payload: oracle_value(payload),
+        },
         Value::Vector { origin, components } => oracle::Value::Vector {
             origin: origin.clone(),
             components: components.clone(),
@@ -4704,6 +4801,60 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
         value => panic!("unexpected differential fixture value {value:?}"),
     };
     oracle::Datum::new(value, datum.label.clone())
+}
+
+/// The library operations that the compared functions call.
+fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
+    use commonfabric_core_oplib::collections::Family;
+    use commonfabric_core_verify::BootstrapLibraryOp::*;
+    let bytes = [
+        BytesFromBase64,
+        BytesFromHex,
+        BytesFromText,
+        BytesToBase64,
+        BytesToHex,
+        BytesToText,
+        BytesSha256,
+    ];
+    [
+        (StringConcat, LibraryOp::String("concat")),
+        (StringLength, LibraryOp::String("length")),
+        (StringLess, LibraryOp::String("less")),
+        (StringGreater, LibraryOp::String("greater")),
+        (StringRepeat, LibraryOp::String("repeat")),
+        (StringSlice, LibraryOp::String("slice")),
+        (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
+    ]
+    .into_iter()
+    .chain(bytes.map(|operation| (operation, LibraryOp::Bytes(operation))))
+    .map(|(id, operation)| (LibraryOpId(id as u32), operation))
+    .collect()
+}
+
+fn oracle_query(
+    evaluator: &Evaluator<'_>,
+    query: QueryId,
+    args: &[Datum],
+    labels: &mut LabelDictionary,
+) -> oracle::Run {
+    interpret_query(
+        evaluator.plan(),
+        query,
+        args.iter().map(oracle_value).collect(),
+        &Environment {
+            origin: Default::default(),
+            delegate: None,
+            world: &oracle_world(evaluator.world),
+            clearance: evaluator.session.clearance(),
+            reader: None,
+            library: &oracle_library(),
+            identity: evaluator.identity,
+            ingress: 0,
+        },
+        labels,
+        1_000_000,
+    )
+    .unwrap()
 }
 
 fn oracle_run(
@@ -4717,11 +4868,12 @@ fn oracle_run(
         function,
         args.iter().map(oracle_value).collect(),
         &Environment {
+            delegate: None,
             origin: Default::default(),
             world: &oracle_world(evaluator.world),
             clearance: evaluator.session.clearance(),
             reader: None,
-            library: &BTreeMap::new(),
+            library: &oracle_library(),
             identity: evaluator.identity,
             ingress: 0,
         },
@@ -4741,12 +4893,19 @@ fn assert_query_matches(
     let output = evaluator
         .query(query, args, labels, 1_000_000, &mut Default::default())
         .unwrap();
-    let expected = oracle_run(evaluator, reader, args, labels).result.unwrap();
-    let actual = Datum::new(
-        Value::Array(output.rows.iter().map(|row| row.record.clone()).collect()),
-        output.existence,
-    );
-    assert_eq!(oracle_value(&actual), expected);
+    let mut records: Vec<_> = output.rows.iter().map(|row| row.record.clone()).collect();
+    let list = |records: &Vec<Datum>| {
+        let list = Value::Array(records.clone());
+        oracle_value(&Datum::new(list, output.existence.clone()))
+    };
+    let expected = oracle_query(evaluator, query, args, labels);
+    assert_eq!(list(&records), expected.result.unwrap());
+    // A function that reads the list gives each row the label of all of it.
+    for record in &mut records {
+        record.label = labels.join_ids(&output.existence, &record.label).unwrap();
+    }
+    let expected = oracle_run(evaluator, reader, args, labels);
+    assert_eq!(list(&records), expected.result.unwrap());
     output.rows
 }
 
@@ -6310,6 +6469,10 @@ fn compile_pattern(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/derived_requests.rs"]
+mod derived_requests;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/handler_admission.rs"]
 mod handler_admission;
 
@@ -6322,8 +6485,32 @@ mod session_draft;
 mod json;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/bytes.rs"]
+mod bytes;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/loops.rs"]
+mod loops;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookup.rs"]
 mod lookup;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/null.rs"]
+mod null;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/foreign_files.rs"]
+mod foreign_files;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/lookups.rs"]
+mod lookups;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/unions.rs"]
+mod unions;
 
 #[path = "execution/authorship.rs"]
 mod authorship;
@@ -7728,6 +7915,7 @@ fn t_core_18_keyed_handler_charges_matches_and_observes_nonmatching_classes() {
             labels.public(),
         ))],
         &Environment {
+            delegate: None,
             origin: Default::default(),
             world: &oracle_world(&small),
             clearance: viewer.clearance(),
@@ -7826,6 +8014,7 @@ fn keyed_filter_labels_each_match_and_bounds_only_the_result() {
             HANDLER,
             vec![oracle_value(&arg)],
             &Environment {
+                delegate: None,
                 origin: Default::default(),
                 world: &oracle_world(&w),
                 clearance: viewer.clearance(),
@@ -8076,3 +8265,13 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
         }
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/failures.rs"]
+mod failures;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/row_events.rs"]
+mod row_events;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/row_labels.rs"]
+mod row_labels;

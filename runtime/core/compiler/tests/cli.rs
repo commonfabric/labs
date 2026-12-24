@@ -113,6 +113,50 @@ export const App=pattern((s:PatternState<State>)=>({copy:copy(s)}));"#).unwrap()
 }
 
 #[test]
+fn a_lookup_that_reads_every_row_is_printed_once_and_is_no_flow_notice() {
+    let dir = Temp::new("lookup");
+    let out = dir.0.join("compiled");
+    let entry = dir.0.join("lookup.tsx");
+    fs::write(
+        &entry,
+        r#"import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+type Item={name:string;done:boolean};
+type State={items:Default<Item[],[]>;seen:Default<boolean,false>};
+const open=(s:State)=>s.items.some((r)=>!r.done);
+const look=handler<void,State>((_,s)=>{s.seen=open(s);});
+const flip=handler<void,State>((_,s)=>{s.seen=!open(s);});
+export const App=pattern((s:PatternState<State>)=>({look:look(s),flip:flip(s)}));"#,
+    )
+    .unwrap();
+    let result = compile(&entry, &out, &[]);
+    let printed = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(printed.matches("notice: ").count(), 1, "{printed}");
+    assert!(
+        printed.contains("notice: lookup.tsx:4:") && printed.contains("[LANG-126]"),
+        "{printed}"
+    );
+    assert!(manifest(&out, result).get("flowNotices").is_none());
+}
+
+#[test]
+fn an_event_without_a_prediction_is_not_counted_as_a_flow_notice() {
+    let dir = Temp::new("confirmed");
+    let out = dir.0.join("compiled");
+    let entry = dir.0.join("names.tsx");
+    fs::write(&entry, r#"import {handler,pattern,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State={items:Default<{name:string}[],[]>};
+const add=handler<void,State>((_,s)=>{s.items.push({name:"Ada"});});
+export const App=pattern((s:PatternState<State>)=>({[UI]:<button onClick={add(s)}>Add</button>}));"#).unwrap();
+    let result = compile(&entry, &out, &[]);
+    let notice = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        notice.contains("notice: names.tsx:4:") && notice.contains("[CLIENT-50]"),
+        "{notice}"
+    );
+    assert!(manifest(&out, result)["flowNotices"].is_null());
+}
+
+#[test]
 fn lunch_poll_files_match_in_process_and_zero_argument_worker_bytes() {
     let dir = Temp::new("lunch");
     let out = dir.0.join("compiled");
@@ -145,6 +189,10 @@ fn lunch_poll_files_match_in_process_and_zero_argument_worker_bytes() {
     };
     let summary = manifest(&out, compile(&entry, &out, &[]));
     assert_eq!(summary["entry"], "main.tsx");
+    assert_eq!(
+        summary["compilerVersion"],
+        commonfabric_core_compiler::VERSION
+    );
     assert_eq!(summary["links"], serde_json::json!([]));
     let root = &summary["root"];
     assert_eq!(root["root"], plan.root);
@@ -293,4 +341,87 @@ fn shared_imports_require_a_containing_source_root() {
             .status
             .success()
     );
+}
+
+#[test]
+fn compare_lists_the_differences_and_the_plans_that_no_longer_verify() {
+    let dir = Temp::new("compare");
+    let entry = dir.0.join("main.tsx");
+    let label = |text: &str| {
+        let source = format!(
+            r#"
+import {{pattern, type PatternState, UI}} from '@commonfabric/pattern-language';
+export const Label=pattern((s:PatternState<{{name:string}}>)=>({{[UI]:{text}}}));
+"#
+        );
+        fs::write(dir.0.join("label.tsx"), source).unwrap();
+    };
+    let source = r#"
+import {pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+import {Label} from './label';
+export const Page=pattern((s:PatternState<{name:string}>)=>({[UI]:<Label name={s.name}/>}));
+"#;
+    fs::write(&entry, source).unwrap();
+    let (before, after) = (dir.0.join("before"), dir.0.join("after"));
+    label("<p>{s.name}</p>");
+    manifest(&before, compile(&entry, &before, &[]));
+    label("<p title={s.name}>{s.name}</p>");
+    manifest(&after, compile(&entry, &after, &[]));
+    let run = |args: &[&Path]| {
+        Command::new(BIN)
+            .arg("--compare")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let compare = |before: &Path, after: &Path| -> Value {
+        let output = run(&[before, after]);
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    let same = compare(&before, &before);
+    assert_eq!(same, serde_json::json!({"refused": [], "differences": []}));
+
+    // The page names the label's plan by its hash, which is no difference.
+    let changed = compare(&before, &after);
+    assert_eq!(changed["refused"], serde_json::json!([]));
+    let found = changed["differences"].as_array().unwrap();
+    assert!(!found.is_empty());
+    for difference in found {
+        assert_eq!(difference["plan"], "label.tsx#Label", "{difference}");
+    }
+
+    // A later compile without the linked plan, and an earlier one without it.
+    let edit = |out: &Path, change: &dyn Fn(&mut Value)| {
+        let file = out.join("manifest.json");
+        let mut manifest = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        change(&mut manifest);
+        fs::write(&file, manifest.to_string()).unwrap();
+    };
+    edit(&after, &|manifest| {
+        manifest["links"] = serde_json::json!([])
+    });
+    for (x, y) in [(&before, &after), (&after, &before)] {
+        let found = compare(x, y);
+        let missing = found["differences"].as_array().unwrap().iter();
+        let missing: Vec<_> = missing.filter(|d| d["part"] == "linked plan").collect();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0]["plan"], "label.tsx#Label");
+        assert_eq!(missing[0]["urgent"], true);
+    }
+
+    // A plan that this build cannot read, and the page that needs it.
+    fs::write(before.join("link-0.plan"), "no plan").unwrap();
+    let refused = compare(&before, &after);
+    let plans = refused["refused"].as_array().unwrap();
+    assert_eq!(plans[0]["plan"], "label.tsx#Label");
+    assert_eq!(plans[1]["plan"], "entry#Page");
+
+    for args in [&[][..], &[before.as_path()][..]] {
+        let failure = run(args);
+        assert!(!failure.status.success());
+        assert!(String::from_utf8_lossy(&failure.stderr).contains("Usage"));
+    }
+    assert!(!run(&[&dir.0, &after]).status.success());
 }

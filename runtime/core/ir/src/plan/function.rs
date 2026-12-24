@@ -11,13 +11,6 @@ identifiers!(u32;
     LibraryOpId,
 );
 
-tagged! {
-    /// Types reserved for transient values in function bodies and signatures.
-    FunctionType {
-        0 => Null,
-    }
-}
-
 record! {
     Function {
         signature: TypeId,
@@ -57,16 +50,19 @@ pub fn viewer_role_type() -> TypeDef {
     }
 }
 
-/// Whether a session sent the event a handler runs for. Only a session's
-/// own event states something new in its principal's name (LABEL-108).
+/// Who sent the event a handler runs for. Only a session's own event states
+/// something new in its principal's name (LABEL-108).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EventOrigin {
     /// No session sent it (LABEL-99). A rule's firing, a connector's response
     /// and a model's tool call run as a principal who did not write their data.
     #[default]
     Engine,
-    /// An authenticated session sent it, or the host replays one it sent.
+    /// The principal's own session sent it, or the host replays one it sent.
     Session,
+    /// A session that acts for the principal sent it (IDENT-13). It represents
+    /// the principal, who did not write its data.
+    Delegate,
 }
 
 /// Provenance of field reads in one handler's entry block (LABEL-108).
@@ -136,7 +132,67 @@ impl Operation {
         false
     }
 
-    fn push_blocks<'a>(&'a self, pending: &mut Vec<&'a Block>) {
+    /// Reports whether a block of this instruction can end one that encloses
+    /// it, so that the instruction after this one is not reached.
+    pub fn may_leave_block(&self) -> bool {
+        let mut pending = Vec::new();
+        self.push_blocks(&mut pending);
+        let mut depth = 1;
+        while !pending.is_empty() {
+            let mut inner = Vec::new();
+            for block in pending {
+                let leaves = |branch: &Branch| branch.depth >= depth;
+                if match &block.exit {
+                    Exit::Return { .. } => true,
+                    Exit::Branch { target } => leaves(target),
+                    Exit::BranchIf { yes, no, .. } => leaves(yes) || leaves(no),
+                    Exit::Yield { .. } | Exit::Fault { .. } | Exit::InvalidValue => false,
+                } {
+                    return true;
+                }
+                for instruction in &block.instructions {
+                    instruction.operation.push_blocks(&mut inner);
+                }
+            }
+            pending = inner;
+            depth += 1;
+        }
+        false
+    }
+
+    /// Reports whether a block of this instruction ends with a `throw`.
+    pub fn may_throw(&self) -> bool {
+        let mut pending = Vec::new();
+        self.push_blocks(&mut pending);
+        while let Some(block) = pending.pop() {
+            if matches!(block.exit, Exit::Fault { .. }) {
+                return true;
+            }
+            for instruction in &block.instructions {
+                instruction.operation.push_blocks(&mut pending);
+            }
+        }
+        false
+    }
+
+    /// The variables that a block of this instruction can assign.
+    pub fn assigned_locals(&self) -> Vec<LocalId> {
+        let mut pending = Vec::new();
+        self.push_blocks(&mut pending);
+        let mut locals = Vec::new();
+        while let Some(block) = pending.pop() {
+            for instruction in &block.instructions {
+                if let Self::LocalSet { local, .. } = instruction.operation {
+                    locals.push(local);
+                }
+                instruction.operation.push_blocks(&mut pending);
+            }
+        }
+        locals
+    }
+
+    /// Adds the blocks directly inside this operation.
+    pub fn push_blocks<'a>(&'a self, pending: &mut Vec<&'a Block>) {
         match self {
             Self::Block { arm } => pending.push(&arm.body),
             Self::If { yes, no, .. } => pending.extend([&yes.body, &no.body]),
@@ -154,6 +210,27 @@ impl Operation {
 }
 
 impl Block {
+    /// Visits each instruction, also those of nested blocks.
+    pub fn operations(&self, visit: &mut impl FnMut(&Operation)) {
+        for instruction in &self.instructions {
+            visit(&instruction.operation);
+            match &instruction.operation {
+                Operation::Block { arm } => arm.body.operations(visit),
+                Operation::If { yes, no, .. } => {
+                    yes.body.operations(visit);
+                    no.body.operations(visit);
+                }
+                Operation::Switch { arms, default, .. } => {
+                    for arm in arms.values().chain(default.as_deref()) {
+                        arm.body.operations(visit);
+                    }
+                }
+                Operation::Loop { body, .. } => body.operations(visit),
+                _ => {}
+            }
+        }
+    }
+
     /// A fixed copy needs both the destination and the source to follow
     /// unchanged projections from parameters (LABEL-108).
     pub fn copies_field(
@@ -271,6 +348,23 @@ impl Block {
 }
 
 impl ExecutablePlan {
+    /// Whether a function's result follows from its arguments alone.
+    pub fn reads_nothing(&self, function: FunctionId) -> bool {
+        self.functions
+            .get(function.0 as usize)
+            .is_some_and(|f| f.effects.reads == ReadSummary::default())
+    }
+
+    /// Whether a value of the type is a list, or a list that can be absent. A
+    /// view can show the elements of both.
+    pub fn is_list(&self, ty: TypeId) -> bool {
+        let ty = match self.types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        matches!(self.types[ty.0 as usize], TypeDef::Array { .. })
+    }
+
     /// A direct projection of members preserves SPACE-9 entry identity.
     /// Only this exact function returns the unmodified snapshot in source order.
     pub fn member_scan<'a>(&self, operator: &'a Operator) -> Option<&'a [QueryArgument]> {
@@ -319,6 +413,136 @@ impl ExecutablePlan {
         self.functions.iter().any(|f| f.body.reads_viewer_role())
     }
 
+    /// A window evaluates after the binding has been projected. Retain the
+    /// source only for contracts that call one.
+    pub fn reads_window(&self, interface: InterfaceId, field: Option<ExportFieldId>) -> bool {
+        self.reads_member_operation(interface, field, |kind| kind == LibraryOpId::MEMBER_WINDOW)
+    }
+
+    /// Reports whether a type holds an instance reference at any depth, of
+    /// one contract or of any.
+    pub fn holds_instance(&self, ty: TypeId, interface: Option<InterfaceId>) -> bool {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
+            match self.types.get(ty.0 as usize) {
+                Some(TypeDef::Reference {
+                    kind: RefKind::Instance { interface: id },
+                }) if interface.is_none_or(|i| i == *id) => return true,
+                Some(TypeDef::Row { fields }) => pending.extend(fields.values().map(|f| f.ty)),
+                Some(TypeDef::Record { fields }) => pending.extend(fields.values().map(|f| f.ty)),
+                Some(TypeDef::Array { element } | TypeDef::Set { element }) => {
+                    pending.push(*element);
+                }
+                Some(TypeDef::Map { key, value }) => pending.extend([*key, *value]),
+                Some(TypeDef::Optional { value } | TypeDef::Available { value }) => {
+                    pending.push(*value);
+                }
+                Some(TypeDef::Union { cases }) => pending.extend(cases.values().copied()),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Reports whether a mounted child can receive an instance of a contract.
+    /// A column is matched by its ID in any row, which can only add a match.
+    fn passes_instance(&self, interface: InterfaceId) -> bool {
+        let instance = |ty| self.holds_instance(ty, Some(interface));
+        let passes = |bindings: &PlanTable<InputId, Binding>| {
+            bindings.values().any(|binding| match binding {
+                Binding::Input { input } => instance(self.inputs[input].ty),
+                Binding::Compute { function } => {
+                    let signature = self.functions[function.0 as usize].signature;
+                    matches!(self.types[signature.0 as usize],
+                        TypeDef::Signature { result, .. } if instance(result))
+                }
+                Binding::Query { query, .. } => instance(self.queries[query].output.row_type),
+                Binding::Collection { relation } => self.relations[relation]
+                    .fields
+                    .values()
+                    .any(|f| instance(f.ty.ty)),
+                Binding::Column { field } | Binding::FieldRef { field, .. } => {
+                    self.types.iter().any(|ty| {
+                        matches!(ty, TypeDef::Row { fields }
+                            if fields.get(field).is_some_and(|f| instance(f.ty)))
+                    })
+                }
+                _ => false,
+            })
+        };
+        // A child mounted for each row keeps its bindings on the use.
+        if self.sub_plans.values().any(|sub| passes(&sub.bindings)) {
+            return true;
+        }
+        let mut pending: Vec<_> = self.templates.values().map(|t| &t.root).collect();
+        while let Some(node) = pending.pop() {
+            match node {
+                TemplateNode::Fragment { children }
+                | TemplateNode::Element { children, .. }
+                | TemplateNode::Component { children, .. } => pending.extend(children),
+                TemplateNode::Application { bindings, .. } if passes(bindings) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// A window can replace a full transfer only if no other use needs it.
+    /// Older direct reads and handlers can use synthetic scalar inputs. Keep
+    /// those whenever a parameter uses the same type.
+    pub fn window_only(&self, interface: InterfaceId, field: ExportFieldId) -> bool {
+        if !self.reads_window(interface, Some(field))
+            || self.passes_instance(interface)
+            || self.reads_member_operation(interface, Some(field), |kind| {
+                matches!(
+                    kind,
+                    LibraryOpId::MEMBER_VALUE
+                        | LibraryOpId::MEMBER_UNAVAILABLE
+                        | LibraryOpId::MEMBER_SYNCING
+                )
+            })
+        {
+            return false;
+        }
+        let ty = self.interface.requires[&interface].outputs[&field].ty.ty;
+        !self.queries.values().any(|q| {
+            q.nodes.iter().any(|node| {
+                matches!(node.operator, Operator::Input { input, .. } if self.inputs[&input].ty == ty)
+            }) || q.parameters
+                .iter()
+                .any(|p| p.ty == ty && matches!(p.source, ParameterSource::Input { .. }))
+        }) && !self
+            .handlers
+            .values()
+            .any(|h| h.state.values().any(|input| self.inputs[input].ty == ty))
+    }
+
+    fn reads_member_operation(
+        &self,
+        interface: InterfaceId,
+        field: Option<ExportFieldId>,
+        accepts: impl Fn(u8) -> bool,
+    ) -> bool {
+        self.functions.iter().any(|f| {
+            f.body.contains_op(|op| {
+                let Operation::Library { op, .. } = op else {
+                    return false;
+                };
+                let Some((kind, receiver, export)) = op.member_parts() else {
+                    return false;
+                };
+                accepts(kind)
+                    && field.is_none_or(|f| f == export)
+                    && matches!(self.types.get(receiver.0 as usize),
+                Some(TypeDef::Reference {kind:RefKind::Instance {interface: id}}) if *id==interface)
+            })
+        })
+    }
+
     /// Reads an export or availability flag through a row-embedded instance handle.
     pub fn reads_member_exports(&self) -> bool {
         self.interface
@@ -333,7 +557,7 @@ impl ExecutablePlan {
                             if matches!(
                                 op.member_parts(),
                                 Some((
-                                    LibraryOpId::MEMBER_VALUE | LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::MEMBER_QUERY,
+                                    LibraryOpId::MEMBER_VALUE | LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::MEMBER_SYNCING | LibraryOpId::MEMBER_QUERY | LibraryOpId::MEMBER_WINDOW,
                                     _,
                                     _,
                                 ))
@@ -501,6 +725,8 @@ tagged! {
         107 => MyRole { [viewer: ValueId] reference: Option<ValueId> },
         108 => RowSeek { [relation: RelationId, index: SearchIndexId] values: Vec<ValueId>, first: bool },
         109 => Issue { [rule: RuleId, event: ValueId, key: ValueId] owner: Option<ValueId> },
+        // The stored response to the request a demand rule's query computes for these rows.
+        110 => Request { [rule: RuleId] arguments: Vec<ValueId>, owner: Option<ValueId> },
     } operands([0u32; 4])
 }
 
@@ -660,6 +886,9 @@ impl LibraryOpId {
     pub const MEMBER_UNAVAILABLE: u8 = 0xf4;
     pub const VIEW_UNAVAILABLE: u8 = 0xf5;
     pub const MEMBER_QUERY: u8 = 0xf6;
+    pub const MEMBER_WINDOW: u8 = 0xf7;
+    /// Whether a member's source is still loading or cannot be reached.
+    pub const MEMBER_SYNCING: u8 = 0xf8;
     pub const SPACE_MEMBERS: Self = Self(0xffff_0106);
     pub const VIEWER_MEMBERS: Self = Self(0xffff_0107);
     pub const UNAVAILABLE: Self = Self(0xffff_0105);
@@ -668,19 +897,30 @@ impl LibraryOpId {
     pub const JSON_PARSE: Self = Self(0xffff_0108);
     /// Writes a value of the type that its constant operand describes.
     pub const JSON_STRINGIFY: Self = Self(0xffff_0109);
+    /// Reads a value of type `unknown` as the type that its constant operand
+    /// describes. The result holds the value, or the reason that it does not fit.
+    pub const JSON_DECODE: Self = Self(0xffff_010a);
+
+    /// Reports whether the constant operand is the shape of a type.
+    pub fn is_json(self) -> bool {
+        matches!(
+            self,
+            Self::JSON_PARSE | Self::JSON_STRINGIFY | Self::JSON_DECODE
+        )
+    }
 
     /// Read a named export through the authenticated member snapshot. The
     /// high byte selects the operation. The remaining bits identify the
     /// contract and field, so a handle cannot select its own contract.
     pub fn member(kind: u8, interface: TypeId, field: ExportFieldId) -> Option<Self> {
-        ((Self::MEMBER_VALUE..=Self::MEMBER_QUERY).contains(&kind)
+        ((Self::MEMBER_VALUE..=Self::MEMBER_SYNCING).contains(&kind)
             && interface.0 < 4096
             && field.0 < 4096)
             .then_some(Self(((kind as u32) << 24) | (interface.0 << 12) | field.0))
     }
     pub fn member_parts(self) -> Option<(u8, TypeId, ExportFieldId)> {
         let kind = (self.0 >> 24) as u8;
-        (Self::MEMBER_VALUE..=Self::MEMBER_QUERY)
+        (Self::MEMBER_VALUE..=Self::MEMBER_SYNCING)
             .contains(&kind)
             .then_some((
                 kind,

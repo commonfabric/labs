@@ -3,8 +3,9 @@
 
 use super::*;
 use crate::{exec_core, protocol::ReasonClass};
-use commonfabric_core_exec::space_instance::initial_occurrence;
-use commonfabric_core_exec::space_instance::{AdminError, InitialState, PrincipalId};
+use commonfabric_core_exec::space_instance::{
+    AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
+};
 use commonfabric_core_kernel::{Clearance, FactoredLabel};
 use commonfabric_core_store::{
     instances::{ExternalInstance, Instance, InstanceSource},
@@ -113,15 +114,24 @@ fn empty_collection(
                     relation: id,
                     field,
                 })
-                && matches!(
-                    plan.types[def.ty.ty.0 as usize],
-                    TypeDef::Bool | TypeDef::String | TypeDef::Number | TypeDef::Enum { .. }
-                )
+                && is_plain_scalar(&plan.types, def.ty.ty)
         }))
     .then_some(id)
 }
 
 impl Inputs {
+    /// The checked arguments of an instance that a handler creates.
+    pub fn owned(
+        bindings: BTreeMap<InputId, Binding>,
+        collections: BTreeMap<RelationId, Vec<BTreeMap<u32, Value>>>,
+    ) -> Self {
+        Self {
+            bindings,
+            collections,
+            ..Self::default()
+        }
+    }
+
     pub fn new(plan: &ExecutablePlan, lock: Option<&[u8]>) -> Result<Self> {
         let mut result = Self::default();
         for (&id, default) in &plan.interface.collection_defaults {
@@ -386,7 +396,7 @@ impl Inputs {
                         if column.ty.requires_integrity.is_some() {
                             return Err(invalid());
                         }
-                        if let Some(stored) = fields.get(&id.0) {
+                        if let Some(stored) = fields.get_mut(&id.0) {
                             if let TypeDef::Reference {
                                 kind: RefKind::Instance { interface },
                             } = plan.types[column.ty.ty.0 as usize]
@@ -397,6 +407,9 @@ impl Inputs {
                                 validate_handle(live, peer, hash, plan, interface, *instance)?;
                             } else if has_reference(stored) {
                                 return Err(invalid());
+                            } else {
+                                *stored =
+                                    stored_value(plan, column.ty.ty, stored).ok_or_else(invalid)?;
                             }
                         } else if let Some(c) = column.default {
                             let Constant::Value { value, .. } = &plan.constants[c.0 as usize]
@@ -861,11 +874,8 @@ pub(crate) fn collection_owner(
     Ok(collection)
 }
 
-pub(crate) fn attach(
-    plan: &ExecutablePlan,
-    policy: &BrowserPolicy,
-    world: &mut World,
-) -> Option<()> {
+/// Gives every collection input its handle, and every text input its history.
+pub fn attach(plan: &ExecutablePlan, policy: &BrowserPolicy, world: &mut World) -> Option<()> {
     for (&input, def) in &plan.inputs {
         if let TypeDef::Reference {
             kind: RefKind::Collection { row_type },
@@ -1006,13 +1016,11 @@ fn validate_target(
                 .ok_or_else(invalid)?;
             let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
             let provider = program.declaration().plan;
-            if !provider.interface.outputs.values().any(|out| {
-                out.name.accepts(&field.name)
-                    && out.fields.values().any(|column| {
-                        column.name.accepts(&field.name)
-                            && reader.accepts_export(field.ty.ty, &provider, column.ty.ty)
-                    })
-            }) {
+            if let Some(shape) = reader.field_result(field, &provider) {
+                crate::exec_core::diagnostics::query_cost(&provider, shape.view);
+                continue;
+            }
+            if !reader.copies_field(field, &provider) {
                 return Err(invalid());
             }
         }
@@ -1053,6 +1061,11 @@ fn validate_target(
         .verified();
     if !reader.accepts_minimum(expected, &provider) {
         return Err(invalid());
+    }
+    for field in expected.outputs.values() {
+        if let Some(shape) = reader.field_result(field, &provider) {
+            crate::exec_core::diagnostics::query_cost(&provider, shape.view);
+        }
     }
     for query in expected.queries.values() {
         if let Some(binding) = reader.member_query(query, &provider) {
@@ -1183,6 +1196,17 @@ pub(in crate::directory) fn rebind(
         return Ok(result);
     };
     let relation = RelationId(relation);
+    let Some(column) = plan
+        .relations
+        .get(&relation)
+        .and_then(|r| r.fields.get(&FieldId(field)))
+    else {
+        return Ok(result);
+    };
+    let value = match &binding.source {
+        Source::Value(_) => stored_value(plan, column.ty.ty, &value).ok_or_else(invalid)?,
+        _ => value,
+    };
     let key = RelationKey {
         lineage: plan.header.lineage,
         relation,

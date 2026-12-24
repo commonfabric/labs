@@ -21,7 +21,7 @@ use crate::{
     configuration::{CommandLine, Configuration},
     connection::{self, Access, Admission},
     home::Home,
-    service::{Grant, Injected, Service},
+    service::{Grant, Injected, Service, child_session},
     socket, surfaces,
 };
 
@@ -212,13 +212,12 @@ async fn connected(
     }
     let service = Service::open(home, configuration, &options.injected)?;
     service.retain().await?;
-    if let Some(session) = &options.session {
-        if options.prompt.is_some() || options.declaration.is_some() {
-            service
-                .check_prompt(session, &options.prompt_label())
-                .map_err(Stopped::Refused)?;
-        }
-        service.resume(Some(session)).await?;
+    if let Some(session) = &options.session
+        && (options.prompt.is_some() || options.declaration.is_some())
+    {
+        service
+            .check_prompt(session, &options.prompt_label())
+            .map_err(Stopped::Refused)?;
     }
     let (near, far) = tokio::io::duplex(64 * 1024);
     let (reader, writer) = tokio::io::split(far);
@@ -266,6 +265,10 @@ async fn one_turn(
         tokio::select! {
             opened = &mut opening => (Some(opened?), false),
             _ = interrupts.recv() => {
+                // Nothing is to be closed of a session the command names.
+                if options.session.is_some() {
+                    return Err(Stopped::Interrupted);
+                }
                 // The harness may be opening the session, and only its
                 // response names it. A harness that has not responded by the
                 // bound, or a second interrupt, ends the wait.
@@ -355,6 +358,9 @@ async fn turn(
     interrupts: &mut Signal,
 ) -> Result<SentReport, Stopped> {
     let session = state.session.clone();
+    if state.parent.is_some() {
+        return Err(Stopped::Refused(child_session()));
+    }
     let follow = Call::EventsFollow(EventsFollowParams {
         session: session.clone(),
         from: state.next_position.saturating_sub(BEFORE),
@@ -364,8 +370,8 @@ async fn turn(
     unless_interrupted(interrupts, followed).await?;
 
     let run = match (in_flight(state), options.prompt.as_deref()) {
-        // The session's run was in flight when its process ended, and the
-        // service has resumed it (RUN-25).
+        // The harness resumed this run, or ended it, after it read the
+        // state (RUN-25).
         (Some(run), None) => run,
         (_, Some(prompt)) => {
             let part = match line {
@@ -463,4 +469,102 @@ pub(crate) fn profile_file(path: &Path) -> Result<ProfileChoice, String> {
     Ok(ProfileChoice::Inline(Box::new(crate::home::parse(
         path, &bytes,
     )?)))
+}
+
+#[cfg(test)]
+mod tests {
+    use harness_kit::{
+        binary,
+        driver::Setup,
+        gateway::{Gateway, Script},
+        names::NameTable,
+        scenario::{Tier, kit_base_profile},
+        temp::TempDir,
+        wire::WireFormat,
+    };
+    use serde_json::json;
+
+    use super::*;
+
+    const LIMIT: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn run_25_the_run_in_flight_of_a_session_is_resumed_and_reported() {
+        let hello = json!({ "message": { "text": "Hello." } });
+        let script: Script = serde_json::from_value(json!({
+            "format": WireFormat::Responses,
+            "steps": [{ "respond": hello, "hold": true }, { "respond": hello }],
+        }))
+        .unwrap();
+        let gateway = Gateway::start(script, NameTable::same()).unwrap();
+        let root = TempDir::new("resumed").unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let profile = binary::placed(&kit_base_profile().unwrap(), &workspace);
+        let place = binary::prepare(&Setup {
+            tier: Tier::First,
+            profile: &profile,
+            profiles: &Default::default(),
+            gateway: gateway.url().trim_end_matches('/'),
+            format: WireFormat::Responses,
+            gateways: json!({ &profile.model.gateway: { "credential": { "kind": "none" } } })
+                .as_object()
+                .unwrap(),
+            workspace: &workspace,
+            state: root.path(),
+            halt_after_events: None,
+        })
+        .unwrap();
+        let home = Home::open(Some(place.home().to_owned())).unwrap();
+        let configuration = home.configuration().unwrap();
+
+        // The end of the first runtime ends every task that holds the store,
+        // with the run in flight.
+        let options = Options {
+            profile: Some(ProfileChoice::Inline(Box::new(profile))),
+            prompt: Some("Say hello.".into()),
+            ..Options::default()
+        };
+        let first = tokio::runtime::Runtime::new().unwrap();
+        let (session, started) = first.block_on(async {
+            let (mut client, service) = connected(&home, &configuration, &options).await.unwrap();
+            let session = session(&mut client, &options).await.unwrap().session;
+            let start = Call::TurnStart(TurnStartParams {
+                prompt_confidentiality: None,
+                session: session.clone(),
+                parts: vec![PromptPart {
+                    role: PromptRole::Context,
+                    content: "Say hello.".into(),
+                    label: None,
+                    evidence: None,
+                    data: None,
+                }],
+                idempotency_key: None,
+            });
+            let started: TurnResult = client.request(&start).await.unwrap();
+            assert!(gateway.wait_for_requests(1, LIMIT));
+            service.unwrap().stop().await.unwrap();
+            (session, started.run)
+        });
+        drop(first);
+
+        let options = Options {
+            session: Some(session.clone()),
+            ..Options::default()
+        };
+        let next = tokio::runtime::Runtime::new().unwrap();
+        next.block_on(async {
+            let (mut client, service) = connected(&home, &configuration, &options).await.unwrap();
+            let mut interrupts = signal(SignalKind::interrupt()).unwrap();
+            let report = one_turn(&mut client, &options, None, &mut interrupts)
+                .await
+                .unwrap();
+            assert_eq!(report.run, started);
+            assert!(matches!(
+                report.outcome,
+                SentRunOutcome::Completed { message: Some(message), .. } if message == "Hello."
+            ));
+            service.unwrap().stop().await.unwrap();
+        });
+    }
 }

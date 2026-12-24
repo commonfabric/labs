@@ -112,14 +112,9 @@ impl<'a> Provider<'a> {
         for view in views {
             for binding in &view.inputs {
                 if let ViewInput::Binding { input } = binding
-                    && matches!(
-                        plan.types[plan.inputs[input].ty.0 as usize],
-                        TypeDef::Array { .. }
-                    )
+                    && plan.is_list(plan.inputs[input].ty)
                     && !provider.inputs.contains_key(input)
                     && plan.inputs[input].wish.is_none()
-                    && (evaluator.world.inputs.contains_key(input)
-                        || plan.inputs[input].default.is_some())
                 {
                     provider.array(evaluator, labels, *input, collection)?;
                 }
@@ -135,7 +130,17 @@ impl<'a> Provider<'a> {
         input: InputId,
         collection: Id,
     ) -> HostResult<()> {
-        let array = checked(evaluator.input(input, labels))?;
+        // Projected member arrays remain with their checked occurrence.
+        // The query resolves those inputs as it enters the corresponding node.
+        // A withheld member has no value here, and only the query knows whether
+        // a guard covers the read.
+        if evaluator.world.member_arrays.contains_key(&input)
+            || !evaluator.world.inputs.contains_key(&input)
+                && evaluator.plan().inputs[&input].default.is_none()
+        {
+            return Ok(());
+        }
+        let array = checked(evaluator.list_input(input, labels))?;
         let output = QueryOutput::array_input(self.identity, collection, input, array)
             .ok_or("Expected collection input")?;
         self.inputs.insert(input, output);
@@ -367,6 +372,7 @@ impl<'a> Provider<'a> {
                 }
                 let packed = views::Field {
                     wrapped: false,
+                    reason: None,
                     value: Some(cell.value.clone()),
                     labels: vec![portable_class(classes, cell.label)?],
                     references: Default::default(),
@@ -499,11 +505,7 @@ impl<'a> Provider<'a> {
                         cursors: Default::default(),
                     },
                 );
-            } else if matches!(
-                plan.types[plan.inputs[&input].ty.0 as usize],
-                TypeDef::Array { .. }
-            ) && plan.inputs[&input].wish.is_none()
-            {
+            } else if plan.is_list(plan.inputs[&input].ty) && plan.inputs[&input].wish.is_none() {
                 // The evaluator resolves a collection wish when its branch
                 // opens. Reading it here would bypass an isReady guard.
                 let collection =
@@ -907,18 +909,25 @@ impl BrowserBindings {
                         id,
                         interface,
                         &mut mark,
+                        demand.is_some(),
                     )?
                 } else {
-                    None
+                    Err(UnavailableReason::Refused)
                 };
-                if resolved.is_none() {
-                    crate::directory::application::unavailable_instance(
+                match resolved {
+                    Ok((_, expiry)) => {
+                        if let Some(demand) = demand.as_deref_mut() {
+                            demand.expiry.include(expiry);
+                        }
+                    }
+                    Err(reason) => crate::directory::application::unavailable_instance(
                         &mut parent.world,
                         &consumer,
                         id,
                         interface,
                         mark,
-                    );
+                        reason,
+                    ),
                 }
                 // Clear the previous query parameters on withdrawal, even
                 // when the parent projection came from the same viewer's cache.
@@ -926,7 +935,7 @@ impl BrowserBindings {
                     reader
                         .declaration()
                         .input_arguments(name, id, interface, &mut parent.world)?;
-                if resolved.is_some() {
+                if resolved.is_ok() {
                     arguments.extend(projected);
                 }
                 continue;
@@ -952,7 +961,11 @@ impl BrowserBindings {
                     id,
                     interface,
                     mark,
+                    UnavailableReason::Refused,
                 );
+                reader
+                    .declaration()
+                    .input_arguments(name, id, interface, &mut parent.world)?;
                 continue;
             };
             let contract = &consumer.interface.requires[&interface];
@@ -1020,6 +1033,7 @@ impl BrowserBindings {
                             id,
                             interface,
                             mark.clone(),
+                            UnavailableReason::Refused,
                         );
                     }
                 };
@@ -1072,6 +1086,10 @@ impl BrowserBindings {
                 let mut world = source.world.clone();
                 let homes = self.roots.attach(actor, &plan, &mut world);
                 if let Some(demand) = demand.as_deref_mut() {
+                    demand
+                        .expiry
+                        .include(ProviderExpiry::plan(&plan, nested.time));
+                    demand.expiry.include(source.next_expiry(nested.time));
                     homes.track(&self.roots, actor, &plan, &nested, demand, true);
                 }
                 if let Err(error) = homes.bind(
@@ -1108,7 +1126,9 @@ impl BrowserBindings {
                 // A query may run after this projection returns. Its dictionary
                 // must stay paired with the owned world until the final call.
                 let mut owned;
-                let dictionary = if site.methods(&consumer).next().is_some() {
+                let dictionary = if site.methods(&consumer).next().is_some()
+                    || site.windows(&consumer).next().is_some()
+                {
                     owned = guard.into_parts().1;
                     &mut owned
                 } else {
@@ -1126,6 +1146,10 @@ impl BrowserBindings {
                     &caller,
                 )?);
             }
+            // Members withheld above still need their reasons.
+            reader
+                .declaration()
+                .input_arguments(name, id, interface, &mut parent.world)?;
         }
         Ok(arguments)
     }
@@ -1145,7 +1169,7 @@ pub(super) fn resolve_external_handles(
         Id,
     )
         -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>>,
-    mut targets_read: Option<&mut BTreeSet<Target>>,
+    mut read: Option<(&mut BTreeSet<Target>, &mut ProviderExpiry)>,
 ) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
     let plan = verified.executable();
     if plan.interface.requires.is_empty() {
@@ -1214,21 +1238,34 @@ pub(super) fn resolve_external_handles(
             {
                 continue;
             }
-            if let Some(targets) = targets_read.as_deref_mut() {
+            if let Some((targets, _)) = &mut read {
                 targets.insert(Target::Handle(*id.as_bytes()));
             }
             let projected = match resolver {
                 Some(links) => links.project_external(
-                    external, homes, verified, world, session, labels, id, interface, &mut mark,
+                    external,
+                    homes,
+                    verified,
+                    world,
+                    session,
+                    labels,
+                    id,
+                    interface,
+                    &mut mark,
+                    read.is_some(),
                 )?,
-                None => None,
+                None => Err(UnavailableReason::Refused),
             };
-            if let Some(target) = projected {
-                resolved.push(target);
-            } else {
-                crate::directory::application::unavailable_instance(
-                    world, plan, id, interface, mark,
-                );
+            match projected {
+                Ok((target, current)) => {
+                    if let Some((_, expiry)) = &mut read {
+                        expiry.include(current);
+                    }
+                    resolved.push(target);
+                }
+                Err(reason) => crate::directory::application::unavailable_instance(
+                    world, plan, id, interface, mark, reason,
+                ),
             }
         }
     }

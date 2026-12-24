@@ -161,8 +161,8 @@ model.
 
 Run `deno task test` in this directory. The tests use a scripted browser host
 and isolated model callbacks. From `runtime/core/`, run
-`cargo test --locked -p harness-binary --test browsing weaver_job -- --ignored`
-with Deno on PATH and the dependencies cached. This exercises the Rust starter
-and isolated main agent through separate TOOL-40 endpoints with a scripted
-gateway and browser. Verify the connected runner separately with the target
-Weaver and its signed-in and read-only host policies.
+`cargo test --locked --workspace --test browsing weaver_job -- --ignored` with
+Deno on PATH and the dependencies cached. This exercises the Rust starter and
+isolated main agent through separate TOOL-40 endpoints with a scripted gateway
+and browser. Verify the connected runner separately with the target Weaver and
+its signed-in and read-only host policies.

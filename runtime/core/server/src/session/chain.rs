@@ -38,6 +38,11 @@ pub trait Revocations: Send + Sync {
     fn record(&self, issuer: &MlDsa65Did, target: &Target) -> HostResult<()>;
 }
 
+/// The longest lifetime of a delegation of any kind that a server accepts by
+/// default, 30 days in milliseconds. A revocation ends a delegation sooner
+/// (IDENT-18).
+pub const DEFAULT_LIFETIME_MS: u64 = 30 * 86_400_000;
+
 /// RULING-PENDING(IDENT-8) Explicit per-kind caps in milliseconds.
 #[derive(Clone)]
 pub struct Policy {
@@ -85,9 +90,9 @@ impl Revocations for Local {
 impl Policy {
     pub(super) fn local() -> Self {
         Self {
-            represents_ms: 30 * 86_400_000,
-            acts_for_ms: 3_600_000,
-            reads_for_ms: 30 * 86_400_000,
+            represents_ms: DEFAULT_LIFETIME_MS,
+            acts_for_ms: DEFAULT_LIFETIME_MS,
+            reads_for_ms: DEFAULT_LIFETIME_MS,
             revocations: Arc::new(Local::default()),
         }
     }
@@ -96,6 +101,26 @@ impl Policy {
         self.revocations
             .revoked(&link.issuer, link.id, &link.delegate)
             != Some(false)
+    }
+
+    /// Whether the revocation of one of `session`'s delegations, or of its
+    /// read grant, is on record, so that no later check can accept them.
+    /// Unavailable records are no such evidence: they refuse the session for
+    /// as long as they are unavailable.
+    pub(crate) fn on_record(&self, session: &crate::interconnect::SessionDelegation) -> bool {
+        let revoked = |issuer: &MlDsa65Did, id, delegate: &MlDsa65Did| {
+            self.revocations.revoked(issuer, id, delegate) == Some(true)
+        };
+        session
+            .chain
+            .iter()
+            .filter_map(|link| Delegation::decode(link).ok())
+            .any(|link| revoked(&link.issuer, link.id, &link.delegate))
+            || session
+                .reads_for
+                .as_ref()
+                .and_then(|grant| ReadDelegation::decode(grant).ok())
+                .is_some_and(|grant| revoked(&grant.issuer, grant.id, &grant.delegate))
     }
 
     fn accepts(&self, link: &Delegation) -> bool {
@@ -144,6 +169,8 @@ pub struct Verified {
     pub(crate) live_edits: bool,
     pub(crate) restore_gap: bool,
     pub(crate) mount_reuse: bool,
+    /// Bytes the transport appends after the directory encodes a description.
+    pub(crate) description_suffix_bytes: usize,
     pub(crate) validity: u64,
     pub(crate) interaction: Option<(u16, [u8; 32])>,
     /// The key the client signed its `open` with. A routed session has
@@ -261,6 +288,7 @@ pub(crate) fn direct(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
         public_key: None,
@@ -448,6 +476,7 @@ pub(crate) fn verify_delegated(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
         public_key: Some(Arc::new(public_key)),
@@ -619,6 +648,30 @@ impl Verified {
         .then(|| PrincipalId(read.reads_for_principal.digest()))
     }
 
+    /// Digest of everything that limits what this session may read. It is
+    /// equal for two sessions only if they hold the same delegations.
+    pub(crate) fn read_authority(&self) -> HostResult<[u8; 32]> {
+        let mut bytes = vec![self.cap() as u8];
+        let mut part = |part: &[u8]| {
+            bytes.extend((part.len() as u64).to_be_bytes());
+            bytes.extend(part);
+        };
+        part(self.signer.as_str().as_bytes());
+        part(self.authority.principal.as_str().as_bytes());
+        match &self.authority.scope.reads {
+            Some(reads) => reads.iter().for_each(|id| part(id.as_str().as_bytes())),
+            None => part(b"all"),
+        }
+        for link in &self.links {
+            part(&link.encode()?);
+        }
+        if let Some((grant, _)) = &self.read {
+            part(b"reads-for");
+            part(&grant.encode()?);
+        }
+        Ok(commonfabric_core_identity::sha256(&bytes))
+    }
+
     pub(crate) fn has_read_grant(&self) -> bool {
         self.read.is_some()
     }
@@ -647,6 +700,18 @@ impl Verified {
 
     pub(crate) fn revoked(&self, link: &Delegation) -> bool {
         self.policy.as_ref().is_none_or(|p| p.revoked(link))
+    }
+
+    /// Whether one of `revocations` revokes a link of the chain or the read
+    /// grant.
+    pub(crate) fn revoked_by(&self, revocations: &[Revocation]) -> bool {
+        revocations.iter().any(|revocation| {
+            self.links.iter().any(|link| revocation.revokes(link))
+                || self
+                    .read
+                    .as_ref()
+                    .is_some_and(|(grant, _)| revocation.revokes(grant))
+        })
     }
 
     pub(crate) fn accepts(&self, link: &Delegation) -> bool {
@@ -705,6 +770,13 @@ impl Verified {
             Ceiling::Reader => Role::Reader,
             Ceiling::Sender => Role::Sender,
         }
+    }
+
+    /// Narrows the session to reading, whatever its principal may do.
+    pub(crate) fn capped_at_reader(mut self) -> Self {
+        let role = &mut self.authority.scope.role;
+        *role = (*role).min(Ceiling::Reader);
+        self
     }
 
     /// RULING-PENDING(IDENT-20) Signatures and scopes are immutable. Recheck

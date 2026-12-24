@@ -266,26 +266,22 @@ impl<'a> Schema<'a> {
                     kind: RefKind::RowRef { .. } | RefKind::Instance { .. },
                 }
                 | TypeDef::Blob
-                | TypeDef::FunctionLocal {
-                    ty: FunctionType::Null,
-                } => true,
+                | TypeDef::Null => true,
+                // Only the operations of JSON read an unknown value (LANG-142).
+                TypeDef::Opaque => false,
                 _ => kind::accepts(ty, kind::ORDERED | kind::PRINCIPAL | kind::UNIT),
             };
-            let mut unstorable = matches!(
-                ty,
-                TypeDef::FunctionLocal { .. } | TypeDef::Map { .. } | TypeDef::Set { .. }
-            )
-            .then_some(id);
+            let mut unstorable =
+                matches!(ty, TypeDef::Map { .. } | TypeDef::Set { .. }).then_some(id);
             let mut reference = matches!(ty, TypeDef::Reference { .. });
             let mut library_type = profile::is_scalar(ty)
                 || matches!(
                     ty,
-                    TypeDef::Record { .. }
+                    TypeDef::Bytes
+                        | TypeDef::Record { .. }
                         | TypeDef::Array { .. }
                         | TypeDef::Optional { .. }
-                        | TypeDef::FunctionLocal {
-                            ty: FunctionType::Null
-                        }
+                        | TypeDef::Null
                 );
             visit_types(ty, |id| {
                 unstorable = unstorable.or(schema.unstorable_types[id.0 as usize]);
@@ -359,9 +355,6 @@ impl<'a> Schema<'a> {
     pub fn storable(&self, id: TypeId) -> Check {
         self.ty(id)?;
         match self.unstorable_types[id.0 as usize] {
-            Some(leaf) if matches!(self.ty(leaf)?, TypeDef::FunctionLocal { .. }) => {
-                Err(StoredNull(leaf))
-            }
             Some(leaf) => Err(StoredCollection(leaf)),
             None => Ok(()),
         }
@@ -412,10 +405,20 @@ impl<'a> Schema<'a> {
         self.function_signature(id)
     }
 
+    /// A query whose rows a function may count. A listing leaves out rows that
+    /// its reader may not see, so only a view may show its result.
+    pub fn strict_query(&self, id: QueryId) -> Check<&'a QueryDef> {
+        require(
+            !self.plan.interface.listing_reads.contains_key(&id),
+            QueryRowSetMode,
+        )?;
+        self.query(id)
+    }
+
     /// Only client projections and session-local events can consume room snapshots.
     pub fn durable_query(&self, id: QueryId) -> Check<&'a QueryDef> {
         require(!self.reads_room(id)?, InvalidBinding)?;
-        self.query(id)
+        self.strict_query(id)
     }
 
     /// Charges for comparing each entry of a table, or for reading that many
@@ -585,6 +588,26 @@ impl<'a> Schema<'a> {
                 TypeDef::Bool | TypeDef::Number | TypeDef::String | TypeDef::Enum { .. },
                 JsonShape::Scalar,
             ) => Ok(()),
+            (TypeDef::Opaque | TypeDef::Null, JsonShape::Scalar) => Ok(()),
+            (TypeDef::Union { cases: types }, JsonShape::Nullable { value }) => {
+                numbered(types, 2)?;
+                require(
+                    matches!(self.ty(types[&0])?, TypeDef::Null),
+                    InvalidConstant,
+                )?;
+                child(*value, types[&1])?;
+                // A `null` in the text has one reading.
+                require(
+                    !matches!(
+                        self.constant(*value)?,
+                        Constant::Json {
+                            shape: JsonShape::Nullable { .. },
+                            ..
+                        }
+                    ) && !matches!(self.ty(types[&1])?, TypeDef::Opaque),
+                    InvalidConstant,
+                )
+            }
             (TypeDef::Bool | TypeDef::Number | TypeDef::String, JsonShape::Literals { values }) => {
                 require(!values.is_empty(), InvalidConstant)?;
                 values.iter().try_for_each(|value| self.literal(ty, value))
@@ -619,8 +642,10 @@ impl<'a> Schema<'a> {
                     let Constant::Json { shape, .. } = self.constant(*id)? else {
                         return Err(InvalidConstant);
                     };
+                    // An opaque case would match every value.
                     require(
-                        matches!(shape, JsonShape::Scalar | JsonShape::Literals { .. }),
+                        matches!(shape, JsonShape::Scalar | JsonShape::Literals { .. })
+                            && !matches!(self.ty(*ty)?, TypeDef::Opaque),
                         InvalidConstant,
                     )
                 })
@@ -736,6 +761,7 @@ impl<'a> Schema<'a> {
     fn literal(&self, id: TypeId, literal: &Literal) -> Check {
         match (self.ty(id)?, literal) {
             (TypeDef::Unit, Literal::Unit)
+            | (TypeDef::Null, Literal::Null)
             | (TypeDef::Bool, Literal::Bool { .. })
             | (TypeDef::Int, Literal::Int { .. })
             | (TypeDef::Time, Literal::Time { .. })
@@ -994,13 +1020,7 @@ impl<'a> Schema<'a> {
                             relation: id,
                             field,
                         })
-                        && matches!(
-                            self.ty(def.ty.ty)?,
-                            TypeDef::Bool
-                                | TypeDef::String
-                                | TypeDef::Number
-                                | TypeDef::Enum { .. }
-                        ),
+                        && is_plain_scalar(&self.plan.types, def.ty.ty),
                     InvalidRelationShape,
                 )?;
             }
@@ -1211,7 +1231,7 @@ impl<'a> Schema<'a> {
         }
         for index in relation.indexes.values() {
             match index {
-                IndexDef::Ordered { keys } => self.order(relation.row_type, keys)?,
+                IndexDef::Ordered { keys } => self.index_key(relation.row_type, keys)?,
                 IndexDef::Text { fields, filter, .. } => {
                     for field in fields {
                         require(
@@ -1326,7 +1346,7 @@ impl<'a> Schema<'a> {
                 ParameterSource::Viewer => matches!(ty, TypeDef::Principal),
                 ParameterSource::CurrentDate => matches!(ty, TypeDef::Date),
                 ParameterSource::TimeBucket { seconds } => {
-                    seconds > 0 && matches!(ty, TypeDef::Time)
+                    seconds >= MIN_PERIOD_SECONDS && matches!(ty, TypeDef::Time)
                 }
                 ParameterSource::Owner => matches!(
                     ty,

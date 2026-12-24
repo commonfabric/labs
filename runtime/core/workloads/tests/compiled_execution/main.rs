@@ -22,6 +22,8 @@ use commonfabric_core_verify::{InstalledPlan, verify_plan, verify_plan_with_impo
 
 #[path = "../../../compiler/tests/fixtures/composites.rs"]
 mod composites;
+mod dates;
+mod shared_rows;
 
 #[test]
 fn counter_writes_render_and_confidential_events_cannot_write_public_state() {
@@ -1604,7 +1606,7 @@ fn logical_operators_return_the_selected_operand_for_present_and_absent_values()
             directAnd:s.items.find(r => (r && r) === r), directOr:s.items.find(r => (r || r) === r),
             nan:(0/0) || 42, zero:-0 && 1, negative:-3 && 2,
             empty:"" || "fallback", nonempty:"x" && "y", keep:false ?? true,
-            missing:undefined && 7, absent:undefined ?? 7, explicitNull:null ?? 8, orMissing:undefined || 9, orNull:null || 10
+            missing:undefined && 7, absent:undefined ?? 7, explicitNull:(null ?? 8) === null, orMissing:undefined || 9, orNull:null || 10
         }));
     "#,
     );
@@ -1685,7 +1687,7 @@ fn logical_operators_return_the_selected_operand_for_present_and_absent_values()
         ("required", number(2.)),
         ("missing", Value::Undefined),
         ("absent", number(7.)),
-        ("explicitNull", number(8.)),
+        ("explicitNull", Value::Bool(true)),
     ] {
         assert_eq!(unwrap_present(app.output(name)), expected, "{name}");
     }
@@ -3639,11 +3641,36 @@ fn system_utc_iso_and_string_helpers_execute_in_the_bootstrap_profile() {
         assert_eq!(app.output("formatted"), text(iso));
         assert_eq!(app.output("parsed"), number(ms));
     }
-    app.set_input("iso", text("1970-01-01T01:00:00+01:00"));
-    assert_eq!(app.output("parsed"), number(0.));
-    for invalid in ["1900-02-29T00:00:00Z", "1970-01-01T00:00:00", "not a date"] {
+    for (written, ms) in [
+        ("1970-01-01T01:00:00+01:00", 0.),
+        ("1970-01-01 01:00+0100", 0.),
+        ("1969-12-31T24:00Z", 0.),
+        ("1970", 0.),
+        ("1970-02", 2678400000.),
+        ("2026-12-22", 1797897600000.),
+        ("Tue, 22 Dec 2026 10:00:00 +0100", 1797930000000.),
+        ("22 Dec 26 10:00 GMT", 1797933600000.),
+        ("Tue,  1 Dec 1998 02:00:00 -0800 (PST)", 912506400000.),
+        ("Tue, 1 Dec 98 02:00:00 PST", 912506400000.),
+        ("Tue, 1 Dec 98 02:00:00 EDT", 912492000000.),
+    ] {
+        app.set_input("iso", text(written));
+        assert_eq!(app.output("parsed"), number(ms), "{written}");
+    }
+    for invalid in [
+        "1900-02-29T00:00:00Z",
+        "1970-01-01T00:00:00",
+        "1970-01-01T24:01Z",
+        "1970-01-01T00:00+24:00",
+        "Mon, 31 Nov 2026 10:00:00 +0100",
+        "Tue, 22 Anf 2026 10:00:00 +0100",
+        "Tue, 22 Dec 2026 10:00:00",
+        "Tue, 22 Dec 2026 10:00:00 XST",
+        "",
+        "not a date",
+    ] {
         app.set_input("iso", text(invalid));
-        assert_eq!(app.output("parsed"), number(f64::NAN));
+        assert_eq!(app.output("parsed"), number(f64::NAN), "{invalid}");
     }
     app.set_input("iso", text("😀:end"));
     assert_eq!(app.output("colon"), number(2.));
@@ -4552,6 +4579,90 @@ fn t_lang_24_browser_switches_the_slot_and_restores_only_its_own_session_flag() 
             assert!(result.event.is_none());
         }
     }
+}
+
+#[test]
+fn t_view_20_the_browser_repaints_a_page_and_its_child_at_the_end_of_the_day() {
+    use commonfabric_core_exec::{
+        client::{BrowserBatch, BrowserCore, BrowserPolicy},
+        render::{Change, Command},
+    };
+    let page = r#"import {pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+        import {Day} from "./day.tsx";
+        export const Page=pattern((_:PatternState<{}>,{utcDay})=>({[UI]:<p><i>{utcDay}</i><Day/></p>}));"#;
+    let day = r#"import {pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+        export const Day=pattern((_:PatternState<{}>,{utcDay})=>({[UI]:<b>{utcDay}</b>}));"#;
+    let host = Survey::compile(CompileRequest {
+        entry: "entry.tsx".into(),
+        modules: [
+            ("entry.tsx".into(), page.into()),
+            ("day.tsx".into(), day.into()),
+        ]
+        .into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let child = &host.library[0].0;
+    let mut policy = BrowserPolicy::default();
+    policy
+        .children
+        .insert(child.verified().hash(), Default::default());
+    let plans = [&host.plan, child.verified().executable()];
+    let mut core = BrowserCore::default();
+    core.first(First {
+        request_id: 1,
+        sequence: 1,
+        policy,
+        session: BrowserSession {
+            id: vec![1],
+            principal: "alice".into(),
+        },
+        subscription: BrowserSubscription {
+            id: 1,
+            space: vec![1],
+            instance: vec![2; 32],
+            plan: executable_hash(&host.plan).unwrap(),
+            view: ViewId(host.lock.views.active[&format!("{}.[UI]", host.root)]),
+            params: vec![],
+            window: Default::default(),
+        },
+        space_position: 1,
+        user_position: None,
+        rows: vec![],
+        plans: plans
+            .map(|plan| PlanBytes {
+                hash: executable_hash(plan).unwrap(),
+                bytes: encode_executable(plan).unwrap(),
+            })
+            .into(),
+    })
+    .unwrap();
+    // The page's values come before those of its child.
+    let shown = |batch: BrowserBatch| {
+        let children = batch.children.iter().filter_map(|command| match command {
+            Command::Render(change) => Some(change),
+            _ => None,
+        });
+        batch
+            .roots
+            .changes
+            .iter()
+            .chain(children)
+            .filter_map(|change| match change {
+                Change::SetHole { value, .. } => Some((*value.value).clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let day = |n: f64| vec![number(n); 2];
+    assert_eq!(shown(core.tick_composed(0.).unwrap()), day(0.));
+    // The host wakes the browser at the time that it returns.
+    assert_eq!(core.next_deadline(0.), Some(86400));
+    let next_day = 86_400_000.;
+    assert_eq!(shown(core.tick_composed(next_day).unwrap()), day(1.));
+    assert_eq!(core.next_deadline(next_day), Some(2 * 86400));
 }
 
 #[test]

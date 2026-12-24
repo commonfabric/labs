@@ -87,11 +87,13 @@ impl Live {
             let label = number(get(2)?)?;
             let classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())
                 .map_err(|_| invalid())?;
-            let shape = classes.class_shape(label).ok_or_else(invalid)?;
-            if !shape.integrity().is_empty()
-                || !shape.exchange_units().is_empty()
-                || !crate::describe::clearance(peer.session.principal, &classes).allows(shape)
-            {
+            // An unknown class and one that the caller may not read have the
+            // same answer.
+            if !classes.class_shape(label).is_some_and(|shape| {
+                shape.integrity().is_empty()
+                    && shape.exchange_units().is_empty()
+                    && crate::describe::clearance(peer.session.principal, &classes).allows(shape)
+            }) {
                 return Err(ReasonClass::Policy.into());
             }
             match get(1)? {
@@ -109,6 +111,9 @@ impl Live {
                         lineage: installed.plan.header.lineage,
                         relation: commonfabric_core_ir::plan::RelationId(relation),
                     };
+                    if !installed.plan.relations.contains_key(&key.relation) {
+                        return Err(ReasonClass::NotFound.into());
+                    }
                     let stored = self
                         .reader
                         .borrow_mut()
@@ -496,7 +501,10 @@ impl Live {
                 if sender != actor && !peer.access(self).is_some_and(|r| r.is_owner()) {
                     return Err(ReasonClass::Policy.into());
                 }
-                let report = self.core.undo(session, sender, bytes(first)?, time)?;
+                let mut text = crate::exec_core::PublishedText::default();
+                let report =
+                    self.core
+                        .undo(session, sender, bytes(first)?, time, Some(&mut text))?;
                 return Ok(commonfabric_core_exec::space_instance::undo_result(&report));
             }
             _ => return Err(invalid()),

@@ -2,7 +2,7 @@
 //! the row key, so recovery can resume a reservation after either commit.
 
 use super::*;
-use crate::{auth::hex, directory::system::REQUESTS};
+use crate::{auth::hex, directory::system::REQUESTS, protocol::ReasonClass};
 use commonfabric_core_exec::{RowKey, World, runtime::Destination};
 use commonfabric_core_ir::{
     identity::Id,
@@ -11,7 +11,9 @@ use commonfabric_core_ir::{
 use commonfabric_core_kernel::{IntegrityAtom, Label, LabelDictionary, can_write};
 use commonfabric_core_store::{
     binding::{Row, RowLabels},
-    events::{Admission, AdmittedEvent, EventTarget, InternalEvent, reserved_bound},
+    events::{
+        Admission, AdmittedEvent, EventTarget, InternalEvent, pending_internal, reserved_bound,
+    },
     labels::LabelStore,
     log::{EventOutcome, LoggedArgument},
     schema::{RelationKey, Value},
@@ -56,8 +58,9 @@ fn requester(principal: PrincipalId) -> Value {
     )
 }
 
+/// The request of an `agent` call, as the outbox keeps it for the harness.
 #[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct AgentPayload {
+pub struct AgentPayload {
     #[serde(default)]
     pub unbounded: bool,
     pub parts: Vec<(String, Label)>,
@@ -74,8 +77,8 @@ impl AgentPayload {
     }
 }
 
-/// Only the connector constructs this envelope from the admitted typed event.
-pub(crate) fn agent_bytes(
+/// Only a host constructs this envelope, from the admitted typed event.
+pub fn agent_bytes(
     payload: &commonfabric_core_exec::Datum,
     labels: &LabelDictionary,
     space: [u8; 32],
@@ -161,6 +164,31 @@ pub(crate) fn agent_bytes(
     Some(bytes)
 }
 
+/// Whether the requester, and no worker, sends this queue verb.
+pub(crate) fn ends_request(verb: u32) -> bool {
+    verb == REQUESTS.verb("cancel") || verb == REQUESTS.verb("remove")
+}
+
+/// Whether the originating row has received this request's response.
+fn answered(store: &Store, request: &Request) -> HostResult<bool> {
+    if matches!(
+        request.state,
+        State::Pending | State::Reserved | State::Sent
+    ) {
+        return Ok(false);
+    }
+    let target = EventTarget {
+        instance: request.binding.instance,
+        handler: request.binding.handler,
+        owning_row: request.binding.owning_row,
+    };
+    Ok(!store.reader()?.read(pending_internal)?.iter().any(|p| {
+        p.event.target() == target
+            && p.event.principal() == request.principal
+            && p.causing_batch == Some(request.batch)
+    }))
+}
+
 /// The single row covered by a verified harness reservation.
 pub(crate) struct RequestWrite {
     pub row: RowKey,
@@ -170,6 +198,8 @@ pub(crate) struct RequestWrite {
 impl RequestWrite {
     /// RULING-PENDING(IDENT-26) Resolve the mutable fields' floor and ceiling
     /// for this invocation only. Sink integrity stays on the request itself.
+    /// The row's existence has the response's confidentiality, so its removal
+    /// can depend on the same fields.
     pub(crate) fn bind(&self, world: &mut World, labels: &mut LabelDictionary) -> Option<()> {
         let relation = self.row.relation;
         let fields = &REQUESTS.compiled.updated_lock.fields[&relation.0].active;
@@ -195,6 +225,10 @@ impl RequestWrite {
                 .get_mut(&Destination::Field(relation, field))?
                 .ceiling = label.clone();
         }
+        world
+            .destinations
+            .get_mut(&Destination::Membership(relation))?
+            .ceiling = label;
         Some(())
     }
 }
@@ -210,10 +244,7 @@ impl Registry {
         if spec.repeatable
             || !spec.idempotent
             || spec.integrity.is_empty()
-            || spec
-                .integrity
-                .iter()
-                .any(|a| matches!(a, IntegrityAtom::AuthoredBy { .. }))
+            || spec.integrity.iter().any(IntegrityAtom::is_authorship)
             || target.workers.is_empty()
             || !(1..=9_007_199_254_740_991).contains(&target.max_lease_ms)
             || self.harness_target(target.instance).is_some()
@@ -232,6 +263,10 @@ impl Registry {
 
     /// An otherwise authorized worker still needs a live reservation in
     /// this queue. A stale row alone cannot authorize a result.
+    ///
+    /// A requester's `cancel` and `remove` need only their own row, because
+    /// the reservation can expire while the row still waits. Removal waits
+    /// for the originating row to receive its response.
     pub(crate) fn open_request(
         &self,
         store: &Store,
@@ -240,14 +275,14 @@ impl Registry {
         instance: [u8; 32],
         verb: u32,
         arguments: &[u8],
-    ) -> HostResult<Option<RequestWrite>> {
+    ) -> HostResult<Result<RequestWrite, ReasonClass>> {
         let lock = &REQUESTS.compiled.updated_lock;
         let verbs = lock.verb_fields();
         let Some(names) = verbs.get(&verb) else {
-            return Ok(None);
+            return Ok(Err(ReasonClass::Policy));
         };
         let Some(args) = commonfabric_core_abi::space::read_arguments(arguments) else {
-            return Ok(None);
+            return Ok(Err(ReasonClass::Policy));
         };
         let argument = |name: &str| {
             names
@@ -256,28 +291,28 @@ impl Registry {
                 .and_then(|slot| args.get(&(slot as u32)))
         };
         let Some(Value::Text(key)) = argument("requestId") else {
-            return Ok(None);
+            return Ok(Err(ReasonClass::Policy));
         };
         let Some(id) = std::str::from_utf8(key)
             .ok()
             .and_then(crate::auth::decode_hex)
         else {
-            return Ok(None);
+            return Ok(Err(ReasonClass::Policy));
         };
         let Some(request) = Outbox::lookup(store, id)? else {
-            return Ok(None);
+            return Ok(Err(ReasonClass::Policy));
         };
         let Some(target) = self.harnesses.get(&request.sink_id) else {
-            return Ok(None);
+            return Ok(Err(ReasonClass::Policy));
         };
         if verb == REQUESTS.verb("claim") || verb == REQUESTS.verb("renew") {
             let lease = match argument("leaseMs") {
                 None => 30_000.0,
                 Some(Value::Number(bits)) => f64::from_bits(*bits),
-                _ => return Ok(None),
+                _ => return Ok(Err(ReasonClass::Policy)),
             };
             if !(lease > 0.0 && lease <= target.max_lease_ms as f64) {
-                return Ok(None);
+                return Ok(Err(ReasonClass::Policy));
             }
         }
         // RULING-PENDING(IDENT-26) A run with no declared ceiling may
@@ -292,35 +327,48 @@ impl Registry {
                 &floor.confidentiality,
             );
         }
+        let own = ends_request(verb);
         if target.instance != instance
-            || request.state != State::Reserved
+            || !own && request.state != State::Reserved
             || request.principal != actor
             || floor.is_some_and(|bound| !can_write(bound, &response))
         {
-            return Ok(None);
+            return Ok(Err(ReasonClass::Policy));
         }
         let relation = requests();
         let fields = &lock.fields[&relation.relation.0].active;
         let Some(row) = store.reader()?.read(|s| s.get(relation, &id))? else {
-            return Ok(None);
+            return Ok(Err(ReasonClass::Policy));
         };
         if row.owner != instance
             || row.fields.get(&fields["requestId"]) != argument("requestId")
             || row.fields.get(&fields["requester"]) != Some(&requester(actor))
         {
-            return Ok(None);
+            return Ok(Err(ReasonClass::Policy));
         }
         let check = OutboxCheck {
             sinks: &self.specs,
             subject: did,
         };
-        if check
+        if own {
+            // `harness` inserts a missing row while its request is reserved,
+            // and the response reads the result's label from this row.
+            let ended = [
+                Value::text(&"completed".into()),
+                Value::text(&"canceled".into()),
+            ]
+            .iter()
+            .any(|v| row.fields.get(&fields["status"]) == Some(v));
+            if verb == REQUESTS.verb("remove") && ended && !answered(store, &request)? {
+                return Ok(Err(ReasonClass::Unavailable));
+            }
+        } else if check
             .verify(store, &request, crate::lifecycle::now() as i64)
             .is_err()
         {
-            return Ok(None);
+            return Ok(Err(ReasonClass::Policy));
         }
-        Ok(Some(RequestWrite {
+        Ok(Ok(RequestWrite {
             row: RowKey {
                 relation: relation.relation,
                 id: Id::from_bytes(id),
@@ -454,7 +502,13 @@ impl OutboxDispatcher {
                     .settle(&request, OutboxResponse::Error(Failure::Destination))?;
                 return Ok(());
             }
-            if row.fields.get(&fields["status"]) != Some(&text("completed")) {
+            let status = row.fields.get(&fields["status"]);
+            if status == Some(&text("canceled")) {
+                self.outbox
+                    .settle(&request, OutboxResponse::Error(Failure::Canceled))?;
+                return Ok(());
+            }
+            if status != Some(&text("completed")) {
                 return Ok(());
             }
             let response = match row.fields.get(&fields["result"]) {
@@ -500,7 +554,7 @@ impl OutboxDispatcher {
             ))
         })?;
         let (entry, notice) = self.admit_harness(request.principal, target.instance, id, now)?;
-        let event = entry.queue(
+        let mut event = entry.queue(
             pattern.hash().0,
             vec![LoggedArgument {
                 value: id.to_vec(),
@@ -617,6 +671,7 @@ impl OutboxDispatcher {
         };
         let mut seq = Sequencer::open(self.outbox.store_mut(), Default::default())?;
         let time = now.max(seq.coarse_time_ms());
+        event.admitted_at_ms = time;
         let report = seq.submit(
             vec![event],
             &mut |_: &_, _: &mut OverlayView<'_>| {

@@ -72,6 +72,16 @@ impl PublishedSpaceHead {
         }
     }
 
+    /// The cut as a consumer's receipt records it.
+    pub(crate) fn basis(&self) -> commonfabric_core_store::log::RemoteBasisEntry {
+        let positions = self.root.positions();
+        commonfabric_core_store::log::RemoteBasisEntry {
+            space_id: self.space,
+            generation: positions.generation,
+            position: positions.batch,
+        }
+    }
+
     pub(crate) fn has_home(&self) -> bool {
         self.home().is_some()
     }
@@ -927,6 +937,21 @@ impl ExecSpaceCore {
             .into_iter()
             .flat_map(|p| p.demand.values())
             .flat_map(|d| &d.targets_read)
+    }
+
+    /// The last second for which the session's last projections are current.
+    pub(crate) fn session_expiry(&self, id: SessionId) -> ProviderExpiry {
+        let mut expiry = ProviderExpiry::default();
+        for demand in self
+            .bindings
+            .peers
+            .get(&id)
+            .iter()
+            .flat_map(|p| p.demand.values())
+        {
+            expiry.include(demand.expiry);
+        }
+        expiry
     }
 
     /// Drains coalesced first-acquire and last-release transitions for the directory.

@@ -196,6 +196,14 @@ pub(crate) fn no_session() -> ProtocolError {
     )
 }
 
+/// The refusal to act on a child's session.
+pub(crate) fn child_session() -> ProtocolError {
+    caller(
+        Class::authority(),
+        "The session is a child, and its parent's run alone acts on it.",
+    )
+}
+
 /// Whether a caller whose own ceiling is `ceiling` may be sent something
 /// with the label `label`. The test is the kernel's (AGENT-3, RUN-10).
 fn cleared(label: &Label, ceiling: &Label) -> bool {
@@ -637,10 +645,9 @@ impl Service {
 
     /// Resumes the runs that were in flight when the last process ended, or
     /// fails them with the class `interrupted` where the configuration says
-    /// so (RUN-25). `only` names the one session concerned, for `run`. A
-    /// child is resumed by its parent, and one whose parent has no run in
-    /// flight any more is ended as interrupted.
-    pub async fn resume(self: &Arc<Self>, only: Option<&SessionId>) -> Result<(), String> {
+    /// so (RUN-25). A child is resumed by its parent, and one whose parent has
+    /// no run in flight any more is ended as interrupted.
+    pub async fn resume(self: &Arc<Self>) -> Result<(), String> {
         let in_flight = self
             .store
             .sessions_in_flight()
@@ -650,7 +657,6 @@ impl Service {
         let mut resumed = JoinSet::new();
         for listed in &in_flight {
             if listed.parent.is_none()
-                && only.is_none_or(|only| *only == listed.id)
                 && !self
                     .worker_session(&listed.id)
                     .map_err(|error| error.message)?
@@ -669,7 +675,6 @@ impl Service {
         while resumed.join_next().await.is_some() {}
         for listed in &in_flight {
             if listed.parent.is_some()
-                && only.is_none()
                 && !self
                     .resumed_by_parent(&listed.id)
                     .map_err(|refused| refused.message)?
@@ -678,6 +683,38 @@ impl Service {
             }
         }
         Ok(())
+    }
+
+    /// Resumes the run in flight of one session, as [`Self::resume`] does, and
+    /// returns the session's state from before that. The terminal event of a
+    /// run in flight in that state is stored at or after its
+    /// `next_position`, even where the run ends at once. A run that stays in
+    /// flight with no task to carry it is refused with the reason, and so is
+    /// one whose log cannot be read. A child's run is left to its parent.
+    pub(crate) async fn resume_session(
+        self: &Arc<Self>,
+        session: &SessionId,
+    ) -> Refused<SessionState> {
+        let child = self.stored(session)?.snapshot.parent.is_some();
+        // The state of a log that cannot be read is an error. The restore
+        // still has to look at that log, and marks the session failed.
+        let state = self.state(session);
+        if child {
+            return state;
+        }
+        if let Err(refused) = self.resume_one(session).await {
+            let stored = self.stored(session)?;
+            if stored.in_flight || stored.status == SessionStatus::Failed {
+                return Err(ProtocolError {
+                    message: format!(
+                        "The run in flight of {session} was not resumed: {}",
+                        refused.message
+                    ),
+                    ..refused
+                });
+            }
+        }
+        state
     }
 
     async fn resume_one(self: &Arc<Self>, session: &SessionId) -> Refused<()> {
@@ -785,20 +822,73 @@ impl Service {
                 lease.signal.supersede();
             }
         } else if self.stored(session)?.in_flight {
-            // A crash at any prefix leaves each remaining child with a
-            // parent in flight. Startup can never mistake it for an orphan.
-            let mut tree = vec![session.clone()];
-            let mut index = 0;
-            while index < tree.len() {
-                tree.extend(self.store.children(&tree[index]).map_err(store_failed)?);
-                index += 1;
-            }
-            for id in tree.iter().rev() {
+            for id in self.stored_tree(session)?.iter().rev() {
                 self.harness.supersede_stored(id).await.map_err(refusal)?;
             }
             eprintln!("cf-harness: the stored run of {session} was superseded.");
         }
         Ok(())
+    }
+
+    /// Cancels the run of a request that its requester canceled, waits for
+    /// the run's terminal state, and closes the session. `ours` says whether
+    /// no other worker has claimed the request since this one. Then a run in
+    /// flight at shutdown is restored to ask its providers about the calls it
+    /// had sent (AGENT-18). A run that is not ours, or that cannot be
+    /// restored, ends without opening any provider (RUN-27).
+    pub(crate) async fn cancel_request(
+        self: &Arc<Self>,
+        session: &SessionId,
+        ours: bool,
+    ) -> Refused<()> {
+        let slot = self.slot(session);
+        {
+            let _lifecycle = slot.lifecycle.lock().await;
+            if !*slot.running.borrow()
+                && self.harness.view(session).is_none()
+                && self.stored(session)?.in_flight
+            {
+                // The stored request makes the run end as canceled even
+                // where the restore is refused.
+                self.harness
+                    .request_stored_cancel(session)
+                    .await
+                    .map_err(refusal)?;
+                let restored = ours
+                    && match self.opened(session).await {
+                        Ok(()) => true,
+                        Err(refused) => {
+                            eprintln!(
+                                "cf-harness: the canceled run of {session} was not restored, \
+                                 so no provider was asked about its calls: {}",
+                                refused.message
+                            );
+                            false
+                        }
+                    };
+                if !restored {
+                    for id in self.stored_tree(session)?.iter().rev() {
+                        self.harness.cancel_stored(id).await.map_err(refusal)?;
+                    }
+                }
+            }
+        }
+        self.close(session).await?;
+        eprintln!("cf-harness: the run of {session} was canceled by its requester.");
+        Ok(())
+    }
+
+    /// A session and its descendants, each after its parent. Ending them in
+    /// reverse leaves each remaining child with a parent in flight after a
+    /// crash, so startup never mistakes it for an orphan.
+    fn stored_tree(&self, session: &SessionId) -> Refused<Vec<SessionId>> {
+        let mut tree = vec![session.clone()];
+        let mut index = 0;
+        while index < tree.len() {
+            tree.extend(self.store.children(&tree[index]).map_err(store_failed)?);
+            index += 1;
+        }
+        Ok(tree)
     }
 
     pub(crate) fn profile(&self, name: &ProfileName) -> Option<&Profile> {

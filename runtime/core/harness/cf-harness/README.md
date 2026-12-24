@@ -148,9 +148,17 @@ these fields.
 | `fabric`      | The Fabric provider settings. Set `target` to the instance address of `HarnessRequests`, `deployment` to the deployment DID, `identity` to the worker's seed file, `delegation` to the ordered link files and `journal` to a private directory. |
 | `home`        | Set to `true` to follow the issuer's private Home notices. The worker resolves each request against the signed stock queue plan at the same deployment. Defaults to `false` for a direct queue.                                                 |
 | `profile`     | The named profile for this queue. Its ceiling declares the read bound of the acts-for session. Any Fabric provider in the profile or its children uses the same deployment, key and delegation.                                                 |
-| `surface`     | The entry of `surfaces` that may give the requester's command. Only prompt text carrying that person's authorship can be a direct command. Other text is context.                                                                               |
 | `lease_ms`    | The lease to claim and renew, in milliseconds. The default is 30000. The engine clock advances in whole seconds. Choose a duration longer than one second and within the connector's cap.                                                       |
 | `progress_ms` | The minimum interval between progress writes in milliseconds. The default is 1000.                                                                                                                                                              |
+
+A request gives no direct command, whoever wrote its text. A prompt part whose
+label names another person or an outside source is quoted material, and every
+other part is context. Under an enforcing mode, the run can make a changing call
+only to a tool whose provider declares a write sink. The mode must be
+`enforce-explicit`, the profile must state `prompt_confidentiality`, and the
+sink must admit what the call carries. Without `prompt_confidentiality` the
+confidentiality of the write is unknown and the call is refused. The built-in
+providers declare no sink.
 
 The worker follows the instance's `requests` view using the chain's issuer as
 the requester. The engine checks the read bound against the response label on
@@ -169,12 +177,25 @@ renaming a profile preserves pending writes.
 
 The worker sends the value of `submit_result` to `recordResult`, or the final
 message for a completed turn without a submitted value. The stock pattern
-exposes `claim`, `renew`, `reportProgress` and `recordResult`. For a request
-with progress enabled, the worker sends the latest `report_progress` message in
-each interval. A refused progress write leaves the run in flight. The worker
-intersects the profile's read bound with the request's `readCeiling` before
-opening the run and writing to the queue. A structured request supplies the
-schema that `submit_result` must satisfy.
+exposes `claim`, `renew`, `reportProgress` and `recordResult` to workers. For a
+request with progress enabled, the worker sends the latest `report_progress`
+message in each interval. A refused progress write leaves the run in flight. The
+worker intersects the profile's read bound with the request's `readCeiling`
+before opening the run and writing to the queue. A structured request supplies
+the schema that `submit_result` must satisfy.
+
+The requester can stop a request with the pattern's `cancel` verb or
+[`cf agent cancel`](../../../../docs/development/cf.md#agent-requests). The
+worker reads the canceled row, stops the model request, tool calls and child
+runs, and ends the run as `cancelled`. It never claims a canceled request. A
+worker that was stopped with the run in flight and reads the canceled row after
+it restarts sends no model request. It asks each provider to cancel the calls
+that were sent and for their outcomes. If the session cannot be restored, or
+another worker claimed the request since, it asks no provider and the record
+says that the effect of each such call is unknown. A worker that follows Home
+and is stopped at that moment does not see the row again after it restarts,
+because it follows Home's `agentNotices` view, which lists only active requests.
+The stored run then stays in flight and does nothing.
 
 ## A Fabric provider
 
@@ -304,17 +325,26 @@ names the session tries again.
 `cf-harness run --profile NAME PROMPT` opens a session, runs one turn, prints
 the result, and closes the session, however the turn came out. `--keep-open`
 leaves it open, and so does `--session SESSION`, which resumes that session's
-run or starts its next turn. An interrupt of the terminal cancels the run and
-waits for its end, and a second one ends the wait. One that arrives while the
-session is being opened waits for at most ten seconds for the harness to open
-it, and closes it.
+run or starts its next turn. Without a prompt it prints how the resumed run
+ended, however soon that was, and a session with no run in flight is an error.
+Where the run cannot be resumed, for example because a required tool endpoint
+cannot be reached, the command says why and ends with the status 2. A run whose
+provider cannot be reached stays in flight, and a later command can resume it. A
+session whose log cannot be read is marked failed, and its run is not resumed.
+The session of a child is refused, because its parent alone resumes its run.
 
-| Status | Means                                                                                                  |
-| ------ | ------------------------------------------------------------------------------------------------------ |
-| 0      | The run completed                                                                                      |
-| 1      | The run failed, or the harness could not go on                                                         |
-| 2      | The arguments could not be used, or the harness refused the session or the turn, so no run was started |
-| 3      | The run was canceled, or the command was interrupted before its run started                            |
+An interrupt of the terminal cancels the run and waits for its end, and a second
+one ends the wait. One that arrives while the session is being opened waits for
+at most ten seconds for the harness to open it, and closes it. One that arrives
+while the run of `--session` is being resumed ends the command at once, and the
+run is not canceled.
+
+| Status | Means                                                                                                             |
+| ------ | ----------------------------------------------------------------------------------------------------------------- |
+| 0      | The run completed                                                                                                 |
+| 1      | The run failed, or the harness could not go on                                                                    |
+| 2      | The arguments could not be used, or the harness refused the session or the turn, so no run was started or resumed |
+| 3      | The run was canceled, or the command was interrupted before its run started                                       |
 
 ## Export, audit, and retention
 
@@ -383,15 +413,15 @@ cargo test --locked -p harness-binary
 
 # A harness with each defect (T-HTEST-2) and the interruption sweep
 # (T-HTEST-8).
-cargo test --locked -p harness-binary --features faults --test faults
+cargo test --locked --workspace --features harness-binary/faults --test faults
 
 # Harness time (T-HTEST-1). It needs a machine with little other work: the
 # figures of a busy one spread by more than the 5 ms a step it looks for, and
 # the test fails. Continuous integration does not run it.
-cargo test --locked -p harness-binary --features faults --test clock
+cargo test --locked --workspace --features harness-binary/faults --test clock
 
 # A release has no defect. It builds one.
-cargo test --locked -p harness-binary --test release -- --ignored
+cargo test --locked --workspace --test release -- --ignored
 ```
 
 The feature `faults` adds the option `--fault` to `serve` and `run`. A build
@@ -400,7 +430,7 @@ without debug assertions refuses to compile with it, so no release has it.
 To look at one scenario by hand:
 
 ```sh
-cargo build -p harness-binary -p harness-kit
+cargo build --locked --workspace --bin cf-harness --bin harness-kit
 HARNESS_KIT_DUMP=dump target/debug/harness-kit run \
   --binary target/debug/cf-harness finish-ends-the-turn-with-its-message
 ```

@@ -43,8 +43,34 @@ fn export(world: &World) -> (String, harness_kit::expect::Export) {
     (session, files(&directory))
 }
 
+/// The event that started the only turn of the store.
+fn turn_started(world: &World) -> harness_records::Event {
+    let bytes: Vec<u8> = rusqlite::Connection::open(world.store())
+        .unwrap()
+        .query_row(
+            "SELECT body FROM event WHERE kind = 'turn-started'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// The first part of the prompt that `event` started a turn with.
+fn first_part(event: &harness_records::Event) -> &harness_records::RecordedPart {
+    let harness_records::EventBody::TurnStarted(start) = &event.body else {
+        panic!("Expected the start of a turn");
+    };
+    &start.parts[0]
+}
+
 fn run(pattern: &mut Pattern, world: &World) -> Worker {
-    let mut worker = pattern.start(world, 2, 10_000);
+    run_leased(pattern, world, 10_000)
+}
+
+/// Starts a worker and lets it claim the request for `lease` milliseconds.
+fn run_leased(pattern: &mut Pattern, world: &World, lease: u64) -> Worker {
+    let mut worker = pattern.start(world, 2, lease);
     let event = worker.event(CLAIM);
     assert!(pattern.apply(&mut worker, &event, ""));
     worker
@@ -67,12 +93,9 @@ fn a_private_key_refuses_a_public_profile_before_dispatch() {
 }
 
 #[test]
-fn a_private_key_raises_the_conversation_of_a_direct_command() {
+fn a_private_key_raises_the_conversation_of_a_request() {
     let pattern = Pattern::private_key();
-    let mut world = World::with_bakery(vec![
-        calls("place_order", json!({"loaves":2})),
-        held(says("done")),
-    ]);
+    let mut world = World::with_bakery(vec![calls("list_flavors", json!({})), held(says("done"))]);
     world.profile.ceiling.0.confidentiality =
         vec![vec![commonfabric_core_kernel::Atom::User(did(1))]];
     world.profile.providers[0].destination = Some(harness_records::Destination::ToolEndpoint {});
@@ -83,21 +106,11 @@ fn a_private_key_raises_the_conversation_of_a_direct_command() {
     }));
     let _worker = pattern.start(&world, 2, 30_000);
     assert!(world.gateway.wait_for_step(1, LIMIT));
-    assert_eq!(world.endpoint.as_ref().unwrap().effects("place_order"), 0);
-    let bytes: Vec<u8> = rusqlite::Connection::open(world.store())
-        .unwrap()
-        .query_row(
-            "SELECT body FROM event WHERE kind = 'turn-started'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let event: harness_records::Event = serde_json::from_slice(&bytes).unwrap();
-    let harness_records::EventBody::TurnStarted(start) = event.body else {
-        panic!("Expected the start of a turn");
-    };
-    let part = &start.parts[0];
-    assert_eq!(part.role, harness_records::PromptRole::DirectCommand);
+    world.refused(1, "this conversation may not be sent there");
+    assert_eq!(world.endpoint.as_ref().unwrap().effects("list_flavors"), 0);
+    let event = turn_started(&world);
+    let part = first_part(&event);
+    assert_eq!(part.role, harness_records::PromptRole::Context);
     assert_eq!(
         part.raw.as_ref().unwrap().label.0.confidentiality,
         world.profile.ceiling.0.confidentiality
@@ -113,7 +126,7 @@ fn a_private_key_raises_the_conversation_of_a_direct_command() {
 #[test]
 fn t_run_1_a_pattern_job_and_run_have_the_same_events_and_export() {
     let mut pattern = Pattern::new();
-    pattern.authored = false;
+    pattern.author = None;
     let job = World::new(vec![says("done")], json!({}));
     let mut worker = run(&mut pattern, &job);
     let event = worker.event(RESULT);
@@ -163,7 +176,7 @@ fn t_run_12_two_delegates_race_then_only_the_claimant_renews_and_submits() {
     assert!(pattern.apply(&mut a, &renew, ""));
     b.update(&pattern);
     first.gateway.release(0);
-    let done = a.event(RESULT);
+    let done = a.event_after_renewals(RESULT, &mut pattern);
     assert!(pattern.apply(&mut a, &done, "rye"));
     b.update(&pattern);
     assert_eq!(pattern.history.len(), 1);
@@ -173,12 +186,13 @@ fn t_run_12_two_delegates_race_then_only_the_claimant_renews_and_submits() {
 }
 
 #[test]
-fn t_run_12_only_the_authors_prompt_can_change_an_order() {
-    for authored in [true, false] {
+fn t_run_12_a_request_changes_no_order_whoever_wrote_its_prompt() {
+    use harness_records::PromptRole::{Context, Quote};
+    for (author, role) in [(None, Context), (Some(1), Context), (Some(3), Quote)] {
         let mut pattern = Pattern::new();
         pattern.window = 1;
         pattern.requester = 4;
-        pattern.authored = authored;
+        pattern.author = author;
         let world = World::with_bakery(vec![
             calls("place_order", json!({"loaves":2})),
             says("done"),
@@ -192,17 +206,17 @@ fn t_run_12_only_the_authors_prompt_can_change_an_order() {
         assert!(pattern.apply(&mut worker, &claim, ""));
         let result = worker.event(RESULT);
         assert!(pattern.apply(&mut worker, &result, "done"));
-        assert_eq!(
-            world.endpoint.as_ref().unwrap().effects("place_order"),
-            usize::from(authored)
-        );
+        let event = turn_started(&world);
+        assert_eq!(first_part(&event).role, role, "{author:?}");
+        world.refused(1, "this turn holds no direct command");
+        assert_eq!(world.endpoint.as_ref().unwrap().effects("place_order"), 0);
     }
 }
 
 #[test]
 fn t_run_12_an_unanswered_renewal_expires_and_a_second_worker_takes_over() {
     let mut pattern = Pattern::new();
-    let first = World::with_bakery(vec![held(calls("place_order", json!({})))]);
+    let first = World::with_bakery(vec![held(calls("list_flavors", json!({})))]);
     let mut a = pattern.start(&first, 2, 3500);
     let claim = a.event(CLAIM);
     assert!(pattern.apply(&mut a, &claim, ""));
@@ -226,7 +240,7 @@ fn t_run_12_an_unanswered_renewal_expires_and_a_second_worker_takes_over() {
         String::from_utf8_lossy(&second.gateway.recorded()[0].body)
             .contains("earlier run may have acted")
     );
-    assert_eq!(first.endpoint.as_ref().unwrap().effects("place_order"), 0);
+    assert_eq!(first.endpoint.as_ref().unwrap().effects("list_flavors"), 0);
     drop(a);
     assert!(
         export(&first)
@@ -259,7 +273,7 @@ fn t_run_12_a_delayed_result_cannot_overwrite_or_preempt_the_successor() {
 #[test]
 fn t_run_12_a_refused_renewal_stops_the_model_while_the_lease_is_live() {
     let mut pattern = Pattern::new();
-    let world = World::with_bakery(vec![held(calls("place_order", json!({})))]);
+    let world = World::with_bakery(vec![held(calls("list_flavors", json!({})))]);
     let mut worker = pattern.start(&world, 2, 4000);
     let claim = worker.event(CLAIM);
     assert!(pattern.apply(&mut worker, &claim, ""));
@@ -269,7 +283,7 @@ fn t_run_12_a_refused_renewal_stops_the_model_while_the_lease_is_live() {
     assert!(world.gateway.wait_for_close(0, LIMIT));
     assert!(pattern.holds(2));
     world.gateway.release(0);
-    assert_eq!(world.endpoint.as_ref().unwrap().effects("place_order"), 0);
+    assert_eq!(world.endpoint.as_ref().unwrap().effects("list_flavors"), 0);
 }
 
 #[test]
@@ -504,6 +518,174 @@ fn run_27_superseding_a_stored_parent_ends_its_child() {
     assert_eq!(world.gateway.recorded().len(), 2);
 }
 
+/// How many events of `kind` the world's store holds.
+fn events(world: &World, kind: &str) -> usize {
+    rusqlite::Connection::open(world.store())
+        .unwrap()
+        .query_row("SELECT count(*) FROM event WHERE kind = ?", [kind], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+/// Leaves a slow machine time to cancel before the worker renews.
+const LONG_LEASE: u64 = 45_000;
+
+#[test]
+fn t_run_17_a_canceled_request_stops_its_run() {
+    let mut pattern = Pattern::new();
+    let world = World::with_bakery(vec![held(calls("list_flavors", json!({})))]);
+    let mut worker = run_leased(&mut pattern, &world, LONG_LEASE);
+    assert!(world.gateway.wait_for_step(0, LIMIT));
+    pattern.canceled = true;
+    worker.update(&pattern);
+    assert!(world.gateway.wait_for_close(0, LIMIT));
+    worker.reports("canceled by its requester");
+    world.gateway.release(0);
+    worker.stop();
+    assert_eq!(in_flight(&world), 0);
+    assert_eq!(events(&world, "cancel-requested"), 1);
+    assert_eq!(events(&world, "run-cancelled"), 1);
+    assert_eq!(events(&world, "run-failed"), 0);
+    assert_eq!(world.endpoint.as_ref().unwrap().effects("list_flavors"), 0);
+}
+
+#[test]
+fn t_run_17_a_canceled_request_starts_no_run_when_its_claim_was_refused() {
+    let mut pattern = Pattern::new();
+    let world = World::new(vec![], json!({}));
+    let mut worker = pattern.start(&world, 2, LONG_LEASE);
+    let claim = worker.event(CLAIM);
+    pattern.canceled = true;
+    assert!(!pattern.apply(&mut worker, &claim, ""));
+    worker.update(&pattern);
+    let mut control = worker.control();
+    assert!(control.connect(None, &[]).is_ok());
+    let listed = control.raw("list", "session.list", json!({}));
+    assert_eq!(listed["result"]["sessions"], json!([]));
+    assert!(world.gateway.recorded().is_empty());
+}
+
+#[test]
+fn t_run_17_a_result_that_loses_to_a_cancellation_is_refused() {
+    // The refusal and the canceled row can reach the worker in either order.
+    for row_first in [true, false] {
+        let mut pattern = Pattern::new();
+        let world = World::new(vec![says("late")], json!({}));
+        let mut worker = run_leased(&mut pattern, &world, LONG_LEASE);
+        let result = worker.event(RESULT);
+        pattern.canceled = true;
+        if row_first {
+            worker.update(&pattern);
+            worker.reports("canceled by its requester");
+            assert!(!pattern.apply(&mut worker, &result, "late"));
+        } else {
+            assert!(!pattern.apply(&mut worker, &result, "late"));
+            worker.reports("The engine refused the request result");
+            worker.update(&pattern);
+        }
+        assert_eq!(pattern.result, None);
+        worker.stop();
+        assert_eq!(in_flight(&world), 0);
+    }
+}
+
+#[test]
+fn t_run_17_restart_after_a_cancellation_ends_the_run_and_its_child() {
+    let mut pattern = Pattern::new();
+    let delegate = calls("delegate", json!({"goal":"Say hello.", "profile":"helper"}));
+    let mut world = World::new(vec![delegate, held(says("never"))], json!({}));
+    let helper = world.profile.clone();
+    world.profile.loop_tools = vec![harness_records::LoopTool::Delegate];
+    world.profile.child_profiles = vec!["helper".into()];
+    world.write_named(&[("main", &world.profile), ("helper", &helper)]);
+    let worker = run_leased(&mut pattern, &world, LONG_LEASE);
+    assert!(world.gateway.wait_for_step(1, LIMIT));
+    drop(worker);
+    assert_eq!(in_flight(&world), 2);
+    pattern.canceled = true;
+    let mut restarted = pattern.start(&world, 2, LONG_LEASE);
+    restarted.reports("canceled by its requester");
+    restarted.stop();
+    assert_eq!(in_flight(&world), 0);
+    assert_eq!(events(&world, "run-cancelled"), 2);
+    assert_eq!(events(&world, "run-failed"), 0);
+    assert_eq!(world.gateway.recorded().len(), 2);
+}
+
+#[test]
+fn t_run_17_restart_after_a_cancellation_asks_the_provider_about_a_sent_call() {
+    // The call is still pending, or it took effect while the worker was
+    // down. No provider is asked where another worker has claimed the request
+    // since, or where a changed profile refuses the restore. Under
+    // `enforce-explicit` the declared sink lets a request place an order.
+    for (resolved, taken, changed) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let asked = !taken && !changed;
+        let mut pattern = Pattern::new();
+        let mut script = bakery();
+        script.tools.last_mut().unwrap().sink = Some(harness_records::Sink {
+            confidentiality: harness_records::Confidentiality(vec![]),
+            integrity: vec![],
+        });
+        let order = script.calls.last_mut().unwrap();
+        order.then = Some(order.outcome.clone());
+        order.outcome = serde_json::from_value(json!({
+            "disposition": {"state": "pending", "on": "person"},
+            "label": {"confidentiality": [], "integrity": []},
+        }))
+        .unwrap();
+        let mut world = World::with_endpoint(vec![calls("place_order", json!({}))], script, 0);
+        world.profile.enforcement = harness_records::EnforcementMode::EnforceExplicit;
+        world.profile.prompt_confidentiality = Some(harness_records::Confidentiality(vec![]));
+        world.write_profiles();
+        let worker = run_leased(&mut pattern, &world, LONG_LEASE);
+        if changed {
+            world.profile.loop_tools = vec![harness_records::LoopTool::ReportProgress];
+            world.write_named(&[("main", &world.profile)]);
+        }
+        let endpoint = world.endpoint.as_ref().unwrap();
+        assert!(endpoint.wait_for_calls(1, LIMIT));
+        drop(worker);
+        let id = endpoint.calls().remove(0);
+        if resolved {
+            assert!(endpoint.resolve(&id));
+        }
+        if taken {
+            pattern.history.push((3, commonfabric_core_client::now()));
+        }
+        pattern.canceled = true;
+        let mut restarted = pattern.start(&world, 2, LONG_LEASE);
+        restarted.reports("canceled by its requester");
+        restarted.stop();
+
+        assert_eq!(endpoint.canceled(&id), asked);
+        assert_eq!(endpoint.calls().len(), 1);
+        assert_eq!(in_flight(&world), 0);
+        assert_eq!(events(&world, "cancel-requested"), 1);
+        assert_eq!(events(&world, "run-cancelled"), 1);
+        assert_eq!(world.gateway.recorded().len(), 1);
+        let outcome: String = rusqlite::Connection::open(world.store())
+            .unwrap()
+            .query_row(
+                "SELECT CAST(body AS TEXT) FROM event WHERE kind = 'tool-call-outcome'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let expected = if resolved && asked {
+            "placed"
+        } else {
+            "effect is unknown"
+        };
+        assert!(outcome.contains(expected), "{outcome}");
+    }
+}
+
 #[test]
 fn run_27_a_terminal_turn_closes_without_reopening_providers() {
     let mut pattern = Pattern::new();
@@ -620,7 +802,7 @@ fn a_job_records_a_browsing_answer_only_within_its_read_bound() {
         .unwrap();
         let page = json!({"confidentiality":[[{"user":did(1)}]],"integrity":[]});
         let mut pattern = Pattern::new();
-        pattern.authored = false;
+        pattern.author = None;
         if allowed {
             pattern.response = Some(serde_json::from_value(page.clone()).unwrap());
         }

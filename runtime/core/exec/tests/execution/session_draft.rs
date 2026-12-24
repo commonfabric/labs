@@ -1,6 +1,12 @@
 //! Exercises session edits against a directory delivery that supplies only session inputs.
 
 use super::*;
+use commonfabric_core_exec::{
+    InstalledPlan,
+    render::{Command, RenderBatch},
+};
+use commonfabric_core_ir::identity::Id;
+use commonfabric_core_verify::verify_plan_with_imports;
 
 const SESSION_LIST: &str = include_str!("../../../../shell/test/session-list.fixture.tsx");
 
@@ -9,6 +15,25 @@ fn submit_draft(source: &str) -> Result<Submission, Refusal> {
 }
 
 fn mount_draft(source: &str, prepare: impl FnOnce(&mut ExecutablePlan)) -> (BrowserCore, u32) {
+    let (first, _) = draft(source, prepare);
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let mounted = core.tick(1.).unwrap();
+    let instance = mounted
+        .changes
+        .iter()
+        .find_map(|c| match c {
+            Change::Mount { instance, .. } => Some(*instance),
+            _ => None,
+        })
+        .unwrap();
+    (core, instance)
+}
+
+fn draft(
+    source: &str,
+    prepare: impl FnOnce(&mut ExecutablePlan),
+) -> (First, Box<commonfabric_core_compiler::CompiledPlan>) {
     let compiled = compile_pattern(source);
     let mut plan = decode_executable(&compiled.plan_bytes).unwrap();
     prepare(&mut plan);
@@ -42,18 +67,7 @@ fn mount_draft(source: &str, prepare: impl FnOnce(&mut ExecutablePlan)) -> (Brow
             }
         }
     }
-    let mut core = BrowserCore::default();
-    core.first(first).unwrap();
-    let mounted = core.tick(1.).unwrap();
-    let instance = mounted
-        .changes
-        .iter()
-        .find_map(|c| match c {
-            Change::Mount { instance, .. } => Some(*instance),
-            _ => None,
-        })
-        .unwrap();
-    (core, instance)
+    (first, compiled)
 }
 
 fn submit_with_plan(
@@ -111,6 +125,167 @@ fn a_button_can_supply_or_omit_an_optional_event_field() {
     ] {
         let (mut core, instance) = mount_draft(&source.replace("CHOICE", choice), |_| {});
         assert_draft(core.submit_with(click(instance), 2., Ok).unwrap(), expected);
+    }
+}
+
+/// Returns the image of a plan's only view and the identity of its only row.
+fn only_view(
+    plan: &ExecutablePlan,
+    imports: &[&InstalledPlan],
+    world: &World,
+    labels: &mut LabelDictionary,
+) -> (views::Image, Id) {
+    let verified = verify_plan_with_imports(plan, imports).unwrap();
+    let viewer = session(labels, "reader", 1);
+    // The browser derives its identities from the session of `baseline`.
+    let mut key = [0; 32];
+    key[0] = 1;
+    let identity = SpaceIdentity::new(&key);
+    let (bindings, authority) = Default::default();
+    let evaluator = Evaluator::new(&verified, world, &viewer, &identity, &bindings, &authority);
+    let (&view, def) = plan.views.first_key_value().unwrap();
+    let output = evaluator
+        .query(def.query, &[], labels, 65_536, &mut Default::default())
+        .unwrap();
+    let image = views::pack(&evaluator, viewer.clearance(), view, &output, labels).unwrap();
+    let [row] = output.rows.as_slice() else {
+        panic!("expected one row")
+    };
+    ([((view, 0), image)].into(), row.id)
+}
+
+#[test]
+fn a_session_edit_hides_a_child_that_the_last_delivery_holds() {
+    let source = r#"
+        import { handler, pattern, type PatternState, type Default, type PerSession, UI }
+            from "@commonfabric/pattern-language";
+        type List = { shown: PerSession<Default<boolean, true>> };
+        const flip = handler<void, List>((_, s) => { s.shown = !s.shown; });
+        const Day = pattern((_: PatternState<{}>) => ({ [UI]: <p>Monday</p> }));
+        export const ListView = pattern((s: PatternState<List>) => ({ [UI]: <div>
+            <button onClick={flip(s)}>Switch</button>{s.shown ? <Day /> : null}
+        </div> }));
+    "#;
+    let (mut first, compiled) = draft(source, |_| {});
+    let root = decode_executable(&compiled.plan_bytes).unwrap();
+    let [link] = compiled.links.as_slice() else {
+        panic!("expected one child")
+    };
+    let child = decode_executable(&link.plan_bytes).unwrap();
+    let hash = PlanHash(link.plan_hash);
+    first.plans.push(PlanBytes {
+        hash,
+        bytes: link.plan_bytes.clone(),
+    });
+    let installed = InstalledPlan::install(&link.plan_bytes, hash).unwrap();
+    let mut labels = LabelDictionary::new();
+    let mut world = World::default();
+    for (&input, field) in &first.policy.inputs {
+        let label = labels.public();
+        let key = RowKey {
+            relation: field.relation,
+            id: Id::from_bytes([5; 32]),
+        };
+        let shown = Datum::new(Value::Bool(true), label.clone());
+        let column = (field.relation, field.field);
+        world.field_labels.insert(column, label.clone());
+        world.existence.insert(field.relation, label.clone());
+        let row = Row {
+            existence: label,
+            fields: [(field.field, shown)].into(),
+        };
+        world.inputs.insert(input, (key.clone(), field.field));
+        world.partitions.insert(key.clone(), vec![1]);
+        world.rows.insert(key, row);
+    }
+    let (delivered, row) = only_view(&root, &[&installed], &world, &mut labels);
+    let (page, _) = only_view(&child, &[], &World::default(), &mut labels);
+    let (&template, _) = root
+        .templates
+        .iter()
+        .find(|(_, t)| matches!(t.root, TemplateNode::Application { .. }))
+        .unwrap();
+    first.policy.mounts = Some(vec![views::Mount {
+        parent: 0,
+        template,
+        row,
+        slot: 0,
+        instance: Id::from_bytes([4; 32]),
+        plan: hash,
+        view: *child.views.keys().next().unwrap(),
+        changes: views::diff(&Default::default(), &page),
+    }]);
+    let mut core = BrowserCore::default();
+    let changes = views::diff(&Default::default(), &delivered);
+    core.first_with_views(first, vec![], vec![], changes)
+        .unwrap();
+    let before = core.tick_composed(1.).unwrap();
+    let mounts = |commands: &[Command]| {
+        let mounted = commands.iter();
+        mounted
+            .filter(|c| matches!(c, Command::MountSlot { plan, .. } if *plan == hash))
+            .count()
+    };
+    assert_eq!(mounts(&before.children), 1);
+    let instance = before
+        .roots
+        .changes
+        .iter()
+        .find_map(|c| match c {
+            Change::Mount { instance, .. } => Some(*instance),
+            _ => None,
+        })
+        .unwrap();
+    // The region's new arm removes the child from the page.
+    let arms = |batch: &RenderBatch| -> Vec<Option<u32>> {
+        let changes = batch.changes.iter();
+        changes
+            .filter_map(|c| match c {
+                Change::SetRegion { arm, .. } => Some(*arm),
+                _ => None,
+            })
+            .collect()
+    };
+    let hidden = core.submit_with(click(instance), 2., Ok).unwrap();
+    assert_eq!(arms(&hidden.render), [Some(0)]);
+    assert_eq!(mounts(&hidden.children), 0);
+    let shown = core.submit_with(click(instance), 3., Ok).unwrap();
+    assert_eq!(arms(&shown.render), [Some(1)]);
+    assert_eq!(mounts(&shown.children), 1);
+}
+
+#[test]
+fn a_loop_in_a_local_handler_ends_or_uses_up_the_fuel() {
+    let source = r#"
+    import { type Default, handler, pattern, type PatternState, type PerSession, UI }
+        from "@commonfabric/pattern-language";
+    type List = { draft: PerSession<Default<string, "">> };
+    const edit = handler<{ step: number }, List>(({ step }, s) => {
+        let text = "";
+        for (let i = 0; i < 4; i += step) {
+            if (text === "xx") break;
+            text += "x";
+        }
+        while (step === 0) {}
+        s.draft = text;
+    });
+    export const ListView = pattern((s: PatternState<List>) => {
+        const change = edit(s);
+        return { [UI]: <button onClick={() => change({ step: STEP })}>{s.draft}</button> };
+    });
+    "#;
+    for (step, draft) in [
+        ("1", Some("xx")),
+        ("3", Some("xx")),
+        ("5", Some("x")),
+        ("0", None),
+    ] {
+        let (mut core, instance) = mount_draft(&source.replace("STEP", step), |_| {});
+        let submission = core.submit_with(click(instance), 2., Ok);
+        match draft {
+            Some(draft) => assert_draft(submission.unwrap(), draft),
+            None => assert_eq!(submission.err(), Some(Refusal::Refused)),
+        }
     }
 }
 

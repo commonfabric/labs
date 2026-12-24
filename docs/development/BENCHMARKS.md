@@ -103,13 +103,29 @@ results for 90 days.
   artifact contains `topics-figures.jsonl`, which has every timing with its
   rows, pages and syncs. Each run starts with metadata followed by the workload's
   measurements.
+- The job times compiling, checking and installing a small pattern (Bookmarks)
+  and a large one (FabriChat) with `deno task bench-patterns`, and
+  `tasks/add-pattern-benchmarks.ts` adds the six timings to the same report. They
+  are charted at `/bench` and served by `/bench/runs.json` and
+  `/bench/steps.json` under `match=bench-patterns`. "Compile" runs
+  `commonfabric-compiler --compile` on local files. "Check" runs `cf check`
+  against a local server. "Install" runs `cf save` and then `cf instantiate` in a
+  new space. Each time includes the start of the programs, as an author waits for
+  it. The server compiles the pattern again for a check and for a save. The
+  sources are those of the measured commit, so a timing also rises when the
+  pattern grows.
 - The job then times the Topics page in Chrome, on a generated board of 4,800
   topics at a 28 ms round trip and 15 Mbit/s, and
-  `tasks/add-topics-benchmarks.ts` adds five of its timings to the same report.
+  `tasks/add-topics-benchmarks.ts` adds six of its timings to the same report.
   They are charted at `/bench` and served by `/bench/runs.json` and
   `/bench/steps.json` under `match=topics%20page`. These times are mostly
   simulated network wait, so read them without the machine calibration. Opening
-  and reloading the board use the demo client, not the web shell.
+  and reloading the board use the demo client, not the web shell, so they leave
+  out the time to load the shell's files. The benchmark starts the server anew
+  for each sample. "Open the board in the demo client" is the first visit to that
+  server and includes its first read of the board. The timing marked "server
+  already running" is a second person's visit, and is the one to compare with a
+  deployed server.
 
 The dashboard reads only `bench-results`. The job saves its Rust dependencies in
 a build cache for later runs.
@@ -124,12 +140,51 @@ each version twice. It compares each version's lowest time and lowest byte count
 
 `runtime/client/bench/topics-timing-baseline.json` names the baseline commit and
 the limits: one for time, and a smaller one for the bytes an action moves over
-the socket, which hardly vary between runs. The workflow only reports. Without
-`--report-only`, the task fails when an action exceeds either limit.
+the socket, which hardly vary between runs. Opening and reloading the board have
+a wider byte limit, because more than half of their bytes are the compiled app,
+which grows with its features. The workflow only reports. Without
+`--report-only`, the task repeats a comparison in which an action exceeds either
+limit, and fails when the same action exceeds the same limit again. A run that
+is cut off before the repeat ends does not succeed, but it leaves no finding, even
+when the first comparison exceeded a limit.
+
+It then searches for the cause. It builds and times versions between the baseline
+and `main`, starting at the last version that passed, and halves the range each
+time. The search ends at one commit, or when a version cannot be timed, or when
+no time is left for another version, which takes about 25 minutes on the CI
+machine. `--finding FILE` receives the slow actions with the commits that remain.
 
 After a gain lands on `main`, move the baseline to that commit, so that a later
 slowdown is measured from the faster version. Move it too when the generated
 board changes, because the task refuses to compare different boards.
+
+## The nightly comparison of the server
+
+The Server timing workflow (`.github/workflows/server-timing.yml`) does the same
+for the server's operations, and `deno task bench-server-guard` runs it locally.
+Both checks share `runtime/client/scripts/bench-guard.ts`, so the repeat, the
+search for the cause and `--finding` work alike. These parts differ:
+
+- It compares the Topics engine timings that the dashboard charts, and
+  operations of the `gate-a` program. Operations that take about a microsecond,
+  the one that applies a single handler, and adding a favorite to a Home are left
+  out, because copies of one program differ too much in them.
+- Each version's programs are built once. Both versions run each program at the
+  same moment, four times, so that a change of the machine's speed reaches both.
+  The check compares the middle of the four ratios. Between copies of one program
+  on the CI machine's type, it differed by at most 2.2%, and by at most 3.8% when
+  one copy started 10 seconds late.
+- It needs a machine with many cores. On four cores the two versions slow each
+  other, and an operation can seem more than 10% slower because the other version
+  was doing something else at that moment.
+- A search runs each older version beside `main`. One more version takes at most
+  about 40 minutes.
+- `runtime/client/bench/server-timing-baseline.json` names the baseline commit
+  and the limit.
+
+The baseline commit runs its own copy of the benchmark. After a change to what an
+operation does, move the baseline to a commit that contains the change. A
+comparison stops when a version lacks an operation.
 
 ## Constraints on bench files
 

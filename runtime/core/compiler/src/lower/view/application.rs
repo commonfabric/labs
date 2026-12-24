@@ -320,6 +320,7 @@ impl<'a> Lower<'a, '_> {
                     query: QueryId(sub_plan.0),
                 },
                 bindings,
+                element: None,
             },
         );
         // A defaulted Text has a string projection even when its provider
@@ -544,20 +545,30 @@ impl<'a> Lower<'a, '_> {
         span: Span,
         args: Vec<(String, ArgumentValue<'a>)>,
     ) -> Result<TemplateNode> {
-        let app = self
-            .applications
-            .remove(&(f.file.clone(), span.start))
-            .ok_or_else(|| {
-                self.graph
-                    .error(&f.file, span, "PLAN-4", "missing child application site")
-            })?;
+        let key = (f.file.clone(), span.start);
+        let app = if self.positions.is_empty() {
+            self.applications.remove(&key)
+        } else {
+            self.applications.get(&key).cloned()
+        }
+        .ok_or_else(|| {
+            self.graph
+                .error(&f.file, span, "PLAN-4", "missing child application site")
+        })?;
         if !app.has_view {
             return Err(f.fail("a mounted child must export a view"));
         }
-        let sub_plan = SubPlanUseId(self.lock.derived_sites.active[&app.site]);
+        let path = composition::positioned_site(&app.site, &self.positions);
+        let Some(&id) = self.lock.derived_sites.active.get(&path) else {
+            return Err(f.fail("missing position for a mapped child"));
+        };
+        let sub_plan = SubPlanUseId(id);
+        if !self.mounted.insert(sub_plan) {
+            return Err(f.fail("duplicate mounted child position"));
+        }
         let site = self
             .lock
-            .site_id(&app.site)
+            .site_id(&path)
             .map_err(|_| f.fail("missing application site"))?;
         let mut bindings = Map::new();
         for (name, arg) in args {
@@ -589,6 +600,14 @@ impl<'a> Lower<'a, '_> {
                 bindings.insert(input, Capture::Verb { handler, state });
                 continue;
             }
+            if matches!(field.ty, Ty::Optional(_) | Ty::Nullable(_))
+                && let ArgumentValue::Expression(e) = arg
+                && let Some(Binding::Field(source)) = self.binding(f, e)
+                && self.state[&source].field.is_none()
+                && let Some(problem) = self.separate_rows(&app.target, &name, &field.ty, &source)
+            {
+                return Err(self.plan_error(&f.file, e.span(), format!("{problem}.")));
+            }
             if let Ty::Array(element, _) = &field.ty
                 && element.fields().is_some()
             {
@@ -596,10 +615,16 @@ impl<'a> Lower<'a, '_> {
                     return Err(f.fail("pass a collection reference"));
                 };
                 let Some(Binding::Field(source)) = self.binding(f, e) else {
-                    return Err(f.fail("pass a stored collection"));
+                    return Err(self.plan_error(
+                        &f.file,
+                        e.span(),
+                        "a view passes a stored collection here. To give an instance rows of its own, create it in a handler.",
+                    ));
                 };
-                let slot = &self.state[&source];
-                let relation = slot.relation;
+                if let Some(problem) = self.separate_rows(&app.target, &name, &field.ty, &source) {
+                    return Err(self.plan_error(&f.file, e.span(), format!("{problem}.")));
+                }
+                let relation = self.state[&source].relation;
                 let row_type = self.plan.relations[&relation].row_type;
                 self.ty(TypeDef::Reference {
                     kind: RefKind::Collection { row_type },
@@ -707,6 +732,7 @@ impl<'a> Lower<'a, '_> {
                 target: app.target,
                 bindings: defaults,
                 mode,
+                element: Some((f.file.clone(), span)),
             },
         );
         p.nodes += 1;

@@ -9,13 +9,16 @@ use std::{
 
 use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, Diagnostic, LockMode, MAX_MODULE_BYTES, PlanLock, Severity,
-    collect_modules, compile_in_process, compile_test_file,
+    VERSION, collect_modules, compile_in_process, compile_test_file,
 };
 use serde_json::{Value, json};
+
+mod compare;
 
 const USAGE: &str = "Usage: commonfabric-compiler --compile ENTRY.ts[x] --out-dir DIR [--root DIR]
     [--lock FILE | --init-lock FILE | --check-lock FILE]
        commonfabric-compiler --check-tests FILE.test.ts[x] ...
+       commonfabric-compiler --compare BEFORE_DIR AFTER_DIR
 
   --root DIR         Resolve the entry and its imports inside this source root
   --lock FILE        Update an existing lock
@@ -143,6 +146,13 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
+    if args.peek().is_some_and(|s| s == "--compare") {
+        args.next();
+        let (Some(before), Some(after), None) = (args.next(), args.next(), args.next()) else {
+            return Err(USAGE.into());
+        };
+        return compare::run(Path::new(&before), Path::new(&after));
+    }
     if args.peek().is_some_and(|s| s == "--check-tests") {
         args.next();
         if args.peek().is_none() {
@@ -257,6 +267,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
     )?;
     let mut manifest = json!({
         "entry": name,
+        "compilerVersion": VERSION,
         "lineage": lineage,
         "bundleHash": hex(&bundle_hash),
         "rootViewId": plan.updated_lock.web_view_id(&plan.root),
@@ -264,11 +275,12 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         "links": links,
         "lock": "root.lock",
     });
-    if !notices.is_empty() {
-        manifest["flowNotices"] = json!(notices.len());
-        for notice in notices {
-            eprintln!("{}", diagnostic(&notice));
-        }
+    let flows = notices.iter().filter(|notice| notice.rule == "D18").count();
+    if flows > 0 {
+        manifest["flowNotices"] = json!(flows);
+    }
+    for notice in &notices {
+        eprintln!("{}", diagnostic(notice));
     }
     publish(
         &out.join("manifest.json"),

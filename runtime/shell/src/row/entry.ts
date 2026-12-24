@@ -14,7 +14,6 @@ import {
   type RecordStatement,
   type RowSession,
   spaceDigest,
-  type VerifiedBuild,
   verifiedBuild,
 } from "@commonfabric/lib-shell/row";
 import { newestBuild, type SignedDescription } from "@commonfabric/client";
@@ -33,6 +32,7 @@ import {
   type DeviceLinkFragment,
   looksLikeDeviceLink,
 } from "../lib/device-link.ts";
+import { buildAssets, importMainModule } from "./build-module.ts";
 import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
 import { joinRowSpace } from "./leave.ts";
@@ -41,6 +41,7 @@ import {
   pageParameters,
   readLocation,
   rowLocation,
+  showRowPath,
 } from "./location.ts";
 import { committed, previewInvitation, reviewRows } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
@@ -113,16 +114,6 @@ async function deployment(initial?: SignedDescription): Promise<Deployment> {
   );
   spaceDigest(server.identity);
   return server;
-}
-
-/** Keeps the worker and core together when the entry uses a signed listing. */
-function resources({ manifest }: VerifiedBuild): PatternAssets {
-  const path = (name: string) =>
-    manifest.files.find((f) => f.name === name)!.path;
-  return {
-    worker: path("worker.js"),
-    wasm: path("commonfabric_core_wasm.wasm"),
-  };
 }
 
 /** Shares an in-flight handshake and its space drivers for one active identity. */
@@ -201,6 +192,10 @@ async function browserRuntime(
   const inlinePatterns = new Set<
     NonNullable<Awaited<ReturnType<typeof mountPattern>>>
   >();
+  const patternAssets = async (): Promise<PatternAssets> => ({
+    ...(assets ?? buildAssets(await verifiedBuild(server, "startup"))),
+    guestHolder: "/.guest",
+  });
   let activeSettled: (() => Promise<void>) | undefined;
   let unmount: (() => Promise<void>) | undefined;
   function release() {
@@ -517,6 +512,7 @@ async function browserRuntime(
         server.channels?.close();
       };
     },
+    views: () => 1 + inlinePatterns.size,
     peer: {
       async connect() {
         if (!current) {
@@ -588,7 +584,7 @@ async function browserRuntime(
             const active = await mountPattern(
               root,
               sub,
-              assets ?? resources(await verifiedBuild(server, "startup")),
+              await patternAssets(),
               server,
               device,
               session,
@@ -712,7 +708,7 @@ async function browserRuntime(
             const active = await mountPattern(
               root,
               sub,
-              assets ?? resources(await verifiedBuild(server, "startup")),
+              await patternAssets(),
               server,
               device,
               session,
@@ -842,20 +838,16 @@ export async function startRowShell(
       );
       history.replaceState({ cfTab: history.state.cfTab }, "");
       login.dispose();
-      const url = URL.createObjectURL(await build.file("main.js").blob());
-      try {
-        const module = await import(url);
-        if (typeof module.startRowShell === "function") {
-          // This build consumed the device link before it loaded the next.
-          await module.startRowShell(
-            initialUrl,
-            resources(build),
-            { kind: "absent" },
-            build.signedDescription,
-          );
-        }
-      } finally {
-        URL.revokeObjectURL(url);
+      const next = await importMainModule(build, import.meta.url);
+      const start = next ? next.startRowShell : startRowShell;
+      if (typeof start === "function") {
+        // This build consumed the device link before it loaded the next.
+        await start(
+          initialUrl,
+          buildAssets(build),
+          { kind: "absent" },
+          build.signedDescription,
+        );
       }
       return;
     }
@@ -910,6 +902,7 @@ export async function startRowShell(
       const state = personal
         ? "personal"
         : readLocation(new URL(location.href));
+      if (state !== "personal") showRowPath(state);
       if (state !== "personal" && state.embed) await embeddingBuild(server);
       const app = await browserRuntime(server, login, state, assets);
       return app.runtime;

@@ -279,7 +279,7 @@ async fn exercise() {
         event.target = Some(client::Target::Refresh);
         for (name, value) in [
             ("mode", Value::Enum(1)),
-            ("needle", Value::Text("1234".into())),
+            ("query", Value::Text("1234".into())),
         ] {
             event
                 .session_values

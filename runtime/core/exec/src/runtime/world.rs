@@ -443,12 +443,27 @@ impl ReferenceRead {
     }
 }
 
+/// An independent list reads either a checked member or an explicit
+/// application capture in the child's input namespace.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub enum ArraySource {
+    Member(Id, InterfaceId, ExportFieldId),
+    /// A member of an instance that a parent passed. The value also has the
+    /// label of the choice of that instance.
+    Passed(Id, Datum),
+    Capture(Id, Datum),
+}
+
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
     pub issue_instance: Option<Id>,
     /// Set only on a writer's trigger evaluation. A normal read cannot schedule work.
     pub issues: Option<crate::issues::Candidates>,
+    /// Without a host, evaluating a request in a derived value is refused.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub requests: Option<Rc<dyn crate::requests::Host>>,
     /// Other tabs' values in the client image, keyed by the host's entry number.
     pub presence: PlanTable<FieldUse, PlanTable<u64, (Text, Datum)>>,
     /// Foreign instance projections authenticated for a single reader.
@@ -471,15 +486,23 @@ pub struct World {
     pub member_writers: PlanTable<(Id, InterfaceId, ExportFieldId), Datum>,
     /// Exact events admitted by trusted gesture review for this transaction.
     pub reviewed_events: PlanTable<(HandlerId, PolicyId), Datum>,
-    /// Labeled absence or refusal decisions, independent of the withheld payload.
+    /// Labeled absence or refusal decisions, independent of the withheld
+    /// payload. A member is readable at `false` and refused at `true`. The
+    /// reason `Syncing` marks one whose source is still loading or cannot be
+    /// reached.
     pub member_unavailable: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
     /// Reader-scoped targets for parameterized queries. The client receives
     /// the projected result, never a provider's private execution frame.
     #[cfg(not(target_arch = "wasm32"))]
     pub member_queries: PlanTable<
         (Id, InterfaceId),
-        PlanTable<ExportQueryId, Rc<crate::eval::member::QuerySource>>,
+        PlanTable<crate::eval::member::Member, Rc<crate::eval::member::QuerySource>>,
     >,
+    /// Bind a list input to the same projected value as a direct field read.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub member_arrays: PlanTable<InputId, ArraySource>,
+    /// Referenced members that a handler cannot read.
+    pub withheld: super::Withheld,
     /// Authenticated member projections, including absence and UI presence.
     pub member_values: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
     /// The read-only source behind a projected collaborative string.
@@ -502,6 +525,10 @@ pub struct World {
     pub policies: Versioned<PlanTable<PolicyId, TimedLabel>>,
     pub rows: SnapshotTable<Row>,
     pub tombstones: Versioned<RowTable<TimedLabel>>,
+    /// The rows that the host left out because the reader of this snapshot may
+    /// not see them. A listing omits such a row. A read of the row itself, or of
+    /// the whole collection, is refused.
+    pub omitted: Versioned<RowTable<()>>,
     /// Declared existence labels of the relations.
     pub existence: Versioned<PlanTable<RelationId, TimedLabel>>,
     /// Authenticated bounds on row and tombstone existence, including rows that
@@ -773,6 +800,14 @@ impl RowKey {
 }
 
 impl World {
+    /// Whether the host left out a row of this collection.
+    pub(crate) fn withholds_any(&self, relation: RelationId) -> bool {
+        self.omitted
+            .range(RowKey::start(relation)..)
+            .next()
+            .is_some_and(|(key, _)| key.relation == relation)
+    }
+
     pub(crate) fn own_presence(&self, field: &FieldUse) -> Option<&Datum> {
         self.rows
             .range(RowKey::start(field.relation)..)
