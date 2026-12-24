@@ -1373,7 +1373,9 @@ pub(super) fn replace_issues(database: &Path, earlier: i64, later: i64) -> HostR
     Ok(())
 }
 
-/// The events that `cause` holds for the changes that it has replaced.
+/// The events that `cause` holds for the changes that it has replaced. None of
+/// them runs as the creator of its instance: those are given up before a change
+/// is replaced.
 pub(super) fn replaced_issues(database: &Path, cause: i64) -> HostResult<Vec<EventTarget>> {
     let mut db = reader(database)?;
     let mut issues = Holder::Cause(cause).issues(&db.transaction()?)?;
