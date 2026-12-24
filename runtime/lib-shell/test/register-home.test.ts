@@ -25,8 +25,8 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { SigningKey, welcomeStatement } from "../../client/src/identity/mod.ts";
 import { writeValue } from "../../client/src/protocol/outcome.ts";
 import { decodeSigned } from "../../client/src/trusted/interaction.ts";
-import { registerHome } from "../src/row/connection.ts";
-import { DirectoryBusy, spaceDigest } from "../src/row/device-identity.ts";
+import { registerHome } from "../src/connection.ts";
+import { DirectoryBusy, spaceDigest } from "../src/device-identity.ts";
 import { boundWelcomeBytes } from "./device.fixture.ts";
 
 const base = new URL("https://server.invalid/");
