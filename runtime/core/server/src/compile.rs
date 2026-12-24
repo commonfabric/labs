@@ -189,11 +189,24 @@ fn child_compiler(config: &CompileConfig) -> HostResult<SubprocessCompiler> {
             {
                 SubprocessCompiler::new(exe.with_file_name("commonfabric-compiler"))
             } else {
-                SubprocessCompiler::new(exe).subcommand("compile-worker")
+                SubprocessCompiler::new(running_program(exe)).subcommand("compile-worker")
             }
         }
     };
     Ok(child.cpu_seconds(config.cpu_seconds))
+}
+
+/// Names the program of this process for as long as the process runs.
+///
+/// A rollout replaces the file at `path` before it restarts the server. On
+/// Linux the kernel names the program itself, so a compile runs in the server's
+/// own release until the restart (SERVER-51).
+fn running_program(path: PathBuf) -> PathBuf {
+    if cfg!(target_os = "linux") {
+        "/proc/self/exe".into()
+    } else {
+        path
+    }
 }
 
 /// One bounded FIFO for all authenticated principals on a server.
