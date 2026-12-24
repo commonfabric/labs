@@ -5,12 +5,16 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { compilerPath } from "./check-row-patterns.ts";
 import {
+  checkVersion,
   type Compared,
   compareRowPlans,
   type Difference,
+  planChanges,
   report,
+  versionFault,
   warnings,
 } from "./compare-row-plans.ts";
+import { REPO_ROOT } from "./pattern-files.ts";
 
 const SHELF = `
 import { pattern, type PatternState } from "@commonfabric/pattern-language";
@@ -53,6 +57,16 @@ async function withTree(
   } finally {
     await Deno.remove(root, { recursive: true });
   }
+}
+
+/** Writes the compiler's version list, with `lines` between its brackets. */
+async function writeList(root: string, lines: string[]) {
+  const path = join(root, "runtime/core/compiler/src/version.rs");
+  await Deno.mkdir(dirname(path), { recursive: true });
+  await Deno.writeTextFile(
+    path,
+    ["const PLAN_CHANGES: &[&str] = &[", ...lines, "];", ""].join("\n"),
+  );
 }
 
 /**
@@ -329,6 +343,121 @@ describe("compare-row-plans", () => {
         "refused by the new compiler in 1 unchanged pattern: c/main.ts",
         "refused with the lock of an installed pattern in 1 unchanged pattern: e/main.ts",
       ]);
+    });
+  });
+
+  describe("planChanges()", () => {
+    it("returns as many lines as the compiler's version says", async () => {
+      const compiler = await compilerPath();
+      await withTree(async (root) => {
+        const out = join(root, "out");
+        const entry = join(root, "patterns/dev/shelf/main.ts");
+        const { success } = await new Deno.Command(compiler, {
+          args: ["--compile", entry, "--out-dir", out],
+        }).output();
+        expect(success).toBe(true);
+        const manifest = await Deno.readTextFile(join(out, "manifest.json"));
+        expect(await planChanges(REPO_ROOT)).toHaveLength(
+          JSON.parse(manifest).compilerVersion,
+        );
+      });
+    });
+
+    it("returns nothing for sources from before the list", async () => {
+      await withTree(async (root) => {
+        expect(await planChanges(root)).toEqual([]);
+      });
+    });
+
+    it("returns each line, also one with quotes or brackets in it", async () => {
+      await withTree(async (root) => {
+        await writeList(root, ['    "One.",', '    "Two `a[0];` \\"b\\".",']);
+        expect(await planChanges(root)).toEqual([
+          "One.",
+          'Two `a[0];` \\"b\\".',
+        ]);
+      });
+    });
+
+    it("refuses a list with anything but one string on each line", async () => {
+      await withTree(async (root) => {
+        for (
+          const line of [
+            '    // "Two.",',
+            "    // Takes back a change.",
+            '    "Two, \\',
+            '    r#"Two."#,',
+            '    "Two.", "Three.",',
+            "",
+          ]
+        ) {
+          await writeList(root, ['    "One.",', line]);
+          await expect(planChanges(root)).rejects.toThrow("one string");
+        }
+      });
+    });
+  });
+
+  describe("checkVersion()", () => {
+    it("compares the lists of two trees", async () => {
+      await withTree(async (base) => {
+        await withTree(async (changed) => {
+          const differ = [compared("a/main.ts", [{}])];
+          await writeList(base, ['    "One.",']);
+          await writeList(changed, ['    "One.",']);
+          await expect(checkVersion(base, changed, differ)).rejects.toThrow(
+            "add a line",
+          );
+          await writeList(changed, ['    "One.",', '    "Two.",']);
+          await checkVersion(base, changed, differ);
+          await expect(checkVersion(changed, base, [])).rejects.toThrow(
+            'The line "Two."',
+          );
+        });
+      });
+    });
+  });
+
+  describe("versionFault()", () => {
+    const differ = [compared("a/main.ts", [{}]), compared("b/main.ts", [])];
+    const same = [compared("a/main.ts", [])];
+
+    it("accepts a change of plans that adds a line", () => {
+      expect(versionFault(["a"], ["a", "b"], differ)).toBeUndefined();
+    });
+
+    it("accepts a line where no pattern shows the change", () => {
+      expect(versionFault(["a"], ["a", "b"], same)).toBeUndefined();
+      expect(versionFault(["a"], ["a"], same)).toBeUndefined();
+    });
+
+    it("asks for a line where a plan differs and none was added", () => {
+      expect(versionFault(["a"], ["a"], differ)).toContain("add a line");
+    });
+
+    it("asks for a line where a pattern or an earlier plan is refused", () => {
+      for (
+        const found of [
+          { refused: [{ plan: "root", reason: "no such rule" }] },
+          { failure: "main.ts:1:1 [LANG-1] refused" },
+          { relocked: "main.ts:1:1 [PLAN-11] another lock" },
+        ]
+      ) {
+        const refused = [{ ...compared("a/main.ts", []), ...found }];
+        expect(versionFault(["a"], ["a"], refused)).toContain("add a line");
+        expect(versionFault(["a"], ["a", "b"], refused)).toBeUndefined();
+      }
+    });
+
+    it("does not ask where only the base compiler refuses a pattern", () => {
+      const entry = { ...compared("a/main.ts", []), uncompared: "refused" };
+      expect(versionFault(["a"], ["a"], [entry])).toBeUndefined();
+    });
+
+    it("names a line that is gone, changed or moved", () => {
+      for (const after of [[], ["b"], ["b", "a"], ["b", "a", "c"]]) {
+        expect(versionFault(["a"], after, same)).toContain('The line "a"');
+      }
     });
   });
 });
