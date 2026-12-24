@@ -806,7 +806,14 @@ pub(crate) struct Facts<'a> {
     pub record_policies: Map<(String, u32), (String, Option<Ty>)>,
     pub decorated_records: Set<(String, u32)>,
     pub sender_handlers: Set<(String, u32)>,
-    pub handler_returns: Set<(String, u32, u32)>,
+    /// The operand of each `return` of a handler, and whether it calls `open`.
+    pub handler_returns: Map<(String, u32, u32), bool>,
+    /// The handlers that return what `open` gives (LANG-139).
+    pub opened_handlers: Set<(String, u32)>,
+    /// The bodies of functions that can end in more than one place.
+    pub several_ends: Set<(String, u32)>,
+    /// The result of each handler that can end in more than one place.
+    pub handler_results: Map<(String, u32), Ty>,
     pub owner_handlers: Set<(String, u32)>,
     pub writes: Set<(String, u32)>,
     /// The calls of `map` over groups that each have a first row (LANG-128).

@@ -47,6 +47,7 @@ const PLAN_CHANGES: &[&str] = &[
     "Names in a contract's shape are quoted as JSON.",
     "Casing follows Unicode 18.",
     "A name in the lock keeps every character of an identifier.",
+    "A handler can return a value from a branch or a loop, and end without one elsewhere.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.

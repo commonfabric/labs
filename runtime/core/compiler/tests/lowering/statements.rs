@@ -358,3 +358,102 @@ fn a_case_carries_a_removal_only_to_the_code_that_follows_it() {
         assert_eq!(d.line, 9, "{body} {d:?}");
     }
 }
+
+/// What the only handler of a pattern returns, and whether it can be missing.
+#[track_caller]
+fn result(request: &CompileRequest) -> (TypeDef, bool) {
+    let (_, plan) = accepted(request);
+    let handler = plan.handlers.values().next().unwrap();
+    match &plan.types[handler.result.0 as usize] {
+        TypeDef::Optional { value } => (plan.types[value.0 as usize].clone(), true),
+        ty => (ty.clone(), false),
+    }
+}
+
+#[test]
+fn the_type_of_a_result_covers_each_end_of_a_handler() {
+    for (body, expected) in [
+        ("return s.out;", (TypeDef::String, false)),
+        (
+            "if (s.gate) throw new Error('no'); return s.out;",
+            (TypeDef::String, false),
+        ),
+        (
+            "if (s.gate) return 'a'; return s.out;",
+            (TypeDef::String, false),
+        ),
+        (
+            "if (s.gate) return 'a'; else return s.out;",
+            (TypeDef::String, false),
+        ),
+        ("if (s.gate) return; return s.out;", (TypeDef::String, true)),
+        (
+            "if (s.gate) return undefined; return s.out;",
+            (TypeDef::String, true),
+        ),
+        ("if (s.gate) return s.out; return;", (TypeDef::String, true)),
+        ("if (s.gate) return s.out;", (TypeDef::String, true)),
+        (
+            "for (const x of ['a']) if (x === s.out) return x;",
+            (TypeDef::String, true),
+        ),
+        (
+            "while (true) { if (s.gate) return s.out; s.visible += 1; }",
+            (TypeDef::String, false),
+        ),
+        // No value at all.
+        ("if (s.gate) return; s.visible = 1;", (TypeDef::Unit, false)),
+        (
+            "for (const x of ['a']) if (x === s.out) return;",
+            (TypeDef::Unit, false),
+        ),
+    ] {
+        assert_eq!(result(&handler(body)), expected, "{body}");
+    }
+    for body in [
+        "if (s.gate) return 1; return s.out;",
+        "if (s.gate) return { kind: 'a' as const, n: 1 }; return { kind: 'b' as const, text: s.out };",
+    ] {
+        let (ty, missing) = result(&handler(body));
+        assert!(
+            matches!(ty, TypeDef::Union { .. }) && !missing,
+            "{body} {ty:?}"
+        );
+    }
+}
+
+#[test]
+fn a_handler_can_open_a_row_from_several_places() {
+    const LAST: &str = "return open(room);";
+    let opens = |body: &str| {
+        assert!(LINKS.contains(LAST));
+        request(&LINKS.replace(LAST, body))
+    };
+    for body in [
+        "if (s.rooms.length > 9) return; return open(room);",
+        "if (s.rooms.length < 9) return open(room);",
+        "const first = s.rooms.at(0); if (first !== undefined && s.title === '') return open(first); return open(room);",
+        "for (const other of s.rooms) { if (other.title === s.title) return open(other); } return open(room);",
+        "switch (s.title) { case '': return; default: return open(room); }",
+    ] {
+        let (_, plan) = accepted(&opens(body));
+        let verb = plan.interface.verbs.values().next().unwrap();
+        assert!(
+            plan.interface.opened_handlers.contains(&verb.handler),
+            "{body}"
+        );
+        verify_plan(&plan).unwrap();
+    }
+    let found = refused(
+        &opens("if (s.title === '')\nreturn room;\nreturn open(room);"),
+        "Type error",
+    );
+    assert!(
+        found
+            .message
+            .contains("returns `open(...)` at another place"),
+        "{found:?}"
+    );
+    let line = LINKS[..LINKS.find(LAST).unwrap()].lines().count();
+    assert_eq!(found.line as usize, line + 1, "{found:?}");
+}

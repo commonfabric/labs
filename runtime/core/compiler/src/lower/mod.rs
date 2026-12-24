@@ -558,7 +558,7 @@ pub(crate) fn build(
             let start = l.sinks.len();
             let declared = Span::new(key.1, key.1);
             let branch = l
-                .handler(&key.0, id, callback, &ts)
+                .handler(&key, id, callback, &ts)
                 .map_err(|error| l.locate(&key.0, declared, error))?;
             let handler = reports
                 .get(&origin)

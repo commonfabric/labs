@@ -2536,6 +2536,28 @@ const finish = handler<{ name: string }, State>(({ name }, s) => { s.done.push({
 }
 
 #[test]
+fn a_call_reads_what_a_handler_returned_from_a_branch() {
+    let report = rule_test(
+        r#"const copy = handler<{ name: string }, State>(({ name }, s) => {
+  s.copies.push({ name });
+  if (name === "fig") return;
+  for (const row of s.items) { if (row.name === "plum" && name === "plum") return "a " + row.name; }
+  s.done.push({ name });
+  return "no " + name;
+});"#,
+        r#"const copyItem = copy(s);
+  return { addItem, copyItem, copies: s.copies, done: s.done, sent: s.items.map(item => once<string>(copyItem, { name: item.name })) };"#,
+        r#"ada.sends(app.addItem, { name: "fig" }),
+    ada.sends(app.addItem, { name: "plum" }),
+    ada.sends(app.addItem, { name: "pear" }),
+    ada.sees(app.copies, [{ name: "fig" }, { name: "plum" }, { name: "pear" }]),
+    ada.sees(app.done, [{ name: "pear" }]),
+    ada.sees(app.sent, [{ pending: false }, { pending: false, result: "a plum" }, { pending: false, result: "no pear" }])"#,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn a_refused_event_reads_as_an_error_and_is_not_sent_again() {
     let handlers = r#"const copy = handler<{ name: string }, State>(({ name }, s) => {
   if (name === "fig") throw new Error("no figs");

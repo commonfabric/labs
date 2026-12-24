@@ -488,6 +488,11 @@ impl<'a> Checker<'a, '_> {
             }
             results.push(T::Undefined)
         }
+        if results.len() > 1 {
+            self.facts
+                .several_ends
+                .insert((self.file.clone(), body.span.start));
+        }
         let result = if let Some(t) = expected {
             for x in results {
                 self.require(&x, &t, body.span)?

@@ -1905,7 +1905,8 @@ confirmed result separate.
 - To request navigation to a new row's address, end the handler with
   `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
   the originating mounted view requests navigation. Other callers receive
-  the reference.
+  the reference. A handler can also return `open` from a branch or a loop, or
+  end without it. Then nothing is opened.
 - The shell displays an owned row through its instance's `[UI]`. It does
   not assign the row to a selection field. To show details in the current
   view, store the reference in a `PerSession` field with `s.selected = row`

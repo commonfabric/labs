@@ -234,6 +234,7 @@ async fn a_bound_unexported_open_handler_uses_its_directory_mount() {
 import {pattern,handler,open,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
 type State={rooms:Default<{title:string}[],[]>};
 const add=handler<void,State>((_,s)=>{
+ if(s.rooms.length===1)return;
  s.rooms.push({title:"Room"});
  const room=s.rooms.at(-1);
  if(room===undefined)throw new Error("Room absent");
@@ -264,6 +265,15 @@ export const Board=pattern((s:PatternState<State>)=>({
     };
     assert!(
         matches!(&frame.replies[0].kind, Outcome::Receipt(r) if matches!(r.disposition,call::Disposition::Committed{result:call::Shown::Value(call::Value::Ref(_)),..})),
+        "{frame:?}"
+    );
+    // The second event returns before the `open`.
+    bump(&mut browser, hash, handler, 9).await;
+    let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
+        panic!()
+    };
+    assert!(
+        matches!(&frame.replies[0].kind, Outcome::Receipt(r) if matches!(r.disposition,call::Disposition::Committed{result:call::Shown::Value(call::Value::Unit),..})),
         "{frame:?}"
     );
     drop(browser);

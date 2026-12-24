@@ -862,7 +862,10 @@ ends.
   other caller, a rule, another handler, a row client, or an agent, the result
   is the reference and nothing more. `open` is written only as the operand of
   a handler's `return`. Anywhere else it is a compile error, so a derived
-  value, a rule, and a handler that does not return it open nothing.
+  value, a rule, and a handler that does not return it open nothing. A handler
+  can return `open` in several places and end without a value in others. If
+  one of its `return` statements has `open`, every other one with a value has
+  it too.
 - **LANG-140.** A pattern supplies a title as the `[TITLE]` property of the
   record it returns, beside `[UI]`: a derived `string`, or `undefined` for
   none. Like `[UI]`, it is a key of an object literal and of no written type.

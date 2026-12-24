@@ -747,11 +747,12 @@ impl<'a> Lower<'a, '_> {
 
     pub(super) fn handler(
         &mut self,
-        file: &str,
+        key: &(String, u32),
         id: HandlerId,
         body: Body<'a>,
         args: &[Ty],
     ) -> Result<Trace> {
+        let file = key.0.as_str();
         let mut f = self.frame(file, false);
         let replaced = self.graph.replaced_instances(file, body)?;
         let event = match &args[0] {
@@ -987,17 +988,20 @@ impl<'a> Lower<'a, '_> {
                 _ => return Err(f.fail("unsupported handler context")),
             }
         }
-        if let Some(Expression::CallExpression(call)) =
-            body.last_returned().map(Expression::get_inner_expression)
-            && matches!(self.graph.operation(file,call)?, Ty::Author(name) if name=="open")
-        {
+        if self.graph.facts.opened_handlers.contains(key) {
             self.plan.interface.opened_handlers.insert(id);
+        }
+        let several = self.graph.facts.handler_results.get(key).cloned();
+        if let Some(result) = &several {
+            f.returns = Some(self.scalar(result)?);
         }
         let result = match self.body(&mut f, body)? {
             Some(value) => value.ty,
             None => self.ty(TypeDef::Unit),
         };
-        let returned = if let Some(expr) = body.last_returned()
+        let returned = if let Some(result) = several {
+            result
+        } else if let Some(expr) = body.last_returned()
             && self.plan.types[result.0 as usize] != TypeDef::Unit
         {
             self.graph.checked(file, expr.span())?.clone()

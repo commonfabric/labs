@@ -168,6 +168,32 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// The value of each `return` in the body, without those of the functions
+    /// inside it.
+    pub fn return_values(self) -> Vec<&'a Expression<'a>> {
+        let mut values = vec![];
+        let mut pending: Vec<_> = self.body.statements.iter().collect();
+        while let Some(statement) = pending.pop() {
+            match statement {
+                Statement::ReturnStatement(st) => values.extend(&st.argument),
+                Statement::BlockStatement(st) => pending.extend(&st.body),
+                Statement::IfStatement(st) => {
+                    pending.push(&st.consequent);
+                    pending.extend(&st.alternate);
+                }
+                Statement::SwitchStatement(st) => {
+                    pending.extend(st.cases.iter().flat_map(|case| &case.consequent));
+                }
+                Statement::ForStatement(st) => pending.push(&st.body),
+                Statement::ForOfStatement(st) => pending.push(&st.body),
+                Statement::WhileStatement(st) => pending.push(&st.body),
+                Statement::DoWhileStatement(st) => pending.push(&st.body),
+                _ => {}
+            }
+        }
+        values
+    }
+
     /// The value of the `return` that ends the body, also inside a block.
     pub fn last_returned(self) -> Option<&'a Expression<'a>> {
         let mut statements = &self.body.statements;
