@@ -396,8 +396,15 @@ impl<'a> Match<'a> {
 
     fn copy(&mut self, to: TypeId, from: TypeId) -> Option<Translation> {
         let (target, source) = (self.target.plan, self.source.plan);
-        let same =
-            imports::compatible_unless(&mut self.whole, &self.budget, target, to, source, from);
+        let same = imports::compatible_unless(
+            &mut self.whole,
+            &TypePairs::new(),
+            &self.budget,
+            target,
+            to,
+            source,
+            from,
+        );
         if !matches!(same, Ok(true)) {
             // A failed search leaves pairs that it did not finish.
             self.whole = TypePairs::new();

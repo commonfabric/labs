@@ -35,14 +35,23 @@ fn field(ty: TypeId) -> FieldType {
 }
 
 fn stored(plan: &mut ExecutablePlan, fields: &[(FieldId, FieldType)]) {
+    declare(plan, R, ROW, fields);
+}
+
+fn declare(
+    plan: &mut ExecutablePlan,
+    id: RelationId,
+    row_type: TypeId,
+    fields: &[(FieldId, FieldType)],
+) {
     let types: PlanTable<_, _> = fields.iter().cloned().collect();
-    plan.types[2] = TypeDef::Row {
+    plan.types[row_type.0 as usize] = TypeDef::Row {
         fields: types.clone(),
     };
     plan.relations.insert(
-        R,
+        id,
         RelationDef {
-            row_type: ROW,
+            row_type,
             kind: RowKind::Record,
             scope: Scope::PerSpace,
             fields: types
@@ -301,6 +310,213 @@ fn relation_and_field_renames_new_relations_and_background_indexes_leave_rows_al
             .iter()
             .all(|c| c.row_work() == RowWork::NoRowRewrite)
     );
+}
+
+const LINKS: RelationId = RelationId(9);
+const LINK: FieldId = FieldId(10);
+/// References to a row of `R`, and to a row of `LINKS`.
+const TO_ROW: TypeId = TypeId(3);
+const TO_LINKS: TypeId = TypeId(4);
+const LINKS_ROW: TypeId = TypeId(5);
+/// The first type that `linked` adds for its caller.
+const ADDED: TypeId = TypeId(6);
+
+/// A plan whose relation `LINKS` has one field, of type `link`, beside `R`
+/// with the fields of `rows`.
+fn linked(rows: &[(FieldId, FieldType)], added: &[TypeDef], link: TypeId) -> ExecutablePlan {
+    let mut p = plan();
+    stored(&mut p, rows);
+    p.types.extend([
+        TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ROW },
+        },
+        TypeDef::Reference {
+            kind: RefKind::RowRef {
+                row_type: LINKS_ROW,
+            },
+        },
+        TypeDef::Unit,
+    ]);
+    p.types.extend(added.iter().cloned());
+    declare(&mut p, LINKS, LINKS_ROW, &[(LINK, field(link))]);
+    p
+}
+
+fn optional(ty: TypeId) -> FieldType {
+    FieldType {
+        optional: true,
+        ..field(ty)
+    }
+}
+
+fn links(extra: &[Entry]) -> LockSnapshot<'static> {
+    let own = [
+        (9, LockScope::Relation, Some("links")),
+        (10, LockScope::Fields(LINKS), Some("link")),
+    ];
+    lock(
+        &own.into_iter()
+            .chain(extra.iter().copied())
+            .collect::<Vec<_>>(),
+    )
+}
+
+#[test]
+fn a_new_field_needs_nothing_where_a_stored_reference_names_its_row() {
+    let next = links(&[(3, LockScope::Fields(R), Some("g"))]);
+    let held = [
+        (vec![], TO_ROW),
+        (vec![TypeDef::Array { element: TO_ROW }], ADDED),
+        (vec![TypeDef::Optional { value: TO_ROW }], ADDED),
+        (
+            vec![TypeDef::Record {
+                fields: [(0, field(TO_ROW)), (1, field(INT))].into(),
+            }],
+            ADDED,
+        ),
+    ];
+    for (added, link) in held {
+        let a = linked(&[(F, field(INT))], &added, link);
+        let b = linked(&[(F, field(INT)), (G, optional(BOOL))], &added, link);
+        assert_eq!(
+            compare(&a, &b, &links(&[]), &next).unwrap().changes,
+            [SchemaChange {
+                target: Target::Field(R, G),
+                change: Change::AddedField {
+                    default: None,
+                    floor: None
+                }
+            }],
+            "{added:?}"
+        );
+        // The way back drops the field, which needs nothing either.
+        let retired = links(&[(3, LockScope::Fields(R), None)]);
+        assert_eq!(
+            compare(&b, &a, &next, &retired).unwrap().changes,
+            [SchemaChange {
+                target: Target::Field(R, G),
+                change: Change::RetiredForMaintenance
+            }],
+            "{added:?}"
+        );
+    }
+}
+
+#[test]
+fn a_row_that_refers_to_its_own_relation_takes_a_new_field() {
+    let to_itself = |rows: &[(FieldId, FieldType)]| linked(rows, &[], TO_ROW);
+    let before = [(F, field(INT)), (G, optional(TO_ROW))];
+    let after = [
+        (F, field(INT)),
+        (G, optional(TO_ROW)),
+        (FieldId(11), optional(BOOL)),
+    ];
+    let current = links(&[(3, LockScope::Fields(R), Some("reply"))]);
+    let next = links(&[
+        (3, LockScope::Fields(R), Some("reply")),
+        (11, LockScope::Fields(R), Some("h")),
+    ]);
+    let report = compare(&to_itself(&before), &to_itself(&after), &current, &next).unwrap();
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(report.changes[0].target, Target::Field(R, FieldId(11)));
+}
+
+#[test]
+fn a_change_that_the_rows_refuse_is_refused_beside_a_reference_to_them() {
+    let lock = links(&[(3, LockScope::Fields(R), Some("g"))]);
+    let a = linked(&[(F, field(INT)), (G, optional(BOOL))], &[], TO_ROW);
+    for (field, rows) in [
+        (F, [(F, field(BOOL)), (G, optional(BOOL))]),
+        (G, [(F, field(INT)), (G, field(BOOL))]),
+    ] {
+        assert_eq!(
+            compare(&a, &linked(&rows, &[], TO_ROW), &lock, &lock),
+            Err(IncompatibleTypeWithoutMigration(Target::Field(R, field)))
+        );
+    }
+    let bare = linked(&[(F, field(INT))], &[], TO_ROW);
+    let missing = links(&[]);
+    let required = linked(&[(F, field(INT)), (G, field(BOOL))], &[], TO_ROW);
+    assert_eq!(
+        compare(&bare, &required, &missing, &lock),
+        Err(MissingDefault(Target::Field(R, G)))
+    );
+}
+
+#[test]
+fn a_stored_reference_does_not_turn_to_the_rows_of_another_relation() {
+    let lock = links(&[]);
+    let refused = Err(IncompatibleTypeWithoutMigration(Target::Field(LINKS, LINK)));
+    let to = |link| linked(&[(F, field(INT))], &[], link);
+    assert_eq!(compare(&to(TO_ROW), &to(TO_LINKS), &lock, &lock), refused);
+    assert_eq!(compare(&to(TO_LINKS), &to(TO_ROW), &lock, &lock), refused);
+
+    // One row type of two relations without fields does not say whose row a
+    // reference names. Only while both keep one type does it fit either.
+    let twins = |first: &[(FieldId, FieldType)], second: TypeId| {
+        let mut p = linked(
+            &[(F, field(INT))],
+            &[TypeDef::Unit, TypeDef::Unit],
+            TypeId(8),
+        );
+        p.types.push(TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ADDED },
+        });
+        declare(&mut p, RelationId(12), ADDED, first);
+        declare(
+            &mut p,
+            RelationId(13),
+            second,
+            if second == ADDED { first } else { &[] },
+        );
+        p
+    };
+    let own = [
+        (12, LockScope::Relation, Some("first")),
+        (13, LockScope::Relation, Some("second")),
+    ];
+    let before = links(&own);
+    let after = links(&[
+        own[0],
+        own[1],
+        (14, LockScope::Fields(RelationId(12)), Some("h")),
+    ]);
+    let same = twins(&[], ADDED);
+    assert!(compare(&same, &same, &before, &before).is_ok());
+    let split = twins(&[(FieldId(14), optional(BOOL))], TypeId(7));
+    assert_eq!(compare(&same, &split, &before, &after), refused);
+}
+
+#[test]
+fn another_pattern_still_compares_the_rows_that_an_export_refers_to() {
+    // The verb takes a reference to a row of `R`.
+    let to_row = |rows: &[(FieldId, FieldType)]| {
+        let mut p = provider(&[(F, field(INT))], INT);
+        stored(&mut p, rows);
+        let to_row = TypeId(p.types.len() as u32);
+        p.types.push(TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ROW },
+        });
+        let argument = p.handlers[&HANDLER].argument_row_type;
+        p.types[argument.0 as usize] = TypeDef::Row {
+            fields: [(F, field(to_row))].into(),
+        };
+        p
+    };
+    let rows = [(F, field(INT)), (G, field(BOOL))];
+    let a = to_row(&rows);
+    let b = to_row(&[rows[0].clone(), rows[1].clone(), (LINK, optional(INT))]);
+    let (current, candidate) = (verify_plan(&a).unwrap(), verify_plan(&b).unwrap());
+    let contract = ConsumerContract {
+        consumer: CONSUMER,
+        bound: &current,
+        verbs: [VERB].into(),
+        views: Default::default(),
+        read: Default::default(),
+        queries: Default::default(),
+    };
+    assert!(contract.accepts(&current));
+    assert!(!contract.accepts(&candidate));
 }
 
 #[test]

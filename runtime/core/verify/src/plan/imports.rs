@@ -148,14 +148,16 @@ fn compatible(
     imported: &ExecutablePlan,
     remote: TypeId,
 ) -> Check<bool> {
-    let mut seen = TypePairs::new();
-    compatible_unless(&mut seen, budget, plan, local, imported, remote)
+    let (mut seen, kept) = (TypePairs::new(), TypePairs::new());
+    compatible_unless(&mut seen, &kept, budget, plan, local, imported, remote)
 }
 
 /// Compares two types, apart from the pairs in `accepted`. The pairs it
-/// compares are added there, also when it does not accept them all.
+/// compares are added there, also when it does not accept them all. References
+/// to the two row types of a pair in `kept` match whatever the rows hold.
 pub(super) fn compatible_unless(
     accepted: &mut TypePairs,
+    kept: &TypePairs,
     budget: &schema::Budget,
     plan: &ExecutablePlan,
     local: TypeId,
@@ -187,7 +189,7 @@ pub(super) fn compatible_unless(
             .types
             .get(remote.0 as usize)
             .ok_or(UnknownType(remote))?;
-        if !shape(budget, plan, local, imported, remote, &mut pairs)? {
+        if !shape(kept, budget, plan, local, imported, remote, &mut pairs)? {
             return Ok(false);
         }
     }
@@ -195,6 +197,7 @@ pub(super) fn compatible_unless(
 }
 
 fn shape(
+    kept: &TypePairs,
     budget: &schema::Budget,
     plan: &ExecutablePlan,
     local: &TypeDef,
@@ -241,7 +244,7 @@ fn shape(
             return Ok(fields(l, r, pairs));
         }
         (TypeDef::Reference { kind: l }, TypeDef::Reference { kind: r }) => {
-            return reference(budget, plan, l, imported, r, pairs);
+            return reference(kept, budget, plan, l, imported, r, pairs);
         }
         // Effect-vector provenance is local to the sink that produced it.
         (
@@ -273,6 +276,7 @@ fn fields<K: Ord>(
 }
 
 fn reference(
+    kept: &TypePairs,
     budget: &schema::Budget,
     plan: &ExecutablePlan,
     local: &RefKind,
@@ -281,6 +285,8 @@ fn reference(
     pairs: &mut Vec<(TypeId, TypeId)>,
 ) -> Check<bool> {
     match (local, remote) {
+        (RefKind::RowRef { row_type: l }, RefKind::RowRef { row_type: r })
+            if kept.get(&(*l, *r)).is_some() => {}
         (RefKind::RowRef { row_type: l }, RefKind::RowRef { row_type: r })
         | (RefKind::Collection { row_type: l }, RefKind::Collection { row_type: r })
         | (RefKind::Output { row_type: l }, RefKind::Output { row_type: r })
@@ -793,6 +799,56 @@ impl PlanSchema<'_> {
             local,
             provider.plan,
             remote,
+        )
+        .unwrap_or(false)
+    }
+}
+
+/// Compares the types of stored fields between two versions of one pattern.
+///
+/// A stored reference names a row and holds nothing of it (DATA-1), so it stays
+/// good while its relation's rows have the type that the new field refers to.
+/// What may change in those rows is decided where their relation is compared.
+pub(crate) struct StoredTypes<'a> {
+    old: &'a PlanSchema<'a>,
+    new: &'a PlanSchema<'a>,
+    /// Each old row type with the new one of the same relations.
+    kept: TypePairs,
+}
+
+impl<'a> StoredTypes<'a> {
+    /// A relation keeps its number through a change of its name or its fields
+    /// (LIFE-2), so the number says which row types belong together. A row type
+    /// is left out where one of its relations is gone, or where the new version
+    /// gives them different types.
+    pub fn new(old: &'a PlanSchema<'a>, new: &'a PlanSchema<'a>) -> Self {
+        let mut rows = std::collections::BTreeMap::new();
+        for (id, relation) in &old.plan.relations {
+            let next = new.plan.relations.get(id).map(|r| r.row_type);
+            let kept = rows.entry(relation.row_type).or_insert(next);
+            if *kept != next {
+                *kept = None;
+            }
+        }
+        let mut kept = TypePairs::new();
+        for (before, after) in rows {
+            if let Some(after) = after {
+                kept.insert((before, after), true);
+            }
+        }
+        Self { old, new, kept }
+    }
+
+    /// Checks that a value stored in a field of type `before` can be read as `after`.
+    pub fn accepts(&self, before: TypeId, after: TypeId) -> bool {
+        compatible_unless(
+            &mut TypePairs::new(),
+            &self.kept,
+            &schema::Budget::default(),
+            self.old.plan,
+            before,
+            self.new.plan,
+            after,
         )
         .unwrap_or(false)
     }
