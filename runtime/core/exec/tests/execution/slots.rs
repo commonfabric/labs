@@ -1710,7 +1710,7 @@ fn check_nested_expiry(selection: Selection, first: First) {
                 .any(|c| matches!(c, Command::Minimum { text: None, .. }))
         );
     }
-    assert!(core.submit(click(nested), 3000.).is_err());
+    assert_gone(&mut core, nested, 3000.);
     assert!(core.tick_composed(4000.).unwrap().children.is_empty());
 }
 
