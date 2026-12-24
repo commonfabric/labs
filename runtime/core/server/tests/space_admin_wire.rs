@@ -2427,10 +2427,14 @@ export const Page = pattern((s: PatternState<State>) => ({
                 assert!(contains_value(&first.rows, hidden), "{case}");
                 limited = socket;
             }
+            // A session can call a root only after it asked for it itself. It asks
+            // before the first call, whose changes come on the same connection.
+            let mut calls = vec![];
             for name in ["sign", "need"] {
-                // A session can call a root only after it asked for it itself.
-                let call = unit_event(&mut limited, app, name, nonce).await;
+                calls.push((name, unit_event(&mut limited, app, name, nonce).await));
                 nonce += 1;
+            }
+            for (name, call) in calls {
                 let reply = invoke(&mut limited, call).await;
                 if name == "need" {
                     assert_wish_refused(&reply, "profile");
