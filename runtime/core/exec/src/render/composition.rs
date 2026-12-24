@@ -589,9 +589,13 @@ impl Frame<'_> {
             for (id, datum) in inputs.iter_mut() {
                 let input = plan.inputs.get(id).ok_or(Refusal::InvalidInput)?;
                 *datum = crate::eval::with_presence(plan, input.ty, datum.clone());
-                crate::eval::types::check(plan, input.ty, datum).inspect_err(|_| {
-                    cfc::Cause::ChildInput.refused();
-                })?;
+                // The child goes on without what its viewer may not read, which can
+                // be one field of a record.
+                crate::eval::types::check_bound(plan, input.ty, datum, None, true).inspect_err(
+                    |_| {
+                        cfc::Cause::ChildInput.refused();
+                    },
+                )?;
                 if world.inputs.contains_key(id) {
                     world.to_mut().inputs.remove(id);
                 }

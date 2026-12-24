@@ -490,6 +490,9 @@ const Card = pattern((s: PatternState<{ name: string; price: string; TAKES }>) =
     <em>{s.name}</em><i title={s.price}>{s.price}</i><b>{s.price === "ninety" ? "low" : "high"}</b>
   </section>,
 }));
+const Label = pattern((s: PatternState<{ item: Item }>) => ({
+  [UI]: <h3 title={s.item.price}>{s.item.name}: {s.item.price}</h3>,
+}));
 export default pattern((s: PatternState<State>) => ({
   [UI]: <main>
     <button onClick={add(s)}>Add</button>
@@ -499,6 +502,7 @@ export default pattern((s: PatternState<State>) => ({
       <span>{item.name}</span><code title={item.price}>{item.price}</code>
       {isRefused(item.price) && <strong>Ask the owner</strong>}
       <Card name={`Dear ${item.name}`} price={item.price} GIVES />
+      <Label item={item} />
     </li>)}</ul>
   </main>,
 }));"#
@@ -518,6 +522,7 @@ export default pattern((s: PatternState<State>) => ({
                 assert_eq!(view.one("span").text, "Pear", "{takes}");
                 assert_eq!(view.one("em").text, "Dear Pear", "{takes}");
                 assert_eq!(texts(view, "b"), [size], "{takes}");
+                assert_eq!(view.one("h3").text, format!("Pear: {shown}"), "{takes}");
                 for tag in ["code", "i"] {
                     let place = view.one(tag);
                     assert_eq!(place.text, shown, "{takes}");
