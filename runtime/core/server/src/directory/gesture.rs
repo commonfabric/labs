@@ -22,6 +22,7 @@ use commonfabric_core_kernel::{
     },
 };
 use serde::Deserialize;
+use std::collections::BTreeSet;
 
 /// The kind of program that checks a press, as the origin of its command.
 const COMMAND_KERNEL: &str = "commonfabric-server";
@@ -217,6 +218,19 @@ impl super::CreationPolicy {
     /// Whether an exported verb needs a gesture for a deployment surface.
     pub(super) fn reviews(&self, plan: PlanHash, verb: VerbId) -> bool {
         self.surface(plan, verb.0, None).is_some()
+    }
+
+    /// The exported verbs for which the deployment configured a surface. The
+    /// decisions on agent proposals, which `reviews` includes, are not in it.
+    pub(super) fn reviewed_verbs(&self) -> BTreeSet<(PlanHash, VerbId)> {
+        let verbs = self.reviewed_actions.iter();
+        let verbs = verbs.filter(|surface| surface.kind == SurfaceKind::Verb);
+        verbs
+            .filter_map(|surface| {
+                let plan = crate::auth::decode_hex(&surface.plan)?;
+                Some((PlanHash(plan), VerbId(surface.verb)))
+            })
+            .collect()
     }
 
     /// Applies the same policy at challenge and commit. A configured binding

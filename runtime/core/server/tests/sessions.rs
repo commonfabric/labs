@@ -272,6 +272,7 @@ async fn subscribe(
         held_plan_hashes: vec![],
         positions: held.map(|p| p.1),
         include_changes: false,
+        session_values: vec![],
     })
     .encode()
     .unwrap();
