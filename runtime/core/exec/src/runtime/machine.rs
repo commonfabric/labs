@@ -719,8 +719,8 @@ impl<'p> Machine<'p, '_, '_> {
     ) -> Step<Vec<Datum>> {
         let mut waits = None;
         let values = try_map(ids, |&id| {
-            read(self, id).or_else(|failure| {
-                waits = Some(failure.waiting()?);
+            read(self, id).or_else(|failure| -> Step<Datum> {
+                waits.get_or_insert(failure.waiting()?);
                 Ok(Datum::new(Value::Undefined, self.labels.public()))
             })
         })?;
