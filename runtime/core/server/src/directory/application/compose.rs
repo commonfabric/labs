@@ -4313,7 +4313,8 @@ export const Page=pattern((s:PatternState<State>)=>({
                     let ServerMessage::Frame(frame) = socket::receive(&mut reader).await else {
                         panic!("Expected the outcome")
                     };
-                    title |= holds(&frame, &text("After"));
+                    // Only a frame after the space is free shows that the title follows.
+                    title |= answers > 0 && holds(&frame, &text("After"));
                     if !frame.replies.is_empty() {
                         break frame;
                     }
