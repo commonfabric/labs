@@ -10015,10 +10015,10 @@ export const Page = pattern((s:PatternState<State>)=>({title:s.title,renamed:s.r
 "#;
 
 // IDENT-17, IDENT-24. A session with a bound that the readers of a space do not meet is
-// sent nothing of that space as itself. A page then shows a card of the space only if
-// the session reads for somebody, and it does not show the role that the session's own
-// person has there. The card is in the space of the page or in another one, and the
-// page reads it for the first time or has read it before.
+// sent nothing of that space, also where it reads for somebody. A page then shows
+// neither a card of the space nor the role that the session's own person has there. The
+// card is in the space of the page or in another one, and the page reads it for the
+// first time or has read it before.
 #[tokio::test]
 async fn a_page_does_not_show_a_role_beyond_the_bound_of_its_session() {
     let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
@@ -10065,14 +10065,19 @@ async fn a_page_does_not_show_a_role_beyond_the_bound_of_its_session() {
     let mut seen = vec![];
     for again in [false, true] {
         for (name, app, page) in &pages {
+            let view = page.views.active["entry#Page.[UI]"];
             if again {
                 // A change of the page makes it read its card again.
                 let event = unit_event(&mut owner, *app, "copy", n).await;
                 n += 1;
                 let reply = invoke(&mut owner, event).await;
                 assert!(matches!(reply.outcomes[0].kind, Outcome::Committed { .. }));
+                for tab in &mut tabs {
+                    let close = UnsubscribeMessage { sub_id: view };
+                    let close = ClientMessage::Unsubscribe(close).encode().unwrap();
+                    tab.send(Message::Binary(close.into())).await.unwrap();
+                }
             }
-            let view = page.views.active["entry#Page.[UI]"];
             let mut shown = vec![];
             for tab in &mut tabs {
                 let mut reply = open_view(tab, subscription(app.0, app.1, view)).await;
@@ -10099,15 +10104,14 @@ async fn a_page_does_not_show_a_role_beyond_the_bound_of_its_session() {
         }
     }
     // A session without a bound, with a bound that the space of the page meets, and
-    // with one that no space meets. The last three also read for the owner.
-    let near =
-        "first+reader | first+reader | NotFound | first+reader | first+reader | first+no role";
-    let other =
-        "first+reader | withheld+no role | NotFound | first+reader | first+no role | first+no role";
+    // with one that no space meets. The last three also read for the owner, and the
+    // bound of the session holds for that too.
+    let near = "first+reader | first+reader | NotFound";
+    let other = "first+reader | withheld+no role | NotFound";
     let expected: Vec<_> = [("near", near), ("other space", other)]
         .into_iter()
         .flat_map(|(name, row)| {
-            [false, true].map(|editing| format!("{name}, editor {editing}: {row}"))
+            [false, true].map(|editing| format!("{name}, editor {editing}: {row} | {row}"))
         })
         .collect();
     assert_eq!(seen, [expected.clone(), expected].concat());
