@@ -2,7 +2,7 @@
 //! changed the fields of a list. All instances keep that list in one table,
 //! and the table has the fields of the installed plan.
 
-use super::instance_bindings::{instance, pattern, until};
+use super::instance_bindings::{describe_app, instance, pattern, until};
 use super::*;
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::{identity::Id, plan::RelationId};
@@ -442,20 +442,19 @@ async fn only_an_open_page_learns_which_field_an_older_instance_does_not_keep() 
     let mut older = Older::new(&noted_earlier()).await;
     let grant = SpaceVerb::Grant(person(2), Role::Sender);
     commit(&mut older.owner, older.target, 240, grant).await;
-    let view = older.lock.views.active["entry#Card.[UI]"];
+    let lines = older.lock.views.active["entry#Card.lines"];
     let card = older.card;
     older.save(noted_later()).await;
 
-    let open_card = |socket| {
-        let (space, instance) = (card.0.to_vec(), card.1.to_vec());
-        socket::subscription(socket, space, instance, false, view)
-    };
+    let described = describe_app(&mut older.owner, card).await;
+    let mut exports = described.exports.iter();
+    let ui = exports.find(|export| export.name == "[UI]").unwrap().id;
 
     let mut sender = older.server.connect(2).await;
     let sent = unit_event(&mut sender, card, "send", 70).await;
     assert_eq!(not_kept(&mut sender, sent).await, []);
 
-    // An agent of this person, and a page of the person with a limited scope.
+    // An agent of the owner, and a browser of the owner with a limited scope.
     let scope = Scope {
         role: Ceiling::Writer,
         ..Scope::ALL
@@ -477,21 +476,23 @@ async fn only_an_open_page_learns_which_field_an_older_instance_does_not_keep() 
     ] {
         let base = vec!["base".into()];
         let addr = older.server.addr;
-        let (socket, control, _) =
+        let (mut socket, control, _) =
             open_enrolled(addr, n, socket::browser(), chain, scope, vec![], base, None).await;
         assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
-        let (mut socket, _) = open_card(socket).await;
+        // Such a session can watch the lines of the card, but not its page.
+        subscribe(&mut socket, card, lines).await;
         let fill = unit_event(&mut older.owner, card, "fill", nonce).await;
         let reply = not_kept(&mut socket, fill).await;
         assert_eq!(reply, [NotKept::Unnamed], "{n}");
     }
 
-    // The same person gets the name as soon as the page shows the card.
+    // The person gets the name as soon as their browser shows the card.
     let url = format!("ws://{}/ws", older.server.addr);
     let mut page = socket::authenticate_url(url, 1).await;
     let fill = unit_event(&mut older.owner, card, "fill", 80).await;
     assert_eq!(not_kept(&mut page, fill).await, [NotKept::Unnamed]);
-    let (mut page, _) = open_card(page).await;
+    let (space, instance) = (card.0.to_vec(), card.1.to_vec());
+    let (mut page, _) = socket::subscription(page, space, instance, false, ui).await;
     let named = [NotKept::Named("note".into())];
     for (nonce, verb) in [(81, "fill"), (82, "send")] {
         let event = unit_event(&mut older.owner, card, verb, nonce).await;
