@@ -579,8 +579,6 @@ pub(crate) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u
 #[cfg(test)]
 thread_local! {
     /// The rows that this thread decoded from the image of a space.
-    /// TEMPORARY: decode every row first, as main does.
-    pub(crate) static OLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -966,7 +964,7 @@ impl Execution<'_> {
         let belongs = |key: RelationKey,
                        row: &commonfabric_core_store::image::Row,
                        field: &selected::Field<'_>| {
-            selected.has(key.relation, &owns, row, field)
+            selected.has(key.relation, owns, row, field)
         };
         // The rows of a relation that `wanted` selects. The relation also has the
         // rows of every other instance of the pattern in this space, which are
@@ -1047,15 +1045,6 @@ impl Execution<'_> {
                 || commonfabric_core_store::binding::Error::Format("Unreadable directory row");
             let mut rows = Vec::new();
             for slot in source.slots() {
-                #[cfg(test)]
-                if OLD.get() {
-                    DECODED.set(DECODED.get() + 1);
-                    let row = source.unindexed_row(slot).ok_or_else(unreadable)?;
-                    if wanted(&row, &|id| row.fields.get(&id).cloned()) {
-                        rows.push(row);
-                    }
-                    continue;
-                }
                 let header = source.row_header(slot).ok_or_else(unreadable)?;
                 if wanted(&header, &|id| source.field(slot, id)) {
                     #[cfg(test)]
