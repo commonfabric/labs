@@ -996,7 +996,11 @@ impl Read<'_> {
                     worlds,
                     applied: &mut applied,
                     places: mounts::Places {
-                        names_parts: true,
+                        names_parts: self
+                            .roots
+                            .sessions
+                            .get(&self.actor.id)
+                            .is_none_or(|verified| verified.failed_parts),
                         ..Default::default()
                     },
                 };

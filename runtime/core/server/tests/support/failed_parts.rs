@@ -113,27 +113,30 @@ async fn an_older_browser_gets_an_empty_place_for_a_part_that_cannot_be_drawn() 
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, space) = setup(&server).await;
     let lock = save_with(&mut owner, space, &page("", ADDED), 1, lineage(1)).await;
-    let app = instance(&mut owner, space, &lock, 2, &[]).await;
     // The part needs more than its limit until somebody writes the text.
     let content = r#"{`length ${"x".repeat(s.text==="empty" ? 20000000 : 4).length}`}"#;
     let part = adder("{text:string;secret:string}", content);
-    let saved = save_with(&mut owner, space, &part, 3, lineage(3)).await;
-    let bound = [("page", address(&server, app))];
-    let part = instance(&mut owner, space, &saved, 4, &bound).await;
-    call(&mut owner, part, "add", 5, text("name", "part")).await;
-
-    let mut tabs = vec![];
-    for (features, named) in [(vec!["base"], 0), (vec!["base", "failed-parts"], 1)] {
-        let (tab, first) = Tab::open_as(&server, &features, "page", app, &lock).await;
-        assert_eq!(times(&first, "page empty"), 1, "{features:?}");
-        assert_eq!(times(&first, "length "), 0, "{features:?}");
-        assert_eq!(times(&first, UNAVAILABLE), named, "{features:?}");
-        tabs.push((features, tab));
-    }
-    call(&mut owner, app, "write", 6, text("text", "written")).await;
-    for (features, mut tab) in tabs {
-        let page = format!("{features:?}");
-        tab.follow(&page, vec!["page written", "length 4"]).await;
+    let saved = save_with(&mut owner, space, &part, 2, lineage(2)).await;
+    // The queue draws the first instance of a pattern, and the directory draws
+    // the others.
+    for (n, route) in [(10, "queue"), (20, "directory")] {
+        let app = instance(&mut owner, space, &lock, n, &[]).await;
+        let bound = [("page", address(&server, app))];
+        let part = instance(&mut owner, space, &saved, n + 1, &bound).await;
+        call(&mut owner, part, "add", n + 2, text("name", "part")).await;
+        let mut tabs = vec![];
+        for (features, named) in [(vec!["base"], 0), (vec!["base", "failed-parts"], 1)] {
+            let title = format!("{route} {features:?}");
+            let (tab, first) = Tab::open_as(&server, &features, &title, app, &lock).await;
+            assert_eq!(times(&first, "page empty"), 1, "{title}");
+            assert_eq!(times(&first, "length "), 0, "{title}");
+            assert_eq!(times(&first, UNAVAILABLE), named, "{title}");
+            tabs.push((title, tab));
+        }
+        call(&mut owner, app, "write", n + 3, text("text", "written")).await;
+        for (title, mut tab) in tabs {
+            tab.follow(&title, vec!["page written", "length 4"]).await;
+        }
     }
     server.stop().await;
 }
