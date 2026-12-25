@@ -2128,12 +2128,17 @@ impl<'a> Lower<'a, '_> {
     ) -> Result<Value> {
         let condition = self.truthy(f, condition)?;
         let joined = self.graph.checked(&f.file, span)?.clone();
-        let mut optional = if declared.is_some() {
-            declared
-        } else if matches!(joined, Ty::Optional(_) | Ty::Nullable(_)) {
-            Some(self.scalar(&joined)?)
-        } else {
-            None
+        let absent = matches!(joined, Ty::Optional(_) | Ty::Nullable(_));
+        // The checked type cannot always say which list a row is from, but the row that
+        // a branch gives does.
+        let unlinked = declared.is_none() && absent && self.unlinked_row(&joined);
+        let plain = (declared.is_none() && absent).then(|| self.scalar(&joined));
+        let mut optional = match &plain {
+            Some(Ok(ty)) => Some(*ty),
+            // A row that a branch gives has a type even if a record cannot have it.
+            Some(Err(_)) if unlinked => None,
+            Some(Err(error)) => return Err(error.clone()),
+            None => declared,
         };
         let evaluate = |this: &mut Self,
                         index: usize,
@@ -2203,9 +2208,6 @@ impl<'a> Lower<'a, '_> {
             };
             Ok(value)
         };
-        // The checked type cannot always say which list a row is from, but the row that
-        // a branch gives does.
-        let unlinked = declared.is_none() && optional.is_some() && self.unlinked_row(&joined);
         let is_empty = |e: &Expression| match e.get_inner_expression() {
             Expression::ArrayExpression(a) => a.elements.is_empty(),
             Expression::NullLiteral(_) => unlinked,
@@ -2213,11 +2215,38 @@ impl<'a> Lower<'a, '_> {
         };
         let first = usize::from(is_empty(branches[0]));
         let (mut frame, value) = evaluate(self, first, optional, None)?;
-        if unlinked && let Some(row) = self.row_reference(value.ty) {
-            optional = Some(self.with_absence(&joined, row));
+        let mut second = None;
+        if unlinked {
+            let mut row = self.row_reference(value.ty);
+            if row.is_none() && self.only_null(value.ty) {
+                let (frame, value) = evaluate(self, 1 - first, optional, None)?;
+                row = self.row_reference(value.ty);
+                second = Some((frame, value));
+            }
+            optional = match (row, plain) {
+                (Some(row), _) => Some(self.with_absence(&joined, row)),
+                (None, Some(plain)) => Some(plain?),
+                (None, None) => None,
+            };
         }
         let value = fit(self, first, &mut frame, value, optional)?;
-        let (mut other, last) = evaluate(self, 1 - first, optional, Some(value.ty))?;
+        let (mut other, last) = match second {
+            Some(second) => second,
+            None => evaluate(self, 1 - first, optional, Some(value.ty))?,
+        };
+        if declared.is_none()
+            && let (Some(one), Some(two)) =
+                (self.row_reference(value.ty), self.row_reference(last.ty))
+            && one != two
+        {
+            return Err(self.graph.error(
+                &f.file,
+                span,
+                "PLAN-61",
+                "The branches give rows of two lists. In each branch, make a record of the \
+                 fields that you need.",
+            ));
+        }
         let last = fit(self, 1 - first, &mut other, last, optional)?;
         let ((mut yes, mut a), (mut no, mut b)) = match first {
             0 => ((frame, value), (other, last)),

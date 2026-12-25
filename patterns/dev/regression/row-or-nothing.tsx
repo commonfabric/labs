@@ -11,7 +11,7 @@ import {
 
 interface Task {
   title: string;
-  done: boolean;
+  done: Default<boolean, false>;
 }
 
 type State = {

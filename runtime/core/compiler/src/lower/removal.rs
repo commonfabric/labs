@@ -189,6 +189,20 @@ impl Lower<'_, '_> {
         }
     }
 
+    /// The type of an expression at `span` that gives `row` or nothing.
+    pub(super) fn row_or_nothing(
+        &mut self,
+        f: &Frame,
+        span: Span,
+        row: Option<TypeId>,
+    ) -> Result<TypeId> {
+        let checked = self.graph.checked(&f.file, span)?.clone();
+        match row {
+            Some(row) if self.unlinked_row(&checked) => Ok(self.with_absence(&checked, row)),
+            _ => self.scalar(&checked),
+        }
+    }
+
     pub(super) fn row_place(&self, f: &Frame, e: &Expression) -> Option<RowPlace> {
         Some(match self.binding(f, e)? {
             Binding::Local(value) => RowPlace::Value(value.id),
