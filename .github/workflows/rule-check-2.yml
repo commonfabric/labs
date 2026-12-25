@@ -1,0 +1,44 @@
+# Runs the test of labs#11510 with and without the change. This file is on a branch of its own and is not for main.
+name: Rule check both orders
+
+on:
+  push:
+    branches: [claude/measure-browser-start]
+    paths: [.github/workflows/rule-check-2.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: both orders
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: 📥 Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: a5875a8c100ac93043073285a4d5fbb02a6d48d8
+          persist-credentials: false
+      - name: ♻️ Restore the runtime's Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: lanes
+          cache-bin: "false"
+          save-if: "false"
+      - name: 🦕 Set up Deno
+        uses: ./.github/actions/deno-setup
+      - name: 🧪 Run
+        working-directory: runtime/core
+        run: |
+          f=server/src/directory/application/event/issues.rs
+          t() { cargo test --locked -q -p commonfabric-core-server --lib -- the_load_check_allows > out 2>&1 && echo "CASE $1 passed" || { echo "CASE $1 failed"; grep -a "^error\|panicked\|left:\|right:\|CF_CHECK\|test result" out | cut -c1-300; }; }
+          t change
+          cp $f keep
+          sed -i 's/if !waited \&\& !waits() {/if !waited {/' $f; cmp -s $f keep && exit 1; t first-only
+          cp keep $f; sed -i 's/if !waited \&\& !waits() {/if !waits() {/' $f; t second-only
+          cp keep $f
+          for t in the_load_check_allows rules_of_two_spaces_that_read_each_other_stop a_rule_runs_for_a_write_that_was_staged_before_its_edge a_rule_that_waited a_change_is_settled; do
+            for i in $(seq 25); do CF_CHECK_LOADS=1 cargo test --locked -q -p commonfabric-core-server --lib -- $t > out 2>&1 && echo "REPEAT $t passed" || { echo "REPEAT $t failed"; grep -a "panicked\|left:\|right:\|CF_CHECK" out | cut -c1-300; }; done
+          done | sort | uniq -c
