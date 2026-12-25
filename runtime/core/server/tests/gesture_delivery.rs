@@ -5665,3 +5665,109 @@ export default pattern((s: PatternState<State>) => ({
     assert_eq!(texts(app.view(1), "p"), shown);
     app.shutdown().await;
 }
+
+/// A field of the tab names a row that another tab removed, one that only
+/// another person may read, or one that never existed. A press with such a field
+/// goes on, and all three give the same answer (DATA-15).
+#[tokio::test]
+async fn a_press_goes_on_with_a_field_of_the_tab_that_names_no_row() {
+    let source = r#"
+import { type Default, handler, isUnavailable, pattern, type PatternState, type PerSession, type PerUser, UI } from "@commonfabric/pattern-language";
+interface Row { name: string }
+interface State {
+  rows: PerUser<Default<Row[], []>>;
+  report: Default<string, "">;
+  chosen?: PerSession<FIELD>;
+}
+const add = handler<void, State>((_, s) => { s.rows.push({ name: "row" }); });
+const choose = handler<{ row: Row }, State>(({ row }, s) => {
+  s.chosen = VALUE;
+  s.report = s.chosen === undefined ? "none" : "chosen";
+});
+const report = handler<void, State>((_, s) => {
+  s.report = READ;
+});
+const remove = handler<void, State>((_, s) => {
+  const row = s.rows.at(0);
+  if (row !== undefined) s.rows.remove(row);
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button><button onClick={remove(s)}>Remove</button>
+  <button onClick={report(s)}>Report</button><p>{s.report}</p>
+  {s.rows.map((row) => <div><button onClick={() => choose(s)({ row })}>Choose</button></div>)}
+</main> }));"#;
+    /// Presses "Report" and returns what the page states of the tab.
+    async fn stated(app: &mut Harness, viewer: usize) -> Vec<u8> {
+        let press = app.submit(viewer, click("Report"));
+        let values = press.event.as_ref().unwrap().session_values.clone();
+        app.settle(press).await;
+        values
+    }
+    let mut seen = vec![];
+    for (kind, field, value, read) in [
+        ("optional", "Row", "row", "s.chosen?.name ?? \"none\""),
+        (
+            "required",
+            "{ row: Row }",
+            "{ row }",
+            "s.chosen === undefined ? \"none\" : isUnavailable(s.chosen.row.name) ? \"gone\" : s.chosen.row.name",
+        ),
+    ] {
+        let source = source
+            .replace("FIELD", field)
+            .replace("VALUE", value)
+            .replace("READ", read);
+        let mut app = Harness::install(compile(&source), &[1, 1, 2]).await;
+        for viewer in [1, 1, 1, 1, 2] {
+            app.fire(viewer, click("Add")).await;
+        }
+        let mut values = vec![];
+        for row in 0..4 {
+            app.fire(0, click("Choose").nth(row)).await;
+            values.push(stated(&mut app, 0).await);
+        }
+        app.fire(2, click("Choose")).await;
+        let theirs = stated(&mut app, 2).await;
+        let removed = values[0].clone();
+        assert_eq!(removed.len(), theirs.len());
+        // The four values differ only in the identifiers of their rows.
+        let with = |id: &dyn Fn(usize) -> u8| -> Vec<u8> {
+            let same = |at: usize| values.iter().all(|value| value[at] == removed[at]);
+            (0..removed.len())
+                .map(|at| if same(at) { removed[at] } else { id(at) })
+                .collect()
+        };
+        let hidden = with(&|at| theirs[at]);
+        let never = with(&|at| removed[at] ^ 0x55);
+        app.fire(1, click("Remove")).await;
+        for (case, stated) in [
+            ("removed", &removed),
+            ("hidden", &hidden),
+            ("never", &never),
+        ] {
+            for name in ["Report", "Choose"] {
+                let mut press = app.submit(0, click(name).nth(0));
+                press.event.as_mut().unwrap().session_values = stated.clone();
+                let outcome = match app.settle(press).await.outcome {
+                    Some(Outcome::Committed { .. }) => "committed".to_string(),
+                    other => format!("{other:?}"),
+                };
+                let shown = app.view(1).one("p").text.clone();
+                seen.push((kind, case, name, outcome, shown));
+            }
+        }
+        app.shutdown().await;
+    }
+    for (kind, _, name, outcome, shown) in &seen {
+        let expected = match (*kind, *name) {
+            (_, "Choose") => "chosen",
+            ("optional", _) => "none",
+            _ => "gone",
+        };
+        assert_eq!(
+            (outcome.as_str(), shown.as_str()),
+            ("committed", expected),
+            "{seen:#?}"
+        );
+    }
+}
