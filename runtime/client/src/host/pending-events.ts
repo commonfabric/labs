@@ -914,13 +914,14 @@ export class PendingEventsStore {
     const { ids, unsent } = this.#queue.recoveryIds(this.#restored, !!query);
     this.#queue.resend();
     const later = new Map<string, number>();
+    // When each space that cannot answer is asked again.
+    const closed = new Map<string, number>();
     const check = async (ids: string[]) => {
-      const closed = new Map<string, number>();
       for (const id of ids) {
         if (epoch !== this.#epoch) return;
         const space = this.#queue.spaceFor(id);
         const opens = space === undefined ? undefined : closed.get(space);
-        if (opens !== undefined && !unsent.has(id)) {
+        if (opens !== undefined && opens > Date.now() && !unsent.has(id)) {
           later.set(id, opens);
           continue;
         }

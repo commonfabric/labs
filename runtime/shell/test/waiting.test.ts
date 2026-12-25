@@ -127,7 +127,7 @@ function fixture(obstacle: (space: string) => Obstacle | undefined) {
   };
 }
 
-const home = { name: "Your Home", closed: true };
+const home = { space: "home", name: "Your Home", closed: true };
 
 describe("showWaiting()", () => {
   it("names the closed space and the number of changes after ten seconds", async () => {
@@ -185,7 +185,9 @@ describe("showWaiting()", () => {
   it("has one line for each space and shows nothing without a connection", async () => {
     let connected = true;
     using page = fixture((space) =>
-      connected ? { name: "“" + space + "”", closed: space === "a" } : undefined
+      connected
+        ? { space, name: "“" + space + "”", closed: space === "a" }
+        : undefined
     );
     await page.wait(["a", "1", 1, 0], ["b", "2", 2, 0]);
     await page.time.tickAsync(10_000);
@@ -206,6 +208,23 @@ describe("showWaiting()", () => {
     expect(page.body.children).toEqual([]);
   });
 
+  it("keeps two spaces with the same name apart", async () => {
+    using page = fixture((space) => ({
+      space,
+      name: "“Garden”",
+      closed: true,
+    }));
+    await page.wait(["a", "1", 1, 0], ["b", "2", 2, 0]);
+    await page.time.tickAsync(10_000);
+    await page.time.runMicrotasks();
+    expect(page.body.lines).toEqual([
+      "“Garden” cannot be opened now. 1 change is not saved yet.",
+      "Discard this change",
+      "“Garden” cannot be opened now. 2 changes are not saved yet.",
+      "Discard the oldest change",
+    ]);
+  });
+
   it("removes the notice when the page ends", async () => {
     using page = fixture(() => home);
     await page.wait(["a", "1", 1, 0]);
@@ -221,7 +240,12 @@ describe("askBeforeLeaving()", () => {
   /** A session with one change, which the test sends, answers or pauses. */
   function leaving() {
     const page = new EventTarget();
-    const state = { waiting: true, hasUnsent: true, paused: false, open: true };
+    const state = {
+      waiting: true,
+      hasUnsent: true,
+      paused: false,
+      received: true,
+    };
     const watchers = new Set<() => void>();
     const stop = askBeforeLeaving(
       {
@@ -241,7 +265,7 @@ describe("askBeforeLeaving()", () => {
           };
         },
       },
-      () => state.open,
+      () => state.received,
       page,
     );
     return {
@@ -262,7 +286,8 @@ describe("askBeforeLeaving()", () => {
     expect(asks()).toBe(true);
     // On its way over an open connection. The server runs it in any case.
     expect(asks({ hasUnsent: false })).toBe(false);
-    expect(asks({ open: false })).toBe(true);
+    // The connection is lost, or something on the page still holds the change.
+    expect(asks({ received: false })).toBe(true);
     expect(asks({ waiting: false })).toBe(false);
   });
 
@@ -293,10 +318,12 @@ describe("findObstacle()", () => {
 
   it("names the space of the change while Home is open", async () => {
     expect(await find("shop", ["shop"])).toEqual({
+      space: "shop",
       name: "“The shop”",
       closed: true,
     });
     expect(await find("shop", [])).toEqual({
+      space: "shop",
       name: "“The shop”",
       closed: false,
     });
@@ -316,6 +343,7 @@ describe("resolveOpening()", () => {
     const panel = new FakeElement("main");
     body.append(panel);
     let waits = 0;
+    const stop = new AbortController();
     /** Lets the timers run that start only after an earlier one has ended. */
     const pass = async (ms: number) => {
       for (let left = ms; left > 0; left -= 250) await time.tickAsync(250);
@@ -330,12 +358,15 @@ describe("resolveOpening()", () => {
       },
       "cf://host/space/~root",
       () => waits++,
+      undefined,
+      stop.signal,
     );
     resolved.catch(() => {});
     return {
       pass,
       panel,
       resolved,
+      stop,
       get waits() {
         return waits;
       },
@@ -375,6 +406,15 @@ describe("resolveOpening()", () => {
     await gone.pass(10_000);
     await expect(gone.resolved).rejects.toThrow("Server unavailable");
     expect(gone.waits).toBe(0);
+  });
+
+  it("stops when the page shows something else", async () => {
+    using other = opening(() => ({ kind: "unavailable", retryAfterMs: 250 }));
+    await other.pass(1_000);
+    other.stop.abort();
+    await other.pass(10_000);
+    await expect(other.resolved).rejects.toThrow("Server unavailable");
+    expect([other.waits, other.panel.lines]).toEqual([0, []]);
   });
 
   it("reports a failure that is no delay at once", async () => {

@@ -12,6 +12,9 @@ const KNOWN_MS = 2_000;
 
 /** The space that changes wait for, as a person knows it. */
 export interface Obstacle {
+  /** Its identifier. Two spaces can have the same name. */
+  space: string;
+
   name: string;
 
   /**
@@ -41,8 +44,11 @@ export async function findObstacle(
   spaces: Spaces,
 ): Promise<Obstacle> {
   const closed = await spaces.closed(home);
-  if (closed || space === home) return { name: "Your Home", closed };
+  if (closed || space === home) {
+    return { space: home, name: "Your Home", closed };
+  }
   return {
+    space,
     closed: await spaces.closed(space),
     name: "“" + await spaces.name(space) + "”",
   };
@@ -130,7 +136,7 @@ export function showWaiting(
     for (const { space, first, count, since } of due()) {
       const obstacle = answers.get(space);
       if (!obstacle) continue;
-      const key = waitingText(obstacle, 1);
+      const key = obstacle.space;
       const group = result.get(key);
       if (!group) {
         const oldest = first.clientEventId;
@@ -238,12 +244,13 @@ export function showWaiting(
 
 /**
  * Lets the browser ask a person who leaves the page while it holds a change
- * that the server does not have. The change would be lost with the page. It
- * listens only while changes wait. The returned function ends this.
+ * that the server does not have. The change would be lost with the page.
+ * `received` says whether the server has everything that the session has sent.
+ * It listens only while changes wait. The returned function ends this.
  */
 export function askBeforeLeaving(
   session: Pick<RowSession, "waiting" | "watch" | "hasUnsent" | "paused">,
-  connected: () => boolean,
+  received: () => boolean,
   page: Pick<EventTarget, "addEventListener" | "removeEventListener"> =
     globalThis,
 ) {
@@ -251,7 +258,7 @@ export function askBeforeLeaving(
     // An update of the page stores the changes before it loads the page again,
     // and the session is paused then. The server runs what it has received.
     if (session.paused) return;
-    if (session.hasUnsent || !connected()) event.preventDefault();
+    if (session.hasUnsent || !received()) event.preventDefault();
   }
 
   function update() {

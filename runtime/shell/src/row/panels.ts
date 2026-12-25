@@ -402,6 +402,7 @@ export async function resolveOpening(
   address: string,
   waited: () => void = () => {},
   quietMs = SAY_SO_MS,
+  signal?: AbortSignal,
 ) {
   const lines = [
     element("h2", "This page is not available right now"),
@@ -419,7 +420,9 @@ export async function resolveOpening(
       } catch (error) {
         if (!(error instanceof DirectoryBusy)) throw error;
       }
-      if (!panel.isConnected) throw new Error("Server unavailable");
+      if (!panel.isConnected || signal?.aborted) {
+        throw new Error("Server unavailable");
+      }
       if (said) continue;
       said = true;
       panel.append(...lines);
@@ -428,6 +431,45 @@ export async function resolveOpening(
   } finally {
     for (const line of lines) line.remove();
   }
+}
+
+/** How long a page stays empty before it says that it is loading. */
+const loadingDelay = 500;
+
+/**
+ * Says beside `app` that the page is loading if it is still empty after a short
+ * delay. The notice goes away with the first content, or when it is disposed.
+ * Screen readers announce only what changes in a status line, so the line is
+ * there from the start and gets its text later.
+ */
+export function loadingNotice(app: HTMLElement) {
+  const notice = element("p");
+  notice.setAttribute("role", "status");
+  app.after(notice);
+  const stop = () => {
+    clearTimeout(timer);
+    content.disconnect();
+    notice.remove();
+  };
+  const content = new MutationObserver(() => {
+    // A pattern draws into a theme element that is empty at first.
+    if (app.textContent || app.querySelector(":not(cf-theme)")) stop();
+  });
+  content.observe(app, { childList: true, subtree: true });
+  const timer = setTimeout(() => {
+    notice.textContent = "Loading…";
+  }, loadingDelay);
+  let drawing = false;
+  return {
+    /** Keeps the notice after its disposal until `settled` ends. */
+    keepUntil(settled: Promise<void>) {
+      drawing = true;
+      settled.then(stop, stop);
+    },
+    [Symbol.dispose]() {
+      if (!drawing) stop();
+    },
+  };
 }
 
 /** Mounts a fresh subscription, reusing the same event journal across reconnects. */
@@ -525,6 +567,7 @@ export async function displayPanels(
   if (directoryFirst) page.append(notices, app);
   else page.append(app, notices);
   document.body.replaceChildren(page);
+  using loading = loadingNotice(app);
 
   const connection = await connecting;
   // The page outlives its connection. `reconnected` replaces the driver.
@@ -735,9 +778,17 @@ export async function displayPanels(
   // The list of spaces can come first and wait for Home. The page then
   // already says why nothing opens.
   let waited = false;
-  const opened = resolveOpening(app, driver, address, () => {
-    waited = true;
-  });
+  const opening = new AbortController();
+  const opened = resolveOpening(
+    app,
+    driver,
+    address,
+    () => {
+      waited = true;
+    },
+    undefined,
+    opening.signal,
+  );
   opened.catch(() => {});
   // Home recovery can retire its own engine. On other spaces, a pending
   // join can make an initially missing address accessible.
@@ -746,6 +797,7 @@ export async function displayPanels(
   if (!deferSidebar && !await registrationReady()) return;
   const retry = !deferSidebar && await populateSidebar(false);
   if (state.panel === "members") {
+    opening.abort();
     await membersPanel(app, device, connection, did, directory);
     return;
   }
@@ -801,7 +853,11 @@ export async function displayPanels(
         () => driver,
         address,
         ui,
-        mount,
+        async (...view) => {
+          const mounted = await mount(...view);
+          if (mounted) loading.keepUntil(mounted.whenSettled());
+          return mounted;
+        },
         showTitle,
         historyLink,
         state,
@@ -813,6 +869,7 @@ export async function displayPanels(
         "p",
         "Connection interrupted. Reconnecting…",
       );
+      interruption.className = "row-interruption";
       interruption.setAttribute("role", "status");
       return {
         frame: {

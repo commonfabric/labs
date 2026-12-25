@@ -919,7 +919,10 @@ impl Read<'_> {
                         })
                 })
             {
-                let waits = world.wishes.wait();
+                let wish = counters
+                    .refused_wish
+                    .and_then(|id| plan.inputs.get(&id)?.wish.as_ref());
+                let waits = wish.is_some_and(|wish| world.wishes.waits(wish, &session));
                 return Err(Box::new(roots::WishRefused { waits }));
             }
             if matches!(

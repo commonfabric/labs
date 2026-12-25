@@ -2434,12 +2434,14 @@ impl Shared {
     }
 
     /// How many milliseconds work that reads the Home `id` has to wait, if this
-    /// server cannot read the Home now. A Home that this server does not serve
-    /// counts as missing.
+    /// server cannot read the Home now. A Home that another server has, or that
+    /// was taken away from this one, counts as missing.
     pub(super) fn home_wait(&self, id: SpaceId) -> Option<u32> {
         match self.load_home(id) {
             Ok(()) => self.home_closed_for_ms(id),
-            Err(error) if error.is::<GateRefusal>() => self.returns(id).then_some(GATE_RETRY_MS),
+            Err(error) if error.is::<GateRefusal>() => {
+                (self.returns(id) || !self.has_departed(id)).then_some(GATE_RETRY_MS)
+            }
             // Something else has the Home or its files for a moment.
             Err(_) => Some(MIN_FENCED_RETRY_MS),
         }

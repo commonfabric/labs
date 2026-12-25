@@ -66,15 +66,26 @@ export interface Deployment {
   };
 }
 
-/** Pins one shell startup and refreshes the signed endpoint on reconnect. */
+/**
+ * Pins one shell startup and refreshes the signed endpoint on reconnect.
+ * `sockets` can hold a connection prepared before the description arrived. A
+ * session takes it only once the description's signature is verified, and it
+ * closes where the signature does not hold.
+ */
 export async function browserDeployment(
   base: URL,
   pin?: string,
   initial?: SignedDescription,
+  sockets = new SessionSockets(),
 ): Promise<Deployment> {
-  let endpoint = await directoryEndpoint(base, pin, initial);
+  let endpoint: Awaited<ReturnType<typeof directoryEndpoint>>;
+  try {
+    endpoint = await directoryEndpoint(base, pin, initial);
+  } catch (error) {
+    sockets.close();
+    throw error;
+  }
   const { identity, date, received } = endpoint;
-  let sockets = new SessionSockets();
   let refreshing: Promise<void> | undefined;
   let closed = false;
   let cancelDelay: (() => void) | undefined;
@@ -439,8 +450,17 @@ export class RowSession {
 
   /** Removes a settled invocation from memory and durable storage. */
   settle(outcome: EventOutcome) {
+    const before = this.#receipts.size ? this.pending : [];
     const saved = this.#store.settle(outcome);
     this.#notify(outcome);
+    // With an action that did not commit go the later ones that depend on it.
+    const left = new Set(this.pending.map((action) => action.clientEventId));
+    for (const { clientEventId } of before) {
+      if (clientEventId === outcome.clientEventId) continue;
+      if (left.has(clientEventId)) continue;
+      const reason = { class: "dependency" } as const;
+      this.#notify({ kind: "rejected", clientEventId, reason });
+    }
     this.flush();
     this.#changed();
     return saved;

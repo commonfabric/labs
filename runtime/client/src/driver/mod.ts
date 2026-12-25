@@ -218,6 +218,7 @@ type Uncertain =
 /** A space on a deployment session, with its own verified signing coordinates. */
 export class RowDriver {
   readonly #connection: Connection;
+  #preparing = 0;
   readonly #welcome?: Welcome;
   readonly #space: string;
   readonly #root?: Root;
@@ -751,6 +752,11 @@ export class RowDriver {
     return this.invoke(this.event(handler, args, undefined, options));
   }
 
+  /** Whether an event or a save waits here for the space's key or a plan. */
+  get holdsWrites(): boolean {
+    return this.#preparing > 0;
+  }
+
   /** Returns the full receipt or admission response for this event. */
   invoke(event: EventMessage) {
     return this.#exchange(
@@ -1204,21 +1210,26 @@ export class RowDriver {
     opening = false,
   ): Promise<T> {
     if (request.kind === "event" || request.kind === "save" && !request.check) {
-      const redeem = request.kind === "event" &&
-        request.handler === spaceVerbs.redeem && !request.planHash;
-      if (!this.#spaceKey || redeem && !this.#reservedPlan) {
-        this.#lookup ??= this.#coordinates(
-          redeem && request.kind === "event" ? request.instance : undefined,
-        ).finally(() => this.#lookup = undefined);
-        await this.#lookup;
-      }
-      if (request.kind === "event" && !request.planHash) {
-        const planHash = redeem
-          ? this.#reservedPlan
-          : request.instance === this.#reserved?.instance
-          ? this.#reserved.planHash
-          : (await this.describe(request.instance, request)).planHash;
-        request = { ...request, planHash };
+      this.#preparing++;
+      try {
+        const redeem = request.kind === "event" &&
+          request.handler === spaceVerbs.redeem && !request.planHash;
+        if (!this.#spaceKey || redeem && !this.#reservedPlan) {
+          this.#lookup ??= this.#coordinates(
+            redeem && request.kind === "event" ? request.instance : undefined,
+          ).finally(() => this.#lookup = undefined);
+          await this.#lookup;
+        }
+        if (request.kind === "event" && !request.planHash) {
+          const planHash = redeem
+            ? this.#reservedPlan
+            : request.instance === this.#reserved?.instance
+            ? this.#reserved.planHash
+            : (await this.describe(request.instance, request)).planHash;
+          request = { ...request, planHash };
+        }
+      } finally {
+        this.#preparing--;
       }
     }
     let index = opening ? 0 : this.#transcript.messages.length;

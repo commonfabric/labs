@@ -911,6 +911,22 @@ describe("Compiled-row shell", () => {
     original.close();
   });
 
+  it("answers a call whose action goes with an earlier one", async () => {
+    const { original, peer, events } = run(disk());
+    peer.send = () => true;
+    await original.boot();
+    const first = original.invoke(events[0], "Edit");
+    const later = original.invoke(events[1], "Edit");
+    expect(original.discard("e1")).toBe(2);
+    expect((await first).kind).toBe("rejected");
+    expect(await later).toEqual({
+      kind: "rejected",
+      clientEventId: "e2",
+      reason: { class: "dependency" },
+    });
+    original.close();
+  });
+
   it("gives up one waiting action with those that depend on it, and sends the others", async () => {
     using time = new FakeTime(1000);
     const { original, peer, events } = run(disk());
