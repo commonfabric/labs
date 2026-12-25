@@ -1,7 +1,10 @@
 //! Keeps a list's scan identity through filtering, sorting, windows, search
 //! and the final projection of item holes and event arguments.
 use super::*;
-use crate::{frontend::member_of, lower::search::Ranker};
+use crate::{
+    frontend::member_of,
+    lower::{search::Ranker, sites::path_in},
+};
 mod indexed;
 
 pub(super) struct CollectionRows {
@@ -765,6 +768,28 @@ impl<'a> Lower<'a, '_> {
             e = init;
         }
         e.get_inner_expression()
+    }
+
+    /// The field of the state that `e` stands for, as `s.mine`, or a constant with
+    /// this value.
+    fn state_field(&self, f: &Frame, e: &'a Expression<'a>) -> Option<String> {
+        let source = self.list_initializer(&f.file, e);
+        for e in [e, source] {
+            if let Some(Binding::Field(name)) = self.binding(f, e) {
+                return Some(name);
+            }
+        }
+        // `const { mine } = s` copies the value of the field.
+        let Expression::Identifier(id) = source else {
+            return None;
+        };
+        let (file, symbol) = self.graph.symbol(&f.file, id)?;
+        let from = self.graph.sources[file.as_str()].taken.get(&symbol)?;
+        let Some(Binding::State) = self.binding(f, from.value) else {
+            return None;
+        };
+        let path = path_in(from.pattern, symbol)?;
+        Some(path.strip_prefix('.')?.to_owned())
     }
 
     // Evaluate a captured array and its lookup tables once. Sorting and slicing
@@ -2045,10 +2070,7 @@ impl<'a> Lower<'a, '_> {
         // A direct array member already has a named binding. Feed it to
         // the keyed list so its provider occurrences survive reordering.
         if let Some((object, list)) = member_of(e)
-            && let Some(Binding::Field(name)) = [object, self.list_initializer(&file, object)]
-                .into_iter()
-                .filter_map(|object| self.binding(base, object))
-                .find(|binding| matches!(binding, Binding::Field(_)))
+            && let Some(name) = self.state_field(base, object)
             && let field = (name.clone(), list.to_owned())
             && let Some(&input) = self
                 .projections
