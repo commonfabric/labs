@@ -266,7 +266,8 @@ plan 5 lands first, `exec_core.rs` drops out.
    as change 5 of plan 2 says, on every branch alike. Typed text above its share
    is refused with `limit` before it is sent, because the person who typed it
    may know its size. The server applies the same shares. Avatars and pictures
-   in Markdown need no rule, because the page loads neither from outside.
+   in Markdown need no rule: an avatar is an initial or a stored picture, and a
+   picture in Markdown is drawn as its `alt` text.
    Keep the public-only rule for two properties, each until the change that
    replaces it: the `href` of an outside link (plan 14, change 3), and the
    position and markers of `cf-map` (plan 14, change 4).

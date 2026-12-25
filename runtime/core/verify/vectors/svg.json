@@ -215,20 +215,14 @@
   "href": {
     "accepted": [],
     "refused": [
-      "#a"
+      "#a",
+      "https://example.org/a.svg"
     ]
   },
   "style": {
     "accepted": [],
     "refused": [
       "fill:red"
-    ]
-  },
-  "href": {
-    "accepted": [],
-    "refused": [
-      "https://example.org/a.svg",
-      "#shape"
     ]
   },
   "xlink:href": {
