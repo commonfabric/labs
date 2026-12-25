@@ -416,7 +416,9 @@ workflow. A run's lanes come from two jobs.
   Setup captures the output of most of its commands, so in a lane that stops
   without saying why, the last of these lines names the step it stopped in.
   `apt-get` writes to the job's log directly, so that a stall shows how far it
-  got, and each `apt-get` command is stopped after five minutes.
+  got, and each `apt-get` command is stopped after five minutes. The two
+  commands that install WebKit write there too. Each is stopped after four
+  minutes and runs up to three times.
 - A capability that fails to open costs only the batches needing it. The lane
   says why it did not open, runs every other batch, and fails, with each batch
   it did not run named in its closing summary and raised as an error annotation
@@ -604,10 +606,11 @@ deno task test-gap [--dry-run] [--base <ref>] [--seconds <n>]
 
 A pull request's lanes run the units the change edits, whatever the
 topology maps the change onto, and `DISCRETIONARY_SECONDS` of tests chosen by
-score. A test that imports a changed module is in none of those unless its
-score chose it, so the first run to try it can be the one on the default
-branch. This command runs such tests on a workstation, before the pull
-request exists. `--dry-run` prints what it would run and runs nothing.
+score. A test that imports a changed module, or a Rust test program built from a
+changed crate, is in none of those unless its score chose it, so the first run
+to try it can be the one on the default branch. This command runs such tests on
+a workstation, before the pull request exists. `--dry-run` prints what it would
+run and runs nothing.
 
 It works in three steps.
 
@@ -628,9 +631,21 @@ It works in three steps.
    declares, such as the test files of a member that runs whole or of a
    browser half, every file beside a shell suite's scripts together with the
    module `cf` runs, since a step can source, call or deploy any of them, or
-   the pattern a compatibility gate judges. A unit running no file, such as a
-   repository gate, is reached only by a change touching it; the units its
-   suite maps a change onto are mandatory in the lanes already.
+   the pattern a compatibility gate judges. A Rust test program is reached
+   through its crate as well, by its suite's `stepsFrom`: a crate is one step
+   from a change to a file in its directory, or to a file outside that a string
+   literal of its sources names, such as one it includes or a fixture that a
+   test opens. Every crate that depends on it, or that builds a program of it by
+   name, is one step further out. A file that only test programs are written in
+   reaches those programs alone, and the workspace's manifest, lockfile,
+   toolchain and Cargo configuration reach every crate. Three things are not found: a file whose path a
+   Rust source puts together from smaller parts, other than a directory and what
+   is below it; what a TypeScript file that a Rust test runs or compiles imports
+   in its turn; and what the shell, browser and Deno tests that start `cf` or a
+   server owe to the crates.
+   A unit running no file, such as a repository gate, is reached only by a
+   change touching it; the units its suite maps a change onto are mandatory in
+   the lanes already.
 2. **What the pull request runs.** The plan is the one the lanes of a pull
    request with no `ci:` label would pack, from `planOver` in
    `base/ci/src/ci-lane.ts`, against the manifest the checked-out commit
@@ -654,8 +669,12 @@ workstation and its checkout are as their owner set them up. Each such
 capability says instead what the machine lacks of what it would provide, and a
 unit whose suite needs something the machine lacks is set apart before the
 budget is charged, so that a failure the machine causes is not reported as the
-change's. A dry run lists such units, with what is missing, among those left
-out.
+change's. A dry run names such units, under what is missing, among those left
+out. Every unit left out is named, and the last line of the output says how many
+units and tests neither the pull request nor the run covers: how many the time
+limit left out, and how many the run sets apart on this machine. It does not
+count what a stopped run did not get to, which a warning of its own reports.
+Under those set apart stand the commands that run the Rust test programs among them.
 
 Each batch is judged by `judgeBatch` in `base/ci/src/ci-lane.ts`, as a pull
 request's lane judges it, with the tests a flake rate excuses on the default

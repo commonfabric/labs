@@ -17,11 +17,14 @@ mod collaborative;
 mod collections;
 mod isolation;
 mod operations;
+mod positions;
 mod seek;
 use crate::eval::{EvalCounters, Evaluator};
 #[cfg(not(target_arch = "wasm32"))]
 mod projection;
 mod state;
+pub(crate) use positions::Positions;
+use positions::Searched;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use projection::Projection;
 
@@ -252,7 +255,7 @@ impl InputFuel {
             Value::Text(text) | Value::Principal(text) => {
                 // The event encoding counts UTF-16 units, even for an
                 // unpaired surrogate. Only payload bytes earn credit.
-                2 * text.length(&mut Fuel::new(u64::MAX)).unwrap_or_default() as u64
+                2 * text.units() as u64
             }
             _ => {
                 for child in value.children() {
@@ -290,10 +293,7 @@ impl InputFuel {
     /// for each UTF-16 code unit.
     fn reading(value: &Value) -> u64 {
         let (bytes, units) = match value {
-            Value::Text(text) => (
-                text.index_key().len(),
-                text.length(&mut Fuel::new(u64::MAX)).unwrap_or_default(),
-            ),
+            Value::Text(text) => (text.index_key().len(), text.units()),
             Value::Opaque(item) => (
                 item.0.len(),
                 std::str::from_utf8(&item.0).map_or(0, |text| text.encode_utf16().count()),
@@ -350,6 +350,7 @@ struct Machine<'p, 'e, 'k> {
     /// A failed expression leaves the others of the same view available.
     isolated: bool,
     trace_reads: bool,
+    positions: Option<Positions>,
     #[cfg(not(target_arch = "wasm32"))]
     projection: Option<Projection>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -370,6 +371,7 @@ pub(crate) struct QueryInputs {
     pub handed: Option<Handed>,
     pub scans: Vec<(usize, ScanRows)>,
     pub trace_reads: bool,
+    pub positions: Option<Positions>,
     #[cfg(not(target_arch = "wasm32"))]
     pub projection: Option<Projection>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -458,6 +460,7 @@ pub(crate) fn execute(
         allocated: 0,
         collections: Vec::new(),
         trace_reads: query.trace_reads,
+        positions: query.positions,
         #[cfg(not(target_arch = "wasm32"))]
         projection: query.projection,
         #[cfg(not(target_arch = "wasm32"))]
@@ -729,6 +732,27 @@ impl<'p> Machine<'p, '_, '_> {
         try_map(ids, |&id| self.arg(frame, id))
     }
 
+    /// Reads values that the operation only puts into a new container. The label
+    /// of each stays on it. It does not say how many there are, or where they
+    /// are (LABEL-117).
+    fn members<T>(&mut self, read: impl FnOnce(&mut Self) -> Step<T>) -> Step<T> {
+        let shape = self.operands.clone();
+        let members = read(self)?;
+        self.operands = shape;
+        Ok(members)
+    }
+
+    /// Reads values that the operation adds to a container. The container keeps
+    /// only the evidence that they have too.
+    fn added<T>(&mut self, read: impl FnOnce(&mut Self) -> Step<T>) -> Step<T> {
+        let shape = self.operands.clone();
+        let members = read(self)?;
+        if let (Some(shape), Some(all)) = (shape, &mut self.operands) {
+            *all = self.labels.shared_integrity(&shape, all)?;
+        }
+        Ok(members)
+    }
+
     fn frozen_arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
         let value = self.arg(frame, id)?;
         let mutable = value.has_aliases();
@@ -821,10 +845,21 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(())
     }
 
+    /// Refuses to put `child` into another value. What is nested in it decided
+    /// its depth. An element that is gone again can have decided it too, and the
+    /// run need not have read what is nested in that one.
+    #[cold]
+    fn too_deep(&mut self, child: &Datum) -> Step<()> {
+        if let Some(seen) = self.fuel_label.clone() {
+            self.operand(&seen)?;
+        }
+        self.inspect(child, false)?;
+        Err(Failure::value_depth())
+    }
+
     fn allocate_value(&mut self, value: &Value) -> Step<()> {
-        if value.exceeds_depth() {
-            self.branch_on()?;
-            return Err(Failure::value_depth());
+        if let Some(child) = value.children().find(|child| !child.fits_child()) {
+            return self.too_deep(child);
         }
         if matches!(value, Value::Text(text) if !text.fits_value_limit()) {
             self.branch_on()?;
@@ -844,6 +879,33 @@ impl<'p> Machine<'p, '_, '_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn immutable_result(&mut self, value: Value) -> Step<Option<Slot>> {
         self.result(value, false).map(Some)
+    }
+
+    /// Reads a member that has no value. One that its provider failed to
+    /// supply makes only the expression around it in a view unavailable
+    /// (VIEW-80), and refuses an event by the member's name (VIEW-84). In any
+    /// other run, such as a rule, and for any other reason it ends the read.
+    /// Each carries the label of the reason (VIEW-83).
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn missing_member(
+        &mut self,
+        status: Option<&Datum>,
+        name: Option<&Text>,
+    ) -> Step<Option<Slot>> {
+        if let Some(status) = status {
+            self.use_label(&status.label)?;
+            let failed = status.reason() == Some(UnavailableReason::Error);
+            if failed && self.isolated {
+                return self.immutable_result(Value::Reason(UnavailableReason::Error));
+            }
+            if failed && self.handler.is_some() {
+                let mut message: Vec<u16> = "The value \"".encode_utf16().collect();
+                message.extend(name.map(Text::to_utf16).unwrap_or_default());
+                message.extend("\" of another instance is not available.".encode_utf16());
+                return Err(RunFault::FailedAssertion(Text::from_utf16(&message)).into());
+            }
+        }
+        Err(Failure::read_refused())
     }
 
     /// Publishes the result of a library operation. An array is new, so the
@@ -1096,6 +1158,7 @@ impl<'p> Machine<'p, '_, '_> {
             if let Some(instruction) = top.block.instructions.get(top.next) {
                 let pc = top.next as u32;
                 top.next += 1;
+                let mut resumed = None;
                 let nested = match &instruction.operation {
                     Operation::Block { arm } => Some((0, &arm.body, &arm.arguments)),
                     Operation::If { condition, yes, no } => {
@@ -1122,11 +1185,21 @@ impl<'p> Machine<'p, '_, '_> {
                             .ok_or_else(Failure::invalid_plan)?;
                         Some((index as u32, &arm.body, &arm.arguments))
                     }
-                    Operation::Loop { initial, body } => Some((0, body.as_ref(), initial)),
+                    Operation::Loop { initial, body } => {
+                        match self.search(top, instruction)? {
+                            Searched::Runs => {}
+                            Searched::Resumes(inputs) => resumed = Some(inputs),
+                            Searched::Done => continue,
+                        }
+                        Some((0, body.as_ref(), initial))
+                    }
                     _ => None,
                 };
                 if let Some((arm, body, inputs)) = nested {
-                    let args = self.branch_arguments(top, inputs)?;
+                    let args = match resumed {
+                        Some(args) => args,
+                        None => self.branch_arguments(top, inputs)?,
+                    };
                     if matches!(instruction.operation, Operation::Loop { .. }) {
                         self.charge(1)?;
                     }

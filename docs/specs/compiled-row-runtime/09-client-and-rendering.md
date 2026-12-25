@@ -109,32 +109,44 @@ dedicated worker.
   carries evidence, because the evidence names a delivery that the page no
   longer shows (CLIENT-65).
 - **CLIENT-11.** A text field's editing state stays in its component. A handle
-  carries the field's value in and out under the component's debounce. A
-  value that arrives from the core does not replace text a person is
-  composing. It does not replace newer text with older text either. The
-  server's answer to an edit shows the field as that edit left it, and the
-  person may have typed more. While an edit is unanswered, or a later
+  carries the field's value in and out under the component's debounce. A value
+  that arrives from the core does not replace text a person is composing. It
+  also does not replace text that the field has not reported yet, whoever
+  caused the value: another person, a button, or the server's answer to an
+  earlier edit. This holds for `cf-input`, `cf-textarea`, `textarea`, and an
+  `input` in which people type. The value waits until the field reports the
+  text or the person leaves it. There are two exceptions. A refused press can
+  put the value into the field (CLIENT-65). And if only a reviewed
+  `cf-submit` reports the text, no value waits, because the press discloses
+  the value that the text replaces, and the person has to see it. A native field with only `onChange` reports
+  its text when the person leaves it, and an `input` also on Enter. A submit
+  reports the text of a component too. If the person leaves a field that has
+  nothing to report, for example because they restored the text, the field
+  shows the value. A browser also sends a `change` when the person leaves a
+  field whose text the core replaced after their last edit. The client does
+  not report that text, because the person did not enter it. In these fields
+  and in a `select`, a value does not replace newer text with older text
+  either. The server's answer to an edit shows the field as that edit left it,
+  and the person may have typed more. While an edit is unanswered, or a later
   gesture whose immediate result wrote to the field, a value that comes from
-  the server waits. When the last of these answers is applied, the field
-  shows the latest value. The core's immediate result for the last edit, or
-  for a gesture after it, does not wait (CLIENT-10). While an edit is
-  unanswered, what the core received before a gesture is painted before that
-  gesture is submitted, because the reply contains both. When a view waits
-  for a new baseline, that paint is not possible, and the text field values in
-  the reply wait too. The same holds for a native `input`, `select` or
-  `textarea`. One that reports only `change` tells the core of its text when
-  the person leaves it, and a value that arrives before that replaces the text.
-  A composition counts as an edit when it starts and when
-  it ends. A value that waited for it is applied after the field has reported
-  the composed text, so the value cannot replace that text first.
-  The binding of a text field is required to do three things,
-  and where a kept component does not, the component is changed. It
-  neither submits nor replaces text while an input-method composition is in
-  progress. It shows a value that arrives from the core, a reset to the
-  empty string included, when the component's property already holds that
-  value and only the inner field differs. It delivers one event for one
-  gesture, for a component that today sends both its own event and a native
-  one.
+  the server waits. When the last of these answers is applied, the field shows
+  the latest value. The core's immediate result for the last edit, or for a
+  gesture after it, does not wait once the field has reported its text
+  (CLIENT-10). While an edit is unanswered, what the core received before a
+  gesture is painted before that gesture is submitted, because the reply
+  contains both. When a view waits for a new baseline, that paint is not
+  possible, and the text field values in the reply wait too. A composition
+  counts as an edit when it starts and when it ends. A value that waited for
+  it is applied after the field has reported the composed text, so the value
+  cannot replace that text first. Not every browser sends an event for the
+  text that a composition leaves in an element with `onInput`, so the client
+  reports that text itself. The binding of a text field is required to do
+  three things, and where a kept component does not, the component is changed.
+  It neither submits nor replaces text while an input-method composition is in
+  progress. It shows a value that arrives from the core, a reset to the empty
+  string included, when the component's property already holds that value and
+  only the inner field differs. It delivers one event for one gesture, for a
+  component that today sends both its own event and a native one.
 - **CLIENT-12.** The first screen has a combined budget of 470,000 gzip
   bytes for WebAssembly and client JavaScript (CORE-17). Gzip each executable
   separately and sum the sizes. JavaScript includes the shell, browser host,
@@ -332,7 +344,9 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
 - **CLIENT-18.** A client names a row only by an identifier the server sent
   to that session. The server keeps, per session, the set of identifiers it
   has sent. An event that names any other identifier is refused before a
-  handler runs, with the refusal a missing identifier gets.
+  handler runs, with the refusal a missing identifier gets. The exception is
+  the event's target instance, which the server tests against the session's
+  role and bound (IDENT-17).
 - **CLIENT-19.** A message carries the identifiers its own rows need and no
   others.
 - **CLIENT-20.** A row sent to a client carries label identifiers in a
@@ -478,7 +492,8 @@ A template holds:
   its template.
 - **CLIENT-30.** An event binding's arguments are computed by the core from
   rows. The host supplies only what a person entered through a component's
-  handle. No closure from the pattern runs on the main thread.
+  handle. One event can carry arguments of both kinds. No closure from the
+  pattern runs on the main thread.
 - **CLIENT-134.** A template sets only the attributes listed for its
   element. Every element and component takes `class`, `id`, `role`, `slot`,
   `style`, `title`, `data-*` and `aria-*`, except `aria-activedescendant`,
@@ -497,9 +512,9 @@ A template holds:
   the renderer lists those for each component.
 - **CLIENT-137.** A drawing is an `svg` element with the shapes `g`, `path`,
   `circle`, `ellipse`, `rect`, `line`, `polyline` and `polygon`. It has its own
-  list of attributes: geometry, paint, opacity, `role`, `aria-label` and
-  `aria-hidden`. It has no event, link, style, text or reference to another
-  resource. A region and a list inside a drawing hold shapes only, and no
+  list of attributes: geometry, `transform`, paint, opacity, `role`,
+  `aria-label` and `aria-hidden`. It has no event, link, style, text or
+  reference to another resource. A region and a list inside a drawing hold shapes only, and no
   template is used both inside and outside a drawing. Every attribute except
   `role` can have a computed value.
   - The compiler and the verifier check a literal, and the renderer checks every
@@ -507,6 +522,15 @@ A template holds:
   - A computed value passes the clearance check of CLIENT-62 like any other
     attribute. If the renderer then refuses the value, it leaves out that one
     attribute and names it. The rest of the drawing stays.
+- **CLIENT-138.** A `transform`, in a style or in a drawing, has at most eight
+  calls. Each one moves, scales or turns in the plane. In a style, `transform`
+  and `transform-origin` take literal numbers with units and no custom property,
+  and a `transition` can name them. In a drawing, the numbers have no unit. One
+  list of examples tests the verifier and the renderer. A `transform` gives a
+  view no more reach than `position:absolute` with a size and a `z-index`: a
+  dialog of the host opens in the browser's top layer, which no style of a view
+  moves, scales or covers. The shell keeps a view in a layer of its own, below
+  the shell's navigation and messages.
 - **CLIENT-31.** The host builds one HTML template element per template hash,
   clones it to mount an instance, and finds each hole once, by its path in
   the tree.
@@ -844,8 +868,9 @@ server's durable store (DATA-24).
 - **CLIENT-53.** A handler that reads session-scope rows and writes rows of
   another scope runs on the client as a prediction and on the server for the
   commit. The plan lists the session-scope fields the handler reads, and the
-  `event` message carries their values. On the server they are inputs of the
-  event, with the label of a value the acting principal supplied.
+  `event` message carries the values that they had before the handler ran. On
+  the server they are inputs of the event, with the label of a value the acting
+  principal supplied.
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
@@ -1994,6 +2019,9 @@ run in a native application in place of a browser.
   first entry exceeds its budget, or when the JavaScript loaded before the
   first screen exceeds either ceiling. It warns when the WebAssembly build
   exceeds its limit in CLIENT-12, or their combined gzip size the total.
+  The check launches the page twice, each time in a new browser process and
+  profile. The time of the second launch has to meet the budget, and that of
+  the first is only reported.
   A component bundled for the client pulls in no package of the Cell
   runtime.
   T-CORE-16 holds the size.
