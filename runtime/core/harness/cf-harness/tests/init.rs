@@ -461,7 +461,7 @@ fn run_21_the_starter_profile_is_bounded_and_names_the_person_of_a_fabric_entry(
         "enforce-strict"
     );
     assert_eq!(
-        serde_json::to_value(profile.network).unwrap(),
+        serde_json::to_value(&profile.network).unwrap(),
         json!({ "posture": "none" })
     );
     assert!(profile.mounts.is_empty() && profile.child_profiles.is_empty());
