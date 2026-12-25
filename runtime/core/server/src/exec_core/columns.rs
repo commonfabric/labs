@@ -202,13 +202,16 @@ pub(super) fn private(plan: &ExecutablePlan) -> bool {
         })
 }
 
-/// Whether the server may have to withhold a stored field of the page itself, whose
-/// rows are in `relations` (LABEL-92). A stored row cannot be sent without one of its
+/// Whether the server may have to withhold a stored field of a page that would get
+/// the rows of `relations` (LABEL-92). A stored row cannot be sent without one of its
 /// values. The reason here is evidence that the field requires and a stored value can
 /// lack. Session rows stay local, as for [`private`].
-pub(super) fn may_withhold(plan: &ExecutablePlan, relations: &BTreeSet<RelationId>) -> bool {
+pub(super) fn may_withhold<'a>(
+    plan: &ExecutablePlan,
+    relations: impl IntoIterator<Item = &'a RelationId>,
+) -> bool {
     relations
-        .iter()
+        .into_iter()
         .map(|id| &plan.relations[id])
         .filter(|relation| relation.scope != Scope::PerSession)
         .flat_map(|relation| relation.fields.values())

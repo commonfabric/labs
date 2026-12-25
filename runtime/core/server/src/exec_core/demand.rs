@@ -614,7 +614,7 @@ impl Demand {
             || project_children
             || directory
             || columns::private(plan)
-            || columns::may_withhold(plan, &relations)
+            || columns::may_withhold(plan, relations.iter().chain(&targets))
             || checked_destinations(plan)
             || !plan.interface.text_contracts.is_empty();
         if projected_only {
